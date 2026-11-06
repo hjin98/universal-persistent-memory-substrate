@@ -53,15 +53,26 @@ c = psycopg.connect(host=sock, dbname="postgres", user=os.environ.get("USER","po
 f = open(ack, "a")
 i = start
 rnd = random.Random(i)
+# Acknowledgement boundary: an id counts as acknowledged once COMMIT has
+# returned AND the id is durable in the side file. An id whose COMMIT returned
+# but whose side-file write did not complete is not counted; the writer's exit
+# reason and its last attempted id are recorded so that this interval is visible.
+reason = "unknown"
 while True:
     payload = "".join(rnd.choice("abcdefghij klmnopqrstuvwxyz") for _ in range(400)) + " 中文样本"
     try:
         with c.transaction():
             c.execute("insert into probe_event(id, body) values (%s, %s)", (i, payload))
-    except Exception:
+    except Exception as ex:
+        reason = "commit_failed:" + type(ex).__name__
         break
-    f.write("%d\n" % i); f.flush(); os.fsync(f.fileno())
+    try:
+        f.write("%d\n" % i); f.flush(); os.fsync(f.fileno())
+    except Exception as ex:
+        reason = "ack_write_failed:" + type(ex).__name__
+        break
     i += 1
+open(ack + ".exit", "w").write("%s %d\n" % (reason, i))
 '''
 
 
@@ -104,6 +115,7 @@ def main():
         time.sleep(rnd.uniform(1.0, 3.0))
         os.kill(postmaster_pid(), signal.SIGKILL)
         w.wait(timeout=30)
+        exit_reason, last_attempt = open(ACK + ".exit").read().split()
         # Children of a killed postmaster exit on their own; wait for the pid file's
         # owner to be gone, then restart (crash recovery replays the WAL).
         time.sleep(1.0)
@@ -113,10 +125,16 @@ def main():
             present = {row[0] for row in c.execute("select id from probe_event")}
         missing = [i for i in acked if i not in present]
         extra = len(present - set(acked))
-        rounds.append({"round": r, "acknowledged_total": len(acked), "missing_after_recovery": len(missing),
+        new_acks = len(acked) - (rounds[-1]["acknowledged_total"] if rounds else 0)
+        rounds.append({"round": r, "acknowledged_total": len(acked), "acknowledged_this_round": new_acks,
+                       "writer_exit": exit_reason, "writer_last_attempted_id": int(last_attempt),
+                       "writer_returncode": w.returncode, "missing_after_recovery": len(missing),
                        "unacknowledged_but_present": extra, "recovery_start_s": round(rs, 2)})
         next_id = max(present | set(acked)) + 1 if (present or acked) else 0
     report["crash_rounds"] = rounds
+    # A round is valid only if the writer made progress and stopped because the
+    # server died (a failed commit), not because of its own error.
+    report["all_rounds_valid"] = all(x["acknowledged_this_round"] > 0 and x["writer_exit"].startswith("commit_failed") for x in rounds)
 
     # Checksum verification of the whole cluster, offline.
     run("pg_ctl", "-D", DATA, "-w", "-m", "fast", "stop")

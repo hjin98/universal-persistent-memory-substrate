@@ -1,0 +1,3 @@
+default inet_connect_attempts=1
+api_disable inet_connect_attempts=1
+env_disable inet_connect_attempts=0

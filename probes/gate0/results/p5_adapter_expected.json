@@ -1,0 +1,1 @@
+{"prompts": ["This is a test of an MCP server named probe. Call its tool probe_read three times: first twice at the same time (in parallel), then once more after both return. Do not run any shell command. Then reply with the single word done.", "Call the probe tool probe_read once more, then reply with the single word done."], "reply": "done"}

@@ -60,7 +60,8 @@ def timed(fn, reps):
 
 def main():
     report = {"host": {"python": platform.python_version(), "machine": platform.machine(),
-                       "cpus": os.cpu_count(), "onnx_threads": THREADS},
+                       "cpus": os.cpu_count(), "onnx_threads": THREADS,
+                       "ORT_DISABLE_TELEMETRY": os.environ.get("ORT_DISABLE_TELEMETRY")},
               "versions": {"jieba": jieba.__version__, "onnxruntime": ort.__version__}}
     jieba.setLogLevel(60)
     dict_path = jieba.get_dict_file().name if hasattr(jieba.get_dict_file(), "name") else None
@@ -86,7 +87,8 @@ def main():
 
     def langid(t):
         vals = det.compute_language_confidence_values(t)
-        return [(v.language.name, round(v.value, 6)) for v in vals]
+        # Unrounded: compared and hashed as exact float representations.
+        return [(v.language.name, repr(v.value)) for v in vals]
 
     def segment(t):
         return list(jieba.cut(t, HMM=False))

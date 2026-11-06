@@ -1,0 +1,54 @@
+[
+ {
+  "id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+  "forked_from_id": null,
+  "cli_version": "0.166.0",
+  "captured_R": 2,
+  "captured_M": 4,
+  "expected_prompts_captured": {
+   "0": 1,
+   "1": 1
+  },
+  "R_not_expected": 0,
+  "M_equal_expected_reply": 2,
+  "M_other": 2,
+  "excluded": {
+   "developer:input_text": 8,
+   "user_role:harness": 1
+  }
+ },
+ {
+  "id": "01a1b22b-33cf-7f22-8f97-7bea755d582f",
+  "forked_from_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+  "cli_version": "0.166.0",
+  "captured_R": 1,
+  "captured_M": 2,
+  "expected_prompts_captured": {
+   "0": 0,
+   "1": 1
+  },
+  "R_not_expected": 0,
+  "M_equal_expected_reply": 1,
+  "M_other": 1,
+  "excluded": {},
+  "captured_items_repeating_parent": 3
+ },
+ {
+  "id": "01a1b22b-58ae-7a91-b98c-c7a4bd7b4281",
+  "forked_from_id": null,
+  "cli_version": "0.166.0",
+  "captured_R": 1,
+  "captured_M": 2,
+  "expected_prompts_captured": {
+   "0": 0,
+   "1": 1
+  },
+  "R_not_expected": 0,
+  "M_equal_expected_reply": 1,
+  "M_other": 1,
+  "excluded": {
+   "developer:input_text": 8,
+   "user_role:harness": 1
+  }
+ }
+]

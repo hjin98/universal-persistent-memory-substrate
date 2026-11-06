@@ -3,7 +3,8 @@
   "python": "3.12.16",
   "machine": "x86_64",
   "cpus": 32,
-  "onnx_threads": 4
+  "onnx_threads": 4,
+  "ORT_DISABLE_TELEMETRY": "1"
  },
  "versions": {
   "jieba": "0.42.1",
@@ -12,17 +13,17 @@
   "e5_onnx_sha256": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
  },
  "load_ms": {
-  "lingua": 1.7,
-  "jieba": 421.9,
-  "e5": 883.5
+  "lingua": 1.4,
+  "jieba": 434.2,
+  "e5": 915.8
  },
  "deterministic_within_process": true,
- "output_digest": "ce3b1cd06f6d6ed8",
+ "output_digest": "a78b8b77633eef38",
  "examples": {
   "zh_1": {
    "lang_top": [
     "CHINESE",
-    1.0
+    "1.0"
    ],
    "seg": [
     "恢复",
@@ -42,7 +43,7 @@
   "mix_1": {
    "lang_top": [
     "CHINESE",
-    1.0
+    "1.0"
    ],
    "seg": [
     "在",
@@ -62,7 +63,7 @@
   "en_1": {
    "lang_top": [
     "ENGLISH",
-    1.0
+    "1.0"
    ],
    "seg": [
     "The",
@@ -86,12 +87,12 @@
   "langid": {
    "p50_ms": 0.007,
    "p95_ms": 0.038,
-   "max_ms": 0.044
+   "max_ms": 0.043
   },
   "segment": {
-   "p50_ms": 0.053,
-   "p95_ms": 0.083,
-   "max_ms": 0.093
+   "p50_ms": 0.055,
+   "p95_ms": 0.087,
+   "max_ms": 0.181
   },
   "stem": {
    "p50_ms": 0.001,
@@ -99,18 +100,18 @@
    "max_ms": 0.003
   },
   "embed": {
-   "p50_ms": 5.13,
-   "p95_ms": 6.269,
-   "max_ms": 7.458
+   "p50_ms": 5.095,
+   "p95_ms": 6.418,
+   "max_ms": 7.409
   },
   "query_path_all_processors": {
-   "p50_ms": 5.231,
-   "p95_ms": 6.419,
-   "max_ms": 6.566
+   "p50_ms": 5.311,
+   "p95_ms": 6.571,
+   "max_ms": 7.449
   }
  },
  "index_throughput_spans_per_s": {
-  "analysis": 12109.5,
-  "embedding_batch32": 246.4
+  "analysis": 11995.1,
+  "embedding_batch32": 241.7
  }
 }

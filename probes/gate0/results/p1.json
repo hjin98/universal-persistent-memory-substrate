@@ -3,7 +3,7 @@
   "postgres": "postgres (PostgreSQL) 16.15",
   "psycopg": "3.3.8"
  },
- "initdb_s": 0.75,
+ "initdb_s": 0.9,
  "start_s": 0.11,
  "settings": {
   "data_checksums": "on",
@@ -13,61 +13,82 @@
   "listen_addresses": ""
  },
  "commit_latency_ms": {
-  "p50": 1.867,
-  "p95": 1.969,
-  "max": 2.501
+  "p50": 1.841,
+  "p95": 5.335,
+  "max": 5.808
  },
  "crash_rounds": [
   {
    "round": 0,
-   "acknowledged_total": 179,
+   "acknowledged_total": 190,
+   "acknowledged_this_round": 190,
+   "writer_exit": "commit_failed:AdminShutdown",
+   "writer_last_attempted_id": 190,
+   "writer_returncode": 0,
    "missing_after_recovery": 0,
    "unacknowledged_but_present": 0,
    "recovery_start_s": 0.61
   },
   {
    "round": 1,
-   "acknowledged_total": 326,
+   "acknowledged_total": 338,
+   "acknowledged_this_round": 148,
+   "writer_exit": "commit_failed:AdminShutdown",
+   "writer_last_attempted_id": 338,
+   "writer_returncode": 0,
    "missing_after_recovery": 0,
    "unacknowledged_but_present": 0,
    "recovery_start_s": 0.61
   },
   {
    "round": 2,
-   "acknowledged_total": 597,
+   "acknowledged_total": 610,
+   "acknowledged_this_round": 272,
+   "writer_exit": "commit_failed:AdminShutdown",
+   "writer_last_attempted_id": 610,
+   "writer_returncode": 0,
    "missing_after_recovery": 0,
    "unacknowledged_but_present": 0,
    "recovery_start_s": 0.61
   },
   {
    "round": 3,
-   "acknowledged_total": 726,
+   "acknowledged_total": 740,
+   "acknowledged_this_round": 130,
+   "writer_exit": "commit_failed:AdminShutdown",
+   "writer_last_attempted_id": 740,
+   "writer_returncode": 0,
    "missing_after_recovery": 0,
    "unacknowledged_but_present": 0,
    "recovery_start_s": 0.61
   },
   {
    "round": 4,
-   "acknowledged_total": 969,
+   "acknowledged_total": 981,
+   "acknowledged_this_round": 241,
+   "writer_exit": "commit_failed:AdminShutdown",
+   "writer_last_attempted_id": 981,
+   "writer_returncode": 0,
    "missing_after_recovery": 0,
    "unacknowledged_but_present": 0,
    "recovery_start_s": 0.61
   }
  ],
+ "all_rounds_valid": true,
  "pg_checksums_check": {
   "rc": 0,
   "out": [
-   "Blocks scanned:  2825",
+   "Blocks scanned:  2826",
    "Bad checksums:  0",
    "Data checksum version: 1"
   ]
  },
  "footprint": {
-  "rows": 969,
-  "payload_bytes": 400197,
-  "table_total_bytes": 802816,
-  "database_bytes": 8231959,
-  "table_bytes_per_payload_byte": 2.01,
+  "rows": 981,
+  "payload_bytes": 405153,
+  "table_total_bytes": 811008,
+  "database_bytes": 8240151,
+  "table_bytes_per_payload_byte": 2.0,
   "pg_wal_bytes": 16777216
  }
 }
