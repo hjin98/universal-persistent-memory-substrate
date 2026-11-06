@@ -411,3 +411,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the owner's answer "Ratify D2 1.7" (`workplans/active/UPMS_Owner_Ratification_D2_1_7_2026-11-06.md`).
 - **Affected:** `AGENTS.md` (authority statement), `workplans/README.md`.
 - **Disposition:** Gate 0 is not passed; no evaluation value is set; the pilot's class, language and workload claims remain the owner's to decide with the qualification plan after calibration.
+
+## 2026-11-06 — Gate 0 specification package drafted and reviewed (not accepted)
+
+- **Previous:** Gate 0 lacked a bound profile, a bounded D4 specification and an executable test specification (core 6.21 §16).
+- **Replacement (proposed, unratified):** a pilot profile binding, a D4 specification for Slice 1a-core (log-first recovery-log commit with decision entries, send-owner release fencing, per-input context reservation, scheduled bulk deletion) and an executable evidence specification with a clause-level inventory of the D4 contracts. Codex passed the D4 specification conditional on the owner's proposed D-123; the profile awaits owner bindings and feasibility probes.
+- **Trigger:** the owner's instruction to work autonomously toward Gate 0 (6 November 2026) and fifteen Codex review rounds.
+- **Affected:** `workplans/README.md`; the Gate 0 candidate, change-history, request, review, proposed-decision and owner-question files of this date.
+- **Disposition:** nothing accepted; Gate 0 not passed; owner questions collected in `UPMS_Gate0_Owner_Questions_2026-11-06.md`.
