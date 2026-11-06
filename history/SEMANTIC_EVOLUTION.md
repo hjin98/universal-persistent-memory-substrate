@@ -420,10 +420,10 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Affected:** `workplans/README.md`; the Gate 0 candidate, change-history, request, review, proposed-decision and owner-question files of this date.
 - **Disposition:** nothing ratified; Gate 0 not passed; open owner questions in `UPMS_Gate0_Owner_Questions_2_2026-11-06.md`.
 
-## 2026-11-06 — Context reaches the agent in two modes (proposed, unratified)
+## 2026-11-06 — Context reaches the agent in two modes (ratified)
 
 - **Previous:** core 6.21 §10.4 and §14.2 bounded UPMS extras to min(8,000 tokens, 20% of remaining input), reserved once per model input by the integration (D4 0.9 §10.10).
-- **Replacement (proposed, unratified):** core 6.25 with D2 1.11. **Assembled mode** keeps the per-input allocation for runtimes that expose their assembly; **tool-mediated mode**, for runtimes that do not (Codex through MCP), bounds each response's content and the content released per task, always sends a small bounded control envelope, disables reuse unless availability is shown, and measures context cost per task in reference tokens, with no claim about the model's context. The OMP harness is an unqualified assembled-mode candidate.
+- **Replacement:** core 6.25 with D2 1.11. **Assembled mode** keeps the per-input allocation for runtimes that expose their assembly; **tool-mediated mode**, for runtimes that do not (Codex through MCP), bounds each response's content and the content released per task, always sends a small bounded control envelope, disables reuse unless availability is shown, and measures context cost per task in reference tokens, with no claim about the model's context. The OMP harness is an unqualified assembled-mode candidate.
 - **Trigger:** Gate 0 probe P-6 (Codex reports no remaining input to an MCP server), SERIOUS CHALLENGE SC-P6-01 sustained by Codex, and the owner's decision D-133 ("Yes, draft it"); four Codex review rounds, the last a PASS.
 - **Affected:** `workplans/README.md`; the core 6.22 to 6.25 and D2 1.8 to 1.11 candidates, change histories, requests and reviews; probe P-11 and its records.
-- **Disposition:** not ratified; D4 0.9 and evidence 1.6 must be revised to the modes; open owner questions in `UPMS_Gate0_Owner_Questions_3_2026-11-06.md`.
+- **Disposition:** ratified on 6 November 2026 ("Ratify both, and Accept the answers as recommended.", `UPMS_Owner_Ratification_Core_6_25_D2_1_11_2026-11-06.md`), with D-134 to D-137; core 6.25 and D2 1.11 are accepted-current; D4 0.9 and evidence 1.6 must be revised to the modes (D-136).
