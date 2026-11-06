@@ -1,4 +1,9 @@
 {
+ "run": {
+  "checker_sha256": "74f2867ed2cbb96d284595cda5bff17345e431fc51c333aadd1c5eb668c3d7a6",
+  "python": "3.10.12",
+  "time": "2026-11-06T17:52:32-0600"
+ },
  "findings": [
   {
    "check": "swap",
@@ -88,14 +93,14 @@
    "check": "external-backups",
    "level": "INFO",
    "summary": "No known backup tool's configuration was found",
-   "detail": "This looks for Timeshift, D\u00e9j\u00e0 Dup and restic only; other backups are not excluded.",
+   "detail": "This looks for Timeshift, D\u00e9j\u00e0 Dup and restic configuration only; other backups are not excluded.",
    "action": ""
   },
   {
    "check": "administrators",
    "level": "INFO",
    "summary": "No other account is in the sudo, wheel or admin group",
-   "detail": "root and any administrator can read any process's memory and UPMS's cached keys. This looks only at those groups; sudoers rules and other privileges are not examined.",
+   "detail": "root and any administrator can read any process's memory and UPMS's cached keys. This looks only at those groups in the local account files (named or primary members); accounts from a network directory, sudoers rules and other privileges are not examined.",
    "action": ""
   }
  ]

@@ -7,19 +7,24 @@ capture, memory inspection, a data directory on a network, user-space or
 cloud-synchronized file system, administrators, external backups, and plaintext
 copies that external clients (agent runtimes) keep of what passes through them.
 
-It only reads: it opens files read-only, starts no process and changes no host
-setting. Each check runs under a time limit in its own thread; a check that
-fails or does not finish becomes UNKNOWN instead of holding the report. The
-exit status is 0, unless --strict is given and a warning or an unknown was
-found; UPMS itself never uses the status to decide whether to start or serve.
+It only reads: it opens files read-only, writes only its report, writes no
+bytecode cache, starts no process other than its own check process and changes
+no host setting. The checks run in that check process, supervised from outside
+it under one deadline counted from before they start: each check's result is
+kept as it arrives, the check process is ended at the deadline, later results
+are rejected, and a check without a result is UNKNOWN. The exit status is 0,
+unless --strict is given and a warning or an unknown was found; UPMS itself
+never uses the status to decide whether to start or serve.
 
 Levels: WARN (can expose protected data), UNKNOWN (could not be established;
 never assumed safe), INFO (worth knowing), OK (established safe).
 
 Usage:
-  python3 upms_hostcheck.py [--data-dir DIR] [--client-records PATH ...] [--json] [--strict]
+  python3 -B upms_hostcheck.py [--data-dir DIR] [--client-records PATH ...] [--json] [--strict]
 """
-import argparse, json, os, platform, sys, threading, time
+import sys
+sys.dont_write_bytecode = True  # first: no bytecode cache is written for the modules imported below
+import argparse, hashlib, json, os, platform, select, signal, stat, threading, time
 
 WARN, UNKNOWN, INFO, OK = "WARN", "UNKNOWN", "INFO", "OK"
 CHECKS = ["swap", "hibernation", "crash-dumps", "memory-inspection", "data-directory",
@@ -35,10 +40,11 @@ ABSENT, UNREADABLE = "absent", "unreadable"
 class Host:
     """Read-only file access rooted at `root`, so tests can supply a fake /proc and /sys."""
 
-    def __init__(self, root="/", home=None, system=None):
+    def __init__(self, root="/", home=None, system=None, devnodes=None):
         self.root = root
         self.home = home if home is not None else os.path.expanduser("~")
         self.system = system or platform.system()
+        self.devnodes = devnodes  # tests only: {path under root: "major:minor"} in place of real device nodes
 
     def p(self, path):
         return os.path.join(self.root, path.lstrip("/"))
@@ -66,6 +72,21 @@ class Host:
             return UNREADABLE
         return "dir" if os.path.isdir(full) else "file"
 
+    def devnum(self, path, rooted=True):
+        """The device number ("major:minor") of block-device node `path`, None if it is
+        not a block device, ABSENT or UNREADABLE. Identity comes from the node, never its name."""
+        full = self.p(path) if rooted else path
+        if self.devnodes is not None:
+            rel = "/" + os.path.relpath(os.path.realpath(full), os.path.realpath(self.root)).lstrip("./")
+            return self.devnodes.get(rel, ABSENT)
+        try:
+            st = os.stat(full)
+        except FileNotFoundError:
+            return ABSENT
+        except OSError:
+            return UNREADABLE
+        return "%d:%d" % (os.major(st.st_rdev), os.minor(st.st_rdev)) if stat.S_ISBLK(st.st_mode) else None
+
     def listdir(self, path):
         try:
             return os.listdir(self.p(path))
@@ -76,11 +97,18 @@ class Host:
 
 
 def finding(check, level, summary, detail="", action=""):
+    if level in (WARN, UNKNOWN) and not action:
+        raise ValueError("every warning and unknown states what the owner can do")
     return {"check": check, "level": level, "summary": summary, "detail": detail, "action": action}
 
 
 def text(v):
     return v if v not in (ABSENT, UNREADABLE) else None
+
+
+def is_devkey(v):
+    parts = v.split(":") if isinstance(v, str) else []
+    return len(parts) == 2 and all(x.isdigit() for x in parts)
 
 
 # ---------------------------------------------------------------- block devices
@@ -132,65 +160,71 @@ def key_of_path(h, path):
     return "%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev))
 
 
-def key_of_device_name(h, devpath):
-    name = os.path.basename(devpath)
-    dev = text(h.read("/sys/class/block/%s/dev" % name))
-    return dev.strip() if dev and ":" in dev else None
+def key_of_node(h, devpath, rooted=True):
+    """The device number of a block-device node, or None when it cannot be established."""
+    k = h.devnum(devpath, rooted)
+    return k if is_devkey(k) else None
+
+
+def devname_of(h, key):
+    """The kernel's name for device `key` (from its uevent), or None."""
+    ev = text(h.read("/sys/dev/block/%s/uevent" % key))
+    for l in (ev or "").splitlines():
+        if l.startswith("DEVNAME="):
+            return l[len("DEVNAME="):].strip() or None
+    return None
 
 
 def resolve_resume(h, spec):
     """A resume= value (path, UUID=, PARTUUID=, LABEL= or major:minor) as a key, or None."""
     spec = spec.strip()
-    if ":" in spec and all(x.isdigit() for x in spec.split(":")):
+    if is_devkey(spec):
         return spec
     for prefix, d in (("UUID=", "by-uuid"), ("PARTUUID=", "by-partuuid"), ("LABEL=", "by-label")):
         if spec.startswith(prefix):
-            link = h.p("/dev/disk/%s/%s" % (d, spec[len(prefix):]))
-            try:
-                target = os.path.realpath(link)
-            except OSError:
-                return None
-            if not os.path.exists(link):
-                return None
-            return key_of_device_name(h, target)
+            return key_of_node(h, "/dev/disk/%s/%s" % (d, spec[len(prefix):]))
     if spec.startswith("/dev/"):
-        return key_of_device_name(h, os.path.realpath(h.p(spec)))
+        return key_of_node(h, spec)
     return None
 
 
 # ---------------------------------------------------------------- checks
 def check_swap(h):
+    act = "Check your swap with swapon --show, and turn off any you cannot confirm is encrypted."
     txt = h.read("/proc/swaps")
     if txt in (ABSENT, UNREADABLE):
-        return [finding("swap", UNKNOWN, "Swap configuration could not be read (/proc/swaps)", "", "Check your swap with swapon --show.")]
-    rows = [l.split() for l in txt.splitlines()[1:] if l.strip()]
+        return [finding("swap", UNKNOWN, "Swap configuration could not be read (/proc/swaps)", "", act)]
+    lines = txt.splitlines()
+    if not lines or not lines[0].split()[:2] == ["Filename", "Type"]:
+        return [finding("swap", UNKNOWN, "Swap configuration (/proc/swaps) is not in the expected form", "", act)]
+    rows = [l.split() for l in lines[1:] if l.strip()]
     if not rows:
         return [finding("swap", OK, "No swap is active")]
     out = []
     for r in rows:
-        name, kind = r[0], r[1]
-        if os.path.basename(name).startswith("zram"):
-            back = h.read("/sys/block/%s/backing_dev" % os.path.basename(name))
-            if back == ABSENT:
-                out.append(finding("swap", UNKNOWN, "Swap %s is zram, but whether it writes pages to a backing device could not be established" % name, "", "Check /sys/block/%s/backing_dev." % os.path.basename(name)))
-                continue
-            if back == UNREADABLE:
-                out.append(finding("swap", UNKNOWN, "Swap %s is zram, but its backing device could not be read" % name, "", "Check /sys/block/%s/backing_dev." % os.path.basename(name)))
-                continue
-            if back.strip() in ("none", ""):
-                out.append(finding("swap", OK, "Swap %s is zram with no backing device, so pages stay in memory" % name))
-                continue
-            key = key_of_device_name(h, os.path.realpath(h.p(back.strip())))
-            enc = encryption_of(h, key) if key else UNKNOWN
-            label = "zram %s writing back to %s" % (name, back.strip())
+        if len(r) < 5:
+            out.append(finding("swap", UNKNOWN, "A swap entry is not in the expected form (%s)" % " ".join(r), "", act)); continue
+        name, kind = r[0].replace("\\040", " "), r[1]
+        if kind == "file":
+            key = key_of_path(h, name)           # the file system holding the file
+            label = "%s (file)" % name
         elif kind == "partition":
-            key = key_of_device_name(h, name)
-            enc = encryption_of(h, key) if key else UNKNOWN
+            key = key_of_node(h, name)            # the device number of the node, not its name
             label = "%s (partition)" % name
+            if key and (devname_of(h, key) or "").startswith("zram"):
+                back = h.read("/sys/dev/block/%s/backing_dev" % key)
+                bact = "Check /sys/block/%s/backing_dev, or turn this swap off." % devname_of(h, key)
+                if back in (ABSENT, UNREADABLE) or not back.strip():
+                    out.append(finding("swap", UNKNOWN, "Swap %s is zram, but whether it writes pages to a backing device could not be established" % name, "", bact)); continue
+                if back.strip() == "none":
+                    out.append(finding("swap", OK, "Swap %s is zram with no backing device, so pages stay in memory" % name)); continue
+                if not back.strip().startswith("/"):
+                    out.append(finding("swap", UNKNOWN, "Swap %s is zram with a backing device in an unexpected form (%s)" % (name, back.strip()), "", bact)); continue
+                key = key_of_node(h, back.strip())
+                label = "zram %s writing back to %s" % (name, back.strip())
         else:
-            key = key_of_path(h, name)
-            enc = encryption_of(h, key) if key else UNKNOWN
-            label = "%s (%s)" % (name, kind)
+            out.append(finding("swap", UNKNOWN, "Swap %s has a type this check does not know (%s)" % (name, kind), "", act)); continue
+        enc = encryption_of(h, key) if key else UNKNOWN
         if enc == ENCRYPTED:
             out.append(finding("swap", OK, "Swap %s is entirely on encrypted storage" % label))
         elif enc == PLAIN:
@@ -204,19 +238,22 @@ def check_swap(h):
 
 def check_hibernation(h):
     state = h.read("/sys/power/state")
+    hact = "Check where hibernation writes its image, or disable hibernation."
     if state in (ABSENT, UNREADABLE):
-        return [finding("hibernation", UNKNOWN, "Hibernation support could not be read (/sys/power/state)")]
+        return [finding("hibernation", UNKNOWN, "Hibernation support could not be read (/sys/power/state)", "", hact)]
+    if not state.split() or not set(state.split()) <= {"freeze", "standby", "mem", "disk"}:
+        return [finding("hibernation", UNKNOWN, "Hibernation support (/sys/power/state) is not in the expected form", "", hact)]
     if "disk" not in state.split():
         return [finding("hibernation", OK, "This kernel does not offer hibernation to disk")]
     specs = []
     resume = h.read("/sys/power/resume")
-    if resume == UNREADABLE:
-        return [finding("hibernation", UNKNOWN, "Hibernation is offered, but its resume device could not be read (/sys/power/resume)")]
-    if text(resume) and resume.strip() not in ("0:0", ""):
+    if resume in (ABSENT, UNREADABLE) or not is_devkey(resume.strip()):
+        return [finding("hibernation", UNKNOWN, "Hibernation is offered, but its resume device (/sys/power/resume) could not be read or is not in the expected form", "", hact)]
+    if resume.strip() != "0:0":
         specs.append(resume.strip())
     cmd = h.read("/proc/cmdline")
-    if cmd == UNREADABLE:
-        return [finding("hibernation", UNKNOWN, "Hibernation is offered, but the kernel command line could not be read")]
+    if cmd in (ABSENT, UNREADABLE):
+        return [finding("hibernation", UNKNOWN, "Hibernation is offered, but the kernel command line could not be read", "", hact)]
     for w in (text(cmd) or "").split():
         if w.startswith("resume="):
             specs.append(w[len("resume="):])
@@ -240,10 +277,12 @@ def check_core_dumps(h):
     out = []
     pattern = h.read("/proc/sys/kernel/core_pattern")
     if pattern in (ABSENT, UNREADABLE):
-        out.append(finding("crash-dumps", UNKNOWN, "The crash-dump handler could not be read (kernel.core_pattern)"))
+        out.append(finding("crash-dumps", UNKNOWN, "The crash-dump handler could not be read (kernel.core_pattern)", "", "Check kernel.core_pattern with sysctl."))
     else:
         pattern = pattern.strip()
-        if pattern.startswith("|"):
+        if not pattern:
+            out.append(finding("crash-dumps", UNKNOWN, "The crash-dump handler (kernel.core_pattern) is empty, which this check does not interpret", "", "Check kernel.core_pattern with sysctl."))
+        elif pattern.startswith("|"):
             handler = os.path.basename(pattern[1:].split()[0]) if pattern[1:].split() else "a handler"
             where = {"apport": "/var/crash", "systemd-coredump": "/var/lib/systemd/coredump"}
             loc = next((v for k, v in where.items() if k in handler), "the handler's own store")
@@ -254,10 +293,13 @@ def check_core_dumps(h):
             out.append(finding("crash-dumps", INFO, "Crash dumps of user processes are written as files named %r" % pattern,
                                "UPMS's own processes are not dumped; other processes holding released memory can be.", ""))
     kexec = h.read("/sys/kernel/kexec_crash_loaded")
+    kact = "Check whether kdump is enabled (for example kdump-config show), and disable it if you do not need it."
     if kexec == UNREADABLE:
-        out.append(finding("crash-dumps", UNKNOWN, "Whether a kernel crash-dump kernel (kdump) is loaded could not be read"))
+        out.append(finding("crash-dumps", UNKNOWN, "Whether a kernel crash-dump kernel (kdump) is loaded could not be read", "", kact))
     elif kexec == ABSENT:
-        out.append(finding("crash-dumps", UNKNOWN, "This kernel does not report whether kdump is loaded (/sys/kernel/kexec_crash_loaded is absent)"))
+        out.append(finding("crash-dumps", UNKNOWN, "This kernel does not report whether kdump is loaded (/sys/kernel/kexec_crash_loaded is absent)", "", kact))
+    elif kexec.strip() not in ("0", "1"):
+        out.append(finding("crash-dumps", UNKNOWN, "Whether kdump is loaded is reported in an unexpected form (%r)" % kexec.strip(), "", kact))
     elif kexec.strip() == "1":
         out.append(finding("crash-dumps", WARN, "A kernel crash-dump kernel (kdump) is loaded",
                            "A kernel crash writes all of memory, UPMS's caches and keys included, to the dump target.",
@@ -273,6 +315,8 @@ def check_ptrace(h):
         return [finding("memory-inspection", UNKNOWN, "The Yama ptrace setting could not be read",
                         "Without Yama, processes of your user can attach to your other dumpable processes.", "Check kernel.yama.ptrace_scope.")]
     v = v.strip()
+    if v not in ("0", "1", "2", "3"):
+        return [finding("memory-inspection", UNKNOWN, "The Yama ptrace setting is in an unexpected form (%r)" % v, "", "Check kernel.yama.ptrace_scope.")]
     if v == "0":
         return [finding("memory-inspection", WARN, "Any process of your user can attach to your other dumpable processes (kernel.yama.ptrace_scope = 0)",
                         "UPMS's own processes are non-dumpable and so not open to this (D4 §9.6), but the agent runtime holding what UPMS released usually is. Administrators can inspect any process regardless.",
@@ -291,33 +335,60 @@ def decode_mountinfo(s):
 
 
 def mount_of(h, path):
+    """(mount point, type) of the mount visible at `path`, or a reason string when it
+    cannot be established. The path is fully resolved; stacked mounts are resolved by
+    their mount and parent IDs, so a mount hidden under another is never chosen."""
+    try:
+        real = os.path.realpath(path, strict=True)
+    except OSError as ex:
+        return "its path could not be fully resolved (%s)" % type(ex).__name__
     txt = h.read("/proc/self/mountinfo")
     if txt in (ABSENT, UNREADABLE):
-        return None
-    real = os.path.realpath(path)
-    best = None
+        return "the mount table could not be read"
+    ents = []
     for l in txt.splitlines():
         if " - " not in l:
             continue
         left, right = l.split(" - ", 1)
         parts = left.split()
-        if len(parts) < 5 or not right.split():
-            continue
-        mnt = decode_mountinfo(parts[4])
-        fstype = right.split()[0]
-        if mnt == "/" or real == mnt or real.startswith(mnt.rstrip("/") + "/"):
-            if best is None or len(mnt) > len(best[0]):
-                best = (mnt, fstype)
-    return best
+        if len(parts) < 5 or not right.split() or not parts[0].isdigit() or not parts[1].isdigit():
+            return "the mount table is not in the expected form"
+        ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), right.split()[0]))
+    ids = {e[0] for e in ents}
+    roots = [e for e in ents if e[2] == "/" and e[1] not in ids]
+    if len(roots) != 1:
+        return "the root mount could not be identified"
+    def top(cur, mnt):
+        while True:
+            kids = [e for e in ents if e[1] == cur[0] and e[2] == mnt]
+            if not kids:
+                return cur
+            if len(kids) > 1:
+                return None
+            cur = kids[0]
+    cur = top(roots[0], "/")
+    comps = [c for c in real.split("/") if c]
+    for i in range(1, len(comps) + 1):
+        if cur is None:
+            break
+        prefix = "/" + "/".join(comps[:i])
+        kids = [e for e in ents if e[1] == cur[0] and e[2] == prefix]
+        if len(kids) > 1:
+            cur = None
+        elif kids:
+            cur = top(kids[0], prefix)
+    if cur is None:
+        return "the mounts at its path are ambiguous"
+    return (cur[2], cur[3])
 
 
 def check_data_dir(h, data_dir):
     if not data_dir:
-        return [finding("data-directory", UNKNOWN, "No data directory was given (--data-dir); its file system was not checked")]
+        return [finding("data-directory", UNKNOWN, "No data directory was given (--data-dir); its file system was not checked", "", "Run the check with --data-dir.")]
     out = []
     m = mount_of(h, data_dir)
-    if m is None:
-        out.append(finding("data-directory", UNKNOWN, "The file system of %s could not be established" % data_dir))
+    if isinstance(m, str):
+        out.append(finding("data-directory", UNKNOWN, "The file system of %s could not be established: %s" % (data_dir, m), "", "Check it with findmnt --target %s." % data_dir))
     else:
         mnt, fstype = m
         base = fstype.split(".")[0]
@@ -330,23 +401,33 @@ def check_data_dir(h, data_dir):
         elif fstype in LOCAL_FS:
             out.append(finding("data-directory", OK, "%s is on a local %s file system (%s)" % (data_dir, fstype, mnt)))
         else:
-            out.append(finding("data-directory", UNKNOWN, "%s is on a %s file system (%s), which this check does not recognize as local" % (data_dir, fstype, mnt)))
-    hits = set()
-    cur = os.path.realpath(data_dir)
-    while True:
+            out.append(finding("data-directory", UNKNOWN, "%s is on a %s file system (%s), which this check does not recognize as local" % (data_dir, fstype, mnt), "", "Confirm that %s is a local file system, or move the data directory to one." % fstype))
+    hits, unread = set(), []
+    try:
+        cur = os.path.realpath(data_dir, strict=True)
+        searched = True
+    except OSError:
+        cur, searched = None, False
+        out.append(finding("data-directory", UNKNOWN, "Whether %s is inside a cloud-synchronized folder could not be established: its path could not be resolved" % data_dir, "", "Check the path and its permissions."))
+    while cur is not None:
         if os.path.basename(cur) in SYNC_DIR_NAMES:
             hits.add(SYNC_DIR_NAMES[os.path.basename(cur)])
         for mk, svc in SYNC_MARKERS.items():
-            if h.entry(os.path.join(cur, mk), rooted=False) in ("dir", "file"):
+            e = h.entry(os.path.join(cur, mk), rooted=False)
+            if e in ("dir", "file"):
                 hits.add(svc)
+            elif e == UNREADABLE:
+                unread.append(os.path.join(cur, mk))
         parent = os.path.dirname(cur)
         if parent == cur:
             break
         cur = parent
+    if unread:
+        out.append(finding("data-directory", UNKNOWN, "Some places the cloud-synchronization search looks could not be examined (%s)" % ", ".join(unread[:5]), "", "Check those locations' permissions, or confirm yourself that no sync tool covers the data directory."))
     if hits:
         out.append(finding("data-directory", WARN, "%s is inside a cloud-synchronized folder (%s)" % (data_dir, ", ".join(sorted(hits))),
                            "Copies of UPMS's ciphertext, keyed index and their metadata go to the sync service and survive UPMS's deletion there.", "Move the UPMS data directory outside synchronized folders, or exclude it."))
-    else:
+    elif searched and not unread:
         out.append(finding("data-directory", INFO, "No cloud-synchronization folder was recognized around %s" % data_dir,
                            "This looks only for common folder names and marker files; a sync tool configured another way is not excluded.", ""))
     return out
@@ -354,7 +435,7 @@ def check_data_dir(h, data_dir):
 
 def check_disk(h, data_dir):
     if not data_dir:
-        return [finding("disk-encryption", UNKNOWN, "No data directory was given; its disk was not checked")]
+        return [finding("disk-encryption", UNKNOWN, "No data directory was given; its disk was not checked", "", "Run the check with --data-dir.")]
     key = key_of_path(h, data_dir)
     enc = encryption_of(h, key) if key else UNKNOWN
     if enc == ENCRYPTED:
@@ -362,7 +443,7 @@ def check_disk(h, data_dir):
     if enc == PLAIN:
         return [finding("disk-encryption", INFO, "The data directory's disk is not encrypted",
                         "Not required: UPMS encrypts what it stores itself (D-143). Swap, hibernation and other programs' files on this disk are not covered by that.", "")]
-    return [finding("disk-encryption", UNKNOWN, "Whether the data directory's disk is encrypted could not be established", "Not required (D-143); reported for information.", "")]
+    return [finding("disk-encryption", UNKNOWN, "Whether the data directory's disk is encrypted could not be established", "Not required (D-143); reported for information.", "Check it with lsblk -f if you want to know; nothing needs to change.")]
 
 
 def check_client_records(h, extra):
@@ -375,70 +456,159 @@ def check_client_records(h, extra):
                                "These records keep, unencrypted, whatever passes through that client, including anything UPMS releases to it; UPMS cannot encrypt, correct or delete them, and a deletion in UPMS does not reach them (core §14.1).",
                                "Limit their retention in %s's own settings, or keep them on encrypted storage." % name))
         elif st == UNREADABLE:
-            out.append(finding("external-clients", UNKNOWN, "Whether %s keeps session records in %s could not be established" % (name, path)))
+            out.append(finding("external-clients", UNKNOWN, "Whether %s keeps session records in %s could not be established" % (name, path), "", "Check that location's permissions, or look at it yourself."))
     if not out:
-        out.append(finding("external-clients", INFO, "No session records of the known agent runtimes were found",
-                           "This looks only in the known locations and those given with --client-records.", ""))
+        out.append(finding("external-clients", INFO, "No session records of the known agent runtimes were found (searched: %s)" % ", ".join(p for p, _ in paths),
+                           "This looks only in these locations; a runtime keeping records elsewhere is not excluded.", ""))
     return out
 
 
+BACKUP_LIMIT = "This looks for Timeshift, Déjà Dup and restic configuration only; other backups are not excluded."
+
+
 def check_external_backups(h):
-    hits = []
+    hits, unread = [], []
     for path, name, rooted in (("/etc/timeshift/timeshift.json", "Timeshift", True), (os.path.join(h.home, ".local/share/deja-dup"), "Déjà Dup", False), (os.path.join(h.home, ".config/restic"), "restic", False)):
-        if h.entry(path, rooted=rooted) in ("dir", "file"):
+        e = h.entry(path, rooted=rooted)
+        if e in ("dir", "file"):
             hits.append(name)
+        elif e == UNREADABLE:
+            unread.append(path)
+    out = []
+    if unread:
+        out.append(finding("external-backups", UNKNOWN, "Some backup configuration locations could not be examined (%s)" % ", ".join(unread), BACKUP_LIMIT, "Check those locations' permissions, or confirm yourself which backups cover the data directory."))
     if hits:
-        return [finding("external-backups", INFO, "Backup tools configured: %s" % ", ".join(hits),
-                        "If they include the UPMS data directory, they keep copies of its ciphertext that UPMS's deletion does not reach.", "Exclude the UPMS data directory from them.")]
-    return [finding("external-backups", INFO, "No known backup tool's configuration was found",
-                    "This looks for Timeshift, Déjà Dup and restic only; other backups are not excluded.", "")]
+        out.append(finding("external-backups", INFO, "Backup tools configured: %s" % ", ".join(hits),
+                           "If they include the UPMS data directory, they keep copies of its ciphertext that UPMS's deletion does not reach. " + BACKUP_LIMIT, "Exclude the UPMS data directory from them."))
+    elif not unread:
+        out.append(finding("external-backups", INFO, "No known backup tool's configuration was found", BACKUP_LIMIT, ""))
+    return out
+
+
+def read_table(h, path, width):
+    """Rows of a colon-separated account file, or None when it cannot be read or is malformed."""
+    txt = h.read(path)
+    if txt in (ABSENT, UNREADABLE):
+        return None
+    rows = [l.split(":") for l in txt.splitlines() if l.strip() and not l.startswith("#")]
+    return rows if rows and all(len(r) >= width for r in rows) else None
 
 
 def check_admins(h):
-    import grp, pwd  # Unix only; imported here so other systems still get a report
-    me = pwd.getpwuid(os.getuid()).pw_name
-    admins = set()
-    gids = {}
-    for g in ("sudo", "wheel", "admin"):
-        try:
-            gr = grp.getgrnam(g)
-            admins.update(gr.gr_mem); gids[gr.gr_gid] = g
-        except KeyError:
-            pass
-    for pw in pwd.getpwall():
-        if pw.pw_gid in gids:
-            admins.add(pw.pw_name)
+    """From the local account files only: no name-service lookup, which can stall in native code."""
+    pw, gr = read_table(h, "/etc/passwd", 7), read_table(h, "/etc/group", 4)
+    if pw is None or gr is None:
+        return [finding("administrators", UNKNOWN, "The local account files (/etc/passwd, /etc/group) could not be read or are not in the expected form", "", "Check who can act as root with getent group sudo and the sudoers rules.")]
+    uid = str(os.getuid())
+    me = next((r[0] for r in pw if r[2] == uid), None)
+    admins, gids = set(), set()
+    for r in gr:
+        if r[0] in ("sudo", "wheel", "admin"):
+            gids.add(r[2]); admins.update(x for x in r[3].split(",") if x)
+    admins.update(r[0] for r in pw if r[3] in gids)
     others = sorted(a for a in admins if a != me)
     return [finding("administrators", INFO, ("Other accounts in the sudo, wheel or admin group: %s" % ", ".join(others)) if others else "No other account is in the sudo, wheel or admin group",
-                    "root and any administrator can read any process's memory and UPMS's cached keys. This looks only at those groups; sudoers rules and other privileges are not examined.", "")]
+                    "root and any administrator can read any process's memory and UPMS's cached keys. This looks only at those groups in the local account files (named or primary members); accounts from a network directory, sudoers rules and other privileges are not examined.", "")]
+
+
+def jobs_for(h, data_dir, extra_clients):
+    return [("swap", lambda: check_swap(h)), ("hibernation", lambda: check_hibernation(h)), ("crash-dumps", lambda: check_core_dumps(h)),
+            ("memory-inspection", lambda: check_ptrace(h)), ("data-directory", lambda: check_data_dir(h, data_dir)),
+            ("disk-encryption", lambda: check_disk(h, data_dir)), ("external-clients", lambda: check_client_records(h, extra_clients)),
+            ("external-backups", lambda: check_external_backups(h)), ("administrators", lambda: check_admins(h))]
+
+
+def failed(name, why):
+    return [finding(name, UNKNOWN, "The %s check failed (%s)" % (name, why), "", "Run upms hostcheck again; if it persists, check this setting by hand.")]
+
+
+def check_process(jobs, wfd):
+    """In the check process: run every check in its own thread and write each result
+    as one JSON line the moment it is ready."""
+    lock = threading.Lock()
+    def emit(name, fs):
+        data = (json.dumps({"check": name, "findings": fs}) + "\n").encode()
+        with lock:
+            while data:
+                data = data[os.write(wfd, data):]
+    def work(name, fn):
+        try:
+            fs = fn()
+        except Exception as ex:  # one failing check never hides the others
+            fs = failed(name, type(ex).__name__)
+        emit(name, fs)
+    threads = []
+    for name, fn in jobs:
+        try:
+            t = threading.Thread(target=work, args=(name, fn), daemon=True); t.start(); threads.append(t)
+        except Exception as ex:
+            emit(name, failed(name, "could not start: %s" % type(ex).__name__))
+    for t in threads:
+        t.join()
 
 
 def run(h, data_dir=None, extra_clients=(), timeout=5.0):
     if h.system != "Linux":
-        return [finding(c, UNKNOWN, "Not checked: host checks are implemented for Linux only (this is %s)" % h.system) for c in CHECKS]
-    jobs = [("swap", lambda: check_swap(h)), ("hibernation", lambda: check_hibernation(h)), ("crash-dumps", lambda: check_core_dumps(h)),
-            ("memory-inspection", lambda: check_ptrace(h)), ("data-directory", lambda: check_data_dir(h, data_dir)),
-            ("disk-encryption", lambda: check_disk(h, data_dir)), ("external-clients", lambda: check_client_records(h, extra_clients)),
-            ("external-backups", lambda: check_external_backups(h)), ("administrators", lambda: check_admins(h))]
-    results = {}
-    def work(name, fn):
+        return [finding(c, UNKNOWN, "Not checked: host checks are implemented for Linux only (this is %s)" % h.system, "", "Check swap, hibernation, crash dumps, process inspection and the data directory's storage by hand.") for c in CHECKS]
+    deadline = time.monotonic() + timeout  # counted from before any check starts
+    jobs = jobs_for(h, data_dir, extra_clients)
+    try:
+        rfd, wfd = os.pipe()
+        pid = os.fork()
+    except OSError as ex:
+        return failed_all("the check process could not be started (%s)" % type(ex).__name__)
+    if pid == 0:  # the check process
         try:
-            results[name] = fn()
-        except Exception as ex:  # one failing check never hides the others
-            results[name] = [finding(name, UNKNOWN, "The %s check failed (%s)" % (name, type(ex).__name__))]
-    threads = []
-    for name, fn in jobs:
-        t = threading.Thread(target=work, args=(name, fn), daemon=True)
-        t.start(); threads.append((name, t))
+            os.close(rfd)
+            check_process(jobs, wfd)
+        finally:
+            os._exit(0)
+    os.close(wfd)
+    results, buf = {}, b""
+    try:
+        while len(results) < len(jobs):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            ready, _, _ = select.select([rfd], [], [], left)
+            if not ready:
+                break
+            chunk = os.read(rfd, 65536)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if m.get("check") in CHECKS and m["check"] not in results:
+                    results[m["check"]] = m["findings"]
+    finally:
+        os.close(rfd)
+        try:
+            os.kill(pid, signal.SIGKILL)   # results after the deadline are never read
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
     out = []
-    deadline = time.monotonic() + timeout  # the checks run together: the whole check ends by one deadline
-    for name, t in threads:
-        t.join(max(0.0, deadline - time.monotonic()))
-        if name in results:
-            out += results[name]
-        else:
-            out.append(finding(name, UNKNOWN, "The %s check did not finish within %g s" % (name, timeout), "A file system it reads may be stalled.", ""))
+    for name, _ in jobs:
+        out += results.get(name) or [finding(name, UNKNOWN, "The %s check did not finish within %g s" % (name, timeout), "A file system or service it reads may be stalled.", "Check the mounts and the setting by hand; run upms hostcheck again later.")]
     return out
+
+
+def failed_all(why):
+    return [f for c in CHECKS for f in failed(c, why)]
+
+
+def provenance():
+    try:
+        with open(os.path.abspath(__file__), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        digest = None
+    return {"checker_sha256": digest, "python": platform.python_version(), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
 
 
 def main(argv=None):
@@ -448,12 +618,12 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="print findings as JSON")
     ap.add_argument("--strict", action="store_true", help="exit 1 if any warning or unknown is found (for the owner's own scripts)")
     ap.add_argument("--timeout", type=float, default=5.0, help="seconds the checks, run together, may take")
-    ap.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    ap.add_argument("--root", default="/", help=argparse.SUPPRESS)  # tests: a fake /proc, /sys and /etc
     ap.add_argument("--system", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     fs = run(Host(a.root, system=a.system), a.data_dir, a.client_records, a.timeout)
     if a.json:
-        print(json.dumps({"findings": fs}, indent=1))
+        print(json.dumps({"run": provenance(), "findings": fs}, indent=1))
     else:
         order = {WARN: 0, UNKNOWN: 1, INFO: 2, OK: 3}
         for f in sorted(fs, key=lambda f: order[f["level"]]):

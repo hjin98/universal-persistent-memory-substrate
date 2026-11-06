@@ -2,7 +2,7 @@
 
 Run: python3 -m unittest -v test_upms_hostcheck   (from this directory)
 """
-import builtins, io, json, os, shutil, stat, subprocess, tempfile, threading, time, unittest
+import ast, builtins, io, json, os, shutil, signal, stat, subprocess, sys, tempfile, threading, time, unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
@@ -13,7 +13,8 @@ class FakeHost(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="hcroot")
         self.home = tempfile.mkdtemp(prefix="hchome")
-        self.h = hc.Host(self.root, home=self.home, system="Linux")
+        self.nodes = {}  # fake block-device nodes: path -> device number
+        self.h = hc.Host(self.root, home=self.home, system="Linux", devnodes=self.nodes)
 
     def tearDown(self):
         for d in (self.root, self.home):
@@ -29,8 +30,11 @@ class FakeHost(unittest.TestCase):
             f.write(text)
         return full
 
-    def blockdev(self, key, name=None, crypt=False, slaves=(), dm=False):
+    def blockdev(self, key, name=None, crypt=False, slaves=(), dm=False, node=None):
         self.put("/sys/dev/block/%s/dev" % key, key)
+        if name:
+            self.put("/sys/dev/block/%s/uevent" % key, "MAJOR=%s\nMINOR=%s\nDEVNAME=%s\n" % (tuple(key.split(":")) + (name,)))
+            self.nodes[node or "/dev/%s" % name] = key
         if crypt:
             self.put("/sys/dev/block/%s/dm/uuid" % key, "CRYPT-LUKS2-0123-x")
         elif dm:
@@ -51,6 +55,13 @@ class FakeHost(unittest.TestCase):
 
     def lv(self, fs, check):
         return [f["level"] for f in fs if f["check"] == check]
+
+    def denied(self, path):
+        if os.geteuid() == 0:
+            self.skipTest("root can read anything")
+        os.chmod(os.path.join(self.root, path.lstrip("/")), 0)
+
+    SWAPS = "Filename Type Size Used Priority\n"
 
 
 class TestEncryptionOf(FakeHost):
@@ -94,6 +105,18 @@ class TestEncryptionOf(FakeHost):
         self.assertEqual(hc.encryption_of(self.h, "253:5"), hc.UNKNOWN)
 
 
+class TestDeviceNodes(unittest.TestCase):
+    def test_real_nodes(self):
+        h = hc.Host("/")
+        self.assertIsNone(h.devnum("/dev/null"))          # a character device is not a block device
+        self.assertIsNone(h.devnum(hc.__file__))          # nor is a regular file
+        self.assertEqual(h.devnum("/dev/no-such-node"), hc.ABSENT)
+        blk = [os.path.join("/dev", n) for n in os.listdir("/dev") if stat.S_ISBLK(os.stat(os.path.join("/dev", n)).st_mode)] if os.path.isdir("/dev") else []
+        if blk:
+            st = os.stat(blk[0])
+            self.assertEqual(h.devnum(blk[0]), "%d:%d" % (os.major(st.st_rdev), os.minor(st.st_rdev)))
+
+
 class TestSwap(FakeHost):
     def test_no_swap(self):
         self.put("/proc/swaps", "Filename Type Size Used Priority\n")
@@ -114,25 +137,72 @@ class TestSwap(FakeHost):
         self.put("/proc/swaps", "Filename Type Size Used Priority\n/dev/sdb2 partition 1024 0 -2\n")
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.WARN])
 
+    def zram(self, backing=None):
+        self.blockdev("252:0", "zram0")
+        if backing is not None:
+            self.put("/sys/dev/block/252:0/backing_dev", backing)
+        self.put("/proc/swaps", self.SWAPS + "/dev/zram0 partition 1024 0 100\n")
+
     def test_zram_without_backing_ok(self):
-        self.put("/proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 1024 0 100\n")
-        self.put("/sys/block/zram0/backing_dev", "none\n")
+        self.zram("none\n")
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
 
     def test_zram_unencrypted_backing_warns(self):
-        self.put("/proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 1024 0 100\n")
-        self.put("/sys/block/zram0/backing_dev", "/dev/sdc1\n")
-        self.blockdev("8:33", "sdc1")
+        self.zram("/dev/sdc1\n"); self.blockdev("8:33", "sdc1")
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.WARN])
 
     def test_zram_encrypted_backing_ok(self):
-        self.put("/proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 1024 0 100\n")
-        self.put("/sys/block/zram0/backing_dev", "/dev/dm-7\n")
-        self.blockdev("253:7", "dm-7", crypt=True)
+        self.zram("/dev/dm-7\n"); self.blockdev("253:7", "dm-7", crypt=True)
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
 
-    def test_zram_backing_unknown(self):
-        self.put("/proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 1024 0 100\n")
+    def test_zram_backing_absent_unknown(self):
+        self.zram()
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
+
+    def test_zram_backing_denied_unknown(self):
+        self.zram("none\n"); self.denied("/sys/dev/block/252:0/backing_dev")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
+
+    def test_zram_backing_empty_or_odd_unknown(self):
+        for v in ("", "\n", "garbage\n"):
+            self.zram(v)
+            self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN], repr(v))
+
+    def test_file_named_like_zram_is_a_file(self):
+        # R18-01: a swap file called zram0 is judged by the file system holding it
+        self.blockdev("252:0", "zram0"); self.put("/sys/dev/block/252:0/backing_dev", "none\n")
+        full = self.put("/var/swap/zram0")
+        st = os.stat(full); self.blockdev("%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev)))
+        self.put("/proc/swaps", self.SWAPS + "/var/swap/zram0 file 1024 0 -2\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.WARN])
+
+    def test_device_alias_by_number(self):
+        # an alias node is resolved by its device number, not its name
+        self.blockdev("253:0", "dm-0", crypt=True); self.nodes["/dev/mapper/cryptswap"] = "253:0"
+        self.put("/proc/swaps", self.SWAPS + "/dev/mapper/cryptswap partition 1024 0 -2\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
+
+    def test_zram_identified_by_number_not_name(self):
+        # a node named zram5 that is really sda2 is a partition; an alias of zram0 is zram
+        self.blockdev("8:2", "sda2"); self.nodes["/dev/zram5"] = "8:2"
+        self.put("/proc/swaps", self.SWAPS + "/dev/zram5 partition 1024 0 -2\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.WARN])
+        self.blockdev("252:0", "zram0"); self.put("/sys/dev/block/252:0/backing_dev", "none\n"); self.nodes["/dev/swapz"] = "252:0"
+        self.put("/proc/swaps", self.SWAPS + "/dev/swapz partition 1024 0 100\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
+
+    def test_partition_node_unidentified_unknown(self):
+        self.put("/sys/class/block/sdb2/dev", "8:18")  # a name alone is not identity
+        self.put("/proc/swaps", self.SWAPS + "/dev/sdb2 partition 1024 0 -2\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
+
+    def test_malformed_swaps_unknown(self):
+        for t in ("", "\n", "garbage line\n", self.SWAPS + "/swapfile file\n", self.SWAPS + "/x weird 1 0 0\n"):
+            self.put("/proc/swaps", t)
+            self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN], repr(t))
+
+    def test_swaps_denied_unknown(self):
+        self.put("/proc/swaps", self.SWAPS); self.denied("/proc/swaps")
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
 
     def test_unreadable_is_unknown(self):
@@ -144,8 +214,26 @@ class TestHibernation(FakeHost):
         self.put("/sys/power/state", "freeze mem disk\n")
         self.put("/proc/cmdline", "BOOT_IMAGE=/vmlinuz ro quiet\n")
 
-    def test_state_unreadable_unknown(self):
+    def test_state_absent_unknown(self):
         self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.UNKNOWN])
+
+    def test_state_denied_unknown(self):
+        self.put("/sys/power/state", "freeze mem\n"); self.denied("/sys/power/state")
+        self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.UNKNOWN])
+
+    def test_state_empty_or_odd_unknown(self):
+        for v in ("", "\n", "mem banana\n"):
+            self.put("/sys/power/state", v)
+            self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.UNKNOWN], repr(v))
+
+    def test_resume_malformed_unknown(self):
+        self.offer(); self.put("/sys/power/resume", "\n")
+        self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.UNKNOWN])
+
+    def test_resume_by_path_alias(self):
+        self.offer(); self.put("/sys/power/resume", "0:0\n"); self.put("/proc/cmdline", "ro resume=/dev/mapper/swap\n")
+        self.blockdev("8:2", "sda2"); self.nodes["/dev/mapper/swap"] = "8:2"
+        self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.WARN])
 
     def test_no_disk_ok(self):
         self.put("/sys/power/state", "freeze mem\n")
@@ -211,13 +299,93 @@ class TestCrashAndMemory(FakeHost):
         self.put("/proc/sys/kernel/yama/ptrace_scope", "1\n")
         self.assertEqual(self.lv(hc.check_ptrace(self.h), "memory-inspection"), [hc.OK])
 
+    def test_malformed_values_unknown(self):
+        self.put("/proc/sys/kernel/core_pattern", "\n"); self.put("/sys/kernel/kexec_crash_loaded", "\n")
+        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.UNKNOWN, hc.UNKNOWN])
+        for v in ("", "yes\n"):
+            self.put("/proc/sys/kernel/yama/ptrace_scope", v)
+            self.assertEqual(self.lv(hc.check_ptrace(self.h), "memory-inspection"), [hc.UNKNOWN], repr(v))
+
     def test_ptrace_missing_unknown(self):
         self.assertEqual(self.lv(hc.check_ptrace(self.h), "memory-inspection"), [hc.UNKNOWN])
 
 
 class TestDataDirectory(FakeHost):
     def mounts(self, *rows):
-        self.put("/proc/self/mountinfo", "".join("%d 0 0:%d / %s rw - %s src rw\n" % (i + 1, i + 1, m, t) for i, (m, t) in enumerate(rows)))
+        # the first row is the root mount (ID 1); the others are mounted on it unless given a parent
+        lines = []
+        for i, r in enumerate(rows):
+            m, t = r[0], r[1]
+            parent = r[2] if len(r) > 2 else (0 if i == 0 else 1)
+            mid = r[3] if len(r) > 3 else i + 1
+            lines.append("%d %d 0:%d / %s rw - %s src rw\n" % (mid, parent, i + 1, m, t))
+        self.put("/proc/self/mountinfo", "".join(lines))
+
+    def test_stacked_mount_visible_one(self):
+        # R18-02: NFS stacked over a local mount at the same point hides it
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            r = os.path.realpath(d)
+            self.mounts(("/", "ext4"), (r, "ext4", 1, 100), (r, "nfs4", 100, 101))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+            self.mounts(("/", "ext4"), (r, "nfs4", 1, 101), (r, "ext4", 101, 100))  # order in the table does not matter
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+        finally:
+            shutil.rmtree(d)
+
+    def test_ancestor_overmount_hides_descendant(self):
+        base = tempfile.mkdtemp(prefix="hcdata"); d = os.path.join(base, "upms"); os.makedirs(d)
+        try:
+            rb = os.path.realpath(base)
+            self.mounts(("/", "ext4"), (os.path.join(rb, "upms"), "ext4", 1, 100), (rb, "nfs4", 1, 101))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+        finally:
+            shutil.rmtree(base)
+
+    def test_ambiguous_or_malformed_table_unknown(self):
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            r = os.path.realpath(d)
+            self.mounts(("/", "ext4"), (r, "ext4", 1, 100), (r, "nfs4", 1, 101))  # two mounts on one parent at one point
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+            self.put("/proc/self/mountinfo", "x y z\n1 0 0:1 / / rw - ext4 src rw\nbad - line\n")
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+        finally:
+            shutil.rmtree(d)
+
+    def test_ambiguous_stack_unknown(self):
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            r = os.path.realpath(d)
+            self.mounts(("/", "ext4"), (r, "ext4", 1, 100), (r, "nfs4", 100, 101), (r, "ext4", 100, 102))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+        finally:
+            shutil.rmtree(d)
+
+    def test_inaccessible_link_unknown(self):
+        # R18-02: a path that cannot be fully resolved never falls back to a local ancestor
+        if os.geteuid() == 0:
+            self.skipTest("root can read anything")
+        base = tempfile.mkdtemp(prefix="hcdata"); locked = os.path.join(base, "locked"); os.makedirs(locked)
+        os.symlink("/nonexistent-network-share", os.path.join(locked, "data"))
+        os.chmod(locked, 0)
+        try:
+            self.mounts(("/", "ext4"))
+            fs = hc.check_data_dir(self.h, os.path.join(locked, "data"))
+            self.assertEqual(self.lv(fs, "data-directory"), [hc.UNKNOWN, hc.UNKNOWN])
+        finally:
+            os.chmod(locked, 0o700); shutil.rmtree(base)
+
+    def test_unreadable_marker_location_unknown(self):
+        d = os.path.join(self.home, "work", "upms"); os.makedirs(d)
+        self.mounts(("/", "ext4"))
+        real = self.h.entry
+        def entry(path, rooted=True):
+            return hc.UNREADABLE if path.endswith(".stfolder") and "work" in path else real(path, rooted)
+        with mock.patch.object(self.h, "entry", side_effect=entry):
+            fs = hc.check_data_dir(self.h, d)
+        self.assertIn(hc.UNKNOWN, self.lv(fs, "data-directory"))
+        self.assertFalse(any(f["level"] == hc.INFO and "recognized" in f["summary"] for f in fs))
 
     def test_local_ok(self):
         d = tempfile.mkdtemp(prefix="hcdata")
@@ -289,6 +457,13 @@ class TestDisk(FakeHost):
         with mock.patch.object(hc, "key_of_path", return_value=key):
             self.assertEqual(self.lv(hc.check_disk(self.h, d), "disk-encryption"), [hc.INFO])
 
+    def test_unencrypted_is_info(self):
+        self.blockdev("8:2", "sda2")
+        with mock.patch.object(hc, "key_of_path", return_value="8:2"):
+            fs = hc.check_disk(self.h, "/x")
+        self.assertEqual(self.lv(fs, "disk-encryption"), [hc.INFO])
+        self.assertIn("not encrypted", fs[0]["summary"])
+
     def test_unknown_device(self):
         with mock.patch.object(hc, "key_of_path", return_value=None):
             self.assertEqual(self.lv(hc.check_disk(self.h, "/x"), "disk-encryption"), [hc.UNKNOWN])
@@ -311,19 +486,45 @@ class TestClients(FakeHost):
         os.chmod(os.path.join(self.home, ".codex"), 0)
         self.assertIn(hc.UNKNOWN, self.lv(hc.check_client_records(self.h, []), "external-clients"))
 
-    def test_none_info(self):
-        self.assertEqual(self.lv(hc.check_client_records(self.h, []), "external-clients"), [hc.INFO])
+    def test_none_info_lists_locations(self):
+        extra = os.path.join(self.home, "no-such-records")
+        fs = hc.check_client_records(self.h, [extra])
+        self.assertEqual(self.lv(fs, "external-clients"), [hc.INFO])
+        self.assertIn(extra, fs[0]["summary"]); self.assertIn(os.path.join(self.home, ".codex/sessions"), fs[0]["summary"])
 
 
 class TestAdminsAndBackups(FakeHost):
-    def test_admins_info(self):
-        self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.INFO])
+    def accounts(self, extra_pw="", group="sudo:x:27:alice\n"):
+        self.put("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nme:x:%d:1000::/home/me:/bin/sh\n%s" % (os.getuid(), extra_pw))
+        self.put("/etc/group", group)
+
+    def test_admins_named_and_primary(self):
+        self.accounts("bob:x:1001:27::/home/bob:/bin/sh\n")
+        fs = hc.check_admins(self.h)
+        self.assertEqual(self.lv(fs, "administrators"), [hc.INFO])
+        self.assertIn("alice", fs[0]["summary"]); self.assertIn("bob", fs[0]["summary"])  # bob only by primary group
+
+    def test_admins_self_excluded(self):
+        self.accounts(group="sudo:x:27:me\n")
+        self.assertIn("No other account", hc.check_admins(self.h)[0]["summary"])
+
+    def test_admins_unreadable_unknown(self):
+        self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.UNKNOWN])
+        self.accounts(); self.put("/etc/group", "malformed\n")
+        self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.UNKNOWN])
 
     def test_backups(self):
-        self.assertEqual(self.lv(hc.check_external_backups(self.h), "external-backups"), [hc.INFO])
+        fs = hc.check_external_backups(self.h)
+        self.assertEqual(self.lv(fs, "external-backups"), [hc.INFO]); self.assertIn("not excluded", fs[0]["detail"])
         self.put("/etc/timeshift/timeshift.json", "{}")
         fs = hc.check_external_backups(self.h)
-        self.assertIn("Timeshift", fs[0]["summary"])
+        self.assertIn("Timeshift", fs[0]["summary"]); self.assertIn("not excluded", fs[0]["detail"])  # R18-07
+
+    def test_backup_location_unreadable_unknown(self):
+        real = self.h.entry
+        with mock.patch.object(self.h, "entry", side_effect=lambda p, rooted=True: hc.UNREADABLE if "restic" in p else real(p, rooted)):
+            fs = hc.check_external_backups(self.h)
+        self.assertEqual(self.lv(fs, "external-backups"), [hc.UNKNOWN])
 
 
 class TestRun(FakeHost):
@@ -345,8 +546,51 @@ class TestRun(FakeHost):
         fs = hc.run(self.h, None, (), timeout=0.5)
         self.assertEqual(self.lv(fs, "swap"), [hc.UNKNOWN])
         self.assertTrue(any("did not finish" in f["summary"] for f in fs if f["check"] == "swap"))
-        # unblock the waiting thread so the test process can exit
-        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK); os.close(fd)
+
+    def test_whole_check_process_stalled(self):
+        # R18-03: a stall that stops the check process entirely (as native code holding the
+        # interpreter would) still ends at the deadline, and results already sent are kept
+        def stop(*a, **k):
+            time.sleep(0.3); os.kill(os.getpid(), signal.SIGSTOP)
+        with mock.patch.object(hc, "check_ptrace", side_effect=stop):
+            t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=1.0); elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(self.lv(fs, "memory-inspection"), [hc.UNKNOWN])
+        self.assertFalse(any("did not finish" in f["summary"] for f in fs if f["check"] == "swap"))
+
+    def test_late_result_rejected(self):
+        late = lambda *a, **k: (time.sleep(0.8), [hc.finding("memory-inspection", hc.OK, "late")])[1]
+        with mock.patch.object(hc, "check_ptrace", side_effect=late):
+            fs = hc.run(self.h, None, (), timeout=0.4)
+        self.assertEqual(self.lv(fs, "memory-inspection"), [hc.UNKNOWN])
+
+    def test_first_result_kept_and_garbage_ignored(self):
+        def proc(jobs, wfd):
+            for line in (b"not json\n", json.dumps({"check": "swap", "findings": [hc.finding("swap", hc.INFO, "first")]}).encode() + b"\n",
+                         json.dumps({"check": "swap", "findings": [hc.finding("swap", hc.OK, "second")]}).encode() + b"\n"):
+                os.write(wfd, line)
+        with mock.patch.object(hc, "check_process", side_effect=proc):
+            fs = hc.run(self.h, None, (), timeout=0.5)
+        self.assertEqual([f["summary"] for f in fs if f["check"] == "swap"], ["first"])
+        self.assertEqual(self.lv(fs, "hibernation"), [hc.UNKNOWN])
+
+    def test_checks_run_in_a_separate_process(self):
+        me = os.getpid()
+        with mock.patch.object(hc, "check_ptrace", side_effect=lambda *a: [hc.finding("memory-inspection", hc.INFO, "pid %d" % os.getpid())]):
+            fs = hc.run(self.h, None, (), timeout=2)
+        pid = int([f for f in fs if f["check"] == "memory-inspection"][0]["summary"].split()[1])
+        self.assertNotEqual(pid, me)
+
+    def test_fork_failure_all_unknown(self):
+        with mock.patch.object(os, "fork", side_effect=OSError("no")):
+            fs = hc.run(self.h, None, (), timeout=1)
+        self.assertEqual(set(f["check"] for f in fs), set(hc.CHECKS)); self.assertTrue(all(f["level"] == hc.UNKNOWN for f in fs))
+
+    def test_every_warning_and_unknown_has_an_action(self):
+        with self.assertRaises(ValueError):
+            hc.finding("swap", hc.UNKNOWN, "no action")
+        for fs in (hc.run(self.h, None, (), timeout=2), hc.run(hc.Host(self.root, system="Darwin"))):
+            self.assertTrue(all(f["action"] for f in fs if f["level"] in (hc.WARN, hc.UNKNOWN)))
 
     def test_one_deadline_for_all_checks(self):
         gate = threading.Event()
@@ -381,6 +625,36 @@ class TestReadOnly(FakeHost):
             fs = hc.run(self.h, self.home, (), timeout=2)
         self.assertTrue(fs)
         self.assertFalse(any("failed" in f["summary"] for f in fs), [f for f in fs if "failed" in f["summary"]])
+
+
+class TestEntryPoint(FakeHost):
+    def test_bytecode_suppressed_first(self):
+        # R18-05: no bytecode cache is written for anything imported after this statement
+        with open(hc.__file__) as f:
+            tree = ast.parse(f.read())
+        body = [n for n in tree.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]
+        self.assertIsInstance(body[0], ast.Import); self.assertEqual(body[0].names[0].name, "sys")
+        self.assertEqual(ast.unparse(body[1]), "sys.dont_write_bytecode = True")
+
+    def test_entry_point_writes_nothing(self):
+        d = tempfile.mkdtemp(prefix="hcexe")
+        try:
+            shutil.copy(hc.__file__, d)
+            self.swapfile_on()
+            def tree():
+                return sorted((dp, tuple(sorted(fn)), os.stat(dp).st_mtime_ns) for x in (d, self.root, self.home) for dp, _, fn in os.walk(x))
+            before = tree()
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+            env["HOME"] = self.home
+            r = subprocess.run([sys.executable, os.path.join(d, "upms_hostcheck.py"), "--root", self.root, "--system", "Linux", "--json"], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            with open(hc.__file__, "rb") as f:
+                digest = __import__("hashlib").sha256(f.read()).hexdigest()
+            self.assertEqual(out["run"]["checker_sha256"], digest)
+            self.assertEqual(tree(), before)
+        finally:
+            shutil.rmtree(d)
 
 
 class TestCommandLine(FakeHost):
