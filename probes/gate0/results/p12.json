@@ -1,0 +1,31 @@
+{
+ "threads": 4,
+ "hmac_tokens_per_s": 728620,
+ "aes_gcm_decrypt_GiB_per_s_single_thread": {
+  "1_MiB": 4.36,
+  "16_MiB": 3.95,
+  "128_MiB": 1.28
+ },
+ "flat_scan_k50": {
+  "100000_float32": {
+   "bytes": 153600000,
+   "scan_ms": 5.9,
+   "decrypt_and_scan_ms": 127.9
+  },
+  "100000_int8": {
+   "bytes": 38400000,
+   "scan_ms": 34.5,
+   "decrypt_and_scan_ms": 63.3
+  },
+  "1000000_float32": {
+   "bytes": 1536000000,
+   "scan_ms": 41.4,
+   "decrypt_and_scan_ms": 1175.4
+  },
+  "1000000_int8": {
+   "bytes": 384000000,
+   "scan_ms": 344.9,
+   "decrypt_and_scan_ms": 627.2
+  }
+ }
+}
