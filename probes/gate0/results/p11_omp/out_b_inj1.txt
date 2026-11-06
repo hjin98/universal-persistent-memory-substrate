@@ -1,0 +1,3 @@
+**UPMS-MARKER-7Q4K**
+
+Supplied as `[UPMS memory note, synthetic]` in the user turn; both probe calls returned `probe ok` and added nothing.

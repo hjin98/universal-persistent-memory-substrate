@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Gate 0 probe P-11: OMP assembled mode, two synthetic runs (without and with injection).
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+ext=<repo>/probes/gate0/p11_omp_assembled.ts
+model=${P11_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1017}
+cd "$here/work"
+Q=${P11_Q:-'This is a test. Call the tool probe_read twice, one call after the other, then answer: what is the project code word, if you were told one? If you were not told one, answer "none". Do not run any other tool.'}
+for inj in ${P11_RUNS:-0 1}; do
+  rm -f "$here/log_${P11_TAG:-}inj$inj.jsonl"
+  P11_LOG="$here/log_${P11_TAG:-}inj$inj.jsonl" P11_INJECT=$inj timeout 300 omp -p --no-session --no-extensions --no-skills --no-rules --no-lsp --tools=probe_read -e "$ext" --model="$model" --cwd="$here/work" "$Q" > "$here/out_${P11_TAG:-}inj$inj.txt" 2> "$here/err_${P11_TAG:-}inj$inj.txt"
+  echo "inject=$inj rc=$? lines=$(wc -l < "$here/log_${P11_TAG:-}inj$inj.jsonl" 2>/dev/null)"
+done
