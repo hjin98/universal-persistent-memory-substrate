@@ -36,4 +36,4 @@ The owner asked the author to work autonomously and leave the questions that nee
 
 ## 5. Not owner questions
 
-The remaining NO-PASS findings on the evidence specification are author-repairable and are being worked on; they need no owner decision (latest review §6–§7).
+No author-repairable finding remains open. After sixteen Codex rounds (`UPMS_Gate0_Specification_1_6_Independent_Review.md`), the D4 specification 0.9 and the evidence specification 1.6 both have a technical PASS conditional only on question 1 (D-123); the profile 0.7 is NO-PASS until questions 3 to 8 are answered and the probes have run. Gate 0 is not passed, and no case or probe has run.
