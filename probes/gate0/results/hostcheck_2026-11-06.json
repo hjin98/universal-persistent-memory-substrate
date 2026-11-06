@@ -1,0 +1,102 @@
+{
+ "findings": [
+  {
+   "check": "swap",
+   "level": "WARN",
+   "summary": "Swap /swapfile (file) is not (entirely) encrypted",
+   "detail": "Memory pages of any process, the agent runtime's copies of retrieved memory among them, can be written to it in plaintext and stay on disk after use.",
+   "action": "Turn it off (for a swap file: sudo swapoff /swapfile, then remove its line in /etc/fstab), or move it to encrypted storage."
+  },
+  {
+   "check": "hibernation",
+   "level": "INFO",
+   "summary": "Hibernation is offered, but no resume destination is configured in the kernel",
+   "detail": "User-space tools (for example systemd's hibernation support) can still choose a destination at hibernation time; this check does not see that.",
+   "action": "If you never hibernate, disable it; otherwise make sure its destination is encrypted."
+  },
+  {
+   "check": "crash-dumps",
+   "level": "INFO",
+   "summary": "Crash dumps of user processes go to apport, stored in /var/crash",
+   "detail": "UPMS's own processes are not dumped (D4 \u00a79.6); other processes holding memory UPMS released, such as the agent runtime, can be.",
+   "action": "Disable crash-dump storage for user processes if that matters to you."
+  },
+  {
+   "check": "crash-dumps",
+   "level": "OK",
+   "summary": "No kernel crash-dump kernel is loaded",
+   "detail": "",
+   "action": ""
+  },
+  {
+   "check": "memory-inspection",
+   "level": "OK",
+   "summary": "Attaching to other processes is restricted (kernel.yama.ptrace_scope = 1); administrators can still inspect any process",
+   "detail": "",
+   "action": ""
+  },
+  {
+   "check": "data-directory",
+   "level": "OK",
+   "summary": "~/agent-skills/universal-persistent-memory-substrate is on a local ext4 file system (~/agent-skills/universal-persistent-memory-substrate)",
+   "detail": "",
+   "action": ""
+  },
+  {
+   "check": "data-directory",
+   "level": "INFO",
+   "summary": "No cloud-synchronization folder was recognized around ~/agent-skills/universal-persistent-memory-substrate",
+   "detail": "This looks only for common folder names and marker files; a sync tool configured another way is not excluded.",
+   "action": ""
+  },
+  {
+   "check": "disk-encryption",
+   "level": "INFO",
+   "summary": "The data directory's disk is not encrypted",
+   "detail": "Not required: UPMS encrypts what it stores itself (D-143). Swap, hibernation and other programs' files on this disk are not covered by that.",
+   "action": ""
+  },
+  {
+   "check": "external-clients",
+   "level": "WARN",
+   "summary": "Codex keeps session records in ~/.codex/sessions",
+   "detail": "These records keep, unencrypted, whatever passes through that client, including anything UPMS releases to it; UPMS cannot encrypt, correct or delete them, and a deletion in UPMS does not reach them (core \u00a714.1).",
+   "action": "Limit their retention in Codex's own settings, or keep them on encrypted storage."
+  },
+  {
+   "check": "external-clients",
+   "level": "WARN",
+   "summary": "Codex keeps session records in ~/.codex/archived_sessions",
+   "detail": "These records keep, unencrypted, whatever passes through that client, including anything UPMS releases to it; UPMS cannot encrypt, correct or delete them, and a deletion in UPMS does not reach them (core \u00a714.1).",
+   "action": "Limit their retention in Codex's own settings, or keep them on encrypted storage."
+  },
+  {
+   "check": "external-clients",
+   "level": "WARN",
+   "summary": "OMP keeps session records in ~/.omp/agent/sessions",
+   "detail": "These records keep, unencrypted, whatever passes through that client, including anything UPMS releases to it; UPMS cannot encrypt, correct or delete them, and a deletion in UPMS does not reach them (core \u00a714.1).",
+   "action": "Limit their retention in OMP's own settings, or keep them on encrypted storage."
+  },
+  {
+   "check": "external-clients",
+   "level": "WARN",
+   "summary": "Claude Code keeps session records in ~/.claude/projects",
+   "detail": "These records keep, unencrypted, whatever passes through that client, including anything UPMS releases to it; UPMS cannot encrypt, correct or delete them, and a deletion in UPMS does not reach them (core \u00a714.1).",
+   "action": "Limit their retention in Claude Code's own settings, or keep them on encrypted storage."
+  },
+  {
+   "check": "external-backups",
+   "level": "INFO",
+   "summary": "No known backup tool's configuration was found",
+   "detail": "This looks for Timeshift, D\u00e9j\u00e0 Dup and restic only; other backups are not excluded.",
+   "action": ""
+  },
+  {
+   "check": "administrators",
+   "level": "INFO",
+   "summary": "No other account is in the sudo, wheel or admin group",
+   "detail": "root and any administrator can read any process's memory and UPMS's cached keys. This looks only at those groups; sudoers rules and other privileges are not examined.",
+   "action": ""
+  }
+ ]
+}
