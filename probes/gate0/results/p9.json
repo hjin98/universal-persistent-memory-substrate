@@ -1,0 +1,13 @@
+{
+ "spans": 1000000,
+ "build_s": 128.4,
+ "postings_rows": 11494211,
+ "segment_bytes": 1917018112,
+ "rewrite_s": 21.2,
+ "rewrite_bytes_per_s": 90435556,
+ "rewrite_spans_per_s": 47175,
+ "target_postings_left": 0,
+ "ingested_during_rewrite": 24,
+ "ingest_latency_ms_max": 379.58,
+ "spans_rewritable_in_2h_at_this_rate": 339660850
+}

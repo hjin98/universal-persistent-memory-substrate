@@ -1,0 +1,18 @@
+# Gate 0 feasibility probes
+
+Scripts and retained outputs for the probes of the pilot profile (`workplans/active/UPMS_Pilot_Profile_Binding_Candidate_0_8.md` §6). The results and their reading are in `workplans/active/UPMS_Gate0_Probe_Results_2026-11-06.md`; this directory is evidence, not authority. Every probe uses synthetic data only.
+
+| Script | Probe | Output in `results/` |
+| --- | --- | --- |
+| `p1_storage.py` | P-1 storage durability under process kill | `p1.json` |
+| `p4_probe_mcp_server.py` | P-4 and P-6: what Codex sends an MCP server | `p4_mcp_observations.json` (summary of the server's logs) |
+| `p5_session_structure.py` | P-5: structure, never content, of Codex's session records | `p5_structure.json` |
+| `p6_byte_bound.py` | P-6 sanity check of the byte bound on two public tokenizers | `p6_byte_bound.json` |
+| `p7_processors.py` | P-7 local processors | `p7_threads1.json`, `p7_threads4.json`, `p7_threads8.json` |
+| `p9_purge_proxy.py` | P-9 single-segment purge, on a proxy segment | `p9.json` |
+
+**Environment.** A conda-forge environment (`conda-explicit.txt`; create it with `conda create -p ENV --file conda-explicit.txt`) plus the pip packages of `pip-freeze.txt`, and `intfloat/multilingual-e5-small` at revision `614241f622f53c4eeff9890bdc4f31cfecc418b3` (`onnx/model.onnx`, `onnx/tokenizer.json`). Run every Python script with `python -I`, and with `ORT_DISABLE_TELEMETRY=1` set: ONNX Runtime otherwise connects to Microsoft's telemetry endpoint.
+
+**Socket paths.** `p1_storage.py` and `p9_purge_proxy.py` take a socket directory, which must be short: a Unix-domain socket path is limited to 107 bytes.
+
+**P-4.** The probe server is registered for one run only with `codex exec -c mcp_servers.probe.command=… -c mcp_servers.probe.args=[…]`; no Codex configuration file is changed.

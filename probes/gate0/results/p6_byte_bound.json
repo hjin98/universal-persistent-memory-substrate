@@ -1,0 +1,83 @@
+{
+ "rows": {
+  "en": {
+   "bytes": 55,
+   "o200k_tokens": 10,
+   "xlmr_tokens": 11,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "zh": {
+   "bytes": 90,
+   "o200k_tokens": 25,
+   "xlmr_tokens": 22,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "mix": {
+   "bytes": 70,
+   "o200k_tokens": 17,
+   "xlmr_tokens": 21,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "code": {
+   "bytes": 64,
+   "o200k_tokens": 14,
+   "xlmr_tokens": 25,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "schema": {
+   "bytes": 99,
+   "o200k_tokens": 31,
+   "xlmr_tokens": 47,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "emoji": {
+   "bytes": 16,
+   "o200k_tokens": 5,
+   "xlmr_tokens": 5,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "single_a": {
+   "bytes": 1,
+   "o200k_tokens": 1,
+   "xlmr_tokens": 1,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "single_zh": {
+   "bytes": 3,
+   "o200k_tokens": 1,
+   "xlmr_tokens": 2,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "space": {
+   "bytes": 1,
+   "o200k_tokens": 1,
+   "xlmr_tokens": 1,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "newlines": {
+   "bytes": 3,
+   "o200k_tokens": 1,
+   "xlmr_tokens": 1,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  },
+  "digits": {
+   "bytes": 10,
+   "o200k_tokens": 4,
+   "xlmr_tokens": 4,
+   "o200k_le_bytes": true,
+   "xlmr_le_bytes": true
+  }
+ },
+ "o200k_bound_holds_all": true,
+ "xlmr_bound_holds_all": true
+}

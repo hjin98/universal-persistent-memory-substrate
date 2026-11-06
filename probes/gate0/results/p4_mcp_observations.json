@@ -1,0 +1,465 @@
+{
+ "A_start": {
+  "messages": [
+   {
+    "method": "initialize",
+    "param_keys": [
+     "capabilities",
+     "clientInfo",
+     "protocolVersion"
+    ],
+    "initialize": {
+     "capabilities": {
+      "elicitation": {
+       "form": {},
+       "url": {}
+      },
+      "experimental": {
+       "codex/auth-change": {}
+      }
+     },
+     "clientInfo": {
+      "name": "codex-mcp-client",
+      "title": "Codex",
+      "version": "0.166.0"
+     },
+     "protocolVersion": "2025-06-18"
+    },
+    "t": 1793990514.246
+   },
+   {
+    "method": "notifications/initialized",
+    "param_keys": [],
+    "t": 1793990514.246
+   },
+   {
+    "method": "tools/list",
+    "param_keys": [
+     "_meta"
+    ],
+    "meta": {
+     "progressToken": 0
+    },
+    "t": 1793990514.247
+   },
+   {
+    "method": "tools/call",
+    "param_keys": [
+     "_meta",
+     "arguments",
+     "name"
+    ],
+    "meta": {
+     "callId": "exec-8e8ee909-9ec2-488e-91c8-e534b901ef2c",
+     "itemId": "ctc_08a325c5d885e146016aee1f77addc87d19373f783e2c4e310",
+     "progressToken": 1,
+     "sessionId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+     "threadId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+     "windowId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074:0",
+     "x-codex-turn-metadata": {
+      "auto_review_enabled": true,
+      "codex_version": "0.166.0",
+      "model": "gpt-6.1-sol",
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "reasoning_effort": "high",
+      "sandbox": "seccomp",
+      "sandbox_mode": "read-only",
+      "session_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "thread_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "thread_source": "user",
+      "turn_id": "01a1b22a-d64a-78c3-99c0-01f23014a962",
+      "turn_started_at_unix_ms": 1793990514253,
+      "turn_trigger": "exec"
+     }
+    },
+    "tool": "probe_read",
+    "argument_keys": [],
+    "t": 1793990520.69
+   },
+   {
+    "event": "call_begin",
+    "n": 1,
+    "t": 1793990520.69
+   },
+   {
+    "event": "call_end",
+    "n": 1,
+    "t": 1793990522.69
+   },
+   {
+    "method": "tools/call",
+    "param_keys": [
+     "_meta",
+     "arguments",
+     "name"
+    ],
+    "meta": {
+     "callId": "exec-cccaa840-2406-458d-8fd9-95cb8290856d",
+     "itemId": "ctc_08a325c5d885e146016aee1f77addc87d19373f783e2c4e310",
+     "progressToken": 2,
+     "sessionId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+     "threadId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+     "windowId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074:0",
+     "x-codex-turn-metadata": {
+      "auto_review_enabled": true,
+      "codex_version": "0.166.0",
+      "model": "gpt-6.1-sol",
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "reasoning_effort": "high",
+      "sandbox": "seccomp",
+      "sandbox_mode": "read-only",
+      "session_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "thread_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "thread_source": "user",
+      "turn_id": "01a1b22a-d64a-78c3-99c0-01f23014a962",
+      "turn_started_at_unix_ms": 1793990514253,
+      "turn_trigger": "exec"
+     }
+    },
+    "tool": "probe_read",
+    "argument_keys": [],
+    "t": 1793990522.693
+   },
+   {
+    "event": "call_begin",
+    "n": 2,
+    "t": 1793990522.693
+   },
+   {
+    "event": "call_end",
+    "n": 2,
+    "t": 1793990524.693
+   },
+   {
+    "method": "tools/call",
+    "param_keys": [
+     "_meta",
+     "arguments",
+     "name"
+    ],
+    "meta": {
+     "callId": "exec-7a564f27-4873-4121-987d-0708016bbf2d",
+     "itemId": "ctc_08a325c5d885e146016aee1f77addc87d19373f783e2c4e310",
+     "progressToken": 3,
+     "sessionId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+     "threadId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+     "windowId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074:0",
+     "x-codex-turn-metadata": {
+      "auto_review_enabled": true,
+      "codex_version": "0.166.0",
+      "model": "gpt-6.1-sol",
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "reasoning_effort": "high",
+      "sandbox": "seccomp",
+      "sandbox_mode": "read-only",
+      "session_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "thread_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "thread_source": "user",
+      "turn_id": "01a1b22a-d64a-78c3-99c0-01f23014a962",
+      "turn_started_at_unix_ms": 1793990514253,
+      "turn_trigger": "exec"
+     }
+    },
+    "tool": "probe_read",
+    "argument_keys": [],
+    "t": 1793990524.696
+   },
+   {
+    "event": "call_begin",
+    "n": 3,
+    "t": 1793990524.697
+   },
+   {
+    "event": "call_end",
+    "n": 3,
+    "t": 1793990526.697
+   }
+  ],
+  "env_var_count": 7,
+  "codex_env": {},
+  "parent_exe": "codex"
+ },
+ "A_resume": {
+  "messages": [
+   {
+    "method": "initialize",
+    "param_keys": [
+     "capabilities",
+     "clientInfo",
+     "protocolVersion"
+    ],
+    "initialize": {
+     "capabilities": {
+      "elicitation": {
+       "form": {},
+       "url": {}
+      },
+      "experimental": {
+       "codex/auth-change": {}
+      }
+     },
+     "clientInfo": {
+      "name": "codex-mcp-client",
+      "title": "Codex",
+      "version": "0.166.0"
+     },
+     "protocolVersion": "2025-06-18"
+    },
+    "t": 1793990529.534
+   },
+   {
+    "method": "notifications/initialized",
+    "param_keys": [],
+    "t": 1793990529.534
+   },
+   {
+    "method": "tools/list",
+    "param_keys": [
+     "_meta"
+    ],
+    "meta": {
+     "progressToken": 0
+    },
+    "t": 1793990529.535
+   },
+   {
+    "method": "tools/call",
+    "param_keys": [
+     "_meta",
+     "arguments",
+     "name"
+    ],
+    "meta": {
+     "callId": "exec-71dc18f7-c3b7-4600-990d-782999e8752d",
+     "itemId": "ctc_0f567f115f218430016aee1f84ec4487d1ae089ebc56b63ee2",
+     "progressToken": 1,
+     "sessionId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+     "threadId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+     "windowId": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074:0",
+     "x-codex-turn-metadata": {
+      "auto_review_enabled": true,
+      "codex_version": "0.166.0",
+      "model": "gpt-6.1-sol",
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "reasoning_effort": "high",
+      "sandbox": "seccomp",
+      "sandbox_mode": "read-only",
+      "session_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "thread_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "thread_source": "user",
+      "turn_id": "01a1b22b-1360-7112-99bc-1ba36f2b35e9",
+      "turn_started_at_unix_ms": 1793990529906,
+      "turn_trigger": "exec"
+     }
+    },
+    "tool": "probe_read",
+    "argument_keys": [],
+    "t": 1793990533.163
+   },
+   {
+    "event": "call_begin",
+    "n": 1,
+    "t": 1793990533.163
+   },
+   {
+    "event": "call_end",
+    "n": 1,
+    "t": 1793990535.163
+   }
+  ],
+  "env_var_count": 7,
+  "codex_env": {},
+  "parent_exe": "codex"
+ },
+ "A_fork": {
+  "messages": [
+   {
+    "method": "initialize",
+    "param_keys": [
+     "capabilities",
+     "clientInfo",
+     "protocolVersion"
+    ],
+    "initialize": {
+     "capabilities": {
+      "elicitation": {
+       "form": {},
+       "url": {}
+      },
+      "experimental": {
+       "codex/auth-change": {}
+      }
+     },
+     "clientInfo": {
+      "name": "codex-mcp-client",
+      "title": "Codex",
+      "version": "0.166.0"
+     },
+     "protocolVersion": "2025-06-18"
+    },
+    "t": 1793990538.234
+   },
+   {
+    "method": "notifications/initialized",
+    "param_keys": [],
+    "t": 1793990538.235
+   },
+   {
+    "method": "tools/list",
+    "param_keys": [
+     "_meta"
+    ],
+    "meta": {
+     "progressToken": 0
+    },
+    "t": 1793990538.235
+   },
+   {
+    "method": "tools/call",
+    "param_keys": [
+     "_meta",
+     "arguments",
+     "name"
+    ],
+    "meta": {
+     "callId": "exec-a3869aaa-ea4d-4f9c-b927-d6ebeff9721b",
+     "itemId": "ctc_00773f42271e8fd5016aee1f8df29087d18be8541827f1b0ec",
+     "progressToken": 1,
+     "sessionId": "01a1b22b-33cf-7f22-8f97-7bea755d582f",
+     "threadId": "01a1b22b-33cf-7f22-8f97-7bea755d582f",
+     "windowId": "01a1b22b-33cf-7f22-8f97-7bea755d582f:0",
+     "x-codex-turn-metadata": {
+      "auto_review_enabled": true,
+      "codex_version": "0.166.0",
+      "forked_from_thread_id": "01a1b22a-d0e9-72a3-99ab-1c0e5fe7f074",
+      "model": "gpt-6.1-sol",
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "reasoning_effort": "high",
+      "sandbox": "seccomp",
+      "sandbox_mode": "read-only",
+      "session_id": "01a1b22b-33cf-7f22-8f97-7bea755d582f",
+      "thread_id": "01a1b22b-33cf-7f22-8f97-7bea755d582f",
+      "thread_source": "user",
+      "turn_id": "01a1b22b-3477-7e32-af03-af09cf86b117",
+      "turn_started_at_unix_ms": 1793990538367,
+      "turn_trigger": "exec"
+     }
+    },
+    "tool": "probe_read",
+    "argument_keys": [],
+    "t": 1793990542.45
+   },
+   {
+    "event": "call_begin",
+    "n": 1,
+    "t": 1793990542.45
+   },
+   {
+    "event": "call_end",
+    "n": 1,
+    "t": 1793990544.45
+   }
+  ],
+  "env_var_count": 7,
+  "codex_env": {},
+  "parent_exe": "codex"
+ },
+ "B_start": {
+  "messages": [
+   {
+    "method": "initialize",
+    "param_keys": [
+     "capabilities",
+     "clientInfo",
+     "protocolVersion"
+    ],
+    "initialize": {
+     "capabilities": {
+      "elicitation": {
+       "form": {},
+       "url": {}
+      },
+      "experimental": {
+       "codex/auth-change": {}
+      }
+     },
+     "clientInfo": {
+      "name": "codex-mcp-client",
+      "title": "Codex",
+      "version": "0.166.0"
+     },
+     "protocolVersion": "2025-06-18"
+    },
+    "t": 1793990547.669
+   },
+   {
+    "method": "notifications/initialized",
+    "param_keys": [],
+    "t": 1793990547.67
+   },
+   {
+    "method": "tools/list",
+    "param_keys": [
+     "_meta"
+    ],
+    "meta": {
+     "progressToken": 0
+    },
+    "t": 1793990547.67
+   },
+   {
+    "method": "tools/call",
+    "param_keys": [
+     "_meta",
+     "arguments",
+     "name"
+    ],
+    "meta": {
+     "callId": "exec-e25be969-c2de-4846-9a16-1f057f5ad5ce",
+     "itemId": "ctc_0ce6e6217fe8f42e016aee1f99edec87d186f56cacdc57d7a1",
+     "progressToken": 1,
+     "sessionId": "01a1b22b-58ae-7a91-b98c-c7a4bd7b4281",
+     "threadId": "01a1b22b-58ae-7a91-b98c-c7a4bd7b4281",
+     "windowId": "01a1b22b-58ae-7a91-b98c-c7a4bd7b4281:0",
+     "x-codex-turn-metadata": {
+      "auto_review_enabled": true,
+      "codex_version": "0.166.0",
+      "model": "gpt-6.1-sol",
+      "node_repl_auto_review_required": true,
+      "node_repl_disabled": false,
+      "reasoning_effort": "high",
+      "sandbox": "seccomp",
+      "sandbox_mode": "read-only",
+      "session_id": "01a1b22b-58ae-7a91-b98c-c7a4bd7b4281",
+      "thread_id": "01a1b22b-58ae-7a91-b98c-c7a4bd7b4281",
+      "thread_source": "user",
+      "turn_id": "01a1b22b-59e5-7fa0-8da2-6c176ed6ac3f",
+      "turn_started_at_unix_ms": 1793990547949,
+      "turn_trigger": "exec"
+     }
+    },
+    "tool": "probe_read",
+    "argument_keys": [],
+    "t": 1793990554.12
+   },
+   {
+    "event": "call_begin",
+    "n": 1,
+    "t": 1793990554.121
+   },
+   {
+    "event": "call_end",
+    "n": 1,
+    "t": 1793990556.121
+   }
+  ],
+  "env_var_count": 7,
+  "codex_env": {},
+  "parent_exe": "codex"
+ }
+}

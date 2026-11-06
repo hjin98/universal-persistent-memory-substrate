@@ -1,0 +1,1238 @@
+{
+ "files": 92,
+ "lines": 28452,
+ "first_record_types": {
+  "session_meta": 92
+ },
+ "record_types": {
+  "session_meta": 102,
+  "event_msg": 9603,
+  "response_item": 15705,
+  "world_state": 154,
+  "turn_context": 206,
+  "token_usage_record": 2551,
+  "compacted": 15,
+  "inter_agent_communication_metadata": 116
+ },
+ "enumerations": {
+  "compacted.payload.replacement_history[].content[].type": {
+   "input_text": 313,
+   "output_text": 1
+  },
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.type": {
+   "user": 144,
+   "harness": 75,
+   "tool": 36,
+   "agents_md": 13,
+   "developer_instructions": 12,
+   "skills": 12
+  },
+  "compacted.payload.replacement_history[].phase": {
+   "final_answer": 1
+  },
+  "compacted.payload.replacement_history[].role": {
+   "user": 113,
+   "developer": 69,
+   "assistant": 1
+  },
+  "compacted.payload.replacement_history[].status": {
+   "completed": 1
+  },
+  "compacted.payload.replacement_history[].tools[].name": {
+   "functions": 13,
+   "clock": 12,
+   "collaboration": 12,
+   "mcp__cua_repl": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].format.type": {
+   "grammar": 13
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].name": {
+   "exec": 13,
+   "wait": 13,
+   "request_user_input": 12,
+   "request_user_input_async": 12,
+   "sleep": 12,
+   "followup_task": 12,
+   "interrupt_agent": 12,
+   "list_agents": 12,
+   "send_message": 12,
+   "spawn_agent": 12,
+   "wait_agent": 12,
+   "js": 12,
+   "js_reset": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.cell_id.type": {
+   "string": 13
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.code.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.duration_ms.type": {
+   "number": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.fork_turns.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.max_tokens.type": {
+   "number": 13
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.message.type": {
+   "string": 36
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.model.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.path_prefix.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.header.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.id.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.description.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.label.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.type": {
+   "object": 12,
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.type": {
+   "array": 24
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.question.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.title.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.type": {
+   "object": 24
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.type": {
+   "array": 24
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.reasoning_effort.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.target.type": {
+   "string": 36
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.task_name.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.terminate.type": {
+   "boolean": 13
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.timeout_ms.type": {
+   "number": 12,
+   "integer": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.title.type": {
+   "string": 12
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.yield_time_ms.type": {
+   "number": 13
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.type": {
+   "object": 145
+  },
+  "compacted.payload.replacement_history[].tools[].tools[].type": {
+   "function": 145,
+   "custom": 13
+  },
+  "compacted.payload.replacement_history[].tools[].type": {
+   "namespace": 49
+  },
+  "compacted.payload.replacement_history[].type": {
+   "message": 170,
+   "compaction": 14,
+   "additional_tools": 13,
+   "reasoning": 1
+  },
+  "compacted.payload.replacement_history_metadata[].guardian_sources[].id.role": {
+   "assistant": 8,
+   "user": 3
+  },
+  "compacted.payload.replacement_history_metadata[].mcp_attribution.status": {
+   "complete": 94,
+   "none": 19
+  },
+  "compacted.payload.replacement_history_metadata[].retained_source.id.role": {
+   "user": 98,
+   "assistant": 1
+  },
+  "compacted.payload.retained_context.assistant_messages[].phase": {
+   "commentary": 26,
+   "final_answer": 4
+  },
+  "compacted.type": {
+   "compacted": 15
+  },
+  "event_msg.payload.item.action.type": {
+   "openPage": 14,
+   "search": 11,
+   "findInPage": 3
+  },
+  "event_msg.payload.item.arguments.kind": {
+   "heartbeat": 2
+  },
+  "event_msg.payload.item.arguments.status": {
+   "ACTIVE": 2
+  },
+  "event_msg.payload.item.changes.<dynamic-key>.type": {
+   "update": 56,
+   "add": 43
+  },
+  "event_msg.payload.item.content[].type": {
+   "Text": 731,
+   "text": 582
+  },
+  "event_msg.payload.item.kind": {
+   "interacted": 60,
+   "completed": 36,
+   "web.search": 28,
+   "started": 18,
+   "clock.sleep": 8
+  },
+  "event_msg.payload.item.parsed_cmd[].name": {
+   "SKILL.md": 129,
+   "ssds-8.0-architecture.md": 70,
+   "SSDS-8.0-G2-PHASE-F-PLAN.md": 53,
+   "MEMORY.md": 44,
+   "AGENTS.md": 40,
+   "architecture-and-design.md": 26,
+   "cli.py": 25,
+   "semantic-definition-and-traceability.md": 24,
+   "engine.py": 23,
+   "workflow-and-workplans.md": 22,
+   "abstraction-and-concretization.md": 21,
+   "schema.py": 21,
+   "testing-and-validation.md": 19,
+   "SSDS-8.0-G2-SHADOW-D4-WORKPLAN.md": 19,
+   "evidence-evolution-and-dependencies.md": 16,
+   "PROJECT-ENGINEERING-MEMORY.md": 15,
+   "difference_study.py": 15,
+   "ssds-8.0-mechanism-catalogue.md": 14,
+   "convergence-and-cycle-economy.md": 13,
+   "specification-and-implementation.md": 12,
+   "support.py": 12,
+   "UPMS_D2_1_7_Independent_Review.md": 10,
+   "scientific-formulation.md": 10,
+   "SEMANTIC_EVOLUTION.md": 9,
+   "project-engineering-memory.md": 9
+  },
+  "event_msg.payload.item.parsed_cmd[].type": {
+   "read": 2371,
+   "unknown": 1294,
+   "search": 478,
+   "list_files": 42
+  },
+  "event_msg.payload.item.phase": {
+   "commentary": 564,
+   "final_answer": 167
+  },
+  "event_msg.payload.item.result.content[].type": {
+   "text": 51
+  },
+  "event_msg.payload.item.results[].type": {
+   "text_result": 298
+  },
+  "event_msg.payload.item.source": {
+   "unified_exec_startup": 2910
+  },
+  "event_msg.payload.item.status": {
+   "completed": 2923,
+   "failed": 122
+  },
+  "event_msg.payload.item.type": {
+   "CommandExecution": 2910,
+   "Reasoning": 2410,
+   "AgentMessage": 731,
+   "SubAgentActivity": 114,
+   "UserMessage": 109,
+   "FileChange": 82,
+   "McpToolCall": 49,
+   "Extension": 36,
+   "ContextCompaction": 4,
+   "CollabAgentToolCall": 4
+  },
+  "event_msg.payload.thread_settings.approval_policy": {
+   "never": 97,
+   "on-request": 96
+  },
+  "event_msg.payload.thread_settings.permission_profile.file_system.entries[].path.type": {
+   "path": 1436,
+   "special": 488
+  },
+  "event_msg.payload.thread_settings.permission_profile.file_system.entries[].path.value.kind": {
+   "root": 193,
+   "slash_tmp": 148,
+   "tmpdir": 147
+  },
+  "event_msg.payload.thread_settings.permission_profile.file_system.type": {
+   "restricted": 193
+  },
+  "event_msg.payload.thread_settings.permission_profile.type": {
+   "managed": 193
+  },
+  "event_msg.payload.type": {
+   "item_completed": 6449,
+   "token_count": 2572,
+   "thread_settings_applied": 193,
+   "task_started": 192,
+   "task_complete": 192,
+   "turn_aborted": 5
+  },
+  "event_msg.type": {
+   "event_msg": 9603
+  },
+  "inter_agent_communication_metadata.type": {
+   "inter_agent_communication_metadata": 116
+  },
+  "response_item.metadata.guardian_sources[].id.role": {
+   "assistant": 142,
+   "user": 27
+  },
+  "response_item.metadata.mcp_attribution.status": {
+   "none": 167,
+   "attribution_error": 105,
+   "complete": 54
+  },
+  "response_item.metadata.retained_source.id.role": {
+   "assistant": 1565,
+   "user": 204
+  },
+  "response_item.payload.content[].type": {
+   "input_text": 3425,
+   "output_text": 1565,
+   "encrypted_content": 213
+  },
+  "response_item.payload.internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.type": {
+   "user": 2373,
+   "tool": 650,
+   "harness": 424,
+   "skills": 56,
+   "agents_md": 53,
+   "developer_instructions": 9
+  },
+  "response_item.payload.name": {
+   "exec": 3294,
+   "wait": 888,
+   "send_message": 81,
+   "spawn_agent": 64,
+   "followup_task": 40,
+   "list_agents": 19,
+   "wait_agent": 11,
+   "sleep": 8,
+   "request_user_input_async": 2
+  },
+  "response_item.payload.output[].type": {
+   "input_text": 8186
+  },
+  "response_item.payload.phase": {
+   "commentary": 1383,
+   "final_answer": 182
+  },
+  "response_item.payload.role": {
+   "assistant": 1565,
+   "developer": 386,
+   "user": 294
+  },
+  "response_item.payload.status": {
+   "completed": 5922
+  },
+  "response_item.payload.summary[].type": {
+   "summary_text": 585
+  },
+  "response_item.payload.tools[].name": {
+   "functions": 58,
+   "clock": 53,
+   "collaboration": 53,
+   "mcp__cua_repl": 53
+  },
+  "response_item.payload.tools[].tools[].format.type": {
+   "grammar": 58
+  },
+  "response_item.payload.tools[].tools[].name": {
+   "exec": 58,
+   "wait": 58,
+   "request_user_input": 53,
+   "sleep": 53,
+   "followup_task": 53,
+   "interrupt_agent": 53,
+   "list_agents": 53,
+   "send_message": 53,
+   "spawn_agent": 53,
+   "wait_agent": 53,
+   "js": 53,
+   "js_reset": 53,
+   "request_user_input_async": 51
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.cell_id.type": {
+   "string": 58
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.code.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.duration_ms.type": {
+   "number": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.fork_turns.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.max_tokens.type": {
+   "number": 58
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.message.type": {
+   "string": 159
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.model.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.path_prefix.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.header.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.id.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.description.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.label.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.type": {
+   "object": 53,
+   "string": 51
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.type": {
+   "array": 104
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.question.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.title.type": {
+   "string": 51
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.type": {
+   "object": 104
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.questions.type": {
+   "array": 104
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.reasoning_effort.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.target.type": {
+   "string": 159
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.task_name.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.terminate.type": {
+   "boolean": 58
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.timeout_ms.type": {
+   "number": 53,
+   "integer": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.title.type": {
+   "string": 53
+  },
+  "response_item.payload.tools[].tools[].parameters.properties.yield_time_ms.type": {
+   "number": 58
+  },
+  "response_item.payload.tools[].tools[].parameters.type": {
+   "object": 639
+  },
+  "response_item.payload.tools[].tools[].type": {
+   "function": 639,
+   "custom": 58
+  },
+  "response_item.payload.tools[].type": {
+   "namespace": 217
+  },
+  "response_item.payload.type": {
+   "reasoning": 4331,
+   "custom_tool_call": 3294,
+   "custom_tool_call_output": 3294,
+   "message": 2187,
+   "function_call": 1113,
+   "function_call_output": 1103,
+   "agent_message": 307,
+   "additional_tools": 58,
+   "compaction": 18
+  },
+  "response_item.type": {
+   "response_item": 15705
+  },
+  "session_meta.payload.base_instructions.provenance.type": {
+   "model": 81,
+   "custom": 21
+  },
+  "session_meta.payload.cli_version": {
+   "0.165.0-alpha.1.2": 48,
+   "0.166.0": 45,
+   "0.162.1": 9
+  },
+  "session_meta.payload.model_provider": {
+   "openai": 102
+  },
+  "session_meta.payload.originator": {
+   "codex_exec": 53,
+   "codex_work_desktop": 3,
+   "codex-tui": 1
+  },
+  "session_meta.payload.source": {
+   "exec": 51,
+   "vscode": 18
+  },
+  "session_meta.type": {
+   "session_meta": 102
+  },
+  "token_usage_record.type": {
+   "token_usage_record": 2551
+  },
+  "turn_context.payload.approval_policy": {
+   "on-request": 130,
+   "never": 76
+  },
+  "turn_context.payload.effort": {
+   "high": 130,
+   "low": 76
+  },
+  "turn_context.payload.file_system_sandbox_policy.entries[].path.type": {
+   "path": 1605,
+   "special": 485
+  },
+  "turn_context.payload.file_system_sandbox_policy.entries[].path.value.kind": {
+   "root": 162,
+   "slash_tmp": 162,
+   "tmpdir": 161
+  },
+  "turn_context.payload.file_system_sandbox_policy.kind": {
+   "restricted": 162
+  },
+  "turn_context.payload.permission_profile.file_system.entries[].path.type": {
+   "path": 1605,
+   "special": 529
+  },
+  "turn_context.payload.permission_profile.file_system.entries[].path.value.kind": {
+   "root": 206,
+   "slash_tmp": 162,
+   "tmpdir": 161
+  },
+  "turn_context.payload.permission_profile.file_system.type": {
+   "restricted": 206
+  },
+  "turn_context.payload.permission_profile.type": {
+   "managed": 206
+  },
+  "turn_context.payload.sandbox_policy.type": {
+   "read-only": 120,
+   "workspace-write": 86
+  },
+  "turn_context.payload.summary": {
+   "none": 206
+  },
+  "turn_context.type": {
+   "turn_context": 206
+  },
+  "world_state.payload.state.environments.environments.local.status": {
+   "available": 80
+  },
+  "world_state.type": {
+   "world_state": 154
+  }
+ },
+ "key_paths": {
+  "compacted.ordinal:int": 15,
+  "compacted.payload.compaction_response_id:NoneType": 1,
+  "compacted.payload.compaction_response_id:str": 14,
+  "compacted.payload.first_window_id:str": 15,
+  "compacted.payload.latest_token_usage_record.response_id:str": 5,
+  "compacted.payload.latest_token_usage_record.root_turn_id:str": 5,
+  "compacted.payload.latest_token_usage_record.session_id:str": 5,
+  "compacted.payload.latest_token_usage_record.thread_id:str": 5,
+  "compacted.payload.latest_token_usage_record.thread_token_usage.cache_write_input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.thread_token_usage.cached_input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.thread_token_usage.input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.thread_token_usage.output_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.thread_token_usage.reasoning_output_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.thread_token_usage.total_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.turn_id:str": 5,
+  "compacted.payload.latest_token_usage_record.turn_token_usage.cache_write_input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.turn_token_usage.cached_input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.turn_token_usage.input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.turn_token_usage.output_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.turn_token_usage.reasoning_output_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.turn_token_usage.total_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.usage.cache_write_input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.usage.cached_input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.usage.input_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.usage.output_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.usage.reasoning_output_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record.usage.total_tokens:int": 5,
+  "compacted.payload.latest_token_usage_record:NoneType": 10,
+  "compacted.payload.message:str": 15,
+  "compacted.payload.previous_window_id:str": 14,
+  "compacted.payload.replacement_history[].content[].annotations[]:list": 1,
+  "compacted.payload.replacement_history[].content[].logprobs[]:list": 1,
+  "compacted.payload.replacement_history[].content[].text:str": 314,
+  "compacted.payload.replacement_history[].content[].type:str": 314,
+  "compacted.payload.replacement_history[].content[]:list": 170,
+  "compacted.payload.replacement_history[].encrypted_content:str": 15,
+  "compacted.payload.replacement_history[].id:str": 198,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.content_item_kinds[]:list": 170,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.content_item_kinds[]:str": 314,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.from_additional_requirements:bool": 12,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.hook:bool": 75,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.namespace:str": 36,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.type:str": 292,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.content_item_metadata[]:list": 158,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.create_time:float": 101,
+  "compacted.payload.replacement_history[].internal_chat_message_metadata_passthrough.turn_id:str": 185,
+  "compacted.payload.replacement_history[].phase:str": 1,
+  "compacted.payload.replacement_history[].role:str": 183,
+  "compacted.payload.replacement_history[].status:str": 1,
+  "compacted.payload.replacement_history[].summary[]:list": 1,
+  "compacted.payload.replacement_history[].tools[].description:str": 49,
+  "compacted.payload.replacement_history[].tools[].name:str": 49,
+  "compacted.payload.replacement_history[].tools[].tools[].description:str": 158,
+  "compacted.payload.replacement_history[].tools[].tools[].format.definition:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].format.syntax:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].format.type:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].name:str": 158,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.additionalProperties:bool": 145,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.cell_id.description:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.cell_id.type:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.code.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.code.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.duration_ms.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.duration_ms.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.fork_turns.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.fork_turns.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.max_tokens.description:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.max_tokens.type:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.message.description:str": 36,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.message.encrypted:bool": 36,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.message.type:str": 36,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.model.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.model.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.path_prefix.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.path_prefix.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.description:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.additionalProperties:bool": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.header.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.header.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.id.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.id.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.description:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.additionalProperties:bool": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.description.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.description.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.label.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.label.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.required[]:list": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.required[]:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.items.type:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.minItems:int": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.options.type:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.question.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.question.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.title.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.properties.title.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.required[]:list": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.required[]:str": 60,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.items.type:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.minItems:int": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.questions.type:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.reasoning_effort.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.reasoning_effort.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.target.description:str": 36,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.target.type:str": 36,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.task_name.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.task_name.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.terminate.description:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.terminate.type:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.timeout_ms.description:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.timeout_ms.type:str": 24,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.title.description:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.title.type:str": 12,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.yield_time_ms.description:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.properties.yield_time_ms.type:str": 13,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.required[]:list": 109,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.required[]:str": 145,
+  "compacted.payload.replacement_history[].tools[].tools[].parameters.type:str": 145,
+  "compacted.payload.replacement_history[].tools[].tools[].strict:bool": 145,
+  "compacted.payload.replacement_history[].tools[].tools[].type:str": 158,
+  "compacted.payload.replacement_history[].tools[].tools[]:list": 49,
+  "compacted.payload.replacement_history[].tools[].type:str": 49,
+  "compacted.payload.replacement_history[].tools[]:list": 13,
+  "compacted.payload.replacement_history[].type:str": 198,
+  "compacted.payload.replacement_history[]:list": 15,
+  "compacted.payload.replacement_history_metadata[].client_authored:bool": 198,
+  "compacted.payload.replacement_history_metadata[].compaction_model_hash:str": 14,
+  "compacted.payload.replacement_history_metadata[].guardian_retained_omissions.assistant_context:bool": 1,
+  "compacted.payload.replacement_history_metadata[].guardian_retained_omissions.user_instructions:bool": 1,
+  "compacted.payload.replacement_history_metadata[].guardian_source_order_guidance:bool": 1,
+  "compacted.payload.replacement_history_metadata[].guardian_sources[].complete:bool": 11,
+  "compacted.payload.replacement_history_metadata[].guardian_sources[].id.message_id:str": 11,
+  "compacted.payload.replacement_history_metadata[].guardian_sources[].id.role:str": 11,
+  "compacted.payload.replacement_history_metadata[].guardian_sources[].id.turn_id:str": 11,
+  "compacted.payload.replacement_history_metadata[].guardian_sources[].revision:str": 11,
+  "compacted.payload.replacement_history_metadata[].guardian_sources[]:list": 1,
+  "compacted.payload.replacement_history_metadata[].inherited_user_message:bool": 145,
+  "compacted.payload.replacement_history_metadata[].mcp_attribution.sources[].first_turn_id:str": 408,
+  "compacted.payload.replacement_history_metadata[].mcp_attribution.sources[].plugin_id:str": 150,
+  "compacted.payload.replacement_history_metadata[].mcp_attribution.sources[].server_name:str": 408,
+  "compacted.payload.replacement_history_metadata[].mcp_attribution.sources[].tool_name:str": 408,
+  "compacted.payload.replacement_history_metadata[].mcp_attribution.sources[]:list": 94,
+  "compacted.payload.replacement_history_metadata[].mcp_attribution.status:str": 113,
+  "compacted.payload.replacement_history_metadata[].retained_source.complete:bool": 99,
+  "compacted.payload.replacement_history_metadata[].retained_source.id.message_id:str": 99,
+  "compacted.payload.replacement_history_metadata[].retained_source.id.role:str": 99,
+  "compacted.payload.replacement_history_metadata[].retained_source.id.turn_id:str": 99,
+  "compacted.payload.replacement_history_metadata[].retained_source.revision:str": 99,
+  "compacted.payload.replacement_history_metadata[].user_input_order:int": 99,
+  "compacted.payload.replacement_history_metadata[]:list": 15,
+  "compacted.payload.resume_metadata.last_started_turn_id:str": 14,
+  "compacted.payload.resume_metadata.multi_agent_version:str": 14,
+  "compacted.payload.resume_metadata.previous_turn_settings.comp_hash:str": 14,
+  "compacted.payload.resume_metadata.previous_turn_settings.cyber_access_program:str": 12,
+  "compacted.payload.resume_metadata.previous_turn_settings.model:str": 14,
+  "compacted.payload.resume_metadata.previous_turn_settings.realtime_active:bool": 14,
+  "compacted.payload.resume_metadata.turn_attribution.initiating_agent_path:NoneType": 4,
+  "compacted.payload.resume_metadata.turn_attribution.parent_turn_id:NoneType": 4,
+  "compacted.payload.resume_metadata.turn_attribution.root_turn_id:str": 4,
+  "compacted.payload.resume_metadata.turn_attribution.turn_id:str": 4,
+  "compacted.payload.resume_metadata.turn_attribution.turn_trigger:str": 4,
+  "compacted.payload.retained_context.assistant_messages[].complete:bool": 30,
+  "compacted.payload.retained_context.assistant_messages[].message_id:str": 30,
+  "compacted.payload.retained_context.assistant_messages[].order:int": 30,
+  "compacted.payload.retained_context.assistant_messages[].phase:str": 30,
+  "compacted.payload.retained_context.assistant_messages[].revision:str": 30,
+  "compacted.payload.retained_context.assistant_messages[].text:str": 30,
+  "compacted.payload.retained_context.assistant_messages[].turn_id:str": 30,
+  "compacted.payload.retained_context.assistant_messages[]:list": 15,
+  "compacted.payload.retained_context.assistant_messages_incomplete:bool": 15,
+  "compacted.payload.retained_context.incomplete:bool": 15,
+  "compacted.payload.retained_context.next_order:int": 15,
+  "compacted.payload.retained_context.user_messages[].complete:bool": 19,
+  "compacted.payload.retained_context.user_messages[].message_id:str": 19,
+  "compacted.payload.retained_context.user_messages[].order:int": 19,
+  "compacted.payload.retained_context.user_messages[].origin:str": 2,
+  "compacted.payload.retained_context.user_messages[].revision:str": 19,
+  "compacted.payload.retained_context.user_messages[].text:str": 19,
+  "compacted.payload.retained_context.user_messages[].turn_id:str": 19,
+  "compacted.payload.retained_context.user_messages[]:list": 15,
+  "compacted.payload.retained_context.user_messages_incomplete:bool": 15,
+  "compacted.payload.retained_context.verified_answers[]:list": 15,
+  "compacted.payload.window_id:str": 15,
+  "compacted.payload.window_number:int": 15,
+  "compacted.timestamp:str": 15,
+  "compacted.type:str": 15,
+  "event_msg.ordinal:int": 9603,
+  "event_msg.payload.collaboration_mode_kind:str": 192,
+  "event_msg.payload.completed_at:int": 192,
+  "event_msg.payload.completed_at_ms:int": 6449,
+  "event_msg.payload.duration_ms:int": 192,
+  "event_msg.payload.error.codex_error_info:str": 8,
+  "event_msg.payload.error.message:str": 8,
+  "event_msg.payload.info.last_token_usage.cache_write_input_tokens:int": 2569,
+  "event_msg.payload.info.last_token_usage.cached_input_tokens:int": 2569,
+  "event_msg.payload.info.last_token_usage.input_tokens:int": 2569,
+  "event_msg.payload.info.last_token_usage.output_tokens:int": 2569,
+  "event_msg.payload.info.last_token_usage.reasoning_output_tokens:int": 2569,
+  "event_msg.payload.info.last_token_usage.total_tokens:int": 2569,
+  "event_msg.payload.info.last_usage_includes_reasoning:bool": 1059,
+  "event_msg.payload.info.model_context_window:int": 2569,
+  "event_msg.payload.info.total_token_usage.cache_write_input_tokens:int": 2569,
+  "event_msg.payload.info.total_token_usage.cached_input_tokens:int": 2569,
+  "event_msg.payload.info.total_token_usage.input_tokens:int": 2569,
+  "event_msg.payload.info.total_token_usage.output_tokens:int": 2569,
+  "event_msg.payload.info.total_token_usage.reasoning_output_tokens:int": 2569,
+  "event_msg.payload.info.total_token_usage.total_tokens:int": 2569,
+  "event_msg.payload.info:NoneType": 3,
+  "event_msg.payload.item.action.pattern:str": 3,
+  "event_msg.payload.item.action.queries:NoneType": 2,
+  "event_msg.payload.item.action.queries[]:list": 9,
+  "event_msg.payload.item.action.queries[]:str": 26,
+  "event_msg.payload.item.action.query:NoneType": 9,
+  "event_msg.payload.item.action.query:str": 2,
+  "event_msg.payload.item.action.type:str": 28,
+  "event_msg.payload.item.action.url:NoneType": 3,
+  "event_msg.payload.item.action.url:str": 14,
+  "event_msg.payload.item.agent_path:str": 114,
+  "event_msg.payload.item.agent_thread_id:str": 114,
+  "event_msg.payload.item.aggregated_output:str": 2910,
+  "event_msg.payload.item.arguments.depth:int": 1,
+  "event_msg.payload.item.arguments.destination:str": 2,
+  "event_msg.payload.item.arguments.id:str": 2,
+  "event_msg.payload.item.arguments.include_body:bool": 1,
+  "event_msg.payload.item.arguments.kind:str": 2,
+  "event_msg.payload.item.arguments.mode:str": 4,
+  "event_msg.payload.item.arguments.name:str": 2,
+  "event_msg.payload.item.arguments.name_path_pattern:str": 1,
+  "event_msg.payload.item.arguments.prompt:str": 2,
+  "event_msg.payload.item.arguments.relative_path:str": 2,
+  "event_msg.payload.item.arguments.rrule:str": 2,
+  "event_msg.payload.item.arguments.status:str": 2,
+  "event_msg.payload.item.changes.<dynamic-key>.content:str": 43,
+  "event_msg.payload.item.changes.<dynamic-key>.move_path:NoneType": 56,
+  "event_msg.payload.item.changes.<dynamic-key>.type:str": 99,
+  "event_msg.payload.item.changes.<dynamic-key>.unified_diff:str": 56,
+  "event_msg.payload.item.client_id:str": 24,
+  "event_msg.payload.item.command[]:list": 2910,
+  "event_msg.payload.item.command[]:str": 8730,
+  "event_msg.payload.item.content[].text:str": 1313,
+  "event_msg.payload.item.content[].text_elements[]:list": 582,
+  "event_msg.payload.item.content[].type:str": 1313,
+  "event_msg.payload.item.content[]:list": 840,
+  "event_msg.payload.item.cwd:str": 2910,
+  "event_msg.payload.item.delivery:str": 2,
+  "event_msg.payload.item.duration.nanos:int": 2959,
+  "event_msg.payload.item.duration.secs:int": 2959,
+  "event_msg.payload.item.durationMs:int": 8,
+  "event_msg.payload.item.exit_code:int": 2910,
+  "event_msg.payload.item.id:str": 6449,
+  "event_msg.payload.item.kind:str": 150,
+  "event_msg.payload.item.memory_citation.entries[].lineEnd:int": 67,
+  "event_msg.payload.item.memory_citation.entries[].lineStart:int": 67,
+  "event_msg.payload.item.memory_citation.entries[].note:str": 67,
+  "event_msg.payload.item.memory_citation.entries[].path:str": 67,
+  "event_msg.payload.item.memory_citation.entries[]:list": 47,
+  "event_msg.payload.item.memory_citation.rolloutIds[]:list": 47,
+  "event_msg.payload.item.memory_citation.rolloutIds[]:str": 47,
+  "event_msg.payload.item.model:NoneType": 96,
+  "event_msg.payload.item.model:str": 18,
+  "event_msg.payload.item.parsed_cmd[].cmd:str": 4185,
+  "event_msg.payload.item.parsed_cmd[].name:str": 2371,
+  "event_msg.payload.item.parsed_cmd[].path:NoneType": 48,
+  "event_msg.payload.item.parsed_cmd[].path:str": 2843,
+  "event_msg.payload.item.parsed_cmd[].query:str": 478,
+  "event_msg.payload.item.parsed_cmd[].type:str": 4185,
+  "event_msg.payload.item.parsed_cmd[]:list": 2910,
+  "event_msg.payload.item.phase:str": 731,
+  "event_msg.payload.item.pluginId:str": 30,
+  "event_msg.payload.item.process_id:str": 2910,
+  "event_msg.payload.item.query:str": 28,
+  "event_msg.payload.item.questions[].options:NoneType": 1,
+  "event_msg.payload.item.questions[].options[]:list": 1,
+  "event_msg.payload.item.questions[].options[]:str": 2,
+  "event_msg.payload.item.questions[].title:str": 2,
+  "event_msg.payload.item.questions[]:list": 2,
+  "event_msg.payload.item.raw_content[]:list": 2410,
+  "event_msg.payload.item.readOnlyHint:bool": 13,
+  "event_msg.payload.item.reasoning_effort:NoneType": 96,
+  "event_msg.payload.item.reasoning_effort:str": 18,
+  "event_msg.payload.item.receiver_agents[]:list": 4,
+  "event_msg.payload.item.receiver_thread_ids[]:list": 4,
+  "event_msg.payload.item.result.content[].text:str": 51,
+  "event_msg.payload.item.result.content[].type:str": 51,
+  "event_msg.payload.item.result.content[]:list": 49,
+  "event_msg.payload.item.result.isError:bool": 49,
+  "event_msg.payload.item.result.structuredContent.result:str": 11,
+  "event_msg.payload.item.results[].domain:str": 295,
+  "event_msg.payload.item.results[].ref_id:str": 298,
+  "event_msg.payload.item.results[].snippet:str": 295,
+  "event_msg.payload.item.results[].thumbnail_url:str": 29,
+  "event_msg.payload.item.results[].title:str": 298,
+  "event_msg.payload.item.results[].type:str": 298,
+  "event_msg.payload.item.results[].url:str": 295,
+  "event_msg.payload.item.results[]:list": 28,
+  "event_msg.payload.item.sender_thread_id:str": 4,
+  "event_msg.payload.item.server:str": 49,
+  "event_msg.payload.item.source:str": 2910,
+  "event_msg.payload.item.status:str": 3045,
+  "event_msg.payload.item.stderr:str": 82,
+  "event_msg.payload.item.stdout:str": 82,
+  "event_msg.payload.item.summary_text[]:list": 2410,
+  "event_msg.payload.item.summary_text[]:str": 335,
+  "event_msg.payload.item.tool:str": 53,
+  "event_msg.payload.item.type:str": 6449,
+  "event_msg.payload.last_agent_message:NoneType": 10,
+  "event_msg.payload.last_agent_message:str": 182,
+  "event_msg.payload.model_context_window:int": 192,
+  "event_msg.payload.rate_limits.credits.balance:NoneType": 7,
+  "event_msg.payload.rate_limits.credits.balance:str": 1109,
+  "event_msg.payload.rate_limits.credits.has_credits:bool": 1116,
+  "event_msg.payload.rate_limits.credits.unlimited:bool": 1116,
+  "event_msg.payload.rate_limits.credits:NoneType": 1454,
+  "event_msg.payload.rate_limits.individual_limit:NoneType": 2570,
+  "event_msg.payload.rate_limits.limit_id:str": 2570,
+  "event_msg.payload.rate_limits.limit_name:NoneType": 2570,
+  "event_msg.payload.rate_limits.plan_type:str": 2570,
+  "event_msg.payload.rate_limits.primary.resets_at:int": 2565,
+  "event_msg.payload.rate_limits.primary.used_percent:float": 2565,
+  "event_msg.payload.rate_limits.primary.window_minutes:int": 2565,
+  "event_msg.payload.rate_limits.primary:NoneType": 5,
+  "event_msg.payload.rate_limits.rate_limit_reached_type:NoneType": 2570,
+  "event_msg.payload.rate_limits.secondary.resets_at:int": 2565,
+  "event_msg.payload.rate_limits.secondary.used_percent:float": 2565,
+  "event_msg.payload.rate_limits.secondary.window_minutes:int": 2565,
+  "event_msg.payload.rate_limits.secondary:NoneType": 5,
+  "event_msg.payload.rate_limits.spend_control_reached:NoneType": 2570,
+  "event_msg.payload.rate_limits:NoneType": 2,
+  "event_msg.payload.reason:str": 5,
+  "event_msg.payload.root_turn_id:str": 389,
+  "event_msg.payload.started_at:int": 389,
+  "event_msg.payload.started_at_ms:int": 6449,
+  "event_msg.payload.thread_id:str": 6642,
+  "event_msg.payload.thread_settings.approval_policy:str": 193,
+  "event_msg.payload.thread_settings.approvals_reviewer:str": 193,
+  "event_msg.payload.thread_settings.collaboration_mode.mode:str": 193,
+  "event_msg.payload.thread_settings.collaboration_mode.settings.developer_instructions:NoneType": 164,
+  "event_msg.payload.thread_settings.collaboration_mode.settings.developer_instructions:str": 29,
+  "event_msg.payload.thread_settings.collaboration_mode.settings.model:str": 193,
+  "event_msg.payload.thread_settings.collaboration_mode.settings.reasoning_effort:str": 193,
+  "event_msg.payload.thread_settings.cwd:str": 193,
+  "event_msg.payload.thread_settings.disabled_plugin_ids[]:list": 193,
+  "event_msg.payload.thread_settings.model:str": 193,
+  "event_msg.payload.thread_settings.model_provider_id:str": 193,
+  "event_msg.payload.thread_settings.permission_profile.file_system.entries[].access:str": 1924,
+  "event_msg.payload.thread_settings.permission_profile.file_system.entries[].missing_path_behavior:str": 903,
+  "event_msg.payload.thread_settings.permission_profile.file_system.entries[].path.path:str": 1436,
+  "event_msg.payload.thread_settings.permission_profile.file_system.entries[].path.type:str": 1924,
+  "event_msg.payload.thread_settings.permission_profile.file_system.entries[].path.value.kind:str": 488,
+  "event_msg.payload.thread_settings.permission_profile.file_system.entries[]:list": 193,
+  "event_msg.payload.thread_settings.permission_profile.file_system.type:str": 193,
+  "event_msg.payload.thread_settings.permission_profile.network:str": 193,
+  "event_msg.payload.thread_settings.permission_profile.type:str": 193,
+  "event_msg.payload.thread_settings.personality:str": 193,
+  "event_msg.payload.thread_settings.reasoning_effort:str": 193,
+  "event_msg.payload.thread_settings.reasoning_summary:str": 138,
+  "event_msg.payload.thread_settings.runtime_workspace_roots[]:list": 193,
+  "event_msg.payload.thread_settings.runtime_workspace_roots[]:str": 250,
+  "event_msg.payload.thread_settings.service_tier:str": 193,
+  "event_msg.payload.time_to_first_token_ms:int": 189,
+  "event_msg.payload.turn_attribution.initiating_agent_path:NoneType": 170,
+  "event_msg.payload.turn_attribution.initiating_agent_path:str": 21,
+  "event_msg.payload.turn_attribution.parent_turn_id:NoneType": 95,
+  "event_msg.payload.turn_attribution.parent_turn_id:str": 96,
+  "event_msg.payload.turn_attribution.root_turn_id:str": 191,
+  "event_msg.payload.turn_attribution.turn_id:str": 191,
+  "event_msg.payload.turn_attribution.turn_trigger:str": 191,
+  "event_msg.payload.turn_id:str": 6838,
+  "event_msg.payload.type:str": 9603,
+  "event_msg.timestamp:str": 9603,
+  "event_msg.type:str": 9603,
+  "inter_agent_communication_metadata.ordinal:int": 116,
+  "inter_agent_communication_metadata.payload.trigger_turn:bool": 116,
+  "inter_agent_communication_metadata.timestamp:str": 116,
+  "inter_agent_communication_metadata.type:str": 116,
+  "response_item.metadata.client_authored:bool": 10798,
+  "response_item.metadata.fallback_token_limit_override:int": 4397,
+  "response_item.metadata.guardian_retained_omissions.assistant_context:bool": 44,
+  "response_item.metadata.guardian_retained_omissions.user_instructions:bool": 44,
+  "response_item.metadata.guardian_source_order_guidance:bool": 44,
+  "response_item.metadata.guardian_sources[].complete:bool": 169,
+  "response_item.metadata.guardian_sources[].id.message_id:str": 169,
+  "response_item.metadata.guardian_sources[].id.role:str": 169,
+  "response_item.metadata.guardian_sources[].id.turn_id:str": 169,
+  "response_item.metadata.guardian_sources[].revision:str": 169,
+  "response_item.metadata.guardian_sources[]:list": 44,
+  "response_item.metadata.inherited_user_message:bool": 7102,
+  "response_item.metadata.mcp_attribution.error_reason:str": 105,
+  "response_item.metadata.mcp_attribution.sources[].first_turn_id:str": 268,
+  "response_item.metadata.mcp_attribution.sources[].plugin_id:str": 122,
+  "response_item.metadata.mcp_attribution.sources[].server_name:str": 268,
+  "response_item.metadata.mcp_attribution.sources[].tool_name:str": 268,
+  "response_item.metadata.mcp_attribution.sources[]:list": 54,
+  "response_item.metadata.mcp_attribution.status:str": 326,
+  "response_item.metadata.retained_source.complete:bool": 1769,
+  "response_item.metadata.retained_source.id.message_id:str": 1769,
+  "response_item.metadata.retained_source.id.role:str": 1769,
+  "response_item.metadata.retained_source.id.turn_id:str": 1769,
+  "response_item.metadata.retained_source.revision:str": 1769,
+  "response_item.metadata.user_input_order:int": 1275,
+  "response_item.ordinal:int": 15705,
+  "response_item.payload.arguments:str": 1113,
+  "response_item.payload.author:str": 307,
+  "response_item.payload.call_id:str": 8804,
+  "response_item.payload.content:NoneType": 1921,
+  "response_item.payload.content[].annotations[]:list": 1515,
+  "response_item.payload.content[].encrypted_content:str": 213,
+  "response_item.payload.content[].logprobs[]:list": 1515,
+  "response_item.payload.content[].text:str": 4990,
+  "response_item.payload.content[].type:str": 5203,
+  "response_item.payload.content[]:list": 2494,
+  "response_item.payload.encrypted_content:str": 4561,
+  "response_item.payload.id:str": 15705,
+  "response_item.payload.input:str": 3294,
+  "response_item.payload.internal_chat_message_metadata_passthrough.content_item_kinds[]:list": 2187,
+  "response_item.payload.internal_chat_message_metadata_passthrough.content_item_kinds[]:str": 4683,
+  "response_item.payload.internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.from_additional_requirements:bool": 9,
+  "response_item.payload.internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.hook:bool": 424,
+  "response_item.payload.internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.namespace:str": 650,
+  "response_item.payload.internal_chat_message_metadata_passthrough.content_item_metadata[].provenance.type:str": 3565,
+  "response_item.payload.internal_chat_message_metadata_passthrough.content_item_metadata[]:list": 889,
+  "response_item.payload.internal_chat_message_metadata_passthrough.create_time:float": 10958,
+  "response_item.payload.internal_chat_message_metadata_passthrough.turn_id:str": 15627,
+  "response_item.payload.name:str": 4407,
+  "response_item.payload.namespace:str": 223,
+  "response_item.payload.output:str": 1074,
+  "response_item.payload.output[].text:str": 8186,
+  "response_item.payload.output[].type:str": 8186,
+  "response_item.payload.output[]:list": 3323,
+  "response_item.payload.phase:str": 1565,
+  "response_item.payload.recipient:str": 307,
+  "response_item.payload.role:str": 2245,
+  "response_item.payload.status:str": 5922,
+  "response_item.payload.summary[].text:str": 585,
+  "response_item.payload.summary[].type:str": 585,
+  "response_item.payload.summary[]:list": 4331,
+  "response_item.payload.tools[].description:str": 217,
+  "response_item.payload.tools[].name:str": 217,
+  "response_item.payload.tools[].tools[].description:str": 697,
+  "response_item.payload.tools[].tools[].format.definition:str": 58,
+  "response_item.payload.tools[].tools[].format.syntax:str": 58,
+  "response_item.payload.tools[].tools[].format.type:str": 58,
+  "response_item.payload.tools[].tools[].name:str": 697,
+  "response_item.payload.tools[].tools[].parameters.additionalProperties:bool": 639,
+  "response_item.payload.tools[].tools[].parameters.properties.cell_id.description:str": 58,
+  "response_item.payload.tools[].tools[].parameters.properties.cell_id.type:str": 58,
+  "response_item.payload.tools[].tools[].parameters.properties.code.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.code.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.duration_ms.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.duration_ms.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.fork_turns.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.fork_turns.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.max_tokens.description:str": 58,
+  "response_item.payload.tools[].tools[].parameters.properties.max_tokens.type:str": 58,
+  "response_item.payload.tools[].tools[].parameters.properties.message.description:str": 159,
+  "response_item.payload.tools[].tools[].parameters.properties.message.encrypted:bool": 159,
+  "response_item.payload.tools[].tools[].parameters.properties.message.type:str": 159,
+  "response_item.payload.tools[].tools[].parameters.properties.model.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.model.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.path_prefix.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.path_prefix.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.description:str": 104,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.additionalProperties:bool": 104,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.header.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.header.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.id.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.id.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.description:str": 104,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.additionalProperties:bool": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.description.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.description.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.label.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.properties.label.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.required[]:list": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.required[]:str": 106,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.items.type:str": 104,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.minItems:int": 51,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.options.type:str": 104,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.question.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.question.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.title.description:str": 51,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.properties.title.type:str": 51,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.required[]:list": 104,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.required[]:str": 263,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.items.type:str": 104,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.minItems:int": 51,
+  "response_item.payload.tools[].tools[].parameters.properties.questions.type:str": 104,
+  "response_item.payload.tools[].tools[].parameters.properties.reasoning_effort.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.reasoning_effort.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.target.description:str": 159,
+  "response_item.payload.tools[].tools[].parameters.properties.target.type:str": 159,
+  "response_item.payload.tools[].tools[].parameters.properties.task_name.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.task_name.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.terminate.description:str": 58,
+  "response_item.payload.tools[].tools[].parameters.properties.terminate.type:str": 58,
+  "response_item.payload.tools[].tools[].parameters.properties.timeout_ms.description:str": 106,
+  "response_item.payload.tools[].tools[].parameters.properties.timeout_ms.type:str": 106,
+  "response_item.payload.tools[].tools[].parameters.properties.title.description:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.title.type:str": 53,
+  "response_item.payload.tools[].tools[].parameters.properties.yield_time_ms.description:str": 58,
+  "response_item.payload.tools[].tools[].parameters.properties.yield_time_ms.type:str": 58,
+  "response_item.payload.tools[].tools[].parameters.required[]:list": 480,
+  "response_item.payload.tools[].tools[].parameters.required[]:str": 639,
+  "response_item.payload.tools[].tools[].parameters.type:str": 639,
+  "response_item.payload.tools[].tools[].strict:bool": 639,
+  "response_item.payload.tools[].tools[].type:str": 697,
+  "response_item.payload.tools[].tools[]:list": 217,
+  "response_item.payload.tools[].type:str": 217,
+  "response_item.payload.tools[]:list": 58,
+  "response_item.payload.type:str": 15705,
+  "response_item.timestamp:str": 15705,
+  "response_item.type:str": 15705,
+  "session_meta.ordinal:int": 102,
+  "session_meta.payload.agent_nickname:str": 12,
+  "session_meta.payload.agent_path:str": 12,
+  "session_meta.payload.base_instructions.provenance.model:str": 81,
+  "session_meta.payload.base_instructions.provenance.type:str": 102,
+  "session_meta.payload.base_instructions.text:str": 102,
+  "session_meta.payload.cli_version:str": 102,
+  "session_meta.payload.context_window.window_id:str": 102,
+  "session_meta.payload.creator_account_id:str": 102,
+  "session_meta.payload.creator_user_id:str": 102,
+  "session_meta.payload.cwd:str": 102,
+  "session_meta.payload.forked_from_id:str": 11,
+  "session_meta.payload.forked_from_ordinal_exclusive:int": 1,
+  "session_meta.payload.git.branch:str": 95,
+  "session_meta.payload.git.commit_hash:str": 95,
+  "session_meta.payload.git.repository_url:str": 94,
+  "session_meta.payload.history_base.end_byte_offset:int": 1,
+  "session_meta.payload.history_base.end_ordinal_exclusive:int": 1,
+  "session_meta.payload.history_base.thread_id:str": 1,
+  "session_meta.payload.history_mode:str": 102,
+  "session_meta.payload.id:str": 102,
+  "session_meta.payload.model_provider:str": 102,
+  "session_meta.payload.multi_agent_version:str": 34,
+  "session_meta.payload.originator:str": 102,
+  "session_meta.payload.parent_thread_id:str": 33,
+  "session_meta.payload.runtime_workspace_roots[]:list": 102,
+  "session_meta.payload.runtime_workspace_roots[]:str": 156,
+  "session_meta.payload.session_id:str": 102,
+  "session_meta.payload.source.subagent.other:str": 21,
+  "session_meta.payload.source.subagent.thread_spawn.agent_nickname:str": 12,
+  "session_meta.payload.source.subagent.thread_spawn.agent_path:str": 12,
+  "session_meta.payload.source.subagent.thread_spawn.agent_role:NoneType": 12,
+  "session_meta.payload.source.subagent.thread_spawn.depth:int": 12,
+  "session_meta.payload.source.subagent.thread_spawn.parent_thread_id:str": 12,
+  "session_meta.payload.source:str": 69,
+  "session_meta.payload.subagent_history_start_ordinal:int": 29,
+  "session_meta.payload.thread_source:str": 102,
+  "session_meta.payload.timestamp:str": 102,
+  "session_meta.timestamp:str": 102,
+  "session_meta.type:str": 102,
+  "token_usage_record.ordinal:int": 2551,
+  "token_usage_record.payload.response_id:str": 2551,
+  "token_usage_record.payload.root_turn_id:str": 2551,
+  "token_usage_record.payload.session_id:str": 2551,
+  "token_usage_record.payload.thread_id:str": 2551,
+  "token_usage_record.payload.thread_token_usage.cache_write_input_tokens:int": 2551,
+  "token_usage_record.payload.thread_token_usage.cached_input_tokens:int": 2551,
+  "token_usage_record.payload.thread_token_usage.input_tokens:int": 2551,
+  "token_usage_record.payload.thread_token_usage.output_tokens:int": 2551,
+  "token_usage_record.payload.thread_token_usage.reasoning_output_tokens:int": 2551,
+  "token_usage_record.payload.thread_token_usage.total_tokens:int": 2551,
+  "token_usage_record.payload.turn_id:str": 2551,
+  "token_usage_record.payload.turn_token_usage.cache_write_input_tokens:int": 2551,
+  "token_usage_record.payload.turn_token_usage.cached_input_tokens:int": 2551,
+  "token_usage_record.payload.turn_token_usage.input_tokens:int": 2551,
+  "token_usage_record.payload.turn_token_usage.output_tokens:int": 2551,
+  "token_usage_record.payload.turn_token_usage.reasoning_output_tokens:int": 2551,
+  "token_usage_record.payload.turn_token_usage.total_tokens:int": 2551,
+  "token_usage_record.payload.usage.cache_write_input_tokens:int": 2551,
+  "token_usage_record.payload.usage.cached_input_tokens:int": 2551,
+  "token_usage_record.payload.usage.input_tokens:int": 2551,
+  "token_usage_record.payload.usage.output_tokens:int": 2551,
+  "token_usage_record.payload.usage.reasoning_output_tokens:int": 2551,
+  "token_usage_record.payload.usage.total_tokens:int": 2551,
+  "token_usage_record.timestamp:str": 2551,
+  "token_usage_record.type:str": 2551,
+  "turn_context.ordinal:int": 206,
+  "turn_context.payload.approval_policy:str": 206,
+  "turn_context.payload.approvals_reviewer:str": 206,
+  "turn_context.payload.collaboration_mode.mode:str": 206,
+  "turn_context.payload.collaboration_mode.settings.developer_instructions:NoneType": 154,
+  "turn_context.payload.collaboration_mode.settings.developer_instructions:str": 52,
+  "turn_context.payload.collaboration_mode.settings.model:str": 206,
+  "turn_context.payload.collaboration_mode.settings.reasoning_effort:str": 206,
+  "turn_context.payload.comp_hash:str": 206,
+  "turn_context.payload.cwd:str": 206,
+  "turn_context.payload.cyber_access_program:str": 188,
+  "turn_context.payload.disabled_plugin_ids[]:list": 206,
+  "turn_context.payload.effort:str": 206,
+  "turn_context.payload.file_system_sandbox_policy.entries[].access:str": 2090,
+  "turn_context.payload.file_system_sandbox_policy.entries[].missing_path_behavior:str": 1007,
+  "turn_context.payload.file_system_sandbox_policy.entries[].path.path:str": 1605,
+  "turn_context.payload.file_system_sandbox_policy.entries[].path.type:str": 2090,
+  "turn_context.payload.file_system_sandbox_policy.entries[].path.value.kind:str": 485,
+  "turn_context.payload.file_system_sandbox_policy.entries[]:list": 162,
+  "turn_context.payload.file_system_sandbox_policy.kind:str": 162,
+  "turn_context.payload.model:str": 206,
+  "turn_context.payload.multi_agent_version:str": 206,
+  "turn_context.payload.permission_profile.file_system.entries[].access:str": 2134,
+  "turn_context.payload.permission_profile.file_system.entries[].missing_path_behavior:str": 1007,
+  "turn_context.payload.permission_profile.file_system.entries[].path.path:str": 1605,
+  "turn_context.payload.permission_profile.file_system.entries[].path.type:str": 2134,
+  "turn_context.payload.permission_profile.file_system.entries[].path.value.kind:str": 529,
+  "turn_context.payload.permission_profile.file_system.entries[]:list": 206,
+  "turn_context.payload.permission_profile.file_system.type:str": 206,
+  "turn_context.payload.permission_profile.network:str": 206,
+  "turn_context.payload.permission_profile.type:str": 206,
+  "turn_context.payload.realtime_active:bool": 206,
+  "turn_context.payload.root_turn_id:str": 206,
+  "turn_context.payload.sandbox_policy.exclude_slash_tmp:bool": 86,
+  "turn_context.payload.sandbox_policy.exclude_tmpdir_env_var:bool": 86,
+  "turn_context.payload.sandbox_policy.network_access:bool": 86,
+  "turn_context.payload.sandbox_policy.type:str": 206,
+  "turn_context.payload.sandbox_policy.writable_roots[]:list": 86,
+  "turn_context.payload.sandbox_policy.writable_roots[]:str": 159,
+  "turn_context.payload.summary:str": 206,
+  "turn_context.payload.turn_id:str": 206,
+  "turn_context.timestamp:str": 206,
+  "turn_context.type:str": 206,
+  "world_state.ordinal:int": 154,
+  "world_state.payload.full:bool": 154,
+  "world_state.payload.state.agents_md.directory:str": 74,
+  "world_state.payload.state.agents_md.text:str": 74,
+  "world_state.payload.state.apps_instructions:bool": 80,
+  "world_state.payload.state.collaboration_mode.instructions:str": 80,
+  "world_state.payload.state.collaboration_mode.mode:str": 80,
+  "world_state.payload.state.collaboration_mode.model:str": 80,
+  "world_state.payload.state.context_window_guidance:str": 80,
+  "world_state.payload.state.environments.current_date:str": 83,
+  "world_state.payload.state.environments.environments.local.cwd:str": 80,
+  "world_state.payload.state.environments.environments.local.shell:str": 80,
+  "world_state.payload.state.environments.environments.local.status:str": 80,
+  "world_state.payload.state.environments.filesystem:str": 83,
+  "world_state.payload.state.environments.subagents:NoneType": 10,
+  "world_state.payload.state.environments.subagents:str": 66,
+  "world_state.payload.state.environments.timezone:str": 80,
+  "world_state.payload.state.environments_instructions:bool": 80,
+  "world_state.payload.state.git_attribution:bool": 74,
+  "world_state.payload.state.host_skills.body:str": 75,
+  "world_state.payload.state.host_skills.includeInstructions:bool": 74,
+  "world_state.payload.state.model.instructions:str": 71,
+  "world_state.payload.state.model.model:str": 71,
+  "world_state.payload.state.model:str": 9,
+  "world_state.payload.state.model_catalog:str": 80,
+  "world_state.payload.state.multi_agent_mode.mode:str": 74,
+  "world_state.payload.state.multi_agent_mode.usage_hint_hash:str": 84,
+  "world_state.payload.state.multi_agent_usage_hint:str": 74,
+  "world_state.payload.state.permissions.approved_command_prefixes[]:list": 80,
+  "world_state.payload.state.permissions.instructions:str": 82,
+  "world_state.payload.state.plugins_instructions:bool": 80,
+  "world_state.payload.state.realtime.active:bool": 80,
+  "world_state.payload.state.skills.includeInstructions:bool": 74,
+  "world_state.payload.state.tools.mcp__artifact_session:str": 21,
+  "world_state.payload.state.tools.mcp__codex_app:str": 10,
+  "world_state.payload.state.tools.mcp__codex_apps__chatgpt_space:str": 20,
+  "world_state.payload.state.tools.mcp__codex_apps__codex_document_control:str": 21,
+  "world_state.payload.state.tools.mcp__codex_apps__github:str": 20,
+  "world_state.payload.state.tools.mcp__codex_apps__gmail:str": 21,
+  "world_state.payload.state.tools.mcp__codex_apps__google_drive:str": 20,
+  "world_state.payload.state.tools.mcp__codex_apps__hotline:str": 21,
+  "world_state.payload.state.tools.mcp__codex_apps__pets:str": 21,
+  "world_state.payload.state.tools.mcp__codex_apps__plugin_management:str": 21,
+  "world_state.payload.state.tools.mcp__codex_apps__safety_settings:str": 1,
+  "world_state.payload.state.tools.mcp__codex_apps__search_service:str": 21,
+  "world_state.payload.state.tools.mcp__codex_apps__sites:str": 22,
+  "world_state.payload.state.tools.mcp__node_repl:str": 21,
+  "world_state.payload.state.tools.mcp__serena:NoneType": 1,
+  "world_state.payload.state.tools.mcp__serena:str": 22,
+  "world_state.payload.state.tools.mcp__tunnelMcp:str": 21,
+  "world_state.payload.state.top_level_tools.<dynamic-key>:NoneType": 10,
+  "world_state.payload.state.top_level_tools.<dynamic-key>:str": 855,
+  "world_state.payload.state.top_level_tools.clock:str": 65,
+  "world_state.payload.state.top_level_tools.collaboration:str": 65,
+  "world_state.payload.state.top_level_tools.functions:str": 71,
+  "world_state.payload.state.top_level_tools.mcp__cua_repl:str": 65,
+  "world_state.timestamp:str": 154,
+  "world_state.type:str": 154
+ }
+}

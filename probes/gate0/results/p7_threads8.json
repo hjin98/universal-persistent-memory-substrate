@@ -1,0 +1,116 @@
+{
+ "host": {
+  "python": "3.12.16",
+  "machine": "x86_64",
+  "cpus": 32,
+  "onnx_threads": 8
+ },
+ "versions": {
+  "jieba": "0.42.1",
+  "onnxruntime": "1.31.1",
+  "jieba_dict_sha256": "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8",
+  "e5_onnx_sha256": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
+ },
+ "load_ms": {
+  "lingua": 1.5,
+  "jieba": 416.1,
+  "e5": 870.2
+ },
+ "deterministic_within_process": true,
+ "output_digest": "ce3b1cd06f6d6ed8",
+ "examples": {
+  "zh_1": {
+   "lang_top": [
+    "CHINESE",
+    1.0
+   ],
+   "seg": [
+    "恢复",
+    "日志",
+    "先于",
+    "规范",
+    "存储",
+    "写入",
+    "，",
+    "因此",
+    "已",
+    "确认",
+    "的",
+    "提交"
+   ]
+  },
+  "mix_1": {
+   "lang_top": [
+    "CHINESE",
+    1.0
+   ],
+   "seg": [
+    "在",
+    " ",
+    "`",
+    "upms",
+    "_",
+    "search",
+    "`",
+    " ",
+    "里",
+    "用",
+    " ",
+    "plan"
+   ]
+  },
+  "en_1": {
+   "lang_top": [
+    "ENGLISH",
+    1.0
+   ],
+   "seg": [
+    "The",
+    " ",
+    "recovery",
+    " ",
+    "log",
+    " ",
+    "is",
+    " ",
+    "written",
+    " ",
+    "before",
+    " "
+   ]
+  }
+ },
+ "batch_equals_single_bitwise": true,
+ "batch_vs_single_max_abs_diff": 0.0,
+ "query_latency": {
+  "langid": {
+   "p50_ms": 0.007,
+   "p95_ms": 0.055,
+   "max_ms": 0.061
+  },
+  "segment": {
+   "p50_ms": 0.054,
+   "p95_ms": 0.087,
+   "max_ms": 0.094
+  },
+  "stem": {
+   "p50_ms": 0.001,
+   "p95_ms": 0.002,
+   "max_ms": 0.004
+  },
+  "embed": {
+   "p50_ms": 4.018,
+   "p95_ms": 4.777,
+   "max_ms": 5.167
+  },
+  "query_path_all_processors": {
+   "p50_ms": 4.177,
+   "p95_ms": 4.948,
+   "max_ms": 5.374
+  }
+ },
+ "index_throughput_spans_per_s": {
+  "analysis": 11810.3,
+  "embedding_batch32": 385.0
+ }
+}

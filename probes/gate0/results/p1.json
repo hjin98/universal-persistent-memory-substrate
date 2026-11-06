@@ -1,0 +1,73 @@
+{
+ "versions": {
+  "postgres": "postgres (PostgreSQL) 16.15",
+  "psycopg": "3.3.8"
+ },
+ "initdb_s": 0.75,
+ "start_s": 0.11,
+ "settings": {
+  "data_checksums": "on",
+  "wal_level": "replica",
+  "synchronous_commit": "on",
+  "fsync": "on",
+  "listen_addresses": ""
+ },
+ "commit_latency_ms": {
+  "p50": 1.867,
+  "p95": 1.969,
+  "max": 2.501
+ },
+ "crash_rounds": [
+  {
+   "round": 0,
+   "acknowledged_total": 179,
+   "missing_after_recovery": 0,
+   "unacknowledged_but_present": 0,
+   "recovery_start_s": 0.61
+  },
+  {
+   "round": 1,
+   "acknowledged_total": 326,
+   "missing_after_recovery": 0,
+   "unacknowledged_but_present": 0,
+   "recovery_start_s": 0.61
+  },
+  {
+   "round": 2,
+   "acknowledged_total": 597,
+   "missing_after_recovery": 0,
+   "unacknowledged_but_present": 0,
+   "recovery_start_s": 0.61
+  },
+  {
+   "round": 3,
+   "acknowledged_total": 726,
+   "missing_after_recovery": 0,
+   "unacknowledged_but_present": 0,
+   "recovery_start_s": 0.61
+  },
+  {
+   "round": 4,
+   "acknowledged_total": 969,
+   "missing_after_recovery": 0,
+   "unacknowledged_but_present": 0,
+   "recovery_start_s": 0.61
+  }
+ ],
+ "pg_checksums_check": {
+  "rc": 0,
+  "out": [
+   "Blocks scanned:  2825",
+   "Bad checksums:  0",
+   "Data checksum version: 1"
+  ]
+ },
+ "footprint": {
+  "rows": 969,
+  "payload_bytes": 400197,
+  "table_total_bytes": 802816,
+  "database_bytes": 8231959,
+  "table_bytes_per_payload_byte": 2.01,
+  "pg_wal_bytes": 16777216
+ }
+}
