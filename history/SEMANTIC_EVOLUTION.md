@@ -412,13 +412,13 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Affected:** `AGENTS.md` (authority statement), `workplans/README.md`.
 - **Disposition:** Gate 0 is not passed; no evaluation value is set; the pilot's class, language and workload claims remain the owner's to decide with the qualification plan after calibration.
 
-## 2026-11-06 — Gate 0 specification package drafted and reviewed (not accepted)
+## 2026-11-06 — Gate 0 specification package drafted, reviewed and, in part, ratified
 
 - **Previous:** Gate 0 lacked a bound profile, a bounded D4 specification and an executable test specification (core 6.21 §16).
 - **Replacement (proposed, unratified):** a pilot profile binding, a D4 specification for Slice 1a-core (log-first recovery-log commit with decision entries, send-owner release fencing, per-input context reservation, scheduled bulk deletion) and an executable evidence specification with a clause-level inventory of the D4 contracts. Codex passed the D4 specification and the evidence specification; the owner decided D-123 to D-132 ("I accept all. Proceed."); the probes that need neither a secondary node nor a KMS ran on synthetic data; the profile awaits owner bindings and the remaining probes; probe P-6 raised SC-P6-01, a sustained challenge to the core's context-allocation rule under Codex, routed to D3.
 - **Trigger:** the owner's instruction to work autonomously toward Gate 0 (6 November 2026) and eighteen Codex review rounds.
 - **Affected:** `workplans/README.md`; the Gate 0 candidate, change-history, request, review, proposed-decision and owner-question files of this date.
-- **Disposition:** nothing ratified; Gate 0 not passed; open owner questions in `UPMS_Gate0_Owner_Questions_2_2026-11-06.md`.
+- **Disposition:** the D4 specification 0.12 and evidence specification 1.9, revised to core 6.25's context modes, were ratified on 6 November 2026 with D-138 to D-142 (`UPMS_Owner_Ratification_D4_0_12_Evidence_1_9_2026-11-06.md`); the proposal is accepted as direction and D-1 to D-100 confirmed (D-138); Gate 0 is not passed: the profile awaits the second machine, the encrypted volume and OpenBao, and probes P-2, P-3, P-8 and P-10.
 
 ## 2026-11-06 — Context reaches the agent in two modes (ratified)
 
