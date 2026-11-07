@@ -124,6 +124,9 @@ ENCRYPTED, PLAIN = "encrypted", "unencrypted"
 # these others (dm-integrity, dm-verity, LUKS2 integrity subdevices) encrypt nothing
 CRYPT_ENCRYPTING = {"LUKS1", "LUKS2", "PLAIN", "TCRYPT", "BITLK", "FVAULT2"}
 CRYPT_NOT_ENCRYPTING = {"INTEGRITY", "VERITY", "SUBDEV"}
+NULL_CIPHER_LIMIT = ("The cipher of a dm-crypt mapping cannot be read without administrator rights, "
+                     "so a mapping deliberately set to the null cipher (cipher_null, no encryption) "
+                     "is not detected; check with sudo dmsetup table.")
 
 
 def encryption_of(h, key, seen=None):
@@ -208,7 +211,8 @@ def network_block(h, key, seen=None):
     if name.startswith(NETWORK_BLOCK):
         return "network"
     real = os.path.realpath(h.p(base))
-    if any(m in real for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):  # iSCSI, NVMe-oF, Fibre Channel
+    relative = unroot(h, real)
+    if any(m in relative for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):  # iSCSI, NVMe-oF, Fibre Channel
         return "network"
     part = h.entry(base + "/partition")
     if part == UNREADABLE:
@@ -247,7 +251,7 @@ def network_block(h, key, seen=None):
         if name.startswith(prefixes):
             # the disk's own interface must be shown by its sysfs path: a SCSI name alone
             # can be a remote disk (SRP, or any transport this check does not recognize)
-            return "local" if any(m in real for m in markers) else UNKNOWN
+            return "local" if any(m in relative for m in markers) else UNKNOWN
     return UNKNOWN
 
 
@@ -320,7 +324,7 @@ def check_swap(h):
             out.append(finding("swap", UNKNOWN, "Swap %s has a type this check does not know (%s)" % (name, kind), "", act)); continue
         enc = encryption_of(h, key) if key else UNKNOWN
         if enc == ENCRYPTED:
-            out.append(finding("swap", OK, "Swap %s is entirely on encrypted storage" % label))
+            out.append(finding("swap", OK, "Swap %s is entirely on encrypted storage" % label, NULL_CIPHER_LIMIT))
         elif enc == PLAIN:
             out.append(finding("swap", WARN, "Swap %s is not (entirely) encrypted" % label,
                                "Memory pages of any process, the agent runtime's copies of retrieved memory among them, can be written to it in plaintext and stay on disk after use.",
@@ -372,7 +376,7 @@ def check_hibernation(h):
                         "UPMS's decrypted caches and keys still in memory are written to it.", "Use an encrypted resume destination, or disable hibernation.")]
     if UNKNOWN in results:
         return [finding("hibernation", UNKNOWN, "Hibernation is configured (%s), but whether its destination is encrypted could not be established" % ", ".join(specs), "", "Check the resume device, or disable hibernation.")]
-    return [finding("hibernation", INFO, "Hibernation is configured onto encrypted storage (%s)" % ", ".join(specs))]
+    return [finding("hibernation", INFO, "Hibernation is configured onto encrypted storage (%s)" % ", ".join(specs), NULL_CIPHER_LIMIT)]
 
 
 def check_core_dumps(h):
@@ -386,12 +390,13 @@ def check_core_dumps(h):
             out.append(finding("crash-dumps", UNKNOWN, "The crash-dump handler (kernel.core_pattern) is empty, which this check does not interpret", "", "Check kernel.core_pattern with sysctl."))
         elif pattern.startswith("|"):
             words = pattern[1:].split()
-            handler = os.path.basename(words[0]) if words else "a handler"
-            where = {"apport": "/var/crash", "systemd-coredump": "/var/lib/systemd/coredump"}
-            loc = next((v for k, v in where.items() if k in handler), "the handler's own store")
+            handler = words[0] if words else "a handler"
+            where = {"/usr/lib/systemd/systemd-coredump": "/var/lib/systemd/coredump",
+                     "/lib/systemd/systemd-coredump": "/var/lib/systemd/coredump"}
+            loc = "/var/crash" if os.path.basename(handler) == "apport" else where.get(handler, "the handler's own store")
             kept = dumps_kept(h, handler)
             pending = ""
-            if "apport" in handler:
+            if os.path.basename(handler) == "apport":
                 t = h.read("/etc/default/apport")
                 vals = [l.split("=", 1)[1].strip().strip('"') for l in (text(t) or "").splitlines() if l.strip().startswith("enabled=")]
                 if vals and vals[-1] == "0":
@@ -401,7 +406,7 @@ def check_core_dumps(h):
                                    "UPMS's own processes are not dumped (D4 §9.6).", ""))
             elif kept == UNKNOWN:
                 out.append(finding("crash-dumps", UNKNOWN, "Crash dumps of user processes go to %s, but whether it keeps them could not be established" % handler,
-                                   "", "Check the handler's configuration (for apport /etc/default/apport, for systemd-coredump the [Coredump] Storage= and ProcessSizeMax= settings in coredump.conf and its drop-ins)."))
+                                   "An applicable systemd-coredump configuration file could not be read or is not in the plain form this check reads exactly (a line ends with a backslash).", "Check the handler's configuration (for apport /etc/default/apport, for systemd-coredump the [Coredump] Storage= and ProcessSizeMax= settings in coredump.conf and its drop-ins)."))
             else:
                 out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are kept by %s in %s" % (handler, loc),
                                    "UPMS's own processes are not dumped (D4 §9.6), but a crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to disk in plaintext (D-145)." + pending,
@@ -429,13 +434,13 @@ def check_core_dumps(h):
 
 def dumps_kept(h, handler):
     """'yes', 'no' or UNKNOWN: whether a crash-dump handler keeps the dumps it receives."""
-    if handler in ("false", "true", "cat") or handler.endswith("/false"):
+    if handler in ("/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"):
         return "no"
-    if "apport" in handler:
+    if os.path.basename(handler) == "apport":
         # the kernel still hands crashes to apport, which collects them whatever /etc/default/apport
         # now says: enabled=0 takes effect only when the apport service is stopped and resets the pattern
         return "yes"
-    if "systemd-coredump" in handler:
+    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):
         conf = coredump_config(h)
         if conf is None:
             return UNKNOWN
@@ -452,10 +457,11 @@ def is_zero_size(v):
 
 
 def coredump_config(h):
-    """systemd-coredump's effective [Coredump] settings, as systemd reads them: the main
+    """systemd-coredump's [Coredump] settings in plain configuration files: the main
     coredump.conf from the highest-priority directory that has one, then every drop-in
     coredump.conf.d/*.conf in name order, a name in a higher-priority directory masking the
-    same name below it; later assignments win. None when an applicable source cannot be read."""
+    same name below it; later assignments win. None when an applicable source cannot be read
+    or any physical line ends with a backslash after trailing whitespace is stripped."""
     main = None
     for d in COREDUMP_DIRS:
         t = h.read(d + "/coredump.conf")
@@ -481,10 +487,10 @@ def coredump_config(h):
     conf, section = {}, None
     for t in texts:
         section = None
-        logical = logical_lines(t)
-        if logical is None:
+        if any(raw.rstrip().endswith("\\") for raw in t.splitlines()):
             return None
-        for l in logical:
+        for raw in t.splitlines():
+            l = raw.strip()
             if not l or l[0] in "#;":
                 continue
             if l.startswith("[") and l.endswith("]"):
@@ -494,24 +500,6 @@ def coredump_config(h):
                 k, v = l.split("=", 1)
                 conf[k.strip()] = v.strip()
     return conf
-
-
-def logical_lines(t):
-    """The logical lines of a systemd configuration file: a line ending in a backslash
-    continues on the next, the backslash becoming a space. A comment inside a continued
-    line is a form this check does not interpret, so the file's meaning is not established (None)."""
-    out, cur = [], None
-    for raw in t.splitlines():
-        l = raw.strip()
-        if cur is not None and l[:1] in ("#", ";"):
-            return None
-        piece = l[:-1] + " " if l.endswith("\\") else l
-        cur = piece if cur is None else cur + piece
-        if not l.endswith("\\"):
-            out.append(cur.strip()); cur = None
-    if cur is not None:
-        out.append(cur.strip())
-    return out
 
 
 def check_ptrace(h):
@@ -656,7 +644,7 @@ def check_disk(h, data_dir):
     key = key_of_path(h, data_dir)
     enc = encryption_of(h, key) if key else UNKNOWN
     if enc == ENCRYPTED:
-        return [finding("disk-encryption", INFO, "The data directory's disk is encrypted (an extra layer; not required, D-143)")]
+        return [finding("disk-encryption", INFO, "The data directory's disk is encrypted (an extra layer; not required, D-143)", NULL_CIPHER_LIMIT)]
     if enc == PLAIN:
         return [finding("disk-encryption", INFO, "The data directory's disk is not encrypted",
                         "Not required: UPMS encrypts what it stores itself (D-143). Swap, hibernation and other programs' files on this disk are not covered by that.", "")]

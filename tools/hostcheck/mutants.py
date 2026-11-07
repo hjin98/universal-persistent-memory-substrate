@@ -18,12 +18,13 @@ the unit tests against it.
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on thirteen packages whose answer is known
+- Before the mutants, the classifier is checked on seventeen packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
   failures, and a recurring body fault whose unchanged-checker rerun fails in setup, which
-  must be harness failures, and a real mutant, a real mutant with a
-  teardown failure and a checker exception, which must be caught); the run stops if any
-  is misclassified.
+  must be harness failures; stalls in setup or in a body that also stalls unchanged, also
+  harness failures; and a real mutant, a real mutant with a teardown failure, a failing
+  subtest, a checker exception and a genuine hang, which must be caught); the run stops if
+  any is misclassified.
 
 Run from this directory: python3 -B mutants.py   (a few minutes; writes only to a temporary directory)
 """
@@ -74,7 +75,7 @@ muts = [
  ('            if section == "Coredump" and "=" in l:', '            if "=" in l:', 'sections ignored'),
  ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS[:1]:   # lowest first', 'vendor and runtime drop-ins ignored'),
  ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS:   # lowest first', 'a lower drop-in masks a higher one'),
- ('    if any(m in real for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):', '    if any(m in real for m in ("/session", "iscsi")):', 'NVMe-oF and Fibre Channel paths treated as local'),
+ ('    if any(m in relative for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):', '    if any(m in relative for m in ("/session", "iscsi")):', 'NVMe-oF and Fibre Channel paths treated as local'),
  ('    if part == "file":   # a partition: judged by the disk that holds it', '    if False:   # a partition: judged by the disk that holds it', 'partitions not followed to their disk'),
  ('        return network_block(h, m[2], seen) if m[1] in LOCAL_FS else UNKNOWN', '        return "local"', 'loop backing storage not examined'),
  ('        return "network" if t in ("tcp", "rdma", "fc") else "local" if t == "pcie" else UNKNOWN', '        return "network" if t in ("tcp", "rdma", "fc") else "local"', 'unrecognized NVMe transport taken as local'),
@@ -88,12 +89,17 @@ muts = [
  ('            paths += [(os.path.join(h.env[var], sub), name) for sub in subs]', '            pass', 'relocated record roots ignored'),
  ('                  (".gemini/antigravity-cli/brain", "Antigravity")]', '                  ]', 'Antigravity transcripts not searched'),
  ('                section = l[1:-1]   # compared exactly', '                section = l[1:-1].strip()   # compared exactly', 'section names normalized'),
- ('        logical = logical_lines(t)', '        logical = [x.strip() for x in t.splitlines()]', 'continued lines read as separate lines'),
- ('        if cur is not None and l[:1] in ("#", ";"):\n            return None', '        if cur is not None and l[:1] in ("#", ";"):\n            continue', 'a comment inside a continued line accepted'),
- ('            return "local" if any(m in real for m in markers) else UNKNOWN', '            return "local"', 'a disk name taken as its transport'),
- ('CRYPT_ENCRYPTING = {"LUKS1"', 'CRYPT_ENCRYPTING = {"INTEGRITY", "VERITY", "SUBDEV", "LUKS1"', 'integrity and verity taken as encryption'),
+ (r'        if any(raw.rstrip().endswith("\\") for raw in t.splitlines()):' '\n            return None', '', 'plain-form backslash check removed'),
+ ('    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '    if "systemd-coredump" in handler:', 'systemd-coredump identity matched by substring'),
+ ('    if handler in ("/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"):', '    if os.path.basename(handler) in ("false", "true", "cat"):', 'discarding handlers matched by basename'),
+ ('    relative = unroot(h, real)', '    relative = real', 'transport markers tested on absolute path'),
+ ('"Swap %s is entirely on encrypted storage" % label, NULL_CIPHER_LIMIT', '"Swap %s is entirely on encrypted storage" % label', 'swap null-cipher limit omitted'),
+ ('            return "local" if any(m in relative for m in markers) else UNKNOWN', '            return "local"', 'a disk name taken as its transport'),
+ ('CRYPT_ENCRYPTING = {"LUKS1"', 'CRYPT_ENCRYPTING = {"INTEGRITY", "LUKS1"', 'integrity taken as encryption'),
+ ('CRYPT_ENCRYPTING = {"LUKS1"', 'CRYPT_ENCRYPTING = {"VERITY", "LUKS1"', 'verity taken as encryption'),
+ ('CRYPT_ENCRYPTING = {"LUKS1"', 'CRYPT_ENCRYPTING = {"SUBDEV", "LUKS1"', 'LUKS2 subdevices taken as encryption'),
  ('            return UNKNOWN          # a cryptsetup type this check does not know', '            return ENCRYPTED          # a cryptsetup type this check does not know', 'unknown cryptsetup types taken as encryption'),
- ('        return "yes"\n    if "systemd-coredump" in handler:', '        return "no" if "enabled=0" in (text(h.read("/etc/default/apport")) or "") else "yes"\n    if "systemd-coredump" in handler:', 'an unapplied apport setting taken as effective'),
+ ('        return "yes"\n    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '        return "no" if "enabled=0" in (text(h.read("/etc/default/apport")) or "") else "yes"\n    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', 'an unapplied apport setting taken as effective'),
  ('    if bad:   # the table is accepted only whole', '    if False:   # the table is accepted only whole', 'the swap table accepted in part'),
  ('        if parent == cur or cur == os.path.realpath(h.top):', '        if parent == cur:', 'the sync search ignores its boundary'),
  ('    bad = [r for r in rows if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4])]', '    bad = [r for r in rows if len(r) < 5]', 'swap row fields not validated'),
@@ -110,7 +116,7 @@ OUTER = {}
 for var, sub in (('CODEX_HOME', 'sessions'), ('CLAUDE_CONFIG_DIR', 'projects')):
     OUTER[var] = os.path.join(M, 'outer-' + var.lower())
     os.makedirs(os.path.join(OUTER[var], sub), exist_ok=True)
-OUTER['TMPDIR'] = os.path.join(M, 'Dropbox', 'tmp')   # a fixture that searched above its base would find this
+OUTER['TMPDIR'] = os.path.join(M, 'Dropbox', 'iscsi', 'session1', 'rport-1', 'nvme-fabrics', 'ata1', 'usb1', 'virtio1', 'tmp')  # outer names must never supply sync or transport evidence
 os.makedirs(OUTER['TMPDIR'], exist_ok=True)
 
 # Placed in each package: runs the suite, or the tests named on its command line, and
@@ -173,10 +179,20 @@ class Result(unittest.TextTestResult):
         self._rec(test, 'FAIL', err); super().addFailure(test, err)
     def addError(self, test, err):
         self._rec(test, 'ERROR', err); super().addError(test, err)
+    def addSubTest(self, test, subtest, err):
+        # a failing subtest is a failure of its test, raised inside that test's body
+        if err is not None:
+            try:
+                err[1]._upms_phase = 'body'
+            except Exception:
+                pass
+            self._rec(test, 'FAIL' if issubclass(err[0], test.failureException) else 'ERROR', err)
+        super().addSubTest(test, subtest, err)
 names = sys.argv[1:] or ['test_upms_hostcheck']
 suite = unittest.defaultTestLoader.loadTestsFromNames(names)
 res = unittest.TextTestRunner(resultclass=Result, verbosity=0).run(suite)
-json.dump({'ran': res.testsRun, 'ids': ran_ids, 'started': started, 'completed': completed, 'failures': out}, open('outcomes.json', 'w'))
+failed = {f['id'] for f in out if f['phase'] == 'body'}   # a body that returned but had a failing subtest did not complete cleanly
+json.dump({'ran': res.testsRun, 'ids': ran_ids, 'started': started, 'completed': [t for t in completed if t not in failed], 'failures': out}, open('outcomes.json', 'w'))
 sys.exit(0 if res.wasSuccessful() else 1)
 """
 
@@ -341,6 +357,7 @@ checks = [
     ('a stall in setup, before the checker is called', src, ASSETS, setup_stall, None, 'harness'),
     ('a stall in a test body that also stalls with the unchanged checker', variant, ASSETS, body_stall, None, 'harness'),
     ('a genuine hang caused by a mutant (reaping holds the report)', src.replace('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 1), ASSETS, None, None, 'caught'),
+    ('a genuine behavioral failure inside a subtest (systemd-coredump identity matched by substring)', src.replace('    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '    if "systemd-coredump" in handler:', 1), ASSETS, None, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
 ]
 bad = 0

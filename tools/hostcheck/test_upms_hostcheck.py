@@ -9,6 +9,12 @@ from unittest import mock
 import upms_hostcheck as hc
 
 
+def wr(path, text):
+    """Write a fixture file and close it."""
+    with open(path, "w") as f:
+        f.write(text)
+
+
 class FakeHost(unittest.TestCase):
     def setUp(self):
         # R28-05: everything a test creates lives under one base, which also bounds the
@@ -259,9 +265,24 @@ class TestEncryptionOf(FakeHost):
             self.skipTest("root can read anything")
         self.assertEqual(hc.encryption_of(self.h, "253:5"), hc.UNKNOWN)
 
+    def test_luks2_subdevice_over_plain_is_plain(self):
+        self.blockdev("8:2", "sda2")
+        self.blockdev("253:22", "dm-22", uuid="CRYPT-SUBDEV-abc-x", slaves=["sda2"])
+        self.assertEqual(hc.encryption_of(self.h, "253:22"), hc.PLAIN)
+
+    def test_luks2_subdevice_over_encrypted_is_encrypted(self):
+        self.blockdev("253:0", "dm-0", uuid="CRYPT-LUKS2-abc-x")
+        self.blockdev("253:22", "dm-22", uuid="CRYPT-SUBDEV-abc-x", slaves=["dm-0"])
+        self.assertEqual(hc.encryption_of(self.h, "253:22"), hc.ENCRYPTED)
+
+    def test_luks2_subdevice_over_unresolved_is_unknown(self):
+        self.blockdev("253:22", "dm-22", uuid="CRYPT-SUBDEV-abc-x", slaves=["ghost"])
+        self.assertEqual(hc.encryption_of(self.h, "253:22"), hc.UNKNOWN)
+
 
 class TestDeviceNodes(unittest.TestCase):
     def test_real_nodes(self):
+        """Live smoke check of the real /dev, not an isolated fixture."""
         h = hc.Host("/")
         self.assertIsNone(h.devnum("/dev/null"))          # a character device is not a block device
         self.assertIsNone(h.devnum(hc.__file__))          # nor is a regular file
@@ -291,7 +312,9 @@ class TestSwap(FakeHost):
 
     def test_encrypted_swapfile_ok(self):
         self.swapfile_on(crypt=True)
-        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
+        fs = hc.check_swap(self.h)
+        self.assertEqual(self.lv(fs, "swap"), [hc.OK])
+        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
 
     def test_swap_partition_by_sysfs(self):
         self.blockdev("8:18", "sdb2")
@@ -314,7 +337,9 @@ class TestSwap(FakeHost):
 
     def test_zram_encrypted_backing_ok(self):
         self.zram("/dev/dm-7\n"); self.blockdev("253:7", "dm-7", crypt=True)
-        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
+        fs = hc.check_swap(self.h)
+        self.assertEqual(self.lv(fs, "swap"), [hc.OK])
+        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
 
     def test_zram_backing_absent_unknown(self):
         self.zram()
@@ -341,7 +366,9 @@ class TestSwap(FakeHost):
         # an alias node is resolved by its device number, not its name
         self.blockdev("253:0", "dm-0", crypt=True); self.nodes["/dev/mapper/cryptswap"] = "253:0"
         self.put("/proc/swaps", self.SWAPS + "/dev/mapper/cryptswap partition 1024 0 -2\n")
-        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
+        fs = hc.check_swap(self.h)
+        self.assertEqual(self.lv(fs, "swap"), [hc.OK])
+        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
 
     def test_zram_identified_by_number_not_name(self):
         # a node named zram5 that is really sda2 is a partition; an alias of zram0 is zram
@@ -426,7 +453,9 @@ class TestHibernation(FakeHost):
 
     def test_encrypted_destination_info(self):
         self.offer(); self.put("/sys/power/resume", "253:0\n"); self.blockdev("253:0", "dm-0", crypt=True)
-        self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.INFO])
+        fs = hc.check_hibernation(self.h)
+        self.assertEqual(self.lv(fs, "hibernation"), [hc.INFO])
+        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
 
     def test_unresolved_destination_unknown(self):
         self.offer(); self.put("/proc/cmdline", "ro resume=UUID=deadbeef\n"); self.put("/sys/power/resume", "0:0\n")
@@ -493,16 +522,58 @@ class TestCrashAndMemory(FakeHost):
         self.assertEqual(lv(), [hc.WARN, hc.OK])
 
     def test_coredump_exact_sections_and_logical_lines(self):
-        # R28-01: "[ Coredump ]" is another section; a continued line belongs to the key it continues
+        # Exact sections still apply; D-147 rejects every continued form instead of interpreting it.
+        # Keep the existing test name because TEST_MATRIX.md cites it.
         lv = self.coredump()
         self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\nProcessSizeMax=1G\n[ Coredump ]\nStorage=none\nProcessSizeMax=0\n")
         self.assertEqual(lv(), [hc.WARN, hc.OK])
         self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=1G\nX-Note=continued \\\nProcessSizeMax=0\n")
-        self.assertEqual(lv(), [hc.WARN, hc.OK])
+        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
         self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=\\\nnone\nProcessSizeMax=0\n")   # a value continued onto the next line
-        self.assertEqual(lv(), [hc.INFO, hc.OK])
+        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
         self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=1G \\\n# a comment inside a continued line\n0\n")
         self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])   # a form it does not interpret
+
+    def test_coredump_backslash_forms_unknown(self):
+        self.coredump()
+        plain = "[Coredump]\nStorage=none\nProcessSizeMax=0\n"
+        forms = ("# operational note " + "\\" + "\nProcessSizeMax=1G\n",
+                 "X-Note=" + "\\" * 2 + "\nProcessSizeMax=1G\n",
+                 "; comment " + "\\" + "  \t\n",
+                 "[Other]\nX-Note=continued " + "\\" + "\nvalue\n",
+                 "X-Note=dangling " + "\\")
+        for path in ("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d/50-local.conf"):
+            for form in forms:
+                with self.subTest(path=path, form=form):
+                    self.put("/etc/systemd/coredump.conf", plain)
+                    self.put(path, plain + form)
+                    fs = hc.check_core_dumps(self.h)
+                    self.assertEqual(self.lv(fs, "crash-dumps"), [hc.UNKNOWN, hc.OK])
+                    self.assertIn("not in the plain form this check reads exactly", fs[0]["detail"])
+                    self.assertIn("Storage=", fs[0]["action"])
+                    self.assertIn("ProcessSizeMax=", fs[0]["action"])
+
+    def test_systemd_coredump_exact_handler_paths(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\n# plain comment\n; another comment\n\nStorage=none\nProcessSizeMax=0\n")
+        for handler, level in (("/usr/lib/systemd/systemd-coredump", hc.INFO),
+                               ("/lib/systemd/systemd-coredump", hc.INFO),
+                               ("/usr/local/bin/systemd-coredump-with-copy", hc.WARN),
+                               ("/usr/local/bin/systemd-coredump", hc.WARN)):
+            with self.subTest(handler=handler):
+                self.put("/proc/sys/kernel/core_pattern", "|%s %%P %%u\n" % handler)
+                self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [level, hc.OK])
+
+    def test_discarding_handler_exact_paths(self):
+        self.put("/sys/kernel/kexec_crash_loaded", "0\n")
+        for handler, level in (("/bin/false", hc.INFO), ("/usr/bin/false", hc.INFO),
+                               ("/bin/true", hc.INFO), ("/usr/bin/true", hc.INFO),
+                               ("/usr/local/bin/false-logger", hc.WARN), ("/bin/cat", hc.WARN),
+                               ("/usr/local/bin/false", hc.WARN), ("/usr/local/bin/true", hc.WARN),
+                               ("false", hc.WARN), ("true", hc.WARN)):
+            with self.subTest(handler=handler):
+                self.put("/proc/sys/kernel/core_pattern", "|%s\n" % handler)
+                self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [level, hc.OK])
 
     def test_coredump_hierarchy_and_sections(self):
         # R27-01: precedence across directories, masking by name, and sections
@@ -615,10 +686,10 @@ class TestDataDirectory(FakeHost):
         """A sysfs device directory at `path` (under the fake root), linked from /sys/dev/block/<key>."""
         real = os.path.join(self.root, path.lstrip("/"))
         os.makedirs(real, exist_ok=True)
-        open(os.path.join(real, "dev"), "w").write(key + "\n")
-        open(os.path.join(real, "uevent"), "w").write("DEVNAME=%s\n" % name)
+        wr(os.path.join(real, "dev"), key + "\n")
+        wr(os.path.join(real, "uevent"), "DEVNAME=%s\n" % name)
         if partition:
-            open(os.path.join(real, "partition"), "w").write("1\n")
+            wr(os.path.join(real, "partition"), "1\n")
         os.makedirs(os.path.join(self.root, "sys/dev/block"), exist_ok=True)
         os.symlink(real, os.path.join(self.root, "sys/dev/block", key))
         return real
@@ -629,12 +700,12 @@ class TestDataDirectory(FakeHost):
         try:
             disk = self.sysfs_disk("/sys/devices/pci0000:00/nvme/nvme1/nvme1n1", "259:4", "nvme1n1")
             self.sysfs_disk("/sys/devices/pci0000:00/nvme/nvme1/nvme1n1/nvme1n1p1", "259:5", "nvme1n1p1", partition=True)
-            os.makedirs(os.path.join(disk, "device")); open(os.path.join(disk, "device", "transport"), "w").write("tcp\n")
+            os.makedirs(os.path.join(disk, "device")); wr(os.path.join(disk, "device", "transport"), "tcp\n")
             self.mounts(("/", "ext4", 0, 1, "259:5"))
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
-            open(os.path.join(disk, "device", "transport"), "w").write("pcie\n")
+            wr(os.path.join(disk, "device", "transport"), "pcie\n")
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
-            open(os.path.join(disk, "device", "transport"), "w").write("loop\n")   # an unrecognized transport
+            wr(os.path.join(disk, "device", "transport"), "loop\n")   # an unrecognized transport
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
             os.remove(os.path.join(disk, "device", "transport"))   # transport not established
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
@@ -657,7 +728,7 @@ class TestDataDirectory(FakeHost):
         # R27-02: a loop device is judged by the storage of its backing file
         d = tempfile.mkdtemp(prefix="hcdata"); store = tempfile.mkdtemp(prefix="hcstore")
         try:
-            img = os.path.join(store, "disk.img"); open(img, "w").close()
+            img = os.path.join(store, "disk.img"); wr(img, "")
             self.blockdev("7:0", "loop0"); self.put("/sys/dev/block/7:0/loop/backing_file", img + "\n")
             rs = os.path.realpath(store)
             self.mounts(("/", "ext4", 0, 1, "7:0"), (rs, "nfs4", 1, 2, "0:50"))
@@ -693,6 +764,23 @@ class TestDataDirectory(FakeHost):
         finally:
             shutil.rmtree(d)
 
+    def test_outer_sysfs_transport_markers_ignored(self):
+        # R29-03: identical device topology must mean the same thing under either outer path.
+        original = self.root
+        try:
+            for outer in ("clean", "iscsi/session1/rport-1/nvme-fabrics/ata1/usb1/virtio1/vbd-1/xen1/mmc1"):
+                with self.subTest(outer=outer):
+                    self.root = os.path.join(self.base, outer, "root")
+                    self.h.root = self.root
+                    self.blockdev("8:0", "sda")  # local SATA topology
+                    self.blockdev("8:16", "sdb", path="/sys/devices/somebus/block/sdb")
+                    self.blockdev("8:32", "sdc", path="/sys/devices/session2/block/sdc")
+                    self.assertEqual(hc.network_block(self.h, "8:0"), "local")
+                    self.assertEqual(hc.network_block(self.h, "8:16"), hc.UNKNOWN)
+                    self.assertEqual(hc.network_block(self.h, "8:32"), "network")
+        finally:
+            self.root = self.h.root = original
+
     def test_scsi_disk_needs_a_local_interface(self):
         # R28-02: a SCSI name is not a transport; SATA, USB and virtio-scsi are local, SRP and the unrecognized are not
         d = tempfile.mkdtemp(prefix="hcdata")
@@ -719,7 +807,7 @@ class TestDataDirectory(FakeHost):
         d = tempfile.mkdtemp(prefix="hcdata")
         try:
             real = os.path.join(self.root, "sys/devices/platform/host3/session1/target3:0:0/3:0:0:0/block/sdb")
-            os.makedirs(real); open(os.path.join(real, "uevent"), "w").write("MAJOR=8\nMINOR=16\nDEVNAME=sdb\n")
+            os.makedirs(real); wr(os.path.join(real, "uevent"), "MAJOR=8\nMINOR=16\nDEVNAME=sdb\n")
             os.makedirs(os.path.join(self.root, "sys/dev/block"), exist_ok=True)
             os.symlink(real, os.path.join(self.root, "sys/dev/block/8:16"))
             self.mounts(("/", "ext4", 0, 1, "8:16"))
@@ -867,7 +955,7 @@ class TestDataDirectory(FakeHost):
 
     def test_sync_marker_warns(self):
         d = os.path.join(self.home, "work", "upms"); os.makedirs(d)
-        open(os.path.join(self.home, "work", ".stfolder"), "w").close()
+        wr(os.path.join(self.home, "work", ".stfolder"), "")
         self.mounts(("/", "ext4"))
         self.assertTrue(any(f["level"] == hc.WARN and "Syncthing" in f["summary"] for f in hc.check_data_dir(self.h, d)))
 
@@ -883,7 +971,9 @@ class TestDisk(FakeHost):
         self.h2 = hc.Host("/", home=self.home, system="Linux", env={})
         # the data directory is resolved against the real path, its device in the fake sysfs
         with mock.patch.object(hc, "key_of_path", return_value=key):
-            self.assertEqual(self.lv(hc.check_disk(self.h, d), "disk-encryption"), [hc.INFO])
+            fs = hc.check_disk(self.h, d)
+        self.assertEqual(self.lv(fs, "disk-encryption"), [hc.INFO])
+        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
 
     def test_unencrypted_is_info(self):
         self.blockdev("8:2", "sda2")

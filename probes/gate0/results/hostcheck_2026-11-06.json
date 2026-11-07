@@ -1,8 +1,8 @@
 {
  "run": {
-  "checker_sha256": "411f2f6642721d556bbd27c4aaf8e2004f4aefc4b2d28588617c7a4bd0c1f3fe",
+  "checker_sha256": "d3d9d699366dd561db5fff6ac02967f4b7d454fcf34d88bf726826333f322a52",
   "python": "3.10.12",
-  "time": "2026-11-06T23:46:45-0600"
+  "time": "2026-11-07T05:14:58-0600"
  },
  "findings": [
   {
@@ -22,7 +22,7 @@
   {
    "check": "crash-dumps",
    "level": "WARN",
-   "summary": "Crash dumps of user processes are kept by apport in /var/crash",
+   "summary": "Crash dumps of user processes are kept by /usr/share/apport/apport in /var/crash",
    "detail": "UPMS's own processes are not dumped (D4 \u00a79.6), but a crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to disk in plaintext (D-145).",
    "action": "Turn off storage of user crash dumps and apply the change (for apport: enabled=0 in /etc/default/apport, then sudo systemctl stop apport so kernel.core_pattern no longer names it, and check it with sysctl kernel.core_pattern; for systemd-coredump: both Storage=none and ProcessSizeMax=0 in the [Coredump] section of coredump.conf, since Storage=none alone still writes each dump to disk while it is processed, D-146), or keep them on encrypted storage."
   },
