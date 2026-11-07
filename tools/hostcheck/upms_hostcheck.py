@@ -356,7 +356,8 @@ def check_hibernation(h):
         if w.startswith("resume="):
             specs.append(w[len("resume="):])
     if not specs:
-        swap = [f["level"] for f in check_swap(h)]
+        swap_findings = check_swap(h)
+        swap = [f["level"] for f in swap_findings]
         if WARN in swap:
             return [finding("hibernation", WARN, "Hibernation is offered with no resume destination set in the kernel, and an unencrypted swap area is active",
                             "User-space tools such as systemd choose a destination at hibernation time, normally an active swap area; the whole of memory, UPMS's caches and keys included, can then be written to unencrypted swap (D-145).",
@@ -365,7 +366,7 @@ def check_hibernation(h):
             return [finding("hibernation", UNKNOWN, "Hibernation is offered with no resume destination set in the kernel, and whether the active swap is encrypted could not be established",
                             "", "Check your swap with swapon --show, or disable hibernation.")]
         return [finding("hibernation", INFO, "Hibernation is offered, but no resume destination is configured in the kernel, and no unencrypted swap is active",
-                        "User-space tools (for example systemd's hibernation support) choose a destination at hibernation time; this check found none unencrypted among the active swap areas.",
+                        "User-space tools (for example systemd's hibernation support) choose a destination at hibernation time; this check found none unencrypted among the active swap areas." + (" " + NULL_CIPHER_LIMIT if any(NULL_CIPHER_LIMIT in f["detail"] for f in swap_findings) else ""),
                         "If you never hibernate, disable it.")]
     results = []
     for s in specs:
@@ -461,7 +462,9 @@ def coredump_config(h):
     coredump.conf from the highest-priority directory that has one, then every drop-in
     coredump.conf.d/*.conf in name order, a name in a higher-priority directory masking the
     same name below it; later assignments win. None when an applicable source cannot be read
-    or any physical line ends with a backslash after trailing whitespace is stripped."""
+    or any physical line ends with a backslash after trailing whitespace is stripped.
+    Plain lines are blank, comments, complete section headers or assignments with
+    a letter-led key containing only letters, digits, underscores and hyphens."""
     main = None
     for d in COREDUMP_DIRS:
         t = h.read(d + "/coredump.conf")
@@ -496,7 +499,9 @@ def coredump_config(h):
             if l.startswith("[") and l.endswith("]"):
                 section = l[1:-1]   # compared exactly, as systemd does: "[ Coredump ]" is another section
                 continue
-            if section == "Coredump" and "=" in l:
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\s*=.*", l) is None:
+                return None
+            if section == "Coredump":
                 k, v = l.split("=", 1)
                 conf[k.strip()] = v.strip()
     return conf
@@ -921,7 +926,7 @@ def main(argv=None):
         order = {WARN: 0, UNKNOWN: 1, INFO: 2, OK: 3}
         for f in sorted(fs, key=lambda f: order[f["level"]]):
             print("%-7s %-18s %s" % (f["level"], f["check"], f["summary"]))
-            if f["detail"] and f["level"] != OK:
+            if f["detail"]:
                 print("        %s" % f["detail"])
             if f["action"] and f["level"] in (WARN, UNKNOWN):
                 print("        What you can do: %s" % f["action"])

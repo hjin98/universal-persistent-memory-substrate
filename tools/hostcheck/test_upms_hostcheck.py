@@ -300,6 +300,11 @@ class TestDeviceNodes(unittest.TestCase):
 
 
 class TestSwap(FakeHost):
+    def test_null_cipher_limit_meaning(self):
+        self.assertTrue(hc.NULL_CIPHER_LIMIT)
+        self.assertIn("cipher_null", hc.NULL_CIPHER_LIMIT)
+        self.assertIn("administrator", hc.NULL_CIPHER_LIMIT)
+
     def test_no_swap(self):
         self.put("/proc/swaps", "Filename Type Size Used Priority\n")
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
@@ -314,7 +319,8 @@ class TestSwap(FakeHost):
         self.swapfile_on(crypt=True)
         fs = hc.check_swap(self.h)
         self.assertEqual(self.lv(fs, "swap"), [hc.OK])
-        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
+        self.assertIn("cipher_null", fs[0]["detail"])
+        self.assertIn("administrator", fs[0]["detail"])
 
     def test_swap_partition_by_sysfs(self):
         self.blockdev("8:18", "sdb2")
@@ -339,7 +345,8 @@ class TestSwap(FakeHost):
         self.zram("/dev/dm-7\n"); self.blockdev("253:7", "dm-7", crypt=True)
         fs = hc.check_swap(self.h)
         self.assertEqual(self.lv(fs, "swap"), [hc.OK])
-        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
+        self.assertIn("cipher_null", fs[0]["detail"])
+        self.assertIn("administrator", fs[0]["detail"])
 
     def test_zram_backing_absent_unknown(self):
         self.zram()
@@ -368,7 +375,8 @@ class TestSwap(FakeHost):
         self.put("/proc/swaps", self.SWAPS + "/dev/mapper/cryptswap partition 1024 0 -2\n")
         fs = hc.check_swap(self.h)
         self.assertEqual(self.lv(fs, "swap"), [hc.OK])
-        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
+        self.assertIn("cipher_null", fs[0]["detail"])
+        self.assertIn("administrator", fs[0]["detail"])
 
     def test_zram_identified_by_number_not_name(self):
         # a node named zram5 that is really sda2 is a partition; an alias of zram0 is zram
@@ -441,7 +449,10 @@ class TestHibernation(FakeHost):
 
     def test_no_destination_with_encrypted_swap_info(self):
         self.swapfile_on(crypt=True); self.offer(); self.put("/sys/power/resume", "0:0\n")
-        self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.INFO])
+        fs = hc.check_hibernation(self.h)
+        self.assertEqual(self.lv(fs, "hibernation"), [hc.INFO])
+        self.assertIn("cipher_null", fs[0]["detail"])
+        self.assertIn("administrator", fs[0]["detail"])
 
     def test_no_destination_with_unknown_swap_unknown(self):
         self.offer(); self.put("/sys/power/resume", "0:0\n")   # /proc/swaps absent
@@ -455,7 +466,8 @@ class TestHibernation(FakeHost):
         self.offer(); self.put("/sys/power/resume", "253:0\n"); self.blockdev("253:0", "dm-0", crypt=True)
         fs = hc.check_hibernation(self.h)
         self.assertEqual(self.lv(fs, "hibernation"), [hc.INFO])
-        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
+        self.assertIn("cipher_null", fs[0]["detail"])
+        self.assertIn("administrator", fs[0]["detail"])
 
     def test_unresolved_destination_unknown(self):
         self.offer(); self.put("/proc/cmdline", "ro resume=UUID=deadbeef\n"); self.put("/sys/power/resume", "0:0\n")
@@ -552,6 +564,29 @@ class TestCrashAndMemory(FakeHost):
                     self.assertIn("not in the plain form this check reads exactly", fs[0]["detail"])
                     self.assertIn("Storage=", fs[0]["action"])
                     self.assertIn("ProcessSizeMax=", fs[0]["action"])
+
+    def test_coredump_malformed_header_main_unknown(self):
+        lv = self.coredump()
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\nProcessSizeMax=1G\n[Broken\nStorage=none\nProcessSizeMax=0\n")
+        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
+
+    def test_coredump_malformed_header_dropin_unknown(self):
+        lv = self.coredump()
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=0\n")
+        self.put("/etc/systemd/coredump.conf.d/50-local.conf", "[Coredump]\nStorage=external\nProcessSizeMax=1G\n[Broken\nStorage=none\nProcessSizeMax=0\n")
+        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
+
+    def test_coredump_non_assignment_lines_unknown(self):
+        lv = self.coredump()
+        for line in ("Storage none", "]x", "1Key=value", "Bad.Key=value"):
+            with self.subTest(line=line):
+                self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=0\n" + line + "\n")
+                self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
+
+    def test_coredump_valid_plain_info(self):
+        lv = self.coredump()
+        self.put("/etc/systemd/coredump.conf", "  # comment\n; comment\n\n[Other]\nX_Note-1 = value\n[Coredump]\nStorage=none\nProcessSizeMax=0\n")
+        self.assertEqual(lv(), [hc.INFO, hc.OK])
 
     def test_systemd_coredump_exact_handler_paths(self):
         self.coredump()
@@ -973,7 +1008,8 @@ class TestDisk(FakeHost):
         with mock.patch.object(hc, "key_of_path", return_value=key):
             fs = hc.check_disk(self.h, d)
         self.assertEqual(self.lv(fs, "disk-encryption"), [hc.INFO])
-        self.assertIn(hc.NULL_CIPHER_LIMIT, fs[0]["detail"])
+        self.assertIn("cipher_null", fs[0]["detail"])
+        self.assertIn("administrator", fs[0]["detail"])
 
     def test_unencrypted_is_info(self):
         self.blockdev("8:2", "sda2")
@@ -1383,8 +1419,8 @@ class TestEntryPoint(FakeHost):
 
 
 class TestCommandLine(FakeHost):
-    def run_main(self, *args):
-        self.swapfile_on()
+    def run_main(self, *args, encrypted_swap=False):
+        self.swapfile_on(crypt=encrypted_swap)
         self.put("/proc/sys/kernel/yama/ptrace_scope", "1\n")
         buf = io.StringIO()
         with mock.patch.dict(os.environ, {"HOME": self.home}, clear=True), redirect_stdout(buf):  # R28-05
@@ -1402,6 +1438,24 @@ class TestCommandLine(FakeHost):
     def test_json(self):
         rc, out = self.run_main("--json")
         self.assertTrue(any(f["check"] == "swap" and f["level"] == hc.WARN for f in json.loads(out)["findings"]))
+
+    def test_encrypted_swap_ok_detail_text(self):
+        rc, out = self.run_main(encrypted_swap=True)
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        index = next(i for i, line in enumerate(lines) if line.split()[:2] == [hc.OK, "swap"])
+        self.assertIn("entirely on encrypted storage", lines[index])
+        self.assertTrue(lines[index + 1].startswith("        "))
+        self.assertIn("cipher_null", lines[index + 1])
+        self.assertIn("administrator", lines[index + 1])
+
+    def test_encrypted_swap_ok_detail_json(self):
+        rc, out = self.run_main("--json", encrypted_swap=True)
+        self.assertEqual(rc, 0)
+        fs = [f for f in json.loads(out)["findings"] if f["check"] == "swap"]
+        self.assertEqual(self.lv(fs, "swap"), [hc.OK])
+        self.assertIn("cipher_null", fs[0]["detail"])
+        self.assertIn("administrator", fs[0]["detail"])
 
 
 if __name__ == "__main__":

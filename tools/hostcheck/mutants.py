@@ -18,11 +18,11 @@ the unit tests against it.
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on seventeen packages whose answer is known
+- Before the mutants, the classifier is checked on twenty-one packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
   failures, and a recurring body fault whose unchanged-checker rerun fails in setup, which
-  must be harness failures; stalls in setup or in a body that also stalls unchanged, also
-  harness failures; and a real mutant, a real mutant with a teardown failure, a failing
+  must be harness failures; stalls in setup or in a body that also stalls unchanged, and
+  failing subtests in setup, teardown or a cleanup, also harness failures; and a real mutant, a real mutant with a teardown failure, a failing
   subtest, a checker exception and a genuine hang, which must be caught); the run stops if
   any is misclassified.
 
@@ -72,7 +72,6 @@ muts = [
  ('            if key and devname_of(h, key) is None:', '            if False:', 'unestablished device name ignored'),
  ('        return "no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes"', '        return "no" if conf.get("Storage") == "none" else "yes"', 'Storage=none alone taken as not kept'),
  ('        return "no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes"', '        return "yes"', 'systemd-coredump configuration ignored'),
- ('            if section == "Coredump" and "=" in l:', '            if "=" in l:', 'sections ignored'),
  ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS[:1]:   # lowest first', 'vendor and runtime drop-ins ignored'),
  ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS:   # lowest first', 'a lower drop-in masks a higher one'),
  ('    if any(m in relative for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):', '    if any(m in relative for m in ("/session", "iscsi")):', 'NVMe-oF and Fibre Channel paths treated as local'),
@@ -89,7 +88,7 @@ muts = [
  ('            paths += [(os.path.join(h.env[var], sub), name) for sub in subs]', '            pass', 'relocated record roots ignored'),
  ('                  (".gemini/antigravity-cli/brain", "Antigravity")]', '                  ]', 'Antigravity transcripts not searched'),
  ('                section = l[1:-1]   # compared exactly', '                section = l[1:-1].strip()   # compared exactly', 'section names normalized'),
- (r'        if any(raw.rstrip().endswith("\\") for raw in t.splitlines()):' '\n            return None', '', 'plain-form backslash check removed'),
+ ('        if any(raw.rstrip().endswith("\\\\") for raw in t.splitlines()):\n            return None', '', 'plain-form backslash check removed'),
  ('    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '    if "systemd-coredump" in handler:', 'systemd-coredump identity matched by substring'),
  ('    if handler in ("/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"):', '    if os.path.basename(handler) in ("false", "true", "cat"):', 'discarding handlers matched by basename'),
  ('    relative = unroot(h, real)', '    relative = real', 'transport markers tested on absolute path'),
@@ -104,7 +103,12 @@ muts = [
  ('        if parent == cur or cur == os.path.realpath(h.top):', '        if parent == cur:', 'the sync search ignores its boundary'),
  ('    bad = [r for r in rows if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4])]', '    bad = [r for r in rows if len(r) < 5]', 'swap row fields not validated'),
  ('    return UNKNOWN\n\n\ndef key_of_node', '    return "local"\n\n\ndef key_of_node', 'unrecognized device kinds taken as local'),
+ ('NULL_CIPHER_LIMIT = (', 'NULL_CIPHER_LIMIT = "" if True else (', 'null-cipher statement emptied'),
+ (' + (" " + NULL_CIPHER_LIMIT if any(NULL_CIPHER_LIMIT in f["detail"] for f in swap_findings) else "")', '', 'hibernation drops the null-cipher statement'),
+ ('            if f["detail"]:\n                print', '            if f["detail"] and f["level"] != OK:\n                print', 'text report hides OK details'),
+ ('            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\\s*=.*", l) is None:\n                return None\n', '', 'malformed plain lines accepted'),
 ]
+
 
 ASSETS = ('test_upms_hostcheck.py', 'TEST_MATRIX.md')  # everything the tests need besides the checker
 MATRIX_TEST = 'test_matrix_names_real_tests'
@@ -140,6 +144,7 @@ def _tagged(name, phase):
     setattr(unittest.TestCase, name, run)
 _progress = open('progress.jsonl', 'a', buffering=1)
 def _mark(test, phase):
+    CUR[id(test)] = phase
     _progress.write(json.dumps({'id': test.id(), 'phase': phase}) + '\n'); _progress.flush()
 _setup = unittest.TestCase._callSetUp
 def _setup_run(self):
@@ -151,6 +156,12 @@ def _teardown_run(self):
 unittest.TestCase._callTearDown = _teardown_run
 _tagged('_callSetUp', 'setup'); _tagged('_callTearDown', 'teardown'); _tagged('_callCleanup', 'teardown')
 started, completed, ran_ids = [], [], []
+CUR = {}   # each test's current phase, as the runner marks it
+_sub_init = unittest.case._SubTest.__init__
+def _sub_init_run(self, test_case, *a, **k):
+    _sub_init(self, test_case, *a, **k)
+    self._upms_phase = CUR.get(id(test_case), 'unknown')   # where the subtest was opened, whenever its result arrives
+unittest.case._SubTest.__init__ = _sub_init_run
 _body = unittest.TestCase._callTestMethod
 def _body_run(self, method):
     started.append(self.id()); _mark(self, 'body')
@@ -183,7 +194,7 @@ class Result(unittest.TextTestResult):
         # a failing subtest is a failure of its test, raised inside that test's body
         if err is not None:
             try:
-                err[1]._upms_phase = 'body'
+                err[1]._upms_phase = getattr(subtest, '_upms_phase', 'unknown')
             except Exception:
                 pass
             self._rec(test, 'FAIL' if issubclass(err[0], test.failureException) else 'ERROR', err)
@@ -288,7 +299,7 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
             return 'harness: the rerun against the %s did not run exactly the failing tests' % what
     RERUNS.append({'mutant': summary(again), 'unchanged': summary(base)})
     # the negative comparison counts only where the unchanged checker's body ran to its end
-    caused = [b for b in body if b in body_failures(again) and b[0] in base['completed']]
+    caused = [b for b in body if b in body_failures(again) and b[0] in again['started'] and b[0] in base['completed']]
     if not caused:
         return 'harness: no body failure recurs, with the same kind and exception, against the mutant while the same test body completes against the unchanged checker'
     return 'caught by %s' % ', '.join(sorted({t.split('.')[-1] for t, _, _ in caused}))
@@ -334,6 +345,12 @@ teardown_fails = inject(teardown_a, fault('cleanup failed'))
 skip_then_teardown = inject(teardown_a, fault('cleanup failed')).replace(body_a, body_a + '        self.skipTest("simulated skip")\n')
 fixture_once = inject(body_a, '        if os.environ.get("UPMS_FAULT_ONCE"):\n            raise OSError("simulated: fixture write failed once")\n')
 fixture_always = inject(body_a, '        raise OSError("simulated: fixture write always fails")\n')
+# only the injected subtest can tell the marked variant from the unchanged checker
+sub_check = '            with self.subTest(stage="fixture"):\n                self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n'
+setup_subtest = tests_src.replace(setup_a, when + sub_check + setup_a)
+teardown_subtest = inject(teardown_a, when + sub_check)
+cleanup_subtest = tests_src.replace(setup_a, when + '            def _upms_check():\n                with self.subTest(stage="cleanup"):\n                    self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n            self.addCleanup(_upms_check)\n' + setup_a)
+body_subtest = inject(body_a, '        with self.subTest(stage="body"):\n            self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n')
 setup_stall = tests_src.replace(setup_a, when + '            time.sleep(600)\n' + setup_a)        # stalls before the checker is called
 body_stall = inject(body_a, '        time.sleep(600)\n')                                             # stalls with any checker
 # the body fault recurs under a marked variant, and under the unchanged checker setup fails, so its body never runs
@@ -358,6 +375,10 @@ checks = [
     ('a stall in a test body that also stalls with the unchanged checker', variant, ASSETS, body_stall, None, 'harness'),
     ('a genuine hang caused by a mutant (reaping holds the report)', src.replace('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 1), ASSETS, None, None, 'caught'),
     ('a genuine behavioral failure inside a subtest (systemd-coredump identity matched by substring)', src.replace('    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '    if "systemd-coredump" in handler:', 1), ASSETS, None, None, 'caught'),
+    ('a failing subtest in setup, before the body', variant, ASSETS, setup_subtest, None, 'harness'),
+    ('a failing subtest in teardown, after the body', variant, ASSETS, teardown_subtest, None, 'harness'),
+    ('a failing subtest in a cleanup', variant, ASSETS, cleanup_subtest, None, 'harness'),
+    ('the same failing subtest inside the body', variant, ASSETS, body_subtest, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
 ]
 bad = 0
