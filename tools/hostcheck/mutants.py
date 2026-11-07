@@ -71,6 +71,18 @@ muts = [
  ('        if " - " not in l:   # every row must parse: a dropped row could hide the mount that matters\n            return "the mount table is not in the expected form"', '        if " - " not in l:\n            continue', 'malformed mount row skipped'),
  ('    pw, gr = read_table(h, "/etc/passwd", 7, (2, 3)), read_table(h, "/etc/group", 4, (2,))', '    pw, gr = read_table(h, "/etc/passwd", 7, ()), read_table(h, "/etc/group", 4, ())', 'account identifiers not validated'),
  ('            if key and devname_of(h, key) is None:', '            if False:', 'unestablished device name ignored'),
+ ('            out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are kept by %s in %s"', '            out.append(finding("crash-dumps", INFO, "Crash dumps of user processes are kept by %s in %s"', 'stored user crash dumps only information'),
+ ('        return "no" if vals and vals[-1] == "0" else "yes"', '        return "no"', 'apport assumed not to keep dumps'),
+ ('        return "no" if storage == "none" else "yes"', '        return "yes"', 'systemd-coredump storage setting ignored'),
+ ('            out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are written as files named %r" % pattern,', '            out.append(finding("crash-dumps", INFO, "Crash dumps of user processes are written as files named %r" % pattern,', 'core files only information'),
+ ('        if WARN in swap:\n            return [finding("hibernation", WARN,', '        if False:\n            return [finding("hibernation", WARN,', 'hibernation ignores unencrypted swap'),
+ ('    if name.startswith(NETWORK_BLOCK):\n        return "network"', '    if False:\n        return "network"', 'network block device names ignored'),
+ ('    if "/session" in real or "iscsi" in real:', '    if False:', 'iSCSI disks treated as local'),
+ ('    if text(transport) and transport.strip() in ("tcp", "rdma", "fc"):', '    if False:', 'NVMe over fabrics treated as local'),
+ ('            where = network_block(h, dev)', '            where = "local"', 'device under a local file system not examined'),
+ ('right.split(" ")   # the source may be empty', 'right.split()   # the source may be empty', 'empty mount source rejected'),
+ ('            paths += [(os.path.join(h.env[var], sub), name) for sub in subs]', '            pass', 'relocated record roots ignored'),
+ ('                  (".gemini/antigravity-cli/brain", "Antigravity")]', '                  ]', 'Antigravity transcripts not searched'),
 ]
 ASSETS = ('test_upms_hostcheck.py', 'TEST_MATRIX.md')  # everything the tests need besides the checker
 MATRIX_TEST = 'test_matrix_names_real_tests'

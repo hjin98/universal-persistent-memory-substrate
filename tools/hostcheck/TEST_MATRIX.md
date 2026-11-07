@@ -14,13 +14,15 @@ Each source a check reads, and the unit tests (in `test_upms_hostcheck.py`) that
 | `/sys/power/resume` (hibernation) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_resume_malformed_unknown`, `test_each_source_malformed` |
 | `/proc/cmdline` (hibernation) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_each_source_malformed`, `test_unresolved_destination_unknown` |
 | `kernel.core_pattern` (crash dumps) | `test_pattern_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
+| `/etc/default/apport`, `/etc/systemd/coredump.conf` and its `.d` drop-ins (crash dumps, D-145) | `test_apport_keeping_dumps_warns`, `test_systemd_coredump` | `test_apport_config_denied_unknown`, `test_systemd_coredump` | — (an unrecognized setting keeps dumps: `test_apport_keeping_dumps_warns`) |
 | `/sys/kernel/kexec_crash_loaded` (crash dumps) | `test_kexec_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
 | `kernel.yama.ptrace_scope` (memory inspection) | `test_ptrace_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
-| `/proc/self/mountinfo` (data directory) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_each_source_malformed`, `test_ambiguous_or_malformed_table_unknown`, `test_ambiguous_stack_unknown`, `test_mount_row_extra_field_beside_reassuring_input` |
+| `/proc/self/mountinfo` (data directory) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_each_source_malformed`, `test_ambiguous_or_malformed_table_unknown`, `test_ambiguous_stack_unknown`, `test_mount_row_extra_field_beside_reassuring_input` (an empty source is valid: `test_empty_mount_source_accepted`) |
+| The device under the data directory's mount: its kernel name, sysfs path, `device/transport` and slaves (data directory) | `test_unresolved_or_denied_device_unknown` | `test_unresolved_or_denied_device_unknown` | — (any name, path or transport is classified: `test_network_block_devices_warn`, `test_iscsi_disk_warns`) |
 | The data directory's path (data directory) | `test_no_data_dir_unknown` | `test_inaccessible_link_unknown` | — (any path string is a path) |
 | Sync marker places (data directory) | `test_sync_folder_warns_and_negative_is_info` | `test_unreadable_marker_location_unknown` | — (presence only) |
 | The data directory's device (disk encryption) | `test_unknown_device` | — (as its dm identity and slaves above) | — (as above) |
-| Client record places (external clients) | `test_none_info_lists_locations` | `test_unreadable_unknown` | — (presence only) |
+| Client record places, including those under `CODEX_HOME` and `CLAUDE_CONFIG_DIR` and Antigravity's (external clients) | `test_none_info_lists_locations`, `test_relocated_and_antigravity_records_warn` | `test_unreadable_unknown` | — (presence only) |
 | Backup configuration places (external backups) | `test_backups` | `test_backup_location_unreadable_unknown` | — (presence only) |
 | `/etc/passwd`, `/etc/group` (administrators) | `test_admins_unreadable_unknown` | `test_each_source_denied` | `test_admins_unreadable_unknown`, `test_each_source_malformed`, `test_malformed_rows_beside_reassuring_inputs` |
 

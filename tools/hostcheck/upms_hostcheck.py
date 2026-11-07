@@ -35,16 +35,20 @@ NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "glus
 LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "bcachefs", "jfs", "reiserfs", "nilfs2"}
 SYNC_DIR_NAMES = {"MEGA": "MEGA", "Dropbox": "Dropbox", "OneDrive": "OneDrive", "Nextcloud": "Nextcloud", "ownCloud": "ownCloud", "Google Drive": "Google Drive", "pCloudDrive": "pCloud", "Sync": "Sync.com"}
 SYNC_MARKERS = {".megaignore": "MEGA", ".dropbox": "Dropbox", ".dropbox.cache": "Dropbox", ".stfolder": "Syncthing", ".sync": "Resilio Sync"}
-CLIENT_RECORDS = [(".codex/sessions", "Codex"), (".codex/archived_sessions", "Codex"), (".omp/agent/sessions", "OMP"), (".claude/projects", "Claude Code")]
+CLIENT_RECORDS = [(".codex/sessions", "Codex"), (".codex/archived_sessions", "Codex"), (".omp/agent/sessions", "OMP"), (".claude/projects", "Claude Code"),
+                  (".gemini/antigravity-cli/brain", "Antigravity")]
+CLIENT_HOMES = [("CODEX_HOME", ("sessions", "archived_sessions"), "Codex"), ("CLAUDE_CONFIG_DIR", ("projects",), "Claude Code")]  # relocated record roots
+NETWORK_BLOCK = ("nbd", "rbd", "drbd")  # kernel names of network block devices
 ABSENT, UNREADABLE = "absent", "unreadable"
 
 
 class Host:
     """Read-only file access rooted at `root`, so tests can supply a fake /proc and /sys."""
 
-    def __init__(self, root="/", home=None, system=None, devnodes=None):
+    def __init__(self, root="/", home=None, system=None, devnodes=None, env=None):
         self.root = root
         self.home = home if home is not None else os.path.expanduser("~")
+        self.env = env if env is not None else dict(os.environ)
         self.system = system or platform.system()
         self.devnodes = devnodes  # tests only: {path under root: "major:minor"} in place of real device nodes
 
@@ -163,6 +167,43 @@ def key_of_path(h, path):
     return "%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev))
 
 
+def network_block(h, key, seen=None):
+    """'network' if any storage under block device `key` is a network block device (NBD,
+    RBD, DRBD, iSCSI, NVMe over fabrics), 'local' if none is, UNKNOWN if not established."""
+    seen = set() if seen is None else seen
+    if key in seen or not is_devkey(key):
+        return UNKNOWN
+    seen = seen | {key}
+    base = "/sys/dev/block/%s" % key
+    if h.entry(base) in (ABSENT, UNREADABLE):
+        return UNKNOWN
+    name = devname_of(h, key)
+    if name is None:
+        return UNKNOWN
+    if name.startswith(NETWORK_BLOCK):
+        return "network"
+    real = os.path.realpath(h.p(base))
+    if "/session" in real or "iscsi" in real:   # iSCSI disks sit under a session in sysfs
+        return "network"
+    transport = h.read(base + "/device/transport")
+    if transport == UNREADABLE:
+        return UNKNOWN
+    if text(transport) and transport.strip() in ("tcp", "rdma", "fc"):
+        return "network"
+    slaves = h.listdir(base + "/slaves")
+    if slaves == UNREADABLE:
+        return UNKNOWN
+    results = []
+    for n in (slaves if slaves != ABSENT else []):
+        dev = text(h.read("/sys/class/block/%s/dev" % n))
+        results.append(network_block(h, dev.strip(), seen) if dev and is_devkey(dev.strip()) else UNKNOWN)
+    if "network" in results:
+        return "network"
+    if UNKNOWN in results:
+        return UNKNOWN
+    return "local"
+
+
 def key_of_node(h, devpath, rooted=True):
     """The device number of a block-device node, or None when it cannot be established."""
     k = h.devnum(devpath, rooted)
@@ -263,9 +304,17 @@ def check_hibernation(h):
         if w.startswith("resume="):
             specs.append(w[len("resume="):])
     if not specs:
-        return [finding("hibernation", INFO, "Hibernation is offered, but no resume destination is configured in the kernel",
-                        "User-space tools (for example systemd's hibernation support) can still choose a destination at hibernation time; this check does not see that.",
-                        "If you never hibernate, disable it; otherwise make sure its destination is encrypted.")]
+        swap = [f["level"] for f in check_swap(h)]
+        if WARN in swap:
+            return [finding("hibernation", WARN, "Hibernation is offered with no resume destination set in the kernel, and an unencrypted swap area is active",
+                            "User-space tools such as systemd choose a destination at hibernation time, normally an active swap area; the whole of memory, UPMS's caches and keys included, can then be written to unencrypted swap (D-145).",
+                            "Disable hibernation (for example systemctl mask hibernate.target hybrid-sleep.target), or turn off or encrypt the unencrypted swap.")]
+        if UNKNOWN in swap:
+            return [finding("hibernation", UNKNOWN, "Hibernation is offered with no resume destination set in the kernel, and whether the active swap is encrypted could not be established",
+                            "", "Check your swap with swapon --show, or disable hibernation.")]
+        return [finding("hibernation", INFO, "Hibernation is offered, but no resume destination is configured in the kernel, and no unencrypted swap is active",
+                        "User-space tools (for example systemd's hibernation support) choose a destination at hibernation time; this check found none unencrypted among the active swap areas.",
+                        "If you never hibernate, disable it.")]
     results = []
     for s in specs:
         key = resolve_resume(h, s)
@@ -288,15 +337,25 @@ def check_core_dumps(h):
         if not pattern:
             out.append(finding("crash-dumps", UNKNOWN, "The crash-dump handler (kernel.core_pattern) is empty, which this check does not interpret", "", "Check kernel.core_pattern with sysctl."))
         elif pattern.startswith("|"):
-            handler = os.path.basename(pattern[1:].split()[0]) if pattern[1:].split() else "a handler"
+            words = pattern[1:].split()
+            handler = os.path.basename(words[0]) if words else "a handler"
             where = {"apport": "/var/crash", "systemd-coredump": "/var/lib/systemd/coredump"}
             loc = next((v for k, v in where.items() if k in handler), "the handler's own store")
-            out.append(finding("crash-dumps", INFO, "Crash dumps of user processes go to %s, stored in %s" % (handler, loc),
-                               "UPMS's own processes are not dumped (D4 §9.6); other processes holding memory UPMS released, such as the agent runtime, can be.",
-                               "Disable crash-dump storage for user processes if that matters to you."))
+            kept = dumps_kept(h, handler)
+            if kept == "no":
+                out.append(finding("crash-dumps", INFO, "Crash dumps of user processes go to %s, which is configured not to keep them" % handler,
+                                   "UPMS's own processes are not dumped (D4 §9.6).", ""))
+            elif kept == UNKNOWN:
+                out.append(finding("crash-dumps", UNKNOWN, "Crash dumps of user processes go to %s, but whether it keeps them could not be established" % handler,
+                                   "", "Check the handler's configuration (for apport /etc/default/apport, for systemd-coredump coredump.conf Storage=)."))
+            else:
+                out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are kept by %s in %s" % (handler, loc),
+                                   "UPMS's own processes are not dumped (D4 §9.6), but a crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to disk in plaintext (D-145).",
+                                   "Turn off storage of user crash dumps (for apport: enabled=0 in /etc/default/apport; for systemd-coredump: Storage=none in coredump.conf), or keep them on encrypted storage."))
         else:
-            out.append(finding("crash-dumps", INFO, "Crash dumps of user processes are written as files named %r" % pattern,
-                               "UPMS's own processes are not dumped; other processes holding released memory can be.", ""))
+            out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are written as files named %r" % pattern,
+                               "A crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to a core file in plaintext wherever the process permits core files (D-145). UPMS's own processes are not dumped.",
+                               "Set the core-file size limit to 0 for your sessions (ulimit -c 0, or LimitCORE=0), or point kernel.core_pattern to a handler that keeps nothing."))
     kexec = h.read("/sys/kernel/kexec_crash_loaded")
     kact = "Check whether kdump is enabled (for example kdump-config show), and disable it if you do not need it."
     if kexec == UNREADABLE:
@@ -312,6 +371,36 @@ def check_core_dumps(h):
     else:
         out.append(finding("crash-dumps", OK, "No kernel crash-dump kernel is loaded"))
     return out
+
+
+def dumps_kept(h, handler):
+    """'yes', 'no' or UNKNOWN: whether a crash-dump handler keeps the dumps it receives."""
+    if handler in ("false", "true", "cat") or handler.endswith("/false"):
+        return "no"
+    if "apport" in handler:
+        t = h.read("/etc/default/apport")
+        if t == UNREADABLE:
+            return UNKNOWN
+        if t == ABSENT:
+            return "yes"
+        vals = [l.split("=", 1)[1].strip().strip('"') for l in t.splitlines() if l.strip().startswith("enabled=")]
+        return "no" if vals and vals[-1] == "0" else "yes"
+    if "systemd-coredump" in handler:
+        storage = None
+        files = ["/etc/systemd/coredump.conf"]
+        d = h.listdir("/etc/systemd/coredump.conf.d")
+        if d == UNREADABLE:
+            return UNKNOWN
+        files += ["/etc/systemd/coredump.conf.d/" + n for n in sorted(d if d != ABSENT else []) if n.endswith(".conf")]
+        for f in files:
+            t = h.read(f)
+            if t == UNREADABLE:
+                return UNKNOWN
+            for l in (text(t) or "").splitlines():
+                if l.strip().startswith("Storage="):
+                    storage = l.split("=", 1)[1].strip()
+        return "no" if storage == "none" else "yes"
+    return "yes"
 
 
 def check_ptrace(h):
@@ -357,10 +446,10 @@ def mount_of(h, path):
         if " - " not in l:   # every row must parse: a dropped row could hide the mount that matters
             return "the mount table is not in the expected form"
         left, right = l.split(" - ", 1)
-        parts, rparts = left.split(), right.split()
-        if len(parts) < 6 or len(rparts) != 3 or not parts[0].isdigit() or not parts[1].isdigit() or not is_devkey(parts[2]) or not parts[4].startswith("/"):
+        parts, rparts = left.split(), right.split(" ")   # the source may be empty, so split on single spaces
+        if len(parts) < 6 or len(rparts) != 3 or not rparts[0] or not rparts[2] or not parts[0].isdigit() or not parts[1].isdigit() or not is_devkey(parts[2]) or not parts[4].startswith("/"):
             return "the mount table is not in the expected form"
-        ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), rparts[0]))
+        ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), rparts[0], parts[2]))
     if not ents:
         return "the mount table is empty"
     ids = {e[0] for e in ents}
@@ -388,7 +477,7 @@ def mount_of(h, path):
             cur = top(kids[0], prefix)
     if cur is None:
         return "the mounts at its path are ambiguous"
-    return (cur[2], cur[3])
+    return (cur[2], cur[3], cur[4])
 
 
 def check_data_dir(h, data_dir):
@@ -399,7 +488,7 @@ def check_data_dir(h, data_dir):
     if isinstance(m, str):
         out.append(finding("data-directory", UNKNOWN, "The file system of %s could not be established: %s" % (data_dir, m), "", "Check it with findmnt --target %s." % data_dir))
     else:
-        mnt, fstype = m
+        mnt, fstype, dev = m
         base = fstype.split(".")[0]
         if fstype in NETWORK_FS:
             out.append(finding("data-directory", WARN, "%s is on a network file system (%s at %s)" % (data_dir, fstype, mnt),
@@ -408,7 +497,15 @@ def check_data_dir(h, data_dir):
             out.append(finding("data-directory", WARN, "%s is on a user-space file system (%s at %s)" % (data_dir, fstype, mnt),
                                "Its storage location, caching and durability are decided by that file system's program, which UPMS cannot inspect.", "Keep the UPMS data directory on a local kernel file system."))
         elif fstype in LOCAL_FS:
-            out.append(finding("data-directory", OK, "%s is on a local %s file system (%s)" % (data_dir, fstype, mnt)))
+            where = network_block(h, dev)
+            if where == "network":
+                out.append(finding("data-directory", WARN, "%s is on a %s file system over a network block device (%s at %s)" % (data_dir, fstype, dev, mnt),
+                                   "The file system is local, but its blocks travel over the network (NBD, RBD, DRBD, iSCSI or NVMe over fabrics): sizes, timing and access patterns reach another machine, and durability depends on it.",
+                                   "Keep the UPMS data directory on a local disk."))
+            elif where == "local":
+                out.append(finding("data-directory", OK, "%s is on a local %s file system on a local disk (%s)" % (data_dir, fstype, mnt)))
+            else:
+                out.append(finding("data-directory", UNKNOWN, "%s is on a local %s file system (%s), but whether its device %s is a local disk could not be established" % (data_dir, fstype, mnt, dev), "", "Check the device under it with lsblk -s, and that it is not a network block device."))
         else:
             out.append(finding("data-directory", UNKNOWN, "%s is on a %s file system (%s), which this check does not recognize as local" % (data_dir, fstype, mnt), "", "Confirm that %s is a local file system, or move the data directory to one." % fstype))
     hits, unread = set(), []
@@ -457,7 +554,11 @@ def check_disk(h, data_dir):
 
 def check_client_records(h, extra):
     out = []
-    paths = [(os.path.join(h.home, rel), name) for rel, name in CLIENT_RECORDS] + [(p, "the bound runtime") for p in extra]
+    paths = [(os.path.join(h.home, rel), name) for rel, name in CLIENT_RECORDS]
+    for var, subs, name in CLIENT_HOMES:
+        if h.env.get(var):
+            paths += [(os.path.join(h.env[var], sub), name) for sub in subs]
+    paths += [(p, "the bound runtime") for p in extra]
     for path, name in paths:
         st = h.entry(path, rooted=False)
         if st in ("dir", "file"):

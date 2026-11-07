@@ -1,8 +1,8 @@
 {
  "run": {
-  "checker_sha256": "897082d62655b349822286d03097c398930f5ee92d55773d3e7881051a673dc5",
+  "checker_sha256": "9f1f501cb655e2baadc399f11e3a555edf7f90f1df96cd6f1568bca01a5fc752",
   "python": "3.10.12",
-  "time": "2026-11-06T18:51:48-0600"
+  "time": "2026-11-06T21:48:25-0600"
  },
  "findings": [
   {
@@ -14,17 +14,17 @@
   },
   {
    "check": "hibernation",
-   "level": "INFO",
-   "summary": "Hibernation is offered, but no resume destination is configured in the kernel",
-   "detail": "User-space tools (for example systemd's hibernation support) can still choose a destination at hibernation time; this check does not see that.",
-   "action": "If you never hibernate, disable it; otherwise make sure its destination is encrypted."
+   "level": "WARN",
+   "summary": "Hibernation is offered with no resume destination set in the kernel, and an unencrypted swap area is active",
+   "detail": "User-space tools such as systemd choose a destination at hibernation time, normally an active swap area; the whole of memory, UPMS's caches and keys included, can then be written to unencrypted swap (D-145).",
+   "action": "Disable hibernation (for example systemctl mask hibernate.target hybrid-sleep.target), or turn off or encrypt the unencrypted swap."
   },
   {
    "check": "crash-dumps",
-   "level": "INFO",
-   "summary": "Crash dumps of user processes go to apport, stored in /var/crash",
-   "detail": "UPMS's own processes are not dumped (D4 \u00a79.6); other processes holding memory UPMS released, such as the agent runtime, can be.",
-   "action": "Disable crash-dump storage for user processes if that matters to you."
+   "level": "WARN",
+   "summary": "Crash dumps of user processes are kept by apport in /var/crash",
+   "detail": "UPMS's own processes are not dumped (D4 \u00a79.6), but a crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to disk in plaintext (D-145).",
+   "action": "Turn off storage of user crash dumps (for apport: enabled=0 in /etc/default/apport; for systemd-coredump: Storage=none in coredump.conf), or keep them on encrypted storage."
   },
   {
    "check": "crash-dumps",
@@ -43,7 +43,7 @@
   {
    "check": "data-directory",
    "level": "OK",
-   "summary": "~/agent-skills/universal-persistent-memory-substrate is on a local ext4 file system (~/agent-skills/universal-persistent-memory-substrate)",
+   "summary": "~/agent-skills/universal-persistent-memory-substrate is on a local ext4 file system on a local disk (~/agent-skills/universal-persistent-memory-substrate)",
    "detail": "",
    "action": ""
   },
@@ -88,6 +88,13 @@
    "summary": "Claude Code keeps session records in ~/.claude/projects",
    "detail": "These records keep, unencrypted, whatever passes through that client, including anything UPMS releases to it; UPMS cannot encrypt, correct or delete them, and a deletion in UPMS does not reach them (core \u00a714.1).",
    "action": "Limit their retention in Claude Code's own settings, or keep them on encrypted storage."
+  },
+  {
+   "check": "external-clients",
+   "level": "WARN",
+   "summary": "Antigravity keeps session records in ~/.gemini/antigravity-cli/brain",
+   "detail": "These records keep, unencrypted, whatever passes through that client, including anything UPMS releases to it; UPMS cannot encrypt, correct or delete them, and a deletion in UPMS does not reach them (core \u00a714.1).",
+   "action": "Limit their retention in Antigravity's own settings, or keep them on encrypted storage."
   },
   {
    "check": "external-backups",

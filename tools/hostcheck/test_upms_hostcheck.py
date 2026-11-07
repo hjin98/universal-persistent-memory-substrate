@@ -70,11 +70,11 @@ class TestMalformedAndDenied(FakeHost):
     def valid(self):
         self.put("/proc/swaps", self.SWAPS)
         self.put("/sys/power/state", "freeze mem disk\n"); self.put("/sys/power/resume", "0:0\n"); self.put("/proc/cmdline", "ro\n")
-        self.put("/proc/sys/kernel/core_pattern", "core\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
+        self.put("/proc/sys/kernel/core_pattern", "|/bin/false\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
         self.put("/proc/sys/kernel/yama/ptrace_scope", "1\n")
         self.put("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\nme:x:%d:1000::/home/me:/bin/sh\n" % os.getuid())
         self.put("/etc/group", "sudo:x:27:\n")
-        self.put("/proc/self/mountinfo", "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n")
+        self.put("/proc/self/mountinfo", "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"); self.blockdev("8:1", "sda1")
 
     def levels(self, d=None):
         return {c: self.lv(fs, c) for c, fs in (("swap", hc.check_swap(self.h)), ("hibernation", hc.check_hibernation(self.h)),
@@ -218,7 +218,13 @@ class TestDeviceNodes(unittest.TestCase):
         self.assertIsNone(h.devnum("/dev/null"))          # a character device is not a block device
         self.assertIsNone(h.devnum(hc.__file__))          # nor is a regular file
         self.assertEqual(h.devnum("/dev/no-such-node"), hc.ABSENT)
-        blk = [os.path.join("/dev", n) for n in os.listdir("/dev") if stat.S_ISBLK(os.stat(os.path.join("/dev", n)).st_mode)] if os.path.isdir("/dev") else []
+        blk = []
+        for n in (os.listdir("/dev") if os.path.isdir("/dev") else []):
+            try:   # F-01: a dangling link (such as /dev/log without journald) is skipped, not fatal
+                if stat.S_ISBLK(os.stat(os.path.join("/dev", n)).st_mode):
+                    blk.append(os.path.join("/dev", n))
+            except OSError:
+                continue
         if blk:
             st = os.stat(blk[0])
             self.assertEqual(h.devnum(blk[0]), "%d:%d" % (os.major(st.st_rdev), os.minor(st.st_rdev)))
@@ -346,11 +352,25 @@ class TestHibernation(FakeHost):
         self.put("/sys/power/state", "freeze mem\n")
         self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.OK])
 
-    def test_no_destination_info_not_ok(self):
-        self.offer(); self.put("/sys/power/resume", "0:0\n")
+    def test_no_destination_no_swap_info_not_ok(self):
+        self.offer(); self.put("/sys/power/resume", "0:0\n"); self.put("/proc/swaps", self.SWAPS)
         fs = hc.check_hibernation(self.h)
         self.assertEqual(self.lv(fs, "hibernation"), [hc.INFO])
         self.assertIn("User-space", fs[0]["detail"])
+
+    def test_no_destination_with_unencrypted_swap_warns(self):
+        # D-145 (b): user-space hibernation can choose the unencrypted swap
+        self.swapfile_on(); self.offer(); self.put("/sys/power/resume", "0:0\n")
+        fs = hc.check_hibernation(self.h)
+        self.assertEqual(self.lv(fs, "hibernation"), [hc.WARN]); self.assertIn("D-145", fs[0]["detail"])
+
+    def test_no_destination_with_encrypted_swap_info(self):
+        self.swapfile_on(crypt=True); self.offer(); self.put("/sys/power/resume", "0:0\n")
+        self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.INFO])
+
+    def test_no_destination_with_unknown_swap_unknown(self):
+        self.offer(); self.put("/sys/power/resume", "0:0\n")   # /proc/swaps absent
+        self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.UNKNOWN])
 
     def test_unencrypted_destination_warns(self):
         self.offer(); self.put("/sys/power/resume", "8:2\n"); self.blockdev("8:2", "sda2")
@@ -372,18 +392,48 @@ class TestHibernation(FakeHost):
 
 
 class TestCrashAndMemory(FakeHost):
-    def test_apport_info(self):
+    def test_apport_keeping_dumps_warns(self):
+        # D-145 (a): stored user crash dumps are a warning
         self.put("/proc/sys/kernel/core_pattern", "|/usr/share/apport/apport -p%p\n")
         self.put("/sys/kernel/kexec_crash_loaded", "0\n")
-        fs = hc.check_core_dumps(self.h)
-        self.assertEqual(self.lv(fs, "crash-dumps"), [hc.INFO, hc.OK])
-        self.assertIn("/var/crash", fs[0]["summary"])
+        for conf in (None, "enabled=1\n"):
+            if conf is not None:
+                self.put("/etc/default/apport", conf)
+            fs = hc.check_core_dumps(self.h)
+            self.assertEqual(self.lv(fs, "crash-dumps"), [hc.WARN, hc.OK], conf)
+            self.assertIn("/var/crash", fs[0]["summary"]); self.assertIn("D-145", fs[0]["detail"])
 
-    def test_systemd_coredump_info(self):
+    def test_apport_disabled_info(self):
+        self.put("/proc/sys/kernel/core_pattern", "|/usr/share/apport/apport -p%p\n")
+        self.put("/sys/kernel/kexec_crash_loaded", "0\n"); self.put("/etc/default/apport", "# comment\nenabled=0\n")
+        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.INFO, hc.OK])
+
+    def test_apport_config_denied_unknown(self):
+        self.put("/proc/sys/kernel/core_pattern", "|/usr/share/apport/apport -p%p\n")
+        self.put("/sys/kernel/kexec_crash_loaded", "0\n"); self.put("/etc/default/apport", "enabled=0\n"); self.denied("/etc/default/apport")
+        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.UNKNOWN, hc.OK])
+
+    def test_systemd_coredump(self):
         self.put("/proc/sys/kernel/core_pattern", "|/usr/lib/systemd/systemd-coredump %P %u\n")
         self.put("/sys/kernel/kexec_crash_loaded", "0\n")
         fs = hc.check_core_dumps(self.h)
+        self.assertEqual(self.lv(fs, "crash-dumps"), [hc.WARN, hc.OK])
         self.assertIn("/var/lib/systemd/coredump", fs[0]["summary"])
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\n")
+        self.put("/etc/systemd/coredump.conf.d/50-none.conf", "[Coredump]\nStorage=none\n")  # the drop-in wins
+        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.INFO, hc.OK])
+        self.denied("/etc/systemd/coredump.conf.d")
+        if os.geteuid() != 0:
+            self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.UNKNOWN, hc.OK])
+        os.chmod(os.path.join(self.root, "etc/systemd/coredump.conf.d"), 0o700)
+
+    def test_core_file_pattern_warns(self):
+        self.put("/proc/sys/kernel/core_pattern", "core\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
+        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.WARN, hc.OK])
+
+    def test_discarding_handler_info(self):
+        self.put("/proc/sys/kernel/core_pattern", "|/bin/false\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
+        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.INFO, hc.OK])
 
     def test_kdump_warns(self):
         self.put("/proc/sys/kernel/core_pattern", "core\n")
@@ -425,8 +475,69 @@ class TestDataDirectory(FakeHost):
             m, t = r[0], r[1]
             parent = r[2] if len(r) > 2 else (0 if i == 0 else 1)
             mid = r[3] if len(r) > 3 else i + 1
-            lines.append("%d %d 0:%d / %s rw - %s src rw\n" % (mid, parent, i + 1, m, t))
+            dev = r[4] if len(r) > 4 else "8:%d" % (i + 1)
+            if len(r) <= 4:
+                self.blockdev(dev, "sdz%d" % (i + 1))   # an ordinary local disk under each mount
+            lines.append("%d %d %s / %s rw - %s src rw\n" % (mid, parent, dev, m, t))
         self.put("/proc/self/mountinfo", "".join(lines))
+
+    def test_empty_mount_source_accepted(self):
+        # F-02: an empty source field is valid; the row is not malformed
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            self.blockdev("8:1", "sda1")
+            self.put("/proc/self/mountinfo", "1 0 8:1 / / rw - ext4  rw,relatime\n")
+            fs = hc.check_data_dir(self.h, d)
+            self.assertEqual(self.lv(fs, "data-directory")[0], hc.OK)
+            self.put("/proc/self/mountinfo", "1 0 0:37 / / rw - tmpfs  rw,inode64\n")
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.UNKNOWN); self.assertNotIn("expected form", f["summary"])
+        finally:
+            shutil.rmtree(d)
+
+    def test_network_block_devices_warn(self):
+        # F-03: a local file system over a network block device is not a local disk
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            self.blockdev("43:0", "nbd0")
+            self.mounts(("/", "ext4", 0, 1, "43:0"))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+            self.blockdev("252:0", "rbd0"); self.mounts(("/", "xfs", 0, 1, "252:0"))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+            self.blockdev("253:5", "dm-5", dm=True, slaves=["nbd0"]); self.put("/sys/class/block/nbd0/dev", "43:0")
+            self.mounts(("/", "ext4", 0, 1, "253:5"))   # LVM or dm-crypt over NBD is still the network
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+            self.blockdev("259:0", "nvme1n1"); self.put("/sys/dev/block/259:0/device/transport", "tcp\n")
+            self.mounts(("/", "ext4", 0, 1, "259:0"))   # NVMe over TCP
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+        finally:
+            shutil.rmtree(d)
+
+    def test_iscsi_disk_warns(self):
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            real = os.path.join(self.root, "sys/devices/platform/host3/session1/target3:0:0/3:0:0:0/block/sdb")
+            os.makedirs(real); open(os.path.join(real, "uevent"), "w").write("MAJOR=8\nMINOR=16\nDEVNAME=sdb\n")
+            os.makedirs(os.path.join(self.root, "sys/dev/block"), exist_ok=True)
+            os.symlink(real, os.path.join(self.root, "sys/dev/block/8:16"))
+            self.mounts(("/", "ext4", 0, 1, "8:16"))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+        finally:
+            shutil.rmtree(d)
+
+    def test_unresolved_or_denied_device_unknown(self):
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            self.mounts(("/", "btrfs", 0, 1, "0:42"))   # an anonymous device number: no sysfs entry
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+            self.blockdev("259:1", "nvme0n1"); self.put("/sys/dev/block/259:1/device/transport", "pcie\n")
+            self.mounts(("/", "ext4", 0, 1, "259:1"))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            self.denied("/sys/dev/block/259:1/device/transport")
+            if os.geteuid() != 0:
+                self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+        finally:
+            shutil.rmtree(d)
 
     def test_stacked_mount_visible_one(self):
         # R18-02: NFS stacked over a local mount at the same point hides it
@@ -593,9 +704,23 @@ class TestClients(FakeHost):
         os.chmod(os.path.join(self.home, ".codex"), 0)
         self.assertIn(hc.UNKNOWN, self.lv(hc.check_client_records(self.h, []), "external-clients"))
 
+    def test_relocated_and_antigravity_records_warn(self):
+        # F-05: CODEX_HOME and CLAUDE_CONFIG_DIR move the record roots; Antigravity keeps transcripts too
+        codex = tempfile.mkdtemp(prefix="hccodex"); claude = tempfile.mkdtemp(prefix="hcclaude")
+        try:
+            os.makedirs(os.path.join(codex, "sessions")); os.makedirs(os.path.join(claude, "projects"))
+            os.makedirs(os.path.join(self.home, ".gemini", "antigravity-cli", "brain"))
+            h = hc.Host(self.root, home=self.home, system="Linux", devnodes=self.nodes, env={"CODEX_HOME": codex, "CLAUDE_CONFIG_DIR": claude})
+            fs = hc.check_client_records(h, [])
+            found = [f["summary"] for f in fs if f["level"] == hc.WARN]
+            self.assertTrue(any(codex in x for x in found)); self.assertTrue(any(claude in x for x in found))
+            self.assertTrue(any("Antigravity" in x for x in found))
+        finally:
+            shutil.rmtree(codex); shutil.rmtree(claude)
+
     def test_none_info_lists_locations(self):
         extra = os.path.join(self.home, "no-such-records")
-        fs = hc.check_client_records(self.h, [extra])
+        fs = hc.check_client_records(hc.Host(self.root, home=self.home, system="Linux", env={}), [extra])
         self.assertEqual(self.lv(fs, "external-clients"), [hc.INFO])
         self.assertIn(extra, fs[0]["summary"]); self.assertIn(os.path.join(self.home, ".codex/sessions"), fs[0]["summary"])
 
@@ -771,8 +896,9 @@ class TestRun(FakeHost):
         self.assertIn(pid, hc.UNCOLLECTED)  # pending_run has now ended the stopped process for real
         for _ in range(50):              # wait until it is collectable, without collecting it
             try:
-                if open("/proc/%d/stat" % pid).read().split(") ")[1][0] == "Z":
-                    break
+                with open("/proc/%d/stat" % pid) as f:
+                    if f.read().split(") ")[1][0] == "Z":
+                        break
             except OSError:
                 break
             time.sleep(0.02)
