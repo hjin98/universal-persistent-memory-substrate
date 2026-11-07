@@ -3,14 +3,18 @@
 Each mutant changes one decision in a temporary copy of upms_hostcheck.py and runs
 the unit tests against it. The unchanged checker must first pass through the same
 assembly and invocation (the control), and the classifier is checked on packages whose
-answer is known (an import failure, a syntax error, a missing asset, a real mutant). A
-mutant is caught only when the whole suite loaded and ran as many tests as the control
-and a behavioral test failed (or the run hangs); each catch lists the failing tests. A
-module that fails to load, a different test count, a failure without a named test, or
-a failure of only the matrix test is a harness failure, never a catch.
+answer is known (an import failure, a syntax error, a missing asset, a setup failure, a teardown
+failure, a real mutant and a checker exception inside a test body). A
+small runner placed in each package records, for every failure, its kind, the phase it
+happened in (setup, test body, teardown), its exception and where it was raised. A
+mutant is caught only when the whole suite loaded, ran as many tests as the control,
+and a behavioral test failed or raised inside its own body (or the run hangs); each
+catch lists every failure with its phase. A module that fails to load, a different test
+count, a failure only in setup or teardown, or a failure of only the matrix test is a
+harness failure, never a catch.
 Run from this directory: python3 -B mutants.py   (about two minutes; writes only to a temporary directory)
 """
-import os, re, shutil, subprocess, sys, tempfile
+import json, os, shutil, subprocess, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__))
 src = open(os.path.join(here, 'upms_hostcheck.py')).read()
 M = tempfile.mkdtemp(prefix='hcmut')
@@ -58,16 +62,49 @@ muts = [
 ASSETS = ('test_upms_hostcheck.py', 'TEST_MATRIX.md')  # everything the tests need besides the checker
 MATRIX_TEST = 'test_matrix_names_real_tests'
 
+# Placed in each package: runs the suite and records, for every failure, its kind, the
+# phase it happened in (setup, the test body, or teardown), the exception and the last
+# traceback lines, so a catch can be required to be a failure inside a test body.
+RUNNER = r"""
+import json, sys, traceback, unittest
+phase = {}
+_call = unittest.TestCase._callTestMethod
+def _traced(self, method):
+    phase[id(self)] = 'body'
+    r = _call(self, method)
+    phase[id(self)] = 'teardown'
+    return r
+unittest.TestCase._callTestMethod = _traced
+out = []
+class Result(unittest.TextTestResult):
+    def _rec(self, test, kind, err):
+        out.append({'test': getattr(test, '_testMethodName', str(test)), 'class': type(test).__module__ + '.' + type(test).__name__,
+                    'kind': kind, 'phase': phase.get(id(test), 'setup'), 'exception': err[0].__name__,
+                    'where': ''.join(traceback.format_exception(*err)[-2:]).strip()[-300:]})
+    def addFailure(self, test, err):
+        self._rec(test, 'FAIL', err); super().addFailure(test, err)
+    def addError(self, test, err):
+        self._rec(test, 'ERROR', err); super().addError(test, err)
+suite = unittest.defaultTestLoader.loadTestsFromName('test_upms_hostcheck')
+res = unittest.TextTestRunner(resultclass=Result, verbosity=0).run(suite)
+json.dump({'ran': res.testsRun, 'failures': out}, open('outcomes.json', 'w'))
+sys.exit(0 if res.wasSuccessful() else 1)
+"""
 
-def suite(code, assets=ASSETS):
-    """Assemble a package with `code` as the checker and run the unit tests on it:
-    (exit status or None when hung, the failing tests as (method, class), tests run, output)."""
+
+def suite(code, assets=ASSETS, tests=None):
+    """Assemble a package with `code` as the checker (and `tests` in place of the test
+    module, for the classifier checks) and run it: (exit status or None when hung,
+    the recorded outcome or None, the output)."""
     w = os.path.join(M, 'w'); shutil.rmtree(w, ignore_errors=True); os.makedirs(w)
     for f in assets:
         shutil.copy(os.path.join(here, f), w)
+    if tests is not None:
+        open(os.path.join(w, 'test_upms_hostcheck.py'), 'w').write(tests)
     open(os.path.join(w, 'upms_hostcheck.py'), 'w').write(code)
+    open(os.path.join(w, '_run.py'), 'w').write(RUNNER)
     log = open(os.path.join(M, 'log'), 'w+')
-    p = subprocess.Popen([sys.executable, '-B', '-m', 'unittest', 'test_upms_hostcheck'], cwd=w, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    p = subprocess.Popen([sys.executable, '-B', '_run.py'], cwd=w, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         rc = p.wait(timeout=60)
     except subprocess.TimeoutExpired:
@@ -79,50 +116,71 @@ def suite(code, assets=ASSETS):
             pass
         p.wait()
     log.seek(0); out = log.read(); log.close()
-    heads = sorted(set(re.findall(r'^(?:FAIL|ERROR): (\w+) \(([\w.]+)', out, re.M)))
-    ran = re.search(r'^Ran (\d+) tests?', out, re.M)
-    return rc, heads, int(ran.group(1)) if ran else None, out
+    try:
+        rec = json.load(open(os.path.join(w, 'outcomes.json')))
+    except (OSError, ValueError):
+        rec = None
+    return rc, rec, out
 
 
-def classify(rc, heads, ran, control_ran):
-    """'pass', 'caught', 'caught (hung)' or 'harness: <why>'. A failure counts as a catch
-    only when the whole suite loaded and ran and a real behavioral test failed."""
+def classify(rc, rec, control_ran):
+    """'pass', 'caught', 'caught (hung)' or 'harness: <why>'. A failure is a catch only
+    when the whole suite loaded and ran as many tests as the control, and a test other
+    than the matrix test failed or raised inside its own body, not in setup or teardown."""
     if rc is None:
         return 'caught (hung)'
-    if rc == 0:
+    if rec is None:
+        return 'harness: no outcome was recorded'
+    if rc == 0 and not rec['failures']:
         return 'pass'
-    if any('_FailedTest' in cls or cls.startswith('unittest.') for _, cls in heads):
+    fs = rec['failures']
+    if any('_FailedTest' in f['class'] or f['class'].startswith('unittest.') for f in fs):
         return 'harness: a module failed to load'
-    if ran != control_ran:
-        return 'harness: %s tests ran, the control ran %s' % (ran, control_ran)
-    real = [m for m, _ in heads if m != MATRIX_TEST]
-    if not heads:
-        return 'harness: the run failed without a named test failure'
-    if not real:
-        return 'harness: only the matrix test failed'
+    if rec['ran'] != control_ran:
+        return 'harness: %s tests ran, the control ran %s' % (rec['ran'], control_ran)
+    if not fs:
+        return 'harness: the run failed without a recorded test failure'
+    body = [f for f in fs if f['phase'] == 'body' and f['test'] != MATRIX_TEST]
+    if not body:
+        return 'harness: no failure inside a behavioral test body (%s)' % ', '.join(sorted(set('%s in %s' % (f['test'], f['phase']) for f in fs)))
     return 'caught'
 
 
+def described(rec):
+    return '; '.join('%s %s in %s (%s)' % (f['test'], f['kind'], f['phase'], f['exception']) for f in rec['failures'])
+
+
 # the unchanged checker must pass through exactly the same assembly and invocation
-rc, heads, control_ran, out = suite(src)
-if rc != 0 or not control_ran:
+rc, rec, out = suite(src)
+if rc != 0 or not rec or rec['failures']:
     print('HARNESS: the unchanged checker does not pass in the mutant package; no mutant is scored')
     print(out[-3000:])
     sys.exit(2)
+control_ran = rec['ran']
 print('control: unchanged checker passes (%d tests)' % control_ran)
 
 # the classifier itself is checked on packages whose right answer is known
+tests_src = open(os.path.join(here, 'test_upms_hostcheck.py')).read()
 first = muts[0]
+setup_anchor = '        self.root = tempfile.mkdtemp(prefix="hcroot")\n'
+teardown_anchor = '    def tearDown(self):\n'
+assert tests_src.count(setup_anchor) == 1 and tests_src.count(teardown_anchor) == 1
+target = 'test_zram_identified_by_number_not_name'  # the test that catches the first mutant
+setup_fails = tests_src.replace(setup_anchor, '        if self._testMethodName == %r:\n            raise OSError("simulated: no temporary directory")\n' % target + setup_anchor)
+teardown_fails = tests_src.replace(teardown_anchor, teardown_anchor + '        if self._testMethodName == %r:\n            raise OSError("simulated: cleanup failed")\n' % target)
 checks = [
-    ('a module import failure (unittest names it _FailedTest)', 'import upms_no_such_module\n' + src, ASSETS, 'harness'),
-    ('a syntax error in the checker', src + '\ndef (\n', ASSETS, 'harness'),
-    ('a missing test asset (only the matrix test fails)', src, ('test_upms_hostcheck.py',), 'harness'),
-    ('a genuine behavioral failure (%s)' % first[2], src.replace(first[0], first[1], 1), ASSETS, 'caught'),
+    ('a module import failure (unittest names it _FailedTest)', 'import upms_no_such_module\n' + src, ASSETS, None, 'harness'),
+    ('a syntax error in the checker', src + '\ndef (\n', ASSETS, None, 'harness'),
+    ('a missing test asset (only the matrix test fails)', src, ('test_upms_hostcheck.py',), None, 'harness'),
+    ('a setup failure before the checker is called, count kept', src, ASSETS, setup_fails, 'harness'),
+    ('a teardown failure after the test passed, count kept', src, ASSETS, teardown_fails, 'harness'),
+    ('a genuine behavioral failure (%s)' % first[2], src.replace(first[0], first[1], 1), ASSETS, None, 'caught'),
+    ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, 'caught'),
 ]
 bad = 0
-for what, code, assets, want in checks:
-    rc, heads, ran, out = suite(code, assets)
-    got = classify(rc, heads, ran, control_ran)
+for what, code, assets, tests, want in checks:
+    rc, rec, out = suite(code, assets, tests)
+    got = classify(rc, rec, control_ran)
     ok = got.split(':')[0] == want
     bad += not ok
     print('classifier %s: %s -> %s' % ('ok' if ok else 'WRONG', what, got))
@@ -132,14 +190,15 @@ if bad:
 survived = harness = 0
 for a, b, name in muts:
     assert src.count(a) >= 1, name
-    rc, heads, ran, out = suite(src.replace(a, b, 1))
-    got = classify(rc, heads, ran, control_ran)
+    rc, rec, out = suite(src.replace(a, b, 1))
+    got = classify(rc, rec, control_ran)
     if got == 'pass':
         print('SURVIVED: ' + name); survived += 1
     elif got.startswith('harness'):
         print('HARNESS: %s (%s)' % (name, got)); harness += 1; print(out[-1500:])
+    elif rec is None:
+        print('%s: %s' % (got, name))
     else:
-        names = [m for m, _ in heads]
-        print('%s: %s; %s tests ran%s' % (got, name, ran if ran is not None else 'not all', ('; failed: ' + ', '.join(names)) if names else ''))
+        print('%s: %s; %d tests ran; %s' % (got, name, rec['ran'], described(rec)))
 shutil.rmtree(M, ignore_errors=True)
 sys.exit(1 if survived or harness else 0)
