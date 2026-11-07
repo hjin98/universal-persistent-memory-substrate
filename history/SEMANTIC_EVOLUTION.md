@@ -427,3 +427,19 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** Gate 0 probe P-6 (Codex reports no remaining input to an MCP server), SERIOUS CHALLENGE SC-P6-01 sustained by Codex, and the owner's decision D-133 ("Yes, draft it"); four Codex review rounds, the last a PASS.
 - **Affected:** `workplans/README.md`; the core 6.22 to 6.25 and D2 1.8 to 1.11 candidates, change histories, requests and reviews; probe P-11 and its records.
 - **Disposition:** ratified on 6 November 2026 ("Ratify both, and Accept the answers as recommended.", `UPMS_Owner_Ratification_Core_6_25_D2_1_11_2026-11-06.md`), with D-134 to D-137; core 6.25 and D2 1.11 are accepted-current; D4 0.9 and evidence 1.6 must be revised to the modes (D-136).
+
+## 2026-11-06 — Encryption at rest belongs to UPMS, not to the host disk (ratified)
+
+- **Previous:** the pilot profile relied on an encrypted host volume (D-140: a LUKS2 volume, swap encrypted or off) for confidentiality at rest.
+- **Replacement:** D-143 makes application-level encryption the default: UPMS stores ciphertext and keyed hashes itself (keyed index terms, encrypted embedding segments in a bounded cache, a derived-key inventory, crash dumps off in its own processes), and host disk encryption is an optional extra, never a precondition, since the disk serves other files outside UPMS's scope.
+- **Trigger:** the owner's request to encrypt at the file level and his reasoning that relying on disk encryption "is an overreach of scope" (`workplans/active/UPMS_Owner_Decisions_Encryption_Scope_2026-11-06.md`); probe P-12 (cost); Codex review rounds to a PASS.
+- **Affected:** D4 0.13 to 0.16 and evidence 1.10 to 1.14; the pilot profile.
+- **Disposition:** ratified with D4 0.16 and evidence 1.14, with the narrower KMS claim (`UPMS_Owner_Ratification_D4_0_16_Evidence_1_14_2026-11-06.md`).
+
+## 2026-11-06 to 2026-11-07 — A host confidentiality check that reports what UPMS cannot govern
+
+- **Previous:** settings outside UPMS's authority (swap, hibernation, crash dumps, process inspection, the data directory's storage, other clients' session records) were stated as residuals in the profile, unchecked.
+- **Replacement:** D-144 adds a read-only, never-blocking host check (D4 §16.1) whose standalone tool is its initial default. D-145 makes kept user crash dumps and hibernation with unencrypted swap warnings; D-146 counts a temporary plaintext core as kept; D-147 makes the check state its limits rather than emulate the host's software (a dm-crypt null cipher is a stated residual; systemd-coredump is read only in plain form under its standard path).
+- **Trigger:** the owner's request for "a runtime checker that warns the user regarding /swapfile and any other system settings" (D-144), a blind Gemini review that found the crash-dump and hibernation demotions (D-145), and successive Codex Sol, Codex Astra and Gemini reviews whose edge cases showed that an unprivileged reading cannot be made exhaustive (D-147).
+- **Affected:** D4 0.17 to 0.27, evidence 1.15 to 1.29, profile 0.19 to 0.33, `tools/hostcheck/`.
+- **Disposition:** D4 0.22 with evidence 1.24 and the tool's files was ratified (`UPMS_Owner_Ratification_D4_0_22_Evidence_1_24_2026-11-06.md`); the later revisions realizing D-145 to D-147 are proposals under review.
