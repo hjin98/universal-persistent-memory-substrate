@@ -115,7 +115,10 @@ class TestMalformedAndDenied(FakeHost):
     def test_valid_baseline(self):
         self.valid(); lv = self.levels()
         self.assertEqual(lv["swap"], [hc.OK]); self.assertEqual(lv["hibernation"], [hc.INFO]); self.assertEqual(lv["crash-dumps"], [hc.INFO, hc.OK])
-        self.assertEqual(lv["memory-inspection"], [hc.OK]); self.assertEqual(lv["administrators"], [hc.INFO]); self.assertEqual(lv["data-directory"][0], hc.OK)
+        self.assertEqual(lv["memory-inspection"], [hc.OK]); self.assertEqual(lv["administrators"], [hc.INFO]); self.assertEqual(lv["data-directory"][0], hc.INFO)
+        f = hc.check_data_dir(self.h, self.home)[0]
+        self.assertIn("virtual machine", f["detail"])
+        self.assertIn("not examined", f["detail"])
 
     SOURCES = [("/proc/swaps", "swap"), ("/sys/power/state", "hibernation"), ("/sys/power/resume", "hibernation"), ("/proc/cmdline", "hibernation"),
                ("/proc/sys/kernel/core_pattern", "crash-dumps"), ("/sys/kernel/kexec_crash_loaded", "crash-dumps"),
@@ -176,13 +179,19 @@ class TestMalformedAndDenied(FakeHost):
             self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.UNKNOWN], text)
 
     def test_mount_row_extra_field_beside_reassuring_input(self):
-        # R21-03: a row with a field too many after the separator, where the valid row gives OK
+        # R21-03: a row with a field too many after the separator, where the valid row gives INFO
         self.valid()
-        self.assertEqual(self.levels()["data-directory"][0], hc.OK)
+        f = hc.check_data_dir(self.h, self.home)[0]
+        self.assertEqual(f["level"], hc.INFO)
+        self.assertIn("virtual machine", f["detail"])
+        self.assertIn("not examined", f["detail"])
         self.put("/proc/self/mountinfo", "1 0 8:1 / / rw - ext4 /dev/sda1 rw extra\n")
         self.assertEqual(self.levels()["data-directory"][0], hc.UNKNOWN)
         self.put("/proc/self/mountinfo", "1 0 8:1 / / rw shared:1 master:2 - ext4 /dev/sda1 rw\n")  # optional fields before the separator are valid
-        self.assertEqual(self.levels()["data-directory"][0], hc.OK)
+        f = hc.check_data_dir(self.h, self.home)[0]
+        self.assertEqual(f["level"], hc.INFO)
+        self.assertIn("virtual machine", f["detail"])
+        self.assertIn("not examined", f["detail"])
 
     def test_dm_uuid_empty_unknown(self):
         # an empty dm identity is a device-mapper device of unknown kind, never plain storage
@@ -707,6 +716,15 @@ class TestCrashAndMemory(FakeHost):
         os.makedirs(self.h.p("/etc/systemd/coredump.conf.d/.directory"))
         self.assert_coredump_unreadable()
 
+    def test_coredump_dangling_dropin_unknown(self):
+        self.coredump()
+        directory = self.h.p("/etc/systemd/coredump.conf.d")
+        os.makedirs(directory)
+        os.symlink(os.path.join(directory, "missing.conf"), os.path.join(directory, "50-dangling.conf"))
+        fs = hc.check_core_dumps(self.h)
+        self.assertEqual(self.lv(fs, "crash-dumps"), [hc.UNKNOWN, hc.OK])
+        self.assertIn("a configuration source could not be read", fs[0]["summary"])
+
     def test_coredump_main_is_directory_unknown(self):
         self.coredump()
         os.makedirs(self.h.p("/etc/systemd/coredump.conf"))
@@ -742,6 +760,20 @@ class TestCrashAndMemory(FakeHost):
     def test_core_file_pattern_warns(self):
         self.put("/proc/sys/kernel/core_pattern", "core\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
         self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.WARN, hc.OK])
+
+    def test_core_pattern_pipe_requires_first_character(self):
+        self.put("/sys/kernel/kexec_crash_loaded", "0\n")
+        for pattern, level in ((" |/bin/false", hc.WARN), ("\t|/bin/false", hc.WARN),
+                               ("|/bin/false", hc.INFO), ("| /bin/false", hc.INFO),
+                               ("|/bin/false\n", hc.INFO), ("|/bin/false\n\n", hc.INFO),
+                               (" ", hc.WARN), ("\t", hc.WARN), ("\n", hc.UNKNOWN)):
+            with self.subTest(pattern=pattern):
+                self.put("/proc/sys/kernel/core_pattern", pattern)
+                fs = hc.check_core_dumps(self.h)
+                self.assertEqual(self.lv(fs, "crash-dumps"), [level, hc.OK])
+                if level == hc.WARN:
+                    self.assertIn("written as files", fs[0]["summary"])
+                    self.assertIn(repr(pattern), fs[0]["summary"])
 
     def test_discarding_handler_info(self):
         self.put("/proc/sys/kernel/core_pattern", "|/bin/false\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
@@ -800,7 +832,9 @@ class TestDataDirectory(FakeHost):
             self.blockdev("8:1", "sda1")
             self.put("/proc/self/mountinfo", "1 0 8:1 / / rw - ext4  rw,relatime\n")
             fs = hc.check_data_dir(self.h, d)
-            self.assertEqual(self.lv(fs, "data-directory")[0], hc.OK)
+            self.assertEqual(self.lv(fs, "data-directory")[0], hc.INFO)
+            self.assertIn("virtual machine", fs[0]["detail"])
+            self.assertIn("not examined", fs[0]["detail"])
             self.put("/proc/self/mountinfo", "1 0 0:37 / / rw - tmpfs  rw,inode64\n")
             f = hc.check_data_dir(self.h, d)[0]
             self.assertEqual(f["level"], hc.UNKNOWN); self.assertNotIn("expected form", f["summary"])
@@ -847,7 +881,10 @@ class TestDataDirectory(FakeHost):
             self.mounts(("/", "ext4", 0, 1, "259:5"))
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
             wr(os.path.join(disk, "device", "transport"), "pcie\n")
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
             wr(os.path.join(disk, "device", "transport"), "loop\n")   # an unrecognized transport
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
             os.remove(os.path.join(disk, "device", "transport"))   # transport not established
@@ -878,7 +915,10 @@ class TestDataDirectory(FakeHost):
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
             self.blockdev("8:48", "sdd")
             self.mounts(("/", "ext4", 0, 1, "7:0"), (rs, "ext4", 1, 2, "8:48"))
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
             self.blockdev("43:1", "nbd1")
             self.mounts(("/", "ext4", 0, 1, "7:0"), (rs, "ext4", 1, 2, "43:1"))   # backing file on a local file system over NBD
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
@@ -895,10 +935,16 @@ class TestDataDirectory(FakeHost):
         try:
             for key, name in (("252:16", "vdb"), ("202:0", "xvda"), ("179:0", "mmcblk0")):
                 self.blockdev(key, name); self.mounts(("/", "ext4", 0, 1, key))
-                self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK, name)
+                f = hc.check_data_dir(self.h, d)[0]
+                self.assertEqual(f["level"], hc.INFO, name)
+                self.assertIn("virtual machine", f["detail"])
+                self.assertIn("not examined", f["detail"])
             self.blockdev("8:64", "sde"); self.blockdev("253:9", "dm-9", dm=True, slaves=["sde"]); self.put("/sys/class/block/sde/dev", "8:64")
             self.mounts(("/", "ext4", 0, 1, "253:9"))   # device mapper over a local disk
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
             self.blockdev("240:0", "weird0"); self.mounts(("/", "ext4", 0, 1, "240:0"))   # no recognized local form
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
             self.blockdev("9:0", "md0", slaves=["sde", "weird0"]); self.put("/sys/class/block/weird0/dev", "240:0")
@@ -906,6 +952,21 @@ class TestDataDirectory(FakeHost):
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
         finally:
             shutil.rmtree(d)
+
+    def test_virtual_disks_report_interface_only(self):
+        for key, name, path in (
+                ("252:16", "vdb", "/sys/devices/pci0000:00/virtio1/block/vdb"),
+                ("8:112", "sdh", "/sys/devices/pci0000:00/0000:00:05.0/virtio3/host9/target9:0:0/9:0:0:0/block/sdh")):
+            with self.subTest(name=name):
+                self.blockdev(key, name, path=path)
+                self.mounts(("/", "ext4", 0, 1, key))
+                fs = hc.check_data_dir(self.h, self.home)
+                self.assertEqual(fs[0]["level"], hc.INFO)
+                self.assertNotIn(hc.OK, self.lv(fs, "data-directory"))
+                self.assertIn("presented as a local disk", fs[0]["summary"])
+                self.assertIn("virtual machine", fs[0]["detail"])
+                self.assertIn("not examined", fs[0]["detail"])
+                self.assertEqual(fs[0]["action"], "")
 
     def test_outer_sysfs_transport_markers_ignored(self):
         # R29-03: identical device topology must mean the same thing under either outer path.
@@ -933,16 +994,25 @@ class TestDataDirectory(FakeHost):
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
             self.blockdev("8:96", "sdg", path="/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host8/target8:0:0/8:0:0:0/block/sdg")
             self.mounts(("/", "ext4", 0, 1, "8:96"))   # SATA through a USB bridge
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
             self.blockdev("8:112", "sdh", path="/sys/devices/pci0000:00/0000:00:05.0/virtio3/host9/target9:0:0/9:0:0:0/block/sdh")
             self.mounts(("/", "ext4", 0, 1, "8:112"))  # virtio-scsi
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
             self.blockdev("8:128", "sdi", path="/sys/devices/platform/somebus/host10/target10:0:0/10:0:0:0/block/sdi")
             self.mounts(("/", "ext4", 0, 1, "8:128"))  # a SCSI disk on an interface it does not recognize
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
             self.blockdev("8:144", "sdj"); self.blockdev("8:160", "sdk"); self.blockdev("9:1", "md1", slaves=["sdj", "sdk"])
             self.mounts(("/", "ext4", 0, 1, "9:1"))    # an MD array over two SATA disks
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
         finally:
             shutil.rmtree(d)
 
@@ -965,7 +1035,10 @@ class TestDataDirectory(FakeHost):
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
             self.blockdev("259:1", "nvme0n1"); self.put("/sys/dev/block/259:1/device/transport", "pcie\n")
             self.mounts(("/", "ext4", 0, 1, "259:1"))
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
             self.denied("/sys/dev/block/259:1/device/transport")
             if os.geteuid() != 0:
                 self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
@@ -980,7 +1053,10 @@ class TestDataDirectory(FakeHost):
             self.mounts(("/", "ext4"), (r, "ext4", 1, 100), (r, "nfs4", 100, 101))
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
             self.mounts(("/", "ext4"), (r, "nfs4", 1, 101), (r, "ext4", 101, 100))  # order in the table does not matter
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
         finally:
             shutil.rmtree(d)
 
@@ -1038,11 +1114,14 @@ class TestDataDirectory(FakeHost):
         self.assertIn(hc.UNKNOWN, self.lv(fs, "data-directory"))
         self.assertFalse(any(f["level"] == hc.INFO and "recognized" in f["summary"] for f in fs))
 
-    def test_local_ok(self):
+    def test_local_info(self):
         d = tempfile.mkdtemp(prefix="hcdata")
         try:
             self.mounts(("/", "ext4"))
-            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            f = hc.check_data_dir(self.h, d)[0]
+            self.assertEqual(f["level"], hc.INFO)
+            self.assertIn("virtual machine", f["detail"])
+            self.assertIn("not examined", f["detail"])
         finally:
             shutil.rmtree(d)
 

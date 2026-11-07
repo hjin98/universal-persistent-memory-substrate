@@ -8,10 +8,11 @@ the unit tests against it.
 - A small runner placed in each package records, for every failure, its kind, the phase
   whose code raised it (setup, body, teardown or cleanup, tagged on the exception where it
   was raised; a subtest takes the phase its test was in when it was opened), its exception,
-  the line of the test module that raised it, its subtest, and where.
+  its call path through the test module, its subtest, and where.
 - A mutant is caught only when the whole suite loaded and ran as many tests as the
   control, a behavioral test failed or raised inside its own body, and that same failure
-  (test, kind, exception, line of the test module and subtest) recurs when the failing tests are rerun alone against the
+  (test, kind, exception, call path through the test module and subtest; failures sharing
+  that fingerprint are not told apart) recurs when the failing tests are rerun alone against the
   mutant while the same test's body runs to its end when they are rerun alone against the
   unchanged checker, the mutation being the only difference between the two; both reruns
   must run exactly the failing tests, and both are recorded; a hang also counts as caught.
@@ -19,11 +20,12 @@ the unit tests against it.
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on twenty-five packages whose answer is known
+- Before the mutants, the classifier is checked on twenty-six packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
   failures, a recurring body fault whose unchanged-checker rerun fails in setup, a skipped
   comparison, and a one-time fixture failure, or a failing subtest, that a different failure
-  of the same test and exception replaces in the rerun, which must be harness failures;
+  of the same test and exception replaces in the rerun, also through one shared assertion
+  helper, which must be harness failures;
   stalls in setup or in a body that also stalls unchanged, and failing subtests in setup,
   teardown, a cleanup or a cleanup the body runs itself, also harness failures; and a real mutant, a real mutant with a teardown failure, a failing
   subtest, a checker exception and a genuine hang, which must be caught); the run stops if
@@ -103,11 +105,11 @@ muts = [
  ('NULL_CIPHER_LIMIT = (', 'NULL_CIPHER_LIMIT = "" if True else (', 'null-cipher statement emptied'),
  (' + (" " + NULL_CIPHER_LIMIT if any(NULL_CIPHER_LIMIT in f["detail"] for f in swap_findings) else "")', '', 'hibernation drops the null-cipher statement'),
  ('            if f["detail"]:\n                print', '            if f["detail"] and f["level"] != OK:\n                print', 'text report hides OK details'),
- ('        for n in (names if names != ABSENT else []):\n            paths.append(d + "/coredump.conf.d/" + n)', '        for n in (names if names != ABSENT else []):\n            if n.endswith(".conf") and not n.startswith("."):\n                paths.append(d + "/coredump.conf.d/" + n)', 'hidden or non-.conf drop-ins not read'),
- ('            paths.append(d + "/coredump.conf.d/" + n)', '            pass', 'drop-ins not read'),
+ ('        for n in (names if names != ABSENT else []):\n            paths.append((d + "/coredump.conf.d/" + n, True))', '        for n in (names if names != ABSENT else []):\n            if n.endswith(".conf") and not n.startswith("."):\n                paths.append((d + "/coredump.conf.d/" + n, True))', 'hidden or non-.conf drop-ins not read'),
+ ('            paths.append((d + "/coredump.conf.d/" + n, True))', '            pass', 'drop-ins not read'),
  ('    for d in COREDUMP_DIRS:\n        paths.append', '    for d in COREDUMP_DIRS[:1]:\n        paths.append', 'only /etc configuration read'),
  ('        if names == UNREADABLE:\n            return None', '        if names == UNREADABLE:\n            continue', 'an unreadable drop-in directory ignored'),
- ('        t = h.read(path)\n        if t == UNREADABLE:\n            return None', '        t = h.read(path)\n        if t == UNREADABLE:\n            continue', 'an unreadable configuration file ignored'),
+ ('        t = h.read(path)\n        if t == UNREADABLE or (enumerated and t == ABSENT):\n            return None', '        t = h.read(path)\n        if t == UNREADABLE or (enumerated and t == ABSENT):\n            continue', 'an unreadable configuration file ignored'),
  ('t.replace("\\\\\\n", "").lower().splitlines()', 't.lower().splitlines()', 'continued lines not joined'),
  ('t.replace("\\\\\\n", "").lower().splitlines()', 't.replace("\\\\\\n", "").splitlines()', 'case not ignored'),
  ('        if storage_none and process_zero:\n            return UNKNOWN', '        if storage_none:\n            return UNKNOWN', 'Storage=none alone taken as possibly disabling'),
@@ -115,6 +117,10 @@ muts = [
  ('        storage_none = any("storage" in line and "none" in line for line in lines)', '        storage_none = "storage" in "".join(lines) and "none" in "".join(lines)', 'storage and none on different lines taken as disabling'),
  ('            elif kept in (UNKNOWN, UNREADABLE):', '            elif kept == UNKNOWN:', 'an unreadable systemd-coredump source reported as keeping dumps'),
  ('                if handler in where:\n                    pending +=', '                if False:\n                    pending +=', 'the false-alarm note dropped from the systemd-coredump warning'),
+ ('        pattern = pattern.rstrip("\\n")', '        pattern = pattern.strip()', 'a crash pattern trimmed before its pipe character is judged'),
+ ('        if t == UNREADABLE or (enumerated and t == ABSENT):', '        if t == UNREADABLE:', 'a listed drop-in that cannot be opened skipped'),
+ ('out.append(finding("data-directory", INFO, "%s is on a local %s file system on a device presented', 'out.append(finding("data-directory", OK, "%s is on a local %s file system on a device presented', 'a disk presented as local reported OK'),
+ ('"Where its blocks are physically stored is not examined: in a virtual machine, a disk the system sees as local (virtio, Xen, or an emulated SATA or SCSI disk) can be backed by network storage."', '""', 'the unexamined physical backing not stated'),
 ]
 
 
@@ -200,11 +206,12 @@ class Result(unittest.TextTestResult):
     def startTest(self, test):
         ran_ids.append(test.id()); super().startTest(test)
     def _rec(self, test, kind, err, sub=''):
-        # SC32-EV-01: identify the failure by where the test module raised it and by its
-        # subtest, so a different failure of the same test and exception is not the same one
+        # SC32-EV-01, SC33-EV-01: identify the failure by its whole call path through the test
+        # module (the line of every test-module frame, outermost first, so two assertions
+        # through one shared helper differ) and by its subtest
         frames = [f for f in traceback.extract_tb(err[2]) if f.filename.endswith('test_upms_hostcheck.py')]
         out.append({'test': getattr(test, '_testMethodName', str(test)), 'id': test.id(),
-                    'line': frames[-1].lineno if frames else None, 'sub': sub,
+                    'path': [f.lineno for f in frames] or None, 'sub': sub,
                     'class': type(test).__module__ + '.' + type(test).__name__, 'kind': kind,
                     'phase': getattr(err[1], '_upms_phase', 'unknown'), 'exception': err[0].__name__,
                     'where': ''.join(traceback.format_exception(*err)[-2:]).strip()[-300:]})
@@ -276,11 +283,13 @@ def suite(code, assets=ASSETS, tests=None, only=(), env=None, limit=60):
 
 
 def body_failures(rec):
-    """Each body failure of a behavioral test, as (test id, kind, exception, line in the test
-    module where it was raised, subtest). A failure with no line in the test module cannot
-    be identified, so it is never taken to recur (SC32-EV-01)."""
-    return {(f['id'], f['kind'], f['exception'], f['line'], f['sub']) for f in rec['failures']
-            if f['phase'] == 'body' and f['test'] != MATRIX_TEST and f['line'] is not None}
+    """Each body failure of a behavioral test, as its fingerprint (test id, kind, exception,
+    call path through the test module, subtest). A failure with no test-module frame cannot
+    be fingerprinted, so it is never taken to recur. The fingerprint does not tell apart two
+    failures raised at the same call path in the same subtest, such as successive passes of
+    one loop without subtests; the claim is limited to that (SC32-EV-01, SC33-EV-01)."""
+    return {(f['id'], f['kind'], f['exception'], tuple(f['path']), f['sub']) for f in rec['failures']
+            if f['phase'] == 'body' and f['test'] != MATRIX_TEST and f['path']}
 
 
 def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
@@ -290,9 +299,9 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     body failure is caused by the mutation: rerun alone it recurs against the mutant, and
     the same test's body runs to its end against the unchanged checker, the mutation being
     the only difference. Both reruns must run exactly the failing tests.
-    The recurrence must be the same failure (same test, kind, exception, line of the test
-    module that raised it, and subtest), so the recorded failure itself is attested, not
-    some other failure of the same test."""
+    The recurrence must have the same fingerprint (test, kind, exception, call path through
+    the test module, and subtest); failures with one fingerprint, such as successive passes
+    of a loop without subtests, are not told apart."""
     if rc is None:
         # SC28-EV-01: a hang is a catch only when it is attributed: the run stopped inside a
         # behavioral test's body, that test alone hangs again in its body against the mutant,
@@ -334,7 +343,7 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     # the negative comparison counts only where the unchanged checker's body ran to its end
     caused = [b for b in body if b in body_failures(again) and b[0] in again['started'] and b[0] in base['completed']]
     if not caused:
-        return 'harness: no body failure recurs, with the same kind, exception, line and subtest, against the mutant while the same test body completes against the unchanged checker'
+        return 'harness: no body failure recurs, with the same fingerprint (kind, exception, call path and subtest), against the mutant while the same test body completes against the unchanged checker'
     return 'caught by %s' % ', '.join(sorted({b[0].split('.')[-1] for b in caused}))
 
 
@@ -345,11 +354,11 @@ def summary(rec):
     short = lambda t: t.split('.')[-1]
     return 'ran %d; bodies started %s, completed %s; failures %s' % (
         rec['ran'], [short(t) for t in rec['started']], [short(t) for t in rec['completed']],
-        ['%s %s in %s (%s)' % (f['test'], f['kind'], f['phase'], f['exception']) for f in rec['failures']] or 'none')
+        ['%s %s in %s (%s at %s%s)' % (f['test'], f['kind'], f['phase'], f['exception'], f.get('path'), ' ' + f['sub'] if f.get('sub') else '') for f in rec['failures']] or 'none')
 
 
 def described(rec):
-    return '; '.join('%s %s in %s (%s: %s)' % (f['test'], f['kind'], f['phase'], f['exception'], f['where'].splitlines()[-1][:120] if f['where'] else '') for f in rec['failures'])
+    return '; '.join('%s %s in %s (%s at %s%s: %s)' % (f['test'], f['kind'], f['phase'], f['exception'], f.get('path'), ' ' + f['sub'] if f.get('sub') else '', f['where'].splitlines()[-1][:120] if f['where'] else '') for f in rec['failures'])
 
 
 # the unchanged checker must pass through exactly the same assembly and invocation
@@ -391,6 +400,11 @@ skipped_comparison = inject(body_a, '        with self.subTest(stage="comparison
 fixture_assert_once = inject(body_a, '        if os.environ.get("UPMS_FAULT_ONCE"):\n            self.fail("simulated fixture assertion failed before checker")\n')
 # SC32-EV-01: one subtest fails in the first run, a different subtest at the same line in the rerun
 subtest_swap = inject(body_a, '        for stage in ("fixture", "check"):\n            with self.subTest(stage=stage):\n                self.assertFalse(hasattr(hc, "UPMS_VARIANT") and stage == ("fixture" if os.environ.get("UPMS_FAULT_ONCE") else "check"))\n')
+# SC33-EV-01: the fixture fault and the mutant's own failure both pass through one shared helper
+tb0 = tests_src.index(body_a); tb1 = tests_src.index('\n    def ', tb0 + 1)
+helper_body = tests_src[tb0:tb1].replace('        self.assertEqual(', '        check_equal(').replace(body_a, body_a + '        def check_equal(actual, expected):\n            self.assertEqual(actual, expected)\n        if os.environ.get("UPMS_FAULT_ONCE"):\n            check_equal("fixture unavailable", "fixture ready")\n', 1)
+assert helper_body.count('check_equal(') >= 4
+helper_collision = tests_src[:tb0] + helper_body + tests_src[tb1:]
 body_subtest = inject(body_a, '        with self.subTest(stage="body"):\n            self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n')
 setup_stall = tests_src.replace(setup_a, when + '            time.sleep(600)\n' + setup_a)        # stalls before the checker is called
 body_stall = inject(body_a, '        time.sleep(600)\n')                                             # stalls with any checker
@@ -423,6 +437,7 @@ checks = [
     ('a body failure whose unchanged-checker comparison skips a subtest and returns', variant, ASSETS, skipped_comparison, None, 'harness'),
     ('a one-time fixture assertion that the mutant\'s own assertion of the same exception replaces in the rerun', mutant, ASSETS, fixture_assert_once, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
     ('a failing subtest that a different subtest of the same test replaces in the rerun', variant, ASSETS, subtest_swap, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
+    ('a one-time fixture failure that the mutant\'s own failure through the same shared helper replaces in the rerun', mutant, ASSETS, helper_collision, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
     ('the same failing subtest inside the body', variant, ASSETS, body_subtest, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
 ]

@@ -194,8 +194,9 @@ def unroot(h, real):
 
 def network_block(h, key, seen=None):
     """'network' if any storage under block device `key` is a network block device; 'local'
-    only if every storage path under it is established to end in a local disk; otherwise
-    UNKNOWN. Partitions are followed to their disk, NVMe namespaces to their controller's
+    only if every visible storage path under it ends at a disk presented through a
+    recognized local interface; otherwise UNKNOWN. Physical backing is not examined.
+    Partitions are followed to their disk, NVMe namespaces to their controller's
     transport, loop devices to the storage of their backing file, mapped devices to their
     slaves. A name or path with no recognized local form is never assumed local."""
     seen = set() if seen is None else seen
@@ -386,7 +387,7 @@ def check_core_dumps(h):
     if pattern in (ABSENT, UNREADABLE):
         out.append(finding("crash-dumps", UNKNOWN, "The crash-dump handler could not be read (kernel.core_pattern)", "", "Check kernel.core_pattern with sysctl."))
     else:
-        pattern = pattern.strip()
+        pattern = pattern.rstrip("\n")
         if not pattern:
             out.append(finding("crash-dumps", UNKNOWN, "The crash-dump handler (kernel.core_pattern) is empty, which this check does not interpret", "", "Check kernel.core_pattern with sysctl."))
         elif pattern.startswith("|"):
@@ -472,16 +473,16 @@ def coredump_texts(h):
     """Read every main file and every drop-in entry; None if a source is unreadable."""
     paths = []
     for d in COREDUMP_DIRS:
-        paths.append(d + "/coredump.conf")
+        paths.append((d + "/coredump.conf", False))
         names = h.listdir(d + "/coredump.conf.d")
         if names == UNREADABLE:
             return None
         for n in (names if names != ABSENT else []):
-            paths.append(d + "/coredump.conf.d/" + n)
+            paths.append((d + "/coredump.conf.d/" + n, True))
     texts = []
-    for path in paths:
+    for path, enumerated in paths:
         t = h.read(path)
-        if t == UNREADABLE:
+        if t == UNREADABLE or (enumerated and t == ABSENT):
             return None
         if t != ABSENT:
             texts.append(t)
@@ -588,7 +589,8 @@ def check_data_dir(h, data_dir):
                                    "The file system is local, but its blocks travel over the network (NBD, RBD, DRBD, iSCSI, NVMe over fabrics, Fibre Channel, or a loop device on network storage): UPMS stores only ciphertext and keyed hashes there, but sizes, timing and access patterns reach another machine, and durability depends on it.",
                                    "Keep the UPMS data directory on a local disk."))
             elif where == "local":
-                out.append(finding("data-directory", OK, "%s is on a local %s file system on a local disk (%s)" % (data_dir, fstype, mnt)))
+                out.append(finding("data-directory", INFO, "%s is on a local %s file system on a device presented as a local disk (%s)" % (data_dir, fstype, mnt),
+                                   "Where its blocks are physically stored is not examined: in a virtual machine, a disk the system sees as local (virtio, Xen, or an emulated SATA or SCSI disk) can be backed by network storage."))
             else:
                 out.append(finding("data-directory", UNKNOWN, "%s is on a local %s file system (%s), but whether its device %s is a local disk could not be established" % (data_dir, fstype, mnt, dev), "", "Check the device under it with lsblk -s, and that it is not a network block device."))
         else:

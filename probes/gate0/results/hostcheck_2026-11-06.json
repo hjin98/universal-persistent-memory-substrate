@@ -1,8 +1,8 @@
 {
  "run": {
-  "checker_sha256": "f030292f4a58b1191a2137b748d163108d91e9d622e5a3ab63a276b07a64a286",
+  "checker_sha256": "b748a45a5646247e899877c1b95f5010d5bff95bc0d6bbf11c51df6d33a4a8fa",
   "python": "3.10.12",
-  "time": "2026-11-07T15:08:10-0600"
+  "time": "2026-11-07T15:56:49-0600"
  },
  "findings": [
   {
@@ -42,9 +42,9 @@
   },
   {
    "check": "data-directory",
-   "level": "OK",
-   "summary": "~/agent-skills/universal-persistent-memory-substrate is on a local ext4 file system on a local disk (~/agent-skills/universal-persistent-memory-substrate)",
-   "detail": "",
+   "level": "INFO",
+   "summary": "~/agent-skills/universal-persistent-memory-substrate is on a local ext4 file system on a device presented as a local disk (~/agent-skills/universal-persistent-memory-substrate)",
+   "detail": "Where its blocks are physically stored is not examined: in a virtual machine, a disk the system sees as local (virtio, Xen, or an emulated SATA or SCSI disk) can be backed by network storage.",
    "action": ""
   },
   {
