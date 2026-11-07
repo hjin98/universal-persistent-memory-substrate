@@ -70,8 +70,8 @@ muts = [
  ('        if " - " not in l:   # every row must parse: a dropped row could hide the mount that matters\n            return "the mount table is not in the expected form"', '        if " - " not in l:\n            continue', 'malformed mount row skipped'),
  ('    pw, gr = read_table(h, "/etc/passwd", 7, (2, 3)), read_table(h, "/etc/group", 4, (2,))', '    pw, gr = read_table(h, "/etc/passwd", 7, ()), read_table(h, "/etc/group", 4, ())', 'account identifiers not validated'),
  ('            if key and devname_of(h, key) is None:', '            if False:', 'unestablished device name ignored'),
- ('        return "no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes"', '        return "no" if conf.get("Storage") == "none" else "yes"', 'Storage=none alone taken as not kept'),
- ('        return "no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes"', '        return "yes"', 'systemd-coredump configuration ignored'),
+ ('        verdicts = ["no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes" for conf in configs]', '        verdicts = ["no" if conf.get("Storage") == "none" else "yes" for conf in configs]', 'Storage=none alone taken as not kept'),
+ ('        verdicts = ["no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes" for conf in configs]', '        verdicts = ["yes" for conf in configs]', 'systemd-coredump configuration ignored'),
  ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS[:1]:   # lowest first', 'vendor and runtime drop-ins ignored'),
  ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS:   # lowest first', 'a lower drop-in masks a higher one'),
  ('    if any(m in relative for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):', '    if any(m in relative for m in ("/session", "iscsi")):', 'NVMe-oF and Fibre Channel paths treated as local'),
@@ -107,6 +107,11 @@ muts = [
  (' + (" " + NULL_CIPHER_LIMIT if any(NULL_CIPHER_LIMIT in f["detail"] for f in swap_findings) else "")', '', 'hibernation drops the null-cipher statement'),
  ('            if f["detail"]:\n                print', '            if f["detail"] and f["level"] != OK:\n                print', 'text report hides OK details'),
  ('            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\\s*=.*", l) is None:\n                return None\n', '', 'malformed plain lines accepted'),
+ ('        if any(c not in "\\t\\n" and not " " <= c <= "~" for c in t):\n            return None\n', '', 'characters not checked before the text is split into lines'),
+ ('            with open(self.p(path), "r", encoding="utf-8", errors="replace", newline="") as f:', '            with open(self.p(path), "r", encoding="utf-8", errors="replace") as f:', 'line endings translated before the characters are checked'),
+ ('        if verdicts[0] != verdicts[1]:\n            return UNKNOWN\n', '', 'a verdict that depends on the systemd version taken from /etc alone'),
+ ('    etc_conf = parse_coredump_config(etc_main, texts)', '    etc_conf = parse_coredump_config(main, texts)', 'the /etc-only reading takes a lower main file'),
+ ('        if verdicts[0] != verdicts[1]:\n            return UNKNOWN\n        return verdicts[0]', '        return verdicts[1]', 'a lower main file relied on whatever the systemd version'),
 ]
 
 
@@ -154,8 +159,18 @@ _teardown = unittest.TestCase._callTearDown
 def _teardown_run(self):
     _mark(self, 'teardown'); return _teardown(self)
 unittest.TestCase._callTearDown = _teardown_run
-_tagged('_callSetUp', 'setup'); _tagged('_callTearDown', 'teardown'); _tagged('_callCleanup', 'teardown')
-started, completed, ran_ids = [], [], []
+_tagged('_callSetUp', 'setup'); _tagged('_callTearDown', 'teardown'); _tagged('_callCleanup', 'cleanup')
+_cleanup = unittest.TestCase._callCleanup
+def _cleanup_run(self, *a, **k):
+    # R31-02: a cleanup is never the body, even when the body calls doCleanups(); the
+    # enclosing phase is restored afterwards, in the progress file too
+    before = CUR.get(id(self), 'unknown'); _mark(self, 'cleanup')
+    try:
+        return _cleanup(self, *a, **k)
+    finally:
+        _mark(self, before)
+unittest.TestCase._callCleanup = _cleanup_run
+started, completed, ran_ids, skipped = [], [], [], []
 CUR = {}   # each test's current phase, as the runner marks it
 _sub_init = unittest.case._SubTest.__init__
 def _sub_init_run(self, test_case, *a, **k):
@@ -190,6 +205,11 @@ class Result(unittest.TextTestResult):
         self._rec(test, 'FAIL', err); super().addFailure(test, err)
     def addError(self, test, err):
         self._rec(test, 'ERROR', err); super().addError(test, err)
+    def addSkip(self, test, reason):
+        # R31-03: a skipped subtest is reported here with the subtest, not its test
+        owner = getattr(test, 'test_case', test)
+        skipped.append({'id': owner.id(), 'phase': getattr(test, '_upms_phase', CUR.get(id(owner), 'unknown')), 'reason': str(reason)[:200]})
+        super().addSkip(test, reason)
     def addSubTest(self, test, subtest, err):
         # a failing subtest is a failure of its test, raised inside that test's body
         if err is not None:
@@ -202,8 +222,10 @@ class Result(unittest.TextTestResult):
 names = sys.argv[1:] or ['test_upms_hostcheck']
 suite = unittest.defaultTestLoader.loadTestsFromNames(names)
 res = unittest.TextTestRunner(resultclass=Result, verbosity=0).run(suite)
-failed = {f['id'] for f in out if f['phase'] == 'body'}   # a body that returned but had a failing subtest did not complete cleanly
-json.dump({'ran': res.testsRun, 'ids': ran_ids, 'started': started, 'completed': [t for t in completed if t not in failed], 'failures': out}, open('outcomes.json', 'w'))
+# a body that returned did not complete cleanly if it had a failing subtest, or if anything
+# in the test was skipped (R31-03: the comparison must run without failure, error or skip)
+failed = {f['id'] for f in out if f['phase'] == 'body'} | {k['id'] for k in skipped}
+json.dump({'ran': res.testsRun, 'ids': ran_ids, 'started': started, 'completed': [t for t in completed if t not in failed], 'skipped': skipped, 'failures': out}, open('outcomes.json', 'w'))
 sys.exit(0 if res.wasSuccessful() else 1)
 """
 
@@ -350,6 +372,10 @@ sub_check = '            with self.subTest(stage="fixture"):\n                se
 setup_subtest = tests_src.replace(setup_a, when + sub_check + setup_a)
 teardown_subtest = inject(teardown_a, when + sub_check)
 cleanup_subtest = tests_src.replace(setup_a, when + '            def _upms_check():\n                with self.subTest(stage="cleanup"):\n                    self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n            self.addCleanup(_upms_check)\n' + setup_a)
+# R31-02: the body itself runs a cleanup whose subtest fails; the phase is cleanup, not body
+early_cleanup_subtest = inject(body_a, '        def _upms_check():\n            with self.subTest(stage="cleanup"):\n                self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n        self.addCleanup(_upms_check)\n        self.doCleanups()\n')
+# R31-03: against the unchanged checker the comparison subtest is skipped and the body returns
+skipped_comparison = inject(body_a, '        with self.subTest(stage="comparison"):\n            if not hasattr(hc, "UPMS_VARIANT"):\n                self.skipTest("comparison was not exercised")\n            self.fail("fixture fault")\n')
 body_subtest = inject(body_a, '        with self.subTest(stage="body"):\n            self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n')
 setup_stall = tests_src.replace(setup_a, when + '            time.sleep(600)\n' + setup_a)        # stalls before the checker is called
 body_stall = inject(body_a, '        time.sleep(600)\n')                                             # stalls with any checker
@@ -378,6 +404,8 @@ checks = [
     ('a failing subtest in setup, before the body', variant, ASSETS, setup_subtest, None, 'harness'),
     ('a failing subtest in teardown, after the body', variant, ASSETS, teardown_subtest, None, 'harness'),
     ('a failing subtest in a cleanup', variant, ASSETS, cleanup_subtest, None, 'harness'),
+    ('a failing subtest in a cleanup the body runs itself (doCleanups)', variant, ASSETS, early_cleanup_subtest, None, 'harness'),
+    ('a body failure whose unchanged-checker comparison skips a subtest and returns', variant, ASSETS, skipped_comparison, None, 'harness'),
     ('the same failing subtest inside the body', variant, ASSETS, body_subtest, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
 ]

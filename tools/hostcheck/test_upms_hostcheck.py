@@ -585,8 +585,32 @@ class TestCrashAndMemory(FakeHost):
 
     def test_coredump_valid_plain_info(self):
         lv = self.coredump()
-        self.put("/etc/systemd/coredump.conf", "  # comment\n; comment\n\n[Other]\nX_Note-1 = value\n[Coredump]\nStorage=none\nProcessSizeMax=0\n")
+        self.put("/etc/systemd/coredump.conf", "  # comment\n; comment\n\n[Other]\nX_Note-1 = value\n[Coredump]\nStorage\t=\tnone\nProcessSizeMax=0\n")
         self.assertEqual(lv(), [hc.INFO, hc.OK])
+
+    def test_coredump_input_alphabet_unknown(self):
+        self.coredump()
+        plain = b"[Coredump]\nStorage=none\nProcessSizeMax=0\n"
+        forms = (
+            b"[Coredump]\nStorage=none\nProcessSizeMax=0\n# note\x00Storage=external\x00ProcessSizeMax=1G\n",
+            b"[Coredump]\nStorage=external\nProcessSizeMax=1G\n# note\x0bStorage=none\x0bProcessSizeMax=0\n",
+            plain.replace(b"\n", b"\r\n"),
+            plain + b"# invalid UTF-8: \xff\n",
+        ) + tuple(plain + ("# note" + c + "\n").encode("utf-8")
+                  for c in ("\x0c", "\r", "\x1c", "\x1d", "\x1e", "\x1f", "\x7f", "\x85", "\u2028", "\ufffd", "\u00e9"))
+        for path in ("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d/50-local.conf",
+                     "/usr/lib/systemd/coredump.conf"):
+            for form in forms:
+                with self.subTest(path=path, form=form):
+                    full = self.put(path)
+                    try:
+                        with open(full, "wb") as f:
+                            f.write(form)
+                        fs = hc.check_core_dumps(self.h)
+                        self.assertEqual(self.lv(fs, "crash-dumps"), [hc.UNKNOWN, hc.OK])
+                        self.assertIn("not in the plain form this check reads exactly", fs[0]["detail"])
+                    finally:
+                        os.remove(full)
 
     def test_systemd_coredump_exact_handler_paths(self):
         self.coredump()
@@ -625,11 +649,26 @@ class TestCrashAndMemory(FakeHost):
         self.assertEqual(lv(), [hc.WARN, hc.OK])                    # outside [Coredump], or commented, it configures nothing
         os.remove(os.path.join(self.root, "etc/systemd/coredump.conf"))
         self.put("/usr/lib/systemd/coredump.conf", none)            # the main file from a lower directory when /etc has none
-        self.assertEqual(lv(), [hc.INFO, hc.OK])
+        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
+        self.assertIn("depends on which main configuration file this systemd version reads", hc.check_core_dumps(self.h)[0]["detail"])
+        self.put("/etc/systemd/coredump.conf", none)
+        self.assertEqual(lv(), [hc.INFO, hc.OK])                    # make unreadability below discriminate from a known reading
         self.put("/usr/lib/systemd/coredump.conf.d/10-x.conf", "[Coredump]\n"); self.denied("/usr/lib/systemd/coredump.conf.d/10-x.conf")
         if os.geteuid() != 0:
             self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])             # an applicable source that cannot be read
         os.chmod(os.path.join(self.root, "usr/lib/systemd/coredump.conf.d/10-x.conf"), 0o600)
+
+    def test_coredump_main_readings_agree(self):
+        lv = self.coredump()
+        none = "[Coredump]\nStorage=none\nProcessSizeMax=0\n"
+        self.put("/usr/lib/systemd/coredump.conf", none)
+        dropin = self.put("/etc/systemd/coredump.conf.d/50-local.conf", none)
+        self.assertEqual(lv(), [hc.INFO, hc.OK])                    # the drop-in alone disables both readings
+        os.remove(dropin)
+        self.put("/usr/lib/systemd/coredump.conf", "[Coredump]\nStorage=external\n")
+        self.assertEqual(lv(), [hc.WARN, hc.OK])                    # both readings keep dumps
+        self.put("/etc/systemd/coredump.conf", none)
+        self.assertEqual(lv(), [hc.INFO, hc.OK])                    # /etc owns the main file under either reading
 
     def test_core_file_pattern_warns(self):
         self.put("/proc/sys/kernel/core_pattern", "core\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
