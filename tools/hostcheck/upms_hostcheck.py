@@ -134,6 +134,8 @@ def encryption_of(h, key, seen=None):
     """ENCRYPTED if every path of storage under block device `key` ("major:minor")
     passes through dm-crypt; PLAIN if some path does not; UNKNOWN if that cannot be
     established. An encrypted sibling never covers another sibling."""
+    if not is_devkey(key):
+        return UNKNOWN
     seen = set() if seen is None else seen
     if key in seen:
         return UNKNOWN
@@ -162,10 +164,11 @@ def encryption_of(h, key, seen=None):
     results = []
     for n in slaves:
         dev = text(h.read("/sys/class/block/%s/dev" % n))
-        if not dev or ":" not in dev:
+        dev = dev.strip() if dev is not None else None
+        if not is_devkey(dev):
             results.append(UNKNOWN)
         else:
-            results.append(encryption_of(h, dev.strip(), seen))
+            results.append(encryption_of(h, dev, seen))
     if PLAIN in results:
         return PLAIN
     if UNKNOWN in results:

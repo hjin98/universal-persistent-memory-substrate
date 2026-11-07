@@ -232,8 +232,21 @@ class TestMalformedAndDenied(FakeHost):
             os.chmod(os.path.join(self.root, "sys/dev/block/8:18/uevent"), 0o600)
 
     def test_slave_device_number_malformed_unknown(self):
-        self.blockdev("253:1", "dm-1", dm=True, slaves=["sda9"]); self.put("/sys/class/block/sda9/dev", "garbage\n")
-        self.assertEqual(hc.encryption_of(self.h, "253:1"), hc.UNKNOWN)
+        self.blockdev("253:0", "dm-0", crypt=True)
+        self.blockdev("253:1", "dm-1", dm=True, slaves=["dm-0"])
+        self.put("/proc/swaps", self.SWAPS + "/dev/dm-1 partition 1024 0 -2\n")
+        for dev in ("garbage", "253:0/", "253:0 x", " 253:0:1", "253:00a"):
+            with self.subTest(dev=dev):
+                # Every colon-containing malformed key resolves to encrypted storage;
+                # rejection must depend on its syntax, not an absent sysfs directory.
+                if ":" in dev and dev != "253:0/":
+                    os.symlink(os.path.join(self.root, "sys/dev/block/253:0"),
+                               os.path.join(self.root, "sys/dev/block", dev.strip()))
+                self.put("/sys/class/block/dm-0/dev", dev + "\n")
+                self.assertEqual(hc.encryption_of(self.h, "253:1"), hc.UNKNOWN)
+                self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
+        self.put("/sys/class/block/dm-0/dev", "253:0\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
 
     def test_dm_uuid_denied_unknown(self):
         self.blockdev("253:9", "dm-9", crypt=True); self.denied("/sys/dev/block/253:9/dm/uuid")
@@ -247,6 +260,11 @@ class TestEncryptionOf(FakeHost):
 
     def test_crypt_device(self):
         self.blockdev("253:0", "dm-0", crypt=True)
+        self.assertEqual(hc.encryption_of(self.h, "253:0"), hc.ENCRYPTED)
+
+    def test_malformed_key_unknown(self):
+        self.blockdev("253:0", "dm-0", crypt=True)
+        self.assertEqual(hc.encryption_of(self.h, "253:0/"), hc.UNKNOWN)
         self.assertEqual(hc.encryption_of(self.h, "253:0"), hc.ENCRYPTED)
 
     def test_lvm_on_crypt_is_encrypted(self):

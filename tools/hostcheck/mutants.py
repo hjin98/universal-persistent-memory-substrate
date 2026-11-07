@@ -25,14 +25,15 @@ the unit tests against it.
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on twenty-seven packages whose answer is known
+- Before the mutants, the classifier is checked on twenty-eight packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
   failures, a recurring body fault whose unchanged-checker rerun fails in setup, a skipped
   comparison, and a one-time fixture failure, or a failing subtest, that a different failure
   of the same test and exception replaces in the rerun, also through one shared assertion
   helper, and a fixture fault carried into a rerun by state left in an outer directory,
   which must be harness failures;
-  stalls in setup or in a body that also stalls unchanged, and failing subtests in setup,
+  stalls in setup, in unittest's own handling after a phase (a skip whose reason stalls)
+  or in a body that also stalls unchanged, and failing subtests in setup,
   teardown, a cleanup or a cleanup the body runs itself, also harness failures; and a real mutant, a real mutant with a teardown failure, a failing
   subtest, a checker exception and a genuine hang, which must be caught); the run stops if
   any is misclassified.
@@ -132,6 +133,7 @@ muts = [
  ('    if h.home is None:\n        out.append(finding("external-clients"', '    if False:\n        out.append(finding("external-clients"', 'an unknown home not reported by the client-record search'),
  ('    if h.home is None:\n        out.append(finding("external-backups"', '    if False:\n        out.append(finding("external-backups"', 'an unknown home not reported by the backup search'),
  ('    elif not unread and h.home is not None:', '    elif not unread:', 'no backup reported found without searching the home directory'),
+ ('    if not is_devkey(key):\n        return UNKNOWN\n    seen = set() if seen is None else seen\n    if key in seen:\n        return UNKNOWN\n', '    seen = set() if seen is None else seen\n    if key in seen:\n        return UNKNOWN\n', 'a malformed device number followed by the encryption check'),
 ]
 
 
@@ -182,13 +184,23 @@ _progress = open('progress.jsonl', 'a', buffering=1)
 def _mark(test, phase):
     CUR[id(test)] = phase
     _progress.write(json.dumps({'id': test.id(), 'phase': phase}) + '\n'); _progress.flush()
+# SC35-EV-01: every phase records its exit too, however it ends, so a stall in unittest's
+# own handling after a phase (reporting a skip, say) is in 'framework', never in that phase
 _setup = unittest.TestCase._callSetUp
 def _setup_run(self):
-    _mark(self, 'setup'); return _setup(self)
+    _mark(self, 'setup')
+    try:
+        return _setup(self)
+    finally:
+        _mark(self, 'framework')
 unittest.TestCase._callSetUp = _setup_run
 _teardown = unittest.TestCase._callTearDown
 def _teardown_run(self):
-    _mark(self, 'teardown'); return _teardown(self)
+    _mark(self, 'teardown')
+    try:
+        return _teardown(self)
+    finally:
+        _mark(self, 'framework')
 unittest.TestCase._callTearDown = _teardown_run
 _tagged('_callSetUp', 'setup'); _tagged('_callTearDown', 'teardown'); _tagged('_callCleanup', 'cleanup')
 _cleanup = unittest.TestCase._callCleanup
@@ -214,12 +226,14 @@ def _body_run(self, method):
     try:
         r = _body(self, method)
     except BaseException as e:
-        if not hasattr(e, '_upms_phase'):
+        if not hasattr(e, '_upms_phase'):   # where it was raised; the current phase is CUR
             try:
                 e._upms_phase = 'body'
             except Exception:
                 pass
         raise
+    finally:
+        _mark(self, 'framework')
     completed.append(self.id())   # the body returned normally (no failure, error or skip)
     return r
 unittest.TestCase._callTestMethod = _body_run
@@ -430,6 +444,8 @@ tb0 = tests_src.index(body_a); tb1 = tests_src.index('\n    def ', tb0 + 1)
 helper_body = tests_src[tb0:tb1].replace('        self.assertEqual(', '        check_equal(').replace(body_a, body_a + '        def check_equal(actual, expected):\n            self.assertEqual(actual, expected)\n        if os.environ.get("UPMS_FAULT_ONCE"):\n            check_equal("fixture unavailable", "fixture ready")\n', 1)
 assert helper_body.count('check_equal(') >= 4
 helper_collision = tests_src[:tb0] + helper_body + tests_src[tb1:]
+# SC35-EV-01: the body raises a skip whose reason stalls while unittest records it, after the body
+slow_skip = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n            class SlowSkip(unittest.SkipTest):\n                def __str__(self):\n                    time.sleep(600)\n                    return "fixture unavailable"\n            raise SlowSkip()\n')
 # SC34-EV-01: a fixture fault that arms a marker in an outer directory and fires once more
 # from it, scored against a checker whose only change is a comment
 stateful_fixture = inject(body_a, '        marker = os.path.join(os.environ["CODEX_HOME"], "classifier-transient")\n        if os.environ.get("UPMS_FAULT_ONCE"):\n            with open(marker, "w") as stream:\n                stream.write("armed")\n            fault = True\n        else:\n            fault = os.path.exists(marker)\n            if fault:\n                os.unlink(marker)\n        if fault:\n            raise OSError("simulated fixture unavailable")\n')
@@ -456,6 +472,7 @@ checks = [
     ('a genuine behavioral failure followed by a teardown failure', mutant, ASSETS, teardown_fails, None, 'caught'),
     ('a stall in setup, before the checker is called', src, ASSETS, setup_stall, None, 'harness'),
     ('a stall in a test body that also stalls with the unchanged checker', variant, ASSETS, body_stall, None, 'harness'),
+    ('a stall in unittest\'s handling of a skip the body raised, after the body', variant, ASSETS, slow_skip, None, 'harness'),
     ('a genuine hang caused by a mutant (reaping holds the report)', src.replace('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 1), ASSETS, None, None, 'caught'),
     ('a genuine behavioral failure inside a subtest (systemd-coredump identity matched by substring)', src.replace('    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '    if "systemd-coredump" in handler:', 1), ASSETS, None, None, 'caught'),
     ('a failing subtest in setup, before the body', variant, ASSETS, setup_subtest, None, 'harness'),
