@@ -432,7 +432,7 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 
 - **Previous:** the pilot profile relied on an encrypted host volume (D-140: a LUKS2 volume, swap encrypted or off) for confidentiality at rest.
 - **Replacement:** D-143 makes application-level encryption the default: UPMS stores ciphertext and keyed hashes itself (keyed index terms, encrypted embedding segments in a bounded cache, a derived-key inventory, crash dumps off in its own processes), and host disk encryption is an optional extra, never a precondition, since the disk serves other files outside UPMS's scope.
-- **Trigger:** the owner's request to encrypt at the file level and his reasoning that relying on disk encryption "is an overreach of scope" (`workplans/active/UPMS_Owner_Decisions_Encryption_Scope_2026-11-06.md`); probe P-12 (cost); Codex review rounds to a PASS.
+- **Trigger:** the owner's request to encrypt at the file level and the owner's reasoning that relying on disk encryption "is an overreach of scope" (`workplans/active/UPMS_Owner_Decisions_Encryption_Scope_2026-11-06.md`); probe P-12 (cost); Codex review rounds to a PASS.
 - **Affected:** D4 0.13 to 0.16 and evidence 1.10 to 1.14; the pilot profile.
 - **Disposition:** ratified with D4 0.16 and evidence 1.14, with the narrower KMS claim (`UPMS_Owner_Ratification_D4_0_16_Evidence_1_14_2026-11-06.md`).
 
