@@ -11,14 +11,17 @@ the unit tests against it.
 - A mutant is caught only when the whole suite loaded and ran as many tests as the
   control, a behavioral test failed or raised inside its own body, and that same failure
   (test, kind, exception) recurs when the failing tests are rerun alone against the
-  mutant and does not occur when they are rerun alone against the unchanged checker, the
-  mutation being the only difference between the two; a hang also counts as caught.
+  mutant while the same test's body runs to its end when they are rerun alone against the
+  unchanged checker, the mutation being the only difference between the two; both reruns
+  must run exactly the failing tests, and both are recorded; a hang also counts as caught.
 - Anything else that fails is a harness failure, never a catch: a module that fails to
   load, a different test count, a failure only in setup or teardown or only of the
-  matrix test, or a body failure that does not recur or also occurs without the mutation.
-- Before the mutants, the classifier is checked on twelve packages whose answer is known
+  matrix test, or a body failure that does not recur, or whose test body does not run to
+  its end against the unchanged checker.
+- Before the mutants, the classifier is checked on thirteen packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
-  failures, which must be harness failures, and a real mutant, a real mutant with a
+  failures, and a recurring body fault whose unchanged-checker rerun fails in setup, which
+  must be harness failures, and a real mutant, a real mutant with a
   teardown failure and a checker exception, which must be caught); the run stops if any
   is misclassified.
 
@@ -91,10 +94,27 @@ def _tagged(name, phase):
                     pass
             raise
     setattr(unittest.TestCase, name, run)
-_tagged('_callSetUp', 'setup'); _tagged('_callTestMethod', 'body'); _tagged('_callTearDown', 'teardown')
-_tagged('_callCleanup', 'teardown')
+_tagged('_callSetUp', 'setup'); _tagged('_callTearDown', 'teardown'); _tagged('_callCleanup', 'teardown')
+started, completed, ran_ids = [], [], []
+_body = unittest.TestCase._callTestMethod
+def _body_run(self, method):
+    started.append(self.id())
+    try:
+        r = _body(self, method)
+    except BaseException as e:
+        if not hasattr(e, '_upms_phase'):
+            try:
+                e._upms_phase = 'body'
+            except Exception:
+                pass
+        raise
+    completed.append(self.id())   # the body returned normally (no failure, error or skip)
+    return r
+unittest.TestCase._callTestMethod = _body_run
 out = []
 class Result(unittest.TextTestResult):
+    def startTest(self, test):
+        ran_ids.append(test.id()); super().startTest(test)
     def _rec(self, test, kind, err):
         out.append({'test': getattr(test, '_testMethodName', str(test)), 'id': test.id(),
                     'class': type(test).__module__ + '.' + type(test).__name__, 'kind': kind,
@@ -107,7 +127,7 @@ class Result(unittest.TextTestResult):
 names = sys.argv[1:] or ['test_upms_hostcheck']
 suite = unittest.defaultTestLoader.loadTestsFromNames(names)
 res = unittest.TextTestRunner(resultclass=Result, verbosity=0).run(suite)
-json.dump({'ran': res.testsRun, 'failures': out}, open('outcomes.json', 'w'))
+json.dump({'ran': res.testsRun, 'ids': ran_ids, 'started': started, 'completed': completed, 'failures': out}, open('outcomes.json', 'w'))
 sys.exit(0 if res.wasSuccessful() else 1)
 """
 
@@ -153,8 +173,9 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     """'pass', 'caught', 'caught (hung)' or 'harness: <why>'. A failure is a catch only when
     the whole suite loaded and ran as many tests as the control, a test other than the
     matrix test failed or raised inside its own body (not in setup or teardown), and that
-    body failure is caused by the mutation: rerun alone it recurs against the mutant and
-    does not occur against the unchanged checker, the mutation being the only difference.
+    body failure is caused by the mutation: rerun alone it recurs against the mutant, and
+    the same test's body runs to its end against the unchanged checker, the mutation being
+    the only difference. Both reruns must run exactly the failing tests.
     The recurrence must be the same failure (same test, kind and exception), so the
     recorded failure itself is attested, not some other failure of the same test."""
     if rc is None:
@@ -176,13 +197,27 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
         return 'harness: no failure inside a behavioral test body (%s)' % ', '.join(sorted(set('%s in %s' % (f['test'], f['phase']) for f in fs)))
     rc2, again, _ = suite(code, assets, tests, ids)
     rc3, base, _ = suite(src, assets, tests, ids)
-    if rc2 is None or again is None or rc3 is None or base is None:
-        return 'harness: a rerun of the failing tests did not complete'
-    clean = {t for t, _, _ in body_failures(base)}
-    caused = [b for b in body if b in body_failures(again) and b[0] not in clean]
+    for what, r, rec2 in (('mutant', rc2, again), ('unchanged checker', rc3, base)):
+        if r is None or rec2 is None:
+            return 'harness: the rerun against the %s did not complete' % what
+        if sorted(rec2['ids']) != ids or any('_FailedTest' in f['class'] or f['class'].startswith('unittest.') for f in rec2['failures']):
+            return 'harness: the rerun against the %s did not run exactly the failing tests' % what
+    RERUNS.append({'mutant': summary(again), 'unchanged': summary(base)})
+    # the negative comparison counts only where the unchanged checker's body ran to its end
+    caused = [b for b in body if b in body_failures(again) and b[0] in base['completed']]
     if not caused:
-        return 'harness: no body failure recurs, with the same kind and exception, against the mutant while absent against the unchanged checker'
+        return 'harness: no body failure recurs, with the same kind and exception, against the mutant while the same test body completes against the unchanged checker'
     return 'caught by %s' % ', '.join(sorted({t.split('.')[-1] for t, _, _ in caused}))
+
+
+RERUNS = []  # the reruns behind the latest classification, kept for the record
+
+
+def summary(rec):
+    short = lambda t: t.split('.')[-1]
+    return 'ran %d; bodies started %s, completed %s; failures %s' % (
+        rec['ran'], [short(t) for t in rec['started']], [short(t) for t in rec['completed']],
+        ['%s %s in %s (%s)' % (f['test'], f['kind'], f['phase'], f['exception']) for f in rec['failures']] or 'none')
 
 
 def described(rec):
@@ -215,6 +250,10 @@ teardown_fails = inject(teardown_a, fault('cleanup failed'))
 skip_then_teardown = inject(teardown_a, fault('cleanup failed')).replace(body_a, body_a + '        self.skipTest("simulated skip")\n')
 fixture_once = inject(body_a, '        if os.environ.get("UPMS_FAULT_ONCE"):\n            raise OSError("simulated: fixture write failed once")\n')
 fixture_always = inject(body_a, '        raise OSError("simulated: fixture write always fails")\n')
+# the body fault recurs under a marked variant, and under the unchanged checker setup fails, so its body never runs
+baseline_setup_fails = fixture_always.replace(setup_a, '        if self._testMethodName == %r and not hasattr(hc, "UPMS_VARIANT"):\n            raise OSError("simulated: no temporary directory for the baseline")\n' % target + setup_a)
+variant = src + '\nUPMS_VARIANT = 1\n'
+
 mutant = src.replace(first[0], first[1], 1)
 checks = [
     ('a module import failure (unittest names it _FailedTest)', 'import upms_no_such_module\n' + src, ASSETS, None, None, 'harness'),
@@ -226,6 +265,7 @@ checks = [
     ('a one-time fixture failure inside the body, unchanged checker', src, ASSETS, fixture_once, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
     ('a one-time fixture failure inside the body, before the checker is called, with a mutant', mutant, ASSETS, fixture_once, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
     ('a fixture failure inside the body that occurs with the unchanged checker too', mutant, ASSETS, fixture_always, None, 'harness'),
+    ('a recurring body fixture failure whose unchanged-checker rerun fails in setup', variant, ASSETS, baseline_setup_fails, None, 'harness'),
     ('a genuine behavioral failure (%s)' % first[2], mutant, ASSETS, None, None, 'caught'),
     ('a genuine behavioral failure followed by a teardown failure', mutant, ASSETS, teardown_fails, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
@@ -254,5 +294,8 @@ for a, b, name in muts:
         print('%s: %s' % (got, name))
     else:
         print('%s: %s; %d tests ran; %s' % (got, name, rec['ran'], described(rec)))
+        if got.startswith('caught by') and RERUNS:
+            print('    rerun against the mutant: ' + RERUNS[-1]['mutant'])
+            print('    rerun against the unchanged checker: ' + RERUNS[-1]['unchanged'])
 shutil.rmtree(M, ignore_errors=True)
 sys.exit(1 if survived or harness else 0)
