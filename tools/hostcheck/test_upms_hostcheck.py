@@ -64,6 +64,77 @@ class FakeHost(unittest.TestCase):
     SWAPS = "Filename Type Size Used Priority\n"
 
 
+class TestMalformedAndDenied(FakeHost):
+    """R19-03, R19-04: each source, valid otherwise, made malformed or denied on its own."""
+
+    def valid(self):
+        self.put("/proc/swaps", self.SWAPS)
+        self.put("/sys/power/state", "freeze mem disk\n"); self.put("/sys/power/resume", "0:0\n"); self.put("/proc/cmdline", "ro\n")
+        self.put("/proc/sys/kernel/core_pattern", "core\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
+        self.put("/proc/sys/kernel/yama/ptrace_scope", "1\n")
+        self.put("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\nme:x:%d:1000::/home/me:/bin/sh\n" % os.getuid())
+        self.put("/etc/group", "sudo:x:27:\n")
+        self.put("/proc/self/mountinfo", "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n")
+
+    def levels(self, d=None):
+        return {c: self.lv(fs, c) for c, fs in (("swap", hc.check_swap(self.h)), ("hibernation", hc.check_hibernation(self.h)),
+                ("crash-dumps", hc.check_core_dumps(self.h)), ("memory-inspection", hc.check_ptrace(self.h)),
+                ("administrators", hc.check_admins(self.h)), ("data-directory", hc.check_data_dir(self.h, d or self.home)))}
+
+    def test_valid_baseline(self):
+        self.valid(); lv = self.levels()
+        self.assertEqual(lv["swap"], [hc.OK]); self.assertEqual(lv["hibernation"], [hc.INFO]); self.assertEqual(lv["crash-dumps"], [hc.INFO, hc.OK])
+        self.assertEqual(lv["memory-inspection"], [hc.OK]); self.assertEqual(lv["administrators"], [hc.INFO]); self.assertEqual(lv["data-directory"][0], hc.OK)
+
+    SOURCES = [("/proc/swaps", "swap"), ("/sys/power/state", "hibernation"), ("/sys/power/resume", "hibernation"), ("/proc/cmdline", "hibernation"),
+               ("/proc/sys/kernel/core_pattern", "crash-dumps"), ("/sys/kernel/kexec_crash_loaded", "crash-dumps"),
+               ("/proc/sys/kernel/yama/ptrace_scope", "memory-inspection"), ("/etc/passwd", "administrators"), ("/etc/group", "administrators"),
+               ("/proc/self/mountinfo", "data-directory")]
+
+    def test_each_source_denied(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read anything")
+        for path, check in self.SOURCES:
+            self.valid(); self.denied(path)
+            self.assertIn(hc.UNKNOWN, self.levels()[check], path)
+            os.chmod(os.path.join(self.root, path.lstrip("/")), 0o600)
+
+    def test_each_source_malformed(self):
+        bad = {"/proc/swaps": "Filename Type\n", "/proc/cmdline": "ro resume=\n", "/sys/power/state": "mem banana\n", "/sys/power/resume": "sda2\n",
+               "/proc/sys/kernel/core_pattern": "\n", "/sys/kernel/kexec_crash_loaded": "2\n", "/proc/sys/kernel/yama/ptrace_scope": "x\n",
+               "/etc/passwd": "me:x:not-a-uid:1000::/home/me:/bin/sh\n", "/etc/group": "sudo:x:not-a-gid:\n",
+               "/proc/self/mountinfo": "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n100 1 0:42 / %s rw\n"}
+        for path, check in self.SOURCES:
+            if path not in bad:
+                continue
+            self.valid(); self.put(path, bad[path] % os.path.realpath(self.home) if "%s" in bad[path] else bad[path])
+            self.assertIn(hc.UNKNOWN, self.levels()[check], path)
+
+    def test_device_name_unestablished_unknown(self):
+        self.valid(); self.blockdev("8:18", "sdb2"); os.remove(os.path.join(self.root, "sys/dev/block/8:18/uevent"))
+        self.put("/proc/swaps", self.SWAPS + "/dev/sdb2 partition 1024 0 -2\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
+
+    def test_device_name_denied_or_malformed_unknown(self):
+        for spoil in ("deny", "nodevname"):
+            self.valid(); self.blockdev("8:18", "sdb2")
+            if spoil == "deny":
+                self.denied("/sys/dev/block/8:18/uevent")
+            else:
+                self.put("/sys/dev/block/8:18/uevent", "MAJOR=8\nMINOR=18\n")
+            self.put("/proc/swaps", self.SWAPS + "/dev/sdb2 partition 1024 0 -2\n")
+            self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN], spoil)
+            os.chmod(os.path.join(self.root, "sys/dev/block/8:18/uevent"), 0o600)
+
+    def test_slave_device_number_malformed_unknown(self):
+        self.blockdev("253:1", "dm-1", dm=True, slaves=["sda9"]); self.put("/sys/class/block/sda9/dev", "garbage\n")
+        self.assertEqual(hc.encryption_of(self.h, "253:1"), hc.UNKNOWN)
+
+    def test_dm_uuid_denied_unknown(self):
+        self.blockdev("253:9", "dm-9", crypt=True); self.denied("/sys/dev/block/253:9/dm/uuid")
+        self.assertEqual(hc.encryption_of(self.h, "253:9"), hc.UNKNOWN)
+
+
 class TestEncryptionOf(FakeHost):
     def test_partition_plain(self):
         self.blockdev("8:2", "sda2")
@@ -556,6 +627,7 @@ class TestRun(FakeHost):
             t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=1.0); elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 1.5)
         self.assertEqual(self.lv(fs, "memory-inspection"), [hc.UNKNOWN])
+        self.assertFalse(any("not yet exited" in f["detail"] for f in fs))  # the ended process was collected within the grace
         self.assertFalse(any("did not finish" in f["summary"] for f in fs if f["check"] == "swap"))
 
     def test_late_result_rejected(self):
@@ -573,6 +645,59 @@ class TestRun(FakeHost):
             fs = hc.run(self.h, None, (), timeout=0.5)
         self.assertEqual([f["summary"] for f in fs if f["check"] == "swap"], ["first"])
         self.assertEqual(self.lv(fs, "hibernation"), [hc.UNKNOWN])
+
+    def test_supervisor_delayed_past_deadline_accepts_nothing(self):
+        # R19-01: results that reach the supervisor only after the deadline are rejected
+        real = hc.select.select
+        def slow(*a):
+            r = real(*a); time.sleep(0.6); return r
+        with mock.patch.object(hc.select, "select", side_effect=slow):
+            fs = hc.run(self.h, None, (), timeout=0.4)
+        self.assertTrue(all(f["level"] == hc.UNKNOWN and "did not finish" in f["summary"] for f in fs))
+
+    def test_malformed_messages_rejected(self):
+        # R19-02: decoded but malformed messages are ignored and do not take a check's slot
+        good = hc.finding("swap", hc.INFO, "good")
+        b = dict(good, summary="bad")  # every malformed message carries a summary the oracle can tell apart
+        bad = [None, [], {"check": "swap"}, {"check": "swap", "findings": 1}, {"check": "swap", "findings": []},
+               {"check": "swap", "findings": [dict(b, check="hibernation")]},
+               {"check": "swap", "findings": [dict(b, level=hc.WARN, action="")]},
+               {"check": "swap", "findings": [dict(b, level="FINE")]}, {"check": "swap", "findings": [{"check": "swap"}]},
+               {"check": "swap", "findings": [dict(b, detail=1)]},
+               {"check": "nope", "findings": [b]}, {"check": "swap", "findings": [b], "extra": 1}]
+        def proc(jobs, wfd):
+            for m in bad + [{"check": "swap", "findings": [good]}]:
+                os.write(wfd, json.dumps(m).encode() + b"\n")
+        with mock.patch.object(hc, "check_process", side_effect=proc):
+            fs = hc.run(self.h, None, (), timeout=0.5)
+        self.assertEqual([f["summary"] for f in fs if f["check"] == "swap"], ["good"])
+        self.assertEqual(set(f["check"] for f in fs), set(hc.CHECKS))
+
+    def test_pending_termination_does_not_hold_the_report(self):
+        # SC19-D4-01: a check process that does not exit on the signal is collected apart
+        pids, real_fork, real_kill = [], os.fork, os.kill
+        def fork():
+            pid = real_fork()
+            if pid:
+                pids.append(pid)
+            return pid
+        def stop(*a, **k):
+            real_kill(os.getpid(), signal.SIGSTOP)
+        with mock.patch.object(os, "fork", side_effect=fork), mock.patch.object(hc, "check_ptrace", side_effect=stop), \
+             mock.patch.object(hc.os, "kill", side_effect=lambda pid, sig: None if sig == signal.SIGKILL else real_kill(pid, sig)):
+            t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=0.5); elapsed = time.monotonic() - t0
+        real_kill(pids[0], signal.SIGKILL)  # clean up the stopped check process
+        self.assertLess(elapsed, 1.0)
+        f = [f for f in fs if f["check"] == "memory-inspection"][0]
+        self.assertEqual(f["level"], hc.UNKNOWN); self.assertIn("not yet exited", f["detail"])
+
+    def test_fork_failure_leaks_no_descriptor(self):
+        # R19-05
+        before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(os, "fork", side_effect=OSError("no")):
+            for _ in range(5):
+                hc.run(self.h, None, (), timeout=1)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
     def test_checks_run_in_a_separate_process(self):
         me = os.getpid()
@@ -621,7 +746,10 @@ class TestReadOnly(FakeHost):
         with mock.patch("builtins.open", guarded_open), \
              mock.patch.object(os, "remove", deny), mock.patch.object(os, "unlink", deny), mock.patch.object(os, "rename", deny), \
              mock.patch.object(os, "replace", deny), mock.patch.object(os, "chmod", deny), mock.patch.object(os, "mkdir", deny), \
-             mock.patch.object(os, "system", deny), mock.patch.object(subprocess, "Popen", deny):
+             mock.patch.object(os, "system", deny), mock.patch.object(subprocess, "Popen", deny), \
+             mock.patch.object(os, "utime", deny), mock.patch.object(os, "truncate", deny), mock.patch.object(os, "symlink", deny), \
+             mock.patch.object(os, "link", deny), mock.patch.object(os, "makedirs", deny), mock.patch.object(os, "rmdir", deny), \
+             mock.patch.object(os, "chown", deny), mock.patch.object(os, "mkfifo", deny):
             fs = hc.run(self.h, self.home, (), timeout=2)
         self.assertTrue(fs)
         self.assertFalse(any("failed" in f["summary"] for f in fs), [f for f in fs if "failed" in f["summary"]])
@@ -642,7 +770,18 @@ class TestEntryPoint(FakeHost):
             shutil.copy(hc.__file__, d)
             self.swapfile_on()
             def tree():
-                return sorted((dp, tuple(sorted(fn)), os.stat(dp).st_mtime_ns) for x in (d, self.root, self.home) for dp, _, fn in os.walk(x))
+                # every directory and file: name, mode, size, times and content digest
+                out = []
+                for x in (d, self.root, self.home):
+                    for dp, dn, fn in os.walk(x):
+                        for n in [""] + dn + fn:
+                            q = os.path.join(dp, n); st = os.lstat(q)
+                            dig = None
+                            if stat.S_ISREG(st.st_mode):
+                                with open(q, "rb") as f:
+                                    dig = __import__("hashlib").sha256(f.read()).hexdigest()
+                            out.append((q, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, dig))
+                return sorted(out)
             before = tree()
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             env["HOME"] = self.home

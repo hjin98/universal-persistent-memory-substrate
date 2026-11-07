@@ -10,9 +10,10 @@ copies that external clients (agent runtimes) keep of what passes through them.
 It only reads: it opens files read-only, writes only its report, writes no
 bytecode cache, starts no process other than its own check process and changes
 no host setting. The checks run in that check process, supervised from outside
-it under one deadline counted from before they start: each check's result is
-kept as it arrives, the check process is ended at the deadline, later results
-are rejected, and a check without a result is UNKNOWN. The exit status is 0,
+it under one deadline counted from before they start: each well-formed result
+is kept as it arrives, results received after the deadline, repeated or not well
+formed are rejected, and a check without a result is UNKNOWN. The deadline bounds
+the report; ending and reaping the check process happen outside it. The exit status is 0,
 unless --strict is given and a warning or an unknown was found; UPMS itself
 never uses the status to decide whether to start or serve.
 
@@ -195,7 +196,7 @@ def check_swap(h):
     if txt in (ABSENT, UNREADABLE):
         return [finding("swap", UNKNOWN, "Swap configuration could not be read (/proc/swaps)", "", act)]
     lines = txt.splitlines()
-    if not lines or not lines[0].split()[:2] == ["Filename", "Type"]:
+    if not lines or lines[0].split() != ["Filename", "Type", "Size", "Used", "Priority"]:
         return [finding("swap", UNKNOWN, "Swap configuration (/proc/swaps) is not in the expected form", "", act)]
     rows = [l.split() for l in lines[1:] if l.strip()]
     if not rows:
@@ -211,7 +212,9 @@ def check_swap(h):
         elif kind == "partition":
             key = key_of_node(h, name)            # the device number of the node, not its name
             label = "%s (partition)" % name
-            if key and (devname_of(h, key) or "").startswith("zram"):
+            if key and devname_of(h, key) is None:
+                out.append(finding("swap", UNKNOWN, "Swap %s: the kernel's name for its device %s could not be established" % (name, key), "", act)); continue
+            if key and devname_of(h, key).startswith("zram"):
                 back = h.read("/sys/dev/block/%s/backing_dev" % key)
                 bact = "Check /sys/block/%s/backing_dev, or turn this swap off." % devname_of(h, key)
                 if back in (ABSENT, UNREADABLE) or not back.strip():
@@ -347,13 +350,17 @@ def mount_of(h, path):
         return "the mount table could not be read"
     ents = []
     for l in txt.splitlines():
-        if " - " not in l:
+        if not l.strip():
             continue
-        left, right = l.split(" - ", 1)
-        parts = left.split()
-        if len(parts) < 5 or not right.split() or not parts[0].isdigit() or not parts[1].isdigit():
+        if " - " not in l:   # every row must parse: a dropped row could hide the mount that matters
             return "the mount table is not in the expected form"
-        ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), right.split()[0]))
+        left, right = l.split(" - ", 1)
+        parts, rparts = left.split(), right.split()
+        if len(parts) < 6 or len(rparts) < 3 or not parts[0].isdigit() or not parts[1].isdigit() or not is_devkey(parts[2]) or not parts[4].startswith("/"):
+            return "the mount table is not in the expected form"
+        ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), rparts[0]))
+    if not ents:
+        return "the mount table is empty"
     ids = {e[0] for e in ents}
     roots = [e for e in ents if e[2] == "/" and e[1] not in ids]
     if len(roots) != 1:
@@ -485,18 +492,20 @@ def check_external_backups(h):
     return out
 
 
-def read_table(h, path, width):
-    """Rows of a colon-separated account file, or None when it cannot be read or is malformed."""
+def read_table(h, path, width, numeric):
+    """Rows of a colon-separated account file, or None when it cannot be read or is
+    malformed: every row needs `width` fields, a name, and digits in the `numeric` fields."""
     txt = h.read(path)
     if txt in (ABSENT, UNREADABLE):
         return None
     rows = [l.split(":") for l in txt.splitlines() if l.strip() and not l.startswith("#")]
-    return rows if rows and all(len(r) >= width for r in rows) else None
+    ok = rows and all(len(r) >= width and r[0] and all(r[i].isdigit() for i in numeric) for r in rows)
+    return rows if ok else None
 
 
 def check_admins(h):
     """From the local account files only: no name-service lookup, which can stall in native code."""
-    pw, gr = read_table(h, "/etc/passwd", 7), read_table(h, "/etc/group", 4)
+    pw, gr = read_table(h, "/etc/passwd", 7, (2, 3)), read_table(h, "/etc/group", 4, (2,))
     if pw is None or gr is None:
         return [finding("administrators", UNKNOWN, "The local account files (/etc/passwd, /etc/group) could not be read or are not in the expected form", "", "Check who can act as root with getent group sudo and the sudoers rules.")]
     uid = str(os.getuid())
@@ -547,6 +556,54 @@ def check_process(jobs, wfd):
         t.join()
 
 
+LEVELS = (WARN, UNKNOWN, INFO, OK)
+FIELDS = ("check", "level", "summary", "detail", "action")
+
+
+def valid_result(m):
+    """A result message from the check process, if it is well formed: an object naming a
+    known check, with a non-empty list of findings of that check, each with every field
+    as text, a known level, a summary, and an action for every warning and unknown."""
+    if not isinstance(m, dict) or set(m) != {"check", "findings"} or m["check"] not in CHECKS:
+        return None
+    fs = m["findings"]
+    if not isinstance(fs, list) or not fs:
+        return None
+    for f in fs:
+        if not isinstance(f, dict) or set(f) != set(FIELDS) or not all(isinstance(f[k], str) for k in FIELDS):
+            return None
+        if f["check"] != m["check"] or f["level"] not in LEVELS or not f["summary"]:
+            return None
+        if f["level"] in (WARN, UNKNOWN) and not f["action"]:
+            return None
+    return m
+
+
+GRACE = 0.2  # seconds the report waits, after the deadline, for the ended check process to exit
+
+
+def reap(pid):
+    """End the check process and collect it without holding the report: a process in an
+    uninterruptible kernel wait can outlive the signal, so a blocking wait runs apart."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    end = time.monotonic() + GRACE  # a short grace for the signal to take effect
+    while True:
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if done:
+            return True
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.01)
+    threading.Thread(target=lambda: os.waitpid(pid, 0), daemon=True).start()
+    return False
+
+
 def run(h, data_dir=None, extra_clients=(), timeout=5.0):
     if h.system != "Linux":
         return [finding(c, UNKNOWN, "Not checked: host checks are implemented for Linux only (this is %s)" % h.system, "", "Check swap, hibernation, crash dumps, process inspection and the data directory's storage by hand.") for c in CHECKS]
@@ -554,8 +611,12 @@ def run(h, data_dir=None, extra_clients=(), timeout=5.0):
     jobs = jobs_for(h, data_dir, extra_clients)
     try:
         rfd, wfd = os.pipe()
+    except OSError as ex:
+        return failed_all("the check process could not be started (%s)" % type(ex).__name__)
+    try:
         pid = os.fork()
     except OSError as ex:
+        os.close(rfd); os.close(wfd)
         return failed_all("the check process could not be started (%s)" % type(ex).__name__)
     if pid == 0:  # the check process
         try:
@@ -578,23 +639,22 @@ def run(h, data_dir=None, extra_clients=(), timeout=5.0):
                 break
             buf += chunk
             while b"\n" in buf:
+                if time.monotonic() > deadline:   # the acceptance boundary: nothing is accepted after the deadline
+                    break
                 line, buf = buf.split(b"\n", 1)
                 try:
-                    m = json.loads(line)
+                    m = valid_result(json.loads(line))
                 except ValueError:
-                    continue
-                if m.get("check") in CHECKS and m["check"] not in results:
+                    m = None
+                if m and m["check"] not in results:   # a malformed message never takes a check's slot
                     results[m["check"]] = m["findings"]
     finally:
         os.close(rfd)
-        try:
-            os.kill(pid, signal.SIGKILL)   # results after the deadline are never read
-        except ProcessLookupError:
-            pass
-        os.waitpid(pid, 0)
+        ended = reap(pid)
     out = []
+    late = "" if ended else " The check process had not yet exited when the report was made; it was asked to end and is collected when it does."
     for name, _ in jobs:
-        out += results.get(name) or [finding(name, UNKNOWN, "The %s check did not finish within %g s" % (name, timeout), "A file system or service it reads may be stalled.", "Check the mounts and the setting by hand; run upms hostcheck again later.")]
+        out += results.get(name) or [finding(name, UNKNOWN, "The %s check did not finish within %g s" % (name, timeout), "A file system or service it reads may be stalled." + late, "Check the mounts and the setting by hand; run upms hostcheck again later.")]
     return out
 
 

@@ -9,23 +9,34 @@ here = os.path.dirname(os.path.abspath(__file__))
 src = open(os.path.join(here, 'upms_hostcheck.py')).read()
 M = tempfile.mkdtemp(prefix='hcmut')
 muts = [
- ('if key and (devname_of(h, key) or "").startswith("zram"):', 'if os.path.basename(name).startswith("zram"):', 'zram by basename'),
+ ('if key and devname_of(h, key).startswith("zram"):', 'if os.path.basename(name).startswith("zram"):', 'zram by basename'),
  ('if kind == "file":', 'if kind == "file" and not os.path.basename(name).startswith("zram"):', 'file named zram skips file branch'),
  ('            if len(kids) > 1:\n                return None', '            if len(kids) > 1:\n                return kids[0]', 'ambiguous stack picks first'),
  ('    cur = top(roots[0], "/")', '    return max(((e[2], e[3]) for e in ents if real == e[2] or real.startswith(e[2].rstrip("/") + "/")), key=lambda x: len(x[0]))', 'longest prefix, first wins'),
  ('real = os.path.realpath(path, strict=True)', 'real = os.path.realpath(path)', 'non-strict resolution'),
  ('if not state.split() or not set(state.split()) <= {"freeze", "standby", "mem", "disk"}:', 'if False:', 'empty state as OK'),
  ('elif kexec.strip() not in ("0", "1"):', 'elif False:', 'malformed kexec as OK'),
- ('            os.kill(pid, signal.SIGKILL)', '            os.waitpid(pid, 0)', 'no kill: wait for check process'),
+ ('        os.kill(pid, signal.SIGKILL)', '        pass', 'check process not ended'),
  ('    deadline = time.monotonic() + timeout  # counted', '    deadline = time.monotonic() + 3 * timeout  # counted', 'deadline too late'),
  ('            elif e == UNREADABLE:\n                unread.append(os.path.join(cur, mk))', '            elif False:\n                pass', 'unreadable marker ignored'),
  ('admins.update(r[0] for r in pw if r[3] in gids)', 'pass', 'primary group dropped'),
  ('(searched: %s)" % ", ".join(p for p, _ in paths)', '" % ()', 'searched locations not listed'),
  ('sys.dont_write_bytecode = True  # first', 'sys.dont_write_bytecode = False  # first', 'bytecode allowed'),
  ('if stat.S_ISBLK(st.st_mode) else None', 'if True else None', 'non-block node accepted'),
- ('                if m.get("check") in CHECKS and m["check"] not in results:', '                if m.get("check") in CHECKS:', 'later duplicate result overrides'),
+ ('                if m and m["check"] not in results:', '                if m:', 'later duplicate result overrides'),
  ('    if level in (WARN, UNKNOWN) and not action:\n        raise', '    if False:\n        raise', 'actions not required'),
  ('"This looks for Timeshift, Déjà Dup and restic configuration only; other backups are not excluded."', '""', 'backup limitation dropped'),
+
+ ('                if time.monotonic() > deadline:   # the acceptance boundary: nothing is accepted after the deadline\n                    break', '                pass', 'no deadline check at acceptance'),
+  ('                    m = valid_result(json.loads(line))', '                    m = json.loads(line)', 'decoded messages not validated'),
+ ('        if f["level"] in (WARN, UNKNOWN) and not f["action"]:\n            return None\n    return m', '    return m', 'message without action accepted'),
+ ('        if f["check"] != m["check"] or f["level"] not in LEVELS or not f["summary"]:', '        if f["level"] not in LEVELS or not f["summary"]:', 'finding identity not matched to envelope'),
+ ('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 'reaping holds the report'),
+ ('        os.close(rfd); os.close(wfd)\n', '', 'descriptors leaked on fork failure'),
+ ('    if not lines or lines[0].split() != ["Filename", "Type", "Size", "Used", "Priority"]:', '    if not lines or lines[0].split()[:2] != ["Filename", "Type"]:', 'truncated swap header accepted'),
+ ('        if " - " not in l:   # every row must parse: a dropped row could hide the mount that matters\n            return "the mount table is not in the expected form"', '        if " - " not in l:\n            continue', 'malformed mount row skipped'),
+ ('    pw, gr = read_table(h, "/etc/passwd", 7, (2, 3)), read_table(h, "/etc/group", 4, (2,))', '    pw, gr = read_table(h, "/etc/passwd", 7, ()), read_table(h, "/etc/group", 4, ())', 'account identifiers not validated'),
+ ('            if key and devname_of(h, key) is None:', '            if False:', 'unestablished device name ignored'),
 ]
 survived = 0
 for a, b, name in muts:
