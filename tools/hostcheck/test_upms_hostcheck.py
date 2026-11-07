@@ -14,7 +14,7 @@ class FakeHost(unittest.TestCase):
         self.root = tempfile.mkdtemp(prefix="hcroot")
         self.home = tempfile.mkdtemp(prefix="hchome")
         self.nodes = {}  # fake block-device nodes: path -> device number
-        self.h = hc.Host(self.root, home=self.home, system="Linux", devnodes=self.nodes)
+        self.h = hc.Host(self.root, home=self.home, system="Linux", devnodes=self.nodes, env={})  # R27-04: no inherited CODEX_HOME etc.
 
     def tearDown(self):
         for d in (self.root, self.home):
@@ -413,19 +413,54 @@ class TestCrashAndMemory(FakeHost):
         self.put("/sys/kernel/kexec_crash_loaded", "0\n"); self.put("/etc/default/apport", "enabled=0\n"); self.denied("/etc/default/apport")
         self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.UNKNOWN, hc.OK])
 
-    def test_systemd_coredump(self):
+    def coredump(self):
         self.put("/proc/sys/kernel/core_pattern", "|/usr/lib/systemd/systemd-coredump %P %u\n")
         self.put("/sys/kernel/kexec_crash_loaded", "0\n")
+        return lambda: self.lv(hc.check_core_dumps(self.h), "crash-dumps")
+
+    def test_systemd_coredump(self):
+        lv = self.coredump()
         fs = hc.check_core_dumps(self.h)
         self.assertEqual(self.lv(fs, "crash-dumps"), [hc.WARN, hc.OK])
-        self.assertIn("/var/lib/systemd/coredump", fs[0]["summary"])
+        self.assertIn("/var/lib/systemd/coredump", fs[0]["summary"]); self.assertIn("ProcessSizeMax=0", fs[0]["action"])
         self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\n")
-        self.put("/etc/systemd/coredump.conf.d/50-none.conf", "[Coredump]\nStorage=none\n")  # the drop-in wins
-        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.INFO, hc.OK])
+        self.put("/etc/systemd/coredump.conf.d/50-none.conf", "[Coredump]\nStorage=none\nProcessSizeMax=0\n")  # the drop-in wins
+        self.assertEqual(lv(), [hc.INFO, hc.OK])
         self.denied("/etc/systemd/coredump.conf.d")
         if os.geteuid() != 0:
-            self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.UNKNOWN, hc.OK])
+            self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
         os.chmod(os.path.join(self.root, "etc/systemd/coredump.conf.d"), 0o700)
+
+    def test_storage_none_alone_still_warns(self):
+        # D-146: Storage=none alone still writes each dump to disk while it is processed
+        lv = self.coredump()
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\n")
+        self.assertEqual(lv(), [hc.WARN, hc.OK])
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage = none\nProcessSizeMax = 0B\n")
+        self.assertEqual(lv(), [hc.INFO, hc.OK])
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=2G\n")
+        self.assertEqual(lv(), [hc.WARN, hc.OK])
+
+    def test_coredump_hierarchy_and_sections(self):
+        # R27-01: precedence across directories, masking by name, and sections
+        lv = self.coredump(); none = "[Coredump]\nStorage=none\nProcessSizeMax=0\n"
+        self.put("/etc/systemd/coredump.conf", none)
+        self.put("/usr/lib/systemd/coredump.conf.d/60-vendor.conf", "[Coredump]\nStorage=external\n")
+        self.assertEqual(lv(), [hc.WARN, hc.OK])                    # a vendor drop-in after the main file keeps dumps
+        self.put("/etc/systemd/coredump.conf.d/60-vendor.conf", "")  # the same name in /etc masks it
+        self.assertEqual(lv(), [hc.INFO, hc.OK])
+        self.put("/run/systemd/coredump.conf.d/70-later.conf", "[Coredump]\nProcessSizeMax=1G\n")
+        self.assertEqual(lv(), [hc.WARN, hc.OK])                    # a later name wins whatever its directory
+        os.remove(os.path.join(self.root, "run/systemd/coredump.conf.d/70-later.conf"))
+        self.put("/etc/systemd/coredump.conf", "[Journal]\nStorage=none\nProcessSizeMax=0\n# Storage=none\n")
+        self.assertEqual(lv(), [hc.WARN, hc.OK])                    # outside [Coredump], or commented, it configures nothing
+        os.remove(os.path.join(self.root, "etc/systemd/coredump.conf"))
+        self.put("/usr/lib/systemd/coredump.conf", none)            # the main file from a lower directory when /etc has none
+        self.assertEqual(lv(), [hc.INFO, hc.OK])
+        self.put("/usr/lib/systemd/coredump.conf.d/10-x.conf", "[Coredump]\n"); self.denied("/usr/lib/systemd/coredump.conf.d/10-x.conf")
+        if os.geteuid() != 0:
+            self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])             # an applicable source that cannot be read
+        os.chmod(os.path.join(self.root, "usr/lib/systemd/coredump.conf.d/10-x.conf"), 0o600)
 
     def test_core_file_pattern_warns(self):
         self.put("/proc/sys/kernel/core_pattern", "core\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")
@@ -510,6 +545,88 @@ class TestDataDirectory(FakeHost):
             self.blockdev("259:0", "nvme1n1"); self.put("/sys/dev/block/259:0/device/transport", "tcp\n")
             self.mounts(("/", "ext4", 0, 1, "259:0"))   # NVMe over TCP
             self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+        finally:
+            shutil.rmtree(d)
+
+    def sysfs_disk(self, path, key, name, parent_key=None, partition=False):
+        """A sysfs device directory at `path` (under the fake root), linked from /sys/dev/block/<key>."""
+        real = os.path.join(self.root, path.lstrip("/"))
+        os.makedirs(real, exist_ok=True)
+        open(os.path.join(real, "dev"), "w").write(key + "\n")
+        open(os.path.join(real, "uevent"), "w").write("DEVNAME=%s\n" % name)
+        if partition:
+            open(os.path.join(real, "partition"), "w").write("1\n")
+        os.makedirs(os.path.join(self.root, "sys/dev/block"), exist_ok=True)
+        os.symlink(real, os.path.join(self.root, "sys/dev/block", key))
+        return real
+
+    def test_nvme_partition_follows_its_disk(self):
+        # R27-02, F-06: a partition is judged by its disk, and an NVMe disk by its controller's transport
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            disk = self.sysfs_disk("/sys/devices/pci0000:00/nvme/nvme1/nvme1n1", "259:4", "nvme1n1")
+            self.sysfs_disk("/sys/devices/pci0000:00/nvme/nvme1/nvme1n1/nvme1n1p1", "259:5", "nvme1n1p1", partition=True)
+            os.makedirs(os.path.join(disk, "device")); open(os.path.join(disk, "device", "transport"), "w").write("tcp\n")
+            self.mounts(("/", "ext4", 0, 1, "259:5"))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+            open(os.path.join(disk, "device", "transport"), "w").write("pcie\n")
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            open(os.path.join(disk, "device", "transport"), "w").write("loop\n")   # an unrecognized transport
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+            os.remove(os.path.join(disk, "device", "transport"))   # transport not established
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+        finally:
+            shutil.rmtree(d)
+
+    def test_fabric_and_san_paths_warn(self):
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            self.sysfs_disk("/sys/devices/virtual/nvme-fabrics/ctl/nvme2/nvme2n1", "259:8", "nvme2n1")
+            self.mounts(("/", "ext4", 0, 1, "259:8"))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+            self.sysfs_disk("/sys/devices/pci0000:00/host5/rport-5:0-0/target5:0:0/5:0:0:0/block/sdc", "8:32", "sdc")
+            self.mounts(("/", "xfs", 0, 1, "8:32"))     # a Fibre Channel SAN disk
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+        finally:
+            shutil.rmtree(d)
+
+    def test_loop_device_follows_its_backing_file(self):
+        # R27-02: a loop device is judged by the storage of its backing file
+        d = tempfile.mkdtemp(prefix="hcdata"); store = tempfile.mkdtemp(prefix="hcstore")
+        try:
+            img = os.path.join(store, "disk.img"); open(img, "w").close()
+            self.blockdev("7:0", "loop0"); self.put("/sys/dev/block/7:0/loop/backing_file", img + "\n")
+            rs = os.path.realpath(store)
+            self.mounts(("/", "ext4", 0, 1, "7:0"), (rs, "nfs4", 1, 2, "0:50"))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+            self.blockdev("8:48", "sdd")
+            self.mounts(("/", "ext4", 0, 1, "7:0"), (rs, "ext4", 1, 2, "8:48"))
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            self.blockdev("43:1", "nbd1")
+            self.mounts(("/", "ext4", 0, 1, "7:0"), (rs, "ext4", 1, 2, "43:1"))   # backing file on a local file system over NBD
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+            self.mounts(("/", "ext4", 0, 1, "7:0"), (rs, "tmpfs", 1, 2, "0:51"))  # on a type it does not classify
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+            self.mounts(("/", "ext4", 0, 1, "7:0"), (rs, "ext4", 1, 2, "8:48"))
+            self.put("/sys/dev/block/7:0/loop/backing_file", img + " (deleted)\n")
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+        finally:
+            shutil.rmtree(d); shutil.rmtree(store)
+
+    def test_local_disks_and_unknown_kinds(self):
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            for key, name in (("252:16", "vdb"), ("202:0", "xvda"), ("179:0", "mmcblk0")):
+                self.blockdev(key, name); self.mounts(("/", "ext4", 0, 1, key))
+                self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK, name)
+            self.blockdev("8:64", "sde"); self.blockdev("253:9", "dm-9", dm=True, slaves=["sde"]); self.put("/sys/class/block/sde/dev", "8:64")
+            self.mounts(("/", "ext4", 0, 1, "253:9"))   # device mapper over a local disk
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            self.blockdev("240:0", "weird0"); self.mounts(("/", "ext4", 0, 1, "240:0"))   # no recognized local form
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+            self.blockdev("9:0", "md0", slaves=["sde", "weird0"]); self.put("/sys/class/block/weird0/dev", "240:0")
+            self.mounts(("/", "ext4", 0, 1, "9:0"))     # one slave unestablished: not local
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
         finally:
             shutil.rmtree(d)
 
@@ -670,7 +787,7 @@ class TestDisk(FakeHost):
         d = tempfile.mkdtemp(prefix="hcdata", dir=self.root)
         st = os.stat(d); key = "%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev))
         self.blockdev(key, crypt=True)
-        self.h2 = hc.Host("/", home=self.home, system="Linux")
+        self.h2 = hc.Host("/", home=self.home, system="Linux", env={})
         # the data directory is resolved against the real path, its device in the fake sysfs
         with mock.patch.object(hc, "key_of_path", return_value=key):
             self.assertEqual(self.lv(hc.check_disk(self.h, d), "disk-encryption"), [hc.INFO])
@@ -761,7 +878,7 @@ class TestAdminsAndBackups(FakeHost):
 
 class TestRun(FakeHost):
     def test_non_linux_every_check_unknown(self):
-        fs = hc.run(hc.Host(self.root, home=self.home, system="Darwin"))
+        fs = hc.run(hc.Host(self.root, home=self.home, system="Darwin", env={}))
         self.assertEqual(sorted(f["check"] for f in fs), sorted(hc.CHECKS))
         self.assertTrue(all(f["level"] == hc.UNKNOWN for f in fs))
 
@@ -991,7 +1108,7 @@ class TestRun(FakeHost):
     def test_every_warning_and_unknown_has_an_action(self):
         with self.assertRaises(ValueError):
             hc.finding("swap", hc.UNKNOWN, "no action")
-        for fs in (hc.run(self.h, None, (), timeout=2), hc.run(hc.Host(self.root, system="Darwin"))):
+        for fs in (hc.run(self.h, None, (), timeout=2), hc.run(hc.Host(self.root, system="Darwin", env={}))):
             self.assertTrue(all(f["action"] for f in fs if f["level"] in (hc.WARN, hc.UNKNOWN)))
 
     def test_one_deadline_for_all_checks(self):

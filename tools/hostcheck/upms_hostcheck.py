@@ -167,9 +167,20 @@ def key_of_path(h, path):
     return "%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev))
 
 
+LOCAL_DISKS = ("sd", "vd", "xvd", "hd", "mmcblk")  # SCSI/SATA/USB, virtio, Xen, IDE and MMC disks
+
+
+def unroot(h, real):
+    """A real path inside the fake or actual root, as a path under that root."""
+    return "/" + os.path.relpath(real, os.path.realpath(h.root)).lstrip("./")
+
+
 def network_block(h, key, seen=None):
-    """'network' if any storage under block device `key` is a network block device (NBD,
-    RBD, DRBD, iSCSI, NVMe over fabrics), 'local' if none is, UNKNOWN if not established."""
+    """'network' if any storage under block device `key` is a network block device; 'local'
+    only if every storage path under it is established to end in a local disk; otherwise
+    UNKNOWN. Partitions are followed to their disk, NVMe namespaces to their controller's
+    transport, loop devices to the storage of their backing file, mapped devices to their
+    slaves. A name or path with no recognized local form is never assumed local."""
     seen = set() if seen is None else seen
     if key in seen or not is_devkey(key):
         return UNKNOWN
@@ -183,25 +194,42 @@ def network_block(h, key, seen=None):
     if name.startswith(NETWORK_BLOCK):
         return "network"
     real = os.path.realpath(h.p(base))
-    if "/session" in real or "iscsi" in real:   # iSCSI disks sit under a session in sysfs
+    if any(m in real for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):  # iSCSI, NVMe-oF, Fibre Channel
         return "network"
-    transport = h.read(base + "/device/transport")
-    if transport == UNREADABLE:
+    part = h.entry(base + "/partition")
+    if part == UNREADABLE:
         return UNKNOWN
-    if text(transport) and transport.strip() in ("tcp", "rdma", "fc"):
-        return "network"
+    if part == "file":   # a partition: judged by the disk that holds it
+        parent = text(h.read(unroot(h, os.path.dirname(real)) + "/dev"))
+        return network_block(h, parent.strip(), seen) if parent and is_devkey(parent.strip()) else UNKNOWN
+    if name.startswith("loop"):
+        back = h.read(base + "/loop/backing_file")
+        if back in (ABSENT, UNREADABLE) or not back.strip().startswith("/") or back.strip().endswith("(deleted)"):
+            return UNKNOWN
+        m = mount_of(h, back.strip())
+        if isinstance(m, str):
+            return UNKNOWN
+        if m[1] in NETWORK_FS or m[1].split(".")[0] in ("fuse", "fuseblk"):
+            return "network"
+        return network_block(h, m[2], seen) if m[1] in LOCAL_FS else UNKNOWN
     slaves = h.listdir(base + "/slaves")
     if slaves == UNREADABLE:
         return UNKNOWN
-    results = []
-    for n in (slaves if slaves != ABSENT else []):
-        dev = text(h.read("/sys/class/block/%s/dev" % n))
-        results.append(network_block(h, dev.strip(), seen) if dev and is_devkey(dev.strip()) else UNKNOWN)
-    if "network" in results:
-        return "network"
-    if UNKNOWN in results:
-        return UNKNOWN
-    return "local"
+    if slaves not in (ABSENT, []):   # a mapped or composite device: every slave counts
+        results = []
+        for n in slaves:
+            dev = text(h.read("/sys/class/block/%s/dev" % n))
+            results.append(network_block(h, dev.strip(), seen) if dev and is_devkey(dev.strip()) else UNKNOWN)
+        if "network" in results:
+            return "network"
+        return "local" if all(r == "local" for r in results) else UNKNOWN
+    if name.startswith("nvme"):
+        transport = h.read(base + "/device/transport")
+        if transport in (ABSENT, UNREADABLE) or not text(transport):
+            return UNKNOWN
+        t = transport.strip()
+        return "network" if t in ("tcp", "rdma", "fc") else "local" if t == "pcie" else UNKNOWN
+    return "local" if name.startswith(LOCAL_DISKS) else UNKNOWN
 
 
 def key_of_node(h, devpath, rooted=True):
@@ -347,11 +375,11 @@ def check_core_dumps(h):
                                    "UPMS's own processes are not dumped (D4 §9.6).", ""))
             elif kept == UNKNOWN:
                 out.append(finding("crash-dumps", UNKNOWN, "Crash dumps of user processes go to %s, but whether it keeps them could not be established" % handler,
-                                   "", "Check the handler's configuration (for apport /etc/default/apport, for systemd-coredump coredump.conf Storage=)."))
+                                   "", "Check the handler's configuration (for apport /etc/default/apport, for systemd-coredump the [Coredump] Storage= and ProcessSizeMax= settings in coredump.conf and its drop-ins)."))
             else:
                 out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are kept by %s in %s" % (handler, loc),
                                    "UPMS's own processes are not dumped (D4 §9.6), but a crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to disk in plaintext (D-145).",
-                                   "Turn off storage of user crash dumps (for apport: enabled=0 in /etc/default/apport; for systemd-coredump: Storage=none in coredump.conf), or keep them on encrypted storage."))
+                                   "Turn off storage of user crash dumps (for apport: enabled=0 in /etc/default/apport; for systemd-coredump: both Storage=none and ProcessSizeMax=0 in the [Coredump] section of coredump.conf, since Storage=none alone still writes each dump to disk while it is processed, D-146), or keep them on encrypted storage."))
         else:
             out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are written as files named %r" % pattern,
                                "A crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to a core file in plaintext wherever the process permits core files (D-145). UPMS's own processes are not dumped.",
@@ -386,21 +414,62 @@ def dumps_kept(h, handler):
         vals = [l.split("=", 1)[1].strip().strip('"') for l in t.splitlines() if l.strip().startswith("enabled=")]
         return "no" if vals and vals[-1] == "0" else "yes"
     if "systemd-coredump" in handler:
-        storage = None
-        files = ["/etc/systemd/coredump.conf"]
-        d = h.listdir("/etc/systemd/coredump.conf.d")
-        if d == UNREADABLE:
+        conf = coredump_config(h)
+        if conf is None:
             return UNKNOWN
-        files += ["/etc/systemd/coredump.conf.d/" + n for n in sorted(d if d != ABSENT else []) if n.endswith(".conf")]
-        for f in files:
-            t = h.read(f)
-            if t == UNREADABLE:
-                return UNKNOWN
-            for l in (text(t) or "").splitlines():
-                if l.strip().startswith("Storage="):
-                    storage = l.split("=", 1)[1].strip()
-        return "no" if storage == "none" else "yes"
+        # D-146: not kept only if neither stored nor written to disk while being processed
+        return "no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes"
     return "yes"
+
+
+COREDUMP_DIRS = ["/etc/systemd", "/run/systemd", "/usr/local/lib/systemd", "/usr/lib/systemd"]  # highest priority first
+
+
+def is_zero_size(v):
+    return v is not None and re.fullmatch(r"0+(\.0+)?[BKMGTPE]?", v.strip()) is not None
+
+
+def coredump_config(h):
+    """systemd-coredump's effective [Coredump] settings, as systemd reads them: the main
+    coredump.conf from the highest-priority directory that has one, then every drop-in
+    coredump.conf.d/*.conf in name order, a name in a higher-priority directory masking the
+    same name below it; later assignments win. None when an applicable source cannot be read."""
+    main = None
+    for d in COREDUMP_DIRS:
+        t = h.read(d + "/coredump.conf")
+        if t == UNREADABLE:
+            return None
+        if t != ABSENT:
+            main = t
+            break
+    drop = {}
+    for d in reversed(COREDUMP_DIRS):   # lowest first, so a higher directory masks the same name
+        names = h.listdir(d + "/coredump.conf.d")
+        if names == UNREADABLE:
+            return None
+        for n in (names if names != ABSENT else []):
+            if n.endswith(".conf"):
+                drop[n] = d + "/coredump.conf.d/" + n
+    texts = [main] if main is not None else []
+    for n in sorted(drop):
+        t = h.read(drop[n])
+        if t == UNREADABLE:
+            return None
+        texts.append(text(t) or "")   # an empty file or a link to /dev/null masks and sets nothing
+    conf, section = {}, None
+    for t in texts:
+        section = None
+        for raw in t.splitlines():
+            l = raw.strip()
+            if not l or l[0] in "#;":
+                continue
+            if l.startswith("[") and l.endswith("]"):
+                section = l[1:-1].strip()
+                continue
+            if section == "Coredump" and "=" in l:
+                k, v = l.split("=", 1)
+                conf[k.strip()] = v.strip()
+    return conf
 
 
 def check_ptrace(h):
@@ -500,7 +569,7 @@ def check_data_dir(h, data_dir):
             where = network_block(h, dev)
             if where == "network":
                 out.append(finding("data-directory", WARN, "%s is on a %s file system over a network block device (%s at %s)" % (data_dir, fstype, dev, mnt),
-                                   "The file system is local, but its blocks travel over the network (NBD, RBD, DRBD, iSCSI or NVMe over fabrics): sizes, timing and access patterns reach another machine, and durability depends on it.",
+                                   "The file system is local, but its blocks travel over the network (NBD, RBD, DRBD, iSCSI, NVMe over fabrics, Fibre Channel, or a loop device on network storage): UPMS stores only ciphertext and keyed hashes there, but sizes, timing and access patterns reach another machine, and durability depends on it.",
                                    "Keep the UPMS data directory on a local disk."))
             elif where == "local":
                 out.append(finding("data-directory", OK, "%s is on a local %s file system on a local disk (%s)" % (data_dir, fstype, mnt)))

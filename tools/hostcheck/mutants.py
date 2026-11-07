@@ -35,7 +35,7 @@ muts = [
  ('if key and devname_of(h, key).startswith("zram"):', 'if os.path.basename(name).startswith("zram"):', 'zram by basename'),
  ('if kind == "file":', 'if kind == "file" and not os.path.basename(name).startswith("zram"):', 'file named zram skips file branch'),
  ('            if len(kids) > 1:\n                return None', '            if len(kids) > 1:\n                return kids[0]', 'ambiguous stack picks first'),
- ('    cur = top(roots[0], "/")', '    return max(((e[2], e[3]) for e in ents if real == e[2] or real.startswith(e[2].rstrip("/") + "/")), key=lambda x: len(x[0]))', 'longest prefix, first wins'),
+ ('    cur = top(roots[0], "/")', '    return max(((e[2], e[3], e[4]) for e in ents if real == e[2] or real.startswith(e[2].rstrip("/") + "/")), key=lambda x: len(x[0]))', 'longest prefix, first wins'),
  ('real = os.path.realpath(path, strict=True)', 'real = os.path.realpath(path)', 'non-strict resolution'),
  ('if not state.split() or not set(state.split()) <= {"freeze", "standby", "mem", "disk"}:', 'if False:', 'empty state as OK'),
  ('elif kexec.strip() not in ("0", "1"):', 'elif False:', 'malformed kexec as OK'),
@@ -71,14 +71,22 @@ muts = [
  ('        if " - " not in l:   # every row must parse: a dropped row could hide the mount that matters\n            return "the mount table is not in the expected form"', '        if " - " not in l:\n            continue', 'malformed mount row skipped'),
  ('    pw, gr = read_table(h, "/etc/passwd", 7, (2, 3)), read_table(h, "/etc/group", 4, (2,))', '    pw, gr = read_table(h, "/etc/passwd", 7, ()), read_table(h, "/etc/group", 4, ())', 'account identifiers not validated'),
  ('            if key and devname_of(h, key) is None:', '            if False:', 'unestablished device name ignored'),
+ ('        return "no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes"', '        return "no" if conf.get("Storage") == "none" else "yes"', 'Storage=none alone taken as not kept'),
+ ('        return "no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes"', '        return "yes"', 'systemd-coredump configuration ignored'),
+ ('            if section == "Coredump" and "=" in l:', '            if "=" in l:', 'sections ignored'),
+ ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS[:1]:   # lowest first', 'vendor and runtime drop-ins ignored'),
+ ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS:   # lowest first', 'a lower drop-in masks a higher one'),
+ ('    if any(m in real for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):', '    if any(m in real for m in ("/session", "iscsi")):', 'NVMe-oF and Fibre Channel paths treated as local'),
+ ('    if part == "file":   # a partition: judged by the disk that holds it', '    if False:   # a partition: judged by the disk that holds it', 'partitions not followed to their disk'),
+ ('        return network_block(h, m[2], seen) if m[1] in LOCAL_FS else UNKNOWN', '        return "local"', 'loop backing storage not examined'),
+ ('        return "network" if t in ("tcp", "rdma", "fc") else "local" if t == "pcie" else UNKNOWN', '        return "network" if t in ("tcp", "rdma", "fc") else "local"', 'unrecognized NVMe transport taken as local'),
+ ('    return "local" if name.startswith(LOCAL_DISKS) else UNKNOWN', '    return "local"', 'unrecognized device kinds taken as local'),
+ ('        return "local" if all(r == "local" for r in results) else UNKNOWN', '        return "local"', 'unestablished slaves taken as local'),
  ('            out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are kept by %s in %s"', '            out.append(finding("crash-dumps", INFO, "Crash dumps of user processes are kept by %s in %s"', 'stored user crash dumps only information'),
  ('        return "no" if vals and vals[-1] == "0" else "yes"', '        return "no"', 'apport assumed not to keep dumps'),
- ('        return "no" if storage == "none" else "yes"', '        return "yes"', 'systemd-coredump storage setting ignored'),
  ('            out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are written as files named %r" % pattern,', '            out.append(finding("crash-dumps", INFO, "Crash dumps of user processes are written as files named %r" % pattern,', 'core files only information'),
  ('        if WARN in swap:\n            return [finding("hibernation", WARN,', '        if False:\n            return [finding("hibernation", WARN,', 'hibernation ignores unencrypted swap'),
  ('    if name.startswith(NETWORK_BLOCK):\n        return "network"', '    if False:\n        return "network"', 'network block device names ignored'),
- ('    if "/session" in real or "iscsi" in real:', '    if False:', 'iSCSI disks treated as local'),
- ('    if text(transport) and transport.strip() in ("tcp", "rdma", "fc"):', '    if False:', 'NVMe over fabrics treated as local'),
  ('            where = network_block(h, dev)', '            where = "local"', 'device under a local file system not examined'),
  ('right.split(" ")   # the source may be empty', 'right.split()   # the source may be empty', 'empty mount source rejected'),
  ('            paths += [(os.path.join(h.env[var], sub), name) for sub in subs]', '            pass', 'relocated record roots ignored'),
@@ -86,6 +94,13 @@ muts = [
 ]
 ASSETS = ('test_upms_hostcheck.py', 'TEST_MATRIX.md')  # everything the tests need besides the checker
 MATRIX_TEST = 'test_matrix_names_real_tests'
+
+# R27-04: relocated record roots holding records are set in every run's environment, so a
+# fixture that inherits the real environment fails the control instead of passing by luck
+OUTER = {}
+for var, sub in (('CODEX_HOME', 'sessions'), ('CLAUDE_CONFIG_DIR', 'projects')):
+    OUTER[var] = os.path.join(M, 'outer-' + var.lower())
+    os.makedirs(os.path.join(OUTER[var], sub), exist_ok=True)
 
 # Placed in each package: runs the suite, or the tests named on its command line, and
 # records for every failure its kind, the phase whose code raised it (setup, the test
@@ -157,7 +172,7 @@ def suite(code, assets=ASSETS, tests=None, only=(), env=None):
     open(os.path.join(w, '_run.py'), 'w').write(RUNNER)
     log = open(os.path.join(M, 'log'), 'w+')
     p = subprocess.Popen([sys.executable, '-B', '_run.py'] + list(only), cwd=w, stdout=log, stderr=subprocess.STDOUT,
-                         start_new_session=True, env=dict(os.environ, **(env or {})))
+                         start_new_session=True, env=dict(os.environ, **OUTER, **(env or {})))
     try:
         rc = p.wait(timeout=60)
     except subprocess.TimeoutExpired:
