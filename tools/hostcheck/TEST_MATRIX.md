@@ -16,7 +16,7 @@ Each source a check reads, and the unit tests (in `test_upms_hostcheck.py`) that
 | `kernel.core_pattern` (crash dumps) | `test_pattern_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
 | `/sys/kernel/kexec_crash_loaded` (crash dumps) | `test_kexec_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
 | `kernel.yama.ptrace_scope` (memory inspection) | `test_ptrace_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
-| `/proc/self/mountinfo` (data directory) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_each_source_malformed`, `test_ambiguous_or_malformed_table_unknown`, `test_ambiguous_stack_unknown` |
+| `/proc/self/mountinfo` (data directory) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_each_source_malformed`, `test_ambiguous_or_malformed_table_unknown`, `test_ambiguous_stack_unknown`, `test_mount_row_extra_field_beside_reassuring_input` |
 | The data directory's path (data directory) | `test_no_data_dir_unknown` | `test_inaccessible_link_unknown` | — (any path string is a path) |
 | Sync marker places (data directory) | `test_sync_folder_warns_and_negative_is_info` | `test_unreadable_marker_location_unknown` | — (presence only) |
 | The data directory's device (disk encryption) | `test_unknown_device` | — (as its dm identity and slaves above) | — (as above) |
@@ -28,9 +28,9 @@ Each source a check reads, and the unit tests (in `test_upms_hostcheck.py`) that
 | --- | --- |
 | One deadline from before start bounds the report | `test_one_deadline_for_all_checks`, `test_whole_check_process_stalled`, `test_stalled_check_times_out` |
 | Acceptance completes before the deadline, in a batch too | `test_supervisor_delayed_past_deadline_accepts_nothing`, `test_acceptance_after_validation_crossing_deadline_rejected`, `test_late_result_rejected` |
-| Malformed, over-long and over-full messages ignored without taking a place | `test_malformed_messages_rejected`, `test_oversized_messages_rejected`, `test_first_result_kept_and_garbage_ignored` |
+| Malformed, over-long, over-full and over-nested messages ignored without taking a place | `test_malformed_messages_rejected`, `test_oversized_messages_rejected`, `test_first_result_kept_and_garbage_ignored`, `test_deeply_nested_message_rejected` |
 | The check process ended and collected, or noted as pending | `test_whole_check_process_stalled`, `test_pending_termination_does_not_hold_the_report`, `test_pending_after_every_result_is_noted` |
-| No thread for the wait: findings kept, collection retried | `test_reaper_start_failure_keeps_report` |
+| No thread for the wait: findings kept, collection retried by the next run, which never waits | `test_reaper_start_failure_keeps_report`, `test_next_run_does_not_wait_for_a_still_pending_process` |
 | Separate process; failed start | `test_checks_run_in_a_separate_process`, `test_fork_failure_all_unknown`, `test_fork_failure_leaks_no_descriptor` |
 | Read-only (a weaker guard than evidence HC-1(c)'s tracer) | `test_no_write_or_process`, `test_entry_point_writes_nothing`, `test_bytecode_suppressed_first` |
 | Every warning and unknown has an action | `test_every_warning_and_unknown_has_an_action` |

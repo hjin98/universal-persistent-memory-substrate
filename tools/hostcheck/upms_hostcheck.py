@@ -25,7 +25,7 @@ Usage:
 """
 import sys
 sys.dont_write_bytecode = True  # first: no bytecode cache is written for the modules imported below
-import argparse, hashlib, json, os, platform, select, signal, stat, threading, time
+import argparse, hashlib, json, os, platform, re, select, signal, stat, threading, time
 
 WARN, UNKNOWN, INFO, OK = "WARN", "UNKNOWN", "INFO", "OK"
 SUPERVISOR = "host-check"  # notes about the check run itself, not about a host setting
@@ -205,7 +205,7 @@ def check_swap(h):
         return [finding("swap", OK, "No swap is active")]
     out = []
     for r in rows:
-        if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not r[4].lstrip("-").isdigit():
+        if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4]):
             out.append(finding("swap", UNKNOWN, "A swap entry is not in the expected form (%s)" % " ".join(r), "", act)); continue
         name, kind = r[0].replace("\\040", " "), r[1]
         if kind == "file":
@@ -358,7 +358,7 @@ def mount_of(h, path):
             return "the mount table is not in the expected form"
         left, right = l.split(" - ", 1)
         parts, rparts = left.split(), right.split()
-        if len(parts) < 6 or len(rparts) < 3 or not parts[0].isdigit() or not parts[1].isdigit() or not is_devkey(parts[2]) or not parts[4].startswith("/"):
+        if len(parts) < 6 or len(rparts) != 3 or not parts[0].isdigit() or not parts[1].isdigit() or not is_devkey(parts[2]) or not parts[4].startswith("/"):
             return "the mount table is not in the expected form"
         ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), rparts[0]))
     if not ents:
@@ -673,7 +673,7 @@ def run(h, data_dir=None, extra_clients=(), timeout=5.0):
                     continue
                 try:
                     m = valid_result(json.loads(line))
-                except ValueError:
+                except Exception:  # any failure to decode or check one message rejects that message only
                     m = None
                 # acceptance completes only if validation finished before the deadline
                 if m and m["check"] not in results and time.monotonic() <= deadline:

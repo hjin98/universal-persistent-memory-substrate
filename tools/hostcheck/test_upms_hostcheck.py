@@ -126,7 +126,8 @@ class TestMalformedAndDenied(FakeHost):
         self.put("/proc/swaps", self.SWAPS + "/dev/mapper/cryptswap partition 1024 0 -2\n")
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
         for row in ("/dev/mapper/cryptswap partition not-a-size 0 -2", "/dev/mapper/cryptswap partition 1024 x -2",
-                    "/dev/mapper/cryptswap partition 1024 0 high", "/dev/mapper/cryptswap partition 1024 0 -2 extra"):
+                    "/dev/mapper/cryptswap partition 1024 0 high", "/dev/mapper/cryptswap partition 1024 0 -2 extra",
+                    "/dev/mapper/cryptswap partition 1024 0 --2", "/dev/mapper/cryptswap partition 1024 0 2-", "/dev/mapper/cryptswap partition 1024 0 -"):
             self.put("/proc/swaps", self.SWAPS + row + "\n")
             self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN], row)
         self.valid()
@@ -135,6 +136,15 @@ class TestMalformedAndDenied(FakeHost):
                            ("/etc/passwd", "root:x:0:0:root:/root:/bin/sh:extra\nme:x:%d:1000::/home/me:/bin/sh\n" % os.getuid())):
             self.valid(); self.put(path, text)
             self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.UNKNOWN], text)
+
+    def test_mount_row_extra_field_beside_reassuring_input(self):
+        # R21-03: a row with a field too many after the separator, where the valid row gives OK
+        self.valid()
+        self.assertEqual(self.levels()["data-directory"][0], hc.OK)
+        self.put("/proc/self/mountinfo", "1 0 8:1 / / rw - ext4 /dev/sda1 rw extra\n")
+        self.assertEqual(self.levels()["data-directory"][0], hc.UNKNOWN)
+        self.put("/proc/self/mountinfo", "1 0 8:1 / / rw shared:1 master:2 - ext4 /dev/sda1 rw\n")  # optional fields before the separator are valid
+        self.assertEqual(self.levels()["data-directory"][0], hc.OK)
 
     def test_dm_uuid_empty_unknown(self):
         # an empty dm identity is a device-mapper device of unknown kind, never plain storage
@@ -713,7 +723,7 @@ class TestRun(FakeHost):
             fs = hc.run(self.h, None, (), timeout=1)
         self.assertEqual([f["summary"] for f in fs if f["check"] == "swap"], ["good"])
 
-    def pending_run(self, proc=None, thread_fails=False):
+    def pending_run(self, proc=None, thread_fails=False, keep=False):
         pids, real_fork, real_kill, real_thread = [], os.fork, os.kill, threading.Thread
         parent = os.getpid()
         def fork():
@@ -738,7 +748,8 @@ class TestRun(FakeHost):
         finally:
             for q in patches:
                 q.stop()
-            real_kill(pids[0], signal.SIGKILL)
+            if not keep:
+                real_kill(pids[0], signal.SIGKILL)
         return fs, elapsed, pids[0]
 
     def test_pending_after_every_result_is_noted(self):
@@ -757,13 +768,43 @@ class TestRun(FakeHost):
         self.assertLess(elapsed, 1.0)
         self.assertFalse(any("did not finish" in f["summary"] for f in fs if f["check"] == "swap"))
         self.assertTrue(any(f["check"] == hc.SUPERVISOR and "retried" in f["summary"] for f in fs))
-        self.assertIn(pid, hc.UNCOLLECTED)
-        for _ in range(100):
-            hc.collect_uncollected()
-            if pid not in hc.UNCOLLECTED:
+        self.assertIn(pid, hc.UNCOLLECTED)  # pending_run has now ended the stopped process for real
+        for _ in range(50):              # wait until it is collectable, without collecting it
+            try:
+                if open("/proc/%d/stat" % pid).read().split(") ")[1][0] == "Z":
+                    break
+            except OSError:
                 break
             time.sleep(0.02)
+        hc.run(self.h, None, (), timeout=1)  # the next run itself collects it
         self.assertNotIn(pid, hc.UNCOLLECTED)
+
+    def test_next_run_does_not_wait_for_a_still_pending_process(self):
+        # R21-04: the retry never waits: a retained process that is still stopped stays a duty
+        real_kill = os.kill
+        fs, elapsed, pid = self.pending_run(thread_fails=True, keep=True)
+        try:
+            t0 = time.monotonic(); hc.run(self.h, None, (), timeout=0.5); elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0)
+            self.assertIn(pid, hc.UNCOLLECTED)
+        finally:
+            real_kill(pid, signal.SIGKILL)
+            for _ in range(100):
+                hc.collect_uncollected()
+                if pid not in hc.UNCOLLECTED:
+                    break
+                time.sleep(0.02)
+
+    def test_deeply_nested_message_rejected(self):
+        # R21-02: a short message that defeats the decoder's recursion is rejected alone
+        def proc(jobs, wfd):
+            os.write(wfd, json.dumps({"check": "hibernation", "findings": [hc.finding("hibernation", hc.INFO, "before")]}).encode() + b"\n")
+            os.write(wfd, b"[" * 30000 + b"0" + b"]" * 30000 + b"\n")  # 60 KiB, under the message limit
+            os.write(wfd, json.dumps({"check": "swap", "findings": [hc.finding("swap", hc.INFO, "after")]}).encode() + b"\n")
+        with mock.patch.object(hc, "check_process", side_effect=proc):
+            fs = hc.run(self.h, None, (), timeout=1)
+        self.assertEqual([f["summary"] for f in fs if f["check"] == "hibernation"], ["before"])
+        self.assertEqual([f["summary"] for f in fs if f["check"] == "swap"], ["after"])
 
     def test_malformed_messages_rejected(self):
         # R19-02: decoded but malformed messages are ignored and do not take a check's slot
