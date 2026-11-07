@@ -45,8 +45,9 @@ ABSENT, UNREADABLE = "absent", "unreadable"
 class Host:
     """Read-only file access rooted at `root`, so tests can supply a fake /proc and /sys."""
 
-    def __init__(self, root="/", home=None, system=None, devnodes=None, env=None):
+    def __init__(self, root="/", home=None, system=None, devnodes=None, env=None, top="/"):
         self.root = root
+        self.top = top  # the ancestor search for sync folders stops here (tests: their temporary root)
         self.home = home if home is not None else os.path.expanduser("~")
         self.env = env if env is not None else dict(os.environ)
         self.system = system or platform.system()
@@ -119,6 +120,10 @@ def is_devkey(v):
 
 # ---------------------------------------------------------------- block devices
 ENCRYPTED, PLAIN = "encrypted", "unencrypted"
+# cryptsetup device-mapper UUIDs are CRYPT-<type>-...: these types are dm-crypt (encryption);
+# these others (dm-integrity, dm-verity, LUKS2 integrity subdevices) encrypt nothing
+CRYPT_ENCRYPTING = {"LUKS1", "LUKS2", "PLAIN", "TCRYPT", "BITLK", "FVAULT2"}
+CRYPT_NOT_ENCRYPTING = {"INTEGRITY", "VERITY", "SUBDEV"}
 
 
 def encryption_of(h, key, seen=None):
@@ -137,7 +142,12 @@ def encryption_of(h, key, seen=None):
         return UNKNOWN
     is_dm = uuid != ABSENT          # a dm/uuid file exists only for device-mapper devices, even when empty
     if is_dm and uuid.strip().startswith("CRYPT-"):
-        return ENCRYPTED            # the whole device is a dm-crypt mapping
+        kind = uuid.strip().split("-")[1] if uuid.strip().count("-") >= 2 else ""
+        if kind in CRYPT_ENCRYPTING:
+            return ENCRYPTED        # a dm-crypt mapping: the whole device is encrypted
+        if kind not in CRYPT_NOT_ENCRYPTING:
+            return UNKNOWN          # a cryptsetup type this check does not know
+        # integrity, verity and LUKS2 subdevices encrypt nothing: judged by their storage below
     slaves = h.listdir(base + "/slaves")
     if slaves == UNREADABLE:
         return UNKNOWN
@@ -167,7 +177,11 @@ def key_of_path(h, path):
     return "%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev))
 
 
-LOCAL_DISKS = ("sd", "vd", "xvd", "hd", "mmcblk")  # SCSI/SATA/USB, virtio, Xen, IDE and MMC disks
+# local disks: a kernel name and, in its sysfs path, the local interface it hangs from
+LOCAL_TRANSPORTS = [(("sd", "hd"), ("/ata", "/usb", "/virtio")),  # SATA/PATA (libata), USB storage, virtio-scsi
+                    (("vd",), ("/virtio",)),                       # virtio-blk
+                    (("xvd",), ("/vbd-", "/xen")),                 # Xen virtual disks
+                    (("mmcblk",), ("/mmc",))]                      # MMC and SD cards
 
 
 def unroot(h, real):
@@ -229,7 +243,12 @@ def network_block(h, key, seen=None):
             return UNKNOWN
         t = transport.strip()
         return "network" if t in ("tcp", "rdma", "fc") else "local" if t == "pcie" else UNKNOWN
-    return "local" if name.startswith(LOCAL_DISKS) else UNKNOWN
+    for prefixes, markers in LOCAL_TRANSPORTS:
+        if name.startswith(prefixes):
+            # the disk's own interface must be shown by its sysfs path: a SCSI name alone
+            # can be a remote disk (SRP, or any transport this check does not recognize)
+            return "local" if any(m in real for m in markers) else UNKNOWN
+    return UNKNOWN
 
 
 def key_of_node(h, devpath, rooted=True):
@@ -272,10 +291,11 @@ def check_swap(h):
     rows = [l.split() for l in lines[1:] if l.strip()]
     if not rows:
         return [finding("swap", OK, "No swap is active")]
+    bad = [r for r in rows if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4])]
+    if bad:   # the table is accepted only whole: no row of it is judged
+        return [finding("swap", UNKNOWN, "Swap configuration (/proc/swaps) has entries not in the expected form (%s), so none of it is judged" % "; ".join(" ".join(r) for r in bad), "", act)]
     out = []
     for r in rows:
-        if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4]):
-            out.append(finding("swap", UNKNOWN, "A swap entry is not in the expected form (%s)" % " ".join(r), "", act)); continue
         name, kind = r[0].replace("\\040", " "), r[1]
         if kind == "file":
             key = key_of_path(h, name)           # the file system holding the file
@@ -370,6 +390,12 @@ def check_core_dumps(h):
             where = {"apport": "/var/crash", "systemd-coredump": "/var/lib/systemd/coredump"}
             loc = next((v for k, v in where.items() if k in handler), "the handler's own store")
             kept = dumps_kept(h, handler)
+            pending = ""
+            if "apport" in handler:
+                t = h.read("/etc/default/apport")
+                vals = [l.split("=", 1)[1].strip().strip('"') for l in (text(t) or "").splitlines() if l.strip().startswith("enabled=")]
+                if vals and vals[-1] == "0":
+                    pending = " /etc/default/apport says enabled=0, but the change is not applied: the kernel still hands crashes to apport."
             if kept == "no":
                 out.append(finding("crash-dumps", INFO, "Crash dumps of user processes go to %s, which is configured not to keep them" % handler,
                                    "UPMS's own processes are not dumped (D4 §9.6).", ""))
@@ -378,8 +404,8 @@ def check_core_dumps(h):
                                    "", "Check the handler's configuration (for apport /etc/default/apport, for systemd-coredump the [Coredump] Storage= and ProcessSizeMax= settings in coredump.conf and its drop-ins)."))
             else:
                 out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are kept by %s in %s" % (handler, loc),
-                                   "UPMS's own processes are not dumped (D4 §9.6), but a crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to disk in plaintext (D-145).",
-                                   "Turn off storage of user crash dumps (for apport: enabled=0 in /etc/default/apport; for systemd-coredump: both Storage=none and ProcessSizeMax=0 in the [Coredump] section of coredump.conf, since Storage=none alone still writes each dump to disk while it is processed, D-146), or keep them on encrypted storage."))
+                                   "UPMS's own processes are not dumped (D4 §9.6), but a crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to disk in plaintext (D-145)." + pending,
+                                   "Turn off storage of user crash dumps and apply the change (for apport: enabled=0 in /etc/default/apport, then sudo systemctl stop apport so kernel.core_pattern no longer names it, and check it with sysctl kernel.core_pattern; for systemd-coredump: both Storage=none and ProcessSizeMax=0 in the [Coredump] section of coredump.conf, since Storage=none alone still writes each dump to disk while it is processed, D-146), or keep them on encrypted storage."))
         else:
             out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are written as files named %r" % pattern,
                                "A crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to a core file in plaintext wherever the process permits core files (D-145). UPMS's own processes are not dumped.",
@@ -406,13 +432,9 @@ def dumps_kept(h, handler):
     if handler in ("false", "true", "cat") or handler.endswith("/false"):
         return "no"
     if "apport" in handler:
-        t = h.read("/etc/default/apport")
-        if t == UNREADABLE:
-            return UNKNOWN
-        if t == ABSENT:
-            return "yes"
-        vals = [l.split("=", 1)[1].strip().strip('"') for l in t.splitlines() if l.strip().startswith("enabled=")]
-        return "no" if vals and vals[-1] == "0" else "yes"
+        # the kernel still hands crashes to apport, which collects them whatever /etc/default/apport
+        # now says: enabled=0 takes effect only when the apport service is stopped and resets the pattern
+        return "yes"
     if "systemd-coredump" in handler:
         conf = coredump_config(h)
         if conf is None:
@@ -459,17 +481,37 @@ def coredump_config(h):
     conf, section = {}, None
     for t in texts:
         section = None
-        for raw in t.splitlines():
-            l = raw.strip()
+        logical = logical_lines(t)
+        if logical is None:
+            return None
+        for l in logical:
             if not l or l[0] in "#;":
                 continue
             if l.startswith("[") and l.endswith("]"):
-                section = l[1:-1].strip()
+                section = l[1:-1]   # compared exactly, as systemd does: "[ Coredump ]" is another section
                 continue
             if section == "Coredump" and "=" in l:
                 k, v = l.split("=", 1)
                 conf[k.strip()] = v.strip()
     return conf
+
+
+def logical_lines(t):
+    """The logical lines of a systemd configuration file: a line ending in a backslash
+    continues on the next, the backslash becoming a space. A comment inside a continued
+    line is a form this check does not interpret, so the file's meaning is not established (None)."""
+    out, cur = [], None
+    for raw in t.splitlines():
+        l = raw.strip()
+        if cur is not None and l[:1] in ("#", ";"):
+            return None
+        piece = l[:-1] + " " if l.endswith("\\") else l
+        cur = piece if cur is None else cur + piece
+        if not l.endswith("\\"):
+            out.append(cur.strip()); cur = None
+    if cur is not None:
+        out.append(cur.strip())
+    return out
 
 
 def check_ptrace(h):
@@ -594,7 +636,7 @@ def check_data_dir(h, data_dir):
             elif e == UNREADABLE:
                 unread.append(os.path.join(cur, mk))
         parent = os.path.dirname(cur)
-        if parent == cur:
+        if parent == cur or cur == os.path.realpath(h.top):
             break
         cur = parent
     if unread:

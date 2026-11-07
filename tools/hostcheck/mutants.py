@@ -49,7 +49,6 @@ muts = [
  ('                if m and m["check"] not in results and time.monotonic() <= deadline:', '                if m and time.monotonic() <= deadline:', 'later duplicate result overrides'),
  ('    if level in (WARN, UNKNOWN) and not action:\n        raise', '    if False:\n        raise', 'actions not required'),
  ('"This looks for Timeshift, Déjà Dup and restic configuration only; other backups are not excluded."', '""', 'backup limitation dropped'),
-
  ('                if m and m["check"] not in results and time.monotonic() <= deadline:', '                if m and m["check"] not in results:', 'acceptance not checked after validation'),
  ('                if skipping or len(line) > MAX_MESSAGE:', '                if skipping:', 'over-long message accepted'),
  ('    if not isinstance(fs, list) or not fs or len(fs) > MAX_FINDINGS:', '    if not isinstance(fs, list) or not fs:', 'over-full message accepted'),
@@ -59,10 +58,9 @@ muts = [
  ('                except Exception:  # any failure to decode or check one message rejects that message only', '                except ValueError:', 'decoder failure aborts the report'),
  ('not re.fullmatch(r"-?[0-9]+", r[4])', 'not r[4].lstrip("-").isdigit()', 'priority with repeated signs accepted'),
  ('len(rparts) != 3 or', 'len(rparts) < 3 or', 'extra mount fields accepted'),
- ('        if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4]):', '        if len(r) < 5:', 'swap row fields not validated'),
  ('    ok = rows and all(len(r) == width and', '    ok = rows and all(len(r) >= width and', 'extra account fields accepted'),
  ('    is_dm = uuid != ABSENT', '    is_dm = bool(text(uuid))', 'empty dm identity read as plain'),
-  ('                    m = valid_result(json.loads(line))', '                    m = json.loads(line)', 'decoded messages not validated'),
+ ('                    m = valid_result(json.loads(line))', '                    m = json.loads(line)', 'decoded messages not validated'),
  ('        if f["level"] in (WARN, UNKNOWN) and not f["action"]:\n            return None\n    return m', '    return m', 'message without action accepted'),
  ('        if f["check"] != m["check"] or f["level"] not in LEVELS or not f["summary"]:', '        if f["level"] not in LEVELS or not f["summary"]:', 'finding identity not matched to envelope'),
  ('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 'reaping holds the report'),
@@ -80,10 +78,8 @@ muts = [
  ('    if part == "file":   # a partition: judged by the disk that holds it', '    if False:   # a partition: judged by the disk that holds it', 'partitions not followed to their disk'),
  ('        return network_block(h, m[2], seen) if m[1] in LOCAL_FS else UNKNOWN', '        return "local"', 'loop backing storage not examined'),
  ('        return "network" if t in ("tcp", "rdma", "fc") else "local" if t == "pcie" else UNKNOWN', '        return "network" if t in ("tcp", "rdma", "fc") else "local"', 'unrecognized NVMe transport taken as local'),
- ('    return "local" if name.startswith(LOCAL_DISKS) else UNKNOWN', '    return "local"', 'unrecognized device kinds taken as local'),
  ('        return "local" if all(r == "local" for r in results) else UNKNOWN', '        return "local"', 'unestablished slaves taken as local'),
  ('            out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are kept by %s in %s"', '            out.append(finding("crash-dumps", INFO, "Crash dumps of user processes are kept by %s in %s"', 'stored user crash dumps only information'),
- ('        return "no" if vals and vals[-1] == "0" else "yes"', '        return "no"', 'apport assumed not to keep dumps'),
  ('            out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are written as files named %r" % pattern,', '            out.append(finding("crash-dumps", INFO, "Crash dumps of user processes are written as files named %r" % pattern,', 'core files only information'),
  ('        if WARN in swap:\n            return [finding("hibernation", WARN,', '        if False:\n            return [finding("hibernation", WARN,', 'hibernation ignores unencrypted swap'),
  ('    if name.startswith(NETWORK_BLOCK):\n        return "network"', '    if False:\n        return "network"', 'network block device names ignored'),
@@ -91,9 +87,22 @@ muts = [
  ('right.split(" ")   # the source may be empty', 'right.split()   # the source may be empty', 'empty mount source rejected'),
  ('            paths += [(os.path.join(h.env[var], sub), name) for sub in subs]', '            pass', 'relocated record roots ignored'),
  ('                  (".gemini/antigravity-cli/brain", "Antigravity")]', '                  ]', 'Antigravity transcripts not searched'),
+ ('                section = l[1:-1]   # compared exactly', '                section = l[1:-1].strip()   # compared exactly', 'section names normalized'),
+ ('        logical = logical_lines(t)', '        logical = [x.strip() for x in t.splitlines()]', 'continued lines read as separate lines'),
+ ('        if cur is not None and l[:1] in ("#", ";"):\n            return None', '        if cur is not None and l[:1] in ("#", ";"):\n            continue', 'a comment inside a continued line accepted'),
+ ('            return "local" if any(m in real for m in markers) else UNKNOWN', '            return "local"', 'a disk name taken as its transport'),
+ ('CRYPT_ENCRYPTING = {"LUKS1"', 'CRYPT_ENCRYPTING = {"INTEGRITY", "VERITY", "SUBDEV", "LUKS1"', 'integrity and verity taken as encryption'),
+ ('            return UNKNOWN          # a cryptsetup type this check does not know', '            return ENCRYPTED          # a cryptsetup type this check does not know', 'unknown cryptsetup types taken as encryption'),
+ ('        return "yes"\n    if "systemd-coredump" in handler:', '        return "no" if "enabled=0" in (text(h.read("/etc/default/apport")) or "") else "yes"\n    if "systemd-coredump" in handler:', 'an unapplied apport setting taken as effective'),
+ ('    if bad:   # the table is accepted only whole', '    if False:   # the table is accepted only whole', 'the swap table accepted in part'),
+ ('        if parent == cur or cur == os.path.realpath(h.top):', '        if parent == cur:', 'the sync search ignores its boundary'),
+ ('    bad = [r for r in rows if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4])]', '    bad = [r for r in rows if len(r) < 5]', 'swap row fields not validated'),
+ ('    return UNKNOWN\n\n\ndef key_of_node', '    return "local"\n\n\ndef key_of_node', 'unrecognized device kinds taken as local'),
 ]
+
 ASSETS = ('test_upms_hostcheck.py', 'TEST_MATRIX.md')  # everything the tests need besides the checker
 MATRIX_TEST = 'test_matrix_names_real_tests'
+HANG = 30  # seconds a single-test rerun may take before it counts as hung
 
 # R27-04: relocated record roots holding records are set in every run's environment, so a
 # fixture that inherits the real environment fails the control instead of passing by luck
@@ -101,6 +110,8 @@ OUTER = {}
 for var, sub in (('CODEX_HOME', 'sessions'), ('CLAUDE_CONFIG_DIR', 'projects')):
     OUTER[var] = os.path.join(M, 'outer-' + var.lower())
     os.makedirs(os.path.join(OUTER[var], sub), exist_ok=True)
+OUTER['TMPDIR'] = os.path.join(M, 'Dropbox', 'tmp')   # a fixture that searched above its base would find this
+os.makedirs(OUTER['TMPDIR'], exist_ok=True)
 
 # Placed in each package: runs the suite, or the tests named on its command line, and
 # records for every failure its kind, the phase whose code raised it (setup, the test
@@ -121,11 +132,22 @@ def _tagged(name, phase):
                     pass
             raise
     setattr(unittest.TestCase, name, run)
+_progress = open('progress.jsonl', 'a', buffering=1)
+def _mark(test, phase):
+    _progress.write(json.dumps({'id': test.id(), 'phase': phase}) + '\n'); _progress.flush()
+_setup = unittest.TestCase._callSetUp
+def _setup_run(self):
+    _mark(self, 'setup'); return _setup(self)
+unittest.TestCase._callSetUp = _setup_run
+_teardown = unittest.TestCase._callTearDown
+def _teardown_run(self):
+    _mark(self, 'teardown'); return _teardown(self)
+unittest.TestCase._callTearDown = _teardown_run
 _tagged('_callSetUp', 'setup'); _tagged('_callTearDown', 'teardown'); _tagged('_callCleanup', 'teardown')
 started, completed, ran_ids = [], [], []
 _body = unittest.TestCase._callTestMethod
 def _body_run(self, method):
-    started.append(self.id())
+    started.append(self.id()); _mark(self, 'body')
     try:
         r = _body(self, method)
     except BaseException as e:
@@ -159,7 +181,7 @@ sys.exit(0 if res.wasSuccessful() else 1)
 """
 
 
-def suite(code, assets=ASSETS, tests=None, only=(), env=None):
+def suite(code, assets=ASSETS, tests=None, only=(), env=None, limit=60):
     """Assemble a package with `code` as the checker (and `tests` in place of the test
     module, for the classifier checks) and run it, or only the test ids in `only`:
     (exit status or None when hung, the recorded outcome or None, the output)."""
@@ -174,7 +196,7 @@ def suite(code, assets=ASSETS, tests=None, only=(), env=None):
     p = subprocess.Popen([sys.executable, '-B', '_run.py'] + list(only), cwd=w, stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True, env=dict(os.environ, **OUTER, **(env or {})))
     try:
-        rc = p.wait(timeout=60)
+        rc = p.wait(timeout=limit)
     except subprocess.TimeoutExpired:
         rc = None
     finally:
@@ -188,6 +210,12 @@ def suite(code, assets=ASSETS, tests=None, only=(), env=None):
         rec = json.load(open(os.path.join(w, 'outcomes.json')))
     except (OSError, ValueError):
         rec = None
+    if rc is None:   # hung: keep where it stopped, from the progress the runner flushed
+        try:
+            lines = [json.loads(l) for l in open(os.path.join(w, 'progress.jsonl')) if l.strip()]
+        except (OSError, ValueError):
+            lines = []
+        rec = {'hung_at': lines[-1] if lines else None}
     return rc, rec, out
 
 
@@ -206,7 +234,20 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     The recurrence must be the same failure (same test, kind and exception), so the
     recorded failure itself is attested, not some other failure of the same test."""
     if rc is None:
-        return 'caught (hung)'
+        # SC28-EV-01: a hang is a catch only when it is attributed: the run stopped inside a
+        # behavioral test's body, that test alone hangs again in its body against the mutant,
+        # and against the unchanged checker its body runs to its end
+        at = (rec or {}).get('hung_at')
+        if not at or at['phase'] != 'body' or at['id'].endswith('.' + MATRIX_TEST):
+            return 'harness: a timeout not inside a behavioral test body (%s)' % (('%s in %s' % (at['id'].split('.')[-1], at['phase'])) if at else 'nothing started')
+        rc2, again, _ = suite(code, assets, tests, [at['id']], limit=HANG)
+        rc3, base, _ = suite(src, assets, tests, [at['id']], limit=HANG)
+        if rc2 is not None or (again or {}).get('hung_at') != at:
+            return 'harness: the timeout in %s does not recur when the test is rerun alone against the mutant' % at['id'].split('.')[-1]
+        if rc3 is None or base is None or at['id'] not in base.get('completed', []):
+            return 'harness: %s does not run to its end against the unchanged checker either' % at['id'].split('.')[-1]
+        RERUNS.append({'mutant': 'hung again in the body of %s' % at['id'].split('.')[-1], 'unchanged': summary(base)})
+        return 'caught (hung) by %s' % at['id'].split('.')[-1]
     if rec is None:
         return 'harness: no outcome was recorded'
     if rc == 0 and not rec['failures']:
@@ -277,6 +318,8 @@ teardown_fails = inject(teardown_a, fault('cleanup failed'))
 skip_then_teardown = inject(teardown_a, fault('cleanup failed')).replace(body_a, body_a + '        self.skipTest("simulated skip")\n')
 fixture_once = inject(body_a, '        if os.environ.get("UPMS_FAULT_ONCE"):\n            raise OSError("simulated: fixture write failed once")\n')
 fixture_always = inject(body_a, '        raise OSError("simulated: fixture write always fails")\n')
+setup_stall = tests_src.replace(setup_a, when + '            time.sleep(600)\n' + setup_a)        # stalls before the checker is called
+body_stall = inject(body_a, '        time.sleep(600)\n')                                             # stalls with any checker
 # the body fault recurs under a marked variant, and under the unchanged checker setup fails, so its body never runs
 baseline_setup_fails = fixture_always.replace(setup_a, '        if self._testMethodName == %r and not hasattr(hc, "UPMS_VARIANT"):\n            raise OSError("simulated: no temporary directory for the baseline")\n' % target + setup_a)
 variant = src + '\nUPMS_VARIANT = 1\n'
@@ -295,13 +338,16 @@ checks = [
     ('a recurring body fixture failure whose unchanged-checker rerun fails in setup', variant, ASSETS, baseline_setup_fails, None, 'harness'),
     ('a genuine behavioral failure (%s)' % first[2], mutant, ASSETS, None, None, 'caught'),
     ('a genuine behavioral failure followed by a teardown failure', mutant, ASSETS, teardown_fails, None, 'caught'),
+    ('a stall in setup, before the checker is called', src, ASSETS, setup_stall, None, 'harness'),
+    ('a stall in a test body that also stalls with the unchanged checker', variant, ASSETS, body_stall, None, 'harness'),
+    ('a genuine hang caused by a mutant (reaping holds the report)', src.replace('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 1), ASSETS, None, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
 ]
 bad = 0
 for what, code, assets, tests, env, want in checks:
     rc, rec, out = suite(code, assets, tests, env=env)
     got = classify(rc, rec, control_ran, code, assets, tests)
-    ok = got.split(':')[0].split(' by ')[0] == want
+    ok = got.split(':')[0].split(' by ')[0].replace(' (hung)', '') == want
     bad += not ok
     print('classifier %s: %s -> %s' % ('ok' if ok else 'WRONG', what, got))
 if bad:
@@ -317,8 +363,11 @@ for a, b, name in muts:
         print('SURVIVED: ' + name); survived += 1
     elif got.startswith('harness'):
         print('HARNESS: %s (%s)' % (name, got)); harness += 1; print(out[-1500:])
-    elif rec is None:
+    elif rec is None or 'ran' not in rec:   # a hang: no outcome, only where it stopped
         print('%s: %s' % (got, name))
+        if RERUNS and got.startswith('caught (hung)'):
+            print('    rerun against the mutant: ' + RERUNS[-1]['mutant'])
+            print('    rerun against the unchanged checker: ' + RERUNS[-1]['unchanged'])
     else:
         print('%s: %s; %d tests ran; %s' % (got, name, rec['ran'], described(rec)))
         if got.startswith('caught by') and RERUNS:

@@ -11,17 +11,23 @@ import upms_hostcheck as hc
 
 class FakeHost(unittest.TestCase):
     def setUp(self):
+        # R28-05: everything a test creates lives under one base, which also bounds the
+        # checker's ancestor search, so the reviewer's own directories are never consulted
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="hcbase"))
+        self._tempdir = tempfile.tempdir
+        tempfile.tempdir = self.base
         self.root = tempfile.mkdtemp(prefix="hcroot")
         self.home = tempfile.mkdtemp(prefix="hchome")
         self.nodes = {}  # fake block-device nodes: path -> device number
-        self.h = hc.Host(self.root, home=self.home, system="Linux", devnodes=self.nodes, env={})  # R27-04: no inherited CODEX_HOME etc.
+        self.h = hc.Host(self.root, home=self.home, system="Linux", devnodes=self.nodes, env={}, top=self.base)  # R27-04: no inherited CODEX_HOME etc.
 
     def tearDown(self):
-        for d in (self.root, self.home):
-            for dp, dn, fn in os.walk(d):
-                for n in dn:
+        tempfile.tempdir = self._tempdir
+        for dp, dn, fn in os.walk(self.base):
+            for n in dn:
+                if not os.path.islink(os.path.join(dp, n)):
                     os.chmod(os.path.join(dp, n), 0o700)
-            shutil.rmtree(d)
+        shutil.rmtree(self.base)
 
     def put(self, path, text=""):
         full = os.path.join(self.root, path.lstrip("/"))
@@ -30,8 +36,27 @@ class FakeHost(unittest.TestCase):
             f.write(text)
         return full
 
-    def blockdev(self, key, name=None, crypt=False, slaves=(), dm=False, node=None):
+    SYSFS = [(("sd", "hd"), "/sys/devices/pci0000:00/0000:00:17.0/ata{k}/host0/target0:0:0/0:0:0:0/block/{n}"),
+             (("vd",), "/sys/devices/pci0000:00/virtio{k}/block/{n}"),
+             (("xvd",), "/sys/devices/vbd-{k}/block/{n}"),
+             (("mmcblk",), "/sys/devices/platform/mmc{k}/mmc_host/mmc0/block/{n}"),
+             (("nvme",), "/sys/devices/pci0000:00/nvme{k}/block/{n}")]
+
+    def blockdev(self, key, name=None, crypt=False, slaves=(), dm=False, node=None, uuid=None, path=None):
+        """A block device in the fake sysfs: its directory sits where the kernel puts that kind of
+        device (so a SATA disk hangs from ata, a virtio disk from virtio), linked from /sys/dev/block."""
+        link = os.path.join(self.root, "sys/dev/block", key)
+        if not os.path.lexists(link):
+            if path is None:
+                k = key.replace(":", "_")
+                path = next((t for pre, t in self.SYSFS if name and name.startswith(pre)), "/sys/devices/virtual/block/{n}_{k}").format(k=k, n=name or "dev")
+            real = os.path.join(self.root, path.lstrip("/"))
+            os.makedirs(real, exist_ok=True)
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(real, link)
         self.put("/sys/dev/block/%s/dev" % key, key)
+        if uuid:
+            self.put("/sys/dev/block/%s/dm/uuid" % key, uuid)
         if name:
             self.put("/sys/dev/block/%s/uevent" % key, "MAJOR=%s\nMINOR=%s\nDEVNAME=%s\n" % (tuple(key.split(":")) + (name,)))
             self.nodes[node or "/dev/%s" % name] = key
@@ -120,6 +145,13 @@ class TestMalformedAndDenied(FakeHost):
         self.put("/proc/swaps", self.SWAPS + "/dev/sdb2 partition 1024 0 -2\n")
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
 
+    def test_swap_table_accepted_only_whole(self):
+        # R28-06: one malformed row makes the whole table UNKNOWN, before or after a reassuring row
+        self.blockdev("253:0", "dm-0", crypt=True); self.nodes["/dev/mapper/cryptswap"] = "253:0"
+        for rows in ("/dev/mapper/cryptswap partition 1024 0 -2\n/bad partition 1024\n", "/bad partition 1024\n/dev/mapper/cryptswap partition 1024 0 -2\n"):
+            self.put("/proc/swaps", self.SWAPS + rows)
+            self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN], rows)
+
     def test_malformed_rows_beside_reassuring_inputs(self):
         # R20-03: rows malformed in a single field, against inputs that are otherwise reassuring
         self.valid(); self.blockdev("253:0", "dm-0", crypt=True); self.nodes["/dev/mapper/cryptswap"] = "253:0"
@@ -203,6 +235,22 @@ class TestEncryptionOf(FakeHost):
 
     def test_missing_device_unknown(self):
         self.assertEqual(hc.encryption_of(self.h, "9:9"), hc.UNKNOWN)
+
+    def test_only_dm_crypt_types_encrypt(self):
+        # R28-03: dm-integrity and dm-verity carry CRYPT- UUIDs but encrypt nothing
+        self.blockdev("8:2", "sda2")
+        self.blockdev("253:20", "dm-20", uuid="CRYPT-INTEGRITY-abc-x", slaves=["sda2"])
+        self.assertEqual(hc.encryption_of(self.h, "253:20"), hc.PLAIN)
+        self.blockdev("253:21", "dm-21", uuid="CRYPT-VERITY-abc-x", slaves=["sda2"])
+        self.assertEqual(hc.encryption_of(self.h, "253:21"), hc.PLAIN)
+        self.blockdev("253:22", "dm-22", uuid="CRYPT-SUBDEV-abc-x", slaves=["sda2"])     # LUKS2 integrity subdevice
+        self.blockdev("253:23", "dm-23", uuid="CRYPT-LUKS2-abc-x", slaves=["dm-22"])    # dm-crypt over it
+        self.assertEqual(hc.encryption_of(self.h, "253:23"), hc.ENCRYPTED)
+        self.blockdev("253:24", "dm-24", uuid="CRYPT-NEWTYPE-abc-x", slaves=["sda2"])
+        self.assertEqual(hc.encryption_of(self.h, "253:24"), hc.UNKNOWN)
+        self.nodes["/dev/mapper/intswap"] = "253:20"
+        self.put("/proc/swaps", self.SWAPS + "/dev/mapper/intswap partition 1024 0 -2\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.WARN])   # integrity-only swap is plaintext
 
     def test_unreadable_slaves_unknown(self):
         self.blockdev("253:5", "dm-5", dm=True, slaves=["sdb1"])
@@ -403,15 +451,18 @@ class TestCrashAndMemory(FakeHost):
             self.assertEqual(self.lv(fs, "crash-dumps"), [hc.WARN, hc.OK], conf)
             self.assertIn("/var/crash", fs[0]["summary"]); self.assertIn("D-145", fs[0]["detail"])
 
-    def test_apport_disabled_info(self):
+    def test_apport_disabled_but_not_applied_warns(self):
+        # R28-04: enabled=0 does nothing while the kernel still hands crashes to apport
         self.put("/proc/sys/kernel/core_pattern", "|/usr/share/apport/apport -p%p\n")
         self.put("/sys/kernel/kexec_crash_loaded", "0\n"); self.put("/etc/default/apport", "# comment\nenabled=0\n")
-        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.INFO, hc.OK])
+        fs = hc.check_core_dumps(self.h)
+        self.assertEqual(self.lv(fs, "crash-dumps"), [hc.WARN, hc.OK])
+        self.assertIn("not applied", fs[0]["detail"]); self.assertIn("systemctl stop apport", fs[0]["action"])
 
-    def test_apport_config_denied_unknown(self):
+    def test_apport_config_denied_still_warns(self):
         self.put("/proc/sys/kernel/core_pattern", "|/usr/share/apport/apport -p%p\n")
         self.put("/sys/kernel/kexec_crash_loaded", "0\n"); self.put("/etc/default/apport", "enabled=0\n"); self.denied("/etc/default/apport")
-        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.UNKNOWN, hc.OK])
+        self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [hc.WARN, hc.OK])
 
     def coredump(self):
         self.put("/proc/sys/kernel/core_pattern", "|/usr/lib/systemd/systemd-coredump %P %u\n")
@@ -440,6 +491,18 @@ class TestCrashAndMemory(FakeHost):
         self.assertEqual(lv(), [hc.INFO, hc.OK])
         self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=2G\n")
         self.assertEqual(lv(), [hc.WARN, hc.OK])
+
+    def test_coredump_exact_sections_and_logical_lines(self):
+        # R28-01: "[ Coredump ]" is another section; a continued line belongs to the key it continues
+        lv = self.coredump()
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\nProcessSizeMax=1G\n[ Coredump ]\nStorage=none\nProcessSizeMax=0\n")
+        self.assertEqual(lv(), [hc.WARN, hc.OK])
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=1G\nX-Note=continued \\\nProcessSizeMax=0\n")
+        self.assertEqual(lv(), [hc.WARN, hc.OK])
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=\\\nnone\nProcessSizeMax=0\n")   # a value continued onto the next line
+        self.assertEqual(lv(), [hc.INFO, hc.OK])
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=1G \\\n# a comment inside a continued line\n0\n")
+        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])   # a form it does not interpret
 
     def test_coredump_hierarchy_and_sections(self):
         # R27-01: precedence across directories, masking by name, and sections
@@ -630,6 +693,28 @@ class TestDataDirectory(FakeHost):
         finally:
             shutil.rmtree(d)
 
+    def test_scsi_disk_needs_a_local_interface(self):
+        # R28-02: a SCSI name is not a transport; SATA, USB and virtio-scsi are local, SRP and the unrecognized are not
+        d = tempfile.mkdtemp(prefix="hcdata")
+        try:
+            self.blockdev("8:80", "sdf", path="/sys/devices/pci0000:00/0000:00:03.0/mlx5_0/host7/port-7:1/target7:0:0/7:0:0:1/block/sdf")
+            self.mounts(("/", "ext4", 0, 1, "8:80"))   # SRP over InfiniBand
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+            self.blockdev("8:96", "sdg", path="/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host8/target8:0:0/8:0:0:0/block/sdg")
+            self.mounts(("/", "ext4", 0, 1, "8:96"))   # SATA through a USB bridge
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            self.blockdev("8:112", "sdh", path="/sys/devices/pci0000:00/0000:00:05.0/virtio3/host9/target9:0:0/9:0:0:0/block/sdh")
+            self.mounts(("/", "ext4", 0, 1, "8:112"))  # virtio-scsi
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+            self.blockdev("8:128", "sdi", path="/sys/devices/platform/somebus/host10/target10:0:0/10:0:0:0/block/sdi")
+            self.mounts(("/", "ext4", 0, 1, "8:128"))  # a SCSI disk on an interface it does not recognize
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.UNKNOWN)
+            self.blockdev("8:144", "sdj"); self.blockdev("8:160", "sdk"); self.blockdev("9:1", "md1", slaves=["sdj", "sdk"])
+            self.mounts(("/", "ext4", 0, 1, "9:1"))    # an MD array over two SATA disks
+            self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.OK)
+        finally:
+            shutil.rmtree(d)
+
     def test_iscsi_disk_warns(self):
         d = tempfile.mkdtemp(prefix="hcdata")
         try:
@@ -771,6 +856,14 @@ class TestDataDirectory(FakeHost):
         e = os.path.join(self.home, "plain", "upms"); os.makedirs(e)
         fs = hc.check_data_dir(self.h, e)
         self.assertTrue(any(f["level"] == hc.INFO and "not excluded" in f["detail"] for f in fs))
+
+    def test_outer_sync_folder_not_consulted(self):
+        # R28-05: a sync folder above the fixtures' base (the reviewer's own) is outside the search
+        self.assertTrue(os.path.realpath(self.home).startswith(self.base))
+        d = os.path.join(self.home, "plain", "upms"); os.makedirs(d)
+        self.mounts(("/", "ext4"))
+        fs = hc.check_data_dir(self.h, d)   # the mutant runner sets TMPDIR inside a folder named Dropbox
+        self.assertTrue(any(f["level"] == hc.INFO and "recognized" in f["summary"] for f in fs))
 
     def test_sync_marker_warns(self):
         d = os.path.join(self.home, "work", "upms"); os.makedirs(d)
@@ -1187,8 +1280,7 @@ class TestEntryPoint(FakeHost):
                             out.append((q, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, dig))
                 return sorted(out)
             before = tree()
-            env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
-            env["HOME"] = self.home
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.home, "LANG": "C.UTF-8"}  # R28-05: nothing inherited
             r = subprocess.run([sys.executable, os.path.join(d, "upms_hostcheck.py"), "--root", self.root, "--system", "Linux", "--json"], capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
             out = json.loads(r.stdout)
@@ -1205,7 +1297,7 @@ class TestCommandLine(FakeHost):
         self.swapfile_on()
         self.put("/proc/sys/kernel/yama/ptrace_scope", "1\n")
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"HOME": self.home}), redirect_stdout(buf):
+        with mock.patch.dict(os.environ, {"HOME": self.home}, clear=True), redirect_stdout(buf):  # R28-05
             rc = hc.main(["--root", self.root, "--system", "Linux"] + list(args))
         return rc, buf.getvalue()
 
