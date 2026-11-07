@@ -95,6 +95,28 @@ class FakeHost(unittest.TestCase):
     SWAPS = "Filename Type Size Used Priority\n"
 
 
+class TestHost(unittest.TestCase):
+    def test_home_uses_explicit_argument_or_host_environment(self):
+        with mock.patch.dict(os.environ, {"HOME": "/inherited-home"}, clear=True):
+            self.assertEqual(hc.Host(home="/explicit-home", env={"HOME": "/env-home"}).home, "/explicit-home")
+            self.assertEqual(hc.Host(env={"HOME": "/env-home"}).home, "/env-home")
+            self.assertEqual(hc.Host().home, "/inherited-home")
+            self.assertIsNone(hc.Host(env={}).home)
+        for value in ("", "relative/home", "~"):
+            with self.subTest(value=value):
+                self.assertIsNone(hc.Host(home=value, env={}).home)
+                self.assertIsNone(hc.Host(env={"HOME": value}).home)
+
+    def test_home_without_home_never_looks_up_accounts(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("pwd.getpwuid", side_effect=AssertionError("account lookup")) as account, \
+             mock.patch("os.path.expanduser", side_effect=AssertionError("home lookup")) as expand:
+            self.assertIsNone(hc.Host(home=None, env={}).home)
+            self.assertIsNone(hc.Host().home)
+        account.assert_not_called()
+        expand.assert_not_called()
+
+
 class TestMalformedAndDenied(FakeHost):
     """R19-03, R19-04: each source, valid otherwise, made malformed or denied on its own."""
 
@@ -1211,6 +1233,31 @@ class TestDisk(FakeHost):
 
 
 class TestClients(FakeHost):
+    def test_unknown_home_dependent_searches_unknown(self):
+        h = hc.Host(self.root, home=None, system="Linux", env={})
+        self.assertIsNone(h.home)
+        for check, fs in (("external-clients", hc.check_client_records(h, [])),
+                          ("external-backups", hc.check_external_backups(h))):
+            with self.subTest(check=check):
+                self.assertEqual(self.lv(fs, check), [hc.UNKNOWN])
+                self.assertIn("home directory is not known", fs[0]["summary"])
+                self.assertIn("HOME is not set", fs[0]["summary"])
+                self.assertIn("Run the check with HOME set", fs[0]["action"])
+
+    def test_unknown_home_keeps_independent_searches(self):
+        codex = os.path.join(self.home, "relocated")
+        extra = os.path.join(self.home, "extra")
+        os.makedirs(os.path.join(codex, "sessions")); os.makedirs(extra)
+        self.put("/etc/timeshift/timeshift.json", "{}")
+        h = hc.Host(self.root, home=None, system="Linux", env={"CODEX_HOME": codex})
+        fs = hc.check_client_records(h, [extra])
+        self.assertEqual(self.lv(fs, "external-clients"), [hc.UNKNOWN, hc.WARN, hc.WARN])
+        for path in (codex, extra):
+            self.assertTrue(any(f["level"] == hc.WARN and path in f["summary"] for f in fs))
+        fs = hc.check_external_backups(h)
+        self.assertEqual(self.lv(fs, "external-backups"), [hc.UNKNOWN, hc.INFO])
+        self.assertIn("Timeshift", fs[1]["summary"])
+
     def test_codex_records_warn(self):
         os.makedirs(os.path.join(self.home, ".codex", "sessions"))
         self.assertEqual(self.lv(hc.check_client_records(self.h, []), "external-clients"), [hc.WARN])
@@ -1566,6 +1613,20 @@ class TestMatrix(unittest.TestCase):
 
 
 class TestEntryPoint(FakeHost):
+    def test_entry_point_without_home_completes(self):
+        self.swapfile_on()
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}
+        r = subprocess.run([sys.executable, "-B", hc.__file__, "--root", self.root, "--system", "Linux", "--json", "--timeout", "1"],
+                           capture_output=True, text=True, env=env, timeout=5)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fs = json.loads(r.stdout)["findings"]
+        for check in ("external-clients", "external-backups"):
+            found = [f for f in fs if f["check"] == check]
+            self.assertEqual([f["level"] for f in found], [hc.UNKNOWN])
+            self.assertIn("home directory is not known", found[0]["summary"])
+            self.assertIn("HOME is not set", found[0]["summary"])
+            self.assertIn("Run the check with HOME set", found[0]["action"])
+
     def test_bytecode_suppressed_first(self):
         # R18-05: no bytecode cache is written for anything imported after this statement
         with open(hc.__file__) as f:

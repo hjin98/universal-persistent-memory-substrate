@@ -25,7 +25,7 @@ Usage:
 """
 import sys
 sys.dont_write_bytecode = True  # first: no bytecode cache is written for the modules imported below
-import argparse, hashlib, json, os, platform, re, select, signal, stat, threading, time
+import argparse, hashlib, json, os, re, select, signal, stat, threading, time
 
 WARN, UNKNOWN, INFO, OK = "WARN", "UNKNOWN", "INFO", "OK"
 SUPERVISOR = "host-check"  # notes about the check run itself, not about a host setting
@@ -48,9 +48,10 @@ class Host:
     def __init__(self, root="/", home=None, system=None, devnodes=None, env=None, top="/"):
         self.root = root
         self.top = top  # the ancestor search for sync folders stops here (tests: their temporary root)
-        self.home = home if home is not None else os.path.expanduser("~")
         self.env = env if env is not None else dict(os.environ)
-        self.system = system or platform.system()
+        home = home if home is not None else self.env.get("HOME")
+        self.home = home if home and os.path.isabs(home) else None
+        self.system = system or ("Linux" if sys.platform == "linux" else sys.platform)
         self.devnodes = devnodes  # tests only: {path under root: "major:minor"} in place of real device nodes
 
     def p(self, path):
@@ -641,7 +642,11 @@ def check_disk(h, data_dir):
 
 def check_client_records(h, extra):
     out = []
-    paths = [(os.path.join(h.home, rel), name) for rel, name in CLIENT_RECORDS]
+    paths = []
+    if h.home is None:
+        out.append(finding("external-clients", UNKNOWN, "The home directory is not known (HOME is not set to an absolute path); home-relative client records could not be checked", "", "Run the check with HOME set to your absolute home directory."))
+    else:
+        paths = [(os.path.join(h.home, rel), name) for rel, name in CLIENT_RECORDS]
     for var, subs, name in CLIENT_HOMES:
         if h.env.get(var):
             paths += [(os.path.join(h.env[var], sub), name) for sub in subs]
@@ -665,19 +670,24 @@ BACKUP_LIMIT = "This looks for Timeshift, Déjà Dup and restic configuration on
 
 def check_external_backups(h):
     hits, unread = [], []
-    for path, name, rooted in (("/etc/timeshift/timeshift.json", "Timeshift", True), (os.path.join(h.home, ".local/share/deja-dup"), "Déjà Dup", False), (os.path.join(h.home, ".config/restic"), "restic", False)):
+    out = []
+    paths = [("/etc/timeshift/timeshift.json", "Timeshift", True)]
+    if h.home is None:
+        out.append(finding("external-backups", UNKNOWN, "The home directory is not known (HOME is not set to an absolute path); home-relative backup configuration could not be checked", BACKUP_LIMIT, "Run the check with HOME set to your absolute home directory."))
+    else:
+        paths += [(os.path.join(h.home, ".local/share/deja-dup"), "Déjà Dup", False), (os.path.join(h.home, ".config/restic"), "restic", False)]
+    for path, name, rooted in paths:
         e = h.entry(path, rooted=rooted)
         if e in ("dir", "file"):
             hits.append(name)
         elif e == UNREADABLE:
             unread.append(path)
-    out = []
     if unread:
         out.append(finding("external-backups", UNKNOWN, "Some backup configuration locations could not be examined (%s)" % ", ".join(unread), BACKUP_LIMIT, "Check those locations' permissions, or confirm yourself which backups cover the data directory."))
     if hits:
         out.append(finding("external-backups", INFO, "Backup tools configured: %s" % ", ".join(hits),
                            "If they include the UPMS data directory, they keep copies of its ciphertext that UPMS's deletion does not reach. " + BACKUP_LIMIT, "Exclude the UPMS data directory from them."))
-    elif not unread:
+    elif not unread and h.home is not None:
         out.append(finding("external-backups", INFO, "No known backup tool's configuration was found", BACKUP_LIMIT, ""))
     return out
 
@@ -884,12 +894,14 @@ def failed_all(why):
 
 
 def provenance():
+    # Runs after the checks, outside their deadline, and reads only the checker's own source.
     try:
         with open(os.path.abspath(__file__), "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
     except OSError:
         digest = None
-    return {"checker_sha256": digest, "python": platform.python_version(), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    return {"checker_sha256": digest, "python": "%d.%d.%d" % sys.version_info[:3],
+            "time": "%04d-%02d-%02dT%02d:%02d:%02d+0000" % time.gmtime()[:6]}
 
 
 def main(argv=None):

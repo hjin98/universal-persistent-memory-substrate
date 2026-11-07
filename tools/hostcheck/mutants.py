@@ -14,18 +14,24 @@ the unit tests against it.
   (test, kind, exception, call path through the test module and subtest; failures sharing
   that fingerprint are not told apart) recurs when the failing tests are rerun alone against the
   mutant while the same test's body runs to its end when they are rerun alone against the
-  unchanged checker, the mutation being the only difference between the two; both reruns
-  must run exactly the failing tests, and both are recorded; a hang also counts as caught.
+  unchanged checker; both reruns must run exactly the failing tests, and both are
+  recorded; a hang also counts as caught. Every run starts from freshly created
+  directories for everything the runner gives the tests (the package, TMPDIR, CODEX_HOME
+  and CLAUDE_CONFIG_DIR), so state a test leaves there cannot carry into the next run; the
+  two reruns then differ only in the checker's bytes, provided the tests keep no state
+  elsewhere (outside those directories) and the host does not change between the runs. A
+  catch is differential evidence under that assumption, not proof of causation.
 - Anything else that fails is a harness failure, never a catch: a module that fails to
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on twenty-six packages whose answer is known
+- Before the mutants, the classifier is checked on twenty-seven packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
   failures, a recurring body fault whose unchanged-checker rerun fails in setup, a skipped
   comparison, and a one-time fixture failure, or a failing subtest, that a different failure
   of the same test and exception replaces in the rerun, also through one shared assertion
-  helper, which must be harness failures;
+  helper, and a fixture fault carried into a rerun by state left in an outer directory,
+  which must be harness failures;
   stalls in setup or in a body that also stalls unchanged, and failing subtests in setup,
   teardown, a cleanup or a cleanup the body runs itself, also harness failures; and a real mutant, a real mutant with a teardown failure, a failing
   subtest, a checker exception and a genuine hang, which must be caught); the run stops if
@@ -121,6 +127,11 @@ muts = [
  ('        if t == UNREADABLE or (enumerated and t == ABSENT):', '        if t == UNREADABLE:', 'a listed drop-in that cannot be opened skipped'),
  ('out.append(finding("data-directory", INFO, "%s is on a local %s file system on a device presented', 'out.append(finding("data-directory", OK, "%s is on a local %s file system on a device presented', 'a disk presented as local reported OK'),
  ('"Where its blocks are physically stored is not examined: in a virtual machine, a disk the system sees as local (virtio, Xen, or an emulated SATA or SCSI disk) can be backed by network storage."', '""', 'the unexamined physical backing not stated'),
+ ('        home = home if home is not None else self.env.get("HOME")', '        home = home if home is not None else os.path.expanduser("~")', 'an account lookup for the home directory'),
+ ('        self.home = home if home and os.path.isabs(home) else None', '        self.home = home or None', 'a relative HOME accepted'),
+ ('    if h.home is None:\n        out.append(finding("external-clients"', '    if False:\n        out.append(finding("external-clients"', 'an unknown home not reported by the client-record search'),
+ ('    if h.home is None:\n        out.append(finding("external-backups"', '    if False:\n        out.append(finding("external-backups"', 'an unknown home not reported by the backup search'),
+ ('    elif not unread and h.home is not None:', '    elif not unread:', 'no backup reported found without searching the home directory'),
 ]
 
 
@@ -135,7 +146,18 @@ for var, sub in (('CODEX_HOME', 'sessions'), ('CLAUDE_CONFIG_DIR', 'projects')):
     OUTER[var] = os.path.join(M, 'outer-' + var.lower())
     os.makedirs(os.path.join(OUTER[var], sub), exist_ok=True)
 OUTER['TMPDIR'] = os.path.join(M, 'Dropbox', 'iscsi', 'session1', 'rport-1', 'nvme-fabrics', 'ata1', 'usb1', 'virtio1', 'tmp')  # outer names must never supply sync or transport evidence
-os.makedirs(OUTER['TMPDIR'], exist_ok=True)
+OUTER_SUBDIRS = {'CODEX_HOME': 'sessions', 'CLAUDE_CONFIG_DIR': 'projects', 'TMPDIR': ''}
+
+
+def reset_outer():
+    """SC34-EV-01: recreate every directory the runner gives the tests, empty but for the
+    record folders, before each run, so no state a test leaves there reaches the next run."""
+    for var, sub in OUTER_SUBDIRS.items():
+        shutil.rmtree(OUTER[var], ignore_errors=True)
+        os.makedirs(os.path.join(OUTER[var], sub) if sub else OUTER[var])
+
+
+reset_outer()
 
 # Placed in each package: runs the suite, or the tests named on its command line, and
 # records for every failure its kind, the phase whose code raised it (setup, the test
@@ -248,6 +270,7 @@ def suite(code, assets=ASSETS, tests=None, only=(), env=None, limit=60):
     """Assemble a package with `code` as the checker (and `tests` in place of the test
     module, for the classifier checks) and run it, or only the test ids in `only`:
     (exit status or None when hung, the recorded outcome or None, the output)."""
+    reset_outer()
     w = os.path.join(M, 'w'); shutil.rmtree(w, ignore_errors=True); os.makedirs(w)
     for f in assets:
         shutil.copy(os.path.join(here, f), w)
@@ -296,9 +319,11 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     """'pass', 'caught', 'caught (hung)' or 'harness: <why>'. A failure is a catch only when
     the whole suite loaded and ran as many tests as the control, a test other than the
     matrix test failed or raised inside its own body (not in setup or teardown), and that
-    body failure is caused by the mutation: rerun alone it recurs against the mutant, and
-    the same test's body runs to its end against the unchanged checker, the mutation being
-    the only difference. Both reruns must run exactly the failing tests.
+    body failure is attributed to the mutation: rerun alone it recurs against the mutant,
+    and the same test's body runs to its end against the unchanged checker. Both reruns
+    must run exactly the failing tests, each from freshly reset directories (see
+    reset_outer), so they differ only in the checker's bytes unless a test keeps state
+    outside those directories or the host changes between runs (SC34-EV-01).
     The recurrence must have the same fingerprint (test, kind, exception, call path through
     the test module, and subtest); failures with one fingerprint, such as successive passes
     of a loop without subtests, are not told apart."""
@@ -405,6 +430,9 @@ tb0 = tests_src.index(body_a); tb1 = tests_src.index('\n    def ', tb0 + 1)
 helper_body = tests_src[tb0:tb1].replace('        self.assertEqual(', '        check_equal(').replace(body_a, body_a + '        def check_equal(actual, expected):\n            self.assertEqual(actual, expected)\n        if os.environ.get("UPMS_FAULT_ONCE"):\n            check_equal("fixture unavailable", "fixture ready")\n', 1)
 assert helper_body.count('check_equal(') >= 4
 helper_collision = tests_src[:tb0] + helper_body + tests_src[tb1:]
+# SC34-EV-01: a fixture fault that arms a marker in an outer directory and fires once more
+# from it, scored against a checker whose only change is a comment
+stateful_fixture = inject(body_a, '        marker = os.path.join(os.environ["CODEX_HOME"], "classifier-transient")\n        if os.environ.get("UPMS_FAULT_ONCE"):\n            with open(marker, "w") as stream:\n                stream.write("armed")\n            fault = True\n        else:\n            fault = os.path.exists(marker)\n            if fault:\n                os.unlink(marker)\n        if fault:\n            raise OSError("simulated fixture unavailable")\n')
 body_subtest = inject(body_a, '        with self.subTest(stage="body"):\n            self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n')
 setup_stall = tests_src.replace(setup_a, when + '            time.sleep(600)\n' + setup_a)        # stalls before the checker is called
 body_stall = inject(body_a, '        time.sleep(600)\n')                                             # stalls with any checker
@@ -438,6 +466,7 @@ checks = [
     ('a one-time fixture assertion that the mutant\'s own assertion of the same exception replaces in the rerun', mutant, ASSETS, fixture_assert_once, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
     ('a failing subtest that a different subtest of the same test replaces in the rerun', variant, ASSETS, subtest_swap, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
     ('a one-time fixture failure that the mutant\'s own failure through the same shared helper replaces in the rerun', mutant, ASSETS, helper_collision, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
+    ('a fixture fault carried into the first rerun by state left in an outer directory, against a comment-only change', src + '\n# a harmless comment\n', ASSETS, stateful_fixture, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
     ('the same failing subtest inside the body', variant, ASSETS, body_subtest, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
 ]
