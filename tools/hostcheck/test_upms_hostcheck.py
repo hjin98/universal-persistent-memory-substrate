@@ -508,120 +508,225 @@ class TestCrashAndMemory(FakeHost):
     def coredump(self):
         self.put("/proc/sys/kernel/core_pattern", "|/usr/lib/systemd/systemd-coredump %P %u\n")
         self.put("/sys/kernel/kexec_crash_loaded", "0\n")
-        return lambda: self.lv(hc.check_core_dumps(self.h), "crash-dumps")
 
-    def test_systemd_coredump(self):
-        lv = self.coredump()
+    def assert_coredump_unknown(self):
+        fs = hc.check_core_dumps(self.h)
+        self.assertEqual(self.lv(fs, "crash-dumps"), [hc.UNKNOWN, hc.OK])
+        self.assertIn("appear to turn off", fs[0]["summary"])
+        self.assertIn("D-146", fs[0]["detail"])
+        self.assertIn("D-147", fs[0]["detail"])
+        self.assertIn("does not reconstruct", fs[0]["detail"])
+        self.assertIn("systemd-analyze cat-config systemd/coredump.conf", fs[0]["action"])
+        self.assertIn("[Coredump]", fs[0]["action"])
+        self.assertIn("Storage=none", fs[0]["action"])
+        self.assertIn("ProcessSizeMax=0", fs[0]["action"])
+
+    def assert_coredump_warns(self):
         fs = hc.check_core_dumps(self.h)
         self.assertEqual(self.lv(fs, "crash-dumps"), [hc.WARN, hc.OK])
-        self.assertIn("/var/lib/systemd/coredump", fs[0]["summary"]); self.assertIn("ProcessSizeMax=0", fs[0]["action"])
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\n")
-        self.put("/etc/systemd/coredump.conf.d/50-none.conf", "[Coredump]\nStorage=none\nProcessSizeMax=0\n")  # the drop-in wins
-        self.assertEqual(lv(), [hc.INFO, hc.OK])
-        self.denied("/etc/systemd/coredump.conf.d")
-        if os.geteuid() != 0:
-            self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
-        os.chmod(os.path.join(self.root, "etc/systemd/coredump.conf.d"), 0o700)
+        self.assertIn("/var/lib/systemd/coredump", fs[0]["summary"])
+        self.assertIn("false alarm", fs[0]["detail"])
+        self.assertIn("D-147", fs[0]["detail"])
+        self.assertIn("systemd-analyze cat-config systemd/coredump.conf", fs[0]["detail"])
+        self.assertIn("Storage=none", fs[0]["action"])
+        self.assertIn("ProcessSizeMax=0", fs[0]["action"])
+        self.assertIn("D-146", fs[0]["action"])
+        self.assertIn("systemd-analyze cat-config systemd/coredump.conf", fs[0]["action"])
+
+    def test_systemd_coredump_no_configuration_warns(self):
+        self.coredump()
+        self.assert_coredump_warns()
+
+    def test_coredump_stock_commented_file_warns(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "# This file is part of systemd.\n# SPDX-License-Identifier: LGPL-2.1-or-later\n# Entries show the compile time defaults.\n[Coredump]\n#Storage=external\n#Compress=yes\n#ProcessSizeMax=2G\n")
+        self.assert_coredump_warns()
 
     def test_storage_none_alone_still_warns(self):
-        # D-146: Storage=none alone still writes each dump to disk while it is processed
-        lv = self.coredump()
+        self.coredump()
         self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\n")
-        self.assertEqual(lv(), [hc.WARN, hc.OK])
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage = none\nProcessSizeMax = 0B\n")
-        self.assertEqual(lv(), [hc.INFO, hc.OK])
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=2G\n")
-        self.assertEqual(lv(), [hc.WARN, hc.OK])
+        self.assert_coredump_warns()
 
-    def test_coredump_exact_sections_and_logical_lines(self):
-        # Exact sections still apply; D-147 rejects every continued form instead of interpreting it.
-        # Keep the existing test name because TEST_MATRIX.md cites it.
-        lv = self.coredump()
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\nProcessSizeMax=1G\n[ Coredump ]\nStorage=none\nProcessSizeMax=0\n")
-        self.assertEqual(lv(), [hc.WARN, hc.OK])
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=1G\nX-Note=continued \\\nProcessSizeMax=0\n")
-        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=\\\nnone\nProcessSizeMax=0\n")   # a value continued onto the next line
-        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=1G \\\n# a comment inside a continued line\n0\n")
-        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])   # a form it does not interpret
-
-    def test_coredump_backslash_forms_unknown(self):
+    def test_process_size_zero_alone_still_warns(self):
         self.coredump()
-        plain = "[Coredump]\nStorage=none\nProcessSizeMax=0\n"
-        forms = ("# operational note " + "\\" + "\nProcessSizeMax=1G\n",
-                 "X-Note=" + "\\" * 2 + "\nProcessSizeMax=1G\n",
-                 "; comment " + "\\" + "  \t\n",
-                 "[Other]\nX-Note=continued " + "\\" + "\nvalue\n",
-                 "X-Note=dangling " + "\\")
-        for path in ("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d/50-local.conf"):
-            for form in forms:
-                with self.subTest(path=path, form=form):
-                    self.put("/etc/systemd/coredump.conf", plain)
-                    self.put(path, plain + form)
-                    fs = hc.check_core_dumps(self.h)
-                    self.assertEqual(self.lv(fs, "crash-dumps"), [hc.UNKNOWN, hc.OK])
-                    self.assertIn("not in the plain form this check reads exactly", fs[0]["detail"])
-                    self.assertIn("Storage=", fs[0]["action"])
-                    self.assertIn("ProcessSizeMax=", fs[0]["action"])
+        self.put("/etc/systemd/coredump.conf", "[Coredump]\nProcessSizeMax=0\n")
+        self.assert_coredump_warns()
 
-    def test_coredump_malformed_header_main_unknown(self):
-        lv = self.coredump()
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\nProcessSizeMax=1G\n[Broken\nStorage=none\nProcessSizeMax=0\n")
-        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
-
-    def test_coredump_malformed_header_dropin_unknown(self):
-        lv = self.coredump()
+    def test_coredump_both_settings_main_unknown(self):
+        self.coredump()
         self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=0\n")
-        self.put("/etc/systemd/coredump.conf.d/50-local.conf", "[Coredump]\nStorage=external\nProcessSizeMax=1G\n[Broken\nStorage=none\nProcessSizeMax=0\n")
-        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
+        self.assert_coredump_unknown()
 
-    def test_coredump_non_assignment_lines_unknown(self):
-        lv = self.coredump()
-        for line in ("Storage none", "]x", "1Key=value", "Bad.Key=value"):
-            with self.subTest(line=line):
-                self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=0\n" + line + "\n")
-                self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
-
-    def test_coredump_valid_plain_info(self):
-        lv = self.coredump()
-        self.put("/etc/systemd/coredump.conf", "  # comment\n; comment\n\n[Other]\nX_Note-1 = value\n[Coredump]\nStorage\t=\tnone\nProcessSizeMax=0\n")
-        self.assertEqual(lv(), [hc.INFO, hc.OK])
-
-    def test_coredump_input_alphabet_unknown(self):
+    def coredump_dropin(self, directory, name="50-local.conf"):
         self.coredump()
-        plain = b"[Coredump]\nStorage=none\nProcessSizeMax=0\n"
-        forms = (
-            b"[Coredump]\nStorage=none\nProcessSizeMax=0\n# note\x00Storage=external\x00ProcessSizeMax=1G\n",
-            b"[Coredump]\nStorage=external\nProcessSizeMax=1G\n# note\x0bStorage=none\x0bProcessSizeMax=0\n",
-            plain.replace(b"\n", b"\r\n"),
-            plain + b"# invalid UTF-8: \xff\n",
-        ) + tuple(plain + ("# note" + c + "\n").encode("utf-8")
-                  for c in ("\x0c", "\r", "\x1c", "\x1d", "\x1e", "\x1f", "\x7f", "\x85", "\u2028", "\ufffd", "\u00e9"))
-        for path in ("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d/50-local.conf",
-                     "/usr/lib/systemd/coredump.conf"):
-            for form in forms:
-                with self.subTest(path=path, form=form):
-                    full = self.put(path)
-                    try:
-                        with open(full, "wb") as f:
-                            f.write(form)
-                        fs = hc.check_core_dumps(self.h)
-                        self.assertEqual(self.lv(fs, "crash-dumps"), [hc.UNKNOWN, hc.OK])
-                        self.assertIn("not in the plain form this check reads exactly", fs[0]["detail"])
-                    finally:
-                        os.remove(full)
+        self.put(directory + "/coredump.conf.d/" + name, "[Coredump]\nStorage=none\nProcessSizeMax=0\n")
+        self.assert_coredump_unknown()
+
+    def test_coredump_etc_dropin_unknown(self):
+        self.coredump_dropin("/etc/systemd")
+
+    def test_coredump_run_dropin_unknown(self):
+        self.coredump_dropin("/run/systemd")
+
+    def test_coredump_local_lib_dropin_unknown(self):
+        self.coredump_dropin("/usr/local/lib/systemd")
+
+    def test_coredump_usr_lib_dropin_unknown(self):
+        self.coredump_dropin("/usr/lib/systemd")
+
+    def test_coredump_hidden_dropin_unknown(self):
+        # R32-01: hidden sources can never justify a non-retention conclusion.
+        self.coredump_dropin("/etc/systemd", ".disabled.conf")
+
+    def test_coredump_non_conf_entry_unknown(self):
+        self.coredump_dropin("/etc/systemd", "settings.backup")
+
+    def test_coredump_other_section_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "[Other]\nStorage=none\nProcessSizeMax=0\n")
+        self.assert_coredump_unknown()
+
+    def test_coredump_commented_settings_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "#Storage=none\n;ProcessSizeMax=0\n")
+        self.assert_coredump_unknown()
+
+    def test_coredump_mixed_case_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "STORAGE = None\npRoCeSsSiZeMaX = 0\n")
+        self.assert_coredump_unknown()
+
+    def test_coredump_settings_split_across_files_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "Storage=none\n")
+        self.put("/usr/lib/systemd/coredump.conf.d/50-local.conf", "ProcessSizeMax=0\n")
+        self.assert_coredump_unknown()
+
+    def test_coredump_continued_settings_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "Storage=\\\nnone\nProcessSizeMax=\\\n0\n")
+        self.assert_coredump_unknown()
+
+    def test_coredump_continued_keys_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "Stor\\\nage=none\nProcessSize\\\nMax=0\n")
+        self.assert_coredump_unknown()
+
+    def test_coredump_substrings_without_syntax_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "nonetheless storage?!\n10 processsizemax?!\n")
+        self.assert_coredump_unknown()
+
+    def test_coredump_substrings_must_share_lines(self):
+        self.coredump()
+        for conf in ("storage\nnone\nProcessSizeMax=0\n", "Storage=none\nprocesssizemax\n0\n"):
+            with self.subTest(conf=conf):
+                self.put("/etc/systemd/coredump.conf", conf)
+                self.assert_coredump_warns()
+
+    def test_coredump_sources_do_not_mask_each_other(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf", "Storage=external\nProcessSizeMax=1G\n")
+        self.put("/usr/lib/systemd/coredump.conf.d/50-local.conf", "Storage=none\nProcessSizeMax=0\n")
+        self.put("/etc/systemd/coredump.conf.d/50-local.conf", "Storage=external\nProcessSizeMax=1G\n")
+        self.assert_coredump_unknown()
+
+    def coredump_review_counterexample(self, content):
+        self.coredump()
+        for path in ("/etc/systemd/coredump.conf", "/etc/systemd/coredump.conf.d/50-local.conf"):
+            with self.subTest(path=path):
+                full = self.put(path)
+                try:
+                    with open(full, "wb") as f:
+                        f.write(content)
+                    self.assert_coredump_unknown()
+                finally:
+                    os.remove(full)
+
+    def test_coredump_review_nul_never_info(self):
+        self.coredump_review_counterexample(b"[Coredump]\nStorage=none\nProcessSizeMax=0\n# note\x00Storage=external\x00ProcessSizeMax=1G\n")
+
+    def test_coredump_review_vertical_tab_never_info(self):
+        self.coredump_review_counterexample(b"[Coredump]\nStorage=external\nProcessSizeMax=1G\n# note\x0bStorage=none\x0bProcessSizeMax=0\n")
+
+    def test_coredump_review_rejected_header_never_info(self):
+        self.coredump_review_counterexample(b'[Coredump]\nStorage=external\nProcessSizeMax=1G\n[Other"Section]\n[Coredump]\nStorage=none\nProcessSizeMax=0\n')
+
+    def test_coredump_review_long_comment_never_info(self):
+        self.coredump_review_counterexample(b"#" + b"x" * 1048577 + b"\n[Coredump]\nStorage=none\nProcessSizeMax=0\n")
+
+    def test_coredump_review_lower_main_never_info(self):
+        self.coredump()
+        for directory in ("/run/systemd", "/usr/local/lib/systemd", "/usr/lib/systemd"):
+            with self.subTest(directory=directory):
+                full = self.put(directory + "/coredump.conf", "[Coredump]\nStorage=none\nProcessSizeMax=0\n")
+                try:
+                    self.assert_coredump_unknown()
+                    self.put("/etc/systemd/coredump.conf", "[Coredump]\nStorage=external\nProcessSizeMax=1G\n")
+                    self.assert_coredump_unknown()
+                finally:
+                    os.remove(full)
+
+    def assert_coredump_unreadable(self):
+        fs = hc.check_core_dumps(self.h)
+        self.assertEqual(self.lv(fs, "crash-dumps"), [hc.UNKNOWN, hc.OK])
+        self.assertIn("configuration source could not be read", fs[0]["detail"])
+        self.assertIn("D-147", fs[0]["detail"])
+        self.assertIn("systemd-analyze cat-config systemd/coredump.conf", fs[0]["action"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read permission-denied fixtures")
+    def test_coredump_unreadable_main_unknown(self):
+        self.coredump()
+        for directory in ("/etc/systemd", "/run/systemd", "/usr/local/lib/systemd", "/usr/lib/systemd"):
+            with self.subTest(directory=directory):
+                self.put("/etc/systemd/coredump.conf", "Storage=external\nProcessSizeMax=1G\n")
+                full = self.put(directory + "/coredump.conf")
+                try:
+                    self.denied(directory + "/coredump.conf")
+                    self.assert_coredump_unreadable()
+                finally:
+                    os.chmod(full, 0o600)
+                    os.remove(full)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read permission-denied fixtures")
+    def test_coredump_unreadable_directory_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf.d/50-local.conf")
+        self.denied("/etc/systemd/coredump.conf.d")
+        self.assert_coredump_unreadable()
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read permission-denied fixtures")
+    def test_coredump_unreadable_dropin_unknown(self):
+        self.coredump()
+        self.put("/usr/lib/systemd/coredump.conf.d/50-local.conf")
+        self.denied("/usr/lib/systemd/coredump.conf.d/50-local.conf")
+        self.assert_coredump_unreadable()
+
+    def test_coredump_directory_entry_unknown(self):
+        self.coredump()
+        os.makedirs(self.h.p("/etc/systemd/coredump.conf.d/.directory"))
+        self.assert_coredump_unreadable()
+
+    def test_coredump_main_is_directory_unknown(self):
+        self.coredump()
+        os.makedirs(self.h.p("/etc/systemd/coredump.conf"))
+        self.assert_coredump_unreadable()
+
+    def test_coredump_dropin_directory_is_file_unknown(self):
+        self.coredump()
+        self.put("/etc/systemd/coredump.conf.d")
+        self.assert_coredump_unreadable()
 
     def test_systemd_coredump_exact_handler_paths(self):
         self.coredump()
-        self.put("/etc/systemd/coredump.conf", "[Coredump]\n# plain comment\n; another comment\n\nStorage=none\nProcessSizeMax=0\n")
-        for handler, level in (("/usr/lib/systemd/systemd-coredump", hc.INFO),
-                               ("/lib/systemd/systemd-coredump", hc.INFO),
-                               ("/usr/local/bin/systemd-coredump-with-copy", hc.WARN),
-                               ("/usr/local/bin/systemd-coredump", hc.WARN)):
-            with self.subTest(handler=handler):
-                self.put("/proc/sys/kernel/core_pattern", "|%s %%P %%u\n" % handler)
-                self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [level, hc.OK])
+        for conf, expected in (("", hc.WARN), ("Storage=none\nProcessSizeMax=0\n", hc.UNKNOWN)):
+            self.put("/etc/systemd/coredump.conf", conf)
+            for handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump",
+                            "/usr/local/bin/systemd-coredump-with-copy", "/usr/local/bin/systemd-coredump"):
+                with self.subTest(handler=handler, conf=conf):
+                    self.put("/proc/sys/kernel/core_pattern", "|%s %%P %%u\n" % handler)
+                    level = expected if handler.startswith(("/usr/lib/systemd/", "/lib/systemd/")) else hc.WARN
+                    self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [level, hc.OK])
 
     def test_discarding_handler_exact_paths(self):
         self.put("/sys/kernel/kexec_crash_loaded", "0\n")
@@ -633,42 +738,6 @@ class TestCrashAndMemory(FakeHost):
             with self.subTest(handler=handler):
                 self.put("/proc/sys/kernel/core_pattern", "|%s\n" % handler)
                 self.assertEqual(self.lv(hc.check_core_dumps(self.h), "crash-dumps"), [level, hc.OK])
-
-    def test_coredump_hierarchy_and_sections(self):
-        # R27-01: precedence across directories, masking by name, and sections
-        lv = self.coredump(); none = "[Coredump]\nStorage=none\nProcessSizeMax=0\n"
-        self.put("/etc/systemd/coredump.conf", none)
-        self.put("/usr/lib/systemd/coredump.conf.d/60-vendor.conf", "[Coredump]\nStorage=external\n")
-        self.assertEqual(lv(), [hc.WARN, hc.OK])                    # a vendor drop-in after the main file keeps dumps
-        self.put("/etc/systemd/coredump.conf.d/60-vendor.conf", "")  # the same name in /etc masks it
-        self.assertEqual(lv(), [hc.INFO, hc.OK])
-        self.put("/run/systemd/coredump.conf.d/70-later.conf", "[Coredump]\nProcessSizeMax=1G\n")
-        self.assertEqual(lv(), [hc.WARN, hc.OK])                    # a later name wins whatever its directory
-        os.remove(os.path.join(self.root, "run/systemd/coredump.conf.d/70-later.conf"))
-        self.put("/etc/systemd/coredump.conf", "[Journal]\nStorage=none\nProcessSizeMax=0\n# Storage=none\n")
-        self.assertEqual(lv(), [hc.WARN, hc.OK])                    # outside [Coredump], or commented, it configures nothing
-        os.remove(os.path.join(self.root, "etc/systemd/coredump.conf"))
-        self.put("/usr/lib/systemd/coredump.conf", none)            # the main file from a lower directory when /etc has none
-        self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])
-        self.assertIn("depends on which main configuration file this systemd version reads", hc.check_core_dumps(self.h)[0]["detail"])
-        self.put("/etc/systemd/coredump.conf", none)
-        self.assertEqual(lv(), [hc.INFO, hc.OK])                    # make unreadability below discriminate from a known reading
-        self.put("/usr/lib/systemd/coredump.conf.d/10-x.conf", "[Coredump]\n"); self.denied("/usr/lib/systemd/coredump.conf.d/10-x.conf")
-        if os.geteuid() != 0:
-            self.assertEqual(lv(), [hc.UNKNOWN, hc.OK])             # an applicable source that cannot be read
-        os.chmod(os.path.join(self.root, "usr/lib/systemd/coredump.conf.d/10-x.conf"), 0o600)
-
-    def test_coredump_main_readings_agree(self):
-        lv = self.coredump()
-        none = "[Coredump]\nStorage=none\nProcessSizeMax=0\n"
-        self.put("/usr/lib/systemd/coredump.conf", none)
-        dropin = self.put("/etc/systemd/coredump.conf.d/50-local.conf", none)
-        self.assertEqual(lv(), [hc.INFO, hc.OK])                    # the drop-in alone disables both readings
-        os.remove(dropin)
-        self.put("/usr/lib/systemd/coredump.conf", "[Coredump]\nStorage=external\n")
-        self.assertEqual(lv(), [hc.WARN, hc.OK])                    # both readings keep dumps
-        self.put("/etc/systemd/coredump.conf", none)
-        self.assertEqual(lv(), [hc.INFO, hc.OK])                    # /etc owns the main file under either reading
 
     def test_core_file_pattern_warns(self):
         self.put("/proc/sys/kernel/core_pattern", "core\n"); self.put("/sys/kernel/kexec_crash_loaded", "0\n")

@@ -6,11 +6,12 @@ the unit tests against it.
 - The unchanged checker must first pass through the same assembly and invocation (the
   control).
 - A small runner placed in each package records, for every failure, its kind, the phase
-  whose code raised it (setup, body or teardown, tagged on the exception where it was
-  raised), its exception and where.
+  whose code raised it (setup, body, teardown or cleanup, tagged on the exception where it
+  was raised; a subtest takes the phase its test was in when it was opened), its exception,
+  the line of the test module that raised it, its subtest, and where.
 - A mutant is caught only when the whole suite loaded and ran as many tests as the
   control, a behavioral test failed or raised inside its own body, and that same failure
-  (test, kind, exception) recurs when the failing tests are rerun alone against the
+  (test, kind, exception, line of the test module and subtest) recurs when the failing tests are rerun alone against the
   mutant while the same test's body runs to its end when they are rerun alone against the
   unchanged checker, the mutation being the only difference between the two; both reruns
   must run exactly the failing tests, and both are recorded; a hang also counts as caught.
@@ -18,11 +19,13 @@ the unit tests against it.
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on twenty-one packages whose answer is known
+- Before the mutants, the classifier is checked on twenty-five packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
-  failures, and a recurring body fault whose unchanged-checker rerun fails in setup, which
-  must be harness failures; stalls in setup or in a body that also stalls unchanged, and
-  failing subtests in setup, teardown or a cleanup, also harness failures; and a real mutant, a real mutant with a teardown failure, a failing
+  failures, a recurring body fault whose unchanged-checker rerun fails in setup, a skipped
+  comparison, and a one-time fixture failure, or a failing subtest, that a different failure
+  of the same test and exception replaces in the rerun, which must be harness failures;
+  stalls in setup or in a body that also stalls unchanged, and failing subtests in setup,
+  teardown, a cleanup or a cleanup the body runs itself, also harness failures; and a real mutant, a real mutant with a teardown failure, a failing
   subtest, a checker exception and a genuine hang, which must be caught); the run stops if
   any is misclassified.
 
@@ -70,10 +73,6 @@ muts = [
  ('        if " - " not in l:   # every row must parse: a dropped row could hide the mount that matters\n            return "the mount table is not in the expected form"', '        if " - " not in l:\n            continue', 'malformed mount row skipped'),
  ('    pw, gr = read_table(h, "/etc/passwd", 7, (2, 3)), read_table(h, "/etc/group", 4, (2,))', '    pw, gr = read_table(h, "/etc/passwd", 7, ()), read_table(h, "/etc/group", 4, ())', 'account identifiers not validated'),
  ('            if key and devname_of(h, key) is None:', '            if False:', 'unestablished device name ignored'),
- ('        verdicts = ["no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes" for conf in configs]', '        verdicts = ["no" if conf.get("Storage") == "none" else "yes" for conf in configs]', 'Storage=none alone taken as not kept'),
- ('        verdicts = ["no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes" for conf in configs]', '        verdicts = ["yes" for conf in configs]', 'systemd-coredump configuration ignored'),
- ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS[:1]:   # lowest first', 'vendor and runtime drop-ins ignored'),
- ('    for d in reversed(COREDUMP_DIRS):   # lowest first', '    for d in COREDUMP_DIRS:   # lowest first', 'a lower drop-in masks a higher one'),
  ('    if any(m in relative for m in ("/session", "iscsi", "nvme-fabrics", "/rport-")):', '    if any(m in relative for m in ("/session", "iscsi")):', 'NVMe-oF and Fibre Channel paths treated as local'),
  ('    if part == "file":   # a partition: judged by the disk that holds it', '    if False:   # a partition: judged by the disk that holds it', 'partitions not followed to their disk'),
  ('        return network_block(h, m[2], seen) if m[1] in LOCAL_FS else UNKNOWN', '        return "local"', 'loop backing storage not examined'),
@@ -87,8 +86,6 @@ muts = [
  ('right.split(" ")   # the source may be empty', 'right.split()   # the source may be empty', 'empty mount source rejected'),
  ('            paths += [(os.path.join(h.env[var], sub), name) for sub in subs]', '            pass', 'relocated record roots ignored'),
  ('                  (".gemini/antigravity-cli/brain", "Antigravity")]', '                  ]', 'Antigravity transcripts not searched'),
- ('                section = l[1:-1]   # compared exactly', '                section = l[1:-1].strip()   # compared exactly', 'section names normalized'),
- ('        if any(raw.rstrip().endswith("\\\\") for raw in t.splitlines()):\n            return None', '', 'plain-form backslash check removed'),
  ('    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '    if "systemd-coredump" in handler:', 'systemd-coredump identity matched by substring'),
  ('    if handler in ("/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"):', '    if os.path.basename(handler) in ("false", "true", "cat"):', 'discarding handlers matched by basename'),
  ('    relative = unroot(h, real)', '    relative = real', 'transport markers tested on absolute path'),
@@ -106,12 +103,18 @@ muts = [
  ('NULL_CIPHER_LIMIT = (', 'NULL_CIPHER_LIMIT = "" if True else (', 'null-cipher statement emptied'),
  (' + (" " + NULL_CIPHER_LIMIT if any(NULL_CIPHER_LIMIT in f["detail"] for f in swap_findings) else "")', '', 'hibernation drops the null-cipher statement'),
  ('            if f["detail"]:\n                print', '            if f["detail"] and f["level"] != OK:\n                print', 'text report hides OK details'),
- ('            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\\s*=.*", l) is None:\n                return None\n', '', 'malformed plain lines accepted'),
- ('        if any(c not in "\\t\\n" and not " " <= c <= "~" for c in t):\n            return None\n', '', 'characters not checked before the text is split into lines'),
- ('            with open(self.p(path), "r", encoding="utf-8", errors="replace", newline="") as f:', '            with open(self.p(path), "r", encoding="utf-8", errors="replace") as f:', 'line endings translated before the characters are checked'),
- ('        if verdicts[0] != verdicts[1]:\n            return UNKNOWN\n', '', 'a verdict that depends on the systemd version taken from /etc alone'),
- ('    etc_conf = parse_coredump_config(etc_main, texts)', '    etc_conf = parse_coredump_config(main, texts)', 'the /etc-only reading takes a lower main file'),
- ('        if verdicts[0] != verdicts[1]:\n            return UNKNOWN\n        return verdicts[0]', '        return verdicts[1]', 'a lower main file relied on whatever the systemd version'),
+ ('        for n in (names if names != ABSENT else []):\n            paths.append(d + "/coredump.conf.d/" + n)', '        for n in (names if names != ABSENT else []):\n            if n.endswith(".conf") and not n.startswith("."):\n                paths.append(d + "/coredump.conf.d/" + n)', 'hidden or non-.conf drop-ins not read'),
+ ('            paths.append(d + "/coredump.conf.d/" + n)', '            pass', 'drop-ins not read'),
+ ('    for d in COREDUMP_DIRS:\n        paths.append', '    for d in COREDUMP_DIRS[:1]:\n        paths.append', 'only /etc configuration read'),
+ ('        if names == UNREADABLE:\n            return None', '        if names == UNREADABLE:\n            continue', 'an unreadable drop-in directory ignored'),
+ ('        t = h.read(path)\n        if t == UNREADABLE:\n            return None', '        t = h.read(path)\n        if t == UNREADABLE:\n            continue', 'an unreadable configuration file ignored'),
+ ('t.replace("\\\\\\n", "").lower().splitlines()', 't.lower().splitlines()', 'continued lines not joined'),
+ ('t.replace("\\\\\\n", "").lower().splitlines()', 't.replace("\\\\\\n", "").splitlines()', 'case not ignored'),
+ ('        if storage_none and process_zero:\n            return UNKNOWN', '        if storage_none:\n            return UNKNOWN', 'Storage=none alone taken as possibly disabling'),
+ ('        if storage_none and process_zero:\n            return UNKNOWN', '        if storage_none and process_zero:\n            return "no"', 'systemd-coredump reported as keeping nothing'),
+ ('        storage_none = any("storage" in line and "none" in line for line in lines)', '        storage_none = "storage" in "".join(lines) and "none" in "".join(lines)', 'storage and none on different lines taken as disabling'),
+ ('            elif kept in (UNKNOWN, UNREADABLE):', '            elif kept == UNKNOWN:', 'an unreadable systemd-coredump source reported as keeping dumps'),
+ ('                if handler in where:\n                    pending +=', '                if False:\n                    pending +=', 'the false-alarm note dropped from the systemd-coredump warning'),
 ]
 
 
@@ -196,8 +199,12 @@ out = []
 class Result(unittest.TextTestResult):
     def startTest(self, test):
         ran_ids.append(test.id()); super().startTest(test)
-    def _rec(self, test, kind, err):
+    def _rec(self, test, kind, err, sub=''):
+        # SC32-EV-01: identify the failure by where the test module raised it and by its
+        # subtest, so a different failure of the same test and exception is not the same one
+        frames = [f for f in traceback.extract_tb(err[2]) if f.filename.endswith('test_upms_hostcheck.py')]
         out.append({'test': getattr(test, '_testMethodName', str(test)), 'id': test.id(),
+                    'line': frames[-1].lineno if frames else None, 'sub': sub,
                     'class': type(test).__module__ + '.' + type(test).__name__, 'kind': kind,
                     'phase': getattr(err[1], '_upms_phase', 'unknown'), 'exception': err[0].__name__,
                     'where': ''.join(traceback.format_exception(*err)[-2:]).strip()[-300:]})
@@ -217,7 +224,7 @@ class Result(unittest.TextTestResult):
                 err[1]._upms_phase = getattr(subtest, '_upms_phase', 'unknown')
             except Exception:
                 pass
-            self._rec(test, 'FAIL' if issubclass(err[0], test.failureException) else 'ERROR', err)
+            self._rec(test, 'FAIL' if issubclass(err[0], test.failureException) else 'ERROR', err, subtest._subDescription())
         super().addSubTest(test, subtest, err)
 names = sys.argv[1:] or ['test_upms_hostcheck']
 suite = unittest.defaultTestLoader.loadTestsFromNames(names)
@@ -269,8 +276,11 @@ def suite(code, assets=ASSETS, tests=None, only=(), env=None, limit=60):
 
 
 def body_failures(rec):
-    """Each body failure of a behavioral test, as (test id, kind, exception)."""
-    return {(f['id'], f['kind'], f['exception']) for f in rec['failures'] if f['phase'] == 'body' and f['test'] != MATRIX_TEST}
+    """Each body failure of a behavioral test, as (test id, kind, exception, line in the test
+    module where it was raised, subtest). A failure with no line in the test module cannot
+    be identified, so it is never taken to recur (SC32-EV-01)."""
+    return {(f['id'], f['kind'], f['exception'], f['line'], f['sub']) for f in rec['failures']
+            if f['phase'] == 'body' and f['test'] != MATRIX_TEST and f['line'] is not None}
 
 
 def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
@@ -280,8 +290,9 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     body failure is caused by the mutation: rerun alone it recurs against the mutant, and
     the same test's body runs to its end against the unchanged checker, the mutation being
     the only difference. Both reruns must run exactly the failing tests.
-    The recurrence must be the same failure (same test, kind and exception), so the
-    recorded failure itself is attested, not some other failure of the same test."""
+    The recurrence must be the same failure (same test, kind, exception, line of the test
+    module that raised it, and subtest), so the recorded failure itself is attested, not
+    some other failure of the same test."""
     if rc is None:
         # SC28-EV-01: a hang is a catch only when it is attributed: the run stopped inside a
         # behavioral test's body, that test alone hangs again in its body against the mutant,
@@ -309,7 +320,7 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     if not fs:
         return 'harness: the run failed without a recorded test failure'
     body = sorted(body_failures(rec))
-    ids = sorted({t for t, _, _ in body})
+    ids = sorted({b[0] for b in body})
     if not body:
         return 'harness: no failure inside a behavioral test body (%s)' % ', '.join(sorted(set('%s in %s' % (f['test'], f['phase']) for f in fs)))
     rc2, again, _ = suite(code, assets, tests, ids)
@@ -323,8 +334,8 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     # the negative comparison counts only where the unchanged checker's body ran to its end
     caused = [b for b in body if b in body_failures(again) and b[0] in again['started'] and b[0] in base['completed']]
     if not caused:
-        return 'harness: no body failure recurs, with the same kind and exception, against the mutant while the same test body completes against the unchanged checker'
-    return 'caught by %s' % ', '.join(sorted({t.split('.')[-1] for t, _, _ in caused}))
+        return 'harness: no body failure recurs, with the same kind, exception, line and subtest, against the mutant while the same test body completes against the unchanged checker'
+    return 'caught by %s' % ', '.join(sorted({b[0].split('.')[-1] for b in caused}))
 
 
 RERUNS = []  # the reruns behind the latest classification, kept for the record
@@ -376,6 +387,10 @@ cleanup_subtest = tests_src.replace(setup_a, when + '            def _upms_check
 early_cleanup_subtest = inject(body_a, '        def _upms_check():\n            with self.subTest(stage="cleanup"):\n                self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n        self.addCleanup(_upms_check)\n        self.doCleanups()\n')
 # R31-03: against the unchanged checker the comparison subtest is skipped and the body returns
 skipped_comparison = inject(body_a, '        with self.subTest(stage="comparison"):\n            if not hasattr(hc, "UPMS_VARIANT"):\n                self.skipTest("comparison was not exercised")\n            self.fail("fixture fault")\n')
+# SC32-EV-01: an assertion fixture fault once, then the mutant's own assertion (same exception) in the rerun
+fixture_assert_once = inject(body_a, '        if os.environ.get("UPMS_FAULT_ONCE"):\n            self.fail("simulated fixture assertion failed before checker")\n')
+# SC32-EV-01: one subtest fails in the first run, a different subtest at the same line in the rerun
+subtest_swap = inject(body_a, '        for stage in ("fixture", "check"):\n            with self.subTest(stage=stage):\n                self.assertFalse(hasattr(hc, "UPMS_VARIANT") and stage == ("fixture" if os.environ.get("UPMS_FAULT_ONCE") else "check"))\n')
 body_subtest = inject(body_a, '        with self.subTest(stage="body"):\n            self.assertFalse(hasattr(hc, "UPMS_VARIANT"))\n')
 setup_stall = tests_src.replace(setup_a, when + '            time.sleep(600)\n' + setup_a)        # stalls before the checker is called
 body_stall = inject(body_a, '        time.sleep(600)\n')                                             # stalls with any checker
@@ -406,6 +421,8 @@ checks = [
     ('a failing subtest in a cleanup', variant, ASSETS, cleanup_subtest, None, 'harness'),
     ('a failing subtest in a cleanup the body runs itself (doCleanups)', variant, ASSETS, early_cleanup_subtest, None, 'harness'),
     ('a body failure whose unchanged-checker comparison skips a subtest and returns', variant, ASSETS, skipped_comparison, None, 'harness'),
+    ('a one-time fixture assertion that the mutant\'s own assertion of the same exception replaces in the rerun', mutant, ASSETS, fixture_assert_once, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
+    ('a failing subtest that a different subtest of the same test replaces in the rerun', variant, ASSETS, subtest_swap, {'UPMS_FAULT_ONCE': '1'}, 'harness'),
     ('the same failing subtest inside the body', variant, ASSETS, body_subtest, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
 ]

@@ -59,7 +59,7 @@ class Host:
     def read(self, path):
         """The file's text, ABSENT if it does not exist, or UNREADABLE."""
         try:
-            with open(self.p(path), "r", encoding="utf-8", errors="replace", newline="") as f:
+            with open(self.p(path), "r", encoding="utf-8", errors="replace") as f:
                 return f.read()
         except FileNotFoundError:
             return ABSENT
@@ -405,13 +405,20 @@ def check_core_dumps(h):
             if kept == "no":
                 out.append(finding("crash-dumps", INFO, "Crash dumps of user processes go to %s, which is configured not to keep them" % handler,
                                    "UPMS's own processes are not dumped (D4 §9.6).", ""))
-            elif kept == UNKNOWN:
-                out.append(finding("crash-dumps", UNKNOWN, "Crash dumps of user processes go to %s, but whether it keeps them could not be established" % handler,
-                                   "An applicable systemd-coredump configuration file could not be read, is not in the plain form this check reads exactly, or the result depends on which main configuration file this systemd version reads.", "Check the handler's configuration (for apport /etc/default/apport, for systemd-coredump the [Coredump] Storage= and ProcessSizeMax= settings in coredump.conf and its drop-ins)."))
+            elif kept in (UNKNOWN, UNREADABLE):
+                summary = ("Crash dumps of user processes go to systemd-coredump, but a configuration source could not be read" if kept == UNREADABLE else
+                           "Crash dumps of user processes go to systemd-coredump, and its configuration files appear to turn off keeping them")
+                detail = ("A systemd-coredump configuration source could not be read. " if kept == UNREADABLE else "")
+                out.append(finding("crash-dumps", UNKNOWN, summary,
+                                   detail + "Storage=none with ProcessSizeMax=0 keeps nothing (D-146), but this check does not reconstruct systemd's effective configuration (D-147), so it cannot confirm those settings apply.",
+                                   "Confirm with systemd-analyze cat-config systemd/coredump.conf that the effective [Coredump] section sets both Storage=none and ProcessSizeMax=0."))
             else:
+                if handler in where:
+                    pending += " A disabling configuration in a form this check does not recognize can make this warning a false alarm (D-147); confirm with systemd-analyze cat-config systemd/coredump.conf that the effective [Coredump] section sets both Storage=none and ProcessSizeMax=0."
                 out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are kept by %s in %s" % (handler, loc),
                                    "UPMS's own processes are not dumped (D4 §9.6), but a crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to disk in plaintext (D-145)." + pending,
-                                   "Turn off storage of user crash dumps and apply the change (for apport: enabled=0 in /etc/default/apport, then sudo systemctl stop apport so kernel.core_pattern no longer names it, and check it with sysctl kernel.core_pattern; for systemd-coredump: both Storage=none and ProcessSizeMax=0 in the [Coredump] section of coredump.conf, since Storage=none alone still writes each dump to disk while it is processed, D-146), or keep them on encrypted storage."))
+                                   "Turn off storage of user crash dumps and apply the change (for apport: enabled=0 in /etc/default/apport, then sudo systemctl stop apport so kernel.core_pattern no longer names it, and check it with sysctl kernel.core_pattern; for systemd-coredump: both Storage=none and ProcessSizeMax=0 in the [Coredump] section of coredump.conf, since Storage=none alone still writes each dump to disk while it is processed, D-146), or keep them on encrypted storage." +
+                                   (" Confirm with systemd-analyze cat-config systemd/coredump.conf that the effective [Coredump] section sets both settings." if handler in where else "")))
         else:
             out.append(finding("crash-dumps", WARN, "Crash dumps of user processes are written as files named %r" % pattern,
                                "A crash of another process holding memory UPMS released, such as the agent runtime, writes that memory to a core file in plaintext wherever the process permits core files (D-145). UPMS's own processes are not dumped.",
@@ -434,7 +441,12 @@ def check_core_dumps(h):
 
 
 def dumps_kept(h, handler):
-    """'yes', 'no' or UNKNOWN: whether a crash-dump handler keeps the dumps it receives."""
+    """'yes', 'no', UNKNOWN or UNREADABLE; never infer systemd-coredump keeps nothing.
+    Scan all sources without interpreting syntax, sections, comments or precedence:
+    join backslash-newline continuations, then look case-insensitively for a line
+    containing storage and none, and one containing processsizemax and 0.
+    Unreadable sources or apparent disabling settings cannot establish safety (D-147).
+    """
     if handler in ("/bin/false", "/usr/bin/false", "/bin/true", "/usr/bin/true"):
         return "no"
     if os.path.basename(handler) == "apport":
@@ -442,87 +454,38 @@ def dumps_kept(h, handler):
         # now says: enabled=0 takes effect only when the apport service is stopped and resets the pattern
         return "yes"
     if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):
-        configs = coredump_config(h)
-        if configs is None:
+        texts = coredump_texts(h)
+        if texts is None:
+            return UNREADABLE
+        lines = [line for t in texts for line in t.replace("\\\n", "").lower().splitlines()]
+        storage_none = any("storage" in line and "none" in line for line in lines)
+        process_zero = any("processsizemax" in line and "0" in line for line in lines)
+        if storage_none and process_zero:
             return UNKNOWN
-        # D-146: not kept only if neither stored nor written to disk while being processed
-        verdicts = ["no" if conf.get("Storage") == "none" and is_zero_size(conf.get("ProcessSizeMax")) else "yes" for conf in configs]
-        if verdicts[0] != verdicts[1]:
-            return UNKNOWN
-        return verdicts[0]
     return "yes"
 
 
-COREDUMP_DIRS = ["/etc/systemd", "/run/systemd", "/usr/local/lib/systemd", "/usr/lib/systemd"]  # highest priority first
+COREDUMP_DIRS = ["/etc/systemd", "/run/systemd", "/usr/local/lib/systemd", "/usr/lib/systemd"]
 
 
-def is_zero_size(v):
-    return v is not None and re.fullmatch(r"0+(\.0+)?[BKMGTPE]?", v.strip()) is not None
-
-
-def coredump_config(h):
-    """Return the /etc-only and highest-priority-main readings, or None for an
-    unreadable or non-plain source. Both use the same drop-ins in name order,
-    a name in a higher-priority directory masking the same name below it."""
-    etc_main = h.read("/etc/systemd/coredump.conf")
-    if etc_main == UNREADABLE:
-        return None
-    etc_main = None if etc_main == ABSENT else etc_main
-    main = etc_main
-    if main is None:
-        for d in COREDUMP_DIRS[1:]:
-            t = h.read(d + "/coredump.conf")
-            if t == UNREADABLE:
-                return None
-            if t != ABSENT:
-                main = t
-                break
-    drop = {}
-    for d in reversed(COREDUMP_DIRS):   # lowest first, so a higher directory masks the same name
+def coredump_texts(h):
+    """Read every main file and every drop-in entry; None if a source is unreadable."""
+    paths = []
+    for d in COREDUMP_DIRS:
+        paths.append(d + "/coredump.conf")
         names = h.listdir(d + "/coredump.conf.d")
         if names == UNREADABLE:
             return None
         for n in (names if names != ABSENT else []):
-            if n.endswith(".conf"):
-                drop[n] = d + "/coredump.conf.d/" + n
+            paths.append(d + "/coredump.conf.d/" + n)
     texts = []
-    for n in sorted(drop):
-        t = h.read(drop[n])
+    for path in paths:
+        t = h.read(path)
         if t == UNREADABLE:
             return None
-        texts.append(text(t) or "")   # an empty file or a link to /dev/null masks and sets nothing
-    etc_conf = parse_coredump_config(etc_main, texts)
-    conf = parse_coredump_config(main, texts)
-    return None if etc_conf is None or conf is None else (etc_conf, conf)
-
-
-def parse_coredump_config(main, dropins):
-    """Read [Coredump] settings, later assignments winning, or return None.
-    Before splitting or stripping, allow only tab, LF and printable ASCII.
-    Reject any physical line ending in a backslash after trailing whitespace
-    is stripped. Plain lines are blank, comments, complete section headers or
-    assignments with a letter-led key of letters, digits, underscores and hyphens."""
-    texts = ([main] if main is not None else []) + dropins
-    conf, section = {}, None
-    for t in texts:
-        section = None
-        if any(c not in "\t\n" and not " " <= c <= "~" for c in t):
-            return None
-        if any(raw.rstrip().endswith("\\") for raw in t.splitlines()):
-            return None
-        for raw in t.splitlines():
-            l = raw.strip()
-            if not l or l[0] in "#;":
-                continue
-            if l.startswith("[") and l.endswith("]"):
-                section = l[1:-1]   # compared exactly, as systemd does: "[ Coredump ]" is another section
-                continue
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\s*=.*", l) is None:
-                return None
-            if section == "Coredump":
-                k, v = l.split("=", 1)
-                conf[k.strip()] = v.strip()
-    return conf
+        if t != ABSENT:
+            texts.append(t)
+    return texts
 
 
 def check_ptrace(h):
