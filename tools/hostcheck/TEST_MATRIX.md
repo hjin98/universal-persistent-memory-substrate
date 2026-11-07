@@ -1,0 +1,36 @@
+# Host check: source and form matrix
+
+Each source a check reads, and the unit tests (in `test_upms_hostcheck.py`) that supply it absent, denied (permission removed) and malformed, each against otherwise valid sources. Every cell's result must be `UNKNOWN`, never `OK`; "—" marks a form that does not apply, with the reason. `TestMatrix` fails if a cited test does not exist.
+
+| Source (check) | Absent | Denied | Malformed |
+| --- | --- | --- | --- |
+| `/proc/swaps` (swap) | `test_unreadable_is_unknown` | `test_swaps_denied_unknown`, `test_each_source_denied` | `test_malformed_swaps_unknown`, `test_each_source_malformed`, `test_malformed_rows_beside_reassuring_inputs` |
+| Device node of a partition (swap, hibernation) | `test_partition_node_unidentified_unknown` | — (a node that cannot be examined is treated as absent) | `test_real_nodes` (a node that is not a block device) |
+| Device name, `/sys/dev/block/*/uevent` (swap) | `test_device_name_unestablished_unknown` | `test_device_name_denied_or_malformed_unknown` | `test_device_name_denied_or_malformed_unknown` |
+| dm identity, `/sys/dev/block/*/dm/uuid` (swap, hibernation, disk) | — (absence means not device-mapper: `test_partition_plain`) | `test_dm_uuid_denied_unknown` | `test_dm_uuid_empty_unknown` |
+| Slaves, `/sys/dev/block/*/slaves` and their `dev` (swap, hibernation, disk) | `test_unresolved_slave_unknown`, `test_dm_without_slaves_unknown` | `test_unreadable_slaves_unknown` | `test_slave_device_number_malformed_unknown` |
+| zram backing, `/sys/dev/block/*/backing_dev` (swap) | `test_zram_backing_absent_unknown` | `test_zram_backing_denied_unknown` | `test_zram_backing_empty_or_odd_unknown` |
+| `/sys/power/state` (hibernation) | `test_state_absent_unknown` | `test_state_denied_unknown`, `test_each_source_denied` | `test_state_empty_or_odd_unknown`, `test_each_source_malformed` |
+| `/sys/power/resume` (hibernation) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_resume_malformed_unknown`, `test_each_source_malformed` |
+| `/proc/cmdline` (hibernation) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_each_source_malformed`, `test_unresolved_destination_unknown` |
+| `kernel.core_pattern` (crash dumps) | `test_pattern_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
+| `/sys/kernel/kexec_crash_loaded` (crash dumps) | `test_kexec_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
+| `kernel.yama.ptrace_scope` (memory inspection) | `test_ptrace_missing_unknown` | `test_each_source_denied` | `test_malformed_values_unknown`, `test_each_source_malformed` |
+| `/proc/self/mountinfo` (data directory) | `test_absent_sources_unknown` | `test_each_source_denied` | `test_each_source_malformed`, `test_ambiguous_or_malformed_table_unknown`, `test_ambiguous_stack_unknown` |
+| The data directory's path (data directory) | `test_no_data_dir_unknown` | `test_inaccessible_link_unknown` | — (any path string is a path) |
+| Sync marker places (data directory) | `test_sync_folder_warns_and_negative_is_info` | `test_unreadable_marker_location_unknown` | — (presence only) |
+| The data directory's device (disk encryption) | `test_unknown_device` | — (as its dm identity and slaves above) | — (as above) |
+| Client record places (external clients) | `test_none_info_lists_locations` | `test_unreadable_unknown` | — (presence only) |
+| Backup configuration places (external backups) | `test_backups` | `test_backup_location_unreadable_unknown` | — (presence only) |
+| `/etc/passwd`, `/etc/group` (administrators) | `test_admins_unreadable_unknown` | `test_each_source_denied` | `test_admins_unreadable_unknown`, `test_each_source_malformed`, `test_malformed_rows_beside_reassuring_inputs` |
+
+| Supervisor boundary | Tests |
+| --- | --- |
+| One deadline from before start bounds the report | `test_one_deadline_for_all_checks`, `test_whole_check_process_stalled`, `test_stalled_check_times_out` |
+| Acceptance completes before the deadline, in a batch too | `test_supervisor_delayed_past_deadline_accepts_nothing`, `test_acceptance_after_validation_crossing_deadline_rejected`, `test_late_result_rejected` |
+| Malformed, over-long and over-full messages ignored without taking a place | `test_malformed_messages_rejected`, `test_oversized_messages_rejected`, `test_first_result_kept_and_garbage_ignored` |
+| The check process ended and collected, or noted as pending | `test_whole_check_process_stalled`, `test_pending_termination_does_not_hold_the_report`, `test_pending_after_every_result_is_noted` |
+| No thread for the wait: findings kept, collection retried | `test_reaper_start_failure_keeps_report` |
+| Separate process; failed start | `test_checks_run_in_a_separate_process`, `test_fork_failure_all_unknown`, `test_fork_failure_leaks_no_descriptor` |
+| Read-only (a weaker guard than evidence HC-1(c)'s tracer) | `test_no_write_or_process`, `test_entry_point_writes_nothing`, `test_bytecode_suppressed_first` |
+| Every warning and unknown has an action | `test_every_warning_and_unknown_has_an_action` |

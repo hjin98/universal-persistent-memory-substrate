@@ -91,6 +91,11 @@ class TestMalformedAndDenied(FakeHost):
                ("/proc/sys/kernel/yama/ptrace_scope", "memory-inspection"), ("/etc/passwd", "administrators"), ("/etc/group", "administrators"),
                ("/proc/self/mountinfo", "data-directory")]
 
+    def test_absent_sources_unknown(self):
+        for path, check in (("/sys/power/resume", "hibernation"), ("/proc/cmdline", "hibernation"), ("/proc/self/mountinfo", "data-directory")):
+            self.valid(); os.remove(os.path.join(self.root, path.lstrip("/")))
+            self.assertIn(hc.UNKNOWN, self.levels()[check], path)
+
     def test_each_source_denied(self):
         if os.geteuid() == 0:
             self.skipTest("root can read anything")
@@ -114,6 +119,27 @@ class TestMalformedAndDenied(FakeHost):
         self.valid(); self.blockdev("8:18", "sdb2"); os.remove(os.path.join(self.root, "sys/dev/block/8:18/uevent"))
         self.put("/proc/swaps", self.SWAPS + "/dev/sdb2 partition 1024 0 -2\n")
         self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
+
+    def test_malformed_rows_beside_reassuring_inputs(self):
+        # R20-03: rows malformed in a single field, against inputs that are otherwise reassuring
+        self.valid(); self.blockdev("253:0", "dm-0", crypt=True); self.nodes["/dev/mapper/cryptswap"] = "253:0"
+        self.put("/proc/swaps", self.SWAPS + "/dev/mapper/cryptswap partition 1024 0 -2\n")
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
+        for row in ("/dev/mapper/cryptswap partition not-a-size 0 -2", "/dev/mapper/cryptswap partition 1024 x -2",
+                    "/dev/mapper/cryptswap partition 1024 0 high", "/dev/mapper/cryptswap partition 1024 0 -2 extra"):
+            self.put("/proc/swaps", self.SWAPS + row + "\n")
+            self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN], row)
+        self.valid()
+        self.assertIn("No other account", hc.check_admins(self.h)[0]["summary"])
+        for path, text in (("/etc/group", "sudo:x:27::alice\n"), ("/etc/group", "sudo:x:27\n"),
+                           ("/etc/passwd", "root:x:0:0:root:/root:/bin/sh:extra\nme:x:%d:1000::/home/me:/bin/sh\n" % os.getuid())):
+            self.valid(); self.put(path, text)
+            self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.UNKNOWN], text)
+
+    def test_dm_uuid_empty_unknown(self):
+        # an empty dm identity is a device-mapper device of unknown kind, never plain storage
+        self.blockdev("253:8", "dm-8"); self.put("/sys/dev/block/253:8/dm/uuid", "")
+        self.assertEqual(hc.encryption_of(self.h, "253:8"), hc.UNKNOWN)
 
     def test_device_name_denied_or_malformed_unknown(self):
         for spoil in ("deny", "nodevname"):
@@ -627,7 +653,7 @@ class TestRun(FakeHost):
             t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=1.0); elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 1.5)
         self.assertEqual(self.lv(fs, "memory-inspection"), [hc.UNKNOWN])
-        self.assertFalse(any("not yet exited" in f["detail"] for f in fs))  # the ended process was collected within the grace
+        self.assertFalse(any(f["check"] == hc.SUPERVISOR for f in fs))  # the ended process was collected within the grace
         self.assertFalse(any("did not finish" in f["summary"] for f in fs if f["check"] == "swap"))
 
     def test_late_result_rejected(self):
@@ -654,6 +680,90 @@ class TestRun(FakeHost):
         with mock.patch.object(hc.select, "select", side_effect=slow):
             fs = hc.run(self.h, None, (), timeout=0.4)
         self.assertTrue(all(f["level"] == hc.UNKNOWN and "did not finish" in f["summary"] for f in fs))
+
+    def all_results(self):
+        return [{"check": c, "findings": [hc.finding(c, hc.INFO, "real %s" % c)]} for c in hc.CHECKS]
+
+    def test_acceptance_after_validation_crossing_deadline_rejected(self):
+        # SC20-D4-01: results whose validation completes after the deadline are not accepted, in one batch too
+        msgs = self.all_results()
+        def proc(jobs, wfd):
+            os.write(wfd, b"".join(json.dumps(m).encode() + b"\n" for m in msgs))
+        real, calls = hc.valid_result, []
+        def slow(m):
+            calls.append(1)
+            if len(calls) == 1:
+                time.sleep(0.6)
+            return real(m)
+        with mock.patch.object(hc, "check_process", side_effect=proc), mock.patch.object(hc, "valid_result", side_effect=slow):
+            fs = hc.run(self.h, None, (), timeout=0.4)
+        self.assertTrue(all(f["level"] == hc.UNKNOWN for f in fs if f["check"] in hc.CHECKS))
+        self.assertFalse(any(f["summary"].startswith("real") for f in fs))
+
+    def test_oversized_messages_rejected(self):
+        good = {"check": "swap", "findings": [hc.finding("swap", hc.INFO, "good")]}
+        huge = {"check": "swap", "findings": [hc.finding("swap", hc.INFO, "x" * (hc.MAX_MESSAGE + 10))]}
+        many = {"check": "swap", "findings": [hc.finding("swap", hc.INFO, "many")] * (hc.MAX_FINDINGS + 1)}
+        def proc(jobs, wfd):
+            for m in (huge, many, good):
+                data = json.dumps(m).encode() + b"\n"
+                while data:
+                    data = data[os.write(wfd, data):]
+        with mock.patch.object(hc, "check_process", side_effect=proc):
+            fs = hc.run(self.h, None, (), timeout=1)
+        self.assertEqual([f["summary"] for f in fs if f["check"] == "swap"], ["good"])
+
+    def pending_run(self, proc=None, thread_fails=False):
+        pids, real_fork, real_kill, real_thread = [], os.fork, os.kill, threading.Thread
+        parent = os.getpid()
+        def fork():
+            pid = real_fork()
+            if pid:
+                pids.append(pid)
+            return pid
+        def thread(*a, **k):
+            if thread_fails and os.getpid() == parent:
+                raise RuntimeError("can't start new thread")
+            return real_thread(*a, **k)
+        def stop(*a, **k):
+            real_kill(os.getpid(), signal.SIGSTOP)
+        patches = [mock.patch.object(os, "fork", side_effect=fork),
+                   mock.patch.object(hc.os, "kill", side_effect=lambda pid, sig: None if sig == signal.SIGKILL else real_kill(pid, sig)),
+                   mock.patch.object(hc.threading, "Thread", side_effect=thread)]
+        patches.append(mock.patch.object(hc, "check_process", side_effect=proc) if proc else mock.patch.object(hc, "check_ptrace", side_effect=stop))
+        for q in patches:
+            q.start()
+        try:
+            t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=0.5); elapsed = time.monotonic() - t0
+        finally:
+            for q in patches:
+                q.stop()
+            real_kill(pids[0], signal.SIGKILL)
+        return fs, elapsed, pids[0]
+
+    def test_pending_after_every_result_is_noted(self):
+        # R20-02: a process that sent every result and then stays pending is still noted
+        msgs = self.all_results()
+        def proc(jobs, wfd):
+            os.write(wfd, b"".join(json.dumps(m).encode() + b"\n" for m in msgs))
+            os.kill(os.getpid(), signal.SIGSTOP)
+        fs, elapsed, _ = self.pending_run(proc)
+        self.assertEqual(sorted(f["summary"] for f in fs if f["check"] in hc.CHECKS), sorted("real %s" % c for c in hc.CHECKS))
+        self.assertTrue(any(f["check"] == hc.SUPERVISOR and "had not exited" in f["summary"] for f in fs))
+
+    def test_reaper_start_failure_keeps_report(self):
+        # R20-01: no thread for the wait: findings kept, the duty retained and retried
+        fs, elapsed, pid = self.pending_run(thread_fails=True)
+        self.assertLess(elapsed, 1.0)
+        self.assertFalse(any("did not finish" in f["summary"] for f in fs if f["check"] == "swap"))
+        self.assertTrue(any(f["check"] == hc.SUPERVISOR and "retried" in f["summary"] for f in fs))
+        self.assertIn(pid, hc.UNCOLLECTED)
+        for _ in range(100):
+            hc.collect_uncollected()
+            if pid not in hc.UNCOLLECTED:
+                break
+            time.sleep(0.02)
+        self.assertNotIn(pid, hc.UNCOLLECTED)
 
     def test_malformed_messages_rejected(self):
         # R19-02: decoded but malformed messages are ignored and do not take a check's slot
@@ -688,8 +798,8 @@ class TestRun(FakeHost):
             t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=0.5); elapsed = time.monotonic() - t0
         real_kill(pids[0], signal.SIGKILL)  # clean up the stopped check process
         self.assertLess(elapsed, 1.0)
-        f = [f for f in fs if f["check"] == "memory-inspection"][0]
-        self.assertEqual(f["level"], hc.UNKNOWN); self.assertIn("not yet exited", f["detail"])
+        self.assertEqual(self.lv(fs, "memory-inspection"), [hc.UNKNOWN])
+        self.assertIn("had not exited", [f for f in fs if f["check"] == hc.SUPERVISOR][0]["summary"])
 
     def test_fork_failure_leaks_no_descriptor(self):
         # R19-05
@@ -753,6 +863,16 @@ class TestReadOnly(FakeHost):
             fs = hc.run(self.h, self.home, (), timeout=2)
         self.assertTrue(fs)
         self.assertFalse(any("failed" in f["summary"] for f in fs), [f for f in fs if "failed" in f["summary"]])
+
+
+class TestMatrix(unittest.TestCase):
+    def test_matrix_names_real_tests(self):
+        # every test the source-and-form matrix cites exists, so the matrix cannot claim a test that is not there
+        import re
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "TEST_MATRIX.md")) as f:
+            names = set(re.findall(r"`(test_[a-z0-9_]+)`", f.read()))
+        defined = {n for n, v in globals().items() if isinstance(v, type) for n in dir(v) if n.startswith("test_")}
+        self.assertTrue(names); self.assertEqual(names - defined, set())
 
 
 class TestEntryPoint(FakeHost):

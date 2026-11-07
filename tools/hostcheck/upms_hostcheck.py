@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True  # first: no bytecode cache is written for the mo
 import argparse, hashlib, json, os, platform, select, signal, stat, threading, time
 
 WARN, UNKNOWN, INFO, OK = "WARN", "UNKNOWN", "INFO", "OK"
+SUPERVISOR = "host-check"  # notes about the check run itself, not about a host setting
 CHECKS = ["swap", "hibernation", "crash-dumps", "memory-inspection", "data-directory",
           "disk-encryption", "external-clients", "external-backups", "administrators"]
 NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "glusterfs", "davfs", "lustre", "gpfs", "ocfs2", "gfs2"}
@@ -130,13 +131,14 @@ def encryption_of(h, key, seen=None):
     uuid = h.read(base + "/dm/uuid")
     if uuid == UNREADABLE:
         return UNKNOWN
-    if text(uuid) and uuid.strip().startswith("CRYPT-"):
+    is_dm = uuid != ABSENT          # a dm/uuid file exists only for device-mapper devices, even when empty
+    if is_dm and uuid.strip().startswith("CRYPT-"):
         return ENCRYPTED            # the whole device is a dm-crypt mapping
     slaves = h.listdir(base + "/slaves")
     if slaves == UNREADABLE:
         return UNKNOWN
     if slaves in (ABSENT, []):
-        if text(uuid):              # a device-mapper device with no visible slaves
+        if is_dm:                   # a device-mapper device with no visible slaves
             return UNKNOWN
         return PLAIN                # a disk or partition: no encryption layer
     results = []
@@ -203,7 +205,7 @@ def check_swap(h):
         return [finding("swap", OK, "No swap is active")]
     out = []
     for r in rows:
-        if len(r) < 5:
+        if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not r[4].lstrip("-").isdigit():
             out.append(finding("swap", UNKNOWN, "A swap entry is not in the expected form (%s)" % " ".join(r), "", act)); continue
         name, kind = r[0].replace("\\040", " "), r[1]
         if kind == "file":
@@ -494,12 +496,12 @@ def check_external_backups(h):
 
 def read_table(h, path, width, numeric):
     """Rows of a colon-separated account file, or None when it cannot be read or is
-    malformed: every row needs `width` fields, a name, and digits in the `numeric` fields."""
+    malformed: every row needs exactly `width` fields, a name, and digits in the `numeric` fields."""
     txt = h.read(path)
     if txt in (ABSENT, UNREADABLE):
         return None
     rows = [l.split(":") for l in txt.splitlines() if l.strip() and not l.startswith("#")]
-    ok = rows and all(len(r) >= width and r[0] and all(r[i].isdigit() for i in numeric) for r in rows)
+    ok = rows and all(len(r) == width and r[0] and all(r[i].isdigit() for i in numeric) for r in rows)
     return rows if ok else None
 
 
@@ -567,7 +569,7 @@ def valid_result(m):
     if not isinstance(m, dict) or set(m) != {"check", "findings"} or m["check"] not in CHECKS:
         return None
     fs = m["findings"]
-    if not isinstance(fs, list) or not fs:
+    if not isinstance(fs, list) or not fs or len(fs) > MAX_FINDINGS:
         return None
     for f in fs:
         if not isinstance(f, dict) or set(f) != set(FIELDS) or not all(isinstance(f[k], str) for k in FIELDS):
@@ -580,6 +582,10 @@ def valid_result(m):
 
 
 GRACE = 0.2  # seconds the report waits, after the deadline, for the ended check process to exit
+MAX_MESSAGE = 65536  # bytes in one result message; a longer one is rejected unread
+MAX_FINDINGS = 64    # findings in one result message
+COLLECTED, PENDING, UNCOLLECTED_STATE = "collected", "pending", "uncollected"
+UNCOLLECTED = set()  # check processes whose collection is still this supervisor's duty
 
 
 def reap(pid):
@@ -594,20 +600,36 @@ def reap(pid):
         try:
             done, _ = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
-            return True
+            return COLLECTED
         if done:
-            return True
+            return COLLECTED
         if time.monotonic() >= end:
             break
         time.sleep(0.01)
-    threading.Thread(target=lambda: os.waitpid(pid, 0), daemon=True).start()
-    return False
+    try:
+        threading.Thread(target=lambda: os.waitpid(pid, 0), daemon=True).start()
+        return PENDING
+    except Exception:  # no thread for the wait: the supervisor keeps the duty and retries at its next run
+        UNCOLLECTED.add(pid)
+        return UNCOLLECTED_STATE
+
+
+def collect_uncollected():
+    """Collect, without waiting, check processes an earlier run could not arrange to collect."""
+    for pid in list(UNCOLLECTED):
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            done = pid
+        if done:
+            UNCOLLECTED.discard(pid)
 
 
 def run(h, data_dir=None, extra_clients=(), timeout=5.0):
     if h.system != "Linux":
         return [finding(c, UNKNOWN, "Not checked: host checks are implemented for Linux only (this is %s)" % h.system, "", "Check swap, hibernation, crash dumps, process inspection and the data directory's storage by hand.") for c in CHECKS]
     deadline = time.monotonic() + timeout  # counted from before any check starts
+    collect_uncollected()
     jobs = jobs_for(h, data_dir, extra_clients)
     try:
         rfd, wfd = os.pipe()
@@ -625,7 +647,7 @@ def run(h, data_dir=None, extra_clients=(), timeout=5.0):
         finally:
             os._exit(0)
     os.close(wfd)
-    results, buf = {}, b""
+    results, buf, skipping = {}, b"", False
     try:
         while len(results) < len(jobs):
             left = deadline - time.monotonic()
@@ -638,23 +660,34 @@ def run(h, data_dir=None, extra_clients=(), timeout=5.0):
             if not chunk:
                 break
             buf += chunk
-            while b"\n" in buf:
-                if time.monotonic() > deadline:   # the acceptance boundary: nothing is accepted after the deadline
+            while True:
+                if time.monotonic() > deadline:
+                    break
+                if b"\n" not in buf:
+                    if len(buf) > MAX_MESSAGE:      # an over-long message is dropped unread up to its end
+                        buf, skipping = b"", True
                     break
                 line, buf = buf.split(b"\n", 1)
+                if skipping or len(line) > MAX_MESSAGE:
+                    skipping = False
+                    continue
                 try:
                     m = valid_result(json.loads(line))
                 except ValueError:
                     m = None
-                if m and m["check"] not in results:   # a malformed message never takes a check's slot
+                # acceptance completes only if validation finished before the deadline
+                if m and m["check"] not in results and time.monotonic() <= deadline:
                     results[m["check"]] = m["findings"]
     finally:
         os.close(rfd)
-        ended = reap(pid)
+        state = reap(pid)
     out = []
-    late = "" if ended else " The check process had not yet exited when the report was made; it was asked to end and is collected when it does."
     for name, _ in jobs:
-        out += results.get(name) or [finding(name, UNKNOWN, "The %s check did not finish within %g s" % (name, timeout), "A file system or service it reads may be stalled." + late, "Check the mounts and the setting by hand; run upms hostcheck again later.")]
+        out += results.get(name) or [finding(name, UNKNOWN, "The %s check did not finish within %g s" % (name, timeout), "A file system or service it reads may be stalled.", "Check the mounts and the setting by hand; run upms hostcheck again later.")]
+    if state != COLLECTED:
+        out.append(finding(SUPERVISOR, INFO, "The check process had not exited when this report was made; it was asked to end"
+                           + (" and is collected when it does" if state == PENDING else ", and its collection is retried at the next check"),
+                           "A process in an uninterruptible kernel wait, for example on a stalled file system, ends only when that wait does. The findings above are complete as reported.", ""))
     return out
 
 
