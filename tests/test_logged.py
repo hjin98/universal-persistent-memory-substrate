@@ -134,12 +134,14 @@ class Logged(TenantCase):
             p = h.prepare(self.committer._connection(), args)
         entry = self.log.append({"kind": "permission_revision", "time": "t",
                                  "request_binding": rl.request_binding(KEY, self.ids["owner"], rid, b"0" * 32),
-                                 "allocated_ids": p.allocated_ids, "replayable_state": p.replayable_state,
+                                 "allocated_ids": p.allocated_ids, "result_id": new_id(),
+                                 "replayable_state": p.replayable_state,
                                  "needed_refs": p.needed_refs, "preconditions": p.preconditions,
                                  "result_scope": p.result_scope}).body
         self.committer.commit(principal=self.ids["owner"], request_id=rid, operation="permission_revision",
                               logical_args=args, result_scope=p.result_scope,
-                              apply=lambda t: h.apply(t, entry), log_position=entry["position"])
+                              authorize=lambda t: None, apply=lambda t: h.apply(t, entry),
+                              log_position=entry["position"], result_id=entry["result_id"])
         self.assertEqual(self.ops.resolve_unresolved(), [(entry["position"], "committed")])
         self.assertEqual(self.kinds()[-1], ("commit", entry["position"] - self.start))
         self.assertEqual(self.ops.resolve_unresolved(), [])
@@ -151,7 +153,8 @@ class Logged(TenantCase):
             p = PermissionRevision().prepare(self.committer._connection(), args)
         entry = self.log.append({"kind": "permission_revision", "time": "t",
                                  "request_binding": rl.request_binding(KEY, self.ids["owner"], rid, b"0" * 32),
-                                 "allocated_ids": p.allocated_ids, "replayable_state": p.replayable_state,
+                                 "allocated_ids": p.allocated_ids, "result_id": new_id(),
+                                 "replayable_state": p.replayable_state,
                                  "needed_refs": p.needed_refs, "preconditions": p.preconditions,
                                  "result_scope": p.result_scope}).body
         self.assertEqual(self.ops.resolve_unresolved(), [(entry["position"], "unresolved")])

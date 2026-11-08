@@ -63,6 +63,8 @@ class Prepared:
 class Handler(Protocol):
     kind: str
 
+    def authorize(self, txn: Txn, principal: str, args: dict) -> None: ...
+
     def prepare(self, conn: psycopg.Connection, args: dict) -> Prepared: ...
 
     def apply(self, txn: Txn, entry: dict) -> dict: ...
@@ -97,7 +99,8 @@ class LoggedOperations:
                     conn.execute("SET TRANSACTION READ ONLY")
                     p = handler.prepare(conn, args)
                 body = {"kind": handler.kind, "time": _now(), "request_binding": binding,
-                        "allocated_ids": p.allocated_ids, "replayable_state": p.replayable_state,
+                        "allocated_ids": p.allocated_ids, "result_id": new_id(),
+                        "replayable_state": p.replayable_state,
                         "needed_refs": p.needed_refs, "preconditions": p.preconditions,
                         "result_scope": p.result_scope}
                 try:
@@ -125,8 +128,10 @@ class LoggedOperations:
         if row is None:
             return None
         # The committer compares digests and returns the stored result, or idempotency_conflict.
+        handler = self.handlers[operation]
         replay = self.committer.commit(principal=principal, request_id=request_id,
                                        operation=operation, logical_args=args, result_scope="",
+                                       authorize=lambda t: handler.authorize(t, principal, args),
                                        apply=_never)
         log_position = row[0]
         if log_position is not None:
@@ -156,8 +161,10 @@ class LoggedOperations:
         handler = self.handlers[operation]
         result = self.committer.commit(
             principal=principal, request_id=request_id, operation=operation, logical_args=args,
-            result_scope=entry["result_scope"], apply=lambda txn: handler.apply(txn, entry),
-            log_position=entry["position"])
+            result_scope=entry["result_scope"],
+            authorize=lambda txn: handler.authorize(txn, principal, args),
+            apply=lambda txn: handler.apply(txn, entry),
+            log_position=entry["position"], result_id=entry["result_id"])
         self._decide(entry, result, request_id)
         return result
 
@@ -238,6 +245,16 @@ class PermissionRevision:
     """
 
     kind = "permission_revision"
+
+    def authorize(self, txn: Txn, principal: str, args: dict) -> None:
+        """Only the scope's owner may revise its permissions (§7.3; direct entry is checked
+        by the operation layer once sessions exist)."""
+        row = txn.conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s",
+                               (args.get("scope_id"),)).fetchone()
+        if row is None:
+            raise UpmsError("not_found_or_unauthorized")
+        if row[0] != principal:
+            raise UpmsError("forbidden")
 
     def prepare(self, conn: psycopg.Connection, args: dict) -> Prepared:
         scope, entries = args["scope_id"], args["entries"]

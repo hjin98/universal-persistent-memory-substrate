@@ -130,34 +130,55 @@ class KeyCache:
     """Unwrapped keys, each kept at most ``KEY_CACHE_SECONDS`` from its unwrap (D4 §15, R-14).
 
     ``drop_subject`` implements barrier invalidation: it removes every cached
-    key protecting the subject before any new release.
+    key protecting the subject before any new release. Each subject has an
+    invalidation count; an unwrap that overlaps a ``drop_subject`` for its
+    subject is discarded and done again, so a key unwrapped before a barrier is
+    neither cached nor returned after it (F-I1-02).
+
+    ``get`` returns the key with the time of the unwrap that produced it, so a
+    holder can keep the copy only until ``expires_at(unwrapped_at)``.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
-        self._clock = clock
+        self.clock = clock
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, int], tuple[str, _Cached]] = {}
+        self._invalidations: dict[str, int] = {}
+
+    @staticmethod
+    def expires_at(unwrapped_at: float) -> float:
+        return unwrapped_at + KEY_CACHE_SECONDS
+
+    def get_with_time(self, key_id: str, version: int, subject_ref: str,
+                      unwrap: Callable[[], bytes]) -> tuple[bytes, float]:
+        while True:
+            now = self.clock()
+            with self._lock:
+                hit = self._entries.get((key_id, version))
+                if hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:
+                    return hit[1].key, hit[1].unwrapped_at
+                self._entries.pop((key_id, version), None)
+                seen = self._invalidations.get(subject_ref, 0)
+            key = unwrap()  # outside the lock: the KMS may be slow
+            at = self.clock()
+            with self._lock:
+                if self._invalidations.get(subject_ref, 0) == seen:
+                    self._entries[(key_id, version)] = (subject_ref, _Cached(key, at))
+                    return key, at
+            # A barrier on the subject overlapped this unwrap: discard it and unwrap again.
 
     def get(self, key_id: str, version: int, subject_ref: str,
             unwrap: Callable[[], bytes]) -> bytes:
-        now = self._clock()
-        with self._lock:
-            hit = self._entries.get((key_id, version))
-            if hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:
-                return hit[1].key
-            self._entries.pop((key_id, version), None)
-        key = unwrap()  # outside the lock: the KMS may be slow
-        with self._lock:
-            self._entries[(key_id, version)] = (subject_ref, _Cached(key, self._clock()))
-        return key
+        return self.get_with_time(key_id, version, subject_ref, unwrap)[0]
 
     def drop_subject(self, subject_ref: str) -> None:
         with self._lock:
+            self._invalidations[subject_ref] = self._invalidations.get(subject_ref, 0) + 1
             for k in [k for k, (s, _) in self._entries.items() if s == subject_ref]:
                 del self._entries[k]
 
     def purge_expired(self) -> None:
-        now = self._clock()
+        now = self.clock()
         with self._lock:
             for k in [k for k, (_, c) in self._entries.items()
                       if now - c.unwrapped_at >= KEY_CACHE_SECONDS]:

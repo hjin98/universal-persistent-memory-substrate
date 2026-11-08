@@ -43,8 +43,14 @@ class Roles(DbCase):
         self.assertTrue(self.sql("SELECT has_table_privilege('upms_core', %s, 'INSERT')",
                                  ("canonical.session_group_history",))[0][0])
 
-    def test_service_roles_cannot_touch_migration_record(self):
-        for role in ("upms_core", "upms_worker", "upms_backup"):
+    def test_migration_record_readable_only_by_core(self):
+        # upmsd checks the schema version at start (§5.4; F-I1-03); no service role changes it.
+        self.assertTrue(self.sql("SELECT has_table_privilege('upms_core', 'upms_migration.record',"
+                                 " 'SELECT')")[0][0])
+        for priv in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+            self.assertFalse(self.sql("SELECT has_table_privilege('upms_core', 'upms_migration.record',"
+                                      " %s)", (priv,))[0][0])
+        for role in ("upms_worker", "upms_backup"):
             self.assertFalse(self.sql("SELECT has_schema_privilege(%s, 'upms_migration', 'USAGE')",
                                       (role,))[0][0])
 

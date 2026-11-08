@@ -12,8 +12,11 @@ which did not exist. This probe runs the implementation's own schema
    reaches version 1.
 3. **Acknowledged commits**: a writer commits synthetic notes through the
    committer and records each acknowledged request (after ``commit`` returns)
-   in an fsync'ed side file; the postmaster is killed mid-load; after restart
-   every acknowledged request has its idempotency row, result record and event.
+   with its result identity, result and commit position in an fsync'ed side
+   file; the postmaster is killed mid-load. After restart, for every
+   acknowledged request: its idempotency row names the acknowledged result
+   record, that record decrypts to the acknowledged result, its event exists,
+   and commit positions increase in acknowledgement order.
 
 Synthetic data only; everything is written under WORK_DIR. The cluster listens
 only on a Unix-domain socket (SOCKET_DIR must be short: 107-byte limit).
@@ -90,7 +93,8 @@ from upms.committer import Committer
 from upms.ids import new_id
 dsn, ack_path, ids_path, keys = sys.argv[2:6]
 ids = json.load(open(ids_path))
-c = Committer(dsn, ids["tenant"], crypto.LocalKeyStore(keys), lease_seconds=2)
+c = Committer(dsn, ids["tenant"], crypto.LocalKeyStore(keys), bytes.fromhex(ids["request_key"]),
+              lease_seconds=2)
 c.acquire()
 def note(t):
     rev = new_id()
@@ -108,12 +112,14 @@ while True:
     rid = new_id()
     try:
         r = c.commit(principal=ids["owner"], request_id=rid, operation="capture_direct",
-                     logical_args={"n": rid}, result_scope=ids["scope"], apply=note)
+                     logical_args={"n": rid}, result_scope=ids["scope"],
+                     authorize=lambda t: None, apply=note)
     except Exception as e:
         import psycopg
         kind = "server_gone" if isinstance(e, psycopg.OperationalError) else "other"
         print("writer_exit", kind, type(e).__name__); break
-    os.write(fd, (json.dumps([rid, r.result["revision_id"]]) + "\\n").encode()); os.fsync(fd)
+    os.write(fd, (json.dumps([rid, r.result["revision_id"], r.result_id, r.position, r.result])
+                  + "\\n").encode()); os.fsync(fd)
 """
 
 
@@ -168,13 +174,15 @@ def main():
     with psycopg.connect(dsn("upms"), autocommit=True) as c:
         c.execute("GRANT upms_core TO CURRENT_USER")
     core = dsn("upms") + " options=-crole=upms_core"
-    cm = Committer(core, "p1-tenant", crypto.LocalKeyStore(keys), lease_seconds=2)
+    request_key = os.urandom(32)
+    cm = Committer(core, "p1-tenant", crypto.LocalKeyStore(keys), request_key, lease_seconds=2)
     cm.acquire()
     ids = bootstrap.init_tenant(cm, server_key=os.urandom(32), owner_credential=os.urandom(32),
                                 service_credentials={s: os.urandom(32) for s in bootstrap.SERVICES},
                                 quota_bytes=1 << 30)
     cm.close()
     ids["tenant"] = "p1-tenant"
+    ids["request_key"] = request_key.hex()      # synthetic, under WORK_DIR only
     ids_path = os.path.join(WORK, "ids.json")
     with open(ids_path, "w") as f:
         json.dump(ids, f)
@@ -187,23 +195,38 @@ def main():
         kill9()
         wout, _ = w.communicate(timeout=60)
         start()
-        acked = [json.loads(l) for l in open(ack)]
+        acked = [json.loads(line) for line in open(ack)]
         prev = out["crash_rounds"][-1]["acknowledged_total"] if out["crash_rounds"] else 0
-        with psycopg.connect(dsn("upms")) as c:
-            present = {r[0] for r in c.execute(
-                "SELECT i.request_id FROM canonical.idempotency i"
-                " JOIN canonical.result_record r ON r.result_id = i.result_ref"
-                " WHERE i.tenant_id = 'p1-tenant'").fetchall()}
+        reader = Committer(core, "p1-tenant", crypto.LocalKeyStore(keys), request_key)
+        with psycopg.connect(core) as c:
+            rows = {r[0]: (r[1], r[2]) for r in c.execute(
+                "SELECT request_id, result_ref, commit_position FROM canonical.idempotency"
+                " WHERE tenant_id = 'p1-tenant'").fetchall()}
             events = {r[0] for r in c.execute("SELECT revision_id FROM canonical.event").fetchall()}
-            positions = [r[0] for r in c.execute(
-                "SELECT commit_position FROM canonical.idempotency WHERE tenant_id = 'p1-tenant'"
-                " ORDER BY commit_position").fetchall()]
+            missing = wrong_result_ref = wrong_position = result_mismatch = 0
+            for rid, rev, result_id, position, result in acked:
+                row = rows.get(rid)
+                if row is None:
+                    missing += 1
+                    continue
+                if row[0] != result_id:
+                    wrong_result_ref += 1
+                    continue
+                if row[1] != position:
+                    wrong_position += 1
+                if reader.open_result(c, result_id) != result:
+                    result_mismatch += 1
+            acked_positions = [a[3] for a in acked]
         out["crash_rounds"].append({
             "round": i, "acknowledged_total": len(acked), "acknowledged_this_round": len(acked) - prev,
             "writer_exit": wout.strip().splitlines()[-1] if wout.strip() else "",
-            "missing_after_recovery": sum(1 for rid, _ in acked if rid not in present),
-            "acked_event_missing": sum(1 for _, rev in acked if rev not in events),
-            "positions_unique": len(positions) == len(set(positions))})
+            "missing_after_recovery": missing,
+            "result_ref_differs": wrong_result_ref,
+            "position_differs": wrong_position,
+            "result_differs_from_acknowledged": result_mismatch,
+            "acked_event_missing": sum(1 for a in acked if a[1] not in events),
+            "positions_increase_in_ack_order": all(x < y for x, y in zip(acked_positions,
+                                                                          acked_positions[1:]))})
     run("pg_ctl", "-D", DATA, "-w", "-m", "fast", "stop")
     chk = subprocess.run([os.path.join(BIN, "pg_checksums"), "--check", "-D", DATA],
                          capture_output=True, text=True)
@@ -220,6 +243,11 @@ def main():
                                                  for r in out["interrupted_migration"]),
         "no_acknowledged_commit_lost": all(r["missing_after_recovery"] == 0 and r["acked_event_missing"] == 0
                                            for r in out["crash_rounds"]),
+        "recovered_results_equal_acknowledged": all(
+            r["result_ref_differs"] == 0 and r["position_differs"] == 0
+            and r["result_differs_from_acknowledged"] == 0 for r in out["crash_rounds"]),
+        "positions_increase_in_ack_order": all(r["positions_increase_in_ack_order"]
+                                               for r in out["crash_rounds"]),
     }
     json.dump(out, sys.stdout, indent=1)
     print()

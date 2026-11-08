@@ -62,7 +62,8 @@ class TenantCase(DbCase):
         cls.keydir = tempfile.mkdtemp(prefix="upmskeys")
         cls.kms = crypto.LocalKeyStore(os.path.join(cls.keydir, "scope_keys.json"))
         cls.tenant = "tenant-" + new_id()[:8]
-        cls.committer = Committer(cls.core_dsn, cls.tenant, cls.kms)
+        cls.request_key = os.urandom(32)
+        cls.committer = Committer(cls.core_dsn, cls.tenant, cls.kms, cls.request_key)
         cls.committer.acquire()
         cls.ids = bootstrap.init_tenant(
             cls.committer, server_key=os.urandom(32), owner_credential=os.urandom(32),

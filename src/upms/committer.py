@@ -1,29 +1,39 @@
 """The single fenced committer (D4 0.36 §6.1–§6.3).
 
-``Committer.acquire`` takes the tenant's committer lease: a session-level
+``Committer.acquire`` first checks that the database is at this code's schema
+version (§5.4), then takes the tenant's committer lease: a session-level
 advisory lock on the tenant, then ``generation = generation + 1`` on the
 ``committer`` row. A second process may take over only once the holder's
-lease has expired; it then terminates the stale holder's lock session, so two
-processes never both believe they hold the lease. Every canonical transaction
-begins by re-reading the generation under ``SELECT … FOR UPDATE``; a process
-whose generation is stale fails with ``fenced`` and commits nothing (T10 e).
-That row lock also serializes commits per tenant.
+lease has expired; it then terminates the stale holder's lock session. Every
+canonical transaction begins by re-reading the generation under
+``SELECT … FOR UPDATE``; a process whose generation is stale fails with
+``fenced`` and commits nothing (T10 e). That row lock also serializes commits
+per tenant.
 
-One canonical transaction does, in order (§6.1): fence check and position
-allocation; the idempotency check (§6.2); the operation's own checks and
-appends (the ``apply`` callable: authorization, expected revisions, barriers,
-records); epoch advances; outbox rows; the result record and idempotency
-row; commit.
+One canonical transaction does, in order (§6.1):
+
+1. fence check and position allocation;
+2. **authorize** (the operation's mandatory ``authorize`` phase, §7), so a
+   retry is re-authorized before any stored result is returned;
+3. the idempotency check (§6.2): the same request and arguments return the
+   first result; other arguments return ``idempotency_conflict``;
+4. the operation's own checks and appends (``apply``: expected revisions,
+   barriers, records);
+5. epoch advances and outbox rows;
+6. the result record and idempotency row; commit.
 
 The first result of every mutating call is stored as a sealed result record
-(§6.2), with the exceptions in ``NOT_RECORDED``, where storing a result is
-impossible or contradicts another rule (see src/upms/README.md, reading I-3).
+(§6.2) when it is a success or a **terminal refusal** (``TERMINAL``). Other
+outcomes (pending completion, delivery failure, authentication, fencing,
+admission) are not the call's result and are never stored (reading I-3).
 
-Log-first operations (§14.2) are not in this increment; ``commit`` takes the
-``log_position`` that increment 2's log writer will supply.
+The idempotency row never holds an unkeyed digest of the arguments: it holds
+an HMAC under the tenant's request key (reading I-13; core §5.6).
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -36,19 +46,19 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from . import canonical, crypto
+from .db import migrate
 from .errors import UpmsError
-from .ids import new_id
+from .ids import is_id, new_id
 
-# Errors whose result is not stored as a void outcome, and why:
-#   unauthenticated        no principal identity to key the row by
-#   idempotency_conflict   refers to the row that is already stored
-#   fenced                 a fenced process cannot commit anything
-#   recovery_log_unavailable  "returns pending until resolved, and the stored result after" (§14.2)
-#   replica_unavailable, release_unavailable  "retry with the same identity" (core §13)
-#   disk_reserve           admission refuses canonical writes at the reserve (§16)
-NOT_RECORDED = frozenset({
-    "unauthenticated", "idempotency_conflict", "fenced", "recovery_log_unavailable",
-    "replica_unavailable", "release_unavailable", "disk_reserve",
+# Refusals that are the operation's terminal result and are stored as a void
+# outcome (§6.2; §14.2 step 4). Anything else an operation raises is passed
+# to the caller without being stored, so a retry can still complete.
+TERMINAL = frozenset({
+    "revision_conflict", "forbidden", "not_found_or_unauthorized", "preview_changed",
+    "schema_unsupported", "capture_rejected", "never_store_match", "quota_exceeded",
+    "declarations_required", "declaration_referent_unreadable", "validated_not_accepted",
+    "plan_invalid", "deletion_too_late", "decision_kind_unsupported", "basis_invalid",
+    "exposure_required", "processor_ineligible", "unsupported_in_slice",
 })
 
 LEASE_SECONDS = 30
@@ -63,6 +73,13 @@ def _lock_key(tenant_id: str) -> int:
     return (0x5550 << 32) | zlib.crc32(tenant_id.encode("utf-8"))
 
 
+def request_digest(request_key: bytes, tenant_id: str, principal: str, request_id: str,
+                   argument_digest: bytes) -> bytes:
+    """Keyed digest stored in the idempotency row (reading I-13)."""
+    msg = canonical.dumps([tenant_id, principal, request_id, argument_digest.hex()])
+    return hmac.new(request_key, b"upms/request/v1|" + msg, hashlib.sha256).digest()
+
+
 @dataclass
 class CommitResult:
     position: int | None
@@ -74,7 +91,7 @@ class CommitResult:
 
 @dataclass
 class Txn:
-    """What an operation's ``apply`` sees inside one canonical transaction."""
+    """What an operation's ``authorize`` and ``apply`` see inside one canonical transaction."""
 
     conn: psycopg.Connection
     tenant_id: str
@@ -83,7 +100,8 @@ class Txn:
     _committer: "Committer"
     _epochs: dict[str, tuple[bool, bool]] = field(default_factory=dict)
     _outbox: list[tuple[str, list]] = field(default_factory=list)
-    _unit_keys: dict[str, bytes] = field(default_factory=dict)
+    # unit -> (key, time of the unwrap or generation that produced this copy)
+    _unit_keys: dict[str, tuple[bytes, float]] = field(default_factory=dict)
 
     def insert(self, table: str, row: dict) -> None:
         """Insert one canonical row, adding tenant_id, commit_position and committed_at (§5.1)."""
@@ -91,27 +109,32 @@ class Txn:
             raise ValueError(f"bad table name {table!r}")
         row = {**row, "tenant_id": self.tenant_id, "commit_position": self.position,
                "committed_at": self.committed_at}
-        cols = list(row)
-        vals = [Jsonb(v) if isinstance(v, (dict, list)) and not _is_text_array(table, c) else v
+        vals = [Jsonb(v) if isinstance(v, (dict, list)) and (table, c) not in _TEXT_ARRAYS else v
                 for c, v in row.items()]
         self.conn.execute(
-            f"INSERT INTO canonical.{table} ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))})",
+            f"INSERT INTO canonical.{table} ({', '.join(row)}) VALUES ({', '.join(['%s'] * len(row))})",
             vals)
 
     def unit_key(self, unit_id: str, scope_id: str) -> bytes:
-        """The data key of ``unit_id``, created and inventoried in this transaction if new (§15)."""
-        key = self._unit_keys.get(unit_id)
-        if key is not None:
-            return key
+        """The data key of ``unit_id``, created and inventoried in this transaction if new (§15).
+
+        A copy held by the transaction is used only until 60 s after the unwrap
+        (or generation) that produced it; after that it is fetched again through
+        the bounded cache and the KMS (F-I1-02).
+        """
+        cache = self._committer.key_cache
+        held = self._unit_keys.get(unit_id)
+        if held is not None and cache.clock() < cache.expires_at(held[1]):
+            return held[0]
         row = self.conn.execute(
             "SELECT key_id, key_version, wrapped_key, scope_key_ref FROM canonical.key_inventory"
             " WHERE tenant_id = %s AND key_kind = 'unit_data' AND subject_ref = %s AND state = 'live'",
             (self.tenant_id, unit_id)).fetchone()
         if row:
-            key = self._committer.unwrap(row[0], row[1], unit_id, row[2], row[3])
+            key, at = self._committer.unwrap_with_time(row[0], row[1], unit_id, bytes(row[2]), row[3])
         else:
             scope_key_ref = self._committer.scope_key_ref(self.conn, scope_id)
-            key = os.urandom(crypto.KEY_BYTES)
+            key, at = os.urandom(crypto.KEY_BYTES), cache.clock()
             key_id = new_id()
             wrapped = self._committer.kms.wrap(
                 scope_key_ref, key, crypto.wrap_context(self.tenant_id, key_id, 1, unit_id))
@@ -119,7 +142,7 @@ class Txn:
                 "key_id": key_id, "key_version": 1, "key_kind": "unit_data",
                 "subject_ref": unit_id, "wrapped_key": wrapped, "scope_key_ref": scope_key_ref,
                 "copies": [{"wrapper": "kms", "identity": scope_key_ref}], "state": "live"})
-        self._unit_keys[unit_id] = key
+        self._unit_keys[unit_id] = (key, at)
         return key
 
     def seal(self, unit_id: str, scope_id: str, purpose: str, value: object) -> bytes:
@@ -137,22 +160,21 @@ class Txn:
         self._outbox.append((event_kind, refs))
 
 
-_TEXT_ARRAY_COLUMNS = {("record", "source_classes"), ("record", "restriction_tags")}
-
-
-def _is_text_array(table: str, column: str) -> bool:
-    return (table, column) in _TEXT_ARRAY_COLUMNS
+_TEXT_ARRAYS = {("record", "source_classes"), ("record", "restriction_tags")}
 
 
 class Committer:
     """The tenant's single committer, held by one ``upmsd`` process."""
 
-    def __init__(self, conninfo: str, tenant_id: str, kms: crypto.Kms,
+    def __init__(self, conninfo: str, tenant_id: str, kms: crypto.Kms, request_key: bytes,
                  key_cache: crypto.KeyCache | None = None,
                  lease_seconds: int = LEASE_SECONDS) -> None:
+        if len(request_key) < 32:
+            raise ValueError("the request key is at least 256 bits")
         self.conninfo = conninfo
         self.tenant_id = tenant_id
         self.kms = kms
+        self.request_key = request_key
         self.key_cache = key_cache or crypto.KeyCache()
         self.lease_seconds = lease_seconds
         self.holder = f"{socket.gethostname()}:{os.getpid()}:{new_id()}"
@@ -165,6 +187,11 @@ class Committer:
 
     def acquire(self) -> int:
         lock_conn = psycopg.connect(self.conninfo, autocommit=True)
+        try:
+            migrate.require_current(lock_conn)          # §5.4: never serve an unknown schema
+        except BaseException:
+            lock_conn.close()
+            raise
         key = _lock_key(self.tenant_id)
         got = lock_conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[0]
         if not got:
@@ -220,26 +247,43 @@ class Committer:
             raise UpmsError("not_found_or_unauthorized")
         return row[0]
 
-    def unwrap(self, key_id: str, version: int, subject_ref: str, wrapped: bytes,
-               scope_key_ref: str) -> bytes:
+    def unwrap_with_time(self, key_id: str, version: int, subject_ref: str, wrapped: bytes,
+                         scope_key_ref: str) -> tuple[bytes, float]:
         def do() -> bytes:
             try:
                 return self.kms.unwrap(scope_key_ref, wrapped,
                                        crypto.wrap_context(self.tenant_id, key_id, version, subject_ref))
             except crypto.KmsUnavailable:
                 raise UpmsError("payload_unavailable", reason="kms") from None
-        return self.key_cache.get(key_id, version, subject_ref, do)
+        return self.key_cache.get_with_time(key_id, version, subject_ref, do)
+
+    def unwrap(self, key_id: str, version: int, subject_ref: str, wrapped: bytes,
+               scope_key_ref: str) -> bytes:
+        return self.unwrap_with_time(key_id, version, subject_ref, wrapped, scope_key_ref)[0]
 
     def open_result(self, conn: psycopg.Connection, result_id: str) -> dict:
+        """The stored result of ``result_id``.
+
+        If its content was deleted under the ordinary lifecycle, the surviving
+        receipt (outcome and error code) is returned with ``result_content_deleted``
+        (core §12.4); a missing record is reported as ``result_missing``.
+        """
         row = conn.execute(
-            "SELECT r.sealed, k.key_id, k.key_version, k.wrapped_key, k.scope_key_ref"
+            "SELECT r.sealed, r.outcome, r.error_code, k.key_id, k.key_version, k.wrapped_key,"
+            "       k.scope_key_ref"
             " FROM canonical.result_record r LEFT JOIN canonical.key_inventory k"
             "   ON k.subject_ref = r.result_id AND k.key_kind = 'unit_data' AND k.state = 'live'"
             " WHERE r.result_id = %s", (result_id,)).fetchone()
-        if row is None or row[0] is None or row[1] is None:
+        if row is None:
             return {"result_missing": result_id}
-        key = self.unwrap(row[1], row[2], result_id, row[3], row[4])
-        return json.loads(crypto.open_sealed(key, self.tenant_id, result_id, "result", row[0]))
+        sealed, outcome, error_code = row[0], row[1], row[2]
+        if sealed is None or row[3] is None:
+            receipt = {"outcome": outcome, "result_content_deleted": result_id}
+            if error_code is not None:
+                receipt["error"] = error_code
+            return receipt
+        key = self.unwrap(row[3], row[4], result_id, bytes(row[5]), row[6])
+        return json.loads(crypto.open_sealed(key, self.tenant_id, result_id, "result", bytes(sealed)))
 
     # ------------------------------------------------------------ commit
 
@@ -259,8 +303,7 @@ class Committer:
 
     def _store_result(self, txn: Txn, *, principal: str, request_id: str, operation: str,
                       digest: bytes, outcome: str, result: dict, result_scope: str,
-                      log_position: int | None) -> str:
-        result_id = new_id()
+                      result_id: str, log_position: int | None) -> None:
         error_code = result.get("error") if outcome == "void" else None
         txn.insert("result_record", {
             "result_id": result_id, "operation": operation, "outcome": outcome,
@@ -268,9 +311,8 @@ class Committer:
             "sealed": txn.seal(result_id, result_scope, "result", result)})
         txn.insert("idempotency", {
             "principal": principal, "request_id": request_id, "operation": operation,
-            "argument_digest": digest, "outcome": outcome, "result_ref": result_id,
+            "request_digest": digest, "outcome": outcome, "result_ref": result_id,
             "log_position": log_position})
-        return result_id
 
     def _finish(self, txn: Txn) -> None:
         for scope_id, (evidence, barrier) in txn._epochs.items():
@@ -286,48 +328,63 @@ class Committer:
             txn.insert("outbox", {"event_kind": kind, "refs": refs})
 
     def commit(self, *, principal: str, request_id: str, operation: str, logical_args: dict,
-               result_scope: str, apply: Callable[[Txn], dict],
-               log_position: int | None = None) -> CommitResult:
+               result_scope: str, authorize: Callable[[Txn], None], apply: Callable[[Txn], dict],
+               log_position: int | None = None, result_id: str | None = None) -> CommitResult:
         """Run one mutating operation as one canonical transaction (§6.1, §6.2).
 
-        ``apply`` performs the operation's checks and appends and returns its
-        structured result; it raises ``UpmsError`` to refuse. ``result_scope``
-        is the scope whose key wraps the result record's own unit key.
+        ``authorize`` checks the caller's rights and raises ``UpmsError`` to
+        refuse; it runs on every call, a retry included, before any stored
+        result is returned. ``apply`` performs the operation's checks and
+        appends and returns its structured result. ``result_scope`` is the scope
+        whose key wraps the result record's unit key. A log-first operation
+        passes its entry's position and the result identity it pre-allocated
+        (§14.1–§14.2); both terminal paths use that identity.
         """
-        digest = canonical.argument_digest(operation, logical_args)
+        if result_id is not None and not is_id(result_id):
+            raise ValueError("result_id must be an identifier")
+        if not request_id or len(request_id) > 128:
+            raise ValueError("request_id must be 1 to 128 characters")
+        digest = request_digest(self.request_key, self.tenant_id, principal, request_id,
+                                canonical.argument_digest(operation, logical_args))
         with self._commit_lock:
             return self._commit(principal, request_id, operation, digest, result_scope,
-                                apply, log_position)
+                                authorize, apply, log_position, result_id or new_id())
 
-    def _commit(self, principal: str, request_id: str, operation: str, digest: bytes,
-                result_scope: str, apply: Callable[[Txn], dict],
-                log_position: int | None) -> CommitResult:
+    def _commit(self, principal, request_id, operation, digest, result_scope, authorize, apply,
+                log_position, result_id) -> CommitResult:
         conn = self._connection()
+        refusal: UpmsError | None = None
         try:
             with conn.transaction():
                 position, at = self._begin(conn)
+                txn = Txn(conn, self.tenant_id, position, at, self)
                 prior = conn.execute(
-                    "SELECT argument_digest, outcome, result_ref FROM canonical.idempotency"
+                    "SELECT request_digest, outcome, result_ref FROM canonical.idempotency"
                     " WHERE tenant_id = %s AND principal = %s AND request_id = %s",
                     (self.tenant_id, principal, request_id)).fetchone()
+                try:
+                    authorize(txn)
+                except UpmsError as e:
+                    if prior is not None or e.code not in TERMINAL:
+                        raise            # a stored result is never overwritten by a later refusal
+                    raise _Refused() from e
                 if prior is not None:
-                    if bytes(prior[0]) != digest:
+                    if not hmac.compare_digest(bytes(prior[0]), digest):
                         raise UpmsError("idempotency_conflict", request_id=request_id)
                     # Nothing new is written; the position allocation rolls back.
                     stored = self.open_result(conn, prior[2])
                     raise _Replay(CommitResult(None, prior[1], stored, True, prior[2]))
-                txn = Txn(conn, self.tenant_id, position, at, self)
                 try:
                     result = apply(txn)
                 except UpmsError as e:
-                    if e.code in NOT_RECORDED:
+                    if e.code not in TERMINAL:
                         raise
                     raise _Refused() from e    # rolls back everything apply wrote
                 self._finish(txn)
-                result_id = self._store_result(
-                    txn, principal=principal, request_id=request_id, operation=operation,
-                    digest=digest, outcome="committed", result=result,
-                    result_scope=result_scope, log_position=log_position)
+                self._store_result(txn, principal=principal, request_id=request_id,
+                                   operation=operation, digest=digest, outcome="committed",
+                                   result=result, result_scope=result_scope,
+                                   result_id=result_id, log_position=log_position)
                 return CommitResult(position, "committed", result, False, result_id)
         except _Replay as r:
             return r.result
@@ -338,10 +395,10 @@ class Committer:
         with conn.transaction():
             position, at = self._begin(conn)
             txn = Txn(conn, self.tenant_id, position, at, self)
-            result_id = self._store_result(
-                txn, principal=principal, request_id=request_id, operation=operation,
-                digest=digest, outcome="void", result=result, result_scope=result_scope,
-                log_position=log_position)
+            self._store_result(txn, principal=principal, request_id=request_id, operation=operation,
+                               digest=digest, outcome="void", result=result,
+                               result_scope=result_scope, result_id=result_id,
+                               log_position=log_position)
         return CommitResult(position, "void", result, False, result_id)
 
 

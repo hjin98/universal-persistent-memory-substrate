@@ -4,7 +4,7 @@
 -- Protected fields (italic in §5.2) never appear as plaintext columns. Each
 -- table's protected fields are serialized together and sealed under the data
 -- key of the row's deletion unit (§15) into one `sealed` bytea column; the
--- mapping from table to unit is in src/upms/db/README.md. Where a constraint
+-- mapping from table to unit is reading I-1 of src/upms/README.md. Where a constraint
 -- needs a protected value (key_registry_entry's identifier), the column holds
 -- a keyed hash instead (§9.6).
 --
@@ -173,7 +173,7 @@ CREATE TABLE canonical.record (
   logical_id        text NOT NULL,
   kind              text NOT NULL CHECK (kind IN
                       ('event', 'rendering', 'coordination', 'key_registry_entry',
-                       'control', 'processing')),
+                       'control', 'processing', 'release')),
   home_scope        text NOT NULL REFERENCES canonical.scope,
   owner             text NOT NULL,
   schema_version    integer NOT NULL CHECK (schema_version >= 1),
@@ -223,7 +223,9 @@ CREATE TABLE canonical.span (
   byte_start           bigint NOT NULL CHECK (byte_start >= 0),
   byte_end             bigint NOT NULL,
   source_class         text NOT NULL CHECK (source_class IN ('A', 'R', 'X', 'C', 'M')),
-  language             text NOT NULL CHECK (language = 'und' OR language ~ '^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$'),
+  -- A superset of BCP 47's syntax (subtags of 1 to 8 ASCII letters or digits);
+  -- upms.bcp47 checks well-formedness before a tag is written.
+  language             text NOT NULL CHECK (language ~ '^[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*$'),
   script               text,
   language_confidence  numeric(4, 3) CHECK (language_confidence BETWEEN 0 AND 1),
   notation             text,
@@ -400,12 +402,19 @@ CREATE TABLE canonical.idempotency (
   commit_position  bigint NOT NULL,
   committed_at     timestamptz NOT NULL,
   operation        text NOT NULL,
-  argument_digest  bytea NOT NULL CHECK (length(argument_digest) = 32),
+  -- HMAC-SHA-256 under the tenant's request key of (tenant, principal,
+  -- request_id, argument digest): never the unkeyed digest of the arguments,
+  -- which would let a copy of the database confirm guessed content (core §5.6).
+  request_digest   bytea NOT NULL CHECK (length(request_digest) = 32),
   outcome          text NOT NULL CHECK (outcome IN ('committed', 'void')),
   result_ref       text NOT NULL REFERENCES canonical.result_record,
   log_position     bigint,             -- the operation entry's position (§14.2 step 3)
   PRIMARY KEY (tenant_id, principal, request_id)
 );
+-- One row per recovery-log operation entry: the log is per tenant and its
+-- positions never repeat; start-up step (d) looks rows up by position.
+CREATE UNIQUE INDEX idempotency_log_position
+  ON canonical.idempotency (tenant_id, log_position) WHERE log_position IS NOT NULL;
 
 CREATE TABLE canonical.plan (
   plan_id           text PRIMARY KEY,
@@ -417,8 +426,9 @@ CREATE TABLE canonical.plan (
   sealed            bytea NOT NULL     -- query_text
 );
 
+-- A release record is a record revision of kind 'release' (§5.2, §5.3).
 CREATE TABLE canonical.release (
-  release_id          text PRIMARY KEY,
+  release_id          text PRIMARY KEY REFERENCES canonical.record,
   tenant_id           text NOT NULL REFERENCES upms_meta.tenant,
   commit_position     bigint NOT NULL,
   committed_at        timestamptz NOT NULL,
@@ -553,6 +563,9 @@ RESET ROLE;
 GRANT USAGE ON SCHEMA canonical, upms_meta TO upms_core;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA canonical TO upms_core;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA upms_meta TO upms_core;
+-- upmsd checks the schema version at start (§5.4) and may read, never change, the migration record.
+GRANT USAGE ON SCHEMA upms_migration TO upms_core;
+GRANT SELECT ON upms_migration.record TO upms_core;
 -- session_group_history is append-only (§4.3).
 REVOKE UPDATE, DELETE ON canonical.session_group_history FROM upms_core;
 GRANT USAGE ON SCHEMA serving TO upms_core;

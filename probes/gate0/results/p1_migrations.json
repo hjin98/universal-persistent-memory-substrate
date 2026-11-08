@@ -3,20 +3,20 @@
   "postgres": "postgres (PostgreSQL) 16.15",
   "psycopg": "3.3.8",
   "code_schema_version": 1,
-  "migration_digest": "0d3cca0cb02b4f29f7a16bfa05ea056f0a2c25fcc47f0440fd98624efb661ae5"
+  "migration_digest": "ef04fdb55b27fe45f4b245acff42fc77b5ddf529a810bb7afd4a51fb8adf4deb"
  },
  "migration": {
   "applied": [
    1
   ],
   "version": 1,
-  "seconds": 0.8,
+  "seconds": 0.67,
   "rerun_applied": []
  },
  "interrupted_migration": [
   {
    "round": 0,
-   "kill_after_s": 0.79,
+   "kill_after_s": 0.661,
    "child_rc": 1,
    "after_restart": {
     "version": 0,
@@ -27,7 +27,7 @@
   },
   {
    "round": 1,
-   "kill_after_s": 0.36,
+   "kill_after_s": 0.302,
    "child_rc": 1,
    "after_restart": {
     "version": 0,
@@ -38,7 +38,7 @@
   },
   {
    "round": 2,
-   "kill_after_s": 0.178,
+   "kill_after_s": 0.149,
    "child_rc": 1,
    "after_restart": {
     "version": 0,
@@ -49,7 +49,7 @@
   },
   {
    "round": 3,
-   "kill_after_s": 0.239,
+   "kill_after_s": 0.2,
    "child_rc": 1,
    "after_restart": {
     "version": 0,
@@ -60,7 +60,7 @@
   },
   {
    "round": 4,
-   "kill_after_s": 0.443,
+   "kill_after_s": 0.371,
    "child_rc": 1,
    "after_restart": {
     "version": 0,
@@ -73,52 +73,67 @@
  "crash_rounds": [
   {
    "round": 0,
-   "acknowledged_total": 173,
-   "acknowledged_this_round": 173,
+   "acknowledged_total": 149,
+   "acknowledged_this_round": 149,
    "writer_exit": "writer_exit server_gone AdminShutdown",
    "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
    "acked_event_missing": 0,
-   "positions_unique": true
+   "positions_increase_in_ack_order": true
   },
   {
    "round": 1,
-   "acknowledged_total": 373,
-   "acknowledged_this_round": 200,
+   "acknowledged_total": 314,
+   "acknowledged_this_round": 165,
    "writer_exit": "writer_exit server_gone AdminShutdown",
    "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
    "acked_event_missing": 0,
-   "positions_unique": true
+   "positions_increase_in_ack_order": true
   },
   {
    "round": 2,
-   "acknowledged_total": 519,
-   "acknowledged_this_round": 146,
+   "acknowledged_total": 444,
+   "acknowledged_this_round": 130,
    "writer_exit": "writer_exit server_gone AdminShutdown",
    "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
    "acked_event_missing": 0,
-   "positions_unique": true
+   "positions_increase_in_ack_order": true
   },
   {
    "round": 3,
-   "acknowledged_total": 753,
-   "acknowledged_this_round": 234,
+   "acknowledged_total": 629,
+   "acknowledged_this_round": 185,
    "writer_exit": "writer_exit server_gone AdminShutdown",
    "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
    "acked_event_missing": 0,
-   "positions_unique": true
+   "positions_increase_in_ack_order": true
   },
   {
    "round": 4,
-   "acknowledged_total": 950,
-   "acknowledged_this_round": 197,
+   "acknowledged_total": 806,
+   "acknowledged_this_round": 177,
    "writer_exit": "writer_exit server_gone AdminShutdown",
    "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
    "acked_event_missing": 0,
-   "positions_unique": true
+   "positions_increase_in_ack_order": true
   }
  ],
- "initdb_s": 1.13,
- "start_s": 0.1,
+ "initdb_s": 0.86,
+ "start_s": 0.11,
  "settings": {
   "data_checksums": "on",
   "wal_level": "replica",
@@ -128,13 +143,15 @@
  },
  "checksums": {
   "rc": 0,
-  "output": "Checksum operation completed\nFiles scanned:   4447\nBlocks scanned:  10453\nBad checksums:  0\nData checksum version: 1"
+  "output": "Checksum operation completed\nFiles scanned:   4305\nBlocks scanned:  10266\nBad checksums:  0\nData checksum version: 1"
  },
  "verdict": {
   "all_crash_rounds_valid": true,
   "checksums_ok": true,
   "migrations_apply": true,
   "interrupted_migrations_consistent": true,
-  "no_acknowledged_commit_lost": true
+  "no_acknowledged_commit_lost": true,
+  "recovered_results_equal_acknowledged": true,
+  "positions_increase_in_ack_order": true
  }
 }
