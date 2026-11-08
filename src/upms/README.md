@@ -1,6 +1,6 @@
 # UPMS implementation: Slice 1a-core
 
-This package implements the accepted Slice 1a-core D4 specification 0.36 with its evidence specification 1.38 (`workplans/active/UPMS_Owner_Ratification_Core_6_26_D4_0_36_Evidence_1_38_2026-11-07.md`), under the proposed pilot profile 0.42. The specification governs; where this code and D4 0.36 differ, the code is wrong unless a reading below has been accepted. Candidate D4 0.37 (owner decision D-150) changes one start-up rule; the code keeps 0.36's more conservative behaviour until 0.37 is ratified (see `logged.py`).
+This package implements the accepted Slice 1a-core D4 specification 0.36 with its evidence specification 1.38 (`workplans/active/UPMS_Owner_Ratification_Core_6_26_D4_0_36_Evidence_1_38_2026-11-07.md`), under the proposed pilot profile 0.42. The specification governs; where this code and D4 0.36 differ, the code is wrong unless a reading below has been accepted. Candidate D4 0.38 (with 0.37's single rule change, owner decision D-150) changes one start-up rule; the code keeps 0.36's more conservative behaviour until it is ratified (see `logged.py`).
 
 Implementation continues before Gate 0 passes by owner decision D-151 (`workplans/active/UPMS_Owner_Decisions_Implementation_Startup_2026-11-08.md`).
 
@@ -31,7 +31,7 @@ The code was written by Claude (AI, Opus 5.5) under SSDP 7.2.1. It is not accept
 | Payload object store | §8.2 steps 4–7, §3.2, §22 | `objectstore.py` |
 | Language tags | §8.3 | `lang.py` |
 
-**Increment 3, operations** (not yet reviewed):
+**Increment 3, operations** (reviewed NO-PASS by Astra in `workplans/active/UPMS_Slice_1a_Core_Increment_3_D4_0_37_Astra_Review.md`; findings F-I3-01 to F-I3-14 repaired, see "Review repairs (third review)" below):
 
 | Part | D4 | Module |
 | --- | --- | --- |
@@ -39,6 +39,12 @@ The code was written by Claude (AI, Opus 5.5) under SSDP 7.2.1. It is not accept
 | Outbox consumers: watermark, deduplication, in-order blocking | §6.3 | `outbox.py` |
 | Authentication and authorization: permissions, own-record entitlement, session grant, tags, tombstones, archive | §4.2, §4.4, §7.1, §7.2 | `authz.py` |
 | Sessions and context-sharing groups | §4.3 | `sessions.py` |
+
+**Increment 4, release** (not yet reviewed):
+
+| Part | D4 | Module |
+| --- | --- | --- |
+| Release rights, release records at the read re-check, barrier fencing and the bounded wait, exposure edges | §13 | `release.py` |
 
 Tests are in `tests/` and run against a real PostgreSQL 16 server (see `tests/README.md`).
 
@@ -59,7 +65,8 @@ Each is a D4 concretization choice. If a reviewer finds that one changes the spe
 | I-9 | Event channels are named `direct_entry`, `agent_note`, `captured_turn` and `task_checkpoint`; `archive_state` is `active` or `archived`. | §8.1, §5.2 name the channels' meanings, not their spellings |
 | I-10 | The canonical serialization of logical arguments is JSON with sorted keys and no floating-point values. | §6.2 "a canonical serialization" |
 | I-11 | `LocalKeyStore` (profile option c) is used until the owner's OpenBao deployment exists (D-126). It is **not a qualifying KMS**, and per-unit erasure is not claimed with it. | Profile 0.42 §3.6; §15 |
-| I-12 | Language tags (revised after F-I2-11): spans split at script boundaries and at language-run boundaries, where Latin runs are split into sentences and same-language neighbours merged, and Han next to kana is detected as one Japanese candidate. The all-language detector picks a candidate; a pilot candidate (English, Chinese) takes its confidence from a detector over the pilot languages only; below 0.8 the tag is `und`. Chinese runs get script `Hans` or `Hant` by GB 2312 / Big5 encodability, or `Hani` when ambiguous; only `Hans` routes to §9.1's dictionary analyzer. Confidences are quantized to 6 decimals because lingua's all-language values vary in the 16th digit between calls; a value within about 1e-16 of a boundary may still round either way. A language change inside one sentence is not split. The fixed evaluation set in `tests/test_lang.py` records the rule's outcomes. | §8.3; §9.1's `zh-Hans` route; core §14.2's 0.8 threshold; over all languages plain English scores about 0.6, and over the pilot languages alone French is called English |
+| I-12 | Language tags (revised after F-I2-11): spans split at script boundaries and at language-run boundaries, where Latin runs are split into sentences and same-language neighbours merged, and Han next to kana is detected as one Japanese candidate. The all-language detector picks a candidate; a pilot candidate (English, Chinese) takes its confidence from a detector over the pilot languages only; below 0.8 the tag is `und`. Chinese runs get script `Hans` or `Hant` by GB 2312 / Big5 encodability, or `Hani` when ambiguous; only `Hans` routes to §9.1's dictionary analyzer. Confidences are quantized to 6 decimals because lingua's all-language values vary in the 16th digit between calls; a value within about 1e-16 of a boundary may still round either way. A language change inside one sentence is not split. The fixed evaluation set in `tests/test_lang.py` records the rule's outcomes. | §8.3; §9.1's `zh-Hans` route; core §14.2's 0.8 threshold; over all languages plain English scores about 0.6, and over the pilot languages alone French is called English | A language change inside one sentence is split where lingua's multi-language detection proposes a boundary, snapped to clause punctuation within 25 characters or else to a word boundary, and each piece is detected again (F-I3-03); a piece below 0.8 is `und` even when the split is right.
+| I-14 | Ingestion identity (§5.2 event; core §9.1): an event already captured under the same `(source_namespace, source_message_id, source_revision)` is found before quota is charged. Equal bytes, compared by a keyed digest bound to the identity (`event.content_hmac`), are the same event and return it; different bytes are refused with `capture_rejected{reason: ingestion_identity_conflict}` and nothing is overwritten. | T10 (c); D4 §18 names no code of its own for this refusal, so `capture_rejected` with a reason is used |
 | I-13 | A request is identified only by keyed digests under the **request key**, derived from the recovery-log key (HKDF-SHA-256): the **request reference**, an HMAC of (tenant, principal, `request_id`), keys the idempotency row; the **request digest**, an HMAC of (reference, argument digest), detects changed arguments. Neither the plaintext `request_id` nor an unkeyed digest of the arguments is stored (F-I1-01). A log entry's request binding carries the same two values, so start-up decides and applies an entry from the log alone (F-I2-02); this is how D4 §14.1's "keyed digest of `request_id` … under the log key" is realized. The log key is KMS state that `upms init` creates and the secondary node must hold (§15); until then the caller supplies the request key. | Core §5.6; D4 §6.2, §14.1 |
 
 ## Review repairs (increment 1)
@@ -97,6 +104,26 @@ Each is a D4 concretization choice. If a reviewer finds that one changes the spe
 | F-I2-12 I-5 liveness | I-5 corrected | — |
 
 **Mutants.** For each repair of both reviews the author ran a hand mutant that undoes it; every one makes the suite fail except one equivalent mutant: copying the permission entry instead of rebuilding it changes nothing once `validate` has required exactly the keys `who` and `rights` (F-I2-06's rebuild is defensive).
+
+## Review repairs (third review)
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| SC-I3-01 evidence case identity | Evidence 1.40: RL-1(n), oracle and mutants in their columns, independent fixtures; D4 0.38 and profile 0.44 name it | — |
+| F-I3-01 malformed retry takes a pending identity | Pending entry and stored row looked up before validation | `test_i3_01_malformed_retry_cannot_take_a_pending_identity` |
+| F-I3-02 publish durability, poisoned name | Durable temporary file and atomic link; matching retries synchronize | `test_interrupted_write_does_not_poison_the_name`, `test_retry_after_fsync_failure_synchronizes_the_object` |
+| F-I3-03 runs inside a sentence | I-12 revised | `test_language_run_inside_one_sentence`, evaluation set |
+| F-I3-04 acknowledged without publication | `ensure_published` before every acknowledgement | `test_f04_replay_completes_an_unpublished_payload`, `test_f04_unrecoverable_payload_is_not_acknowledged` |
+| F-I3-05 plaintext digest in `payload_ref` | Ciphertext digest and run in `payload_ref`; keyed `content_hmac` | `test_f05_no_plaintext_digest_is_stored`, the payload read through `ObjectStore.get` |
+| F-I3-06 ownership for the right | Capture needs `write`, permission revisions `manage` | `test_f06_revoked_write_refuses_direct_entry`, `test_i3_06_revoked_manage_refuses_a_permission_revision`, `test_write_without_read_and_revoked_write` |
+| F-I3-07 unreadable referents | `authz.rights_on` at commit | `test_f07_unreadable_referents_are_refused` |
+| F-I3-08 unknown state, `other` | Unknown state denies first; `other` is the tenant's human users | `test_unknown_permission_state_denies_before_entitlement`, `test_other_means_tenant_humans_not_services` |
+| F-I3-09 refusal for an absent scope | `Committer.result_scope_for` | `test_f09_refusal_for_an_absent_scope_is_stored` |
+| F-I3-10 quota before deduplication | Identity resolved first | `test_f10_duplicate_delivery_at_full_quota` |
+| F-I3-11 unknown fork parent | Refused | `test_per_session_resume_and_fork` |
+| F-I3-12 mixed tenants | Every identity bound to the committer's tenant | `TenantBinding` |
+| F-I3-13 manifest after input | Manifest and attempt commit before tagging | `test_f13_manifest_commits_before_the_processor_runs` |
+| F-I3-14 stale mapping, I-14 | `tests/README.md` mapping; I-14 defined | — |
 
 Schema version 1 was corrected in place rather than by later migrations, since no deployed database exists; its digest changed accordingly.
 

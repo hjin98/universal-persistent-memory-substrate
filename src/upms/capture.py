@@ -9,7 +9,7 @@ Pipeline (§8.2):
    exceeded limit is ``capture_rejected{reason}`` before anything is stored.
 2. **Never-store check**: deterministic patterns only (``NEVER_STORE``); a
    match is ``never_store_match{category}``.
-3. **Ingestion identity** (T10 c; reading I-14): an event already captured
+3. **Ingestion identity** (T10 c; reading I-14 in README.md): an event already captured
    under the same identity is found before any quota is charged. Equal bytes
    (compared by a keyed digest, never a plaintext hash, F-I3-05) are the same
    event; different bytes are ``capture_rejected{reason:
