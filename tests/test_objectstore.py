@@ -21,7 +21,7 @@ class Store(unittest.TestCase):
         for d in (self.root, self.s.staging, self.s.objects):
             self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
         st = self.s.stage(new_id(), new_id(), b"ct")
-        self.assertEqual(stat.S_IMODE(os.stat(st.path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.s.staging, st.name)).st_mode), 0o600)
 
     def test_stage_publish_get(self):
         unit = new_id()
@@ -30,7 +30,7 @@ class Store(unittest.TestCase):
             self.s.get(unit, st.digest)
         self.s.publish(st)
         self.assertEqual(self.s.get(unit, st.digest), b"ciphertext")
-        self.assertFalse(os.path.exists(st.path))
+        self.assertFalse(os.path.exists(os.path.join(self.s.staging, st.name)))
         self.s.publish(st)                                  # an identical publish again is a no-op
 
     def test_put_if_absent(self):
@@ -64,6 +64,44 @@ class Store(unittest.TestCase):
         self.now[0] += 1
         self.assertEqual(len(self.s.expire_staged()), 1)
         self.assertIsNone(self.s.find_staged(run, unit, st.digest))
+
+    def test_staged_bytes_changed_before_publish_are_refused(self):          # F-I2-09
+        unit = new_id()
+        st = self.s.stage(new_id(), unit, b"bytes A")
+        with open(os.path.join(self.s.staging, st.name), "r+b") as f:
+            f.write(b"bytes B")
+        with self.assertRaises(ObjectUnavailable) as e:
+            self.s.publish(st)
+        self.assertEqual(e.exception.reason, "staged_object_changed")
+        self.assertFalse(self.s.exists(unit))
+
+    def test_staged_file_replaced_by_a_link_is_refused(self):                # F-I2-10
+        unit = new_id()
+        st = self.s.stage(new_id(), unit, b"payload")
+        outside = os.path.join(tempfile.mkdtemp(), "outside")
+        with open(outside, "wb") as f:
+            f.write(b"payload")
+        path = os.path.join(self.s.staging, st.name)
+        os.unlink(path)
+        os.symlink(outside, path)
+        with self.assertRaises(OSError):
+            self.s.publish(st)
+        self.assertTrue(os.path.exists(outside))
+        self.assertFalse(self.s.exists(unit))
+
+    def test_handles_cannot_name_paths(self):                                 # F-I2-10
+        from upms.objectstore import Staged
+        outside = os.path.join(tempfile.mkdtemp(), "file")
+        with open(outside, "wb") as f:
+            f.write(b"x")
+        forged = Staged("../../" + outside, new_id(), 1, hashlib.sha256(b"x").hexdigest(), 1)
+        with self.assertRaises(ValueError):
+            self.s.publish(forged)
+        other = ObjectStore(os.path.join(tempfile.mkdtemp(), "other"))
+        st = other.stage(new_id(), new_id(), b"elsewhere")
+        with self.assertRaises(ObjectUnavailable):                            # not in this store
+            self.s.publish(st)
+        self.assertTrue(os.path.exists(outside))
 
     def test_names_are_identifiers(self):
         with self.assertRaises(ValueError):

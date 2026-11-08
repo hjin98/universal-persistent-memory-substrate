@@ -2,22 +2,28 @@
 
 A local directory store with put-if-absent and verified reads. It holds
 ciphertext only: callers seal payloads under the unit's data key before
-staging them (§15). Directories are mode 0700 (§3.2, evidence S-7).
+staging them (§15). Directories are mode 0700 and files 0600 (§3.2).
+
+Every file operation is relative to the store's own directory descriptors and
+refuses symbolic links, and a staged object is named by its run and unit, never
+by a path the caller supplies (F-I2-10).
 
 Lifecycle of one payload:
 
 * ``stage``: write under a run-owned staging name, ``fsync`` the file and its
   directory, read the bytes back and verify their SHA-256.
-* ``publish``: after the canonical commit, move the staged object to its
-  committed name with put-if-absent semantics (a hard link that fails if the
-  name exists, then removal of the staged name), and ``fsync`` both directories.
-  Publishing an identical object again is a no-op; different bytes under a
+* ``publish``: after the canonical commit, read the staged file, verify its
+  size and digest, and write **those verified bytes** under the committed name
+  with put-if-absent semantics (``O_EXCL``), ``fsync`` file and directory, then
+  remove the staged name. A staged file changed after staging is refused, and
+  a change after verification cannot reach the committed object (F-I2-09).
+  Publishing an identical object again is a no-op; other bytes under a
   committed name are refused.
 * ``get``: read a committed object and verify its digest; a missing or
   corrupted object raises ``ObjectUnavailable``, never returns other bytes.
 * ``expire_staged``: remove staged objects whose run-owned expiry (1 h) has
-  passed, so a crash before the commit leaves nothing behind (§8.2 step 6).
-* ``find_staged``: start-up recovery looks for a staged object by run and
+  passed (§8.2 step 6).
+* ``find_staged``: start-up recovery looks for a staged object by run, unit and
   digest to complete an interrupted publish (§8.2 step 7).
 """
 from __future__ import annotations
@@ -25,12 +31,14 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass
 
 STAGING_EXPIRY_SECONDS = 3600
-_NAME = re.compile(r"^[a-z2-7]{26}$")
+_ID = re.compile(r"^[a-z2-7]{26}$")
 _STAGED = re.compile(r"^(?P<run>[a-z2-7]{26})\.(?P<unit>[a-z2-7]{26})\.(?P<expiry>\d+)$")
+_NOFOLLOW = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 
 class ObjectUnavailable(Exception):
@@ -47,131 +55,205 @@ class ObjectConflict(Exception):
 
 @dataclass(frozen=True)
 class Staged:
-    path: str
+    """A staged object, named by its run and unit within one store."""
+
+    run_id: str
     unit: str
+    expiry: int
     digest: str
     size: int
 
-
-def _fsync_dir(path: str) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    @property
+    def name(self) -> str:
+        return f"{self.run_id}.{self.unit}.{self.expiry}"
 
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("write made no progress")
+        view = view[n:]
+
+
+def _read_regular(dir_fd: int, name: str) -> bytes:
+    """Read a regular file by name relative to ``dir_fd``, refusing links and other file types."""
+    fd = os.open(name, os.O_RDONLY | _NOFOLLOW, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{name} is not a regular file")
+        chunks = []
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _check_ids(*values: str) -> None:
+    for v in values:
+        if not isinstance(v, str) or not _ID.fullmatch(v):
+            raise ValueError("run and unit must be identifiers")
+
+
 class ObjectStore:
     def __init__(self, root: str, clock=time.time) -> None:
         self.root = root
         self.clock = clock
-        self.staging = os.path.join(root, "staging")
-        self.objects = os.path.join(root, "objects")
-        for d in (root, self.staging, self.objects):
+        for d in (root, os.path.join(root, "staging"), os.path.join(root, "objects")):
             os.makedirs(d, mode=0o700, exist_ok=True)
             os.chmod(d, 0o700)
+        self._staging = os.open(os.path.join(root, "staging"), os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+        self._objects = os.open(os.path.join(root, "objects"), os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+        self.staging = os.path.join(root, "staging")
+        self.objects = os.path.join(root, "objects")
+
+    def close(self) -> None:
+        os.close(self._staging)
+        os.close(self._objects)
+
+    def _shard(self, unit: str, create: bool) -> int | None:
+        name = unit[:2]
+        try:
+            return os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
+        except FileNotFoundError:
+            if not create:
+                return None
+            try:
+                os.mkdir(name, 0o700, dir_fd=self._objects)
+            except FileExistsError:
+                pass
+            os.fsync(self._objects)
+            return os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
 
     def _committed_path(self, unit: str) -> str:
-        if not _NAME.fullmatch(unit):
-            raise ValueError("object names are unit identifiers")
+        """For tests and diagnostics only."""
+        _check_ids(unit)
         return os.path.join(self.objects, unit[:2], unit)
 
     # ---------------------------------------------------------------- staging
 
     def stage(self, run_id: str, unit: str, ciphertext: bytes) -> Staged:
-        if not (_NAME.fullmatch(run_id) and _NAME.fullmatch(unit)):
-            raise ValueError("run and unit must be identifiers")
-        expiry = int(self.clock()) + STAGING_EXPIRY_SECONDS
-        path = os.path.join(self.staging, f"{run_id}.{unit}.{expiry}")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        _check_ids(run_id, unit)
+        st = Staged(run_id, unit, int(self.clock()) + STAGING_EXPIRY_SECONDS,
+                    _digest(ciphertext), len(ciphertext))
+        fd = os.open(st.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600,
+                     dir_fd=self._staging)
         try:
-            view = memoryview(ciphertext)
-            while view:
-                view = view[os.write(fd, view):]
+            _write_all(fd, ciphertext)
             os.fsync(fd)
         finally:
             os.close(fd)
-        _fsync_dir(self.staging)
-        digest = _digest(ciphertext)
-        with open(path, "rb") as f:                      # read back and verify
-            if _digest(f.read()) != digest:
-                os.unlink(path)
-                raise OSError(f"staged object {path} failed read-back verification")
-        return Staged(path, unit, digest, len(ciphertext))
+        os.fsync(self._staging)
+        if _digest(_read_regular(self._staging, st.name)) != st.digest:     # read back and verify
+            os.unlink(st.name, dir_fd=self._staging)
+            raise OSError(f"staged object {st.name} failed read-back verification")
+        return st
 
     def find_staged(self, run_id: str, unit: str, digest: str) -> Staged | None:
-        for name in os.listdir(self.staging):
+        _check_ids(run_id, unit)
+        for name in os.listdir(self._staging):
             m = _STAGED.fullmatch(name)
             if m and m["run"] == run_id and m["unit"] == unit:
-                path = os.path.join(self.staging, name)
-                with open(path, "rb") as f:
-                    data = f.read()
+                try:
+                    data = _read_regular(self._staging, name)
+                except OSError:
+                    continue
                 if _digest(data) == digest:
-                    return Staged(path, unit, digest, len(data))
+                    return Staged(run_id, unit, int(m["expiry"]), digest, len(data))
         return None
 
     def expire_staged(self) -> list[str]:
         now, removed = self.clock(), []
-        for name in os.listdir(self.staging):
+        for name in os.listdir(self._staging):
             m = _STAGED.fullmatch(name)
             if m and int(m["expiry"]) <= now:
-                os.unlink(os.path.join(self.staging, name))
+                os.unlink(name, dir_fd=self._staging)
                 removed.append(name)
         if removed:
-            _fsync_dir(self.staging)
+            os.fsync(self._staging)
         return removed
 
     # ---------------------------------------------------------------- committed objects
 
     def publish(self, staged: Staged) -> None:
-        target = self._committed_path(staged.unit)
-        shard = os.path.dirname(target)
-        if not os.path.isdir(shard):
-            os.makedirs(shard, mode=0o700, exist_ok=True)
-            _fsync_dir(self.objects)
+        _check_ids(staged.run_id, staged.unit)
+        if not isinstance(staged, Staged) or _STAGED.fullmatch(staged.name) is None:
+            raise ValueError("not a staged object of this store")
+        shard = self._shard(staged.unit, create=True)
         try:
-            os.link(staged.path, target)
-        except FileExistsError:
-            with open(target, "rb") as f:
-                if _digest(f.read()) != staged.digest:
-                    raise ObjectConflict(staged.unit) from None
+            try:
+                data = _read_regular(self._staging, staged.name)
+            except FileNotFoundError:
+                # The staged name is gone: an earlier publish completed, or the object is lost.
+                self._check_existing(shard, staged)
+                return
+            if len(data) != staged.size or _digest(data) != staged.digest:
+                raise ObjectUnavailable(staged.unit, "staged_object_changed")
+            try:
+                fd = os.open(staged.unit, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600,
+                             dir_fd=shard)
+            except FileExistsError:
+                self._check_existing(shard, staged)
+            else:
+                try:
+                    _write_all(fd, data)                  # the verified bytes, not the file
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.fsync(shard)
+            os.unlink(staged.name, dir_fd=self._staging)
+            os.fsync(self._staging)
+        finally:
+            os.close(shard)
+
+    def _check_existing(self, shard: int, staged: Staged) -> None:
+        try:
+            existing = _read_regular(shard, staged.unit)
         except FileNotFoundError:
-            # The staged name is gone: an earlier publish completed, or the object is lost.
-            if not os.path.exists(target):
-                raise ObjectUnavailable(staged.unit, "staged_missing") from None
-            with open(target, "rb") as f:
-                if _digest(f.read()) != staged.digest:
-                    raise ObjectConflict(staged.unit) from None
-            return
-        _fsync_dir(shard)
-        if os.path.exists(staged.path):
-            os.unlink(staged.path)
-            _fsync_dir(self.staging)
+            raise ObjectUnavailable(staged.unit, "staged_missing") from None
+        if _digest(existing) != staged.digest:
+            raise ObjectConflict(staged.unit)
 
     def get(self, unit: str, digest: str) -> bytes:
-        path = self._committed_path(unit)
+        _check_ids(unit)
+        shard = self._shard(unit, create=False)
+        if shard is None:
+            raise ObjectUnavailable(unit, "missing")
         try:
-            with open(path, "rb") as f:
-                data = f.read()
+            data = _read_regular(shard, unit)
         except FileNotFoundError:
             raise ObjectUnavailable(unit, "missing") from None
+        finally:
+            os.close(shard)
         if _digest(data) != digest:
             raise ObjectUnavailable(unit, "digest_mismatch")
         return data
 
     def exists(self, unit: str) -> bool:
+        _check_ids(unit)
         return os.path.exists(self._committed_path(unit))
 
     def remove(self, unit: str) -> bool:
         """Remove a committed object (purge, §12); returns whether it existed."""
-        path = self._committed_path(unit)
+        _check_ids(unit)
+        shard = self._shard(unit, create=False)
+        if shard is None:
+            return False
         try:
-            os.unlink(path)
+            os.unlink(unit, dir_fd=shard)
         except FileNotFoundError:
             return False
-        _fsync_dir(os.path.dirname(path))
-        return True
+        else:
+            os.fsync(shard)
+            return True
+        finally:
+            os.close(shard)
