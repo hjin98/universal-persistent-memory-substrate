@@ -1,10 +1,10 @@
 # Review-repair mutant run
 
-- Time: 2026-11-08T11:44:10+00:00
+- Time: 2026-11-08T12:27:42+00:00
 - Runner: `tests/review_mutants.py` (definitions there)
-- Source code (`src/**/*.py`, `*.sql`) SHA-256: `119ab1aed4f1f3d31c689b8a8fac59ff787c7225ccc4d068dd01e82d34aac5e4`
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `a1060146bc11895cefa9cf70ffa4c3bbf5011df51b692d75018118f7278f8668`
 - Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport TCP 127.0.0.1
-- Control run: passed, 151 tests
+- Control run: passed, 153 tests
 
 | Mutant | Finding | File | Edits digest | Intended test | Failing tests | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -18,7 +18,7 @@
 | `i3_07_existence_only` | F-I3-07 | `upms/capture.py` | `1e0decdd159a` | `test_f07_unreadable_referents_are_refused` | test_f07_unreadable_referents_are_refused (tests.test_capture.CaptureRepairs) | **killed** |
 | `i3_08_unknown_state_allows` | F-I3-08 | `upms/authz.py` | `9e388e6b70ff` | `test_unknown_permission_state_denies_before_entitlement` | test_unknown_permission_state_denies_before_entitlement (tests.test_authz.Authz) | **killed** |
 | `i3_08_services_are_other` | F-I3-08 | `upms/authz.py` | `e1af9bcaf304` | `test_other_means_tenant_humans_not_services` | test_other_means_tenant_humans_not_services (tests.test_authz.Authz) | **killed** |
-| `i3_09_target_scope_only` | F-I3-09 | `upms/committer.py` | `6ce4f0fbcb44` | `test_f09_refusal_for_an_absent_scope_is_stored` | test_f09_refusal_for_an_absent_scope_is_stored (tests.test_capture.CaptureRepairs) | **killed** |
+| `i3_09_target_scope_only` | F-I3-09 | `upms/committer.py` | `6ce4f0fbcb44` | `test_f09_refusal_for_an_absent_scope_is_stored` | test_f09_refusal_for_an_absent_scope_is_stored (tests.test_capture.CaptureRepairs); test_i7_02_another_tenants_owner_and_scope_are_refused (tests.test_capture.CaptureRepairs) | **killed** |
 | `i3_10_quota_first` | F-I3-10 | `upms/capture.py` | `b0c92962a90a` | `test_f10_duplicate_delivery_at_full_quota` | test_f10_duplicate_delivery_at_full_quota (tests.test_capture.CaptureRepairs) | **killed** |
 | `i3_11_old_fallback_group` | F-I3-11 | `upms/sessions.py` | `981ebfa59c59` | `test_per_session_resume_and_fork` | test_per_session_resume_and_fork (tests.test_sessions.Sessions) | **killed** |
 | `i3_12_owner_any_tenant` | F-I3-12 | `upms/sessions.py` | `d6a21fd9c1fc` | `test_other_tenants_owner_is_refused` | test_other_tenants_owner_is_refused (tests.test_sessions.TenantBinding) | **killed** |
@@ -44,6 +44,9 @@
 | `i6_03_sync_file_only` | F-I6-03 | `upms/recovery_log.py` | `6c873aa03e21` | `test_reopen_after_failed_directory_sync` | test_reopen_after_failed_directory_sync (tests.test_recovery_log.DirectoryDurability) | **killed** |
 | `i6_04_containment_local_only` | F-I6-04 | `upms/committer.py` | `073281e253ac` | `test_failed_precondition_at_startup_is_contained` | test_failed_precondition_at_startup_is_contained (tests.test_logged.StartupContainment) | **killed** |
 | `i6_05_preflight_eligibility_only` | F-I6-05 | `upms/capture.py` | `daf94e573704` | `test_i6_05_exclusion_after_preflight_is_honoured` | test_i6_05_exclusion_after_preflight_is_honoured (tests.test_capture.CaptureRepairs) | **killed** |
+| `i7_01_send_ignores_containment` | F-I7-01 | `upms/release.py` | `55dce926d6b3` | `test_failed_precondition_at_startup_is_contained` | test_failed_precondition_at_startup_is_contained (tests.test_logged.StartupContainment) | **killed** |
+| `i7_02_capture_any_tenant` | F-I7-02 | `upms/capture.py` | `c76571066611` | `test_i7_02_another_tenants_owner_and_scope_are_refused` | test_i7_02_another_tenants_owner_and_scope_are_refused (tests.test_capture.CaptureRepairs) | **killed** |
+| `i7_03_wait_for_every_right` | F-I7-03 | `upms/release.py` | `cb03ee6bc01b` | `test_barrier_does_not_wait_for_newer_rights` | test_barrier_does_not_wait_for_newer_rights (tests.test_release.Releases); test_barrier_waits_for_senders_and_fails_at_deadline (tests.test_release.Releases) | **killed** |
 
 Equivalent mutants (cannot be killed):
 
