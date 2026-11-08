@@ -34,7 +34,7 @@ class Sessions(TenantCase):
         fork = self.open("per_session", "thread-" + new_id(), parent=k)
         self.assertEqual(fork.result["group_id"], a.result["group_id"])
         orphan = self.open("per_session", "thread-" + new_id(), parent="unknown-parent")
-        self.assertEqual(orphan.result["group_id"], sessions.conservative_group(self.ids["owner"]))
+        self.assertEqual(orphan.result, {"error": "not_found_or_unauthorized"})     # F-I3-11
         stored = self.sql("SELECT session_key_hmac FROM canonical.session WHERE session_id = %s",
                           (a.result["session_id"],))[0][0]
         self.assertNotIn(k.encode(), bytes(stored))
@@ -44,3 +44,28 @@ class Sessions(TenantCase):
     def test_only_the_mcp_transmitter_opens_sessions(self):
         r = self.open("conservative", transmitter=self.ids["services"]["cli"])
         self.assertEqual(r.result, {"error": "forbidden"})
+
+
+class TenantBinding(TenantCase):
+    """F-I3-12: a session cannot mix identities of two tenants."""
+
+    def test_other_tenants_owner_is_refused(self):
+        import os, tempfile
+        from upms import bootstrap, crypto
+        from upms.committer import Committer
+        other_tenant = "other-" + new_id()[:6]
+        kms = crypto.LocalKeyStore(os.path.join(tempfile.mkdtemp(), "k.json"))
+        other = Committer(self.core_dsn, other_tenant, kms, os.urandom(32))
+        other.acquire()
+        try:
+            ids_b = bootstrap.init_tenant(other, server_key=os.urandom(32), owner_credential=os.urandom(32),
+                                          service_credentials={s: os.urandom(32) for s in bootstrap.SERVICES},
+                                          quota_bytes=1 << 20)
+        finally:
+            other.close()
+        r = sessions.session_open(self.committer, owner=ids_b["owner"], transmitter=self.ids["services"]["mcp"],
+                                  request_id=new_id(), integration_name="codex", integration_build="t",
+                                  binding="conservative")
+        self.assertEqual(r.result, {"error": "forbidden"})
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.session WHERE principal_id = %s",
+                                  (ids_b["owner"],)), [(0,)])

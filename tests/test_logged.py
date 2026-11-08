@@ -150,6 +150,31 @@ class Logged(LogCase):
         self.off.up = True
         self.assertEqual(self.set_perms(rid, args).outcome, "committed")
 
+    def test_i3_01_malformed_retry_cannot_take_a_pending_identity(self):
+        rid, args = new_id(), self.args(OPEN)
+        self.off.up = False
+        with self.assertRaises(UpmsError):
+            self.set_perms(rid, args)                             # pending, no canonical row
+        bad = {**args, "entries": [{"who": "owner", "rights": "rwcm", "note": "x"}]}
+        with self.assertRaises(UpmsError) as e:
+            self.set_perms(rid, bad)
+        self.assertEqual(e.exception.code, "idempotency_conflict")
+        self.assertEqual(self.idem(rid), [])                      # nothing stored under the reference
+        self.off.up = True
+        restarted = self.new_ops()
+        self.assertEqual(restarted.resolve_unresolved(), [(self.start + 1, "committed")])
+
+    def test_i3_06_revoked_manage_refuses_a_permission_revision(self):
+        head = self.log.head
+        r = self.set_perms(new_id(), args=self.args([{"who": "owner", "rights": "rw--"}]))
+        self.assertEqual(r.outcome, "committed")                  # the owner gives up manage
+        refused = self.set_perms(new_id(), args=self.args(OPEN))
+        self.assertEqual(refused.result, {"error": "forbidden"})
+        self.assertEqual(self.log.head, head + 2)                 # the refusal logged nothing
+        self.sql("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
+                 " committed_at, entries) VALUES (%s, %s, %s, 1, now(), %s)",
+                 (self.ids["scope"], self.revision() + 1, self.tenant, '[{"who": "owner", "rights": "rwcm"}]'))
+
     def test_f04_pending_entries_resolve_in_position_order(self):
         a, b, args = new_id(), new_id(), self.args()
         self.off.up = False

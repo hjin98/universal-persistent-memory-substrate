@@ -8,7 +8,12 @@ binding decides how sessions map to context-sharing groups:
   that depends on unshared context treats them as one.
 * ``per_session``: a session whose key matches an open session resumes it
   (resume, compaction); a new session gets its own group; a fork is placed
-  in its parent's group.
+  in its parent's group. A fork whose parent is unknown is refused
+  (``not_found_or_unauthorized``): naming a group does not make other
+  sessions share it, so no fallback group is invented (F-I3-11).
+
+Every identity involved (owner, transmitter, scope, resumed session, parent)
+must belong to the committer's tenant (F-I3-12).
 
 The session key is stored only as a keyed hash. Group membership is the
 append-only ``session_group_history``; release contents are immutable once
@@ -50,26 +55,29 @@ def session_open(committer: Committer, *, owner: str, transmitter: str, request_
 
     def authorize(txn: Txn) -> None:
         row = txn.conn.execute(
-            "SELECT (SELECT principal_kind FROM canonical.principal WHERE principal_id = %s),"
-            "       (SELECT service_name FROM canonical.principal WHERE principal_id = %s)",
-            (owner, transmitter)).fetchone()
-        if row[0] != "human" or row[1] != "mcp":       # only upms-mcp opens sessions, for the owner
+            "SELECT (SELECT principal_kind FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s),"
+            "       (SELECT service_name FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s)",
+            (owner, txn.tenant_id, transmitter, txn.tenant_id)).fetchone()
+        if row[0] != "human" or row[1] != "mcp":       # only this tenant's upms-mcp, for its user
             raise UpmsError("forbidden")
 
     def apply(txn: Txn) -> dict:
         key_hmac = _key_hmac(committer, session_key) if session_key else None
         if binding == "per_session" and key_hmac is not None:
             row = txn.conn.execute(
-                "SELECT session_id FROM canonical.session WHERE tenant_id = %s AND session_key_hmac = %s",
-                (txn.tenant_id, key_hmac)).fetchone()
+                "SELECT session_id FROM canonical.session WHERE tenant_id = %s AND session_key_hmac = %s"
+                " AND principal_id = %s", (txn.tenant_id, key_hmac, owner)).fetchone()
             if row is not None:
                 return {"session_id": row[0], "resumed": True}
         parent = None
         if forked_from_key is not None:
             p = txn.conn.execute(
-                "SELECT session_id FROM canonical.session WHERE tenant_id = %s AND session_key_hmac = %s",
-                (txn.tenant_id, _key_hmac(committer, forked_from_key))).fetchone()
-            parent = p[0] if p else None
+                "SELECT session_id FROM canonical.session WHERE tenant_id = %s AND session_key_hmac = %s"
+                " AND principal_id = %s",
+                (txn.tenant_id, _key_hmac(committer, forked_from_key), owner)).fetchone()
+            if p is None:
+                raise UpmsError("not_found_or_unauthorized")     # F-I3-11: fail closed
+            parent = p[0]
         sid = new_id()
         txn.insert("session", {"session_id": sid, "principal_id": owner,
                                "integration_name": integration_name,
@@ -82,8 +90,6 @@ def session_open(committer: Committer, *, owner: str, transmitter: str, request_
             group = txn.conn.execute(
                 "SELECT group_id FROM canonical.session_group_history WHERE session_id = %s"
                 " ORDER BY from_position DESC LIMIT 1", (parent,)).fetchone()[0]
-        elif forked_from_key is not None:
-            group = conservative_group(owner)   # an unknown parent: assume shared context with all
         else:
             group = "session:" + sid
         txn.insert("session_group_history", {"session_id": sid, "from_position": txn.position,
@@ -91,11 +97,7 @@ def session_open(committer: Committer, *, owner: str, transmitter: str, request_
         return {"session_id": sid, "resumed": False, "group_id": group}
 
     with psycopg.connect(committer.conninfo, autocommit=True) as c:
-        row = c.execute("SELECT scope_id FROM canonical.scope WHERE owner = %s AND scope_type = 'personal'",
-                        (owner,)).fetchone()
-    if row is None:
-        raise UpmsError("not_found_or_unauthorized")
-    scope = row[0]
+        scope = committer.result_scope_for(c, owner, None)      # this tenant's user's personal scope
     return committer.commit(principal=transmitter, request_id=request_id, operation="session_open",
                             logical_args=logical, result_scope=scope, authorize=authorize, apply=apply)
 

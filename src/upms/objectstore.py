@@ -185,9 +185,17 @@ class ObjectStore:
     # ---------------------------------------------------------------- committed objects
 
     def publish(self, staged: Staged) -> None:
-        _check_ids(staged.run_id, staged.unit)
+        """Publish the verified staged bytes under the committed name (F-I2-09, F-I3-02).
+
+        The bytes are written to a temporary file in the shard and made durable,
+        then linked to the committed name, which fails if the name exists (an
+        atomic put-if-absent); a crash or error mid-write leaves only the temporary
+        file, never a partial object under the committed name. A retry that finds
+        the committed object establishes its durability before returning.
+        """
         if not isinstance(staged, Staged) or _STAGED.fullmatch(staged.name) is None:
             raise ValueError("not a staged object of this store")
+        _check_ids(staged.run_id, staged.unit)
         shard = self._shard(staged.unit, create=True)
         try:
             try:
@@ -198,30 +206,54 @@ class ObjectStore:
                 return
             if len(data) != staged.size or _digest(data) != staged.digest:
                 raise ObjectUnavailable(staged.unit, "staged_object_changed")
+            tmp = f".tmp.{staged.unit}.{staged.run_id}"
             try:
-                fd = os.open(staged.unit, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600,
-                             dir_fd=shard)
-            except FileExistsError:
-                self._check_existing(shard, staged)
-            else:
+                os.unlink(tmp, dir_fd=shard)                       # a leftover of an interrupted attempt
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=shard)
+            try:
                 try:
-                    _write_all(fd, data)                  # the verified bytes, not the file
+                    _write_all(fd, data)                           # the verified bytes, not the file
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-                os.fsync(shard)
+                try:
+                    os.link(tmp, staged.unit, src_dir_fd=shard, dst_dir_fd=shard, follow_symlinks=False)
+                except FileExistsError:
+                    self._check_existing(shard, staged)
+            finally:
+                try:
+                    os.unlink(tmp, dir_fd=shard)
+                except FileNotFoundError:
+                    pass
+            os.fsync(shard)
             os.unlink(staged.name, dir_fd=self._staging)
             os.fsync(self._staging)
         finally:
             os.close(shard)
 
     def _check_existing(self, shard: int, staged: Staged) -> None:
+        """The committed object must hold the staged bytes; then its durability is established."""
         try:
-            existing = _read_regular(shard, staged.unit)
+            fd = os.open(staged.unit, os.O_RDONLY | _NOFOLLOW, dir_fd=shard)
         except FileNotFoundError:
             raise ObjectUnavailable(staged.unit, "staged_missing") from None
-        if _digest(existing) != staged.digest:
-            raise ObjectConflict(staged.unit)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ObjectConflict(staged.unit)
+            chunks = []
+            while True:
+                b = os.read(fd, 1 << 20)
+                if not b:
+                    break
+                chunks.append(b)
+            if _digest(b"".join(chunks)) != staged.digest:
+                raise ObjectConflict(staged.unit)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(shard)
 
     def get(self, unit: str, digest: str) -> bytes:
         _check_ids(unit)

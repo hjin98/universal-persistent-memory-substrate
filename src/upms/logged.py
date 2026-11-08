@@ -55,7 +55,7 @@ from typing import Protocol
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import recovery_log as rl
+from . import authz, recovery_log as rl
 from .committer import TERMINAL, CommitResult, Committer, Txn
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -118,6 +118,12 @@ class LoggedOperations:
         handler = self.handlers[operation]
         binding = self.committer.binding(principal, request_id, operation, args)   # validates request_id
         with self._lock:
+            conn = self.committer._connection()
+            # The request's durable identity comes first (F-I3-01): a pending entry under this
+            # reference with other arguments is a conflict, and a stored result is replayed or
+            # conflicts, before validation could store a refusal under the reference.
+            pending = self._pending_for(binding)
+            row = self.committer.stored(conn, binding)
             try:
                 state = handler.validate(args)
             except UpmsError as e:
@@ -125,11 +131,8 @@ class LoggedOperations:
             scope = state.get("scope_id")
             if scope in self.contained:
                 raise UpmsError("restore_unresolved", scope=scope)
-            conn = self.committer._connection()
-            row = self.committer.stored(conn, binding)
             if row is not None:
                 return self._stored(binding, operation, handler, state, row, request_id)
-            pending = self._pending_for(binding)
             if pending is None:
                 try:
                     with conn.transaction():
@@ -343,12 +346,14 @@ class PermissionRevision:
                 "entries": sorted(clean, key=lambda e: e["who"])}
 
     def authorize(self, conn: psycopg.Connection, principal: str, state: dict) -> None:
+        """The scope's owner, holding the current ``manage`` right on it (§7.3; F-I3-06)."""
         row = conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s",
                            (state["scope_id"],)).fetchone()
         if row is None:
             raise UpmsError("not_found_or_unauthorized")
         if row[0] != principal:
             raise UpmsError("forbidden")
+        authz.require_scope(conn, authz.Caller(principal), state["scope_id"], "m")
 
     def _current(self, conn: psycopg.Connection, scope: str) -> int | None:
         return conn.execute("SELECT max(revision_no) FROM canonical.permission_revision"

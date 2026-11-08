@@ -115,6 +115,49 @@ class Store(unittest.TestCase):
             self.s.publish(Staged(st.run_id, st.unit, -1, st.digest, st.size))
         self.s.publish(st)                                                     # the real handle works
 
+    def test_interrupted_write_does_not_poison_the_name(self):            # F-I3-02
+        from unittest import mock
+        unit = new_id()
+        st = self.s.stage(new_id(), unit, b"x" * 1000)
+        real_write = os.write
+        calls = []
+
+        def failing(fd, data):
+            calls.append(1)
+            if len(calls) == 1:
+                real_write(fd, bytes(data[:10]))
+                raise OSError("disk full")
+            return real_write(fd, data)
+
+        with mock.patch("upms.objectstore.os.write", side_effect=failing):
+            with self.assertRaises(OSError):
+                self.s.publish(st)
+        self.assertFalse(self.s.exists(unit))
+        self.s.publish(st)                                                  # the retry completes
+        self.assertEqual(self.s.get(unit, st.digest), b"x" * 1000)
+
+    def test_retry_after_fsync_failure_synchronizes_the_object(self):     # F-I3-02
+        from unittest import mock
+        unit = new_id()
+        st = self.s.stage(new_id(), unit, b"payload")
+        real_fsync, synced = os.fsync, []
+
+        def failing_dir_sync(fd):
+            synced.append(fd)
+            if self.s.exists(unit) and not getattr(failing_dir_sync, "done", False):
+                failing_dir_sync.done = True                                # the first sync after the link
+                raise OSError("fsync failed")
+            return real_fsync(fd)
+
+        with mock.patch("upms.objectstore.os.fsync", side_effect=failing_dir_sync):
+            with self.assertRaises(OSError):
+                self.s.publish(st)
+        self.assertTrue(self.s.exists(unit))                                # linked, durability unknown
+        synced.clear()
+        with mock.patch("upms.objectstore.os.fsync", side_effect=lambda fd: (synced.append(fd), real_fsync(fd))):
+            self.s.publish(st)
+        self.assertGreaterEqual(len(synced), 3)                             # object, shard and staging synced
+
     def test_names_are_identifiers(self):
         with self.assertRaises(ValueError):
             self.s.stage(new_id(), "../escape", b"x")
