@@ -1,4 +1,4 @@
-"""Typed errors (D4 0.36 §18).
+"""Typed errors (D4 0.38 §18).
 
 Every error is a code with fields. No field may carry content the caller is
 not allowed to read; callers construct errors with identities and reason

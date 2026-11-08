@@ -176,7 +176,7 @@ MUTANTS += [
     ("i6_04_containment_local_only", "F-I6-04", "upms/committer.py",
      [("        if scope_id in self.contained:\n            raise UpmsError(\"restore_unresolved\", scope=scope_id)",
        "        if False:\n            raise UpmsError(\"restore_unresolved\", scope=scope_id)")],
-     ["test_failed_precondition_at_startup_is_contained"]),
+     ["test_contained_scope_refuses_work"]),
     ("i6_05_preflight_eligibility_only", "F-I6-05", "upms/capture.py",
      [("        if not ok:\n            return False\n", "        if False:\n            return False\n")],
      ["test_i6_05_exclusion_after_preflight_is_honoured"]),
@@ -185,7 +185,7 @@ MUTANTS += [
 MUTANTS += [
     ("i7_01_send_ignores_containment", "F-I7-01", "upms/release.py",
      [("        for s in scopes:\n            committer.check_open(s)\n        state = _move(", "        state = _move(")],
-     ["test_failed_precondition_at_startup_is_contained"]),
+     ["test_contained_scope_refuses_work"]),
     ("i7_02_capture_any_tenant", "F-I7-02", "upms/capture.py",
      [("\" WHERE s.scope_id = %s AND s.tenant_id = %s AND p.tenant_id = %s\",",
        "\" WHERE s.scope_id = %s AND (s.tenant_id = %s OR true) AND (p.tenant_id = %s OR true)\",")],
@@ -227,6 +227,16 @@ MUTANTS += [
     ("i10_01_internal_resolution_reauthorizes", "F-I10-01", "upms/logged.py",
      [("            if request_id is None:\n                # Internal resolution decides", "            if False:\n                # Internal resolution decides")],
      ["test_i10_01_startup_decides_a_self_revocation_without_reauthorizing"]),
+]
+
+MUTANTS += [
+    ("d150_startup_contains", "D-150", "upms/logged.py",
+     [("    def _resolve(self, entry: dict, *, request_id: str | None) -> CommitResult:\n",
+       "    def _resolve(self, entry: dict, *, request_id: str | None) -> CommitResult:\n"
+       "        if request_id is None and not self.handlers[entry[\"kind\"]].preconditions_hold(self.committer._connection(), entry):\n"
+       "            self.committer.contained[entry[\"replayable_state\"][\"scope_id\"]] = entry[\"position\"]\n"
+       "            return CommitResult(None, \"contained\", {}, False, None)\n")],
+     ["test_stale_entry_at_startup_is_voided"]),
 ]
 
 EQUIVALENT = [

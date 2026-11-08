@@ -319,7 +319,7 @@ class Logged(LogCase):
                              "allocated_ids": p.allocated_ids, "result_id": new_id(),
                              "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
                              "preconditions": p.preconditions, "result_scope": p.result_scope})
-            out = self.new_ops().resolve_unresolved(startup=False)   # one pass, no exception
+            out = self.new_ops().resolve_unresolved()   # one pass, no exception
             self.assertEqual(out[0], (self.start + 1, "committed"))
             self.assertEqual(len(out), 2)                        # it reached the later entry too
             self.assertEqual([k for k, p_ in self.kinds() if p_ == 1], ["commit"])   # one decision
@@ -328,7 +328,7 @@ class Logged(LogCase):
                      " commit_position, committed_at, entries) VALUES (%s, %s, %s, 1, now(), %s)",
                      (self.ids["scope"], self.revision() + 1, self.tenant,
                       '[{"who": "owner", "rights": "rwcm"}]'))
-            self.ops.resolve_unresolved(startup=False)
+            self.ops.resolve_unresolved()
 
     def test_f08_decided_effect_reapplies_from_the_entry(self):
         r = self.set_perms(new_id(), args=self.args(CLOSED))
@@ -351,18 +351,15 @@ class Logged(LogCase):
         self.assertEqual(r.outcome, "committed")
 
 
-class StartupContainment(LogCase):
-    """SC-I2-01, interim: at start-up a failed precondition contains the scope (§14.4)."""
+class StartupVoid(LogCase):
+    """D4 0.38 §14.2(d) (D-150; RL-1(n), start-up half): at ordinary start-up a stale entry without
+    a canonical row is decided void with its reason class and receipt, not contained."""
 
-    def test_failed_precondition_at_startup_is_contained(self):
-        from upms import release as release_module
-        from upms.authz import Caller
-        right = release_module.hold(self.committer, scopes=[self.ids["scope"]], connection_id="c", process_id="p")
-        release_module.commit(self.committer, right, caller=Caller(self.ids["owner"]), operation="recall", items=[])
+    def test_stale_entry_at_startup_is_voided(self):
         rid, args = new_id(), self.args()
         self.off.up = False
         with self.assertRaises(UpmsError):
-            self.set_perms(rid, args)
+            self.set_perms(rid, args)                            # logged; then a crash
         # Another revision lands meanwhile (as from an earlier, already decided entry).
         self.sql("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
                  " committed_at, entries) VALUES (%s, %s, %s, 1, now(), %s)",
@@ -370,30 +367,45 @@ class StartupContainment(LogCase):
                   '[{"who": "owner", "rights": "rwcm"}]'))
         self.off.up = True
         restarted = self.new_ops()
-        self.assertEqual(restarted.resolve_unresolved(), [(self.start + 1, "contained")])
-        self.assertEqual(self.kinds(), [("permission_revision", None)])   # not voided
-        with self.assertRaises(UpmsError) as e:
-            self.set_perms(new_id(), ops=restarted)
-        self.assertEqual(e.exception.code, "restore_unresolved")
-        # The containment closes capture and release too, not only log-first operations (F-I6-04).
-        import os as _os, tempfile as _tf
-        from upms import release
+        self.assertEqual(restarted.resolve_unresolved(), [(self.start + 1, "void")])
+        decision = self.log.entries()[-1].body
+        self.assertEqual((decision["kind"], decision["reason_class"], decision["receipt"]["error"]),
+                         ("void", "revision_changed", "revision_conflict"))
+        retry = self.set_perms(rid, args, ops=restarted)          # the retry returns that void result
+        self.assertEqual((retry.replayed, retry.result["error"]), (True, "revision_conflict"))
+        self.assertEqual(self.committer.contained, {})
+
+
+class ContainedScope(LogCase):
+    """A scope contained by restore (§14.4) refuses capture, holds, sending and log-first work."""
+
+    def test_contained_scope_refuses_work(self):
+        from upms import release as release_module
+        from upms.authz import Caller
         from upms.capture import capture_direct
         from upms.objectstore import ObjectStore
-        store = ObjectStore(_os.path.join(_tf.mkdtemp(prefix="upmsobj"), "objects"))
-        with self.assertRaises(UpmsError) as e:
-            capture_direct(self.committer, store, principal=self.ids["owner"], request_id=new_id(),
-                           scope=self.ids["scope"], text=b"after containment")
-        self.assertEqual(e.exception.code, "restore_unresolved")
-        with self.assertRaises(UpmsError) as e:
-            release.hold(self.committer, scopes=[self.ids["scope"]], connection_id="c", process_id="p")
-        self.assertEqual(e.exception.code, "restore_unresolved")
-        with self.assertRaises(UpmsError) as e:                  # a right committed before (F-I7-01)
-            release.begin_send(self.committer, right.right_id)
-        self.assertEqual(e.exception.code, "restore_unresolved")
-        self.assertEqual(self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s",
-                                  (right.right_id,)), [("committed",)])
-        self.committer.contained.clear()
+        right = release_module.hold(self.committer, scopes=[self.ids["scope"]], connection_id="c", process_id="p")
+        release_module.commit(self.committer, right, caller=Caller(self.ids["owner"]), operation="recall", items=[])
+        self.committer.contained[self.ids["scope"]] = 1           # as restore records it
+        try:
+            with self.assertRaises(UpmsError) as e:
+                self.set_perms(new_id())
+            self.assertEqual(e.exception.code, "restore_unresolved")
+            store = ObjectStore(os.path.join(tempfile.mkdtemp(prefix="upmsobj"), "objects"))
+            with self.assertRaises(UpmsError) as e:
+                capture_direct(self.committer, store, principal=self.ids["owner"], request_id=new_id(),
+                               scope=self.ids["scope"], text=b"after containment")
+            self.assertEqual(e.exception.code, "restore_unresolved")
+            with self.assertRaises(UpmsError) as e:
+                release_module.hold(self.committer, scopes=[self.ids["scope"]], connection_id="c", process_id="p")
+            self.assertEqual(e.exception.code, "restore_unresolved")
+            with self.assertRaises(UpmsError) as e:                   # a right committed before (F-I7-01)
+                release_module.begin_send(self.committer, right.right_id)
+            self.assertEqual(e.exception.code, "restore_unresolved")
+            self.assertEqual(self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s",
+                                      (right.right_id,)), [("committed",)])
+        finally:
+            self.committer.contained.clear()
 
 
 class ReplayWithoutAnyRevision(LogCase):

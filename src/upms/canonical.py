@@ -1,4 +1,4 @@
-"""Canonical serialization and argument digests (D4 0.36 §6.2).
+"""Canonical serialization and argument digests (D4 0.38 §6.2).
 
 The argument digest covers only a call's logical arguments, in a canonical
 serialization: JSON with sorted keys, no insignificant whitespace, UTF-8,

@@ -1,4 +1,4 @@
-"""Capture by direct entry: ``capture_direct`` (D4 0.36 §8.1, §8.2, §8.4).
+"""Capture by direct entry: ``capture_direct`` (D4 0.38 §8.1, §8.2, §8.4).
 
 The owner's direct entry through ``upms``: source class A for typed spans and R
 for pasted or file input; no session, so no release ancestry (T63).

@@ -26,7 +26,7 @@ The cluster listens on a Unix-domain socket. In a sandbox that forbids creating 
 
 ## What maps to the evidence specification
 
-| Test | Evidence 1.38/1.40 case or D4 clause | Part realized |
+| Test | Evidence 1.40 case or D4 0.38 clause | Part realized |
 | --- | --- | --- |
 | `test_committer.Commits.test_same_request_returns_first_result`, `test_capture.Capture.test_same_request_is_one_event` | T10 (a) | In-process committer and capture |
 | `test_committer.Commits.test_same_request_other_arguments_conflicts` | T10 (b) | In-process |
@@ -39,7 +39,8 @@ The cluster listens on a Unix-domain socket. In a sandbox that forbids creating 
 | `test_authz` | S-4 and D4 §7.1–§7.2 | No correction state or barriers yet |
 | `test_capture.Capture.test_limits_refuse_before_storage` | C-1 | Inline text; no file input |
 | `test_logged`, `test_recovery_log` | RL-1 (d)–(j) | File copies stand in for the off-site service; restore not built |
-| `test_logged.StartupContainment` | D4 0.36 §14.4's start-up containment, kept by D-150 until D4 0.38 is ratified | **Not** RL-1(n): its oracle (a stale entry decided `void` at ordinary start-up) is unrealized until the code moves to 0.38 |
+| `test_logged.StartupVoid` | RL-1(n), start-up half (D4 0.38 §14.2(d)) | The restore half needs restore, not yet built |
+| `test_logged.ContainedScope` | D4 0.38 §14.4's containment, as restore will record it | Recorded directly; restore not yet built |
 | `test_release` | T02 and T63 parts (§13): rights, fencing, the bounded wait, exposure; tenant and session binding | No send owner process, no `C_ref`/`E_ref` accounting yet |
 | `test_migrate` | D4 §5.4 | — |
 | `test_committer.KeyCacheBounds`, `ReviewRepairs.test_f02_*` | D4 §15 cache bound and barrier drop (S-7 part) | — |

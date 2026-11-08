@@ -1,4 +1,4 @@
-"""Identifiers (D4 0.36 §5.1).
+"""Identifiers (D4 0.38 §5.1).
 
 Logical and revision identifiers are 128-bit random values rendered as
 26-character base32 strings. They are never reused: they come from the

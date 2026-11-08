@@ -1,4 +1,4 @@
-"""Authentication and authorization (D4 0.36 §4.2, §4.4, §7.1, §7.2).
+"""Authentication and authorization (D4 0.38 §4.2, §4.4, §7.1, §7.2).
 
 **Authentication** compares a presented credential's keyed hash with the
 stored one; anything else is ``unauthenticated`` with no further information.

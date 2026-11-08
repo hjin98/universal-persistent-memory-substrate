@@ -1,6 +1,6 @@
 # UPMS implementation: Slice 1a-core
 
-This package implements the accepted Slice 1a-core D4 specification 0.36 with its evidence specification 1.38 (`workplans/active/UPMS_Owner_Ratification_Core_6_26_D4_0_36_Evidence_1_38_2026-11-07.md`), under the proposed pilot profile 0.42. The specification governs; where this code and D4 0.36 differ, the code is wrong unless a reading below has been accepted. Candidate D4 0.38 (with 0.37's single rule change, owner decision D-150) changes one start-up rule; the code keeps 0.36's more conservative behaviour until it is ratified (see `logged.py`).
+This package implements the accepted Slice 1a-core D4 specification 0.38 with its evidence specification 1.40 (`workplans/active/UPMS_Owner_Ratification_D4_0_38_Evidence_1_40_2026-11-08.md`), under the proposed pilot profile 0.44. The specification governs; where this code and D4 0.38 differ, the code is wrong unless a reading below has been accepted. D4 0.38 replaced 0.36 on 8 November 2026 with one rule change (D-150): at ordinary start-up a stale entry without a canonical row is decided `void`, and containment is restore's rule.
 
 Implementation continues before Gate 0 passes by owner decision D-151 (`workplans/active/UPMS_Owner_Decisions_Implementation_Startup_2026-11-08.md`).
 

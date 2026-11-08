@@ -1,4 +1,4 @@
-"""The single fenced committer (D4 0.36 §6.1–§6.3).
+"""The single fenced committer (D4 0.38 §6.1–§6.3).
 
 ``Committer.acquire`` first checks that the database is at this code's schema
 version (§5.4), then takes the tenant's committer lease: a session-level
@@ -200,7 +200,7 @@ class Committer:
         # Set by the log-first operations: does a pending recovery-log entry hold this
         # (principal, request reference)? A non-logged call may not claim it (F-I4-01).
         self.pending_request: Callable[[str, bytes], bool] | None = None
-        # Scopes contained at start-up (D4 0.36 §14.4, kept by D-150): scope -> the position of
+        # Scopes contained by restore (D4 0.38 §14.4; D-150): scope -> the position of
         # the entry that contains it. Every capture, processing and release path checks it.
         self.contained: dict[str, int] = {}
 

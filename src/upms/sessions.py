@@ -1,4 +1,4 @@
-"""Sessions and context-sharing groups (D4 0.36 §4.3; core §8.2; profile 0.42 session identity).
+"""Sessions and context-sharing groups (D4 0.38 §4.3; core §8.2; profile 0.44 session identity).
 
 ``upms-mcp`` opens a session at MCP ``initialize`` with ``session_open``. The
 binding decides how sessions map to context-sharing groups:

@@ -1,10 +1,10 @@
 # Review-repair mutant run
 
-- Time: 2026-11-08T14:39:36+00:00
+- Time: 2026-11-08T19:44:14+00:00
 - Runner: `tests/review_mutants.py` (definitions there)
-- Source code (`src/**/*.py`, `*.sql`) SHA-256: `60d703664d70b87e841e7cb12420f37031ef79deb98990f51d9276a5362526b9`
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `432b82a7185028154a38abd3acbb82919888ce96b49d3600a7890f89acb57b15`
 - Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport TCP 127.0.0.1
-- Control run: passed, 160 tests
+- Control run: passed, 161 tests
 
 | Mutant | Finding | File | Edits digest | Intended test | Failing tests | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -42,9 +42,9 @@
 | `i6_02_recursive_store` | F-I6-02 | `upms/objectstore.py` | `fc560019d34c` | `test_store_root_needs_an_existing_parent` | test_store_root_needs_an_existing_parent (tests.test_objectstore.Store) | **killed** |
 | `i6_03_no_directory_sync_on_open` | F-I6-03 | `upms/recovery_log.py` | `a54160d16ed2` | `test_reopen_after_failed_directory_sync` | test_reopen_after_failed_directory_sync (tests.test_recovery_log.DirectoryDurability) | **killed** |
 | `i6_03_sync_file_only` | F-I6-03 | `upms/recovery_log.py` | `6c873aa03e21` | `test_reopen_after_failed_directory_sync` | test_reopen_after_failed_directory_sync (tests.test_recovery_log.DirectoryDurability) | **killed** |
-| `i6_04_containment_local_only` | F-I6-04 | `upms/committer.py` | `073281e253ac` | `test_failed_precondition_at_startup_is_contained` | test_failed_precondition_at_startup_is_contained (tests.test_logged.StartupContainment) | **killed** |
+| `i6_04_containment_local_only` | F-I6-04 | `upms/committer.py` | `073281e253ac` | `test_contained_scope_refuses_work` | test_contained_scope_refuses_work (tests.test_logged.ContainedScope) | **killed** |
 | `i6_05_preflight_eligibility_only` | F-I6-05 | `upms/capture.py` | `daf94e573704` | `test_i6_05_exclusion_after_preflight_is_honoured` | test_i6_05_exclusion_after_preflight_is_honoured (tests.test_capture.CaptureRepairs) | **killed** |
-| `i7_01_send_ignores_containment` | F-I7-01 | `upms/release.py` | `55dce926d6b3` | `test_failed_precondition_at_startup_is_contained` | test_failed_precondition_at_startup_is_contained (tests.test_logged.StartupContainment) | **killed** |
+| `i7_01_send_ignores_containment` | F-I7-01 | `upms/release.py` | `55dce926d6b3` | `test_contained_scope_refuses_work` | test_contained_scope_refuses_work (tests.test_logged.ContainedScope) | **killed** |
 | `i7_02_capture_any_tenant` | F-I7-02 | `upms/capture.py` | `c76571066611` | `test_i7_02_another_tenants_owner_and_scope_are_refused` | test_i7_02_another_tenants_owner_and_scope_are_refused (tests.test_capture.CaptureRepairs) | **killed** |
 | `i7_03_wait_for_every_right` | F-I7-03 | `upms/release.py` | `cb03ee6bc01b` | `test_barrier_does_not_wait_for_newer_rights` | test_barrier_does_not_wait_for_newer_rights (tests.test_release.Releases); test_barrier_waits_for_senders_and_fails_at_deadline (tests.test_release.Releases) | **killed** |
 | `i8_01_log_admission_any_tenant` | F-I8-01 | `upms/logged.py` | `10aa08297d59` | `test_i8_01_foreign_tenant_request_is_refused_before_logging` | test_i8_01_foreign_tenant_request_is_refused_before_logging (tests.test_logged.Logged); test_log_first_then_canonical_then_decision (tests.test_logged.Logged); test_offsite_outage_is_pending_then_completes (tests.test_logged.Logged) | **killed** |
@@ -54,6 +54,7 @@
 | `i9_01_shared_temporary` | F-I9-01 | `upms/objectstore.py` | `ab32d76b8e9b` | `test_two_publishers_of_one_staged_object` | test_two_publishers_of_one_staged_object (tests.test_objectstore.Store) | **killed** |
 | `i9_03_frame_not_tenant_bound` | F-I9-03 | `upms/db/migrations/0001_canonical.sql` | `cac5f5a0baa3` | `test_every_canonical_reference_is_tenant_bound` | test_every_canonical_reference_is_tenant_bound (tests.test_structure.TenantKeys) | **killed** |
 | `i10_01_internal_resolution_reauthorizes` | F-I10-01 | `upms/logged.py` | `f6ab0f3ec955` | `test_i10_01_startup_decides_a_self_revocation_without_reauthorizing` | test_i10_01_startup_decides_a_self_revocation_without_reauthorizing (tests.test_logged.Logged) | **killed** |
+| `d150_startup_contains` | D-150 | `upms/logged.py` | `dc22ccc02e18` | `test_stale_entry_at_startup_is_voided` | test_f02_startup_decides_from_the_canonical_row (tests.test_logged.Logged); test_f03_changed_arguments_while_pending (tests.test_logged.Logged); test_f04_pending_entries_resolve_in_position_order (tests.test_logged.Logged); test_f06_only_closed_content_free_state_is_logged (tests.test_logged.Logged); test_f07_refusals_before_logging (tests.test_logged.Logged); test_f08_decided_effect_reapplies_from_the_entry (tests.test_logged.Logged); test_i10_01_startup_decides_a_self_revocation_without_reauthorizing (tests.test_logged.Logged); test_i3_01_malformed_retry_cannot_take_a_pending_identity (tests.test_logged.Logged); test_i3_06_revoked_manage_refuses_a_permission_revision (tests.test_logged.Logged); test_i4_01_other_operation_cannot_take_a_pending_identity (tests.test_logged.Logged); test_i4_02_uncertain_local_append_then_retry (tests.test_logged.Logged); test_i5_01_admission_and_a_racing_claim (tests.test_logged.Logged); test_i5_01_refused_call_cannot_take_a_pending_identity (tests.test_logged.Logged); test_i8_01_foreign_tenant_request_is_refused_before_logging (tests.test_logged.Logged); test_log_first_then_canonical_then_decision (tests.test_logged.Logged); test_offsite_outage_is_pending_then_completes (tests.test_logged.Logged); test_stale_entry_at_startup_is_voided (tests.test_logged.StartupVoid) | **killed** |
 
 Equivalent mutants (cannot be killed):
 

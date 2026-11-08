@@ -1,4 +1,4 @@
-"""The payload object store (D4 0.36 §8.2 steps 4–7, §3.2; initial default of §22).
+"""The payload object store (D4 0.38 §8.2 steps 4–7, §3.2; initial default of §22).
 
 A local directory store with put-if-absent and verified reads. It holds
 ciphertext only: callers seal payloads under the unit's data key before

@@ -1,4 +1,4 @@
-"""The recovery log: entries, the local copy, the off-site copy and reconciliation (D4 0.36 §14.1–§14.2).
+"""The recovery log: entries, the local copy, the off-site copy and reconciliation (D4 0.38 §14.1–§14.2).
 
 An entry is canonical JSON (no payload, only identities, kinds, times, reason
 classes and access metadata, §14.1) framed with an HMAC-SHA-256 under the log

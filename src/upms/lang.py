@@ -1,4 +1,4 @@
-"""Language tags for captured text (D4 0.36 §8.3; detector an initial default, §22).
+"""Language tags for captured text (D4 0.38 §8.3; detector an initial default, §22).
 
 Text is split into spans at **script** boundaries and at **language-run**
 boundaries, then each span gets a BCP 47 language, an ISO 15924 script and a

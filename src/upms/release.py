@@ -1,4 +1,4 @@
-"""Release records, release rights, barriers and exposure (D4 0.36 §13).
+"""Release records, release rights, barriers and exposure (D4 0.38 §13).
 
 **Release rights** (§13.2) track a response from its eligibility check until
 its send owner has written it:

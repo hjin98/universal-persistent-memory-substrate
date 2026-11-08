@@ -1,4 +1,4 @@
-"""Log-first operations: the recovery log decides, then the canonical store applies (D4 0.36 §14.2).
+"""Log-first operations: the recovery log decides, then the canonical store applies (D4 0.38 §14.2).
 
 An operation whose kind the recovery log records runs as:
 
@@ -31,14 +31,13 @@ completed, every earlier unresolved entry is resolved in position order
 (F-I2-04): its decision comes from the canonical row for its position, or from
 step 3 run now.
 
-**Start-up and SC-I2-01.** D4 0.36 §14.2(d) says an unresolved entry without a
-canonical row runs steps 3 and 4 (a failed precondition is decided ``void``);
-§14.4 says start-up resolution applies restore's rule, under which such an
-entry's scope is **contained** rather than voided. Until the owner resolves
-SERIOUS CHALLENGE SC-I2-01, ``resolve_unresolved(startup=True)`` follows the
-more conservative §14.4: an entry whose preconditions fail at start-up is left
-undecided and its scope contained (``restore_unresolved``). At run time (the
-off-site copy returning), steps 3 and 4 run as §14.2 states.
+**Start-up** (D4 0.38 §14.2(d), ratified 8 November 2026; D-150). An
+unresolved entry is decided from the canonical row for its position, or else by
+running steps 3 and 4 against the current state; at ordinary start-up that state
+is the latest committed one, so an entry whose preconditions fail is decided
+``void`` with its reason class and receipt. Containment (``restore_unresolved``)
+is restore's rule (§14.4): restore, when built, records a contained scope in
+``Committer.contained``, which every capture, release and log-first path checks.
 
 **Replay.** ``Handler.apply_decided`` re-establishes an already-decided effect
 from the entry alone, idempotently, honouring newer revisions; restore (§14.4)
@@ -167,7 +166,7 @@ class LoggedOperations:
             except rl.CopyUnavailable:
                 raise UpmsError("recovery_log_unavailable", pending=True,
                                 request_id=request_id) from None
-            self._resolve_before(entry["position"], startup=False)
+            self._resolve_before(entry["position"])
             result = self._resolve(entry, request_id=request_id)
             return result
 
@@ -224,8 +223,7 @@ class LoggedOperations:
                 return b
         return None
 
-    def _resolve(self, entry: dict, *, request_id: str | None,
-                 startup: bool = False) -> CommitResult | None:
+    def _resolve(self, entry: dict, *, request_id: str | None) -> CommitResult:
         """Steps 3 and 4 for one entry, from the entry alone; None if its scope is contained."""
         handler = self.handlers[entry["kind"]]
         binding = entry["request_binding"]
@@ -247,10 +245,6 @@ class LoggedOperations:
                 authorize=lambda txn: handler.authorize(txn.conn, binding["principal"],
                                                         entry["replayable_state"]),
                 apply=_never)
-        if startup and not handler.preconditions_hold(conn, entry):
-            # SC-I2-01, interim: §14.4's rule at start-up; the scope is contained, not voided.
-            self.contained[entry["replayable_state"].get("scope_id", "")] = entry["position"]
-            return None
         result = self.committer.commit_bound(
             binding=binding, operation=entry["kind"], result_scope=entry["result_scope"],
             authorize=lambda txn: self._authorize_entry(txn, handler, entry),
@@ -266,7 +260,7 @@ class LoggedOperations:
                                      scope=entry["replayable_state"].get("scope_id"))
         handler.authorize(txn.conn, principal, entry["replayable_state"])
 
-    def _resolve_before(self, position: int, *, startup: bool) -> list[tuple[int, str]]:
+    def _resolve_before(self, position: int) -> list[tuple[int, str]]:
         """Resolve every unresolved operation entry before ``position``, in position order."""
         out = []
         decided = self.log.resolved()
@@ -280,8 +274,8 @@ class LoggedOperations:
             if scope in self.contained:
                 out.append((b["position"], "contained"))
                 continue
-            r = self._resolve(b, request_id=None, startup=startup)
-            out.append((b["position"], "contained" if r is None else r.outcome))
+            r = self._resolve(b, request_id=None)
+            out.append((b["position"], r.outcome))
         return out
 
     def _decide(self, entry: dict, result: CommitResult, request_id: str | None) -> None:
@@ -308,12 +302,12 @@ class LoggedOperations:
 
     # ---------------------------------------------------------------- start-up step (d)
 
-    def resolve_unresolved(self, *, startup: bool = True) -> list[tuple[int, str]]:
+    def resolve_unresolved(self) -> list[tuple[int, str]]:
         """Decide every operation entry that has no decision, in position order (§14.2 (d)),
         from the log and the canonical store alone."""
         with self._lock:
             self.log.flush_pending()
-            return self._resolve_before(self.log.head + 1, startup=startup)
+            return self._resolve_before(self.log.head + 1)
 
 
 def _never(txn: Txn) -> dict:

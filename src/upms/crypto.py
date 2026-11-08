@@ -1,4 +1,4 @@
-"""Per-unit encryption and the KMS boundary (D4 0.36 §15; algorithms an initial default, §22).
+"""Per-unit encryption and the KMS boundary (D4 0.38 §15; algorithms an initial default, §22).
 
 Each deletion unit has its own 256-bit data key. Protected fields and payloads
 are sealed with AES-256-GCM; the associated data binds the ciphertext to its

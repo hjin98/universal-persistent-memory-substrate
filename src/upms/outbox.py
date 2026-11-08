@@ -1,4 +1,4 @@
-"""Outbox consumers (D4 0.36 §6.3; evidence T10 d and f).
+"""Outbox consumers (D4 0.38 §6.3; evidence T10 d and f).
 
 Delivery is at least once. Each consumer (``indexer``, ``projection``,
 ``purge``) keeps a durable watermark per tenant and advances it only past
