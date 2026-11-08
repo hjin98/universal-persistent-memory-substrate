@@ -1,0 +1,340 @@
+"""The recovery log: entries, the local copy, the off-site copy and reconciliation (D4 0.36 §14.1–§14.2).
+
+An entry is canonical JSON (no payload, only identities, kinds, times, reason
+classes and access metadata, §14.1) framed with an HMAC-SHA-256 under the log
+key. Each entry names its position and the SHA-256 of the previous framed
+entry, so the log is a hash chain: an entry is **authenticated** only if its
+MAC verifies, its position is the next one and its previous digest matches.
+
+Two copies exist: the local file, appended and ``fsync``ed, and the off-site
+copy, a separate service that appends at the same position idempotently and
+acknowledges after durability, accepting ``p + 1`` only after ``p``.
+
+``reconcile`` does start-up steps (a) to (c) of §14.2; step (d), deciding
+unresolved operation entries against the canonical store, belongs to the
+committer integration and is not in this module.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import struct
+import threading
+from dataclasses import dataclass
+from typing import Protocol
+
+from . import canonical
+
+MAC_BYTES = 32
+_LEN = struct.Struct(">I")
+MAX_ENTRY_BYTES = 1 << 20
+
+OPERATION_KINDS = frozenset({
+    "tombstone", "permission_revision", "scope_config", "restriction_tag", "correction",
+    "redaction", "deletion_barrier", "deletion_schedule", "deletion_cancel", "session_grant",
+    "restore",
+})
+# Core §12.4 kinds that do not occur in this slice; the format reserves them (§14.1).
+RESERVED_KINDS = frozenset({
+    "quarantine", "access_record", "marker", "objection", "objection_handling", "resolution",
+    "sealing_record", "signature", "de_attribution", "block", "transfer",
+})
+DECISION_KINDS = frozenset({"commit", "void"})
+VOID_REASONS = frozenset({"revision_changed", "authorization_changed", "target_absent",
+                          "preview_changed", "schema"})
+GENESIS = "0" * 64
+
+
+class LogError(Exception):
+    """A log copy is inconsistent in a way reconciliation may not repair."""
+
+
+class CopyUnavailable(Exception):
+    """The off-site copy did not acknowledge within its deadline."""
+
+
+class PositionConflict(LogError):
+    """A copy holds different authenticated bytes at a position."""
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One authenticated log entry: its body and its framed bytes."""
+
+    body: dict
+    framed: bytes
+
+    @property
+    def position(self) -> int:
+        return self.body["position"]
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.framed).hexdigest()
+
+
+def _mac(key: bytes, body_bytes: bytes) -> bytes:
+    return hmac.new(key, b"upms/log/v1|" + body_bytes, hashlib.sha256).digest()
+
+
+def frame(key: bytes, body: dict) -> Entry:
+    _validate(body)
+    data = canonical.dumps(body)
+    if len(data) > MAX_ENTRY_BYTES:
+        raise ValueError("log entry too large")
+    return Entry(body, _LEN.pack(len(data)) + data + _mac(key, data))
+
+
+def _validate(body: dict) -> None:
+    kind = body.get("kind")
+    if kind in DECISION_KINDS:
+        if not isinstance(body.get("decides"), int):
+            raise ValueError("a decision names the operation entry it decides")
+        if kind == "void" and body.get("reason_class") not in VOID_REASONS:
+            raise ValueError("a void decision carries one of §14.1's reason classes")
+    elif kind in OPERATION_KINDS:
+        for f in ("request_binding", "allocated_ids", "replayable_state", "needed_refs",
+                  "preconditions"):
+            if f not in body:
+                raise ValueError(f"an operation entry carries {f}")
+    elif kind in RESERVED_KINDS:
+        raise ValueError(f"kind {kind!r} is reserved for a later slice")
+    else:
+        raise ValueError(f"unknown log entry kind {kind!r}")
+    for f in ("position", "previous_digest", "time"):
+        if f not in body:
+            raise ValueError(f"every entry carries {f}")
+
+
+def parse(key: bytes, framed: bytes) -> Entry | None:
+    """The entry in ``framed`` if it is complete and its MAC verifies, else ``None``."""
+    if len(framed) < _LEN.size + MAC_BYTES:
+        return None
+    (n,) = _LEN.unpack_from(framed)
+    if n > MAX_ENTRY_BYTES or len(framed) != _LEN.size + n + MAC_BYTES:
+        return None
+    data, mac = framed[_LEN.size:_LEN.size + n], framed[_LEN.size + n:]
+    if not hmac.compare_digest(mac, _mac(key, data)):
+        return None
+    try:
+        body = json.loads(data)
+    except ValueError:
+        return None
+    return Entry(body, framed)
+
+
+def request_binding(key: bytes, principal: str, request_id: str, argument_digest: bytes) -> dict:
+    """The request's identity without content: keyed digests under the log key (§14.1)."""
+    def kd(label: str, value: bytes) -> str:
+        return hmac.new(key, label.encode() + b"|" + value, hashlib.sha256).hexdigest()
+    return {"principal": principal, "request_id_digest": kd("request_id", request_id.encode()),
+            "argument_digest_digest": kd("argument_digest", argument_digest)}
+
+
+def read_frames(raw: bytes) -> tuple[list[bytes], int]:
+    """Split a log file into framed records; returns them and the offset where a torn tail starts."""
+    out, off = [], 0
+    while off + _LEN.size <= len(raw):
+        (n,) = _LEN.unpack_from(raw, off)
+        end = off + _LEN.size + n + MAC_BYTES
+        if n > MAX_ENTRY_BYTES or end > len(raw):
+            break
+        out.append(raw[off:end])
+        off = end
+    return out, off
+
+
+def authenticated_prefix(key: bytes, frames: list[bytes]) -> list[Entry]:
+    """The longest prefix of ``frames`` that is authenticated as a chain from position 1."""
+    entries: list[Entry] = []
+    prev = GENESIS
+    for i, f in enumerate(frames, start=1):
+        e = parse(key, f)
+        if e is None or e.body.get("position") != i or e.body.get("previous_digest") != prev:
+            break
+        entries.append(e)
+        prev = e.digest
+    return entries
+
+
+class LogCopy(Protocol):
+    """A durable copy of the log. The off-site copy is a separate service (§14.3)."""
+
+    def append(self, position: int, framed: bytes) -> None: ...
+    def frames(self) -> list[bytes]: ...
+
+
+class FileLogCopy:
+    """A log copy in one append-only file: the local log, or a stand-in for the off-site copy.
+
+    ``append`` is idempotent at a position: the same bytes again succeed; other
+    bytes at a held position raise ``PositionConflict``; a position beyond the
+    next is refused, so ``p + 1`` is accepted only after ``p``.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        if not os.path.exists(path):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.fsync(fd)
+            os.close(fd)
+            dfd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+
+    def frames(self) -> list[bytes]:
+        with open(self.path, "rb") as f:
+            return read_frames(f.read())[0]
+
+    def raw(self) -> bytes:
+        with open(self.path, "rb") as f:
+            return f.read()
+
+    def append(self, position: int, framed: bytes) -> None:
+        with self._lock:
+            raw = self.raw()
+            held, end = read_frames(raw)
+            if position <= len(held):
+                if held[position - 1] != framed:
+                    raise PositionConflict(position)
+                return
+            if position != len(held) + 1:
+                raise LogError(f"position {position} before {len(held) + 1}")
+            fd = os.open(self.path, os.O_WRONLY)
+            try:
+                os.ftruncate(fd, end)            # drop a torn tail before appending
+                os.lseek(fd, end, os.SEEK_SET)
+                os.write(fd, framed)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def replace_from(self, position: int, frames: list[bytes]) -> None:
+        """Rewrite the file as its first ``position - 1`` frames followed by ``frames``."""
+        with self._lock:
+            held, _ = read_frames(self.raw())
+            data = b"".join(held[:position - 1] + frames)
+            tmp = self.path + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, self.path)
+            dfd = os.open(os.path.dirname(os.path.abspath(self.path)), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+
+
+@dataclass
+class ReconcileReport:
+    head: int
+    copied_to_local: list[int]
+    copied_to_offsite: list[int]
+    local_tail_discarded: int        # bytes of an unauthenticated local tail dropped
+    local_replaced_from: int | None  # first position replaced from the off-site copy
+
+
+def reconcile(key: bytes, local: FileLogCopy, offsite: LogCopy) -> ReconcileReport:
+    """Start-up steps (a)–(c) of §14.2: bring both copies to their common authenticated log.
+
+    An entry exists if a complete, authenticated copy of it is present in either
+    copy. The local tail that fails authentication is discarded only where the
+    off-site copy does not hold that position, and replaced from it otherwise.
+    Two different authenticated entries at one position cannot be reconciled
+    and raise ``PositionConflict``.
+    """
+    raw = local.raw()
+    local_frames, end = read_frames(raw)
+    torn_bytes = len(raw) - end
+    loc = authenticated_prefix(key, local_frames)
+    off = authenticated_prefix(key, offsite.frames())
+    common = 0
+    for a, b in zip(loc, off):
+        if a.framed != b.framed:
+            raise PositionConflict(a.position)
+        common += 1
+    replaced_from = None
+    if len(loc) < len(local_frames) or torn_bytes:
+        # The local log has an unauthenticated tail after its authenticated prefix.
+        if len(off) > len(loc):
+            replaced_from = len(loc) + 1
+        local.replace_from(len(loc) + 1, [])
+    to_local = [e.position for e in off[len(loc):]]
+    if to_local:
+        local.replace_from(len(loc) + 1, [e.framed for e in off[len(loc):]])
+    to_offsite = [e.position for e in loc[len(off):]]
+    for e in loc[len(off):]:
+        offsite.append(e.position, e.framed)
+    return ReconcileReport(head=max(len(loc), len(off)), copied_to_local=to_local,
+                           copied_to_offsite=to_offsite,
+                           local_tail_discarded=len(raw) - sum(len(e.framed) for e in loc),
+                           local_replaced_from=replaced_from)
+
+
+class RecoveryLog:
+    """The log writer owned by ``upmsd`` (§3.2: no other role writes the recovery log).
+
+    ``append`` frames the next entry, appends it locally with ``fsync``, then to
+    the off-site copy. If the off-site copy does not acknowledge, the entry
+    stays local and ``CopyUnavailable`` is raised; later entries queue behind it
+    (``flush_pending`` sends them in order once the copy is reachable).
+    """
+
+    def __init__(self, key: bytes, local: FileLogCopy, offsite: LogCopy) -> None:
+        self.key = key
+        self.local = local
+        self.offsite = offsite
+        self._lock = threading.Lock()
+        entries = authenticated_prefix(key, local.frames())
+        if len(entries) != len(local.frames()):
+            raise LogError("unauthenticated local entries: run reconcile first")
+        self._head = len(entries)
+        self._last_digest = entries[-1].digest if entries else GENESIS
+        self._offsite_head = len(authenticated_prefix(key, offsite.frames()))
+
+    @property
+    def head(self) -> int:
+        return self._head
+
+    @property
+    def pending(self) -> list[int]:
+        return list(range(self._offsite_head + 1, self._head + 1))
+
+    def entries(self) -> list[Entry]:
+        return authenticated_prefix(self.key, self.local.frames())
+
+    def append(self, body: dict) -> Entry:
+        with self._lock:
+            entry = frame(self.key, {**body, "position": self._head + 1,
+                                     "previous_digest": self._last_digest})
+            self.local.append(entry.position, entry.framed)
+            self._head, self._last_digest = entry.position, entry.digest
+        self.flush_pending()
+        return entry
+
+    def flush_pending(self) -> None:
+        """Send queued entries to the off-site copy in position order; raises ``CopyUnavailable``."""
+        with self._lock:
+            frames = self.local.frames()
+            for pos in range(self._offsite_head + 1, self._head + 1):
+                self.offsite.append(pos, frames[pos - 1])
+                self._offsite_head = pos
+
+    def resolved(self) -> dict[int, Entry]:
+        """Operation-entry positions mapped to the decision entry that resolves them."""
+        out = {}
+        for e in self.entries():
+            if e.body["kind"] in DECISION_KINDS:
+                if e.body["decides"] in out:
+                    raise LogError(f"entry {e.body['decides']} decided twice")
+                out[e.body["decides"]] = e
+        return out

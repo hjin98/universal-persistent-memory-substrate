@@ -1,0 +1,72 @@
+"""The payload object store (D4 §8.2 steps 4-7, §3.2 directory modes)."""
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+import tempfile
+import unittest
+
+from upms.ids import new_id
+from upms.objectstore import ObjectConflict, ObjectStore, ObjectUnavailable
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.now = [1_000_000.0]
+        self.root = os.path.join(tempfile.mkdtemp(prefix="upmsobj"), "store")
+        self.s = ObjectStore(self.root, clock=lambda: self.now[0])
+
+    def test_modes(self):
+        for d in (self.root, self.s.staging, self.s.objects):
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+        st = self.s.stage(new_id(), new_id(), b"ct")
+        self.assertEqual(stat.S_IMODE(os.stat(st.path).st_mode), 0o600)
+
+    def test_stage_publish_get(self):
+        unit = new_id()
+        st = self.s.stage(new_id(), unit, b"ciphertext")
+        with self.assertRaises(ObjectUnavailable):          # not readable before publish
+            self.s.get(unit, st.digest)
+        self.s.publish(st)
+        self.assertEqual(self.s.get(unit, st.digest), b"ciphertext")
+        self.assertFalse(os.path.exists(st.path))
+        self.s.publish(st)                                  # an identical publish again is a no-op
+
+    def test_put_if_absent(self):
+        unit = new_id()
+        self.s.publish(self.s.stage(new_id(), unit, b"first"))
+        with self.assertRaises(ObjectConflict):
+            self.s.publish(self.s.stage(new_id(), unit, b"second"))
+        self.assertEqual(self.s.get(unit, hashlib.sha256(b"first").hexdigest()), b"first")
+
+    def test_verified_reads(self):
+        unit = new_id()
+        st = self.s.stage(new_id(), unit, b"good")
+        self.s.publish(st)
+        with open(self.s._committed_path(unit), "wb") as f:
+            f.write(b"evil")
+        with self.assertRaises(ObjectUnavailable) as e:
+            self.s.get(unit, st.digest)
+        self.assertEqual(e.exception.reason, "digest_mismatch")
+        self.assertTrue(self.s.remove(unit))
+        with self.assertRaises(ObjectUnavailable) as e:
+            self.s.get(unit, st.digest)
+        self.assertEqual(e.exception.reason, "missing")
+
+    def test_expiry_and_recovery(self):
+        run, unit = new_id(), new_id()
+        st = self.s.stage(run, unit, b"payload")
+        self.assertEqual(self.s.find_staged(run, unit, st.digest), st)
+        self.assertIsNone(self.s.find_staged(run, unit, "0" * 64))
+        self.now[0] += 3599
+        self.assertEqual(self.s.expire_staged(), [])
+        self.now[0] += 1
+        self.assertEqual(len(self.s.expire_staged()), 1)
+        self.assertIsNone(self.s.find_staged(run, unit, st.digest))
+
+    def test_names_are_identifiers(self):
+        with self.assertRaises(ValueError):
+            self.s.stage(new_id(), "../escape", b"x")
+        with self.assertRaises(ValueError):
+            self.s.get("../../etc/passwd", "0" * 64)
