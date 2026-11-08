@@ -607,9 +607,12 @@ CREATE INDEX outbox_by_commit ON canonical.outbox (tenant_id, commit_position);
 
 -- ---------------------------------------------------------------- tenant agreement (F-I8-01, F-I8-02)
 
--- A transaction never spans tenants (core §9.1). Every reference from a row to a
--- scope, principal, session or record also names the row's own tenant, so the
--- database refuses mixed-tenant state whatever the code above it does.
+-- A transaction never spans tenants (core §9.1). Every foreign key between
+-- canonical tables has a tenant-bound twin, so the database refuses a row whose
+-- referenced scope, principal, session or record belongs to another tenant
+-- (tests/test_structure.py checks this for every such key). References held in
+-- JSON or text without a foreign key (outbox refs, ancestry parents, key
+-- subjects, idempotency principals) are bound by the code that writes them.
 ALTER TABLE canonical.principal ADD UNIQUE (principal_id, tenant_id);
 ALTER TABLE canonical.scope ADD UNIQUE (scope_id, tenant_id);
 ALTER TABLE canonical.session ADD UNIQUE (session_id, tenant_id);
@@ -640,6 +643,23 @@ ALTER TABLE canonical.ancestry_edge ADD FOREIGN KEY (child_revision, tenant_id) 
 ALTER TABLE canonical.release ADD FOREIGN KEY (release_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
 ALTER TABLE canonical.release ADD FOREIGN KEY (principal, tenant_id) REFERENCES canonical.principal (principal_id, tenant_id);
 ALTER TABLE canonical.release ADD FOREIGN KEY (session_id, tenant_id) REFERENCES canonical.session (session_id, tenant_id);
+ALTER TABLE canonical.event ADD UNIQUE (revision_id, tenant_id);
+ALTER TABLE canonical.result_record ADD UNIQUE (result_id, tenant_id);
+ALTER TABLE canonical.input_manifest ADD UNIQUE (manifest_id, tenant_id);
+ALTER TABLE canonical.plan ADD UNIQUE (plan_id, tenant_id);
+ALTER TABLE canonical.release ADD UNIQUE (release_id, tenant_id);
+ALTER TABLE canonical.context_frame ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.event (revision_id, tenant_id);
+ALTER TABLE canonical.coordination ADD FOREIGN KEY (supersedes, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.idempotency ADD FOREIGN KEY (result_ref, tenant_id) REFERENCES canonical.result_record (result_id, tenant_id);
+ALTER TABLE canonical.key_registry_entry ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.processing ADD FOREIGN KEY (input_manifest_ref, tenant_id) REFERENCES canonical.input_manifest (manifest_id, tenant_id);
+ALTER TABLE canonical.record ADD FOREIGN KEY (prior_revision, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.release ADD FOREIGN KEY (plan_ref, tenant_id) REFERENCES canonical.plan (plan_id, tenant_id);
+ALTER TABLE canonical.release_right ADD FOREIGN KEY (release_id, tenant_id) REFERENCES canonical.release (release_id, tenant_id);
+ALTER TABLE canonical.rendering ADD FOREIGN KEY (of_revision, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.scope ADD FOREIGN KEY (parent, tenant_id) REFERENCES canonical.scope (scope_id, tenant_id);
+-- Deliberately not tenant-bound: idempotency.principal (no foreign key), so a refusal naming a
+-- principal of another tenant can still be stored as that request's result.
 
 RESET ROLE;
 

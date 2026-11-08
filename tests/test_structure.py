@@ -91,3 +91,21 @@ class SpanDisjoint(DbCase):
             c.execute("INSERT INTO canonical.span (revision_id, span_no, tenant_id, commit_position,"
                       " committed_at, byte_start, byte_end, source_class, language)"
                       " VALUES (%s, 1, %s, %s, %s, 10, 12, %s, %s)", row)
+
+
+class TenantKeys(DbCase):
+    """Every foreign key between canonical tables has a tenant-bound twin (F-I8-02, F-I9-03)."""
+
+    def test_every_canonical_reference_is_tenant_bound(self):
+        missing = self.sql("""
+            WITH fk AS (
+              SELECT c.conrelid::regclass::text AS tbl, c.confrelid::regclass::text AS ref,
+                     ARRAY(SELECT a.attname::text FROM unnest(c.conkey) k
+                           JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k) AS cols
+              FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace
+              WHERE c.contype = 'f' AND n.nspname = 'canonical')
+            SELECT s.tbl, s.cols, s.ref FROM fk s
+            WHERE s.ref LIKE 'canonical.%%' AND cardinality(s.cols) = 1
+              AND NOT EXISTS (SELECT 1 FROM fk t WHERE t.tbl = s.tbl AND t.ref = s.ref
+                              AND t.cols @> s.cols AND 'tenant_id' = ANY(t.cols))""")
+        self.assertEqual(missing, [])

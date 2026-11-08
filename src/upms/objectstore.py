@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import secrets
 import stat
 import time
 from dataclasses import dataclass
@@ -198,6 +199,8 @@ class ObjectStore:
         return None
 
     def expire_staged(self) -> list[str]:
+        """Remove staged objects past their run-owned expiry, and publication temporaries older
+        than that expiry (left by attempts that crashed)."""
         now, removed = self.clock(), []
         for name in os.listdir(self._staging):
             m = _STAGED.fullmatch(name)
@@ -206,6 +209,16 @@ class ObjectStore:
                 removed.append(name)
         if removed:
             os.fsync(self._staging)
+        for shard_name in os.listdir(self._objects):
+            shard = os.open(shard_name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
+            try:
+                for name in os.listdir(shard):
+                    if name.startswith(".tmp.") and \
+                            os.stat(name, dir_fd=shard, follow_symlinks=False).st_mtime + STAGING_EXPIRY_SECONDS <= now:
+                        os.unlink(name, dir_fd=shard)
+                        removed.append(f"{shard_name}/{name}")
+            finally:
+                os.close(shard)
         return removed
 
     # ---------------------------------------------------------------- committed objects
@@ -232,11 +245,9 @@ class ObjectStore:
                 return
             if len(data) != staged.size or _digest(data) != staged.digest:
                 raise ObjectUnavailable(staged.unit, "staged_object_changed")
-            tmp = f".tmp.{staged.unit}.{staged.run_id}"
-            try:
-                os.unlink(tmp, dir_fd=shard)                       # a leftover of an interrupted attempt
-            except FileNotFoundError:
-                pass
+            # Each attempt owns its temporary file (F-I9-01): a unique name, never another
+            # attempt's, and the link names only the file this attempt wrote and synchronized.
+            tmp = f".tmp.{staged.unit}.{secrets.token_hex(8)}"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=shard)
             try:
                 try:
@@ -254,7 +265,12 @@ class ObjectStore:
                 except FileNotFoundError:
                     pass
             os.fsync(shard)
-            os.unlink(staged.name, dir_fd=self._staging)
+            # The staged copy goes only now, once a matching committed object is durable; another
+            # attempt may already have removed it.
+            try:
+                os.unlink(staged.name, dir_fd=self._staging)
+            except FileNotFoundError:
+                pass
             os.fsync(self._staging)
         finally:
             os.close(shard)

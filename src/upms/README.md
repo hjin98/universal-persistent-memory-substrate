@@ -177,11 +177,19 @@ Tenant binding recurred across five reviews (F-I3-12, F-I4-05, F-I4-06, F-I5-05,
 
 | Layer | Mechanism | Test |
 | --- | --- | --- |
-| Database | Composite foreign keys tie every row's scope, owner, principal, session and parent record to the row's own tenant | `test_mixed_tenant_rows_are_refused_by_the_database` |
+| Database | Every foreign key between canonical tables has a tenant-bound twin (F-I9-03); references kept in JSON or text without a foreign key (outbox refs, ancestry parents, key subjects, idempotency principals) are bound by the code that writes them, and idempotency principals deliberately are not, so a refusal naming a foreign principal can be stored | `test_every_canonical_reference_is_tenant_bound`, `test_mixed_tenant_rows_are_refused_by_the_database` |
 | Admission | `Committer.require_local` binds the principal, scope and session to the committer's tenant before anything is written: log-first admission and step 3 (F-I8-01), release commit with or without a session (F-I8-02); capture and sessions already bind them | `test_i8_01_foreign_tenant_request_is_refused_before_logging`, `test_foreign_principal_without_session_is_refused` |
 | Authorization | A principal of another tenant has no rights on a record, before any entitlement | `test_foreign_owner_field_grants_no_entitlement` |
 
 Unlogged refusals take their result scope from `Committer.result_scope_for`, which is tenant-bound.
+
+## Review repairs (ninth review)
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| F-I9-01 concurrent publishers share a temporary | Each attempt owns a uniquely named temporary and links only its own; the staged copy is removed idempotently after a matching object is durable; expired temporaries are swept with staged objects | `test_two_publishers_of_one_staged_object` |
+| F-I9-02 P-1 bound the previous schema | P-1 rerun on the current schema; `probes/gate0/results/p1_migrations.json` names its digest | — |
+| F-I9-03 database tenant claim | The remaining ten references made tenant-bound; the claim narrowed to what the schema enforces | `test_every_canonical_reference_is_tenant_bound` |
 
 Schema version 1 was corrected in place rather than by later migrations, since no deployed database exists; its digest changed accordingly.
 

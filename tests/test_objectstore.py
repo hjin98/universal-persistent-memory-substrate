@@ -179,6 +179,33 @@ class Store(unittest.TestCase):
             ObjectStore(os.path.join(parent, "new", "store"))
         self.assertFalse(os.path.exists(os.path.join(parent, "new")))
 
+    def test_two_publishers_of_one_staged_object(self):                  # F-I9-01
+        import upms.objectstore as om
+        from unittest import mock
+        unit = new_id()
+        st = self.s.stage(new_id(), unit, b"y" * 2000)
+        real_link, real_write, state = os.link, om._write_all, {"inner": False}
+
+        def b_fails_partway(fd, data):
+            os.write(fd, bytes(data[:100]))
+            raise OSError("B's write failed")
+
+        def link_after_b(src, dst, **kw):
+            if not state["inner"]:
+                state["inner"] = True
+                # Publisher B starts while A sits just before its link, and fails mid-write.
+                with mock.patch.object(om, "_write_all", side_effect=b_fails_partway):
+                    with self.assertRaises(OSError):
+                        self.s.publish(st)
+            return real_link(src, dst, **kw)
+
+        with mock.patch("upms.objectstore.os.link", side_effect=link_after_b):
+            self.s.publish(st)                                              # A completes its own file
+        self.assertEqual(self.s.get(unit, st.digest), b"y" * 2000)
+        self.s.publish(st)                                                  # a later retry is a no-op
+        shard = os.path.dirname(self.s._committed_path(unit))
+        self.assertEqual([n for n in os.listdir(shard) if n.startswith(".tmp.")], [])
+
     def test_names_are_identifiers(self):
         with self.assertRaises(ValueError):
             self.s.stage(new_id(), "../escape", b"x")

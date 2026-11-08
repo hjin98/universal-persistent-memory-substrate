@@ -213,6 +213,16 @@ MUTANTS += [
      ["test_mixed_tenant_rows_are_refused_by_the_database"]),
 ]
 
+MUTANTS += [
+    ("i9_01_shared_temporary", "F-I9-01", "upms/objectstore.py",
+     [("            tmp = f\".tmp.{staged.unit}.{secrets.token_hex(8)}\"",
+       "            tmp = f\".tmp.{staged.unit}.{staged.run_id}\"\n            try:\n                os.unlink(tmp, dir_fd=shard)\n            except FileNotFoundError:\n                pass")],
+     ["test_two_publishers_of_one_staged_object"]),
+    ("i9_03_frame_not_tenant_bound", "F-I9-03", "upms/db/migrations/0001_canonical.sql",
+     [("ALTER TABLE canonical.context_frame ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.event (revision_id, tenant_id);\n", "")],
+     ["test_every_canonical_reference_is_tenant_bound"]),
+]
+
 EQUIVALENT = [
     ("i3_01_validate_first", "F-I3-01", "Validating before looking up the pending entry: since F-I4-01 the committer "
      "itself refuses a request reference held by a pending log entry, so the refusal path conflicts either way; "
