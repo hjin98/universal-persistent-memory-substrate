@@ -5,10 +5,14 @@ the unit tests against it.
 
 - The unchanged checker must first pass through the same assembly and invocation (the
   control).
-- A small runner placed in each package records, for every failure, its kind, the phase
-  whose code raised it (setup, body, teardown or cleanup, tagged on the exception where it
-  was raised; a subtest takes the phase its test was in when it was opened), its exception,
-  its call path through the test module, its subtest, and where.
+- A small runner placed in each package records, for every failure, its kind, whether it
+  happened in the test's body, its exception, its call path through the test module, its
+  subtest, and where. Whether a failure is in the body is read from its traceback: it runs
+  through the test method itself and, inward of it, through no unittest machinery but the
+  assertion helpers (so setup, teardown, cleanups, and unittest's own handling of a test
+  part's exception, at any nesting, are never the body). A hang is placed the same way, from
+  the stacks faulthandler writes just before the timeout: the thread running the test method
+  must be inside a checker call made from it, with no unittest machinery in between.
 - A mutant is caught only when the whole suite loaded and ran as many tests as the
   control, a behavioral test failed or raised inside its own body, and that same failure
   (test, kind, exception, call path through the test module and subtest; failures sharing
@@ -25,19 +29,21 @@ the unit tests against it.
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on thirty-one packages whose answer is known
+- Before the mutants, the classifier is checked on thirty-four packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
-  failures, a recurring body fault whose unchanged-checker rerun fails in setup, a skipped
+  failures, a skipped subtest whose description would stall if formatted (not caught,
+  since nothing formats it), a recurring body fault whose unchanged-checker rerun fails in setup, a skipped
   comparison, and a one-time fixture failure, or a failing subtest, that a different failure
   of the same test and exception replaces in the rerun, also through one shared assertion
   helper, and a fixture fault carried into a rerun by state left in an outer directory,
   which must be harness failures;
   stalls in setup, in unittest's own handling of an exception (a skip whose reason stalls,
-  raised by the body, by a cleanup the body runs, or inside a subtest)
+  raised by the body, by a cleanup the body runs, or inside a subtest), a new exception
+  raised inside that handling,
   or in a body that also stalls unchanged, and failing subtests in setup,
   teardown, a cleanup or a cleanup the body runs itself, also harness failures; and a real mutant, a real mutant with a teardown failure, a failing
-  subtest, a checker exception and a genuine hang, also after a cleanup the body ran,
-  which must be caught); the run stops if
+  subtest, a checker exception and a genuine hang, also after a cleanup the body ran and
+  after a completed subtest, which must be caught); the run stops if
   any is misclassified.
 
 Run from this directory: python3 -B mutants.py   (a few minutes; writes only to a temporary directory)
@@ -57,7 +63,7 @@ muts = [
  ('        os.kill(pid, signal.SIGKILL)', '        pass', 'check process not ended'),
  ('    deadline = time.monotonic() + timeout  # counted', '    deadline = time.monotonic() + 3 * timeout  # counted', 'deadline too late'),
  ('            elif e == UNREADABLE:\n                unread.append(os.path.join(cur, mk))', '            elif False:\n                pass', 'unreadable marker ignored'),
- ('admins.update(r[0] for r in pw if r[3] in gids)', 'pass', 'primary group dropped'),
+ ('admins.update(r[0] for r in pw if int(r[3]) in gids)', 'pass', 'primary group dropped'),
  ('(searched: %s)" % ", ".join(p for p, _ in paths)', '" % ()', 'searched locations not listed'),
  ('sys.dont_write_bytecode = True  # first', 'sys.dont_write_bytecode = False  # first', 'bytecode allowed'),
  ('if stat.S_ISBLK(st.st_mode) else None', 'if True else None', 'non-block node accepted'),
@@ -135,9 +141,12 @@ muts = [
  ('    if h.home is None:\n        out.append(finding("external-clients"', '    if False:\n        out.append(finding("external-clients"', 'an unknown home not reported by the client-record search'),
  ('    if h.home is None:\n        out.append(finding("external-backups"', '    if False:\n        out.append(finding("external-backups"', 'an unknown home not reported by the backup search'),
  ('    elif not unread and h.home is not None:', '    elif not unread:', 'no backup reported found without searching the home directory'),
- ('    if not is_devkey(key):\n        return UNKNOWN\n    seen = set() if seen is None else seen\n    if key in seen:\n        return UNKNOWN\n', '    seen = set() if seen is None else seen\n    if key in seen:\n        return UNKNOWN\n', 'a malformed device number followed by the encryption check'),
+ ('    key = normalize_devkey(key)\n    if key is None:\n        return UNKNOWN\n    seen = set() if seen is None else seen\n    if key in seen:\n        return UNKNOWN\n', '    seen = set() if seen is None else seen\n    if key in seen:\n        return UNKNOWN\n', 'a malformed device number followed by the encryption check'),
  ('    return isinstance(s, str) and re.fullmatch(r"[0-9]+", s) is not None', '    return isinstance(s, str) and s.isdigit()', 'non-ASCII digits accepted as numbers'),
  ('re.fullmatch(r"[0-7]{3}", s[i + 1:i + 4])', 's[i + 1:i + 4].isdigit()', 'a mount-point escape decoded from non-octal digits'),
+ ('            gids.add(int(r[2])); admins.update', '            gids.add(r[2]); admins.update', 'group numbers compared by spelling'),
+ ('    me = next((r[0] for r in pw if int(r[2]) == uid), None)', '    me = next((r[0] for r in pw if r[2] == str(uid)), None)', 'the caller recognized by the spelling of its uid'),
+ ('    return "%d:%d" % tuple(int(x) for x in v.split(":")) if is_devkey(v) else None', '    return v if is_devkey(v) else None', 'device numbers compared by spelling'),
 ]
 
 
@@ -166,96 +175,33 @@ def reset_outer():
 reset_outer()
 
 # Placed in each package: runs the suite, or the tests named on its command line, and
-# records for every failure its kind, the phase whose code raised it (setup, the test
-# body or teardown, tagged on the exception itself where it was raised), its exception
-# and the last traceback lines.
+# records for every failure its kind, whether its traceback places it in the test's body,
+# its exception, its fingerprint and the last traceback lines; for a hang, the stacks.
 RUNNER = r"""
-import contextlib, json, sys, traceback, unittest
-def _tagged(name, phase):
-    orig = getattr(unittest.TestCase, name)
-    def run(self, *a):
-        try:
-            return orig(self, *a)
-        except BaseException as e:
-            if not hasattr(e, '_upms_phase'):
-                try:
-                    e._upms_phase = phase
-                except Exception:
-                    pass
-            raise
-    setattr(unittest.TestCase, name, run)
-_progress = open('progress.jsonl', 'a', buffering=1)
-def _mark(test, phase):
-    CUR[id(test)] = phase
-    _progress.write(json.dumps({'id': test.id(), 'phase': phase}) + '\n'); _progress.flush()
-# SC35-EV-01: every phase records its exit too, however it ends, so a stall in unittest's
-# own handling after a phase (reporting a skip, say) is in 'framework', never in that phase
-_setup = unittest.TestCase._callSetUp
-def _setup_run(self):
-    _mark(self, 'setup')
-    try:
-        return _setup(self)
-    finally:
-        _mark(self, 'framework')
-unittest.TestCase._callSetUp = _setup_run
-_teardown = unittest.TestCase._callTearDown
-def _teardown_run(self):
-    _mark(self, 'teardown')
-    try:
-        return _teardown(self)
-    finally:
-        _mark(self, 'framework')
-unittest.TestCase._callTearDown = _teardown_run
-_tagged('_callSetUp', 'setup'); _tagged('_callTearDown', 'teardown'); _tagged('_callCleanup', 'cleanup')
-_cleanup = unittest.TestCase._callCleanup
-def _cleanup_run(self, *a, **k):
-    # R31-02: a cleanup is never the body, even when the body calls doCleanups(); the
-    # enclosing phase is restored afterwards, in the progress file too
-    before = CUR.get(id(self), 'unknown'); _mark(self, 'cleanup')
-    try:
-        return _cleanup(self, *a, **k)
-    finally:
-        _mark(self, before)
-unittest.TestCase._callCleanup = _cleanup_run
-# SC36-EV-01: unittest handles every exception of a test part (setup, body, teardown, each
-# cleanup, each subtest) in _Outcome.testPartExecutor. From the moment an exception leaves the
-# guarded code until that handling ends, the test is in 'framework', whatever phase encloses
-# it; afterwards the enclosing phase is restored. A stall while unittest handles an exception
-# (formatting a skip reason, say) is then never in the body, at any nesting.
-_part = unittest.case._Outcome.testPartExecutor
-@contextlib.contextmanager
-def _part_run(self, test_case, isTest=False):
-    before = CUR.get(id(test_case), 'unknown')
-    with _part(self, test_case, isTest):
-        try:
-            yield
-        except BaseException:
-            _mark(test_case, 'framework')
-            raise
-    _mark(test_case, before)
-unittest.case._Outcome.testPartExecutor = _part_run
+import faulthandler, json, os, sys, traceback, unittest
+# SC37-EV-01: where a failure or a hang happened is read from the stack itself, not from
+# phase marks the runner keeps: a failure is in a test's body only when its traceback runs
+# through the test method and, inward of it, through no unittest machinery but its assertion
+# helpers. For a hang, faulthandler writes every thread's stack just before the timeout.
+faulthandler.dump_traceback_later(float(os.environ['UPMS_DUMP_AFTER']), file=open('stacks.txt', 'w'))
+CASE = unittest.case.__file__
+HELPERS = ('assert', 'fail', '_baseAssert', '_getAssertEqualityFunc', '_formatMessage', '_truncateMessage', '__exit__', 'handle', '_raiseFailure')
+def from_body(method, frames):
+    # (file, line, name) frames, outermost first -> the test-module lines from the test
+    # method inward, or None when the method is not on the path or unittest's machinery
+    # (other than its assertion helpers) lies inward of it
+    k = next((n for n, f in enumerate(frames) if f[0].endswith('test_upms_hostcheck.py') and f[2] == method), None)
+    if k is None or any(f[0] == CASE and not f[2].startswith(HELPERS) for f in frames[k:]):
+        return None
+    return [f[1] for f in frames[k:] if f[0].endswith('test_upms_hostcheck.py')]
 started, completed, ran_ids, skipped = [], [], [], []
-CUR = {}   # each test's current phase, as the runner marks it
-_sub_init = unittest.case._SubTest.__init__
-def _sub_init_run(self, test_case, *a, **k):
-    _sub_init(self, test_case, *a, **k)
-    self._upms_phase = CUR.get(id(test_case), 'unknown')   # where the subtest was opened, whenever its result arrives
-unittest.case._SubTest.__init__ = _sub_init_run
 _body = unittest.TestCase._callTestMethod
 def _body_run(self, method):
-    started.append(self.id()); _mark(self, 'body')
-    try:
-        r = _body(self, method)
-    except BaseException as e:
-        if not hasattr(e, '_upms_phase'):   # where it was raised; the current phase is CUR
-            try:
-                e._upms_phase = 'body'
-            except Exception:
-                pass
-        raise
-    finally:
-        _mark(self, 'framework')
-    completed.append(self.id())   # the body returned normally (no failure, error or skip)
+    started.append(self.id())
+    with open('current', 'w') as f:
+        f.write(self.id())   # which test a hang's stack belongs to
+    r = _body(self, method)
+    completed.append(self.id())   # the method returned normally
     return r
 unittest.TestCase._callTestMethod = _body_run
 out = []
@@ -263,42 +209,69 @@ class Result(unittest.TextTestResult):
     def startTest(self, test):
         ran_ids.append(test.id()); super().startTest(test)
     def _rec(self, test, kind, err, sub=''):
-        # SC32-EV-01, SC33-EV-01: identify the failure by its whole call path through the test
-        # module (the line of every test-module frame, outermost first, so two assertions
-        # through one shared helper differ) and by its subtest
-        frames = [f for f in traceback.extract_tb(err[2]) if f.filename.endswith('test_upms_hostcheck.py')]
-        out.append({'test': getattr(test, '_testMethodName', str(test)), 'id': test.id(),
-                    'path': [f.lineno for f in frames] or None, 'sub': sub,
+        frames = [(f.filename, f.lineno, f.name) for f in traceback.extract_tb(err[2])]
+        method = getattr(test, '_testMethodName', None)
+        out.append({'test': method or str(test), 'id': test.id(),
+                    # the fingerprint: every test-module line on the path (SC33-EV-01) and the subtest
+                    'path': [f[1] for f in frames if f[0].endswith('test_upms_hostcheck.py')] or None, 'sub': sub,
+                    'body': method is not None and from_body(method, frames) is not None,
                     'class': type(test).__module__ + '.' + type(test).__name__, 'kind': kind,
-                    'phase': getattr(err[1], '_upms_phase', 'unknown'), 'exception': err[0].__name__,
+                    'exception': err[0].__name__,
                     'where': ''.join(traceback.format_exception(*err)[-2:]).strip()[-300:]})
     def addFailure(self, test, err):
         self._rec(test, 'FAIL', err); super().addFailure(test, err)
     def addError(self, test, err):
         self._rec(test, 'ERROR', err); super().addError(test, err)
     def addSkip(self, test, reason):
-        # R31-03: a skipped subtest is reported here with the subtest, not its test
-        owner = getattr(test, 'test_case', test)
-        skipped.append({'id': owner.id(), 'phase': getattr(test, '_upms_phase', CUR.get(id(owner), 'unknown')), 'reason': str(reason)[:200]})
+        owner = getattr(test, 'test_case', test)   # a skipped subtest is reported with the subtest
+        skipped.append(owner.id())
         super().addSkip(test, reason)
     def addSubTest(self, test, subtest, err):
-        # a failing subtest is a failure of its test, raised inside that test's body
         if err is not None:
-            try:
-                err[1]._upms_phase = getattr(subtest, '_upms_phase', 'unknown')
-            except Exception:
-                pass
             self._rec(test, 'FAIL' if issubclass(err[0], test.failureException) else 'ERROR', err, subtest._subDescription())
         super().addSubTest(test, subtest, err)
 names = sys.argv[1:] or ['test_upms_hostcheck']
 suite = unittest.defaultTestLoader.loadTestsFromNames(names)
 res = unittest.TextTestRunner(resultclass=Result, verbosity=0).run(suite)
-# a body that returned did not complete cleanly if it had a failing subtest, or if anything
-# in the test was skipped (R31-03: the comparison must run without failure, error or skip)
-failed = {f['id'] for f in out if f['phase'] == 'body'} | {k['id'] for k in skipped}
+faulthandler.cancel_dump_traceback_later()
+# a method that returned completed cleanly only without a failure or error in its body and
+# without any skip (R31-03); a teardown or cleanup failure afterwards does not undo that
+failed = {f['id'] for f in out if f['body']} | set(skipped)
 json.dump({'ran': res.testsRun, 'ids': ran_ids, 'started': started, 'completed': [t for t in completed if t not in failed], 'skipped': skipped, 'failures': out}, open('outcomes.json', 'w'))
 sys.exit(0 if res.wasSuccessful() else 1)
 """
+
+import re, unittest.case
+CASE = unittest.case.__file__   # the same interpreter runs the packages
+HELPERS = ('assert', 'fail', '_baseAssert', '_getAssertEqualityFunc', '_formatMessage', '_truncateMessage', '__exit__', 'handle', '_raiseFailure')
+
+
+def hang_site(w):
+    """Where a hung run stopped, from the stacks faulthandler wrote just before the timeout:
+    {'id', 'path'} when the thread running a test method was inside a checker call made from
+    that method with no unittest machinery (other than assertion helpers) in between, else
+    {'why'}. 'path' is the test-module lines from the method inward."""
+    try:
+        cur = open(os.path.join(w, 'current')).read().strip()
+        dump = open(os.path.join(w, 'stacks.txt')).read()
+    except OSError:
+        return {'why': 'no stack was written'}
+    for block in re.split(r'\n(?=(?:Current thread|Thread) 0x)', dump):
+        frames = [m.groups() for m in re.finditer(r'^  File "(.*)", line (\d+) in (.*)$', block, re.M)][::-1]
+        k = next((n for n in range(1, len(frames)) if frames[n - 1][0] == CASE and frames[n - 1][2] == '_callTestMethod'), None)
+        if k is None:
+            continue
+        inner = frames[k:]
+        if not inner[0][0].endswith('test_upms_hostcheck.py'):
+            return {'why': 'the running test method is not in the test module'}
+        if any(f[0] == CASE and not f[2].startswith(HELPERS) for f in inner):
+            return {'why': 'unittest machinery is inward of %s' % inner[0][2]}
+        if not any(f[0].endswith(os.sep + 'upms_hostcheck.py') for f in inner):
+            return {'why': '%s was not inside a checker call' % inner[0][2]}
+        if not cur.endswith('.' + inner[0][2]):
+            return {'why': 'the stack does not match the running test'}
+        return {'id': cur, 'path': [int(f[1]) for f in inner if f[0].endswith('test_upms_hostcheck.py')]}
+    return {'why': 'no thread was running a test method'}
 
 
 def suite(code, assets=ASSETS, tests=None, only=(), env=None, limit=60):
@@ -315,7 +288,7 @@ def suite(code, assets=ASSETS, tests=None, only=(), env=None, limit=60):
     open(os.path.join(w, '_run.py'), 'w').write(RUNNER)
     log = open(os.path.join(M, 'log'), 'w+')
     p = subprocess.Popen([sys.executable, '-B', '_run.py'] + list(only), cwd=w, stdout=log, stderr=subprocess.STDOUT,
-                         start_new_session=True, env=dict(os.environ, **OUTER, **(env or {})))
+                         start_new_session=True, env=dict(os.environ, **OUTER, UPMS_DUMP_AFTER=str(limit - 3), **(env or {})))
     try:
         rc = p.wait(timeout=limit)
     except subprocess.TimeoutExpired:
@@ -331,23 +304,20 @@ def suite(code, assets=ASSETS, tests=None, only=(), env=None, limit=60):
         rec = json.load(open(os.path.join(w, 'outcomes.json')))
     except (OSError, ValueError):
         rec = None
-    if rc is None:   # hung: keep where it stopped, from the progress the runner flushed
-        try:
-            lines = [json.loads(l) for l in open(os.path.join(w, 'progress.jsonl')) if l.strip()]
-        except (OSError, ValueError):
-            lines = []
-        rec = {'hung_at': lines[-1] if lines else None}
+    if rc is None:   # hung: where it stopped, from the stacks written before the timeout
+        rec = {'hung_at': hang_site(w)}
     return rc, rec, out
 
 
 def body_failures(rec):
-    """Each body failure of a behavioral test, as its fingerprint (test id, kind, exception,
+    """Each body failure of a behavioral test (its traceback runs through the test method
+    and, inward of it, through no unittest machinery but its assertion helpers), as its fingerprint (test id, kind, exception,
     call path through the test module, subtest). A failure with no test-module frame cannot
     be fingerprinted, so it is never taken to recur. The fingerprint does not tell apart two
     failures raised at the same call path in the same subtest, such as successive passes of
     one loop without subtests; the claim is limited to that (SC32-EV-01, SC33-EV-01)."""
     return {(f['id'], f['kind'], f['exception'], tuple(f['path']), f['sub']) for f in rec['failures']
-            if f['phase'] == 'body' and f['test'] != MATRIX_TEST and f['path']}
+            if f['body'] and f['test'] != MATRIX_TEST and f['path']}
 
 
 def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
@@ -363,19 +333,20 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     the test module, and subtest); failures with one fingerprint, such as successive passes
     of a loop without subtests, are not told apart."""
     if rc is None:
-        # SC28-EV-01: a hang is a catch only when it is attributed: the run stopped inside a
-        # behavioral test's body, that test alone hangs again in its body against the mutant,
-        # and against the unchanged checker its body runs to its end
-        at = (rec or {}).get('hung_at')
-        if not at or at['phase'] != 'body' or at['id'].endswith('.' + MATRIX_TEST):
-            return 'harness: a timeout not inside a behavioral test body (%s)' % (('%s in %s' % (at['id'].split('.')[-1], at['phase'])) if at else 'nothing started')
+        # SC28-EV-01, SC37-EV-01: a hang is a catch only when the stack written before the
+        # timeout shows a checker call made from a behavioral test's method, that test alone
+        # hangs again the same way against the mutant, and against the unchanged checker its
+        # method runs to its end without failure, error or skip
+        at = (rec or {}).get('hung_at') or {'why': 'no stack was written'}
+        if 'why' in at or at['id'].endswith('.' + MATRIX_TEST):
+            return 'harness: a timeout not attributed to a checker call from a behavioral test body (%s)' % at.get('why', 'the matrix test')
         rc2, again, _ = suite(code, assets, tests, [at['id']], limit=HANG)
         rc3, base, _ = suite(src, assets, tests, [at['id']], limit=HANG)
         if rc2 is not None or (again or {}).get('hung_at') != at:
-            return 'harness: the timeout in %s does not recur when the test is rerun alone against the mutant' % at['id'].split('.')[-1]
+            return 'harness: the timeout in %s does not recur the same way when the test is rerun alone against the mutant' % at['id'].split('.')[-1]
         if rc3 is None or base is None or at['id'] not in base.get('completed', []):
             return 'harness: %s does not run to its end against the unchanged checker either' % at['id'].split('.')[-1]
-        RERUNS.append({'mutant': 'hung again in the body of %s' % at['id'].split('.')[-1], 'unchanged': summary(base)})
+        RERUNS.append({'mutant': 'hung again in a checker call from %s at test lines %s' % (at['id'].split('.')[-1], at['path']), 'unchanged': summary(base)})
         return 'caught (hung) by %s' % at['id'].split('.')[-1]
     if rec is None:
         return 'harness: no outcome was recorded'
@@ -391,7 +362,7 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
     body = sorted(body_failures(rec))
     ids = sorted({b[0] for b in body})
     if not body:
-        return 'harness: no failure inside a behavioral test body (%s)' % ', '.join(sorted(set('%s in %s' % (f['test'], f['phase']) for f in fs)))
+        return 'harness: no failure inside a behavioral test body (%s)' % ', '.join(sorted(set('%s %s' % (f['test'], 'in its body' if f['body'] else 'outside its body') for f in fs)))
     rc2, again, _ = suite(code, assets, tests, ids)
     rc3, base, _ = suite(src, assets, tests, ids)
     for what, r, rec2 in (('mutant', rc2, again), ('unchanged checker', rc3, base)):
@@ -401,7 +372,7 @@ def classify(rc, rec, control_ran, code, assets=ASSETS, tests=None):
             return 'harness: the rerun against the %s did not run exactly the failing tests' % what
     RERUNS.append({'mutant': summary(again), 'unchanged': summary(base)})
     # the negative comparison counts only where the unchanged checker's body ran to its end
-    caused = [b for b in body if b in body_failures(again) and b[0] in again['started'] and b[0] in base['completed']]
+    caused = [b for b in body if b in body_failures(again) and b[0] in base['completed']]
     if not caused:
         return 'harness: no body failure recurs, with the same fingerprint (kind, exception, call path and subtest), against the mutant while the same test body completes against the unchanged checker'
     return 'caught by %s' % ', '.join(sorted({b[0].split('.')[-1] for b in caused}))
@@ -414,11 +385,11 @@ def summary(rec):
     short = lambda t: t.split('.')[-1]
     return 'ran %d; bodies started %s, completed %s; failures %s' % (
         rec['ran'], [short(t) for t in rec['started']], [short(t) for t in rec['completed']],
-        ['%s %s in %s (%s at %s%s)' % (f['test'], f['kind'], f['phase'], f['exception'], f.get('path'), ' ' + f['sub'] if f.get('sub') else '') for f in rec['failures']] or 'none')
+        ['%s %s %s (%s at %s%s)' % (f['test'], f['kind'], 'in its body' if f['body'] else 'outside its body', f['exception'], f.get('path'), ' ' + f['sub'] if f.get('sub') else '') for f in rec['failures']] or 'none')
 
 
 def described(rec):
-    return '; '.join('%s %s in %s (%s at %s%s: %s)' % (f['test'], f['kind'], f['phase'], f['exception'], f.get('path'), ' ' + f['sub'] if f.get('sub') else '', f['where'].splitlines()[-1][:120] if f['where'] else '') for f in rec['failures'])
+    return '; '.join('%s %s %s (%s at %s%s: %s)' % (f['test'], f['kind'], 'in its body' if f['body'] else 'outside its body', f['exception'], f.get('path'), ' ' + f['sub'] if f.get('sub') else '', f['where'].splitlines()[-1][:120] if f['where'] else '') for f in rec['failures'])
 
 
 # the unchanged checker must pass through exactly the same assembly and invocation
@@ -475,6 +446,11 @@ slow_subtest_skip = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n' +
 hang_a = '    def test_next_run_does_not_wait_for_a_still_pending_process(self):\n'
 assert tests_src.count(hang_a) == 1, hang_a
 hang_after_cleanup = tests_src.replace(hang_a, hang_a + '        self.addCleanup(lambda: None)\n        self.doCleanups()\n')
+# SC37-EV-01: a subtest whose description stalls while it is formatted; a cleanup skip whose
+# formatting raises a new exception inside unittest's handling; a genuine hang after a subtest
+slow_repr_subtest = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n            class SlowRepr:\n                def __repr__(self):\n                    time.sleep(600)\n                    return "unavailable"\n            with self.subTest(stage=SlowRepr()):\n                raise unittest.SkipTest("fixture unavailable")\n')
+broken_cleanup_skip = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n            class BrokenSkip(unittest.SkipTest):\n                def __str__(self):\n                    if not getattr(self, "format_failed", False):\n                        self.format_failed = True\n                        raise RuntimeError("skip formatting failed")\n                    return "cleanup unavailable"\n            def cleanup():\n                raise BrokenSkip()\n            self.addCleanup(cleanup)\n            self.doCleanups()\n')
+hang_after_subtest = tests_src.replace(hang_a, hang_a + '        with self.subTest(stage="ready"):\n            pass\n')
 # SC34-EV-01: a fixture fault that arms a marker in an outer directory and fires once more
 # from it, scored against a checker whose only change is a comment
 stateful_fixture = inject(body_a, '        marker = os.path.join(os.environ["CODEX_HOME"], "classifier-transient")\n        if os.environ.get("UPMS_FAULT_ONCE"):\n            with open(marker, "w") as stream:\n                stream.write("armed")\n            fault = True\n        else:\n            fault = os.path.exists(marker)\n            if fault:\n                os.unlink(marker)\n        if fault:\n            raise OSError("simulated fixture unavailable")\n')
@@ -506,6 +482,9 @@ checks = [
     ('a genuine hang caused by a mutant after a cleanup the body ran normally', src.replace('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 1), ASSETS, hang_after_cleanup, None, 'caught'),
     ('a stall in unittest\'s handling of a skip raised by a cleanup the body runs', variant, ASSETS, slow_cleanup_skip, None, 'harness'),
     ('a stall in unittest\'s handling of a skip raised inside a subtest of the body', variant, ASSETS, slow_subtest_skip, None, 'harness'),
+    ('a subtest whose description would stall if formatted, skipped (the runner formats nothing, so nothing stalls or is scored)', variant, ASSETS, slow_repr_subtest, None, 'pass'),
+    ('a new exception raised while unittest handles a skip from a cleanup the body runs', variant, ASSETS, broken_cleanup_skip, None, 'harness'),
+    ('a genuine hang caused by a mutant after a subtest that completed', src.replace('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 1), ASSETS, hang_after_subtest, None, 'caught'),
     ('a genuine behavioral failure inside a subtest (systemd-coredump identity matched by substring)', src.replace('    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '    if "systemd-coredump" in handler:', 1), ASSETS, None, None, 'caught'),
     ('a failing subtest in setup, before the body', variant, ASSETS, setup_subtest, None, 'harness'),
     ('a failing subtest in teardown, after the body', variant, ASSETS, teardown_subtest, None, 'harness'),

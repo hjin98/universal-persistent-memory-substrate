@@ -123,6 +123,11 @@ def is_devkey(v):
     return len(parts) == 2 and all(is_decimal(x) for x in parts)
 
 
+def normalize_devkey(v):
+    """A validated device number in decimal major:minor form, or None."""
+    return "%d:%d" % tuple(int(x) for x in v.split(":")) if is_devkey(v) else None
+
+
 # ---------------------------------------------------------------- block devices
 ENCRYPTED, PLAIN = "encrypted", "unencrypted"
 # cryptsetup device-mapper UUIDs are CRYPT-<type>-...: these types are dm-crypt (encryption);
@@ -138,7 +143,8 @@ def encryption_of(h, key, seen=None):
     """ENCRYPTED if every path of storage under block device `key` ("major:minor")
     passes through dm-crypt; PLAIN if some path does not; UNKNOWN if that cannot be
     established. An encrypted sibling never covers another sibling."""
-    if not is_devkey(key):
+    key = normalize_devkey(key)
+    if key is None:
         return UNKNOWN
     seen = set() if seen is None else seen
     if key in seen:
@@ -207,8 +213,9 @@ def network_block(h, key, seen=None):
     Partitions are followed to their disk, NVMe namespaces to their controller's
     transport, loop devices to the storage of their backing file, mapped devices to their
     slaves. A name or path with no recognized local form is never assumed local."""
+    key = normalize_devkey(key)
     seen = set() if seen is None else seen
-    if key in seen or not is_devkey(key):
+    if key is None or key in seen:
         return UNKNOWN
     seen = seen | {key}
     base = "/sys/dev/block/%s" % key
@@ -266,12 +273,14 @@ def network_block(h, key, seen=None):
 
 def key_of_node(h, devpath, rooted=True):
     """The device number of a block-device node, or None when it cannot be established."""
-    k = h.devnum(devpath, rooted)
-    return k if is_devkey(k) else None
+    return normalize_devkey(h.devnum(devpath, rooted))
 
 
 def devname_of(h, key):
     """The kernel's name for device `key` (from its uevent), or None."""
+    key = normalize_devkey(key)
+    if key is None:
+        return None
     ev = text(h.read("/sys/dev/block/%s/uevent" % key))
     for l in (ev or "").splitlines():
         if l.startswith("DEVNAME="):
@@ -283,7 +292,7 @@ def resolve_resume(h, spec):
     """A resume= value (path, UUID=, PARTUUID=, LABEL= or major:minor) as a key, or None."""
     spec = spec.strip()
     if is_devkey(spec):
-        return spec
+        return normalize_devkey(spec)
     for prefix, d in (("UUID=", "by-uuid"), ("PARTUUID=", "by-partuuid"), ("LABEL=", "by-label")):
         if spec.startswith(prefix):
             return key_of_node(h, "/dev/disk/%s/%s" % (d, spec[len(prefix):]))
@@ -354,10 +363,11 @@ def check_hibernation(h):
         return [finding("hibernation", OK, "This kernel does not offer hibernation to disk")]
     specs = []
     resume = h.read("/sys/power/resume")
-    if resume in (ABSENT, UNREADABLE) or not is_devkey(resume.strip()):
+    resume = normalize_devkey(resume.strip())
+    if resume is None:
         return [finding("hibernation", UNKNOWN, "Hibernation is offered, but its resume device (/sys/power/resume) could not be read or is not in the expected form", "", hact)]
-    if resume.strip() != "0:0":
-        specs.append(resume.strip())
+    if resume != "0:0":
+        specs.append(resume)
     cmd = h.read("/proc/cmdline")
     if cmd in (ABSENT, UNREADABLE):
         return [finding("hibernation", UNKNOWN, "Hibernation is offered, but the kernel command line could not be read", "", hact)]
@@ -543,7 +553,7 @@ def mount_of(h, path):
         parts, rparts = left.split(), right.split(" ")   # the source may be empty, so split on single spaces
         if len(parts) < 6 or len(rparts) != 3 or not rparts[0] or not rparts[2] or not is_decimal(parts[0]) or not is_decimal(parts[1]) or not is_devkey(parts[2]) or not parts[4].startswith("/"):
             return "the mount table is not in the expected form"
-        ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), rparts[0], parts[2]))
+        ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), rparts[0], normalize_devkey(parts[2])))
     if not ents:
         return "the mount table is empty"
     ids = {e[0] for e in ents}
@@ -715,13 +725,13 @@ def check_admins(h):
     pw, gr = read_table(h, "/etc/passwd", 7, (2, 3)), read_table(h, "/etc/group", 4, (2,))
     if pw is None or gr is None:
         return [finding("administrators", UNKNOWN, "The local account files (/etc/passwd, /etc/group) could not be read or are not in the expected form", "", "Check who can act as root with getent group sudo and the sudoers rules.")]
-    uid = str(os.getuid())
-    me = next((r[0] for r in pw if r[2] == uid), None)
+    uid = os.getuid()
+    me = next((r[0] for r in pw if int(r[2]) == uid), None)
     admins, gids = set(), set()
     for r in gr:
         if r[0] in ("sudo", "wheel", "admin"):
-            gids.add(r[2]); admins.update(x for x in r[3].split(",") if x)
-    admins.update(r[0] for r in pw if r[3] in gids)
+            gids.add(int(r[2])); admins.update(x for x in r[3].split(",") if x)
+    admins.update(r[0] for r in pw if int(r[3]) in gids)
     others = sorted(a for a in admins if a != me)
     return [finding("administrators", INFO, ("Other accounts in the sudo, wheel or admin group: %s" % ", ".join(others)) if others else "No other account is in the sudo, wheel or admin group",
                     "root and any administrator can read any process's memory and UPMS's cached keys. This looks only at those groups in the local account files (named or primary members); accounts from a network directory, sudoers rules and other privileges are not examined.", "")]

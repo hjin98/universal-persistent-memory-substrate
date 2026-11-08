@@ -327,6 +327,17 @@ class TestEncryptionOf(FakeHost):
         self.blockdev("253:0", "dm-0", crypt=True)
         self.assertEqual(hc.encryption_of(self.h, "253:0"), hc.ENCRYPTED)
 
+    def test_zero_padded_device_key(self):
+        self.blockdev("253:0", "dm-0", crypt=True)
+        self.assertEqual(hc.encryption_of(self.h, "0253:000"), hc.ENCRYPTED)
+        self.assertEqual(hc.devname_of(self.h, "0253:000"), "dm-0")
+
+    def test_zero_padded_slave_device_key(self):
+        self.blockdev("253:0", "dm-0", crypt=True)
+        self.blockdev("253:1", "dm-1", dm=True, slaves=["dm-0"])
+        self.put("/sys/class/block/dm-0/dev", "0253:000\n")
+        self.assertEqual(hc.encryption_of(self.h, "253:1"), hc.ENCRYPTED)
+
     def test_malformed_key_unknown(self):
         self.blockdev("253:0", "dm-0", crypt=True)
         self.assertEqual(hc.encryption_of(self.h, "253:0/"), hc.UNKNOWN)
@@ -544,6 +555,24 @@ class TestHibernation(FakeHost):
         self.offer(); self.put("/sys/power/resume", "0:0\n"); self.put("/proc/cmdline", "ro resume=/dev/mapper/swap\n")
         self.blockdev("8:2", "sda2"); self.nodes["/dev/mapper/swap"] = "8:2"
         self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.WARN])
+
+    def test_zero_padded_resume_device_numbers(self):
+        self.offer(); self.blockdev("253:0", "dm-0", crypt=True)
+        for resume, cmdline in (("0253:000", "ro"), ("0:0", "ro resume=0253:000"),
+                                ("0:0", "ro resume=/dev/mapper/swap")):
+            with self.subTest(resume=resume, cmdline=cmdline):
+                self.nodes["/dev/mapper/swap"] = "0253:000"
+                self.put("/sys/power/resume", resume + "\n")
+                self.put("/proc/cmdline", cmdline + "\n")
+                self.assertEqual(self.lv(hc.check_hibernation(self.h), "hibernation"), [hc.INFO])
+        self.assertEqual(hc.resolve_resume(self.h, "0253:000"), "253:0")
+
+    def test_zero_padded_no_resume_destination(self):
+        self.offer(); self.put("/proc/swaps", self.SWAPS)
+        self.put("/sys/power/resume", "00:000\n")
+        fs = hc.check_hibernation(self.h)
+        self.assertEqual(self.lv(fs, "hibernation"), [hc.INFO])
+        self.assertIn("no resume destination", fs[0]["summary"])
 
     def test_no_disk_ok(self):
         self.put("/sys/power/state", "freeze mem\n")
@@ -929,6 +958,19 @@ class TestDataDirectory(FakeHost):
                 self.blockdev(dev, "sdz%d" % (i + 1))   # an ordinary local disk under each mount
             lines.append("%d %d %s / %s rw - %s src rw\n" % (mid, parent, dev, m, t))
         self.put("/proc/self/mountinfo", "".join(lines))
+
+    def test_zero_padded_mount_device_number(self):
+        self.blockdev("43:0", "nbd0")
+        self.mounts(("/", "ext4", 0, 1, "0043:000"))
+        self.assertEqual(hc.mount_of(self.h, self.home)[2], "43:0")
+        self.assertEqual(self.lv(hc.check_data_dir(self.h, self.home), "data-directory")[0], hc.WARN)
+
+    def test_zero_padded_network_device_numbers(self):
+        self.blockdev("43:0", "nbd0")
+        self.assertEqual(hc.network_block(self.h, "0043:000"), "network")
+        self.blockdev("253:1", "dm-1", dm=True, slaves=["nbd0"])
+        self.put("/sys/class/block/nbd0/dev", "0043:000\n")
+        self.assertEqual(hc.network_block(self.h, "253:1"), "network")
 
     def test_empty_mount_source_accepted(self):
         # F-02: an empty source field is valid; the row is not malformed
@@ -1405,6 +1447,34 @@ class TestAdminsAndBackups(FakeHost):
     def test_admins_self_excluded(self):
         self.accounts(group="sudo:x:27:me\n")
         self.assertIn("No other account", hc.check_admins(self.h)[0]["summary"])
+
+    def test_admins_zero_padded_primary_gid(self):
+        with mock.patch.object(hc.os, "getuid", return_value=1000):
+            for group in ("sudo", "wheel", "admin"):
+                with self.subTest(group=group):
+                    self.accounts("bob:x:424242:027::/home/bob:/bin/sh\n", group=group + ":x:27:\n")
+                    fs = hc.check_admins(self.h)
+                    self.assertEqual(self.lv(fs, "administrators"), [hc.INFO])
+                    self.assertEqual(fs[0]["summary"], "Other accounts in the sudo, wheel or admin group: bob")
+
+    def test_admins_zero_padded_group_gid(self):
+        with mock.patch.object(hc.os, "getuid", return_value=1000):
+            for group in ("sudo", "wheel", "admin"):
+                with self.subTest(group=group):
+                    self.accounts("bob:x:424242:27::/home/bob:/bin/sh\n", group=group + ":x:027:\n")
+                    fs = hc.check_admins(self.h)
+                    self.assertEqual(self.lv(fs, "administrators"), [hc.INFO])
+                    self.assertEqual(fs[0]["summary"], "Other accounts in the sudo, wheel or admin group: bob")
+
+    def test_admins_zero_padded_uid_self_excluded(self):
+        with mock.patch.object(hc.os, "getuid", return_value=1000):
+            for members in ("", "me"):
+                with self.subTest(members=members):
+                    self.put("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\nme:x:001000:027::/home/me:/bin/sh\n")
+                    self.put("/etc/group", "sudo:x:27:%s\n" % members)
+                    fs = hc.check_admins(self.h)
+                    self.assertEqual(self.lv(fs, "administrators"), [hc.INFO])
+                    self.assertEqual(fs[0]["summary"], "No other account is in the sudo, wheel or admin group")
 
     def test_admins_unreadable_unknown(self):
         self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.UNKNOWN])
