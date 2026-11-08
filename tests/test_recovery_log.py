@@ -169,3 +169,43 @@ class Reconcile(Base):
             f.write(rl.frame(b"z" * 32, {**op(), "position": 3, "previous_digest": rl.GENESIS}).framed)
         with self.assertRaises(rl.LogError):
             rl.RecoveryLog(KEY, self.local, self.off)
+
+
+class WriteFailures(Base):
+    """Short writes and synchronization failures through the real file copy (F-I2-05)."""
+
+    def test_short_writes_are_completed(self):
+        from unittest import mock
+        real_write = os.write
+
+        def short(fd, data):
+            return real_write(fd, bytes(data[:max(1, len(data) // 3)]))
+
+        log = rl.RecoveryLog(KEY, self.local, self.off)
+        with mock.patch("upms.recovery_log.os.write", side_effect=short):
+            e = log.append(op())
+        self.assertEqual(rl.authenticated_prefix(KEY, self.off.frames())[0].framed, e.framed)
+        self.assertEqual(self.local.raw(), self.off.raw())
+
+    def test_no_progress_is_an_error(self):
+        from unittest import mock
+        log = rl.RecoveryLog(KEY, self.local, self.off)
+        with mock.patch("upms.recovery_log.os.write", return_value=0), self.assertRaises(OSError):
+            log.append(op())
+
+    def test_retry_after_fsync_failure_synchronizes_again(self):
+        from unittest import mock
+        e1 = rl.frame(KEY, {**op(), "position": 1, "previous_digest": rl.GENESIS})
+        real_fsync, calls = os.fsync, []
+
+        def failing(fd):
+            calls.append(fd)
+            if len(calls) == 1:
+                raise OSError("fsync failed")
+            return real_fsync(fd)
+
+        with mock.patch("upms.recovery_log.os.fsync", side_effect=failing):
+            with self.assertRaises(OSError):
+                self.off.append(1, e1.framed)                  # bytes written, durability unknown
+            self.off.append(1, e1.framed)                      # the retry finds them present...
+        self.assertGreaterEqual(len(calls), 2)                 # ...and synchronizes before returning

@@ -159,6 +159,24 @@ def authenticated_prefix(key: bytes, frames: list[bytes]) -> list[Entry]:
     return entries
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte or raise; ``os.write`` may write fewer bytes than asked (F-I2-05)."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("log write made no progress")
+        view = view[n:]
+
+
+def _fsync_path(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class LogCopy(Protocol):
     """A durable copy of the log. The off-site copy is a separate service (§14.3)."""
 
@@ -171,7 +189,10 @@ class FileLogCopy:
 
     ``append`` is idempotent at a position: the same bytes again succeed; other
     bytes at a held position raise ``PositionConflict``; a position beyond the
-    next is refused, so ``p + 1`` is accepted only after ``p``.
+    next is refused, so ``p + 1`` is accepted only after ``p``. It returns only
+    after every byte is written and ``fsync`` has succeeded, and a retry that
+    finds its entry already present synchronizes again before returning, since
+    an earlier attempt's durability may have failed after its bytes were written.
     """
 
     def __init__(self, path: str) -> None:
@@ -202,6 +223,7 @@ class FileLogCopy:
             if position <= len(held):
                 if held[position - 1] != framed:
                     raise PositionConflict(position)
+                _fsync_path(self.path)           # its durability may not have been established
                 return
             if position != len(held) + 1:
                 raise LogError(f"position {position} before {len(held) + 1}")
@@ -209,7 +231,7 @@ class FileLogCopy:
             try:
                 os.ftruncate(fd, end)            # drop a torn tail before appending
                 os.lseek(fd, end, os.SEEK_SET)
-                os.write(fd, framed)
+                _write_all(fd, framed)
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -222,10 +244,14 @@ class FileLogCopy:
             tmp = self.path + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                os.write(fd, data)
+                _write_all(fd, data)
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            with open(tmp, "rb") as f:           # verify before it replaces the log
+                if f.read() != data:
+                    os.unlink(tmp)
+                    raise OSError("log replacement failed verification")
             os.replace(tmp, self.path)
             dfd = os.open(os.path.dirname(os.path.abspath(self.path)), os.O_RDONLY)
             try:
