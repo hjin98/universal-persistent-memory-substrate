@@ -25,17 +25,19 @@ the unit tests against it.
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on twenty-eight packages whose answer is known
+- Before the mutants, the classifier is checked on thirty-one packages whose answer is known
   (among them setup, teardown, skip-then-teardown and one-time and permanent fixture
   failures, a recurring body fault whose unchanged-checker rerun fails in setup, a skipped
   comparison, and a one-time fixture failure, or a failing subtest, that a different failure
   of the same test and exception replaces in the rerun, also through one shared assertion
   helper, and a fixture fault carried into a rerun by state left in an outer directory,
   which must be harness failures;
-  stalls in setup, in unittest's own handling after a phase (a skip whose reason stalls)
+  stalls in setup, in unittest's own handling of an exception (a skip whose reason stalls,
+  raised by the body, by a cleanup the body runs, or inside a subtest)
   or in a body that also stalls unchanged, and failing subtests in setup,
   teardown, a cleanup or a cleanup the body runs itself, also harness failures; and a real mutant, a real mutant with a teardown failure, a failing
-  subtest, a checker exception and a genuine hang, which must be caught); the run stops if
+  subtest, a checker exception and a genuine hang, also after a cleanup the body ran,
+  which must be caught); the run stops if
   any is misclassified.
 
 Run from this directory: python3 -B mutants.py   (a few minutes; writes only to a temporary directory)
@@ -107,7 +109,7 @@ muts = [
  ('        return "yes"\n    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '        return "no" if "enabled=0" in (text(h.read("/etc/default/apport")) or "") else "yes"\n    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', 'an unapplied apport setting taken as effective'),
  ('    if bad:   # the table is accepted only whole', '    if False:   # the table is accepted only whole', 'the swap table accepted in part'),
  ('        if parent == cur or cur == os.path.realpath(h.top):', '        if parent == cur:', 'the sync search ignores its boundary'),
- ('    bad = [r for r in rows if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4])]', '    bad = [r for r in rows if len(r) < 5]', 'swap row fields not validated'),
+ ('    bad = [r for r in rows if len(r) != 5 or not is_decimal(r[2]) or not is_decimal(r[3]) or not re.fullmatch(r"-?[0-9]+", r[4])]', '    bad = [r for r in rows if len(r) < 5]', 'swap row fields not validated'),
  ('    return UNKNOWN\n\n\ndef key_of_node', '    return "local"\n\n\ndef key_of_node', 'unrecognized device kinds taken as local'),
  ('NULL_CIPHER_LIMIT = (', 'NULL_CIPHER_LIMIT = "" if True else (', 'null-cipher statement emptied'),
  (' + (" " + NULL_CIPHER_LIMIT if any(NULL_CIPHER_LIMIT in f["detail"] for f in swap_findings) else "")', '', 'hibernation drops the null-cipher statement'),
@@ -134,6 +136,8 @@ muts = [
  ('    if h.home is None:\n        out.append(finding("external-backups"', '    if False:\n        out.append(finding("external-backups"', 'an unknown home not reported by the backup search'),
  ('    elif not unread and h.home is not None:', '    elif not unread:', 'no backup reported found without searching the home directory'),
  ('    if not is_devkey(key):\n        return UNKNOWN\n    seen = set() if seen is None else seen\n    if key in seen:\n        return UNKNOWN\n', '    seen = set() if seen is None else seen\n    if key in seen:\n        return UNKNOWN\n', 'a malformed device number followed by the encryption check'),
+ ('    return isinstance(s, str) and re.fullmatch(r"[0-9]+", s) is not None', '    return isinstance(s, str) and s.isdigit()', 'non-ASCII digits accepted as numbers'),
+ ('re.fullmatch(r"[0-7]{3}", s[i + 1:i + 4])', 's[i + 1:i + 4].isdigit()', 'a mount-point escape decoded from non-octal digits'),
 ]
 
 
@@ -166,7 +170,7 @@ reset_outer()
 # body or teardown, tagged on the exception itself where it was raised), its exception
 # and the last traceback lines.
 RUNNER = r"""
-import json, sys, traceback, unittest
+import contextlib, json, sys, traceback, unittest
 def _tagged(name, phase):
     orig = getattr(unittest.TestCase, name)
     def run(self, *a):
@@ -213,6 +217,23 @@ def _cleanup_run(self, *a, **k):
     finally:
         _mark(self, before)
 unittest.TestCase._callCleanup = _cleanup_run
+# SC36-EV-01: unittest handles every exception of a test part (setup, body, teardown, each
+# cleanup, each subtest) in _Outcome.testPartExecutor. From the moment an exception leaves the
+# guarded code until that handling ends, the test is in 'framework', whatever phase encloses
+# it; afterwards the enclosing phase is restored. A stall while unittest handles an exception
+# (formatting a skip reason, say) is then never in the body, at any nesting.
+_part = unittest.case._Outcome.testPartExecutor
+@contextlib.contextmanager
+def _part_run(self, test_case, isTest=False):
+    before = CUR.get(id(test_case), 'unknown')
+    with _part(self, test_case, isTest):
+        try:
+            yield
+        except BaseException:
+            _mark(test_case, 'framework')
+            raise
+    _mark(test_case, before)
+unittest.case._Outcome.testPartExecutor = _part_run
 started, completed, ran_ids, skipped = [], [], [], []
 CUR = {}   # each test's current phase, as the runner marks it
 _sub_init = unittest.case._SubTest.__init__
@@ -446,6 +467,14 @@ assert helper_body.count('check_equal(') >= 4
 helper_collision = tests_src[:tb0] + helper_body + tests_src[tb1:]
 # SC35-EV-01: the body raises a skip whose reason stalls while unittest records it, after the body
 slow_skip = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n            class SlowSkip(unittest.SkipTest):\n                def __str__(self):\n                    time.sleep(600)\n                    return "fixture unavailable"\n            raise SlowSkip()\n')
+# SC36-EV-01: the same stall while unittest handles a skip raised by a cleanup the body runs,
+# and by a subtest inside the body; and a genuine hang after a normally completed cleanup
+slow_skip_cls = '            class SlowSkip(unittest.SkipTest):\n                def __str__(self):\n                    time.sleep(600)\n                    return "unavailable"\n'
+slow_cleanup_skip = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n' + slow_skip_cls + '            def cleanup():\n                raise SlowSkip()\n            self.addCleanup(cleanup)\n            self.doCleanups()\n')
+slow_subtest_skip = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n' + slow_skip_cls + '            with self.subTest(stage="skip"):\n                raise SlowSkip()\n')
+hang_a = '    def test_next_run_does_not_wait_for_a_still_pending_process(self):\n'
+assert tests_src.count(hang_a) == 1, hang_a
+hang_after_cleanup = tests_src.replace(hang_a, hang_a + '        self.addCleanup(lambda: None)\n        self.doCleanups()\n')
 # SC34-EV-01: a fixture fault that arms a marker in an outer directory and fires once more
 # from it, scored against a checker whose only change is a comment
 stateful_fixture = inject(body_a, '        marker = os.path.join(os.environ["CODEX_HOME"], "classifier-transient")\n        if os.environ.get("UPMS_FAULT_ONCE"):\n            with open(marker, "w") as stream:\n                stream.write("armed")\n            fault = True\n        else:\n            fault = os.path.exists(marker)\n            if fault:\n                os.unlink(marker)\n        if fault:\n            raise OSError("simulated fixture unavailable")\n')
@@ -474,6 +503,9 @@ checks = [
     ('a stall in a test body that also stalls with the unchanged checker', variant, ASSETS, body_stall, None, 'harness'),
     ('a stall in unittest\'s handling of a skip the body raised, after the body', variant, ASSETS, slow_skip, None, 'harness'),
     ('a genuine hang caused by a mutant (reaping holds the report)', src.replace('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 1), ASSETS, None, None, 'caught'),
+    ('a genuine hang caused by a mutant after a cleanup the body ran normally', src.replace('            done, _ = os.waitpid(pid, os.WNOHANG)', '            done, _ = os.waitpid(pid, 0)', 1), ASSETS, hang_after_cleanup, None, 'caught'),
+    ('a stall in unittest\'s handling of a skip raised by a cleanup the body runs', variant, ASSETS, slow_cleanup_skip, None, 'harness'),
+    ('a stall in unittest\'s handling of a skip raised inside a subtest of the body', variant, ASSETS, slow_subtest_skip, None, 'harness'),
     ('a genuine behavioral failure inside a subtest (systemd-coredump identity matched by substring)', src.replace('    if handler in ("/usr/lib/systemd/systemd-coredump", "/lib/systemd/systemd-coredump"):', '    if "systemd-coredump" in handler:', 1), ASSETS, None, None, 'caught'),
     ('a failing subtest in setup, before the body', variant, ASSETS, setup_subtest, None, 'harness'),
     ('a failing subtest in teardown, after the body', variant, ASSETS, teardown_subtest, None, 'harness'),

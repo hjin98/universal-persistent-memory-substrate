@@ -96,6 +96,22 @@ class FakeHost(unittest.TestCase):
 
 
 class TestHost(unittest.TestCase):
+    def test_is_decimal_ascii_only(self):
+        for value in ("0", "1234567890", "00012"):
+            with self.subTest(value=value):
+                self.assertTrue(hc.is_decimal(value))
+        for value in (None, 12, b"12", "", " ", " 12", "12 ", "12\n", "+12", "-12", "1.2", "word", "²", "١", "1²", "1١"):
+            with self.subTest(value=value):
+                self.assertFalse(hc.is_decimal(value))
+
+    def test_devkey_ascii_only(self):
+        for value in ("0:0", "253:0", "0253:000"):
+            with self.subTest(value=value):
+                self.assertTrue(hc.is_devkey(value))
+        for value in (None, "", "253:", ":0", "253:²", "²:0", "253:١", "١:0", "253:0\n"):
+            with self.subTest(value=value):
+                self.assertFalse(hc.is_devkey(value))
+
     def test_home_uses_explicit_argument_or_host_environment(self):
         with mock.patch.dict(os.environ, {"HOME": "/inherited-home"}, clear=True):
             self.assertEqual(hc.Host(home="/explicit-home", env={"HOME": "/env-home"}).home, "/explicit-home")
@@ -183,6 +199,55 @@ class TestMalformedAndDenied(FakeHost):
             self.put("/proc/swaps", self.SWAPS + rows)
             self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN], rows)
 
+    def test_swap_unicode_numbers_reject_whole_table(self):
+        self.blockdev("253:0", "dm-0", crypt=True)
+        good = "/dev/dm-0 partition 1024 0 -2\n"
+        self.put("/proc/swaps", self.SWAPS + good)
+        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.OK])
+        for field in (2, 3, 4):
+            for digit in ("²", "١"):
+                parts = good.split()
+                parts[field] = "-" + digit if field == 4 else digit
+                bad = " ".join(parts) + "\n"
+                for rows in (bad, good + bad, bad + good):
+                    with self.subTest(field=field, digit=digit, rows=rows):
+                        self.put("/proc/swaps", self.SWAPS + rows)
+                        self.assertEqual(self.lv(hc.check_swap(self.h), "swap"), [hc.UNKNOWN])
+
+    def test_account_unicode_numbers_malformed_like_words(self):
+        self.valid()
+        self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.INFO])
+        for path, good, fields, width, numeric in (
+                ("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n", (2, 3), 7, (2, 3)),
+                ("/etc/group", "sudo:x:27:\n", (2,), 4, (2,))):
+            for field in fields:
+                for value in ("not-a-number", "²", "١"):
+                    parts = good.rstrip("\n").split(":")
+                    parts[0], parts[field] = "other", value
+                    bad = ":".join(parts) + "\n"
+                    for rows in (bad, good + bad, bad + good):
+                        with self.subTest(path=path, field=field, value=value, rows=rows):
+                            self.valid(); self.put(path, rows)
+                            self.assertIsNone(hc.read_table(self.h, path, width, numeric))
+                            self.assertEqual(self.lv(hc.check_admins(self.h), "administrators"), [hc.UNKNOWN])
+
+    def test_mount_unicode_numbers_reject_whole_table(self):
+        self.valid()
+        good = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        self.assertEqual(hc.mount_of(self.h, self.home), ("/", "ext4", "8:1"))
+        for field in (0, 1, 2):
+            for digit in ("²", "١"):
+                values = (digit,) if field != 2 else (digit + ":2", "8:" + digit)
+                for value in values:
+                    parts = "100 1 8:2 / /unrelated rw - ext4 /dev/sdb2 rw".split()
+                    parts[field] = value
+                    bad = " ".join(parts) + "\n"
+                    for rows in (good + bad, bad + good):
+                        with self.subTest(field=field, value=value, rows=rows):
+                            self.put("/proc/self/mountinfo", rows)
+                            self.assertEqual(hc.mount_of(self.h, self.home), "the mount table is not in the expected form")
+                            self.assertEqual(self.lv(hc.check_data_dir(self.h, self.home), "data-directory")[0], hc.UNKNOWN)
+
     def test_malformed_rows_beside_reassuring_inputs(self):
         # R20-03: rows malformed in a single field, against inputs that are otherwise reassuring
         self.valid(); self.blockdev("253:0", "dm-0", crypt=True); self.nodes["/dev/mapper/cryptswap"] = "253:0"
@@ -235,7 +300,7 @@ class TestMalformedAndDenied(FakeHost):
         self.blockdev("253:0", "dm-0", crypt=True)
         self.blockdev("253:1", "dm-1", dm=True, slaves=["dm-0"])
         self.put("/proc/swaps", self.SWAPS + "/dev/dm-1 partition 1024 0 -2\n")
-        for dev in ("garbage", "253:0/", "253:0 x", " 253:0:1", "253:00a"):
+        for dev in ("garbage", "253:0/", "253:0 x", " 253:0:1", "253:00a", "253:²", "253:١"):
             with self.subTest(dev=dev):
                 # Every colon-containing malformed key resolves to encrypted storage;
                 # rejection must depend on its syntax, not an absent sysfs directory.
@@ -1181,6 +1246,19 @@ class TestDataDirectory(FakeHost):
         finally:
             shutil.rmtree(base)
 
+    def test_non_ascii_mount_escape_kept_literal(self):
+        self.assertEqual(hc.decode_mountinfo(r"/space\040here"), "/space here")
+        self.assertEqual(hc.decode_mountinfo(r"/x\089y"), r"/x\089y")   # not octal: kept, not a crash
+        for escape in (r"\٠٤٠", r"\0٤0", r"\²40"):
+            with self.subTest(escape=escape):
+                # Only ASCII numeric escapes are decoded; other text names a literal path.
+                d = os.path.join(self.home, "literal" + escape)
+                os.mkdir(d)
+                self.assertEqual(hc.decode_mountinfo(d), d)
+                self.mounts(("/", "ext4"), (d, "cifs"))
+                self.assertEqual(hc.mount_of(self.h, d)[:2], (d, "cifs"))
+                self.assertEqual(self.lv(hc.check_data_dir(self.h, d), "data-directory")[0], hc.WARN)
+
     def test_fuse_types_warn(self):
         for t in ("fuse", "fuseblk", "fuse.sshfs", "fuse.gocryptfs"):
             d = tempfile.mkdtemp(prefix="hcdata")
@@ -1696,6 +1774,18 @@ class TestCommandLine(FakeHost):
     def test_default_exit_zero(self):
         rc, out = self.run_main()
         self.assertEqual(rc, 0); self.assertIn("WARN", out)
+
+    def test_timeout_ascii_only(self):
+        for value in ("1.5", "2e0"):
+            with self.subTest(value=value):
+                rc, out = self.run_main("--timeout", value)
+                self.assertEqual(rc, 0); self.assertIn("WARN", out)
+        for value in ("١", "١.٥", "1e١", "²"):
+            with self.subTest(value=value), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit) as ex:
+                    self.run_main("--timeout", value)
+                self.assertEqual(ex.exception.code, 2)
+                self.assertIn("--timeout", err.getvalue())
 
     def test_strict(self):
         rc, _ = self.run_main("--strict")

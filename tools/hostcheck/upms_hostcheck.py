@@ -114,9 +114,13 @@ def text(v):
     return v if v not in (ABSENT, UNREADABLE) else None
 
 
+def is_decimal(s):
+    return isinstance(s, str) and re.fullmatch(r"[0-9]+", s) is not None
+
+
 def is_devkey(v):
     parts = v.split(":") if isinstance(v, str) else []
-    return len(parts) == 2 and all(x.isdigit() for x in parts)
+    return len(parts) == 2 and all(is_decimal(x) for x in parts)
 
 
 # ---------------------------------------------------------------- block devices
@@ -300,7 +304,7 @@ def check_swap(h):
     rows = [l.split() for l in lines[1:] if l.strip()]
     if not rows:
         return [finding("swap", OK, "No swap is active")]
-    bad = [r for r in rows if len(r) != 5 or not r[2].isdigit() or not r[3].isdigit() or not re.fullmatch(r"-?[0-9]+", r[4])]
+    bad = [r for r in rows if len(r) != 5 or not is_decimal(r[2]) or not is_decimal(r[3]) or not re.fullmatch(r"-?[0-9]+", r[4])]
     if bad:   # the table is accepted only whole: no row of it is judged
         return [finding("swap", UNKNOWN, "Swap configuration (/proc/swaps) has entries not in the expected form (%s), so none of it is judged" % "; ".join(" ".join(r) for r in bad), "", act)]
     out = []
@@ -511,7 +515,7 @@ def check_ptrace(h):
 def decode_mountinfo(s):
     out, i = [], 0
     while i < len(s):
-        if s[i] == "\\" and i + 3 < len(s) and s[i + 1:i + 4].isdigit():
+        if s[i] == "\\" and i + 3 < len(s) and re.fullmatch(r"[0-7]{3}", s[i + 1:i + 4]):   # the kernel writes octal escapes only
             out.append(chr(int(s[i + 1:i + 4], 8))); i += 4
         else:
             out.append(s[i]); i += 1
@@ -537,7 +541,7 @@ def mount_of(h, path):
             return "the mount table is not in the expected form"
         left, right = l.split(" - ", 1)
         parts, rparts = left.split(), right.split(" ")   # the source may be empty, so split on single spaces
-        if len(parts) < 6 or len(rparts) != 3 or not rparts[0] or not rparts[2] or not parts[0].isdigit() or not parts[1].isdigit() or not is_devkey(parts[2]) or not parts[4].startswith("/"):
+        if len(parts) < 6 or len(rparts) != 3 or not rparts[0] or not rparts[2] or not is_decimal(parts[0]) or not is_decimal(parts[1]) or not is_devkey(parts[2]) or not parts[4].startswith("/"):
             return "the mount table is not in the expected form"
         ents.append((int(parts[0]), int(parts[1]), decode_mountinfo(parts[4]), rparts[0], parts[2]))
     if not ents:
@@ -702,7 +706,7 @@ def read_table(h, path, width, numeric):
     if txt in (ABSENT, UNREADABLE):
         return None
     rows = [l.split(":") for l in txt.splitlines() if l.strip() and not l.startswith("#")]
-    ok = rows and all(len(r) == width and r[0] and all(r[i].isdigit() for i in numeric) for r in rows)
+    ok = rows and all(len(r) == width and r[0] and all(is_decimal(r[i]) for i in numeric) for r in rows)
     return rows if ok else None
 
 
@@ -913,7 +917,7 @@ def main(argv=None):
     ap.add_argument("--client-records", action="append", default=[], help="another agent runtime's session-record path (repeatable)")
     ap.add_argument("--json", action="store_true", help="print findings as JSON")
     ap.add_argument("--strict", action="store_true", help="exit 1 if any warning or unknown is found (for the owner's own scripts)")
-    ap.add_argument("--timeout", type=float, default=5.0, help="seconds the checks, run together, may take")
+    ap.add_argument("--timeout", type=lambda s: float(s.encode("ascii")), default=5.0, help="seconds the checks, run together, may take")
     ap.add_argument("--root", default="/", help=argparse.SUPPRESS)  # tests: a fake /proc, /sys and /etc
     ap.add_argument("--system", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
