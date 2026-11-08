@@ -113,13 +113,21 @@ class ObjectStore:
     def __init__(self, root: str, clock=time.time) -> None:
         self.root = root
         self.clock = clock
+        parent = os.path.dirname(os.path.abspath(root)) or "/"
+        if not os.path.isdir(parent):
+            # Only the root is created here, inside a provisioned, durable parent: ancestors
+            # created recursively would need their own entries made durable (F-I6-02).
+            raise FileNotFoundError(f"the object store's parent {parent} must already exist")
         for d in (root, os.path.join(root, "staging"), os.path.join(root, "objects")):
-            os.makedirs(d, mode=0o700, exist_ok=True)
+            try:
+                os.mkdir(d, 0o700)
+            except FileExistsError:
+                pass
             os.chmod(d, 0o700)
         # The store's own directory entries are durable before it accepts anything (F-I5-03):
         # the root's entry in its parent, and the staging and objects entries in the root. This
         # also repairs an earlier initialization whose synchronization failed.
-        for d in (os.path.dirname(os.path.abspath(root)) or "/", root):
+        for d in (parent, root):
             fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)

@@ -90,6 +90,8 @@ def hold(committer: Committer, *, scopes: list[str], connection_id: str, process
          deadline_seconds: float = 30.0) -> Held:
     """Take a release right at the eligibility check, recording the scopes' barrier epochs."""
     right = new_id()
+    for s in scopes:
+        committer.check_open(s)                          # contained at start-up (F-I6-04)
 
     def fn(txn: Txn) -> Held:
         epochs = _epochs(txn.conn, txn.tenant_id, scopes)
@@ -129,6 +131,8 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
     state, scopes, recorded, _ = _state(txn.conn, txn.tenant_id, held.right_id)
     if state != "held":
         raise UpmsError("release_revoked")
+    for s in scopes:
+        txn._committer.check_open(s)
     if caller.session_id is not None and txn.conn.execute(
             "SELECT 1 FROM canonical.session WHERE session_id = %s AND principal_id = %s AND tenant_id = %s",
             (caller.session_id, caller.principal, txn.tenant_id)).fetchone() is None:

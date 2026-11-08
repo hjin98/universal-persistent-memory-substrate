@@ -67,44 +67,39 @@ class TaggedSpan:
     confidence: float | None
 
 
-# ISO 15924 codes for scripts by the first word of their characters' Unicode names.
-_NAMED_SCRIPTS = {
-    "LATIN": "Latn", "CYRILLIC": "Cyrl", "GREEK": "Grek", "ARABIC": "Arab", "HEBREW": "Hebr",
-    "HIRAGANA": "Hira", "KATAKANA": "Kana", "HANGUL": "Hang", "DEVANAGARI": "Deva", "THAI": "Thai",
-    "ARMENIAN": "Armn", "GEORGIAN": "Geor", "BENGALI": "Beng", "TAMIL": "Taml", "TELUGU": "Telu",
-    "KANNADA": "Knda", "MALAYALAM": "Mlym", "GUJARATI": "Gujr", "GURMUKHI": "Guru", "ORIYA": "Orya",
-    "SINHALA": "Sinh", "LAO": "Laoo", "TIBETAN": "Tibt", "MYANMAR": "Mymr", "KHMER": "Khmr",
-    "ETHIOPIC": "Ethi", "THAANA": "Thaa", "SYRIAC": "Syrc", "MONGOLIAN": "Mong", "CHEROKEE": "Cher",
-    "BOPOMOFO": "Bopo", "YI": "Yiii", "CANADIAN": "Cans", "RUNIC": "Runr", "OGHAM": "Ogam",
-}
 _CJK = {"Hani", "Hira", "Kana"}
 _SENTENCE_END = re.compile(r"[.!?。！？]\s*")
 
 
+@lru_cache(maxsize=1)
+def _script_pattern():
+    """One pattern with a named group per Unicode script, named by its ISO 15924 code, from the
+    Unicode Script property data of the pinned ``regex`` package (F-I6-01)."""
+    import regex
+    import regex._regex_core as core
+    codes: dict[int, str] = {}
+    for name, value in core.PROPERTIES["SCRIPT"][1].items():
+        if len(name) == 4 and name.isalpha():
+            codes.setdefault(value, name.title())
+    return regex.compile("|".join(f"(?P<{c}>\\p{{sc={c}}})" for _, c in sorted(codes.items())))
+
+
+@lru_cache(maxsize=1 << 16)
 def _script(ch: str) -> str:
-    """The character's script: ``Hani`` for Han; an ISO 15924 code where the table has one;
-    otherwise ``Zzzz:<NAME>``, keyed by the first word of its Unicode name, so that two
-    scripts the table lacks are still told apart (F-I5-04). ``Zyyy`` for characters common
-    to scripts (digits, punctuation, symbols, spaces) and ``Zinh`` for combining marks,
-    which belong to the character they follow."""
-    cp = ord(ch)
-    if (0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0x20000 <= cp <= 0x2EBEF
-            or 0xF900 <= cp <= 0xFAFF):
-        return "Hani"
-    cat = unicodedata.category(ch)
-    if cat[0] == "M":
-        return "Zinh"
-    if cat[0] == "L":
-        word = unicodedata.name(ch, "").split(" ")[0]
-        if word in ("MODIFIER", ""):
-            return "Zyyy"
-        return _NAMED_SCRIPTS.get(word, "Zzzz:" + word)
-    return "Zyyy"
+    """The character's Unicode script as an ISO 15924 code (``Zyyy`` common, ``Zinh``
+    inherited, ``Zzzz`` unknown). Inherited characters (combining marks) belong to the
+    character they follow; common ones join the run they follow."""
+    m = _script_pattern().match(ch)
+    return m.lastgroup if m else "Zzzz"
 
 
 def _iso(script: str) -> str:
-    """The ISO 15924 code recorded on a span: ``Zzzz`` for scripts outside the table."""
-    return "Zzzz" if script.startswith("Zzzz:") else script
+    return script
+
+
+def script_data_version() -> str:
+    import regex
+    return f"regex {regex.__version__} (Unicode Script property)"
 
 
 def script_runs(text: str) -> list[tuple[int, int, str]]:
@@ -113,7 +108,7 @@ def script_runs(text: str) -> list[tuple[int, int, str]]:
     runs: list[list] = []
     for i, ch in enumerate(text):
         s = _script(ch)
-        if runs and (s in ("Zyyy", "Zinh") or runs[-1][2] == s):
+        if runs and (s in ("Zyyy", "Zinh", "Zzzz") or runs[-1][2] == s):
             runs[-1][1] = i + 1
         elif runs and runs[-1][2] == "Zyyy":
             runs[-1][1], runs[-1][2] = i + 1, s     # a leading common run joins the first script

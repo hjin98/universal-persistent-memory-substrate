@@ -329,6 +329,20 @@ class StartupContainment(LogCase):
         with self.assertRaises(UpmsError) as e:
             self.set_perms(new_id(), ops=restarted)
         self.assertEqual(e.exception.code, "restore_unresolved")
+        # The containment closes capture and release too, not only log-first operations (F-I6-04).
+        import os as _os, tempfile as _tf
+        from upms import release
+        from upms.capture import capture_direct
+        from upms.objectstore import ObjectStore
+        store = ObjectStore(_os.path.join(_tf.mkdtemp(prefix="upmsobj"), "objects"))
+        with self.assertRaises(UpmsError) as e:
+            capture_direct(self.committer, store, principal=self.ids["owner"], request_id=new_id(),
+                           scope=self.ids["scope"], text=b"after containment")
+        self.assertEqual(e.exception.code, "restore_unresolved")
+        with self.assertRaises(UpmsError) as e:
+            release.hold(self.committer, scopes=[self.ids["scope"]], connection_id="c", process_id="p")
+        self.assertEqual(e.exception.code, "restore_unresolved")
+        self.committer.contained.clear()
 
 
 class ReplayWithoutAnyRevision(LogCase):

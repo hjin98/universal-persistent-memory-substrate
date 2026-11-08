@@ -210,19 +210,25 @@ class FileLogCopy:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.fsync(fd)
             os.close(fd)
-            dfd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+        # The file's directory entry is made durable on every open, so an earlier creation or
+        # replacement whose directory synchronization failed is repaired (F-I6-03).
+        self._sync_dir()
+
+    def _sync_dir(self) -> None:
+        dfd = os.open(os.path.dirname(os.path.abspath(self.path)), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
 
     def frames(self) -> list[bytes]:
         with open(self.path, "rb") as f:
             return read_frames(f.read())[0]
 
     def sync(self) -> None:
-        """Synchronize the file, establishing the durability of what it holds."""
+        """Establish the durability of what the copy holds: the file and its directory entry."""
         _fsync_path(self.path)
+        self._sync_dir()
 
     def raw(self) -> bytes:
         with open(self.path, "rb") as f:

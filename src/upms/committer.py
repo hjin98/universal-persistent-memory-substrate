@@ -200,6 +200,9 @@ class Committer:
         # Set by the log-first operations: does a pending recovery-log entry hold this
         # (principal, request reference)? A non-logged call may not claim it (F-I4-01).
         self.pending_request: Callable[[str, bytes], bool] | None = None
+        # Scopes contained at start-up (D4 0.36 §14.4, kept by D-150): scope -> the position of
+        # the entry that contains it. Every capture, processing and release path checks it.
+        self.contained: dict[str, int] = {}
 
     # ------------------------------------------------------------ lease
 
@@ -372,6 +375,11 @@ class Committer:
         if row is None:
             raise UpmsError("not_found_or_unauthorized")
         return row[0]
+
+    def check_open(self, scope_id: str) -> None:
+        """Refuse work on a scope contained at start-up (F-I6-04)."""
+        if scope_id in self.contained:
+            raise UpmsError("restore_unresolved", scope=scope_id)
 
     def content_key(self) -> bytes:
         """Key for keyed digests of content (ingestion equality), derived from the request key."""

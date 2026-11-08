@@ -278,6 +278,33 @@ class CaptureRepairs(TenantCase):
             self.sql("DELETE FROM canonical.scope_config WHERE scope_id = %s AND revision_no ="
                      " (SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s)", (scope, scope))
 
+    def test_i6_05_exclusion_after_preflight_is_honoured(self):
+        from unittest import mock
+        import upms.capture as cap_module
+        scope, real, calls = self.ids["scope"], cap_module._language_processor_eligible, []
+
+        def eligible_then_excluded(conn, sc):
+            out = real(conn, sc)
+            if not calls:                                 # the preflight; then the exclusion commits
+                calls.append(1)
+                self.sql("INSERT INTO canonical.scope_config (scope_id, revision_no, tenant_id, commit_position,"
+                         " committed_at, eligible_processors, narrative_language, quota_bytes,"
+                         " default_session_grant) SELECT scope_id, revision_no + 1, tenant_id, commit_position,"
+                         " committed_at, '[]'::jsonb, narrative_language, quota_bytes, default_session_grant"
+                         " FROM canonical.scope_config WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1",
+                         (sc,))
+            return out
+
+        try:
+            with mock.patch.object(cap_module, "_language_processor_eligible", side_effect=eligible_then_excluded), \
+                    mock.patch("upms.capture.spans_for") as tagger:
+                r = self.cap(b"The recovery log is written first.")
+            tagger.assert_not_called()
+            self.assertEqual(r.result["language_tags"], "processor_ineligible")
+        finally:
+            self.sql("DELETE FROM canonical.scope_config WHERE scope_id = %s AND revision_no ="
+                     " (SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s)", (scope, scope))
+
     def test_i5_07_processing_output_carries_m(self):
         r = self.cap(b"typed text only", input_modes=[ClassRun(0, 15, "A")])
         rev = r.result["revision_id"]

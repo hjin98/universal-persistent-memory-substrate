@@ -211,6 +211,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
         if source_message_id is not None else None
 
     def authorize(txn: Txn) -> None:
+        committer.check_open(scope)
         _authorize(txn.conn, caller, scope)
 
     with psycopg.connect(committer.conninfo, autocommit=True) as c:
@@ -243,6 +244,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
         runs = _class_runs(text, input_modes)
         if not all(_on_boundary(text, r.byte_start) and _on_boundary(text, r.byte_end) for r in runs):
             raise UpmsError("capture_rejected", reason="input_mode_marks")
+        committer.check_open(scope)                      # contained at start-up (F-I6-04)
         with psycopg.connect(committer.conninfo, autocommit=True) as c:
             _authorize(c, caller, scope)
             if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:
@@ -250,7 +252,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                 return finish(commit(lambda txn: duplicate(txn) or _never_new(txn)))
             _quota(c, scope, len(text))
             scope_key_ref = committer.scope_key_ref(c, scope)
-            eligible, config_revision = _language_processor_eligible(c, scope)
+            eligible, _ = _language_processor_eligible(c, scope)    # preflight only
     except UpmsError as refusal:
         if refusal.code not in TERMINAL:
             raise
@@ -265,13 +267,18 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
     processing_classes = sorted(set(classes) | {"M"})
     manifest, attempt = new_id(), new_id()
 
-    def record_attempt(txn: Txn) -> None:
-        # §5.2: the manifest is committed before the processor receives input (F-I3-13).
+    def record_attempt(txn: Txn) -> bool:
+        # §5.2: the manifest is committed before the processor receives input (F-I3-13), and
+        # eligibility is read and bound in this same fenced transaction (F-I6-05).
+        ok, config_revision = _language_processor_eligible(txn.conn, scope)
+        if not ok:
+            return False
         txn.insert("input_manifest", {
             "manifest_id": manifest, "processor_identity": DETECTOR_VERSION,
             "input_revisions": [{"revision_id": rev, "source_classes": classes,
                                  "payload_bytes": len(text)}],
-            "versions": {"detector": DETECTOR_VERSION, "rule": "I-12"},
+            "versions": {"detector": DETECTOR_VERSION, "rule": "I-12",
+                         "scripts": lang.script_data_version()},
             "policy_refs": [{"scope_config": scope, "revision_no": config_revision,
                              "eligible": LANGUAGE_PROCESSOR}],
             "snapshot_position": txn.position, "input_coverage": {"bytes": len(text)}})
@@ -283,9 +290,11 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
             "input_manifest_ref": manifest, "program_version": DETECTOR_VERSION,
             "configuration_ref": "lang.THRESHOLD=0.8", "outcome": "uncertain",
             "started_at": txn.committed_at})
+        return True
 
     if eligible:
-        committer.internal(record_attempt)
+        eligible = committer.internal(record_attempt)    # admitted, or excluded since preflight
+    if eligible:
         spans = spans_for(text, runs)                    # the processor receives input only now
     else:
         # The scope does not bind the language identifier: it receives nothing, and every

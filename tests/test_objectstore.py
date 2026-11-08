@@ -173,6 +173,12 @@ class Store(unittest.TestCase):
         self.assertIn(os.stat(parent).st_ino, inodes)        # the root's entry
         self.assertIn(os.stat(root).st_ino, inodes)          # the staging and objects entries
 
+    def test_store_root_needs_an_existing_parent(self):                  # F-I6-02
+        parent = tempfile.mkdtemp(prefix="upmsobj")
+        with self.assertRaises(FileNotFoundError):
+            ObjectStore(os.path.join(parent, "new", "store"))
+        self.assertFalse(os.path.exists(os.path.join(parent, "new")))
+
     def test_names_are_identifiers(self):
         with self.assertRaises(ValueError):
             self.s.stage(new_id(), "../escape", b"x")

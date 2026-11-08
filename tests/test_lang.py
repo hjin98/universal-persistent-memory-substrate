@@ -76,14 +76,11 @@ class Tags(unittest.TestCase):
         spans = lang.tag(text)
         self.assertEqual(text.encode()[spans[1].byte_start:].decode().split()[0], "le")
 
-    def test_scripts_outside_the_table_stay_apart(self):                # F-I5-04
-        spans = lang.tag("ক அ")
-        self.assertEqual([s.script for s in spans], ["Beng", "Taml"])
-        spans = lang.tag("ᚠᚢ ᚦ ጀ")                                          # Runic, then Ethiopic
-        self.assertEqual(len(spans), 2)
-        unlisted = lang.tag("𐌰𐌱 𓀀")                                           # Gothic, Egyptian: not in the table
-        self.assertEqual(len(unlisted), 2)
-        self.assertEqual({s.script for s in unlisted}, {"Zzzz"})
+    def test_scripts_are_unicode_scripts(self):                        # F-I5-04, F-I6-01
+        self.assertEqual([s.script for s in lang.tag("ক அ")], ["Beng", "Taml"])
+        self.assertEqual([s.script for s in lang.tag("𐌰𐌱 𓀀")], ["Goth", "Egyp"])
+        # Old Italic and Old Persian share the name prefix "OLD" but are different scripts.
+        self.assertEqual([s.script for s in lang.tag("\U00010300\U000103A0")], ["Ital", "Xpeo"])
 
     def test_combining_marks_stay_with_their_base(self):
         spans = lang.tag("café")

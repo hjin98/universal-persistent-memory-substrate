@@ -256,3 +256,32 @@ class RestartDurability(Base):
         off.up = True
         restarted.flush_pending()
         self.assertEqual(restarted.pending, [])
+
+
+class DirectoryDurability(Base):
+    """F-I6-03: the copy's directory entry is made durable on every open and by ``sync``."""
+
+    def test_reopen_after_failed_directory_sync(self):
+        from unittest import mock
+        path = os.path.join(self.dir, "new.log")
+        real_fsync, calls = os.fsync, []
+
+        def dir_sync_fails(fd):
+            import stat as st
+            if st.S_ISDIR(os.fstat(fd).st_mode) and not calls:
+                calls.append(fd)
+                raise OSError("directory fsync failed")
+            return real_fsync(fd)
+
+        with mock.patch("upms.recovery_log.os.fsync", side_effect=dir_sync_fails):
+            with self.assertRaises(OSError):
+                rl.FileLogCopy(path)                       # created, directory entry uncertain
+        self.assertTrue(os.path.exists(path))
+        record = lambda into: (lambda fd: (into.append(os.fstat(fd).st_ino), real_fsync(fd)))
+        on_open, on_sync = [], []
+        with mock.patch("upms.recovery_log.os.fsync", side_effect=record(on_open)):
+            copy = rl.FileLogCopy(path)                    # the retry repairs the entry on open
+        with mock.patch("upms.recovery_log.os.fsync", side_effect=record(on_sync)):
+            copy.sync()                                    # and sync covers the entry too
+        self.assertIn(os.stat(self.dir).st_ino, on_open)
+        self.assertIn(os.stat(self.dir).st_ino, on_sync)

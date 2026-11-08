@@ -109,7 +109,7 @@ class LoggedOperations:
         self.committer = committer
         self.log = log
         self.handlers = handlers
-        self.contained: dict[str, int] = {}      # scope -> position of the entry containing it
+        self.contained = committer.contained     # shared: capture and release check it too (F-I6-04)
         self._lock = threading.Lock()
         committer.pending_request = self._pending_reference   # one request identity across operations
 
