@@ -196,6 +196,23 @@ MUTANTS += [
      ["test_barrier_does_not_wait_for_newer_rights"]),
 ]
 
+MUTANTS += [
+    ("i8_01_log_admission_any_tenant", "F-I8-01", "upms/logged.py",
+     [("                        self.committer.require_local(conn, principal=principal, scope=state.get(\"scope_id\"))\n",
+       "")],
+     ["test_i8_01_foreign_tenant_request_is_refused_before_logging"]),
+    ("i8_02_release_any_principal", "F-I8-02", "upms/release.py",
+     [("    txn._committer.require_local(txn.conn, principal=caller.principal, session=caller.session_id)\n", "")],
+     ["test_foreign_principal_without_session_is_refused"]),
+    ("i8_02_entitlement_across_tenants", "F-I8-02", "upms/authz.py",
+     [("    if same_tenant is None:\n        return set()                                  # another tenant's principal",
+       "    if False:\n        return set()                                  # another tenant's principal")],
+     ["test_foreign_owner_field_grants_no_entitlement"]),
+    ("i8_db_owner_any_tenant", "F-I8-02", "upms/db/migrations/0001_canonical.sql",
+     [("ALTER TABLE canonical.record ADD FOREIGN KEY (owner, tenant_id) REFERENCES canonical.principal (principal_id, tenant_id);\n", "")],
+     ["test_mixed_tenant_rows_are_refused_by_the_database"]),
+]
+
 EQUIVALENT = [
     ("i3_01_validate_first", "F-I3-01", "Validating before looking up the pending entry: since F-I4-01 the committer "
      "itself refuses a request reference held by a pending log entry, so the refusal path conflicts either way; "

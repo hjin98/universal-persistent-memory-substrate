@@ -376,6 +376,20 @@ class Committer:
             raise UpmsError("not_found_or_unauthorized")
         return row[0]
 
+    def require_local(self, conn: psycopg.Connection, *, principal: str | None = None,
+                      scope: str | None = None, session: str | None = None) -> None:
+        """Every identity an operation names belongs to this committer's tenant (core §9.1;
+        F-I8-01, F-I8-02); otherwise ``not_found_or_unauthorized``, before anything is written."""
+        checks = (("principal", "principal_id", principal), ("scope", "scope_id", scope),
+                  ("session", "session_id", session))
+        for table, column, value in checks:
+            if value is None:
+                continue
+            row = conn.execute(f"SELECT 1 FROM canonical.{table} WHERE {column} = %s AND tenant_id = %s",
+                               (value, self.tenant_id)).fetchone()
+            if row is None:
+                raise UpmsError("not_found_or_unauthorized")
+
     def check_open(self, scope_id: str) -> None:
         """Refuse work on a scope contained at start-up (F-I6-04)."""
         if scope_id in self.contained:

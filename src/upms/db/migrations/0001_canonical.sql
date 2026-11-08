@@ -605,6 +605,42 @@ CREATE TABLE canonical.outbox (
 );
 CREATE INDEX outbox_by_commit ON canonical.outbox (tenant_id, commit_position);
 
+-- ---------------------------------------------------------------- tenant agreement (F-I8-01, F-I8-02)
+
+-- A transaction never spans tenants (core §9.1). Every reference from a row to a
+-- scope, principal, session or record also names the row's own tenant, so the
+-- database refuses mixed-tenant state whatever the code above it does.
+ALTER TABLE canonical.principal ADD UNIQUE (principal_id, tenant_id);
+ALTER TABLE canonical.scope ADD UNIQUE (scope_id, tenant_id);
+ALTER TABLE canonical.session ADD UNIQUE (session_id, tenant_id);
+ALTER TABLE canonical.record ADD UNIQUE (revision_id, tenant_id);
+
+ALTER TABLE canonical.scope ADD FOREIGN KEY (owner, tenant_id) REFERENCES canonical.principal (principal_id, tenant_id);
+ALTER TABLE canonical.session ADD FOREIGN KEY (principal_id, tenant_id) REFERENCES canonical.principal (principal_id, tenant_id);
+ALTER TABLE canonical.session ADD FOREIGN KEY (forked_from, tenant_id) REFERENCES canonical.session (session_id, tenant_id);
+ALTER TABLE canonical.session_group_history ADD FOREIGN KEY (session_id, tenant_id) REFERENCES canonical.session (session_id, tenant_id);
+ALTER TABLE canonical.permission_revision ADD FOREIGN KEY (scope_id, tenant_id) REFERENCES canonical.scope (scope_id, tenant_id);
+ALTER TABLE canonical.scope_config ADD FOREIGN KEY (scope_id, tenant_id) REFERENCES canonical.scope (scope_id, tenant_id);
+ALTER TABLE canonical.epoch ADD FOREIGN KEY (scope_id, tenant_id) REFERENCES canonical.scope (scope_id, tenant_id);
+ALTER TABLE canonical.record ADD FOREIGN KEY (home_scope, tenant_id) REFERENCES canonical.scope (scope_id, tenant_id);
+ALTER TABLE canonical.record ADD FOREIGN KEY (owner, tenant_id) REFERENCES canonical.principal (principal_id, tenant_id);
+ALTER TABLE canonical.event ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.event ADD FOREIGN KEY (witness_principal, tenant_id) REFERENCES canonical.principal (principal_id, tenant_id);
+ALTER TABLE canonical.event ADD FOREIGN KEY (session_id, tenant_id) REFERENCES canonical.session (session_id, tenant_id);
+ALTER TABLE canonical.span ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.context_frame ADD FOREIGN KEY (session_id, tenant_id) REFERENCES canonical.session (session_id, tenant_id);
+ALTER TABLE canonical.declaration ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.rendering ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.coordination ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.coordination ADD FOREIGN KEY (scope, tenant_id) REFERENCES canonical.scope (scope_id, tenant_id);
+ALTER TABLE canonical.key_registry_entry ADD FOREIGN KEY (scope, tenant_id) REFERENCES canonical.scope (scope_id, tenant_id);
+ALTER TABLE canonical.processing ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.control ADD FOREIGN KEY (revision_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.ancestry_edge ADD FOREIGN KEY (child_revision, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.release ADD FOREIGN KEY (release_id, tenant_id) REFERENCES canonical.record (revision_id, tenant_id);
+ALTER TABLE canonical.release ADD FOREIGN KEY (principal, tenant_id) REFERENCES canonical.principal (principal_id, tenant_id);
+ALTER TABLE canonical.release ADD FOREIGN KEY (session_id, tenant_id) REFERENCES canonical.session (session_id, tenant_id);
+
 RESET ROLE;
 
 -- ---------------------------------------------------------------- grants (§3.1, §3.2; evidence S-1)

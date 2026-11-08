@@ -138,6 +138,9 @@ class LoggedOperations:
                 try:
                     with conn.transaction():
                         conn.execute("SET TRANSACTION READ ONLY")
+                        # The principal and scope belong to this committer's tenant, before the
+                        # entry can be appended (F-I8-01).
+                        self.committer.require_local(conn, principal=principal, scope=state.get("scope_id"))
                         handler.authorize(conn, principal, state)
                         p = handler.prepare(conn, principal, state)
                 except UpmsError as e:
@@ -173,23 +176,11 @@ class LoggedOperations:
         """A refusal before step 2 is the request's stored void result; nothing is logged."""
         def refuse(txn: Txn) -> dict:
             raise e
-        result_scope = scope if scope and is_id(scope) and self._scope_exists(scope) \
-            else self._personal_scope(binding["principal"])
+        result_scope = self.committer.result_scope_for(self.committer._connection(), binding["principal"],
+                                                       scope if scope and is_id(scope) else None)
         return self.committer.commit_bound(binding=binding, operation=operation,
                                            result_scope=result_scope,
                                            authorize=lambda t: None, apply=refuse)
-
-    def _scope_exists(self, scope: str) -> bool:
-        return self.committer._connection().execute(
-            "SELECT 1 FROM canonical.scope WHERE scope_id = %s", (scope,)).fetchone() is not None
-
-    def _personal_scope(self, principal: str) -> str:
-        row = self.committer._connection().execute(
-            "SELECT scope_id FROM canonical.scope WHERE owner = %s AND scope_type = 'personal'",
-            (principal,)).fetchone()
-        if row is None:
-            raise UpmsError("not_found_or_unauthorized")
-        return row[0]
 
     def _stored(self, binding, operation, handler, state, row, request_id) -> CommitResult:
         """A request with a canonical row returns its stored result (§6.2) once its decision,
@@ -257,12 +248,18 @@ class LoggedOperations:
             return None
         result = self.committer.commit_bound(
             binding=binding, operation=entry["kind"], result_scope=entry["result_scope"],
-            authorize=lambda txn: handler.authorize(txn.conn, binding["principal"],
-                                                    entry["replayable_state"]),
+            authorize=lambda txn: self._authorize_entry(txn, handler, entry),
             apply=lambda txn: handler.apply_live(txn, entry),
             log_position=entry["position"], result_id=entry["result_id"])
         self._decide(entry, result, request_id)
         return result
+
+    def _authorize_entry(self, txn: Txn, handler: Handler, entry: dict) -> None:
+        """Step 3's authorization, from the entry alone: the tenant binding, then the handler's."""
+        principal = entry["request_binding"]["principal"]
+        self.committer.require_local(txn.conn, principal=principal,
+                                     scope=entry["replayable_state"].get("scope_id"))
+        handler.authorize(txn.conn, principal, entry["replayable_state"])
 
     def _resolve_before(self, position: int, *, startup: bool) -> list[tuple[int, str]]:
         """Resolve every unresolved operation entry before ``position``, in position order."""

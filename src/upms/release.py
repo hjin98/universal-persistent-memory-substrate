@@ -133,10 +133,13 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
         raise UpmsError("release_revoked")
     for s in scopes:
         txn._committer.check_open(s)
+    # The recipient belongs to this tenant, with or without a session (F-I8-02); a session must
+    # be the caller's own.
+    txn._committer.require_local(txn.conn, principal=caller.principal, session=caller.session_id)
     if caller.session_id is not None and txn.conn.execute(
-            "SELECT 1 FROM canonical.session WHERE session_id = %s AND principal_id = %s AND tenant_id = %s",
-            (caller.session_id, caller.principal, txn.tenant_id)).fetchone() is None:
-        raise UpmsError("not_found_or_unauthorized")     # a session of this caller and tenant only
+            "SELECT 1 FROM canonical.session WHERE session_id = %s AND principal_id = %s",
+            (caller.session_id, caller.principal)).fetchone() is None:
+        raise UpmsError("not_found_or_unauthorized")
     same_tenant = {r[0] for r in txn.conn.execute(
         "SELECT revision_id FROM canonical.record WHERE tenant_id = %s AND revision_id = ANY(%s)",
         (txn.tenant_id, items))}

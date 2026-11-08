@@ -141,6 +141,7 @@ class Releases(TenantCase):
 
 
 class TenantBinding(TenantCase):
+
     """F-I4-05 and F-I4-06: sessions and release rights stay inside their tenant."""
 
     @classmethod
@@ -173,6 +174,38 @@ class TenantBinding(TenantCase):
             release.commit(self.committer, h, caller=Caller(owner, self.b_session), operation="recall",
                            items=[item])
         self.assertEqual(e.exception.code, "not_found_or_unauthorized")
+
+    def test_foreign_principal_without_session_is_refused(self):         # F-I8-02
+        from upms import authz
+        h = release.hold(self.committer, scopes=[self.ids["scope"]], connection_id="c", process_id="p")
+        before = self.sql("SELECT count(*) FROM canonical.record WHERE kind = 'release' AND tenant_id = %s",
+                          (self.tenant,))[0][0]
+        with self.assertRaises(UpmsError) as e:
+            release.commit(self.committer, h, caller=Caller(self.b["owner"]), operation="recall", items=[])
+        self.assertEqual(e.exception.code, "not_found_or_unauthorized")
+        self.assertEqual(self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s",
+                                  (h.right_id,)), [("held",)])
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.record WHERE kind = 'release' AND tenant_id = %s",
+                                  (self.tenant,))[0][0], before)
+
+    def test_mixed_tenant_rows_are_refused_by_the_database(self):         # F-I8-02, defence in depth
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            self.sql("INSERT INTO canonical.record (revision_id, tenant_id, commit_position, committed_at,"
+                     " logical_id, kind, home_scope, owner, schema_version, source_classes)"
+                     " VALUES ('mixed', %s, 1, now(), 'mixed', 'release', %s, %s, 1, '{A}')",
+                     (self.tenant, self.ids["scope"], self.b["owner"]))
+
+    def test_foreign_owner_field_grants_no_entitlement(self):            # F-I8-02, authorization
+        from upms import authz
+        rev = "mixed-" + new_id()[:8]
+        with psycopg.connect(self.super_dsn, autocommit=True) as c:
+            c.execute("SET session_replication_role = replica")         # bypass the foreign keys
+            c.execute("INSERT INTO canonical.record (revision_id, tenant_id, commit_position, committed_at,"
+                      " logical_id, kind, home_scope, owner, schema_version, source_classes)"
+                      " VALUES (%s, %s, 1, now(), %s, 'release', %s, %s, 1, '{A}')",
+                      (rev, self.tenant, rev, self.ids["scope"], self.b["owner"]))
+        with psycopg.connect(self.core_dsn) as c:
+            self.assertEqual(authz.rights_on(c, Caller(self.b["owner"]), rev), set())
 
     def test_rights_cannot_name_another_tenants_scope(self):            # F-I4-06
         with self.assertRaises(UpmsError) as e:

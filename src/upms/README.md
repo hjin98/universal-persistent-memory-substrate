@@ -171,6 +171,18 @@ Each is a D4 concretization choice. If a reviewer finds that one changes the spe
 | F-I7-02 cross-tenant capture | Owner and scope bound to the committer's tenant before processing admission and again under the fence | `test_i7_02_another_tenants_owner_and_scope_are_refused` |
 | F-I7-03 a barrier waits for newer rights | `fence` returns the barrier's cutoff epochs; `wait_for_senders` counts only rights recorded below them | `test_barrier_does_not_wait_for_newer_rights` |
 
+## Review repairs (eighth review)
+
+Tenant binding recurred across five reviews (F-I3-12, F-I4-05, F-I4-06, F-I5-05, F-I7-02, F-I8-01, F-I8-02), so it now rests on one mechanism in three layers rather than on per-path checks alone:
+
+| Layer | Mechanism | Test |
+| --- | --- | --- |
+| Database | Composite foreign keys tie every row's scope, owner, principal, session and parent record to the row's own tenant | `test_mixed_tenant_rows_are_refused_by_the_database` |
+| Admission | `Committer.require_local` binds the principal, scope and session to the committer's tenant before anything is written: log-first admission and step 3 (F-I8-01), release commit with or without a session (F-I8-02); capture and sessions already bind them | `test_i8_01_foreign_tenant_request_is_refused_before_logging`, `test_foreign_principal_without_session_is_refused` |
+| Authorization | A principal of another tenant has no rights on a record, before any entitlement | `test_foreign_owner_field_grants_no_entitlement` |
+
+Unlogged refusals take their result scope from `Committer.result_scope_for`, which is tenant-bound.
+
 Schema version 1 was corrected in place rather than by later migrations, since no deployed database exists; its digest changed accordingly.
 
 ## Not yet implemented

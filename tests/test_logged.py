@@ -238,6 +238,21 @@ class Logged(LogCase):
         self.assertEqual(self.kinds(), [("permission_revision", None), ("commit", 1)])
         self.assertEqual(self.local.raw(), self.offfile.raw())
 
+    def test_i8_01_foreign_tenant_request_is_refused_before_logging(self):
+        from .base import second_tenant
+        b = second_tenant(self.core_dsn)
+        try:
+            head = self.log.head
+            r = self.ops.run(principal=b["owner"], request_id=new_id(), operation="permission_revision",
+                             args={"scope_id": b["scope"], "expected_revision": 1, "entries": OPEN})
+            self.assertEqual(r.result, {"error": "not_found_or_unauthorized"})
+            self.assertEqual(self.log.head, head)                 # nothing entered the log
+            self.assertEqual(self.sql("SELECT max(revision_no) FROM canonical.permission_revision"
+                                      " WHERE scope_id = %s", (b["scope"],)), [(1,)])
+            self.assertEqual(self.set_perms(new_id()).outcome, "committed")   # later operations proceed
+        finally:
+            b["committer"].close()
+
     def test_i3_06_revoked_manage_refuses_a_permission_revision(self):
         head = self.log.head
         r = self.set_perms(new_id(), args=self.args([{"who": "owner", "rights": "rw--"}]))

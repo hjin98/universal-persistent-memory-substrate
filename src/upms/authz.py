@@ -120,6 +120,7 @@ def _grant_letters(grant: dict) -> set[str]:
 def _target(conn: psycopg.Connection, revision_id: str):
     return conn.execute(
         "SELECT r.home_scope, r.owner, r.restriction_tags, r.archive_state, e.session_id,"
+        "       r.tenant_id,"
         "       EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.logical_or_revision_id IN"
         "               (r.revision_id, r.logical_id))"
         " FROM canonical.record r LEFT JOIN canonical.event e ON e.revision_id = r.revision_id"
@@ -131,7 +132,11 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str) -> set
     t = _target(conn, revision_id)
     if t is None:
         return set()
-    scope, owner, tags, archive_state, writer_session, tombstoned = t
+    scope, owner, tags, archive_state, writer_session, tenant, tombstoned = t
+    same_tenant = conn.execute("SELECT 1 FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s",
+                               (caller.principal, tenant)).fetchone()
+    if same_tenant is None:
+        return set()                                  # another tenant's principal: no rights (F-I8-02)
     rights = scope_rights(conn, caller.principal, scope)
     if rights is None:
         return set()                                  # unknown state denies, before entitlements
