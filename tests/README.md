@@ -4,7 +4,7 @@ Unit and contract tests for `src/upms`. They run against a real PostgreSQL 16 se
 
 ## Environment
 
-The pinned environment is the conda-forge lock in `probes/gate0/conda-explicit.txt` plus `probes/gate0/pip-freeze.txt`:
+The pinned environment is the conda-forge lock in `probes/gate0/conda-explicit.txt` plus `probes/gate0/pip-freeze.txt`. The author keeps it in the git-ignored `.dev/env`:
 
 ```bash
 CONDA_NO_PLUGINS=true conda create -p ENV --override-channels -c conda-forge --file probes/gate0/conda-explicit.txt

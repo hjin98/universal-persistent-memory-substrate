@@ -103,6 +103,18 @@ class Store(unittest.TestCase):
             self.s.publish(st)
         self.assertTrue(os.path.exists(outside))
 
+    def test_only_the_stores_own_handles_are_published(self):              # F-I2-10
+        from types import SimpleNamespace
+        from upms.objectstore import Staged
+        st = self.s.stage(new_id(), new_id(), b"payload")
+        duck = SimpleNamespace(run_id=st.run_id, unit=st.unit, expiry=st.expiry, digest=st.digest,
+                               size=st.size, name=st.name)
+        with self.assertRaises(ValueError):
+            self.s.publish(duck)
+        with self.assertRaises(ValueError):
+            self.s.publish(Staged(st.run_id, st.unit, -1, st.digest, st.size))
+        self.s.publish(st)                                                     # the real handle works
+
     def test_names_are_identifiers(self):
         with self.assertRaises(ValueError):
             self.s.stage(new_id(), "../escape", b"x")

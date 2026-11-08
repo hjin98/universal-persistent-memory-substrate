@@ -230,3 +230,20 @@ class StartupContainment(LogCase):
         with self.assertRaises(UpmsError) as e:
             self.set_perms(new_id(), ops=restarted)
         self.assertEqual(e.exception.code, "restore_unresolved")
+
+
+class ReplayWithoutAnyRevision(LogCase):
+    """F-I2-08: a decided revision is re-established even when the scope has no revision rows left."""
+
+    def test_all_revisions_missing(self):
+        r = self.set_perms(new_id(), args=self.args(CLOSED))
+        entry = self.log.entries()[self.start].body
+        scope, n = self.ids["scope"], entry["replayable_state"]["revision_no"]
+        self.sql("DELETE FROM canonical.permission_revision WHERE scope_id = %s", (scope,))
+        h = PermissionRevision()
+        self.committer.commit(principal=self.ids["owner"], request_id=new_id(), operation="replay",
+                              logical_args={}, result_scope=scope, authorize=lambda t: None,
+                              apply=lambda t: (h.apply_decided(t, entry), {})[1])
+        self.assertEqual(self.sql("SELECT revision_no FROM canonical.permission_revision WHERE scope_id = %s",
+                                  (scope,)), [(n,)])
+        self.assertEqual(r.outcome, "committed")
