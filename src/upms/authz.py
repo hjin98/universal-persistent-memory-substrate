@@ -1,0 +1,153 @@
+"""Authentication and authorization (D4 0.36 §4.2, §4.4, §7.1, §7.2).
+
+**Authentication** compares a presented credential's keyed hash with the
+stored one; anything else is ``unauthenticated`` with no further information.
+
+**Authorization** for principal *p*, session *s* (if any) and target *t*
+(§7.1), in this slice:
+
+1. rights on *t*'s home scope are the union of the matching entries of the
+   scope's latest permission revision (``owner`` matches the scope's owner,
+   ``other`` everyone else); the owner of *t* also holds ``read`` on *t*
+   (own-record entitlement);
+2. for an agent session, intersect with the session grant (§4.4);
+3. then restriction tags (the reader must satisfy every tag; a tag whose
+   semantics this slice does not define denies), tombstones, and archive state
+   for proactive routes;
+4. unknown permission state, an unknown scope or an unknown session denies.
+
+There are no deny entries and no inheritance. A caller without ``read`` gets
+``not_found_or_unauthorized`` whether or not the target exists (§7.2); a
+caller who may read the target but lacks the right for the operation gets
+``forbidden``.
+
+Not here yet: correction state and barriers (§12, §13.2), which narrow reads
+further once their records exist.
+"""
+from __future__ import annotations
+
+import hmac
+from dataclasses import dataclass
+from typing import Callable
+
+import psycopg
+
+from .bootstrap import credential_hmac
+from .errors import UpmsError
+
+# Restriction-tag semantics defined in this slice: none, so every tag denies (§7.1 item 3).
+TAG_SEMANTICS: dict[str, Callable[["Caller"], bool]] = {}
+
+RIGHTS = "rwcm"
+
+
+@dataclass(frozen=True)
+class Caller:
+    principal: str
+    session_id: str | None = None
+    route: str = "explicit"          # "explicit" or "proactive"
+
+
+def authenticate(conn: psycopg.Connection, server_key: bytes, credential: bytes) -> str:
+    """The principal whose stored keyed hash matches ``credential``; else ``unauthenticated``."""
+    digest = credential_hmac(server_key, credential)
+    for principal, stored in conn.execute("SELECT principal_id, credential_hmac FROM canonical.principal"):
+        if hmac.compare_digest(bytes(stored), digest):
+            return principal
+    raise UpmsError("unauthenticated")
+
+
+def scope_rights(conn: psycopg.Connection, principal: str, scope_id: str) -> set[str]:
+    row = conn.execute(
+        "SELECT s.owner, p.entries FROM canonical.scope s JOIN LATERAL ("
+        "  SELECT entries FROM canonical.permission_revision WHERE scope_id = s.scope_id"
+        "  ORDER BY revision_no DESC LIMIT 1) p ON true WHERE s.scope_id = %s", (scope_id,)).fetchone()
+    if row is None:
+        return set()                                  # unknown scope or permission state denies
+    owner, entries = row
+    who = "owner" if principal == owner else "other"
+    out: set[str] = set()
+    for e in entries:
+        if e.get("who") == who:
+            out |= {c for c in e.get("rights", "") if c in RIGHTS}
+    return out
+
+
+def session_grant(conn: psycopg.Connection, session_id: str, scope_id: str) -> dict | None:
+    """The session's grant on the scope: the scope configuration's default grant (§4.4)."""
+    known = conn.execute("SELECT 1 FROM canonical.session WHERE session_id = %s",
+                         (session_id,)).fetchone()
+    if known is None:
+        return None
+    row = conn.execute("SELECT default_session_grant FROM canonical.scope_config WHERE scope_id = %s"
+                       " ORDER BY revision_no DESC LIMIT 1", (scope_id,)).fetchone()
+    return row[0] if row else None
+
+
+def _grant_letters(grant: dict) -> set[str]:
+    letters = set()
+    if grant.get("read"):
+        letters.add("r")
+    if grant.get("write_own") or grant.get("write_others"):
+        letters.add("w")
+    if grant.get("curate"):
+        letters.add("c")
+    if grant.get("manage"):
+        letters.add("m")
+    return letters
+
+
+def _target(conn: psycopg.Connection, revision_id: str):
+    return conn.execute(
+        "SELECT r.home_scope, r.owner, r.restriction_tags, r.archive_state, e.session_id,"
+        "       EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.logical_or_revision_id IN"
+        "               (r.revision_id, r.logical_id))"
+        " FROM canonical.record r LEFT JOIN canonical.event e ON e.revision_id = r.revision_id"
+        " WHERE r.revision_id = %s", (revision_id,)).fetchone()
+
+
+def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str) -> set[str]:
+    """The caller's effective rights on one record revision (§7.1)."""
+    t = _target(conn, revision_id)
+    if t is None:
+        return set()
+    scope, owner, tags, archive_state, writer_session, tombstoned = t
+    rights = scope_rights(conn, caller.principal, scope)
+    if caller.principal == owner:
+        rights.add("r")                               # own-record entitlement
+    if caller.session_id is not None:
+        grant = session_grant(conn, caller.session_id, scope)
+        if grant is None:
+            return set()
+        rights &= _grant_letters(grant)
+        # Write on records other sessions or direct entry wrote needs the write_others grant.
+        if "w" in rights and writer_session != caller.session_id and not grant.get("write_others"):
+            rights.discard("w")
+    if tombstoned:
+        return set()
+    if any(TAG_SEMANTICS.get(tag) is None or not TAG_SEMANTICS[tag](caller) for tag in tags):
+        return set()
+    if caller.route == "proactive" and archive_state != "active":
+        return set()
+    return rights
+
+
+def require(conn: psycopg.Connection, caller: Caller, revision_id: str, right: str) -> None:
+    """Refuse unless the caller holds ``right`` on the target, with §7.2's indistinguishable refusal."""
+    rights = rights_on(conn, caller, revision_id)
+    if "r" not in rights:
+        raise UpmsError("not_found_or_unauthorized")
+    if right not in rights:
+        raise UpmsError("forbidden")
+
+
+def require_scope(conn: psycopg.Connection, caller: Caller, scope_id: str, right: str) -> None:
+    """For operations on a scope rather than a record (writing into it, configuring it)."""
+    rights = scope_rights(conn, caller.principal, scope_id)
+    if caller.session_id is not None:
+        grant = session_grant(conn, caller.session_id, scope_id)
+        rights = rights & _grant_letters(grant) if grant is not None else set()
+    if "r" not in rights:
+        raise UpmsError("not_found_or_unauthorized")
+    if right not in rights:
+        raise UpmsError("forbidden")
