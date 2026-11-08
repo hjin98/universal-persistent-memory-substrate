@@ -1,6 +1,6 @@
 # Workplans
 
-This index lists the coordination records in `workplans/`. It routes to the documents and is not itself authority: each document states its own status. Since 7 November 2026 the accepted-current texts are D1 1.20 (`UPMS_Owner_Ratification_D1_1_20_D2_1_3_Core_6_21_2026-11-05.md`), D2 1.11 (`UPMS_Owner_Ratification_Core_6_25_D2_1_11_2026-11-06.md`), and core 6.26 with the retrieval-and-scale annex of 6.26 and anonymous-review annex 6.7, with the Slice 1a-core D4 specification 0.36, evidence specification 1.38 and the host-check files (`UPMS_Owner_Ratification_Core_6_26_D4_0_36_Evidence_1_38_2026-11-07.md`), as `AGENTS.md` states; Gate 0 is not yet passed.
+This index lists the coordination records in `workplans/`. It routes to the documents and is not itself authority: each document states its own status. Since 8 November 2026 the accepted-current texts are D1 1.20 (`UPMS_Owner_Ratification_D1_1_20_D2_1_3_Core_6_21_2026-11-05.md`), D2 1.11 (`UPMS_Owner_Ratification_Core_6_25_D2_1_11_2026-11-06.md`), and core 6.26 with the retrieval-and-scale annex of 6.26 and anonymous-review annex 6.7, with the host-check files (`UPMS_Owner_Ratification_Core_6_26_D4_0_36_Evidence_1_38_2026-11-07.md`), and the Slice 1a-core D4 specification 0.38 with evidence specification 1.40 (`UPMS_Owner_Ratification_D4_0_38_Evidence_1_40_2026-11-08.md`), as `AGENTS.md` states; Gate 0 is not yet passed.
 
 ## Lifecycle
 
@@ -275,6 +275,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Slice_1a_Core_Eighth_Review_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for increments 1 to 4 as repaired on one blocking finding, F-I9-01 (concurrent publication retries share a temporary file); nonblocking F-I9-02 (P-1 bound the previous schema), F-I9-03 (database tenant claim broader than the constraints); F-I8-01 and F-I8-02 closed |
 | `UPMS_Review_Request_Slice_1a_Core_Ninth_Review_Repairs.md` | Review request (OpenAI Astra) | Repairs of F-I9-01 to F-I9-03 and the implementation as repaired (increments 1 to 4) |
 | `UPMS_Slice_1a_Core_Ninth_Review_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for the Slice 1a-core implementation, increments 1 to 4 as repaired, within their stated scope; F-I9-01 to F-I9-03 closed; nonblocking F-I10-01 open (start-up resolution reauthorizes a committed permission change after deciding it) |
-| `UPMS_Owner_Questions_6_2026-11-08.md` | Owner questions | Ratify D4 0.38 with evidence 1.40 (D-150; Astra PASS); name the second machine for Gate 0 |
+| `UPMS_Owner_Questions_6_2026-11-08.md` | Owner questions (question 1 answered) | Ratify D4 0.38 with evidence 1.40 (D-150; Astra PASS): ratified; name the second machine for Gate 0: open |
+| `UPMS_Owner_Ratification_D4_0_38_Evidence_1_40_2026-11-08.md` | Owner ratification record | D4 0.38 with evidence 1.40 accepted-current, replacing D4 0.36 with evidence 1.38 (D-150, SC-I2-01 resolved); host-check files unchanged; profile 0.44 a proposal; Gate 0 not passed |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
