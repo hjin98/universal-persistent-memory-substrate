@@ -153,10 +153,14 @@ class Store(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.s.publish(st)
         self.assertTrue(self.s.exists(unit))                                # linked, durability unknown
-        synced.clear()
-        with mock.patch("upms.objectstore.os.fsync", side_effect=lambda fd: (synced.append(fd), real_fsync(fd))):
+        inodes = []
+        with mock.patch("upms.objectstore.os.fsync",
+                        side_effect=lambda fd: (inodes.append(os.fstat(fd).st_ino), real_fsync(fd))):
             self.s.publish(st)
-        self.assertGreaterEqual(len(synced), 3)                             # object, shard and staging synced
+        committed = os.stat(self.s._committed_path(unit)).st_ino
+        shard = os.stat(os.path.dirname(self.s._committed_path(unit))).st_ino
+        self.assertIn(committed, inodes)                                    # the committed object itself
+        self.assertIn(shard, inodes)                                        # and its directory
 
     def test_names_are_identifiers(self):
         with self.assertRaises(ValueError):
