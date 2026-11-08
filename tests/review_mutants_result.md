@@ -1,10 +1,10 @@
 # Review-repair mutant run
 
-- Time: 2026-11-08T14:00:05+00:00
+- Time: 2026-11-08T14:39:36+00:00
 - Runner: `tests/review_mutants.py` (definitions there)
-- Source code (`src/**/*.py`, `*.sql`) SHA-256: `72a0e8fc43dda535c2f5dd2ec4db3aa421caa6b034f5feeae9711f13a542f4ab`
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `60d703664d70b87e841e7cb12420f37031ef79deb98990f51d9276a5362526b9`
 - Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport TCP 127.0.0.1
-- Control run: passed, 159 tests
+- Control run: passed, 160 tests
 
 | Mutant | Finding | File | Edits digest | Intended test | Failing tests | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -53,6 +53,7 @@
 | `i8_db_owner_any_tenant` | F-I8-02 | `upms/db/migrations/0001_canonical.sql` | `986541206922` | `test_mixed_tenant_rows_are_refused_by_the_database` | test_mixed_tenant_rows_are_refused_by_the_database (tests.test_release.TenantBinding) | **killed** |
 | `i9_01_shared_temporary` | F-I9-01 | `upms/objectstore.py` | `ab32d76b8e9b` | `test_two_publishers_of_one_staged_object` | test_two_publishers_of_one_staged_object (tests.test_objectstore.Store) | **killed** |
 | `i9_03_frame_not_tenant_bound` | F-I9-03 | `upms/db/migrations/0001_canonical.sql` | `cac5f5a0baa3` | `test_every_canonical_reference_is_tenant_bound` | test_every_canonical_reference_is_tenant_bound (tests.test_structure.TenantKeys) | **killed** |
+| `i10_01_internal_resolution_reauthorizes` | F-I10-01 | `upms/logged.py` | `f6ab0f3ec955` | `test_i10_01_startup_decides_a_self_revocation_without_reauthorizing` | test_i10_01_startup_decides_a_self_revocation_without_reauthorizing (tests.test_logged.Logged) | **killed** |
 
 Equivalent mutants (cannot be killed):
 
