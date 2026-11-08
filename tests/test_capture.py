@@ -258,6 +258,35 @@ class CaptureRepairs(TenantCase):
         again = self.cap(b"result content will be deleted", rid)
         self.assertEqual(again.result, {"outcome": "committed", "result_content_deleted": r.result_id})
 
+    def test_i5_06_ineligible_language_processor_receives_nothing(self):
+        from unittest import mock
+        scope = self.ids["scope"]
+        self.sql("INSERT INTO canonical.scope_config (scope_id, revision_no, tenant_id, commit_position,"
+                 " committed_at, eligible_processors, narrative_language, quota_bytes, default_session_grant)"
+                 " SELECT scope_id, revision_no + 1, tenant_id, commit_position, committed_at,"
+                 " '[]'::jsonb, narrative_language, quota_bytes, default_session_grant"
+                 " FROM canonical.scope_config WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1", (scope,))
+        try:
+            with mock.patch("upms.capture.spans_for") as tagger, mock.patch("upms.lang.tag") as tag:
+                r = self.cap(b"The recovery log is written first.")
+            tagger.assert_not_called()
+            tag.assert_not_called()
+            self.assertEqual(r.result["language_tags"], "processor_ineligible")
+            self.assertEqual(self.sql("SELECT DISTINCT language FROM canonical.span WHERE revision_id = %s",
+                                      (r.result["revision_id"],)), [("und",)])
+        finally:
+            self.sql("DELETE FROM canonical.scope_config WHERE scope_id = %s AND revision_no ="
+                     " (SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s)", (scope, scope))
+
+    def test_i5_07_processing_output_carries_m(self):
+        r = self.cap(b"typed text only", input_modes=[ClassRun(0, 15, "A")])
+        rev = r.result["revision_id"]
+        self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s",
+                                  (rev,)), [(["A"],)])                           # the event keeps A
+        self.assertEqual(self.sql("SELECT r.source_classes FROM canonical.record r JOIN canonical.processing p"
+                                  " ON p.revision_id = r.revision_id WHERE p.output_ref = %s", (rev,)),
+                         [(["A", "M"],)])
+
     def test_f05_no_plaintext_digest_is_stored(self):
         import hashlib
         text = b"approved"

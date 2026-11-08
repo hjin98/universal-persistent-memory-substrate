@@ -72,6 +72,17 @@ NEVER_STORE = {
 }
 
 DETECTOR_VERSION = lang.DETECTOR
+LANGUAGE_PROCESSOR = "upms.lang"     # the processor identity a scope configuration binds (core §7.4)
+
+
+def _language_processor_eligible(conn, scope: str) -> tuple[bool, int | None]:
+    """Whether the scope's current configuration binds the language identifier, and which
+    configuration revision says so (F-I5-06)."""
+    row = conn.execute("SELECT eligible_processors, revision_no FROM canonical.scope_config"
+                       " WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1", (scope,)).fetchone()
+    if row is None:
+        return False, None
+    return LANGUAGE_PROCESSOR in row[0], row[1]
 
 
 @dataclass(frozen=True)
@@ -239,6 +250,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                 return finish(commit(lambda txn: duplicate(txn) or _never_new(txn)))
             _quota(c, scope, len(text))
             scope_key_ref = committer.scope_key_ref(c, scope)
+            eligible, config_revision = _language_processor_eligible(c, scope)
     except UpmsError as refusal:
         if refusal.code not in TERMINAL:
             raise
@@ -248,6 +260,9 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
 
     rev, run_id, key_id = new_id(), new_id(), new_id()
     classes = sorted({r.source_class for r in runs})
+    # UPMS processing outputs carry M plus their inputs' classes (D4 §9.2; F-I5-07); the
+    # event keeps its observed classes.
+    processing_classes = sorted(set(classes) | {"M"})
     manifest, attempt = new_id(), new_id()
 
     def record_attempt(txn: Txn) -> None:
@@ -257,18 +272,26 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
             "input_revisions": [{"revision_id": rev, "source_classes": classes,
                                  "payload_bytes": len(text)}],
             "versions": {"detector": DETECTOR_VERSION, "rule": "I-12"},
+            "policy_refs": [{"scope_config": scope, "revision_no": config_revision,
+                             "eligible": LANGUAGE_PROCESSOR}],
             "snapshot_position": txn.position, "input_coverage": {"bytes": len(text)}})
         txn.insert("record", {"revision_id": attempt, "logical_id": attempt, "kind": "processing",
                               "home_scope": scope, "owner": principal, "schema_version": 1,
-                              "source_classes": classes})
+                              "source_classes": processing_classes})
         txn.insert("processing", {
             "revision_id": attempt, "processing_kind": "language_tags", "invoker": "capture",
             "input_manifest_ref": manifest, "program_version": DETECTOR_VERSION,
             "configuration_ref": "lang.THRESHOLD=0.8", "outcome": "uncertain",
             "started_at": txn.committed_at})
 
-    committer.internal(record_attempt)
-    spans = spans_for(text, runs)                        # the processor receives input only now
+    if eligible:
+        committer.internal(record_attempt)
+        spans = spans_for(text, runs)                    # the processor receives input only now
+    else:
+        # The scope does not bind the language identifier: it receives nothing, and every
+        # span is tagged und, reported as degraded (core §7.4, §5.9; reading I-15; F-I5-06).
+        spans = [(r.byte_start, r.byte_end, r.source_class,
+                  lang.TaggedSpan(r.byte_start, r.byte_end, "und", "Zyyy", None)) for r in runs]
     key = os.urandom(crypto.KEY_BYTES)
     wrapped = committer.kms.wrap(scope_key_ref, key, crypto.wrap_context(committer.tenant_id, key_id, 1, rev))
     sealed = crypto.seal(key, committer.tenant_id, rev, "payload", text)
@@ -318,10 +341,14 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                 "referent_ref": d.get("referent_ref"),
                 "sealed": txn.seal(rev, scope, f"declaration:{no}",
                                    {"mention": d.get("mention"), "term": d.get("term")})})
+        if not eligible:
+            txn.advance_epoch(scope)
+            txn.outbox("event_committed", [rev])
+            return {"revision_id": rev, "spans": len(spans), "language_tags": "processor_ineligible"}
         output = new_id()
         txn.insert("record", {"revision_id": output, "logical_id": output, "kind": "processing",
                               "home_scope": scope, "owner": principal, "schema_version": 1,
-                              "source_classes": classes})
+                              "source_classes": processing_classes})
         txn.insert("processing", {
             "revision_id": output, "processing_kind": "language_tags", "invoker": "capture",
             "input_manifest_ref": manifest, "program_version": DETECTOR_VERSION,

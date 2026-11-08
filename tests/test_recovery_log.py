@@ -31,6 +31,11 @@ class Unavailable:
     def frames(self):
         return self.inner.frames()
 
+    def sync(self):
+        if not self.up:
+            raise rl.CopyUnavailable()
+        self.inner.sync()
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -212,3 +217,42 @@ class WriteFailures(Base):
                 self.off.append(1, e1.framed)                  # bytes written, durability unknown
             self.off.append(1, e1.framed)                      # the retry finds them present...
         self.assertGreaterEqual(len(calls), 2)                 # ...and synchronizes before returning
+
+
+class RestartDurability(Base):
+    """F-I5-02: after a restart, readable entries are synchronized before they count as durable."""
+
+    def test_offsite_sync_failure_then_restart(self):
+        from unittest import mock
+        log = rl.RecoveryLog(KEY, self.local, self.off)
+        log.append(op())
+        real_append = rl.FileLogCopy.append
+
+        def offsite_fsync_fails(copy, position, framed):
+            real_append(copy, position, framed) if copy is not self.off else None
+            if copy is self.off:
+                with open(copy.path, "ab") as f:          # the complete bytes reach the file...
+                    f.write(framed)
+                raise OSError("off-site fsync failed")      # ...but their durability is unknown
+
+        with mock.patch.object(rl.FileLogCopy, "append", offsite_fsync_fails):
+            with self.assertRaises(OSError):
+                log.append({"kind": "commit", "decides": 1, "time": "t"})
+        self.assertEqual(self.local.raw(), self.off.raw())  # readable in both copies
+        synced = []
+        real_sync = rl.FileLogCopy.sync
+        with mock.patch.object(rl.FileLogCopy, "sync", lambda c: (synced.append(c.path), real_sync(c))):
+            restarted = rl.RecoveryLog(KEY, self.local, self.off)
+        self.assertIn(self.off.path, synced)                 # synchronized before it is trusted
+        self.assertIn(self.local.path, synced)
+        self.assertEqual(restarted.pending, [])
+
+    def test_unreachable_offsite_at_restart_leaves_everything_pending(self):
+        log = rl.RecoveryLog(KEY, self.local, self.off)
+        log.append(op())
+        off = Unavailable(self.off)
+        restarted = rl.RecoveryLog(KEY, self.local, off)
+        self.assertEqual(restarted.pending, [1])
+        off.up = True
+        restarted.flush_pending()
+        self.assertEqual(restarted.pending, [])

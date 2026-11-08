@@ -119,8 +119,8 @@ class Releases(TenantCase):
         group, pos = parent.removeprefix("releases:").rsplit("@", 1)
         self.assertEqual((group, int(pos)), (s["group_id"], w.position))
         with psycopg.connect(self.core_dsn) as c:
-            self.assertIn(r["release_id"], release.releases_covered(c, group, int(pos)))
-            self.assertNotIn(r["release_id"], release.releases_covered(c, group, r["position"] - 1))
+            self.assertIn(r["release_id"], release.releases_covered(c, group, int(pos), self.tenant))
+            self.assertNotIn(r["release_id"], release.releases_covered(c, group, r["position"] - 1, self.tenant))
 
 
 
@@ -165,3 +165,18 @@ class TenantBinding(TenantCase):
         b_right = release.hold(self.b["committer"], scopes=[self.b["scope"]], connection_id="c", process_id="p")
         with self.assertRaises(UpmsError):                               # A cannot move B's right
             release.cancel(self.committer, b_right.right_id)
+
+
+    def test_exposure_cannot_name_another_tenants_session(self):        # F-I5-05
+        owner, scope = self.ids["owner"], self.ids["scope"]
+
+        def write(t):
+            note = write_note(t, owner=owner, scope=scope, marker="exposure")
+            release.exposure_edge(t, note["revision_id"], self.b_session)
+            return note
+
+        r = self.committer.commit(principal=owner, request_id=new_id(), operation="save_note",
+                                  logical_args={}, result_scope=scope, authorize=allow, apply=write)
+        self.assertEqual(r.result, {"error": "not_found_or_unauthorized"})
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.ancestry_edge WHERE parent_ref LIKE %s",
+                                  ("%" + self.b_session + "%",)), [(0,)])

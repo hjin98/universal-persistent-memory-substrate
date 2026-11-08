@@ -39,7 +39,7 @@ class Sessions(TenantCase):
                           (a.result["session_id"],))[0][0]
         self.assertNotIn(k.encode(), bytes(stored))
         with psycopg.connect(self.core_dsn) as c:
-            self.assertEqual(sessions.group_of(c, fork.result["session_id"], fork.position), a.result["group_id"])
+            self.assertEqual(sessions.group_of(c, fork.result["session_id"], fork.position, self.tenant), a.result["group_id"])
 
     def test_only_the_mcp_transmitter_opens_sessions(self):
         r = self.open("conservative", transmitter=self.ids["services"]["cli"])

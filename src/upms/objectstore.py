@@ -116,6 +116,15 @@ class ObjectStore:
         for d in (root, os.path.join(root, "staging"), os.path.join(root, "objects")):
             os.makedirs(d, mode=0o700, exist_ok=True)
             os.chmod(d, 0o700)
+        # The store's own directory entries are durable before it accepts anything (F-I5-03):
+        # the root's entry in its parent, and the staging and objects entries in the root. This
+        # also repairs an earlier initialization whose synchronization failed.
+        for d in (os.path.dirname(os.path.abspath(root)) or "/", root):
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         self._staging = os.open(os.path.join(root, "staging"), os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
         self._objects = os.open(os.path.join(root, "objects"), os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
         self.staging = os.path.join(root, "staging")

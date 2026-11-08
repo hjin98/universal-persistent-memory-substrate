@@ -76,6 +76,20 @@ class Tags(unittest.TestCase):
         spans = lang.tag(text)
         self.assertEqual(text.encode()[spans[1].byte_start:].decode().split()[0], "le")
 
+    def test_scripts_outside_the_table_stay_apart(self):                # F-I5-04
+        spans = lang.tag("ক அ")
+        self.assertEqual([s.script for s in spans], ["Beng", "Taml"])
+        spans = lang.tag("ᚠᚢ ᚦ ጀ")                                          # Runic, then Ethiopic
+        self.assertEqual(len(spans), 2)
+        unlisted = lang.tag("𐌰𐌱 𓀀")                                           # Gothic, Egyptian: not in the table
+        self.assertEqual(len(unlisted), 2)
+        self.assertEqual({s.script for s in unlisted}, {"Zzzz"})
+
+    def test_combining_marks_stay_with_their_base(self):
+        spans = lang.tag("café")
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(len(lang.tag("cafe\u0301 bien")), 1)
+
     def test_chinese_script(self):
         self.assertEqual(lang.chinese_script("我们"), "Hans")
         self.assertEqual(lang.chinese_script("我們"), "Hant")

@@ -436,15 +436,18 @@ class Committer:
                     "SELECT request_digest, outcome, result_ref FROM canonical.idempotency"
                     " WHERE tenant_id = %s AND principal = %s AND request_ref = %s",
                     (self.tenant_id, principal, ref)).fetchone()
+                if prior is None and log_position is None and self.pending_request is not None \
+                        and self.pending_request(principal, ref):
+                    # Reserved by a pending log entry: no result of this call, refusal included,
+                    # may be stored under the reference (F-I4-01, F-I5-01). Checked under the
+                    # commit lock, which the log-first admission also holds.
+                    raise UpmsError("idempotency_conflict")
                 try:
                     authorize(txn)
                 except UpmsError as e:
                     if prior is not None or e.code not in TERMINAL:
                         raise            # a stored result is never overwritten by a later refusal
                     raise _Refused() from e
-                if prior is None and log_position is None and self.pending_request is not None \
-                        and self.pending_request(principal, ref):
-                    raise UpmsError("idempotency_conflict")   # reserved by a pending log entry
                 if prior is not None:
                     if not hmac.compare_digest(bytes(prior[0]), digest):
                         raise UpmsError("idempotency_conflict")

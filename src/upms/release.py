@@ -231,21 +231,26 @@ def wait_for_senders(committer: Committer, scopes: list[str],
 def exposure_edge(txn: Txn, child_revision: str, session_id: str) -> None:
     """The write's single exposure edge: everything released to its session's group up to
     this commit position (§13.3; reading R-7)."""
-    group = sessions.group_of(txn.conn, session_id, txn.position)
-    if group is None:
+    if txn.conn.execute("SELECT 1 FROM canonical.record WHERE revision_id = %s AND tenant_id = %s",
+                        (child_revision, txn.tenant_id)).fetchone() is None:
         raise UpmsError("not_found_or_unauthorized")
+    group = sessions.group_of(txn.conn, session_id, txn.position, txn.tenant_id)
+    if group is None:
+        raise UpmsError("not_found_or_unauthorized")      # a session of another tenant (F-I5-05)
     txn.insert("ancestry_edge", {"child_revision": child_revision,
                                  "parent_ref": f"releases:{group}@{txn.position}",
                                  "edge_kind": "exposed_to_session_releases"})
 
 
-def releases_covered(conn: psycopg.Connection, group: str, up_to_position: int) -> list[str]:
-    """The releases an exposure edge covers: those to sessions of the group, at or before the position."""
+def releases_covered(conn: psycopg.Connection, group: str, up_to_position: int, tenant: str) -> list[str]:
+    """The releases an exposure edge covers: those of ``tenant`` to sessions of the group, at or
+    before the position, in that tenant's position sequence (F-I5-05)."""
     return [r[0] for r in conn.execute(
         "SELECT r.release_id FROM canonical.release r JOIN canonical.session_group_history g"
-        "   ON g.session_id = r.session_id"
-        " WHERE g.group_id = %s AND r.commit_position <= %s AND g.from_position <= r.commit_position"
+        "   ON g.session_id = r.session_id AND g.tenant_id = r.tenant_id"
+        " WHERE r.tenant_id = %s AND g.group_id = %s AND r.commit_position <= %s"
+        "   AND g.from_position <= r.commit_position"
         "   AND NOT EXISTS (SELECT 1 FROM canonical.session_group_history g2"
         "                   WHERE g2.session_id = g.session_id AND g2.from_position > g.from_position"
         "                     AND g2.from_position <= r.commit_position)"
-        " ORDER BY r.commit_position", (group, up_to_position)).fetchall()]
+        " ORDER BY r.commit_position", (tenant, group, up_to_position)).fetchall()]

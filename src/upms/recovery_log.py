@@ -181,10 +181,15 @@ def _fsync_path(path: str) -> None:
 
 
 class LogCopy(Protocol):
-    """A durable copy of the log. The off-site copy is a separate service (§14.3)."""
+    """A durable copy of the log. The off-site copy is a separate service (§14.3).
+
+    ``sync`` establishes the durability of everything the copy holds (a durable-
+    prefix acknowledgement); readable entries are not durable until it succeeds.
+    """
 
     def append(self, position: int, framed: bytes) -> None: ...
     def frames(self) -> list[bytes]: ...
+    def sync(self) -> None: ...
 
 
 class FileLogCopy:
@@ -307,6 +312,8 @@ def reconcile(key: bytes, local: FileLogCopy, offsite: LogCopy) -> ReconcileRepo
     to_offsite = [e.position for e in loc[len(off):]]
     for e in loc[len(off):]:
         offsite.append(e.position, e.framed)
+    local.sync()                                 # what both copies hold is now durable (F-I5-02)
+    offsite.sync()
     return ReconcileReport(head=max(len(loc), len(off)), copied_to_local=to_local,
                            copied_to_offsite=to_offsite,
                            local_tail_discarded=len(raw) - sum(len(e.framed) for e in loc),
@@ -330,9 +337,17 @@ class RecoveryLog:
         entries = authenticated_prefix(key, local.frames())
         if len(entries) != len(local.frames()):
             raise LogError("unauthenticated local entries: run reconcile first")
+        # Readable is not durable (F-I5-02): an append whose synchronization failed before a
+        # restart left bytes that read back. Both copies are synchronized before their heads
+        # are trusted; if the off-site copy cannot be, every entry counts as pending until it is.
+        local.sync()
         self._head = len(entries)
         self._last_digest = entries[-1].digest if entries else GENESIS
-        self._offsite_head = len(authenticated_prefix(key, offsite.frames()))
+        try:
+            offsite.sync()
+            self._offsite_head = len(authenticated_prefix(key, offsite.frames()))
+        except (CopyUnavailable, OSError):
+            self._offsite_head = 0
 
     @property
     def head(self) -> int:
@@ -356,7 +371,8 @@ class RecoveryLog:
         self._head = len(entries)
         self._last_digest = entries[-1].digest if entries else GENESIS
 
-    def append(self, body: dict) -> Entry:
+    def append(self, body: dict, *, flush: bool = True) -> Entry:
+        """Append locally (durably); then, unless ``flush`` is false, send pending entries off-site."""
         with self._lock:
             entry = frame(self.key, {**body, "position": self._head + 1,
                                      "previous_digest": self._last_digest})
@@ -369,7 +385,8 @@ class RecoveryLog:
                     pass                          # still uncertain; the next call reloads again
                 raise
             self._head, self._last_digest = entry.position, entry.digest
-        self.flush_pending()
+        if flush:
+            self.flush_pending()
         return entry
 
     def flush_pending(self) -> None:

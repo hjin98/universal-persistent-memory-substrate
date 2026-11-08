@@ -97,10 +97,10 @@ class Logged(LogCase):
         rid, args = new_id(), self.args()
         real_append = self.log.append
 
-        def append(body):
+        def append(body, **kw):
             if body["kind"] == "commit":
                 self.off.up = False
-            return real_append(body)
+            return real_append(body, **kw)
 
         with mock.patch.object(self.log, "append", side_effect=append):
             with self.assertRaises(UpmsError) as e:
@@ -176,6 +176,48 @@ class Logged(LogCase):
         self.assertEqual(e.exception.code, "idempotency_conflict")
         self.off.up = True
         self.assertEqual(self.new_ops().resolve_unresolved(), [(self.start + 1, "committed")])
+
+    def test_i5_01_refused_call_cannot_take_a_pending_identity(self):
+        rid, args = new_id(), self.args(OPEN)
+        self.off.up = False
+        with self.assertRaises(UpmsError):
+            self.set_perms(rid, args)                             # pending permission request R
+
+        def refuse(t):
+            raise UpmsError("not_found_or_unauthorized")
+
+        with self.assertRaises(UpmsError) as e:                   # a call refused at authorization
+            self.committer.commit(principal=self.ids["owner"], request_id=rid, operation="capture_direct",
+                                  logical_args={"scope": "absent"}, result_scope=self.ids["scope"],
+                                  authorize=refuse, apply=lambda t: {})
+        self.assertEqual(e.exception.code, "idempotency_conflict")
+        self.assertEqual(self.idem(rid), [])
+        self.off.up = True
+        self.assertEqual(self.new_ops().resolve_unresolved(), [(self.start + 1, "committed")])
+
+    def test_i5_01_admission_and_a_racing_claim(self):
+        # A non-logged claim that lands between the logged request's prepare and its append:
+        # the admission re-check finds the stored row and does not append a conflicting entry.
+        import upms.logged as logged_module
+        rid, args = new_id(), self.args(OPEN)
+        real_now, raced = logged_module._now, []
+
+        def now_then_race():
+            # _now() runs after prepare's read transaction and before admission: the race window.
+            if not raced:
+                raced.append(1)
+                self.committer.commit(principal=self.ids["owner"], request_id=rid, operation="capture_direct",
+                                      logical_args={"x": 1}, result_scope=self.ids["scope"],
+                                      authorize=lambda t: None, apply=lambda t: {"raced": True})
+            return real_now()
+
+        head = self.log.head
+        with mock.patch.object(logged_module, "_now", now_then_race):
+            with self.assertRaises(UpmsError) as e:
+                self.set_perms(rid, args)
+        self.assertTrue(raced)
+        self.assertEqual(e.exception.code, "idempotency_conflict")
+        self.assertEqual(self.log.head, head)                     # no stranded operation entry
 
     def test_i4_02_uncertain_local_append_then_retry(self):
         real_append, calls = rl.FileLogCopy.append, []

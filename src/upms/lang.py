@@ -67,25 +67,44 @@ class TaggedSpan:
     confidence: float | None
 
 
-_NAMED_SCRIPTS = {"CYRILLIC": "Cyrl", "GREEK": "Grek", "ARABIC": "Arab", "HEBREW": "Hebr",
-                  "HIRAGANA": "Hira", "KATAKANA": "Kana", "HANGUL": "Hang", "DEVANAGARI": "Deva",
-                  "THAI": "Thai", "ARMENIAN": "Armn", "GEORGIAN": "Geor"}
+# ISO 15924 codes for scripts by the first word of their characters' Unicode names.
+_NAMED_SCRIPTS = {
+    "LATIN": "Latn", "CYRILLIC": "Cyrl", "GREEK": "Grek", "ARABIC": "Arab", "HEBREW": "Hebr",
+    "HIRAGANA": "Hira", "KATAKANA": "Kana", "HANGUL": "Hang", "DEVANAGARI": "Deva", "THAI": "Thai",
+    "ARMENIAN": "Armn", "GEORGIAN": "Geor", "BENGALI": "Beng", "TAMIL": "Taml", "TELUGU": "Telu",
+    "KANNADA": "Knda", "MALAYALAM": "Mlym", "GUJARATI": "Gujr", "GURMUKHI": "Guru", "ORIYA": "Orya",
+    "SINHALA": "Sinh", "LAO": "Laoo", "TIBETAN": "Tibt", "MYANMAR": "Mymr", "KHMER": "Khmr",
+    "ETHIOPIC": "Ethi", "THAANA": "Thaa", "SYRIAC": "Syrc", "MONGOLIAN": "Mong", "CHEROKEE": "Cher",
+    "BOPOMOFO": "Bopo", "YI": "Yiii", "CANADIAN": "Cans", "RUNIC": "Runr", "OGHAM": "Ogam",
+}
 _CJK = {"Hani", "Hira", "Kana"}
-_SENTENCE_END = re.compile(r"[.!?]\s+")
+_SENTENCE_END = re.compile(r"[.!?。！？]\s*")
 
 
 def _script(ch: str) -> str:
-    """ISO 15924 code of a character: Hani, Latn, a few others by name, Zzzz, or Zyyy (common)."""
+    """The character's script: ``Hani`` for Han; an ISO 15924 code where the table has one;
+    otherwise ``Zzzz:<NAME>``, keyed by the first word of its Unicode name, so that two
+    scripts the table lacks are still told apart (F-I5-04). ``Zyyy`` for characters common
+    to scripts (digits, punctuation, symbols, spaces) and ``Zinh`` for combining marks,
+    which belong to the character they follow."""
     cp = ord(ch)
     if (0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0x20000 <= cp <= 0x2EBEF
             or 0xF900 <= cp <= 0xFAFF):
         return "Hani"
-    if unicodedata.category(ch)[0] in "LM":
-        name = unicodedata.name(ch, "")
-        if name.startswith("LATIN"):
-            return "Latn"
-        return _NAMED_SCRIPTS.get(name.split(" ")[0], "Zzzz")
-    return "Zyyy"          # common: digits, punctuation, symbols, spaces
+    cat = unicodedata.category(ch)
+    if cat[0] == "M":
+        return "Zinh"
+    if cat[0] == "L":
+        word = unicodedata.name(ch, "").split(" ")[0]
+        if word in ("MODIFIER", ""):
+            return "Zyyy"
+        return _NAMED_SCRIPTS.get(word, "Zzzz:" + word)
+    return "Zyyy"
+
+
+def _iso(script: str) -> str:
+    """The ISO 15924 code recorded on a span: ``Zzzz`` for scripts outside the table."""
+    return "Zzzz" if script.startswith("Zzzz:") else script
 
 
 def script_runs(text: str) -> list[tuple[int, int, str]]:
@@ -94,7 +113,7 @@ def script_runs(text: str) -> list[tuple[int, int, str]]:
     runs: list[list] = []
     for i, ch in enumerate(text):
         s = _script(ch)
-        if runs and (s == "Zyyy" or runs[-1][2] == s):
+        if runs and (s in ("Zyyy", "Zinh") or runs[-1][2] == s):
             runs[-1][1] = i + 1
         elif runs and runs[-1][2] == "Zyyy":
             runs[-1][1], runs[-1][2] = i + 1, s     # a leading common run joins the first script
@@ -151,7 +170,7 @@ def detect(text: str) -> tuple[str, float | None]:
 
 
 def _detect(text: str) -> tuple[str | None, float | None]:
-    if not any(_script(c) != "Zyyy" for c in text):
+    if not any(_script(c) not in ("Zyyy", "Zinh") for c in text):
         return None, None
     all_langs, pilot = _detectors()
     values = all_langs.compute_language_confidence_values(text)
@@ -242,7 +261,7 @@ def _segments(text: str) -> list[tuple[int, int, list[tuple[int, int, str]]]]:
                 segs.extend((r[0], r[1], [r]) for r in cluster)
             i = j + 1
             continue
-        if script not in ("Zyyy", "Zzzz"):           # every alphabetic script (F-I4-07)
+        if script not in ("Zyyy", "Zinh"):           # every alphabetic script (F-I4-07, F-I5-04)
             pos = start
             sentences = []
             for m in _SENTENCE_END.finditer(text, start, end):
@@ -278,6 +297,6 @@ def tag(text: str) -> list[TaggedSpan]:
     out, byte = [], 0
     for cs, ce, lang, script, conf in pieces:
         n = len(text[cs:ce].encode("utf-8"))
-        out.append(TaggedSpan(byte, byte + n, lang, script, conf))
+        out.append(TaggedSpan(byte, byte + n, lang, _iso(script), conf))
         byte += n
     return out

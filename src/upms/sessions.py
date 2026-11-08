@@ -102,9 +102,10 @@ def session_open(committer: Committer, *, owner: str, transmitter: str, request_
                             logical_args=logical, result_scope=scope, authorize=authorize, apply=apply)
 
 
-def group_of(conn, session_id: str, at_position: int) -> str | None:
-    """The session's context-sharing group at a commit position."""
+def group_of(conn, session_id: str, at_position: int, tenant: str) -> str | None:
+    """The session's context-sharing group at a commit position of ``tenant``; a session of
+    another tenant has none here (F-I5-05)."""
     row = conn.execute("SELECT group_id FROM canonical.session_group_history WHERE session_id = %s"
-                       " AND from_position <= %s ORDER BY from_position DESC LIMIT 1",
-                       (session_id, at_position)).fetchone()
+                       " AND tenant_id = %s AND from_position <= %s ORDER BY from_position DESC LIMIT 1",
+                       (session_id, tenant, at_position)).fetchone()
     return row[0] if row else None

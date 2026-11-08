@@ -148,11 +148,15 @@ class LoggedOperations:
                         "allocated_ids": p.allocated_ids, "result_id": new_id(),
                         "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
                         "preconditions": p.preconditions, "result_scope": p.result_scope}
-                try:
-                    entry = self.log.append(body).body
-                except rl.CopyUnavailable:
-                    raise UpmsError("recovery_log_unavailable", pending=True,
-                                    request_id=request_id) from None
+                # Admission (F-I5-01): under the committer's commit lock, which every non-logged
+                # commit holds while it checks the reservation, confirm that no result was stored
+                # meanwhile and append the entry locally. The off-site send follows, outside it.
+                with self.committer._commit_lock:
+                    row = self.committer.stored(conn, binding)
+                    if row is None:
+                        entry = self.log.append(body, flush=False).body
+                if row is not None:
+                    return self._stored(binding, operation, handler, state, row, request_id)
             else:
                 entry = pending
             try:

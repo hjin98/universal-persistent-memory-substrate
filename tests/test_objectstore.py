@@ -162,6 +162,17 @@ class Store(unittest.TestCase):
         self.assertIn(committed, inodes)                                    # the committed object itself
         self.assertIn(shard, inodes)                                        # and its directory
 
+    def test_initialization_makes_its_directories_durable(self):          # F-I5-03
+        from unittest import mock
+        parent = tempfile.mkdtemp(prefix="upmsobj")
+        root = os.path.join(parent, "fresh")
+        real_fsync, inodes = os.fsync, []
+        with mock.patch("upms.objectstore.os.fsync",
+                        side_effect=lambda fd: (inodes.append(os.fstat(fd).st_ino), real_fsync(fd))):
+            ObjectStore(root)
+        self.assertIn(os.stat(parent).st_ino, inodes)        # the root's entry
+        self.assertIn(os.stat(root).st_ino, inodes)          # the staging and objects entries
+
     def test_names_are_identifiers(self):
         with self.assertRaises(ValueError):
             self.s.stage(new_id(), "../escape", b"x")

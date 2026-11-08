@@ -63,7 +63,9 @@ def init_tenant(committer: Committer, *, server_key: bytes, owner_credential: by
         ins("permission_revision", {"scope_id": scope_id, "revision_no": 1, "entries": Jsonb(
             [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "----"}])})
         ins("scope_config", {"scope_id": scope_id, "revision_no": 1,
-                             "eligible_processors": Jsonb([]),
+                             # The profile binds local processors only (profile §3.1); the
+                             # language identifier is the one this implementation runs so far.
+                             "eligible_processors": Jsonb(["upms.lang"]),
                              "narrative_language": narrative_language, "quota_bytes": quota_bytes,
                              "default_session_grant": Jsonb(DEFAULT_SESSION_GRANT)})
         ins("epoch", {"scope_id": scope_id})
