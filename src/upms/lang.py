@@ -14,9 +14,11 @@ the text. Detection never decides a typed value (core §5.9).
   Japanese-candidate cluster, detected as a whole, so kanji in Japanese text
   are not tagged Chinese.
 * Latin runs are split into sentences (at ``.``, ``!`` or ``?`` followed by
-  white space); each sentence is detected, and neighbouring sentences with the
-  same tag are merged. A language change inside one sentence is not split; such
-  a sentence is ``und`` unless one language is confident.
+  white space). Inside a sentence, lingua's multi-language detection proposes
+  language-run boundaries; each is snapped to clause punctuation (``,``, ``;``,
+  ``:``) within 25 characters, or else to the nearest word boundary, and every
+  resulting piece is detected again under the confidence rule below
+  (F-I3-03). Neighbouring pieces and sentences with the same tag are merged.
 
 **Chinese script** (for D4 §9.1's routing of ``zh-Hans``): a Chinese run is
 ``Hans`` if it contains characters encodable in GB 2312 but not Big5 and none
@@ -146,6 +148,35 @@ def detect(text: str) -> tuple[str, float | None]:
     return (code if conf >= THRESHOLD else "und"), conf
 
 
+_CLAUSE_END = re.compile(r"[,;:]\s+")
+SNAP_WINDOW = 25
+
+
+def _language_runs(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Language runs inside one Latin sentence: lingua's proposed boundaries, snapped to clause
+    punctuation or word boundaries (F-I3-03)."""
+    sentence = text[start:end]
+    if len(sentence.split()) < 6:
+        return [(start, end)]
+    all_langs, _ = _detectors()
+    proposed = [r.start_index for r in all_langs.detect_multiple_languages_of(sentence)][1:]
+    clauses = [m.end() for m in _CLAUSE_END.finditer(sentence)]
+    cuts = set()
+    for b in proposed:
+        near = [c for c in clauses if abs(c - b) <= SNAP_WINDOW]
+        if near:
+            cut = min(near, key=lambda c: (abs(c - b), c))
+        else:
+            spaces = [i + 1 for i, ch in enumerate(sentence) if ch.isspace()]
+            if not spaces:
+                continue
+            cut = min(spaces, key=lambda c: (abs(c - b), c))
+        if 0 < cut < len(sentence):
+            cuts.add(cut)
+    bounds = [0, *sorted(cuts), len(sentence)]
+    return [(start + a, start + b) for a, b in zip(bounds, bounds[1:]) if b > a]
+
+
 def _segments(text: str) -> list[tuple[int, int, list[tuple[int, int, str]]]]:
     """Detection segments ``(start, end, script runs inside)``: CJK clusters with kana, Latin
     sentences, and every other script run on its own."""
@@ -167,11 +198,15 @@ def _segments(text: str) -> list[tuple[int, int, list[tuple[int, int, str]]]]:
             continue
         if script == "Latn":
             pos = start
+            sentences = []
             for m in _SENTENCE_END.finditer(text, start, end):
-                segs.append((pos, m.end(), [(pos, m.end(), "Latn")]))
+                sentences.append((pos, m.end()))
                 pos = m.end()
             if pos < end:
-                segs.append((pos, end, [(pos, end, "Latn")]))
+                sentences.append((pos, end))
+            for a, b in sentences:
+                for x, y in _language_runs(text, a, b):
+                    segs.append((x, y, [(x, y, "Latn")]))
         else:
             segs.append((start, end, [runs[i]]))
         i += 1
@@ -188,7 +223,7 @@ def tag(text: str) -> list[TaggedSpan]:
                 script = chinese_script(text[rs:re_])
             last = pieces[-1] if pieces else None
             if last and last[1] == rs and last[2] == lang and last[3] == script == "Latn":
-                # neighbouring Latin sentences in one language form one language run
+                # neighbouring Latin pieces in one language form one language run
                 merged_conf = None if last[4] is None or conf is None else min(last[4], conf)
                 pieces[-1] = (last[0], re_, lang, script, merged_conf)
             else:

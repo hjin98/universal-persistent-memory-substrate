@@ -17,6 +17,13 @@ EVALUATION = [
     ("Das Wiederherstellungsprotokoll wird vor dem Speicher geschrieben.", [("de", "Latn")]),
     ("The recovery log is durable. Le journal de récupération est durable et fiable.",
      [("en", "Latn"), ("fr", "Latn")]),
+    ("The recovery log is durable, le journal de récupération est durable et fiable",
+     [("en", "Latn"), ("fr", "Latn")]),
+    ("We should ship it today; der Speicher ist noch nicht bereit", [("en", "Latn"), ("de", "Latn")]),
+    # Split at the switch; the Spanish clause scores about 0.51 over all languages, so it is und.
+    ("I said that the release is late but la fecha de entrega es mañana por la tarde",
+     [("en", "Latn"), ("und", "Latn")]),
+    ("The commit survives a crash because the log is written first", [("en", "Latn")]),
     ("purge", [("und", "Latn")]),
     ("1234 !?", [("und", "Zyyy")]),
 ]
@@ -58,6 +65,11 @@ class Tags(unittest.TestCase):
         spans = lang.tag("復元ログは正準ストアより先に書き込まれます。")
         self.assertEqual({s.language for s in spans}, {"ja"})
         self.assertIn("Hani", {s.script for s in spans})
+
+    def test_language_run_inside_one_sentence(self):                    # F-I3-03
+        text = "The recovery log is durable, le journal de récupération est durable et fiable"
+        spans = lang.tag(text)
+        self.assertEqual(text.encode()[spans[1].byte_start:].decode().split()[0], "le")
 
     def test_chinese_script(self):
         self.assertEqual(lang.chinese_script("我们"), "Hans")
