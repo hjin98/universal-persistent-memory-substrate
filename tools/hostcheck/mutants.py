@@ -7,8 +7,9 @@ the unit tests against it.
   control).
 - A small runner placed in each package records, for every failure, its kind, whether it
   happened in the test's body, its exception, its call path through the test module, its
-  subtest, and where. Whether a failure is in the body is read from its traceback: it runs
-  through the test method itself and, inward of it, through no unittest machinery but the
+  subtest, and where. Whether a failure is in the body is read from its whole traceback: its
+  first test-module frame is the test method itself, outward of it lies only unittest's
+  route into a test body or subtest, and inward of it no unittest machinery but the
   assertion helpers (so setup, teardown, cleanups, and unittest's own handling of a test
   part's exception, at any nesting, are never the body). A run that times out is never a
   catch (SC38-EV-01): nothing seen before a timeout shows where the run was when it was
@@ -29,7 +30,7 @@ the unit tests against it.
   load, a different test count, a failure only in setup or teardown or only of the
   matrix test, or a body failure that does not recur, or whose test body does not run to
   its end against the unchanged checker.
-- Before the mutants, the classifier is checked on thirty-one packages whose answer is known:
+- Before the mutants, the classifier is checked on thirty-three packages whose answer is known:
   an import failure, a syntax error, a missing asset, setup and teardown failures, a skipped
   body then a teardown failure, one-time and permanent fixture failures, a recurring body
   fault whose unchanged-checker rerun fails in setup, a skipped comparison, a one-time
@@ -37,7 +38,8 @@ the unit tests against it.
   exception replaces in the rerun (also through one shared assertion helper), a fixture
   fault carried into a rerun by state left in an outer directory, failing subtests in setup,
   teardown, a cleanup and a cleanup the body runs, a new exception raised while unittest
-  handles a cleanup's skip, and four timeouts (a stall in setup, in a body that also stalls
+  handles a cleanup's skip, an exception saved in the body and re-raised by a cleanup or by
+  tearDown, and four timeouts (a stall in setup, in a body that also stalls
   unchanged, in unittest's handling of a skip, and in a cleanup after a checker call that
   returned), all harness failures; a skipped subtest whose description would stall if
   formatted, not caught; and a real mutant, one followed by a teardown failure, a failing
@@ -184,12 +186,22 @@ import json, sys, traceback, unittest
 # SC38-EV-01: a timeout is never scored, so no stack is sampled.
 CASE = unittest.case.__file__
 HELPERS = ('assert', 'fail', '_baseAssert', '_getAssertEqualityFunc', '_formatMessage', '_truncateMessage', '__exit__', 'handle', '_raiseFailure')
+# SC39-EV-01: the whole path counts, not only what lies inward of the method. Outward of
+# it lie only unittest's ordinary route into a test body or a subtest; anything else there
+# (doCleanups, _callTearDown, _callSetUp, a cleanup function re-raising an exception saved
+# from the body) means the failure did not arise from the body running.
+OUTWARD = {(CASE, 'testPartExecutor'), (CASE, 'run'), (CASE, 'subTest'), (CASE, '_callTestMethod'), ('_run.py', '_body_run')}
 def from_body(method, frames):
     # (file, line, name) frames, outermost first -> the test-module lines from the test
-    # method inward, or None when the method is not on the path or unittest's machinery
-    # (other than its assertion helpers) lies inward of it
-    k = next((n for n, f in enumerate(frames) if f[0].endswith('test_upms_hostcheck.py') and f[2] == method), None)
-    if k is None or any(f[0] == CASE and not f[2].startswith(HELPERS) for f in frames[k:]):
+    # method inward, or None unless the first test-module frame is the test method, only
+    # unittest's route into a test body lies outward of it, and no unittest machinery
+    # other than its assertion helpers lies inward of it
+    k = next((n for n, f in enumerate(frames) if f[0].endswith('test_upms_hostcheck.py')), None)
+    if k is None or frames[k][2] != method:
+        return None
+    if any((f[0] if f[0] == CASE else f[0].rsplit('/', 1)[-1], f[2]) not in OUTWARD for f in frames[:k]):
+        return None
+    if any(f[0] == CASE and not f[2].startswith(HELPERS) for f in frames[k:]):
         return None
     return [f[1] for f in frames[k:] if f[0].endswith('test_upms_hostcheck.py')]
 started, completed, ran_ids, skipped = [], [], [], []
@@ -395,6 +407,12 @@ slow_repr_subtest = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n   
 broken_cleanup_skip = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n            class BrokenSkip(unittest.SkipTest):\n                def __str__(self):\n                    if not getattr(self, "format_failed", False):\n                        self.format_failed = True\n                        raise RuntimeError("skip formatting failed")\n                    return "cleanup unavailable"\n            def cleanup():\n                raise BrokenSkip()\n            self.addCleanup(cleanup)\n            self.doCleanups()\n')
 # SC38-EV-01: the body calls the checker, which returns, then a cleanup stalls past the timeout
 sampled_then_cleanup = inject(body_a, '        if hasattr(hc, "UPMS_VARIANT"):\n            hc.check_ptrace(self.h)\n            self.addCleanup(time.sleep, 600)\n')
+# SC39-EV-01: an exception raised and caught in the body, saved, and re-raised later by a
+# cleanup or by tearDown under the marked variant; its traceback keeps the old body frame
+saved_in_body = '        try:\n            raise OSError("deferred fixture fault")\n        except OSError as exc:\n            self._upms_saved = exc\n'
+deferred_cleanup = inject(body_a, saved_in_body + '            def deferred_cleanup(saved=exc):\n                if hasattr(hc, "UPMS_VARIANT"):\n                    raise saved\n            self.addCleanup(deferred_cleanup)\n')
+deferred_teardown = inject(body_a, saved_in_body).replace(teardown_a, teardown_a + '        if getattr(self, "_upms_saved", None) is not None and hasattr(hc, "UPMS_VARIANT"):\n            raise self._upms_saved\n', 1)
+assert deferred_teardown.count('raise self._upms_saved') == 1
 # SC34-EV-01: a fixture fault that arms a marker in an outer directory and fires once more
 # from it, scored against a checker whose only change is a comment
 stateful_fixture = inject(body_a, '        marker = os.path.join(os.environ["CODEX_HOME"], "classifier-transient")\n        if os.environ.get("UPMS_FAULT_ONCE"):\n            with open(marker, "w") as stream:\n                stream.write("armed")\n            fault = True\n        else:\n            fault = os.path.exists(marker)\n            if fault:\n                os.unlink(marker)\n        if fault:\n            raise OSError("simulated fixture unavailable")\n')
@@ -438,6 +456,8 @@ checks = [
     ('the same failing subtest inside the body', variant, ASSETS, body_subtest, None, 'caught'),
     ('a checker exception inside a test body', src.replace('def check_ptrace(h):\n', 'def check_ptrace(h):\n    raise RuntimeError("planted")\n', 1), ASSETS, None, None, 'caught'),
     ('a checker call that returns, then a cleanup that stalls (a timeout, never scored)', variant, ASSETS, sampled_then_cleanup, None, 'harness'),
+    ('an exception saved in the body and re-raised by a cleanup', variant, ASSETS, deferred_cleanup, None, 'harness'),
+    ('an exception saved in the body and re-raised by tearDown', variant, ASSETS, deferred_teardown, None, 'harness'),
 ]
 bad = 0
 for what, code, assets, tests, env, want in checks:
