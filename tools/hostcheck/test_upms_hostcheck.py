@@ -1495,7 +1495,89 @@ class TestAdminsAndBackups(FakeHost):
         self.assertEqual(self.lv(fs, "external-backups"), [hc.UNKNOWN])
 
 
-class TestRun(FakeHost):
+class SupervisorTimeGuard:
+    def setUp(self):
+        def blocked(signum, frame):
+            raise AssertionError("blocked: the report path waited past 10 s")
+
+        previous = signal.signal(signal.SIGALRM, blocked)
+
+        def restore():
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+        self.addCleanup(restore)
+        # The timer interrupts waits on this test's report thread; forked children
+        # do not inherit interval timers, so their signal fixtures are unaffected.
+        signal.setitimer(signal.ITIMER_REAL, 10)   # the whole suite takes under 10 s
+        super().setUp()
+
+
+class TestCollection(SupervisorTimeGuard, unittest.TestCase):
+    def test_reap_waits_nonblocking_on_report_thread(self):
+        # SC38-EV-01: reject a blocking option at the seam, without actually waiting.
+        pid, report_thread = 123456, threading.get_ident()
+        report_calls, collector_calls, collectors = [], [], []
+        real_thread = threading.Thread
+
+        def waitpid(child, options):
+            if threading.get_ident() == report_thread:
+                report_calls.append((child, options))
+                if not options & os.WNOHANG:
+                    raise AssertionError("blocking wait in report path: reap")
+            else:
+                collector_calls.append((child, options))
+            return 0, 0  # the child remains pending throughout the grace
+
+        def thread(*args, **kwargs):
+            t = real_thread(*args, **kwargs)
+            collectors.append(t)
+            return t
+
+        with mock.patch.object(hc.os, "kill") as kill, \
+             mock.patch.object(hc.os, "waitpid", side_effect=waitpid), \
+             mock.patch.object(hc.threading, "Thread", side_effect=thread), \
+             mock.patch.object(hc, "UNCOLLECTED", set()):
+            try:
+                start = time.monotonic()
+                state = hc.reap(pid)
+                elapsed = time.monotonic() - start
+            finally:
+                for t in collectors:
+                    t.join(timeout=0.5)
+            self.assertTrue(all(not t.is_alive() for t in collectors))
+            self.assertEqual(state, hc.PENDING)
+            self.assertFalse(hc.UNCOLLECTED)
+        kill.assert_called_once_with(pid, signal.SIGKILL)
+        self.assertGreater(len(report_calls), 1)
+        self.assertTrue(all(child == pid and options & os.WNOHANG for child, options in report_calls))
+        self.assertEqual(collector_calls, [(pid, 0)])  # blocking collection belongs off the report thread
+        self.assertLess(elapsed, hc.GRACE + 0.3)
+
+    def test_collect_uncollected_waits_nonblocking_on_report_thread(self):
+        pid, report_thread = 123456, threading.get_ident()
+        report_calls = []
+
+        def waitpid(child, options):
+            if threading.get_ident() == report_thread:
+                report_calls.append((child, options))
+                if not options & os.WNOHANG:
+                    raise AssertionError("blocking wait in report path: collect_uncollected")
+            return 0, 0
+
+        with mock.patch.object(hc.os, "kill"), \
+             mock.patch.object(hc.os, "waitpid", side_effect=waitpid), \
+             mock.patch.object(hc, "UNCOLLECTED", {pid}):
+            start = time.monotonic()
+            hc.collect_uncollected()
+            elapsed = time.monotonic() - start
+            self.assertEqual(hc.UNCOLLECTED, {pid})
+        self.assertEqual(len(report_calls), 1)
+        self.assertTrue(all(child == pid and options & os.WNOHANG for child, options in report_calls))
+        self.assertLess(elapsed, 0.5)
+
+
+class TestRun(SupervisorTimeGuard, FakeHost):
     def test_non_linux_every_check_unknown(self):
         fs = hc.run(hc.Host(self.root, home=self.home, system="Darwin", env={}))
         self.assertEqual(sorted(f["check"] for f in fs), sorted(hc.CHECKS))
@@ -1604,12 +1686,14 @@ class TestRun(FakeHost):
         patches.append(mock.patch.object(hc, "check_process", side_effect=proc) if proc else mock.patch.object(hc, "check_ptrace", side_effect=stop))
         for q in patches:
             q.start()
+        completed = False
         try:
             t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=0.5); elapsed = time.monotonic() - t0
+            completed = True
         finally:
             for q in patches:
                 q.stop()
-            if not keep:
+            if not keep or not completed:
                 real_kill(pids[0], signal.SIGKILL)
         return fs, elapsed, pids[0]
 
@@ -1696,10 +1780,12 @@ class TestRun(FakeHost):
             return pid
         def stop(*a, **k):
             real_kill(os.getpid(), signal.SIGSTOP)
-        with mock.patch.object(os, "fork", side_effect=fork), mock.patch.object(hc, "check_ptrace", side_effect=stop), \
-             mock.patch.object(hc.os, "kill", side_effect=lambda pid, sig: None if sig == signal.SIGKILL else real_kill(pid, sig)):
-            t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=0.5); elapsed = time.monotonic() - t0
-        real_kill(pids[0], signal.SIGKILL)  # clean up the stopped check process
+        try:
+            with mock.patch.object(os, "fork", side_effect=fork), mock.patch.object(hc, "check_ptrace", side_effect=stop), \
+                 mock.patch.object(hc.os, "kill", side_effect=lambda pid, sig: None if sig == signal.SIGKILL else real_kill(pid, sig)):
+                t0 = time.monotonic(); fs = hc.run(self.h, None, (), timeout=0.5); elapsed = time.monotonic() - t0
+        finally:
+            real_kill(pids[0], signal.SIGKILL)  # also clean up if the report guard fires
         self.assertLess(elapsed, 1.0)
         self.assertEqual(self.lv(fs, "memory-inspection"), [hc.UNKNOWN])
         self.assertIn("had not exited", [f for f in fs if f["check"] == hc.SUPERVISOR][0]["summary"])
@@ -1747,7 +1833,7 @@ class TestRun(FakeHost):
         self.assertEqual(set(f["check"] for f in fs), set(hc.CHECKS))
 
 
-class TestReadOnly(FakeHost):
+class TestReadOnly(SupervisorTimeGuard, FakeHost):
     def test_no_write_or_process(self):
         real_open = builtins.open
         def guarded_open(file, mode="r", *a, **k):
@@ -1778,7 +1864,7 @@ class TestMatrix(unittest.TestCase):
         self.assertTrue(names); self.assertEqual(names - defined, set())
 
 
-class TestEntryPoint(FakeHost):
+class TestEntryPoint(SupervisorTimeGuard, FakeHost):
     def test_entry_point_without_home_completes(self):
         self.swapfile_on()
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}
@@ -1832,7 +1918,7 @@ class TestEntryPoint(FakeHost):
             shutil.rmtree(d)
 
 
-class TestCommandLine(FakeHost):
+class TestCommandLine(SupervisorTimeGuard, FakeHost):
     def run_main(self, *args, encrypted_swap=False):
         self.swapfile_on(crypt=encrypted_swap)
         self.put("/proc/sys/kernel/yama/ptrace_scope", "1\n")
