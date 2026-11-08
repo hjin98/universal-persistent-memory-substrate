@@ -24,6 +24,11 @@ EVALUATION = [
     ("I said that the release is late but la fecha de entrega es mañana por la tarde",
      [("en", "Latn"), ("und", "Latn")]),
     ("The commit survives a crash because the log is written first", [("en", "Latn")]),
+    ("Hello friend, bonjour monsieur", [("en", "Latn"), ("fr", "Latn")]),
+    ("Yes, the release is ready for the owner to review", [("en", "Latn")]),
+    # Not split: one side is not confident on its own (recorded limit of the rule).
+    ("Thanks, merci", [("en", "Latn")]),
+    ("Привет друг, привіт друже як справи", [("und", "Cyrl")]),
     ("purge", [("und", "Latn")]),
     ("1234 !?", [("und", "Zyyy")]),
 ]

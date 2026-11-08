@@ -13,12 +13,18 @@ the text. Detection never decides a typed value (core §5.9).
 * Han runs next to kana (with only common characters between) form one
   Japanese-candidate cluster, detected as a whole, so kanji in Japanese text
   are not tagged Chinese.
-* Latin runs are split into sentences (at ``.``, ``!`` or ``?`` followed by
-  white space). Inside a sentence, lingua's multi-language detection proposes
-  language-run boundaries; each is snapped to clause punctuation (``,``, ``;``,
-  ``:``) within 25 characters, or else to the nearest word boundary, and every
-  resulting piece is detected again under the confidence rule below
-  (F-I3-03). Neighbouring pieces and sentences with the same tag are merged.
+* Runs of every alphabetic script (Latin, Cyrillic, Greek and the rest) are
+  split into sentences (at ``.``, ``!`` or ``?`` followed by white space).
+  Inside every sentence of two or more words, lingua's multi-language
+  detection proposes run boundaries, each snapped to clause punctuation
+  (``,``, ``;``, ``:``) within 25 characters or else to a word boundary, and
+  kept when each side has at least three words, the two sides' top candidate
+  languages differ and at least one side is confident; a clause boundary is also kept when the two sides' top
+  candidates differ and both are confident. Every piece is then
+  detected under the confidence rule below, and neighbouring pieces of one
+  script and language are merged (F-I3-03, F-I4-07). A switch that neither
+  rule finds (for example where one side is too short to be confident) stays
+  inside one span, which is then tagged by the whole span's detection.
 
 **Chinese script** (for D4 §9.1's routing of ``zh-Hans``): a Chinese run is
 ``Hans`` if it contains characters encodable in GB 2312 but not Big5 and none
@@ -129,14 +135,28 @@ def _detectors():
             LanguageDetectorBuilder.from_languages(Language.ENGLISH, Language.CHINESE).build())
 
 
+def candidate(text: str) -> tuple[str | None, float | None]:
+    """The detector's top candidate language and its confidence under the rule, before the
+    threshold is applied; ``(None, None)`` for text with no letters."""
+    tag_, conf = _detect(text)
+    return tag_, conf
+
+
 def detect(text: str) -> tuple[str, float | None]:
     """BCP 47 primary tag and confidence for one segment, by the rule in the module docstring."""
-    if not any(_script(c) != "Zyyy" for c in text):
+    code, conf = _detect(text)
+    if code is None:
         return "und", None
+    return (code if conf >= THRESHOLD else "und"), conf
+
+
+def _detect(text: str) -> tuple[str | None, float | None]:
+    if not any(_script(c) != "Zyyy" for c in text):
+        return None, None
     all_langs, pilot = _detectors()
     values = all_langs.compute_language_confidence_values(text)
     if not values:
-        return "und", None
+        return None, None
     top = values[0]
     code = top.language.iso_code_639_1.name.lower()
     if code in PILOT:
@@ -145,19 +165,28 @@ def detect(text: str) -> tuple[str, float | None]:
     else:
         conf = top.value
     conf = round(conf, 6)                       # see "Determinism" in the module docstring
-    return (code if conf >= THRESHOLD else "und"), conf
+    return code, conf
 
 
 _CLAUSE_END = re.compile(r"[,;:]\s+")
 SNAP_WINDOW = 25
+MIN_PROPOSED_WORDS = 3          # a lingua-proposed cut needs this many words on each side
 
 
 def _language_runs(text: str, start: int, end: int) -> list[tuple[int, int]]:
-    """Language runs inside one Latin sentence: lingua's proposed boundaries, snapped to clause
-    punctuation or word boundaries (F-I3-03)."""
+    """Language runs inside one sentence of an alphabetic script (F-I3-03, F-I4-07).
+
+    Every sentence of two or more words is examined. lingua's proposed run
+    boundaries, snapped to clause punctuation within 25 characters or else to a
+    word boundary, are kept when each side has at least three words, the two
+    sides' top candidates differ and at least one side is confident; every clause boundary (``,``, ``;``, ``:``) is
+    kept when the two sides' top candidates differ and both are confident. A
+    single-language sentence is thus not cut at its commas or at a spurious
+    proposal.
+    """
     sentence = text[start:end]
-    if len(sentence.split()) < 6:
-        return [(start, end)]
+    if len(sentence.split()) < 2:
+        return [(start, end)]                    # one word holds one language
     all_langs, _ = _detectors()
     proposed = [r.start_index for r in all_langs.detect_multiple_languages_of(sentence)][1:]
     clauses = [m.end() for m in _CLAUSE_END.finditer(sentence)]
@@ -171,10 +200,27 @@ def _language_runs(text: str, start: int, end: int) -> list[tuple[int, int]]:
             if not spaces:
                 continue
             cut = min(spaces, key=lambda c: (abs(c - b), c))
-        if 0 < cut < len(sentence):
+        if 0 < cut < len(sentence) and min(len(sentence[:cut].split()), len(sentence[cut:].split())) >= MIN_PROPOSED_WORDS \
+                and _distinct(sentence[:cut], sentence[cut:], one_confident=True):
             cuts.add(cut)
+    for c in clauses:
+        if c in cuts or not 0 < c < len(sentence):
+            continue
+        if _distinct(sentence[:c], sentence[c:], one_confident=False):
+            cuts.add(c)
     bounds = [0, *sorted(cuts), len(sentence)]
     return [(start + a, start + b) for a, b in zip(bounds, bounds[1:]) if b > a]
+
+
+def _distinct(left: str, right: str, *, one_confident: bool) -> bool:
+    """Whether a boundary separates two languages: the two sides' top candidates differ, and
+    at least one side (lingua's proposals) or both sides (clause boundaries) are confident."""
+    lc, lconf = candidate(left)
+    rc, rconf = candidate(right)
+    if lc is None or rc is None or lc == rc:
+        return False
+    confident = [x is not None and x >= THRESHOLD for x in (lconf, rconf)]
+    return any(confident) if one_confident else all(confident)
 
 
 def _segments(text: str) -> list[tuple[int, int, list[tuple[int, int, str]]]]:
@@ -196,7 +242,7 @@ def _segments(text: str) -> list[tuple[int, int, list[tuple[int, int, str]]]]:
                 segs.extend((r[0], r[1], [r]) for r in cluster)
             i = j + 1
             continue
-        if script == "Latn":
+        if script not in ("Zyyy", "Zzzz"):           # every alphabetic script (F-I4-07)
             pos = start
             sentences = []
             for m in _SENTENCE_END.finditer(text, start, end):
@@ -206,7 +252,7 @@ def _segments(text: str) -> list[tuple[int, int, list[tuple[int, int, str]]]]:
                 sentences.append((pos, end))
             for a, b in sentences:
                 for x, y in _language_runs(text, a, b):
-                    segs.append((x, y, [(x, y, "Latn")]))
+                    segs.append((x, y, [(x, y, script)]))
         else:
             segs.append((start, end, [runs[i]]))
         i += 1
@@ -222,8 +268,9 @@ def tag(text: str) -> list[TaggedSpan]:
             if script == "Hani" and lang == "zh":
                 script = chinese_script(text[rs:re_])
             last = pieces[-1] if pieces else None
-            if last and last[1] == rs and last[2] == lang and last[3] == script == "Latn":
-                # neighbouring Latin pieces in one language form one language run
+            if last and last[1] == rs and last[2] == lang and last[3] == script \
+                    and script not in ("Hani", "Hans", "Hant", "Hira", "Kana"):
+                # neighbouring pieces of one alphabetic script in one language form one run
                 merged_conf = None if last[4] is None or conf is None else min(last[4], conf)
                 pieces[-1] = (last[0], re_, lang, script, merged_conf)
             else:
