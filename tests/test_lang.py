@@ -1,14 +1,31 @@
-"""Language tags (D4 §8.3; reading I-12)."""
+"""Language tags (D4 §8.3; reading I-12; F-I2-11)."""
 from __future__ import annotations
 
 import unittest
 
 from upms import lang
 
+# A fixed evaluation set for the tagging rule: (text, expected [(language, script)] per span).
+# Positive, other-language, ambiguous and mixed cases; the outcomes are what this rule must keep.
+EVALUATION = [
+    ("The recovery log is written before the canonical store, so a commit survives.", [("en", "Latn")]),
+    ("We decided to keep deletion of other sessions' records behind direct entry.", [("en", "Latn")]),
+    ("恢复日志先于规范存储写入，因此已确认的提交在崩溃后仍然保留。", [("zh", "Hans")]),
+    ("我们决定让其他会话记录的删除必须由所有者直接输入。", [("zh", "Hans")]),
+    ("恢復日誌先於規範存儲寫入，因此已確認的提交在崩潰後仍然保留。", [("zh", "Hant")]),
+    ("Le journal de récupération est écrit avant le magasin canonique.", [("fr", "Latn")]),
+    ("Das Wiederherstellungsprotokoll wird vor dem Speicher geschrieben.", [("de", "Latn")]),
+    ("The recovery log is durable. Le journal de récupération est durable et fiable.",
+     [("en", "Latn"), ("fr", "Latn")]),
+    ("purge", [("und", "Latn")]),
+    ("1234 !?", [("und", "Zyyy")]),
+]
+
 
 class Tags(unittest.TestCase):
     def test_spans_cover_text_disjointly(self):
-        for text in ["", "abc", "恢复日志。Recovery log 先写。", "  42 ", "café 日本語 текст"]:
+        for text in ["", "abc", "恢复日志。Recovery log 先写。", "  42 ", "café 日本語 текст",
+                     "One. Two! Three? 四。", "かな漢字カナ"] + [t for t, _ in EVALUATION]:
             spans = lang.tag(text)
             data = text.encode("utf-8")
             pos = 0
@@ -19,27 +36,39 @@ class Tags(unittest.TestCase):
                 pos = s.byte_end
             self.assertEqual(pos, len(data))
 
-    def test_pilot_languages(self):
-        en = lang.tag("The recovery log is written before the canonical store, so a commit survives.")
-        self.assertEqual([(s.language, s.script) for s in en], [("en", "Latn")])
-        self.assertGreaterEqual(en[0].confidence, lang.THRESHOLD)
-        zh = lang.tag("恢复日志先于规范存储写入，因此已确认的提交在崩溃后仍然保留。")
-        self.assertEqual([(s.language, s.script) for s in zh], [("zh", "Hani")])
+    def test_evaluation_set(self):
+        for text, expected in EVALUATION:
+            with self.subTest(text=text[:30]):
+                got = [(s.language, s.script) for s in lang.tag(text)]
+                self.assertEqual(got, expected)
 
-    def test_other_language_is_not_called_english(self):
-        fr = lang.tag("Le journal de récupération est écrit avant le magasin canonique.")
-        self.assertEqual(fr[0].language, "fr")
+    def test_tagged_pilot_languages_are_confident(self):
+        for text, expected in EVALUATION:
+            for s, (lang_, _) in zip(lang.tag(text), expected):
+                if lang_ != "und":
+                    self.assertGreaterEqual(s.confidence, lang.THRESHOLD)
 
-    def test_low_confidence_is_und(self):
-        self.assertEqual(lang.tag("purge")[0].language, "und")
-        self.assertEqual([(s.language, s.confidence) for s in lang.tag("1234 !?")], [("und", None)])
+    def test_language_run_boundary_inside_one_script(self):
+        text = "The recovery log is durable. Le journal de récupération est durable et fiable."
+        spans = lang.tag(text)
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(text.encode()[spans[1].byte_start:].decode().split()[0], "Le")
+
+    def test_kanji_in_japanese_text_is_not_chinese(self):
+        spans = lang.tag("復元ログは正準ストアより先に書き込まれます。")
+        self.assertEqual({s.language for s in spans}, {"ja"})
+        self.assertIn("Hani", {s.script for s in spans})
+
+    def test_chinese_script(self):
+        self.assertEqual(lang.chinese_script("我们"), "Hans")
+        self.assertEqual(lang.chinese_script("我們"), "Hant")
+        self.assertEqual(lang.chinese_script("中文"), "Hani")          # no distinguishing character
+        self.assertEqual(lang.chinese_script("们們"), "Hani")          # both
 
     def test_mixed_text_split_at_script(self):
         spans = lang.tag("Codex 会话恢复以后，session_id 应该保持不变。")
-        self.assertEqual([s.script for s in spans], ["Latn", "Hani", "Latn", "Hani"])
-        self.assertTrue(all(s.language in ("zh", "en", "und") for s in spans))
-        self.assertEqual(spans[1].language, "zh")
+        self.assertEqual([s.script for s in spans], ["Latn", "Hans", "Latn", "Hans"])
 
     def test_deterministic(self):
-        text = "Mixed 中文 and English text, 第二句。"
+        text = "Mixed 中文 and English text, 第二句。 Encore une phrase."
         self.assertEqual(lang.tag(text), lang.tag(text))

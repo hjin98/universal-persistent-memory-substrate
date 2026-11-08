@@ -1,28 +1,46 @@
 """Language tags for captured text (D4 0.36 §8.3; detector an initial default, §22).
 
-Text is split into spans at script boundaries (Han, Latin, other scripts);
-characters common to scripts (digits, punctuation, spaces) join the run they
-follow. Each span gets a BCP 47 tag and a script from a deterministic local
-detector (lingua), with its confidence; below 0.8 the tag is ``und`` (core
-§14.2). Spans are UTF-8 byte ranges that are disjoint and cover the text.
+Text is split into spans at **script** boundaries and at **language-run**
+boundaries, then each span gets a BCP 47 language, an ISO 15924 script and a
+confidence from a deterministic local detector (lingua); below 0.8 the tag is
+``und`` (core §14.2). Spans are UTF-8 byte ranges that are disjoint and cover
+the text. Detection never decides a typed value (core §5.9).
 
-**The confidence rule** (reading I-12 in README.md). lingua's confidence is
-relative to the languages it compares. Over all of its languages, a plain
-English sentence scores about 0.6, so the 0.8 threshold would tag most English
-``und``; over the pilot languages alone, French text is called English with
-high confidence. So: the all-language detector picks the candidate; a pilot
-candidate (English, Chinese) takes its confidence from the pilot-only
-detector; any other candidate keeps its all-language confidence. Detection
-never decides a typed value (core §5.9).
+**Segmentation** (reading I-12):
 
-Not done here: splitting runs of one script by language (a Latin run mixing
-English and French gets one tag, ``und`` when neither is confident), and
-telling Traditional from Simplified Chinese (both are tagged ``zh`` with script
-``Hani``).
+* Script runs: Han, Latin, Hiragana, Katakana and other scripts; characters
+  common to scripts (digits, punctuation, spaces) join the run they follow.
+* Han runs next to kana (with only common characters between) form one
+  Japanese-candidate cluster, detected as a whole, so kanji in Japanese text
+  are not tagged Chinese.
+* Latin runs are split into sentences (at ``.``, ``!`` or ``?`` followed by
+  white space); each sentence is detected, and neighbouring sentences with the
+  same tag are merged. A language change inside one sentence is not split; such
+  a sentence is ``und`` unless one language is confident.
+
+**Chinese script** (for D4 §9.1's routing of ``zh-Hans``): a Chinese run is
+``Hans`` if it contains characters encodable in GB 2312 but not Big5 and none
+of the reverse, ``Hant`` in the reverse case, and ``Hani`` (ambiguous) when it
+has neither or both. Only ``Hans`` routes to the Chinese dictionary analyzer;
+``Hant`` and ``Hani`` fall back to n-grams and are reported as degraded.
+
+**Confidence**: lingua's confidence is relative to the languages compared.
+The all-language detector picks the candidate; a pilot candidate (English,
+Chinese) takes its confidence from a detector over the pilot languages only;
+any other candidate keeps its all-language confidence. The fixed evaluation
+set in ``tests/test_lang.py`` records the outcomes this rule gives.
+
+**Determinism**: lingua's confidence values vary between calls on the same
+text in about the 16th significant digit (observed 8 November 2026, lingua
+2.2.0, all languages; probably parallel summation). Confidences are therefore
+quantized to 6 decimals before they are stored or compared with the
+threshold. Residual: a value within about 1e-16 of a quantization boundary can
+still round either way (about one span in 10^9).
 """
 from __future__ import annotations
 
 import importlib.metadata
+import re
 import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
@@ -36,14 +54,16 @@ DETECTOR = "lingua-language-detector " + importlib.metadata.version("lingua-lang
 class TaggedSpan:
     byte_start: int
     byte_end: int
-    language: str          # BCP 47 primary tag, or "und"
-    script: str            # ISO 15924: "Latn", "Hani", a few others, "Zzzz", or "Zyyy" (common only)
+    language: str          # BCP 47 primary language subtag, or "und"
+    script: str            # ISO 15924, e.g. "Latn", "Hans", "Hant", "Hani", "Hira", "Zyyy"
     confidence: float | None
 
 
 _NAMED_SCRIPTS = {"CYRILLIC": "Cyrl", "GREEK": "Grek", "ARABIC": "Arab", "HEBREW": "Hebr",
                   "HIRAGANA": "Hira", "KATAKANA": "Kana", "HANGUL": "Hang", "DEVANAGARI": "Deva",
                   "THAI": "Thai", "ARMENIAN": "Armn", "GEORGIAN": "Geor"}
+_CJK = {"Hani", "Hira", "Kana"}
+_SENTENCE_END = re.compile(r"[.!?]\s+")
 
 
 def _script(ch: str) -> str:
@@ -75,6 +95,31 @@ def script_runs(text: str) -> list[tuple[int, int, str]]:
     return [tuple(r) for r in runs]
 
 
+def chinese_script(text: str) -> str:
+    """Hans, Hant or Hani (ambiguous), by GB 2312 / Big5 encodability of the Han characters."""
+    simplified = traditional = 0
+    for ch in text:
+        if _script(ch) != "Hani":
+            continue
+        gb = _encodes(ch, "gb2312")
+        big5 = _encodes(ch, "big5")
+        simplified += gb and not big5
+        traditional += big5 and not gb
+    if simplified and not traditional:
+        return "Hans"
+    if traditional and not simplified:
+        return "Hant"
+    return "Hani"
+
+
+def _encodes(ch: str, codec: str) -> bool:
+    try:
+        ch.encode(codec)
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 @lru_cache(maxsize=1)
 def _detectors():
     from lingua import Language, LanguageDetectorBuilder
@@ -83,7 +128,7 @@ def _detectors():
 
 
 def detect(text: str) -> tuple[str, float | None]:
-    """BCP 47 primary tag and confidence for one run, by the rule in the module docstring."""
+    """BCP 47 primary tag and confidence for one segment, by the rule in the module docstring."""
     if not any(_script(c) != "Zyyy" for c in text):
         return "und", None
     all_langs, pilot = _detectors()
@@ -97,16 +142,60 @@ def detect(text: str) -> tuple[str, float | None]:
                      if v.language == top.language), 0.0)
     else:
         conf = top.value
+    conf = round(conf, 6)                       # see "Determinism" in the module docstring
     return (code if conf >= THRESHOLD else "und"), conf
+
+
+def _segments(text: str) -> list[tuple[int, int, list[tuple[int, int, str]]]]:
+    """Detection segments ``(start, end, script runs inside)``: CJK clusters with kana, Latin
+    sentences, and every other script run on its own."""
+    runs = script_runs(text)
+    segs: list[tuple[int, int, list]] = []
+    i = 0
+    while i < len(runs):
+        start, end, script = runs[i]
+        if script in _CJK:
+            j = i
+            while j + 1 < len(runs) and runs[j + 1][2] in _CJK:
+                j += 1
+            cluster = runs[i:j + 1]
+            if any(r[2] in ("Hira", "Kana") for r in cluster):
+                segs.append((cluster[0][0], cluster[-1][1], cluster))      # one Japanese candidate
+            else:
+                segs.extend((r[0], r[1], [r]) for r in cluster)
+            i = j + 1
+            continue
+        if script == "Latn":
+            pos = start
+            for m in _SENTENCE_END.finditer(text, start, end):
+                segs.append((pos, m.end(), [(pos, m.end(), "Latn")]))
+                pos = m.end()
+            if pos < end:
+                segs.append((pos, end, [(pos, end, "Latn")]))
+        else:
+            segs.append((start, end, [runs[i]]))
+        i += 1
+    return segs
 
 
 def tag(text: str) -> list[TaggedSpan]:
     """Disjoint spans covering ``text`` (UTF-8 byte offsets), each with its tag."""
+    pieces: list[tuple[int, int, str, str, float | None]] = []   # char start, end, lang, script, conf
+    for start, end, runs in _segments(text):
+        lang, conf = detect(text[start:end])
+        for rs, re_, script in runs:
+            if script == "Hani" and lang == "zh":
+                script = chinese_script(text[rs:re_])
+            last = pieces[-1] if pieces else None
+            if last and last[1] == rs and last[2] == lang and last[3] == script == "Latn":
+                # neighbouring Latin sentences in one language form one language run
+                merged_conf = None if last[4] is None or conf is None else min(last[4], conf)
+                pieces[-1] = (last[0], re_, lang, script, merged_conf)
+            else:
+                pieces.append((rs, re_, lang, script, conf))
     out, byte = [], 0
-    for start, end, script in script_runs(text):
-        run = text[start:end]
-        n = len(run.encode("utf-8"))
-        lang, conf = detect(run)
+    for cs, ce, lang, script, conf in pieces:
+        n = len(text[cs:ce].encode("utf-8"))
         out.append(TaggedSpan(byte, byte + n, lang, script, conf))
         byte += n
     return out
