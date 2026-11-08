@@ -266,6 +266,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Fourth_Review_Repairs.md` | Review request (OpenAI Astra) | Repairs of F-I4-01 to F-I4-10 and the implementation as repaired (increments 1 to 4) |
 | `UPMS_Slice_1a_Core_Fourth_Review_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for increments 1 to 4 as repaired: blocking F-I5-01 to F-I5-07 (pending identity on refusal paths and admission race, durability after restart, store-directory durability, unlisted scripts, foreign-tenant exposure, processor eligibility, M class on processing output); F-I4-03, 05, 06, 08, 09, 10 closed; mutant record verified statically |
 | `UPMS_Review_Request_Slice_1a_Core_Fifth_Review_Repairs.md` | Review request (OpenAI Astra) | Repairs of F-I5-01 to F-I5-07 and the implementation as repaired (increments 1 to 4) |
+| `UPMS_Slice_1a_Core_Fifth_Review_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for increments 1 to 4 as repaired: blocking F-I6-01 to F-I6-05 (name-prefix scripts, recursive store ancestors, log directory durability, containment outside log-first operations, stale processor eligibility) |
 | `UPMS_Owner_Questions_6_2026-11-08.md` | Owner questions | Ratify D4 0.38 with evidence 1.40 (D-150; Astra PASS); name the second machine for Gate 0 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
