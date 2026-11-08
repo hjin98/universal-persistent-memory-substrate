@@ -1,18 +1,29 @@
-"""Hand mutants for the review repairs: each undoes one repair; the suite must then fail.
+"""Hand mutants for the review repairs: each undoes one repair; its named test must then fail.
 
 Usage (repository root):
     UPMS_PG_BIN=<env>/bin [UPMS_PG_TCP=1] <env>/bin/python -I tests/review_mutants.py OUT.md
 
-For each mutant the source tree is copied, one exact passage is replaced (the
-anchor must occur exactly once), and the whole suite runs against the copy. A
-mutant is **killed** when the suite fails, **survived** when it passes. The
-record lists every definition and outcome. Equivalent mutants are listed with
-the reason they cannot be killed.
+For each mutant the source tree is copied, one or more exact passages are
+replaced (each anchor must occur exactly once), and the whole suite runs
+against the copy. Outcomes:
+
+* **killed** — the suite fails and at least one of the mutant's *intended*
+  tests (the test that discriminates the repair) is among the failures;
+* **incidental** — the suite fails, but none of the intended tests does, so the
+  failure does not show that the intended test discriminates the repair;
+* **survived** — the suite passes;
+* **invalid** — an anchor is not found exactly once.
+
+The record binds the source tree's SHA-256, the environment, the control run's
+test count and, for each mutant, its edits' digest and every failing test.
 """
 from __future__ import annotations
 
 import datetime
+import hashlib
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -20,102 +31,190 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# (label, finding, file under src/, anchor, replacement)
+# (label, finding, file under src/, [(anchor, replacement), ...], [intended test method names])
 MUTANTS = [
-    ("i3_01_validate_first", "F-I3-01", "upms/logged.py",
-     "            pending = self._pending_for(binding)\n            row = self.committer.stored(conn, binding)\n            try:\n                state = handler.validate(args)\n            except UpmsError as e:\n                return self._refuse_unlogged(binding, operation, e, scope=None)",
-     "            try:\n                state = handler.validate(args)\n            except UpmsError as e:\n                return self._refuse_unlogged(binding, operation, e, scope=None)\n            pending = self._pending_for(binding)\n            row = self.committer.stored(conn, binding)"),
     ("i3_02_existing_not_synced", "F-I3-02", "upms/objectstore.py",
-     "            os.fsync(fd)\n        finally:\n            os.close(fd)\n        os.fsync(shard)\n",
-     "        finally:\n            os.close(fd)\n"),
+     [("            os.fsync(fd)\n        finally:\n            os.close(fd)\n        os.fsync(shard)\n",
+       "        finally:\n            os.close(fd)\n")],
+     ["test_retry_after_fsync_failure_synchronizes_the_object"]),
     ("i3_02_write_in_place", "F-I3-02", "upms/objectstore.py",
-     "            tmp = f\".tmp.{staged.unit}.{staged.run_id}\"",
-     "            tmp = staged.unit"),
+     [("            fd = os.open(tmp, os.O_WRONLY", "            fd = os.open(staged.unit, os.O_WRONLY"),
+      ("                    os.link(tmp, staged.unit, src_dir_fd=shard, dst_dir_fd=shard, follow_symlinks=False)",
+       "                    pass")],
+     ["test_interrupted_write_does_not_poison_the_name"]),
     ("i3_03_no_runs_in_sentence", "F-I3-03", "upms/lang.py",
-     "    if len(sentence.split()) < 6:", "    if True:"),
+     [("    if len(sentence.split()) < 2:", "    if True:")],
+     ["test_language_run_inside_one_sentence", "test_evaluation_set"]),
     ("i3_04_no_publication_check", "F-I3-04", "upms/capture.py",
-     "        if result.outcome == \"committed\":\n            ensure_published(committer, store, result.result[\"revision_id\"])",
-     "        if result.outcome == \"committed\" and not result.replayed and not result.result.get(\"existing\"):\n            ensure_published(committer, store, result.result[\"revision_id\"])"),
-    ("i3_05_plaintext_ref", "F-I3-05", "upms/capture.py",
-     "    payload_ref = f\"{rev}:{staged.digest}:{run_id}\"",
-     "    payload_ref = f\"{rev}:{staged.digest}:{run_id}:{hashlib.sha256(text).hexdigest()}\""),
+     [("        if result.outcome == \"committed\" and \"revision_id\" in result.result:\n            ensure_published(",
+       "        if result.outcome == \"committed\" and \"revision_id\" in result.result and not result.replayed:\n            ensure_published(")],
+     ["test_f04_replay_completes_an_unpublished_payload"]),
+    ("i3_05_unkeyed_content_digest", "F-I3-05", "upms/capture.py",
+     [("    equality = content_hmac(committer, source_namespace, source_message_id, text) \\",
+       "    equality = hashlib.sha256(text).digest() \\")],
+     ["test_f05_no_plaintext_digest_is_stored"]),
     ("i3_06_owner_only_capture", "F-I3-06", "upms/capture.py",
-     "        raise UpmsError(\"not_found_or_unauthorized\")\n    authz.require_scope(conn, caller, scope, \"w\")",
-     "        raise UpmsError(\"not_found_or_unauthorized\")"),
+     [("        raise UpmsError(\"not_found_or_unauthorized\")\n    authz.require_scope(conn, caller, scope, \"w\")",
+       "        raise UpmsError(\"not_found_or_unauthorized\")")],
+     ["test_f06_revoked_write_refuses_direct_entry"]),
     ("i3_06_owner_only_permissions", "F-I3-06", "upms/logged.py",
-     "        authz.require_scope(conn, authz.Caller(principal), state[\"scope_id\"], \"m\")", "        pass"),
+     [("        authz.require_scope(conn, authz.Caller(principal), state[\"scope_id\"], \"m\")", "        pass")],
+     ["test_i3_06_revoked_manage_refuses_a_permission_revision"]),
     ("i3_07_existence_only", "F-I3-07", "upms/capture.py",
-     "                if \"r\" not in authz.rights_on(txn.conn, caller, str(d.get(\"referent_ref\"))):",
-     "                if txn.conn.execute(\"SELECT 1 FROM canonical.record WHERE revision_id = %s\", (str(d.get(\"referent_ref\")),)).fetchone() is None:"),
+     [("                if \"r\" not in authz.rights_on(txn.conn, caller, str(d.get(\"referent_ref\"))):",
+       "                if txn.conn.execute(\"SELECT 1 FROM canonical.record WHERE revision_id = %s\", (str(d.get(\"referent_ref\")),)).fetchone() is None:")],
+     ["test_f07_unreadable_referents_are_refused"]),
     ("i3_08_unknown_state_allows", "F-I3-08", "upms/authz.py",
-     "    if rights is None:\n        return set()                                  # unknown state denies, before entitlements",
-     "    if rights is None:\n        rights = set()"),
+     [("    if rights is None:\n        return set()                                  # unknown state denies, before entitlements",
+       "    if rights is None:\n        rights = set()")],
+     ["test_unknown_permission_state_denies_before_entitlement"]),
     ("i3_08_services_are_other", "F-I3-08", "upms/authz.py",
-     "    if kind != \"human\" or principal_tenant != tenant:", "    if principal_tenant != tenant:"),
+     [("    if kind != \"human\" or principal_tenant != tenant:", "    if principal_tenant != tenant:")],
+     ["test_other_means_tenant_humans_not_services"]),
     ("i3_09_target_scope_only", "F-I3-09", "upms/committer.py",
-     "            if row is not None:\n                return target_scope\n", "            return target_scope\n"),
+     [("            if row is not None:\n                return target_scope\n", "            return target_scope\n")],
+     ["test_f09_refusal_for_an_absent_scope_is_stored"]),
     ("i3_10_quota_first", "F-I3-10", "upms/capture.py",
-     "            if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:",
-     "            _quota(c, scope, len(text))\n            if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:"),
-    ("i3_11_fallback_group", "F-I3-11", "upms/sessions.py",
-     "            if p is None:\n                raise UpmsError(\"not_found_or_unauthorized\")     # F-I3-11: fail closed\n            parent = p[0]",
-     "            parent = p[0] if p else None"),
-    ("i3_12_any_tenant", "F-I3-12", "upms/sessions.py",
-     "\"SELECT (SELECT principal_kind FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s),\"",
-     "\"SELECT (SELECT principal_kind FROM canonical.principal WHERE principal_id = %s OR tenant_id = %s),\""),
+     [("            if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:",
+       "            _quota(c, scope, len(text))\n            if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:")],
+     ["test_f10_duplicate_delivery_at_full_quota"]),
+    ("i3_11_old_fallback_group", "F-I3-11", "upms/sessions.py",
+     [("            if p is None:\n                raise UpmsError(\"not_found_or_unauthorized\")     # F-I3-11: fail closed\n            parent = p[0]",
+       "            parent = p[0] if p else None"),
+      ("        else:\n            group = \"session:\" + sid",
+       "        elif forked_from_key is not None:\n            group = conservative_group(owner)\n        else:\n            group = \"session:\" + sid")],
+     ["test_per_session_resume_and_fork"]),
+    ("i3_12_owner_any_tenant", "F-I3-12", "upms/sessions.py",
+     [("\"SELECT (SELECT principal_kind FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s),\"",
+       "\"SELECT (SELECT principal_kind FROM canonical.principal WHERE principal_id = %s AND (tenant_id = %s OR true)),\"")],
+     ["test_other_tenants_owner_is_refused"]),
     ("i3_13_tag_before_manifest", "F-I3-13", "upms/capture.py",
-     "    committer.internal(record_attempt)\n    spans = spans_for(text, runs)",
-     "    spans = spans_for(text, runs)\n    committer.internal(record_attempt)"),
+     [("    committer.internal(record_attempt)\n    spans = spans_for(text, runs)",
+       "    spans = spans_for(text, runs)\n    committer.internal(record_attempt)")],
+     ["test_f13_manifest_commits_before_the_processor_runs"]),
+    ("i4_01_no_reservation", "F-I4-01", "upms/committer.py",
+     [("                if prior is None and log_position is None and self.pending_request is not None \\",
+       "                if False and prior is None and log_position is None and self.pending_request is not None \\")],
+     ["test_i4_01_other_operation_cannot_take_a_pending_identity"]),
+    ("i4_02_no_reload", "F-I4-02", "upms/recovery_log.py",
+     [("            if len(authenticated_prefix(self.key, self.local.frames())) != self._head:\n                self._reload()",
+       "            if False:\n                self._reload()"),
+      ("                try:\n                    self._reload()\n                except OSError:\n                    pass",
+       "                pass")],
+     ["test_i4_02_uncertain_local_append_then_retry"]),
+    ("i4_03_refusal_skips_publication", "F-I4-03", "upms/capture.py",
+     [("        return finish(commit(refuse))", "        return commit(refuse)")],
+     ["test_i4_03_full_quota_replay_still_publishes"]),
+    ("i4_04_readable_is_enough", "F-I4-04", "upms/capture.py",
+     [("        store.make_durable(unit, digest)                  # readable is not enough (F-I4-04)",
+       "        store.get(unit, digest)")],
+     ["test_i4_04_retry_establishes_durability_not_just_readability"]),
+    ("i4_05_any_principals_session", "F-I4-05", "upms/authz.py",
+     [("\" WHERE s.session_id = %s AND s.principal_id = %s AND s.tenant_id = c.tenant_id\",",
+       "\" WHERE s.session_id = %s AND (s.principal_id = %s OR true) AND (s.tenant_id = c.tenant_id OR true)\",")],
+     ["test_another_principals_session_grants_nothing"]),
+    ("i4_06_epochs_any_tenant", "F-I4-06", "upms/release.py",
+     [("\" WHERE tenant_id = %s AND scope_id = ANY(%s)\", (tenant, scopes)",
+       "\" WHERE (tenant_id = %s OR true) AND scope_id = ANY(%s)\", (tenant, scopes)")],
+     ["test_rights_cannot_name_another_tenants_scope"]),
+    ("i4_07_no_clause_rule", "F-I4-07", "upms/lang.py",
+     [("        if _distinct(sentence[:c], sentence[c:], one_confident=False):\n            cuts.add(c)",
+       "        pass")],
+     ["test_evaluation_set"]),
+    ("i4_08_receipt_unhandled", "F-I4-08", "upms/capture.py",
+     [("        if result.outcome == \"committed\" and \"revision_id\" in result.result:",
+       "        if result.outcome == \"committed\":")],
+     ["test_i4_08_replay_with_deleted_result_content_returns_the_receipt"]),
 ]
 
 EQUIVALENT = [
+    ("i3_01_validate_first", "F-I3-01", "Validating before looking up the pending entry: since F-I4-01 the committer "
+     "itself refuses a request reference held by a pending log entry, so the refusal path conflicts either way; "
+     "`i4_01_no_reservation` shows the reservation is what the test discriminates. The reordering is kept as "
+     "defence in depth."),
     ("i2_06_copy_entry", "F-I2-06", "Copying the permission entry instead of rebuilding it: `validate` has already "
      "required exactly the keys `who` and `rights`, so the copy and the rebuild are equal."),
 ]
 
+_FAIL = re.compile(r"^(FAIL|ERROR): (\w+) \(([\w.]+)\)", re.M)
+_RAN = re.compile(r"^Ran (\d+) tests?", re.M)
 
-def run_suite(src: str) -> tuple[bool, str]:
+
+def tree_digest(src: str) -> str:
+    """SHA-256 over the code files (``.py``, ``.sql``) of the tree, by relative path."""
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in sorted(os.walk(src)):
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+        for name in sorted(n for n in filenames if n.endswith((".py", ".sql"))):
+            path = os.path.join(dirpath, name)
+            h.update(os.path.relpath(path, src).encode() + b"\0" + open(path, "rb").read() + b"\0")
+    return h.hexdigest()
+
+
+def run_suite(src: str) -> tuple[bool, int, list[str], str]:
     env = {**os.environ, "PYTHONPATH": f"{src}{os.pathsep}{ROOT}"}
     p = subprocess.run([sys.executable, "-m", "tests"], cwd=ROOT, env=env, capture_output=True,
-                       text=True, timeout=600)
-    tail = (p.stdout + p.stderr).strip().splitlines()[-1:] or [""]
-    return p.returncode == 0, tail[0]
+                       text=True, timeout=900)
+    out = p.stdout + p.stderr
+    ran = _RAN.search(out)
+    failing = sorted({f"{m.group(2)} ({m.group(3).rsplit('.', 1)[0]})" for m in _FAIL.finditer(out)})
+    tail = (out.strip().splitlines() or [""])[-1]
+    return p.returncode == 0, int(ran.group(1)) if ran else 0, failing, tail
 
 
 def main(out: str) -> int:
-    rows, survived = [], 0
-    ok, tail = run_suite(os.path.join(ROOT, "src"))
-    if not ok:
-        print("control run failed:", tail)
+    src = os.path.join(ROOT, "src")
+    control_ok, control_count, control_failing, control_tail = run_suite(src)
+    if not control_ok:
+        print("control run failed:", control_tail, control_failing)
         return 2
-    for label, finding, rel, anchor, replacement in MUTANTS:
+    pg = subprocess.run([os.path.join(os.environ.get("UPMS_PG_BIN", ""), "postgres"), "-V"],
+                        capture_output=True, text=True).stdout.strip()
+    rows, bad = [], 0
+    for label, finding, rel, edits, intended in MUTANTS:
         work = tempfile.mkdtemp(prefix="upmsmut")
+        edit_digest = hashlib.sha256(repr(edits).encode()).hexdigest()[:12]
         try:
-            shutil.copytree(os.path.join(ROOT, "src"), os.path.join(work, "src"),
-                            ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(src, os.path.join(work, "src"), ignore=shutil.ignore_patterns("__pycache__"))
             path = os.path.join(work, "src", rel)
             text = open(path).read()
-            if text.count(anchor) != 1:
-                rows.append((label, finding, rel, "anchor not found once", "invalid"))
-                survived += 1
+            if any(text.count(a) != 1 for a, _ in edits):
+                rows.append((label, finding, rel, edit_digest, intended, [], "anchor not found once", "invalid"))
+                bad += 1
                 continue
-            open(path, "w").write(text.replace(anchor, replacement))
-            passed, tail = run_suite(os.path.join(work, "src"))
-            rows.append((label, finding, rel, tail, "survived" if passed else "killed"))
-            survived += passed
+            for a, b in edits:
+                text = text.replace(a, b)
+            open(path, "w").write(text)
+            passed, _count, failing, tail = run_suite(os.path.join(work, "src"))
+            names = {f.split(" ")[0] for f in failing}
+            if passed:
+                outcome = "survived"
+            elif names & set(intended):
+                outcome = "killed"
+            else:
+                outcome = "incidental"
+            bad += outcome != "killed"
+            rows.append((label, finding, rel, edit_digest, intended, failing, tail, outcome))
         finally:
             shutil.rmtree(work, ignore_errors=True)
     with open(out, "w") as f:
-        f.write(f"# Review-repair mutant run\n\n{datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}"
-                f" · `tests/review_mutants.py` · control suite passed\n\n"
-                "| Mutant | Finding | File | Suite result | Outcome |\n| --- | --- | --- | --- | --- |\n")
-        for r in rows:
-            f.write(f"| `{r[0]}` | {r[1]} | `{r[2]}` | {r[3]} | **{r[4]}** |\n")
+        f.write("# Review-repair mutant run\n\n")
+        f.write(f"- Time: {datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}\n")
+        f.write(f"- Runner: `tests/review_mutants.py` (definitions there)\n")
+        f.write(f"- Source code (`src/**/*.py`, `*.sql`) SHA-256: `{tree_digest(src)}`\n")
+        f.write(f"- Environment: Python {platform.python_version()}, {pg}, test transport "
+                f"{'TCP 127.0.0.1' if os.environ.get('UPMS_PG_TCP') == '1' else 'Unix socket'}\n")
+        f.write(f"- Control run: passed, {control_count} tests\n\n")
+        f.write("| Mutant | Finding | File | Edits digest | Intended test | Failing tests | Outcome |\n"
+                "| --- | --- | --- | --- | --- | --- | --- |\n")
+        for label, finding, rel, dig, intended, failing, tail, outcome in rows:
+            fl = "; ".join(failing) if failing else tail
+            f.write(f"| `{label}` | {finding} | `{rel}` | `{dig}` | {', '.join(f'`{i}`' for i in intended)} | {fl} | **{outcome}** |\n")
         f.write("\nEquivalent mutants (cannot be killed):\n\n")
         for label, finding, reason in EQUIVALENT:
             f.write(f"- `{label}` ({finding}): {reason}\n")
-    print(f"{len(rows) - survived} killed, {survived} survived or invalid")
-    return 1 if survived else 0
+    print(f"{len(rows) - bad} killed by their intended test, {bad} not")
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

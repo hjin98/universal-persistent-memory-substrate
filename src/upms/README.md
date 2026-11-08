@@ -40,7 +40,7 @@ The code was written by Claude (AI, Opus 5.5) under SSDP 7.2.1. It is not accept
 | Authentication and authorization: permissions, own-record entitlement, session grant, tags, tombstones, archive | §4.2, §4.4, §7.1, §7.2 | `authz.py` |
 | Sessions and context-sharing groups | §4.3 | `sessions.py` |
 
-**Increment 4, release** (not yet reviewed):
+**Increment 4, release** (reviewed NO-PASS by Astra in `workplans/active/UPMS_Slice_1a_Core_Increment_4_D4_0_38_Astra_Review.md`; findings F-I4-01 to F-I4-10 repaired, see "Review repairs (fourth review)" below):
 
 | Part | D4 | Module |
 | --- | --- | --- |
@@ -124,6 +124,21 @@ Each is a D4 concretization choice. If a reviewer finds that one changes the spe
 | F-I3-12 mixed tenants | Every identity bound to the committer's tenant | `TenantBinding` |
 | F-I3-13 manifest after input | Manifest and attempt commit before tagging | `test_f13_manifest_commits_before_the_processor_runs` |
 | F-I3-14 stale mapping, I-14 | `tests/README.md` mapping; I-14 defined | — |
+
+## Review repairs (fourth review)
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| F-I4-01 another operation takes a pending identity | `Committer.pending_request`, set by the log-first operations: a non-logged call cannot claim a reference a pending entry holds | `test_i4_01_other_operation_cannot_take_a_pending_identity` |
+| F-I4-02 writer head after an uncertain local append | `RecoveryLog._reload` synchronizes the local copy and re-reads its authenticated head, on failure and before replication | `test_i4_02_uncertain_local_append_then_retry` |
+| F-I4-03 a refusal branch skips publication | Every capture return passes `finish` | `test_i4_03_full_quota_replay_still_publishes` |
+| F-I4-04 readable is not durable | `ObjectStore.make_durable` (object, shard, objects directory); a found shard re-syncs its parent | `test_i4_04_retry_establishes_durability_not_just_readability` |
+| F-I4-05 another principal's session | The grant applies only to the caller's own session in the scope's tenant; release checks the session too | `test_another_principals_session_grants_nothing` |
+| F-I4-06 rights escape the tenant | Release scopes, items, rights and transitions bound to the committer's tenant | `test_rights_cannot_name_another_tenants_scope` |
+| F-I4-07 short and non-Latin runs | I-12 revised: every sentence of two or more words in every alphabetic script; proposed and clause cuts with their checks | `test_evaluation_set` |
+| F-I4-08 deleted-result receipt | `finish` passes a receipt through | `test_i4_08_replay_with_deleted_result_content_returns_the_receipt` |
+| F-I4-09 mutant evidence | `tests/review_mutants.py` names each mutant's intended test and records failing tests, the source tree hash, the environment and the control count; a failure without the intended test is "incidental" | `tests/review_mutants_result.md` |
+| F-I4-10 mapping and account | RL-1(n) marked unrealized; release limits stated; I-12 one statement; test count from the control run | — |
 
 Schema version 1 was corrected in place rather than by later migrations, since no deployed database exists; its digest changed accordingly.
 

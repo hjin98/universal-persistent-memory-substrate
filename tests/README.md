@@ -38,8 +38,9 @@ The cluster listens on a Unix-domain socket. In a sandbox that forbids creating 
 | `test_capture.Capture.test_no_plaintext_in_canonical_tables`, `CaptureRepairs.test_f05_no_plaintext_digest_is_stored` | S-5 | Tables written so far |
 | `test_authz` | S-4 and D4 §7.1–§7.2 | No correction state or barriers yet |
 | `test_capture.Capture.test_limits_refuse_before_storage` | C-1 | Inline text; no file input |
-| `test_logged`, `test_recovery_log` | RL-1 (d)–(j), (n) for the start-up half | File copies stand in for the off-site service; restore not built |
-| `test_release` | T02 and T63 parts (§13) | No send owner process yet |
+| `test_logged`, `test_recovery_log` | RL-1 (d)–(j) | File copies stand in for the off-site service; restore not built |
+| `test_logged.StartupContainment` | D4 0.36 §14.4's start-up containment, kept by D-150 until D4 0.38 is ratified | **Not** RL-1(n): its oracle (a stale entry decided `void` at ordinary start-up) is unrealized until the code moves to 0.38 |
+| `test_release` | T02 and T63 parts (§13): rights, fencing, the bounded wait, exposure; tenant and session binding | No send owner process, no `C_ref`/`E_ref` accounting yet |
 | `test_migrate` | D4 §5.4 | — |
 | `test_committer.KeyCacheBounds`, `ReviewRepairs.test_f02_*` | D4 §15 cache bound and barrier drop (S-7 part) | — |
 
