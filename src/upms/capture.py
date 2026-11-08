@@ -166,7 +166,7 @@ def ensure_published(committer: Committer, store: ObjectStore, revision_id: str)
         raise UpmsError("payload_unavailable", reason="no_event")
     unit, digest, run = parse_payload_ref(row[0])
     try:
-        store.get(unit, digest)
+        store.make_durable(unit, digest)                  # readable is not enough (F-I4-04)
         return
     except ObjectUnavailable:
         pass
@@ -174,7 +174,7 @@ def ensure_published(committer: Committer, store: ObjectStore, revision_id: str)
     if staged is None:
         raise UpmsError("payload_unavailable", reason="not_published")
     store.publish(staged)
-    store.get(unit, digest)
+    store.make_durable(unit, digest)
 
 
 def _ingested(conn, tenant: str, namespace: str, message_id: str | None):
@@ -211,7 +211,9 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                                 result_scope=result_scope, authorize=authorize, apply=apply)
 
     def finish(result: CommitResult) -> CommitResult:
-        if result.outcome == "committed":
+        """Every return of a committed capture passes here (F-I3-04, F-I4-03). A surviving
+        receipt whose result content was deleted is returned as it is (F-I4-08)."""
+        if result.outcome == "committed" and "revision_id" in result.result:
             ensure_published(committer, store, result.result["revision_id"])
         return result
 
@@ -242,7 +244,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
             raise
         def refuse(txn: Txn, e: UpmsError = refusal) -> dict:
             raise e
-        return commit(refuse)
+        return finish(commit(refuse))           # a replay of an earlier success is still published
 
     rev, run_id, key_id = new_id(), new_id(), new_id()
     classes = sorted({r.source_class for r in runs})

@@ -111,6 +111,7 @@ class LoggedOperations:
         self.handlers = handlers
         self.contained: dict[str, int] = {}      # scope -> position of the entry containing it
         self._lock = threading.Lock()
+        committer.pending_request = self._pending_reference   # one request identity across operations
 
     # ---------------------------------------------------------------- the operation
 
@@ -205,6 +206,14 @@ class LoggedOperations:
                 raise UpmsError("recovery_log_unavailable", pending=True,
                                 request_id=request_id) from None
         return replay
+
+    def _pending_reference(self, principal: str, ref: bytes) -> bool:
+        """Whether an unresolved operation entry holds this request reference (F-I4-01)."""
+        decided = self.log.resolved()
+        return any(e.body["kind"] in rl.OPERATION_KINDS and e.position not in decided
+                   and e.body["request_binding"]["principal"] == principal
+                   and e.body["request_binding"]["request_ref"] == ref.hex()
+                   for e in self.log.entries())
 
     def _pending_for(self, binding: dict) -> dict | None:
         """The unresolved entry of this request, matched by principal and reference (F-I2-03)."""

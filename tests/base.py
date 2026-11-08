@@ -73,3 +73,16 @@ class TenantCase(DbCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.committer.close()
+
+
+def second_tenant(core_dsn: str) -> dict:
+    """Bootstrap another tenant in the same database, for tenant-binding tests."""
+    tenant = "other-" + new_id()[:6]
+    kms = crypto.LocalKeyStore(os.path.join(tempfile.mkdtemp(prefix="upmskeys"), "k.json"))
+    c = Committer(core_dsn, tenant, kms, os.urandom(32))
+    c.acquire()
+    ids = bootstrap.init_tenant(c, server_key=os.urandom(32), owner_credential=os.urandom(32),
+                                service_credentials={s: os.urandom(32) for s in bootstrap.SERVICES},
+                                quota_bytes=1 << 20)
+    ids.update(tenant=tenant, committer=c)
+    return ids

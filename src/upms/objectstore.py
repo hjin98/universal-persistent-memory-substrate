@@ -98,6 +98,11 @@ def _read_regular(dir_fd: int, name: str) -> bytes:
         os.close(fd)
 
 
+def new_run_placeholder() -> str:
+    """A syntactically valid run identifier for checks that do not name a staged object."""
+    return "a" * 26
+
+
 def _check_ids(*values: str) -> None:
     for v in values:
         if not isinstance(v, str) or not _ID.fullmatch(v):
@@ -123,7 +128,7 @@ class ObjectStore:
     def _shard(self, unit: str, create: bool) -> int | None:
         name = unit[:2]
         try:
-            return os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
         except FileNotFoundError:
             if not create:
                 return None
@@ -131,8 +136,12 @@ class ObjectStore:
                 os.mkdir(name, 0o700, dir_fd=self._objects)
             except FileExistsError:
                 pass
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
+        if create:
+            # The shard's own name must be durable before anything is published in it; a shard
+            # found existing may be one whose parent synchronization failed (F-I4-04).
             os.fsync(self._objects)
-            return os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
+        return fd
 
     def _committed_path(self, unit: str) -> str:
         """For tests and diagnostics only."""
@@ -254,6 +263,20 @@ class ObjectStore:
         finally:
             os.close(fd)
         os.fsync(shard)
+
+    def make_durable(self, unit: str, digest: str) -> None:
+        """Establish that a committed object holding ``digest`` is durable: the file, its shard
+        directory and the objects directory are synchronized (F-I4-04). A readable object is
+        not enough after an uncertain publish."""
+        _check_ids(unit)
+        shard = self._shard(unit, create=False)
+        if shard is None:
+            raise ObjectUnavailable(unit, "missing")
+        try:
+            self._check_existing(shard, Staged(new_run_placeholder(), unit, 0, digest, 0))
+        finally:
+            os.close(shard)
+        os.fsync(self._objects)
 
     def get(self, unit: str, digest: str) -> bytes:
         _check_ids(unit)

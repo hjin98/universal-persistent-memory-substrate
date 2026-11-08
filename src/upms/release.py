@@ -56,23 +56,24 @@ def _internal(committer: Committer, fn: Callable[[Txn], object]) -> object:
     return committer.internal(fn)
 
 
-def _epochs(conn: psycopg.Connection, scopes: list[str]) -> dict[str, int]:
-    rows = conn.execute("SELECT scope_id, barrier_epoch FROM canonical.epoch WHERE scope_id = ANY(%s)",
-                        (scopes,)).fetchall()
+def _epochs(conn: psycopg.Connection, tenant: str, scopes: list[str]) -> dict[str, int]:
+    """Barrier epochs of the tenant's scopes; another tenant's scope is not found (F-I4-06)."""
+    rows = conn.execute("SELECT scope_id, barrier_epoch FROM canonical.epoch"
+                        " WHERE tenant_id = %s AND scope_id = ANY(%s)", (tenant, scopes)).fetchall()
     return {s: e for s, e in rows}
 
 
-def _state(conn: psycopg.Connection, right_id: str, lock: bool = True):
+def _state(conn: psycopg.Connection, tenant: str, right_id: str, lock: bool = True):
     row = conn.execute("SELECT state, release_scope_set, barrier_epochs_at_check, release_id"
-                       " FROM canonical.release_right WHERE right_id = %s"
-                       + (" FOR UPDATE" if lock else ""), (right_id,)).fetchone()
+                       " FROM canonical.release_right WHERE right_id = %s AND tenant_id = %s"
+                       + (" FOR UPDATE" if lock else ""), (right_id, tenant)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
     return row
 
 
-def _move(conn: psycopg.Connection, right_id: str, frm: tuple[str, ...], to: str) -> str:
-    state = _state(conn, right_id)[0]
+def _move(conn: psycopg.Connection, tenant: str, right_id: str, frm: tuple[str, ...], to: str) -> str:
+    state = _state(conn, tenant, right_id)[0]
     if state not in frm:
         return state
     conn.execute("UPDATE canonical.release_right SET state = %s WHERE right_id = %s", (to, right_id))
@@ -91,7 +92,7 @@ def hold(committer: Committer, *, scopes: list[str], connection_id: str, process
     right = new_id()
 
     def fn(txn: Txn) -> Held:
-        epochs = _epochs(txn.conn, scopes)
+        epochs = _epochs(txn.conn, txn.tenant_id, scopes)
         if set(epochs) != set(scopes):
             raise UpmsError("not_found_or_unauthorized")
         txn.insert("release_right", {
@@ -125,15 +126,22 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
 
 def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: list[str],
             plan_ref: str | None) -> dict:
-    state, scopes, recorded, _ = _state(txn.conn, held.right_id)
+    state, scopes, recorded, _ = _state(txn.conn, txn.tenant_id, held.right_id)
     if state != "held":
         raise UpmsError("release_revoked")
-    released = [i for i in items if "r" in authz.rights_on(txn.conn, caller, i)]
+    if caller.session_id is not None and txn.conn.execute(
+            "SELECT 1 FROM canonical.session WHERE session_id = %s AND principal_id = %s AND tenant_id = %s",
+            (caller.session_id, caller.principal, txn.tenant_id)).fetchone() is None:
+        raise UpmsError("not_found_or_unauthorized")     # a session of this caller and tenant only
+    same_tenant = {r[0] for r in txn.conn.execute(
+        "SELECT revision_id FROM canonical.record WHERE tenant_id = %s AND revision_id = ANY(%s)",
+        (txn.tenant_id, items))}
+    released = [i for i in items if i in same_tenant and "r" in authz.rights_on(txn.conn, caller, i)]
     item_scopes = {r[0] for r in txn.conn.execute(
         "SELECT DISTINCT home_scope FROM canonical.record WHERE revision_id = ANY(%s)", (released,))}
     if not item_scopes <= set(scopes):
         raise UpmsError("release_unavailable")       # an item outside the right's scopes
-    current = _epochs(txn.conn, list(scopes))
+    current = _epochs(txn.conn, txn.tenant_id, list(scopes))
     if current != recorded:
         # The epochs moved since the check: the read above is the revalidation (§13.2).
         txn.conn.execute("UPDATE canonical.release_right SET barrier_epochs_at_check = %s"
@@ -155,7 +163,7 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
 def begin_send(committer: Committer, right_id: str) -> None:
     """The send owner asks to write; refused with ``release_revoked`` once fenced (§13.2)."""
     def fn(txn: Txn) -> None:
-        state = _move(txn.conn, right_id, ("committed",), "sending")
+        state = _move(txn.conn, txn.tenant_id, right_id, ("committed",), "sending")
         if state == "fenced":
             raise UpmsError("release_revoked")
         if state != "sending":
@@ -164,19 +172,19 @@ def begin_send(committer: Committer, right_id: str) -> None:
 
 
 def end_send(committer: Committer, right_id: str) -> None:
-    _internal(committer, lambda txn: _move(txn.conn, right_id, ("sending",), "sent"))
+    _internal(committer, lambda txn: _move(txn.conn, txn.tenant_id, right_id, ("sending",), "sent"))
 
 
 def connection_lost(committer: Committer, right_id: str) -> None:
-    _internal(committer, lambda txn: _move(txn.conn, right_id, ("sending",), "uncertain"))
+    _internal(committer, lambda txn: _move(txn.conn, txn.tenant_id, right_id, ("sending",), "uncertain"))
 
 
 def process_exited(committer: Committer, right_id: str) -> None:
-    _internal(committer, lambda txn: _move(txn.conn, right_id, BLOCKING_STATES, "aborted"))
+    _internal(committer, lambda txn: _move(txn.conn, txn.tenant_id, right_id, BLOCKING_STATES, "aborted"))
 
 
 def cancel(committer: Committer, right_id: str) -> None:
-    _internal(committer, lambda txn: _move(txn.conn, right_id, OPEN_STATES, "cancelled"))
+    _internal(committer, lambda txn: _move(txn.conn, txn.tenant_id, right_id, OPEN_STATES, "cancelled"))
 
 
 def fence(txn: Txn, scopes: list[str]) -> list[str]:
@@ -190,7 +198,7 @@ def fence(txn: Txn, scopes: list[str]) -> list[str]:
             " WHERE tenant_id = %s AND state IN ('held', 'committed') FOR UPDATE",
             (txn.tenant_id,)).fetchall():
         # The new epoch is the current one plus one, so every recorded epoch is older.
-        current = _epochs(txn.conn, scopes)
+        current = _epochs(txn.conn, txn.tenant_id, scopes)
         if any(s in rscopes and recorded.get(s, -1) <= current.get(s, 0) for s in scopes):
             txn.conn.execute("UPDATE canonical.release_right SET state = 'fenced' WHERE right_id = %s",
                              (right,))

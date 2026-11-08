@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 
 import psycopg
@@ -198,6 +199,64 @@ class CaptureRepairs(TenantCase):
         with self.assertRaises(UpmsError) as e:
             self.cap(b"lost staging", rid)
         self.assertEqual(e.exception.code, "payload_unavailable")
+
+    def test_i4_03_full_quota_replay_still_publishes(self):
+        from unittest import mock
+        scope, rid = self.ids["scope"], new_id()
+        used = self.sql("SELECT coalesce(sum(e.payload_bytes), 0) FROM canonical.event e JOIN canonical.record r"
+                        " ON r.revision_id = e.revision_id WHERE r.home_scope = %s", (scope,))[0][0]
+        text = b"exactly fills the quota"
+        self.sql("INSERT INTO canonical.scope_config (scope_id, revision_no, tenant_id, commit_position,"
+                 " committed_at, eligible_processors, narrative_language, quota_bytes, default_session_grant)"
+                 " SELECT scope_id, revision_no + 1, tenant_id, commit_position, committed_at,"
+                 " eligible_processors, narrative_language, %s, default_session_grant"
+                 " FROM canonical.scope_config WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1",
+                 (used + len(text), scope))
+        try:
+            with mock.patch.object(ObjectStore, "publish", side_effect=OSError("disk")):
+                with self.assertRaises(OSError):
+                    self.cap(text, rid)
+            r = self.cap(text, rid)                                  # quota is now full
+            self.assertTrue(r.replayed)
+            unit, digest, _ = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s",
+                                       (r.result["revision_id"],))[0][0].split(":")
+            self.assertTrue(self.store.get(unit, digest))
+        finally:
+            self.sql("DELETE FROM canonical.scope_config WHERE scope_id = %s AND revision_no ="
+                     " (SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s)", (scope, scope))
+
+    def test_i4_04_retry_establishes_durability_not_just_readability(self):
+        from unittest import mock
+        rid, real_fsync, state = new_id(), os.fsync, {"failed": False}
+
+        def fail_after_link(fd):
+            # The first sync of a shard directory holding committed objects: the one after the link.
+            if not state["failed"] and stat.S_ISDIR(os.fstat(fd).st_mode) \
+                    and any(len(n) == 26 for n in os.listdir(fd)):
+                state["failed"] = True
+                raise OSError("shard fsync failed")
+            return real_fsync(fd)
+
+        with mock.patch("upms.objectstore.os.fsync", side_effect=fail_after_link):
+            with self.assertRaises(OSError):
+                self.cap(b"linked but not synced", rid)
+        self.assertTrue(state["failed"])
+        inodes = []
+        with mock.patch("upms.objectstore.os.fsync",
+                        side_effect=lambda fd: (inodes.append(os.fstat(fd).st_ino), real_fsync(fd))):
+            r = self.cap(b"linked but not synced", rid)
+        unit = r.result["revision_id"]
+        committed = os.stat(self.store._committed_path(unit))
+        self.assertIn(committed.st_ino, inodes)                        # the object itself
+        self.assertIn(os.stat(os.path.dirname(self.store._committed_path(unit))).st_ino, inodes)
+        self.assertIn(os.stat(self.store.objects).st_ino, inodes)      # and the parent of its shard
+
+    def test_i4_08_replay_with_deleted_result_content_returns_the_receipt(self):
+        rid = new_id()
+        r = self.cap(b"result content will be deleted", rid)
+        self.sql("UPDATE canonical.result_record SET sealed = NULL WHERE result_id = %s", (r.result_id,))
+        again = self.cap(b"result content will be deleted", rid)
+        self.assertEqual(again.result, {"outcome": "committed", "result_content_deleted": r.result_id})
 
     def test_f05_no_plaintext_digest_is_stored(self):
         import hashlib

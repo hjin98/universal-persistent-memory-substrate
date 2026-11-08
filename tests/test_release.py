@@ -121,3 +121,47 @@ class Releases(TenantCase):
         with psycopg.connect(self.core_dsn) as c:
             self.assertIn(r["release_id"], release.releases_covered(c, group, int(pos)))
             self.assertNotIn(r["release_id"], release.releases_covered(c, group, r["position"] - 1))
+
+
+
+class TenantBinding(TenantCase):
+    """F-I4-05 and F-I4-06: sessions and release rights stay inside their tenant."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from .base import second_tenant
+        cls.b = second_tenant(cls.core_dsn)
+        cls.b_session = sessions.session_open(
+            cls.b["committer"], owner=cls.b["owner"], transmitter=cls.b["services"]["mcp"],
+            request_id=new_id(), integration_name="codex", integration_build="t",
+            binding="conservative").result["session_id"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.b["committer"].close()
+        super().tearDownClass()
+
+    def test_another_principals_session_grants_nothing(self):          # F-I4-05
+        from upms import authz
+        owner, scope = self.ids["owner"], self.ids["scope"]
+        item = self.committer.commit(principal=owner, request_id=new_id(), operation="capture_direct",
+                                     logical_args={}, result_scope=scope, authorize=allow,
+                                     apply=lambda t: write_note(t, owner=owner, scope=scope, marker="a")
+                                     ).result["revision_id"]
+        with psycopg.connect(self.core_dsn) as c:
+            self.assertEqual(authz.rights_on(c, Caller(owner, self.b_session), item), set())
+            self.assertEqual(authz.rights_on(c, Caller(owner), item), set("rwcm"))
+        h = release.hold(self.committer, scopes=[scope], connection_id="c", process_id="p")
+        with self.assertRaises(UpmsError) as e:
+            release.commit(self.committer, h, caller=Caller(owner, self.b_session), operation="recall",
+                           items=[item])
+        self.assertEqual(e.exception.code, "not_found_or_unauthorized")
+
+    def test_rights_cannot_name_another_tenants_scope(self):            # F-I4-06
+        with self.assertRaises(UpmsError) as e:
+            release.hold(self.committer, scopes=[self.b["scope"]], connection_id="c", process_id="p")
+        self.assertEqual(e.exception.code, "not_found_or_unauthorized")
+        b_right = release.hold(self.b["committer"], scopes=[self.b["scope"]], connection_id="c", process_id="p")
+        with self.assertRaises(UpmsError):                               # A cannot move B's right
+            release.cancel(self.committer, b_right.right_id)

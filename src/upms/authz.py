@@ -86,10 +86,17 @@ def scope_rights(conn: psycopg.Connection, principal: str, scope_id: str) -> set
     return out
 
 
-def session_grant(conn: psycopg.Connection, session_id: str, scope_id: str) -> dict | None:
-    """The session's grant on the scope: the scope configuration's default grant (§4.4)."""
-    known = conn.execute("SELECT 1 FROM canonical.session WHERE session_id = %s",
-                         (session_id,)).fetchone()
+def session_grant(conn: psycopg.Connection, session_id: str, scope_id: str,
+                  principal: str) -> dict | None:
+    """The session's grant on the scope: the scope configuration's default grant (§4.4).
+
+    Only a session of ``principal`` in the scope's tenant has a grant there; any
+    other combination, including an unknown session, has none (F-I4-05).
+    """
+    known = conn.execute(
+        "SELECT 1 FROM canonical.session s JOIN canonical.scope c ON c.scope_id = %s"
+        " WHERE s.session_id = %s AND s.principal_id = %s AND s.tenant_id = c.tenant_id",
+        (scope_id, session_id, principal)).fetchone()
     if known is None:
         return None
     row = conn.execute("SELECT default_session_grant FROM canonical.scope_config WHERE scope_id = %s"
@@ -131,7 +138,7 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str) -> set
     if caller.principal == owner:
         rights.add("r")                               # own-record entitlement
     if caller.session_id is not None:
-        grant = session_grant(conn, caller.session_id, scope)
+        grant = session_grant(conn, caller.session_id, scope, caller.principal)
         if grant is None:
             return set()
         rights &= _grant_letters(grant)
@@ -165,7 +172,7 @@ def require_scope(conn: psycopg.Connection, caller: Caller, scope_id: str, right
     """
     rights = scope_rights(conn, caller.principal, scope_id)
     if rights is not None and caller.session_id is not None:
-        grant = session_grant(conn, caller.session_id, scope_id)
+        grant = session_grant(conn, caller.session_id, scope_id, caller.principal)
         rights = rights & _grant_letters(grant) if grant is not None else None
     if not rights:
         raise UpmsError("not_found_or_unauthorized")

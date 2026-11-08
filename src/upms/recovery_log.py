@@ -215,6 +215,10 @@ class FileLogCopy:
         with open(self.path, "rb") as f:
             return read_frames(f.read())[0]
 
+    def sync(self) -> None:
+        """Synchronize the file, establishing the durability of what it holds."""
+        _fsync_path(self.path)
+
     def raw(self) -> bytes:
         with open(self.path, "rb") as f:
             return f.read()
@@ -341,11 +345,29 @@ class RecoveryLog:
     def entries(self) -> list[Entry]:
         return authenticated_prefix(self.key, self.local.frames())
 
+    def _reload(self) -> None:
+        """Re-establish the head from the local copy after an uncertain append (F-I4-02).
+
+        The local copy's authenticated prefix is what exists; it is synchronized
+        before the head moves past an entry whose durability was uncertain.
+        """
+        self.local.sync()
+        entries = authenticated_prefix(self.key, self.local.frames())
+        self._head = len(entries)
+        self._last_digest = entries[-1].digest if entries else GENESIS
+
     def append(self, body: dict) -> Entry:
         with self._lock:
             entry = frame(self.key, {**body, "position": self._head + 1,
                                      "previous_digest": self._last_digest})
-            self.local.append(entry.position, entry.framed)
+            try:
+                self.local.append(entry.position, entry.framed)
+            except BaseException:
+                try:
+                    self._reload()
+                except OSError:
+                    pass                          # still uncertain; the next call reloads again
+                raise
             self._head, self._last_digest = entry.position, entry.digest
         self.flush_pending()
         return entry
@@ -353,6 +375,8 @@ class RecoveryLog:
     def flush_pending(self) -> None:
         """Send queued entries to the off-site copy in position order; raises ``CopyUnavailable``."""
         with self._lock:
+            if len(authenticated_prefix(self.key, self.local.frames())) != self._head:
+                self._reload()                    # an uncertain append left an entry in the file
             frames = self.local.frames()
             for pos in range(self._offsite_head + 1, self._head + 1):
                 self.offsite.append(pos, frames[pos - 1])

@@ -164,6 +164,38 @@ class Logged(LogCase):
         restarted = self.new_ops()
         self.assertEqual(restarted.resolve_unresolved(), [(self.start + 1, "committed")])
 
+    def test_i4_01_other_operation_cannot_take_a_pending_identity(self):
+        rid, args = new_id(), self.args(OPEN)
+        self.off.up = False
+        with self.assertRaises(UpmsError):
+            self.set_perms(rid, args)                             # pending permission request R
+        with self.assertRaises(UpmsError) as e:                   # a capture-like call reusing R
+            self.committer.commit(principal=self.ids["owner"], request_id=rid, operation="capture_direct",
+                                  logical_args={"text": "x"}, result_scope=self.ids["scope"],
+                                  authorize=lambda t: None, apply=lambda t: {})
+        self.assertEqual(e.exception.code, "idempotency_conflict")
+        self.off.up = True
+        self.assertEqual(self.new_ops().resolve_unresolved(), [(self.start + 1, "committed")])
+
+    def test_i4_02_uncertain_local_append_then_retry(self):
+        real_append, calls = rl.FileLogCopy.append, []
+
+        def local_fsync_fails(copy, position, framed):
+            if copy is self.local and not calls:
+                calls.append(1)
+                real_append(copy, position, framed)               # bytes written...
+                raise OSError("local fsync failed")               # ...durability uncertain
+            return real_append(copy, position, framed)
+
+        rid, args = new_id(), self.args()
+        with mock.patch.object(rl.FileLogCopy, "append", local_fsync_fails):
+            with self.assertRaises(OSError):
+                self.set_perms(rid, args)
+            r = self.set_perms(rid, args)                          # same-process retry completes
+        self.assertEqual(r.outcome, "committed")
+        self.assertEqual(self.kinds(), [("permission_revision", None), ("commit", 1)])
+        self.assertEqual(self.local.raw(), self.offfile.raw())
+
     def test_i3_06_revoked_manage_refuses_a_permission_revision(self):
         head = self.log.head
         r = self.set_perms(new_id(), args=self.args([{"who": "owner", "rights": "rw--"}]))
