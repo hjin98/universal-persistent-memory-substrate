@@ -44,20 +44,24 @@ class Capture(TenantCase):
         self.assertIn("zh", {s[3] for s in spans})
         classes = self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (rev,))
         self.assertEqual(classes, [(["A", "R"],)])
-        # The payload object is ciphertext that opens to the text under the unit's key.
+        # The payload is read through the store's own interface from durable metadata only (F-I3-05).
         ref, size = self.sql("SELECT payload_ref, payload_bytes FROM canonical.event WHERE revision_id = %s",
                              (rev,))[0]
-        unit, digest = ref.split(":")
-        sealed = open(self.store._committed_path(unit), "rb").read()
+        unit, digest, _run = ref.split(":")
+        sealed = self.store.get(unit, digest)
         self.assertNotIn(text, sealed)
         k = self.sql("SELECT key_id, key_version, wrapped_key, scope_key_ref FROM canonical.key_inventory"
                      " WHERE subject_ref = %s", (rev,))[0]
         key = self.committer.unwrap(k[0], k[1], rev, bytes(k[2]), k[3])
         self.assertEqual(crypto.open_sealed(key, self.tenant, rev, "payload", sealed), text)
         self.assertEqual(size, len(text))
-        # The language tags are a recorded processing output.
+        # The language tags are a recorded processing output, with an attempt committed before it.
         self.assertEqual(self.sql("SELECT processing_kind, outcome FROM canonical.processing"
                                   " WHERE output_ref = %s", (rev,)), [("language_tags", "completed")])
+        self.assertEqual(self.sql(
+            "SELECT p.outcome FROM canonical.processing p JOIN canonical.processing o"
+            " ON o.input_manifest_ref = p.input_manifest_ref WHERE o.output_ref = %s AND p.output_ref IS NULL",
+            (rev,)), [("uncertain",)])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.context_frame WHERE revision_id = %s",
                                   (rev,)), [(1,)])
 
@@ -144,3 +148,123 @@ class Capture(TenantCase):
         self.assertEqual(r.result, {"error": "not_found_or_unauthorized"})
         with self.assertRaises(UpmsError):
             raise UpmsError(r.result["error"])
+
+
+class CaptureRepairs(TenantCase):
+    """Discriminating tests for the third review's capture findings."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.store = ObjectStore(os.path.join(tempfile.mkdtemp(prefix="upmsobj"), "objects"))
+
+    def cap(self, text: bytes, rid: str | None = None, scope: str | None = None, **kw):
+        return capture_direct(self.committer, self.store, principal=self.ids["owner"],
+                              request_id=rid or new_id(), scope=scope or self.ids["scope"], text=text, **kw)
+
+    def perms(self, rights):
+        n = self.sql("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
+                     (self.ids["scope"],))[0][0] + 1
+        self.sql("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
+                 " committed_at, entries) VALUES (%s, %s, %s, 1, now(), %s)",
+                 (self.ids["scope"], n, self.tenant, f'[{{"who": "owner", "rights": "{rights}"}}]'))
+        return n
+
+    def unperm(self, n):
+        self.sql("DELETE FROM canonical.permission_revision WHERE scope_id = %s AND revision_no = %s",
+                 (self.ids["scope"], n))
+
+    def test_f04_replay_completes_an_unpublished_payload(self):
+        from unittest import mock
+        rid = new_id()
+        with mock.patch.object(ObjectStore, "publish", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.cap(b"committed but not published", rid)
+        unit, digest, _ = self.sql("SELECT payload_ref FROM canonical.event ORDER BY commit_position DESC"
+                                   " LIMIT 1")[0][0].split(":")
+        self.assertFalse(self.store.exists(unit))
+        r = self.cap(b"committed but not published", rid)          # same-process retry
+        self.assertTrue(r.replayed)
+        self.assertTrue(self.store.get(unit, digest))
+
+    def test_f04_unrecoverable_payload_is_not_acknowledged(self):
+        from unittest import mock
+        rid = new_id()
+        with mock.patch.object(ObjectStore, "publish", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.cap(b"lost staging", rid)
+        for name in os.listdir(self.store.staging):
+            os.unlink(os.path.join(self.store.staging, name))
+        with self.assertRaises(UpmsError) as e:
+            self.cap(b"lost staging", rid)
+        self.assertEqual(e.exception.code, "payload_unavailable")
+
+    def test_f05_no_plaintext_digest_is_stored(self):
+        import hashlib
+        text = b"approved"
+        self.cap(text, source_message_id="m-" + new_id())
+        guess = hashlib.sha256(text).hexdigest()
+        with psycopg.connect(self.super_dsn) as c:
+            dump = c.execute("SELECT string_agg(row_to_json(e)::text, '|') FROM canonical.event e").fetchone()[0]
+        self.assertNotIn(guess, dump)
+        self.assertNotIn(hashlib.sha256(text).digest().hex(), dump)
+
+    def test_f06_revoked_write_refuses_direct_entry(self):
+        n = self.perms("r---")
+        try:
+            r = self.cap(b"no write right")
+            self.assertEqual(r.result, {"error": "forbidden"})
+        finally:
+            self.unperm(n)
+
+    def test_f07_unreadable_referents_are_refused(self):
+        a = self.cap(b"first").result["revision_id"]
+        self.sql("UPDATE canonical.record SET restriction_tags = '{embargo}' WHERE revision_id = %s", (a,))
+        r = self.cap(b"second", declarations=[{"kind": "referent", "mention": "x", "referent_ref": a}])
+        self.assertEqual(r.result, {"error": "declaration_referent_unreadable"})
+        b = self.cap(b"third").result["revision_id"]
+        self.sql("INSERT INTO canonical.tombstone (tenant_id, logical_or_revision_id, commit_position, committed_at,"
+                 " unit_kind, deleted_at, request_id) VALUES (%s, %s, 1, now(), 'event', now(), 'r')",
+                 (self.tenant, b))
+        r = self.cap(b"fourth", declarations=[{"kind": "referent", "mention": "y", "referent_ref": b}])
+        self.assertEqual(r.result, {"error": "declaration_referent_unreadable"})
+
+    def test_f09_refusal_for_an_absent_scope_is_stored(self):
+        rid = new_id()
+        r = self.cap(b"somewhere", rid, scope=new_id())
+        self.assertEqual((r.outcome, r.result), ("void", {"error": "not_found_or_unauthorized"}))
+        self.assertIsNotNone(r.result_id)
+        with self.assertRaises(UpmsError) as e:
+            self.cap(b"somewhere", rid)                              # changed arguments, same request
+        self.assertEqual(e.exception.code, "idempotency_conflict")
+
+    def test_f10_duplicate_delivery_at_full_quota(self):
+        scope = self.ids["scope"]
+        mid = "m-" + new_id()
+        first = self.cap(b"at quota", source_message_id=mid)
+        used = self.sql("SELECT coalesce(sum(e.payload_bytes), 0) FROM canonical.event e JOIN canonical.record r"
+                        " ON r.revision_id = e.revision_id WHERE r.home_scope = %s", (scope,))[0][0]
+        self.sql("INSERT INTO canonical.scope_config (scope_id, revision_no, tenant_id, commit_position,"
+                 " committed_at, eligible_processors, narrative_language, quota_bytes, default_session_grant)"
+                 " SELECT scope_id, revision_no + 1, tenant_id, commit_position, committed_at,"
+                 " eligible_processors, narrative_language, %s, default_session_grant"
+                 " FROM canonical.scope_config WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1",
+                 (used, scope))
+        try:
+            same = self.cap(b"at quota", source_message_id=mid)
+            self.assertEqual(same.result, {"revision_id": first.result["revision_id"], "existing": True})
+            other = self.cap(b"different!", source_message_id=mid)
+            self.assertEqual(other.result, {"error": "capture_rejected", "reason": "ingestion_identity_conflict"})
+        finally:
+            self.sql("DELETE FROM canonical.scope_config WHERE scope_id = %s AND revision_no ="
+                     " (SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s)", (scope, scope))
+
+    def test_f13_manifest_commits_before_the_processor_runs(self):
+        from unittest import mock
+        before = self.sql("SELECT count(*) FROM canonical.input_manifest")[0][0]
+        with mock.patch("upms.capture.spans_for", side_effect=RuntimeError("tagger crashed")):
+            with self.assertRaises(RuntimeError):
+                self.cap(b"crash during tagging")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.input_manifest")[0][0], before + 1)
+        self.assertEqual(self.sql("SELECT outcome FROM canonical.processing ORDER BY commit_position DESC LIMIT 1"),
+                         [("uncertain",)])

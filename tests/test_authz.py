@@ -113,15 +113,48 @@ class Authz(DbCase):
             self.assertEqual(authz.rights_on(c, Caller(owner, route="proactive"), self.rec["archived"]), set())
             self.assertEqual(authz.rights_on(c, Caller(owner), self.rec["archived"]), set("rwcm"))
 
-    def test_other_entry_and_own_record_entitlement(self):
-        # With "other r---", another principal reads; with "other ----" only the record's owner does.
-        other = Caller(self.ids["services"]["cli"])
+    def test_other_means_tenant_humans_not_services(self):                 # F-I3-08
+        cli = Caller(self.ids["services"]["cli"])
         scope = self.ids["scope"]
         self.sql("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
                  " committed_at, entries) VALUES (%s, 99, %s, 1, now(), %s)",
                  (scope, self.tenant, '[{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "r---"}]'))
         try:
             with self.conn() as c:
-                self.assertEqual(authz.rights_on(c, other, self.rec["direct"]), {"r"})
+                self.assertEqual(authz.rights_on(c, cli, self.rec["direct"]), set())
         finally:
             self.sql("DELETE FROM canonical.permission_revision WHERE scope_id = %s AND revision_no = 99", (scope,))
+
+    def test_unknown_permission_state_denies_before_entitlement(self):     # F-I3-08
+        scope = self.ids["scope"]
+        saved = self.sql("SELECT revision_no, tenant_id, commit_position, committed_at, entries::text"
+                         " FROM canonical.permission_revision WHERE scope_id = %s", (scope,))
+        self.sql("DELETE FROM canonical.permission_revision WHERE scope_id = %s", (scope,))
+        try:
+            with self.conn() as c:
+                self.assertEqual(authz.rights_on(c, Caller(self.ids["owner"]), self.rec["direct"]), set())
+                with self.assertRaises(UpmsError) as e:
+                    authz.require_scope(c, Caller(self.ids["owner"]), scope, "w")
+                self.assertEqual(e.exception.code, "not_found_or_unauthorized")
+        finally:
+            for r in saved:
+                self.sql("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id,"
+                         " commit_position, committed_at, entries) VALUES (%s, %s, %s, %s, %s, %s)", (scope, *r))
+
+    def test_write_without_read_and_revoked_write(self):                    # F-I3-06 boundary
+        scope, owner = self.ids["scope"], Caller(self.ids["owner"])
+        for rights, outcome in (("-w--", None), ("r---", "forbidden"), ("----", "not_found_or_unauthorized")):
+            self.sql("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
+                     " committed_at, entries) VALUES (%s, 99, %s, 1, now(), %s)",
+                     (scope, self.tenant, f'[{{"who": "owner", "rights": "{rights}"}}]'))
+            try:
+                with self.conn() as c, self.subTest(rights=rights):
+                    if outcome is None:
+                        authz.require_scope(c, owner, scope, "w")
+                    else:
+                        with self.assertRaises(UpmsError) as e:
+                            authz.require_scope(c, owner, scope, "w")
+                        self.assertEqual(e.exception.code, outcome)
+            finally:
+                self.sql("DELETE FROM canonical.permission_revision WHERE scope_id = %s AND revision_no = 99",
+                         (scope,))

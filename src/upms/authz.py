@@ -7,14 +7,19 @@ stored one; anything else is ``unauthenticated`` with no further information.
 (§7.1), in this slice:
 
 1. rights on *t*'s home scope are the union of the matching entries of the
-   scope's latest permission revision (``owner`` matches the scope's owner,
-   ``other`` everyone else); the owner of *t* also holds ``read`` on *t*
-   (own-record entitlement);
+   scope's latest permission revision: ``owner`` matches the scope's owner and
+   ``other`` every human user of the scope's tenant (core §7.3.1); service and
+   front-end principals hold no scope rights (they act by component role).
+   The owner of *t* also holds ``read`` on *t* (own-record entitlement);
 2. for an agent session, intersect with the session grant (§4.4);
 3. then restriction tags (the reader must satisfy every tag; a tag whose
    semantics this slice does not define denies), tombstones, and archive state
    for proactive routes;
-4. unknown permission state, an unknown scope or an unknown session denies.
+4. unknown permission state, an unknown scope, principal or session denies,
+   before any entitlement is added (F-I3-08).
+
+``write`` without ``read`` is valid (core §7.3.3): an operation needing
+``write`` on a scope does not also need ``read``.
 
 There are no deny entries and no inheritance. A caller without ``read`` gets
 ``not_found_or_unauthorized`` whether or not the target exists (§7.2); a
@@ -57,18 +62,26 @@ def authenticate(conn: psycopg.Connection, server_key: bytes, credential: bytes)
     raise UpmsError("unauthenticated")
 
 
-def scope_rights(conn: psycopg.Connection, principal: str, scope_id: str) -> set[str]:
+def scope_rights(conn: psycopg.Connection, principal: str, scope_id: str) -> set[str] | None:
+    """The principal's rights on the scope, or ``None`` when the permission state is unknown."""
     row = conn.execute(
-        "SELECT s.owner, p.entries FROM canonical.scope s JOIN LATERAL ("
+        "SELECT s.owner, s.tenant_id, p.entries FROM canonical.scope s JOIN LATERAL ("
         "  SELECT entries FROM canonical.permission_revision WHERE scope_id = s.scope_id"
         "  ORDER BY revision_no DESC LIMIT 1) p ON true WHERE s.scope_id = %s", (scope_id,)).fetchone()
     if row is None:
-        return set()                                  # unknown scope or permission state denies
-    owner, entries = row
-    who = "owner" if principal == owner else "other"
+        return None                                   # unknown scope or permission state
+    owner, tenant, entries = row
+    who = conn.execute("SELECT principal_kind, tenant_id FROM canonical.principal WHERE principal_id = %s",
+                       (principal,)).fetchone()
+    if who is None:
+        return None                                   # unknown principal
+    kind, principal_tenant = who
+    if kind != "human" or principal_tenant != tenant:
+        return set()                                  # services act by component role, never by entries
+    matching = {"other"} | ({"owner"} if principal == owner else set())
     out: set[str] = set()
     for e in entries:
-        if e.get("who") == who:
+        if e.get("who") in matching:
             out |= {c for c in e.get("rights", "") if c in RIGHTS}
     return out
 
@@ -113,6 +126,8 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str) -> set
         return set()
     scope, owner, tags, archive_state, writer_session, tombstoned = t
     rights = scope_rights(conn, caller.principal, scope)
+    if rights is None:
+        return set()                                  # unknown state denies, before entitlements
     if caller.principal == owner:
         rights.add("r")                               # own-record entitlement
     if caller.session_id is not None:
@@ -142,12 +157,17 @@ def require(conn: psycopg.Connection, caller: Caller, revision_id: str, right: s
 
 
 def require_scope(conn: psycopg.Connection, caller: Caller, scope_id: str, right: str) -> None:
-    """For operations on a scope rather than a record (writing into it, configuring it)."""
+    """For operations on a scope rather than a record (writing into it, configuring it).
+
+    A caller with no rights at all on the scope, or whose permission state is
+    unknown, gets ``not_found_or_unauthorized``; one with some right but not this
+    one gets ``forbidden``. ``write`` does not require ``read`` (core §7.3.3).
+    """
     rights = scope_rights(conn, caller.principal, scope_id)
-    if caller.session_id is not None:
+    if rights is not None and caller.session_id is not None:
         grant = session_grant(conn, caller.session_id, scope_id)
-        rights = rights & _grant_letters(grant) if grant is not None else set()
-    if "r" not in rights:
+        rights = rights & _grant_letters(grant) if grant is not None else None
+    if not rights:
         raise UpmsError("not_found_or_unauthorized")
     if right not in rights:
         raise UpmsError("forbidden")

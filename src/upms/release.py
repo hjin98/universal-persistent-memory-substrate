@@ -53,13 +53,7 @@ BLOCKING_STATES = ("sending", "uncertain")
 
 def _internal(committer: Committer, fn: Callable[[Txn], object]) -> object:
     """One fenced canonical transaction for an internal ``upmsd`` state change."""
-    conn = committer._connection()
-    with committer._commit_lock, conn.transaction():
-        position, at = committer._begin(conn)
-        txn = Txn(conn, committer.tenant_id, position, at, committer)
-        out = fn(txn)
-        committer._finish(txn)
-        return out
+    return committer.internal(fn)
 
 
 def _epochs(conn: psycopg.Connection, scopes: list[str]) -> dict[str, int]:

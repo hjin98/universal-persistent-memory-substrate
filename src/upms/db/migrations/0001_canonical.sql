@@ -244,8 +244,14 @@ CREATE TABLE canonical.event (
   stated_occurrence_time  tstzrange,
   stated_precision        text NOT NULL DEFAULT 'unknown'
                             CHECK (stated_precision IN ('exact', 'day', 'interval', 'unknown')),
+  -- "<unit>:<ciphertext sha256>:<staging run>": where the sealed payload is and
+  -- how to verify and recover it; never a digest of the plaintext (F-I3-05).
   payload_ref             text NOT NULL,
   payload_bytes           bigint NOT NULL CHECK (payload_bytes >= 0),
+  -- Keyed digest of the plaintext for ingestion-identity equality (T10 c),
+  -- under a key derived from the request key and bound to the identity, so it
+  -- confirms nothing to a reader without the key. Cleared on purge.
+  content_hmac            bytea,
   session_id              text REFERENCES canonical.session,
   declarations_state      text NOT NULL CHECK (declarations_state IN ('present', 'missing', 'not_required'))
 );

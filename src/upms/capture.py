@@ -9,28 +9,42 @@ Pipeline (§8.2):
    exceeded limit is ``capture_rejected{reason}`` before anything is stored.
 2. **Never-store check**: deterministic patterns only (``NEVER_STORE``); a
    match is ``never_store_match{category}``.
-3. **Quota**: the scope's quota is checked before staging and again inside the
-   canonical transaction; exceeding it is ``quota_exceeded``.
-4. **Payload**: a fresh data key for the event revision (its deletion unit) is
-   generated and wrapped; the payload is sealed and staged (fsync, read back,
-   verify).
-5. **Commit**, in one canonical transaction through the fenced committer: the
-   record and event, spans with their language tags, the context frame, any
-   declarations, the key-inventory row, the processing record of the language
-   tags with its input manifest, the epoch advance and an outbox row.
-6. **Publish** the staged object under its committed name, then acknowledge.
+3. **Ingestion identity** (T10 c; reading I-14): an event already captured
+   under the same identity is found before any quota is charged. Equal bytes
+   (compared by a keyed digest, never a plaintext hash, F-I3-05) are the same
+   event; different bytes are ``capture_rejected{reason:
+   ingestion_identity_conflict}`` and nothing is overwritten (F-I3-10).
+4. **Authorization and quota**: direct entry is the scope owner's, and needs
+   the current ``write`` right (F-I3-06); the quota is checked before staging
+   and again inside the canonical transaction.
+5. **Language tags**: the language identifier is a processor, so its input
+   manifest and an attempt record (outcome ``uncertain``) commit **before** it
+   receives the text (D4 §5.2 ``input_manifest``; F-I3-13); its completed
+   output is a second processing record in the capture's commit.
+6. **Payload**: a fresh data key for the event revision (its deletion unit);
+   the payload is sealed and staged (fsync, read back, verify).
+7. **Commit** in one canonical transaction: record and event, spans, context
+   frame, declarations (each referent re-checked with the real read
+   evaluation, F-I3-07), key inventory, the language processing output, epoch
+   and outbox.
+8. **Publish and acknowledge**: every acknowledgement, a replay or an
+   ingestion duplicate included, first establishes that the event's payload is
+   published, completing the publish from the staged object if needed;
+   otherwise it reports ``payload_unavailable`` (F-I3-04).
 
-Same ingestion identity and same bytes is the same event; same identity and
-different bytes is refused with ``capture_rejected{reason:
-ingestion_identity_conflict}`` and nothing is overwritten (T10 c; reading I-14).
+Refusals are stored as the request's result (§6.2), under the target scope
+when it exists and otherwise the tenant user's personal scope (F-I3-09).
+
+``payload_ref`` is ``<unit>:<ciphertext sha256>:<staging run>``: enough to read
+the object through ``ObjectStore.get`` and to recover an interrupted publish.
 
 Not here: a data replica's payload mirror (§8.2 step 4, profile §3.5) and
-start-up recovery of interrupted publishes (§8.2 step 7) belong to ``upmsd``'s
-start-up; the session-bound capture operations need sessions and releases.
+start-up recovery from the mirror or a backup (§8.2 step 7).
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import re
 
@@ -38,11 +52,11 @@ import psycopg
 from psycopg.types.json import Jsonb
 from dataclasses import dataclass
 
-from . import crypto, lang
-from .committer import CommitResult, Committer, Txn
+from . import authz, canonical, crypto, lang
+from .committer import TERMINAL, CommitResult, Committer, Txn
 from .errors import UpmsError
 from .ids import new_id
-from .objectstore import ObjectStore
+from .objectstore import ObjectStore, ObjectUnavailable
 
 MAX_INLINE_BYTES = 1 << 20
 
@@ -132,66 +146,141 @@ def _quota(conn, scope: str, adding: int) -> None:
         raise UpmsError("quota_exceeded")
 
 
+def content_hmac(committer: Committer, namespace: str, message_id: str, text: bytes) -> bytes:
+    """Keyed digest of an ingested payload, bound to its ingestion identity (F-I3-05)."""
+    msg = canonical.dumps([committer.tenant_id, namespace, message_id]) + b"|" + text
+    return hmac.new(committer.content_key(), b"upms/content/v1|" + msg, hashlib.sha256).digest()
+
+
+def parse_payload_ref(ref: str) -> tuple[str, str, str]:
+    unit, digest, run = ref.split(":")
+    return unit, digest, run
+
+
+def ensure_published(committer: Committer, store: ObjectStore, revision_id: str) -> None:
+    """Establish that the event's sealed payload is published before acknowledging (F-I3-04)."""
+    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+        row = c.execute("SELECT payload_ref FROM canonical.event WHERE revision_id = %s",
+                        (revision_id,)).fetchone()
+    if row is None:
+        raise UpmsError("payload_unavailable", reason="no_event")
+    unit, digest, run = parse_payload_ref(row[0])
+    try:
+        store.get(unit, digest)
+        return
+    except ObjectUnavailable:
+        pass
+    staged = store.find_staged(run, unit, digest)
+    if staged is None:
+        raise UpmsError("payload_unavailable", reason="not_published")
+    store.publish(staged)
+    store.get(unit, digest)
+
+
+def _ingested(conn, tenant: str, namespace: str, message_id: str | None):
+    if message_id is None:
+        return None
+    return conn.execute(
+        "SELECT revision_id, content_hmac FROM canonical.event WHERE tenant_id = %s"
+        " AND source_namespace = %s AND source_message_id = %s AND source_revision IS NULL",
+        (tenant, namespace, message_id)).fetchone()
+
+
 def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, request_id: str,
                    scope: str, text: bytes, input_modes: list[ClassRun] | None = None,
                    source_namespace: str = "upms-cli", source_message_id: str | None = None,
                    declarations: list[dict] | None = None, time_zone: str | None = None) -> CommitResult:
-    payload_digest = hashlib.sha256(text).hexdigest()
-    logical = {"scope": scope, "payload_sha256": payload_digest,
+    caller = authz.Caller(principal)
+    logical = {"scope": scope, "payload_sha256": hashlib.sha256(text).hexdigest(),
                "input_modes": None if input_modes is None
                else [[r.byte_start, r.byte_end, r.source_class] for r in input_modes],
                "source_namespace": source_namespace, "source_message_id": source_message_id,
                "declarations": declarations or [], "time_zone": time_zone}
+    equality = content_hmac(committer, source_namespace, source_message_id, text) \
+        if source_message_id is not None else None
 
     def authorize(txn: Txn) -> None:
-        # Direct entry is the owner's (§8.1); the scope must be theirs (§7.1, own scope).
-        row = txn.conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s",
-                               (scope,)).fetchone()
-        if row is None or row[0] != principal:
-            raise UpmsError("not_found_or_unauthorized")
+        _authorize(txn.conn, caller, scope)
+
+    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+        result_scope = committer.result_scope_for(c, principal, scope)
 
     def commit(apply) -> CommitResult:
         return committer.commit(principal=principal, request_id=request_id,
                                 operation="capture_direct", logical_args=logical,
-                                result_scope=scope, authorize=authorize, apply=apply)
+                                result_scope=result_scope, authorize=authorize, apply=apply)
+
+    def finish(result: CommitResult) -> CommitResult:
+        if result.outcome == "committed":
+            ensure_published(committer, store, result.result["revision_id"])
+        return result
+
+    def duplicate(txn: Txn) -> dict | None:
+        """The ingestion-identity check, run before any quota is charged (F-I3-10)."""
+        prior = _ingested(txn.conn, txn.tenant_id, source_namespace, source_message_id)
+        if prior is None:
+            return None
+        if prior[1] is not None and hmac.compare_digest(bytes(prior[1]), equality):
+            return {"revision_id": prior[0], "existing": True}
+        raise UpmsError("capture_rejected", reason="ingestion_identity_conflict")
 
     try:
-        decoded = _limits(text)                          # §8.2 steps 1-3, before anything is staged
+        decoded = _limits(text)                          # §8.2 steps 1-2, before anything is stored
         _never_store(decoded)
         runs = _class_runs(text, input_modes)
-        spans = spans_for(text, runs)
+        if not all(_on_boundary(text, r.byte_start) and _on_boundary(text, r.byte_end) for r in runs):
+            raise UpmsError("capture_rejected", reason="input_mode_marks")
         with psycopg.connect(committer.conninfo, autocommit=True) as c:
+            _authorize(c, caller, scope)
+            if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:
+                # Resolved inside the commit, before quota (equal bytes: the same event).
+                return finish(commit(lambda txn: duplicate(txn) or _never_new(txn)))
             _quota(c, scope, len(text))
             scope_key_ref = committer.scope_key_ref(c, scope)
     except UpmsError as refusal:
-        # The refusal is the call's first result and is stored like any other (§6.2).
+        if refusal.code not in TERMINAL:
+            raise
         def refuse(txn: Txn, e: UpmsError = refusal) -> dict:
             raise e
         return commit(refuse)
 
     rev, run_id, key_id = new_id(), new_id(), new_id()
+    classes = sorted({r.source_class for r in runs})
+    manifest, attempt = new_id(), new_id()
+
+    def record_attempt(txn: Txn) -> None:
+        # §5.2: the manifest is committed before the processor receives input (F-I3-13).
+        txn.insert("input_manifest", {
+            "manifest_id": manifest, "processor_identity": DETECTOR_VERSION,
+            "input_revisions": [{"revision_id": rev, "source_classes": classes,
+                                 "payload_bytes": len(text)}],
+            "versions": {"detector": DETECTOR_VERSION, "rule": "I-12"},
+            "snapshot_position": txn.position, "input_coverage": {"bytes": len(text)}})
+        txn.insert("record", {"revision_id": attempt, "logical_id": attempt, "kind": "processing",
+                              "home_scope": scope, "owner": principal, "schema_version": 1,
+                              "source_classes": classes})
+        txn.insert("processing", {
+            "revision_id": attempt, "processing_kind": "language_tags", "invoker": "capture",
+            "input_manifest_ref": manifest, "program_version": DETECTOR_VERSION,
+            "configuration_ref": "lang.THRESHOLD=0.8", "outcome": "uncertain",
+            "started_at": txn.committed_at})
+
+    committer.internal(record_attempt)
+    spans = spans_for(text, runs)                        # the processor receives input only now
     key = os.urandom(crypto.KEY_BYTES)
     wrapped = committer.kms.wrap(scope_key_ref, key, crypto.wrap_context(committer.tenant_id, key_id, 1, rev))
-    staged = store.stage(run_id, rev, crypto.seal(key, committer.tenant_id, rev, "payload", text))
-    published: dict = {}
+    sealed = crypto.seal(key, committer.tenant_id, rev, "payload", text)
+    staged = store.stage(run_id, rev, sealed)
+    payload_ref = f"{rev}:{staged.digest}:{run_id}"
+
     def apply(txn: Txn) -> dict:
-        if source_message_id is not None:
-            prior = txn.conn.execute(
-                "SELECT revision_id, payload_ref FROM canonical.event WHERE tenant_id = %s"
-                " AND source_namespace = %s AND source_message_id = %s AND source_revision IS NULL",
-                (txn.tenant_id, source_namespace, source_message_id)).fetchone()
-            if prior is not None:
-                if prior[1].split(":", 1)[1] == payload_digest:
-                    return {"revision_id": prior[0], "existing": True}
-                raise UpmsError("capture_rejected", reason="ingestion_identity_conflict")
+        dup = duplicate(txn)
+        if dup is not None:
+            return dup
         _quota(txn.conn, scope, len(text))
         for d in declarations or []:
             if d.get("kind") == "referent":
-                ok = txn.conn.execute(
-                    "SELECT 1 FROM canonical.record WHERE revision_id = %s AND home_scope IN"
-                    " (SELECT scope_id FROM canonical.scope WHERE owner = %s)",
-                    (d.get("referent_ref"), principal)).fetchone()
-                if ok is None:
+                if "r" not in authz.rights_on(txn.conn, caller, str(d.get("referent_ref"))):
                     raise UpmsError("declaration_referent_unreadable")
             elif d.get("kind") not in ("index_term", "none"):
                 raise UpmsError("capture_rejected", reason="declaration_kind")
@@ -200,7 +289,6 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
             "wrapped_key": wrapped, "scope_key_ref": scope_key_ref,
             "copies": [{"wrapper": "kms", "identity": scope_key_ref}], "state": "live"})
         txn._unit_keys[rev] = (key, committer.key_cache.clock())
-        classes = sorted({c for _, _, c, _ in spans})
         txn.insert("record", {"revision_id": rev, "logical_id": new_id(), "kind": "event",
                               "home_scope": scope, "owner": principal, "schema_version": 1,
                               "source_classes": classes})
@@ -208,8 +296,8 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
             "revision_id": rev, "channel": "direct_entry", "witness_principal": principal,
             "transmitter_identity": "cli", "source_namespace": source_namespace,
             "source_message_id": source_message_id, "observed_at": txn.committed_at,
-            "observed_precision": "exact", "payload_ref": f"{rev}:{payload_digest}",
-            "payload_bytes": len(text),
+            "observed_precision": "exact", "payload_ref": payload_ref, "payload_bytes": len(text),
+            "content_hmac": equality,
             "declarations_state": "present" if declarations else "not_required"})
         for no, (a, b, cls, t) in enumerate(spans):
             txn.insert("span", {"revision_id": rev, "span_no": no, "byte_start": a, "byte_end": b,
@@ -228,26 +316,31 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                 "referent_ref": d.get("referent_ref"),
                 "sealed": txn.seal(rev, scope, f"declaration:{no}",
                                    {"mention": d.get("mention"), "term": d.get("term")})})
-        manifest, proc = new_id(), new_id()
-        txn.insert("input_manifest", {
-            "manifest_id": manifest, "processor_identity": DETECTOR_VERSION,
-            "input_revisions": [{"revision_id": rev, "source_classes": classes}],
-            "versions": {"detector": DETECTOR_VERSION, "rule": "I-12"},
-            "snapshot_position": txn.position, "input_coverage": {"spans": len(spans)}})
-        txn.insert("record", {"revision_id": proc, "logical_id": proc, "kind": "processing",
+        output = new_id()
+        txn.insert("record", {"revision_id": output, "logical_id": output, "kind": "processing",
                               "home_scope": scope, "owner": principal, "schema_version": 1,
                               "source_classes": classes})
         txn.insert("processing", {
-            "revision_id": proc, "processing_kind": "language_tags", "invoker": "capture",
+            "revision_id": output, "processing_kind": "language_tags", "invoker": "capture",
             "input_manifest_ref": manifest, "program_version": DETECTOR_VERSION,
             "configuration_ref": "lang.THRESHOLD=0.8", "output_ref": rev, "outcome": "completed",
             "started_at": txn.committed_at, "completed_at": txn.committed_at})
         txn.advance_epoch(scope)
         txn.outbox("event_committed", [rev])
-        published["staged"] = staged
         return {"revision_id": rev, "spans": len(spans)}
 
-    result = commit(apply)
-    if result.outcome == "committed" and "staged" in published:
-        store.publish(published["staged"])               # §8.2 step 6: then acknowledge
-    return result
+    return finish(commit(apply))
+
+
+def _authorize(conn, caller: authz.Caller, scope: str) -> None:
+    """Direct entry is the scope owner's (§8.1) and needs the current ``write`` right (F-I3-06)."""
+    row = conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s", (scope,)).fetchone()
+    if row is None or row[0] != caller.principal:
+        raise UpmsError("not_found_or_unauthorized")
+    authz.require_scope(conn, caller, scope, "w")
+
+
+def _never_new(txn: Txn) -> dict:
+    # The identity was seen before the commit; it cannot have disappeared under the fence
+    # unless the event was deleted, in which case the capture is refused, not recreated.
+    raise UpmsError("capture_rejected", reason="ingestion_identity_conflict")

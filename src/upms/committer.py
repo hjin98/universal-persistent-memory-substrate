@@ -342,6 +342,38 @@ class Committer:
         for kind, refs in txn._outbox:
             txn.insert("outbox", {"event_kind": kind, "refs": refs})
 
+    def internal(self, fn: Callable[[Txn], object]) -> object:
+        """One fenced canonical transaction for an internal ``upmsd`` state change: no request
+        identity, no result record (release rights, processing attempts)."""
+        conn = self._connection()
+        with self._commit_lock, conn.transaction():
+            position, at = self._begin(conn)
+            txn = Txn(conn, self.tenant_id, position, at, self)
+            out = fn(txn)
+            self._finish(txn)
+            return out
+
+    def result_scope_for(self, conn: psycopg.Connection, principal: str, target_scope: str | None) -> str:
+        """A scope whose key can protect a request's result record: the target scope if it exists
+        in this tenant, else the tenant's human user's personal scope (F-I3-09). Which one is
+        used says nothing to the caller about whether the target exists."""
+        if target_scope is not None:
+            row = conn.execute("SELECT 1 FROM canonical.scope WHERE scope_id = %s AND tenant_id = %s",
+                               (target_scope, self.tenant_id)).fetchone()
+            if row is not None:
+                return target_scope
+        row = conn.execute(
+            "SELECT s.scope_id FROM canonical.scope s JOIN canonical.principal p ON p.principal_id = s.owner"
+            " WHERE s.tenant_id = %s AND s.scope_type = 'personal' AND p.principal_kind = 'human'"
+            " ORDER BY (s.owner = %s) DESC LIMIT 1", (self.tenant_id, principal)).fetchone()
+        if row is None:
+            raise UpmsError("not_found_or_unauthorized")
+        return row[0]
+
+    def content_key(self) -> bytes:
+        """Key for keyed digests of content (ingestion equality), derived from the request key."""
+        return hmac.new(self.request_key, b"upms/content-key/v1", hashlib.sha256).digest()
+
     def binding(self, principal: str, request_id: str, operation: str, logical_args: dict) -> dict:
         """The request's identity without content, as a log entry carries it (§14.1)."""
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
