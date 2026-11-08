@@ -274,6 +274,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Eighth_Review_Repairs.md` | Review request (OpenAI Astra) | Repairs of F-I8-01 and F-I8-02 and the implementation as repaired (increments 1 to 4) |
 | `UPMS_Slice_1a_Core_Eighth_Review_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for increments 1 to 4 as repaired on one blocking finding, F-I9-01 (concurrent publication retries share a temporary file); nonblocking F-I9-02 (P-1 bound the previous schema), F-I9-03 (database tenant claim broader than the constraints); F-I8-01 and F-I8-02 closed |
 | `UPMS_Review_Request_Slice_1a_Core_Ninth_Review_Repairs.md` | Review request (OpenAI Astra) | Repairs of F-I9-01 to F-I9-03 and the implementation as repaired (increments 1 to 4) |
+| `UPMS_Slice_1a_Core_Ninth_Review_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for the Slice 1a-core implementation, increments 1 to 4 as repaired, within their stated scope; F-I9-01 to F-I9-03 closed; nonblocking F-I10-01 open (start-up resolution reauthorizes a committed permission change after deciding it) |
 | `UPMS_Owner_Questions_6_2026-11-08.md` | Owner questions | Ratify D4 0.38 with evidence 1.40 (D-150; Astra PASS); name the second machine for Gate 0 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

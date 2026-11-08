@@ -191,6 +191,16 @@ Unlogged refusals take their result scope from `Committer.result_scope_for`, whi
 | F-I9-02 P-1 bound the previous schema | P-1 rerun on the current schema; `probes/gate0/results/p1_migrations.json` names its digest | — |
 | F-I9-03 database tenant claim | The remaining ten references made tenant-bound; the claim narrowed to what the schema enforces | `test_every_canonical_reference_is_tenant_bound` |
 
+## Tenth review: PASS
+
+Astra's tenth review (`workplans/active/UPMS_Slice_1a_Core_Ninth_Review_Repairs_Astra_Review.md`) gave **PASS for increments 1 to 4 as repaired, within their stated scope**, with nonblocking F-I10-01 open. It is repaired since:
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| F-I10-01 start-up reauthorizes a committed operation | Internal resolution returns the recorded outcome without executing the operation again; a caller's retry is still authorized | `test_i10_01_startup_decides_a_self_revocation_without_reauthorizing` |
+
+The PASS is a technical review outside the author family; it is not implementation acceptance, which needs the Gate 1a-core evidence, nor Gate 0.
+
 Schema version 1 was corrected in place rather than by later migrations, since no deployed database exists; its digest changed accordingly.
 
 ## Not yet implemented

@@ -223,6 +223,12 @@ MUTANTS += [
      ["test_every_canonical_reference_is_tenant_bound"]),
 ]
 
+MUTANTS += [
+    ("i10_01_internal_resolution_reauthorizes", "F-I10-01", "upms/logged.py",
+     [("            if request_id is None:\n                # Internal resolution decides", "            if False:\n                # Internal resolution decides")],
+     ["test_i10_01_startup_decides_a_self_revocation_without_reauthorizing"]),
+]
+
 EQUIVALENT = [
     ("i3_01_validate_first", "F-I3-01", "Validating before looking up the pending entry: since F-I4-01 the committer "
      "itself refuses a request reference held by a pending log entry, so the refusal path conflicts either way; "

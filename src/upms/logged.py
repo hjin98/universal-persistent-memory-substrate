@@ -234,10 +234,15 @@ class LoggedOperations:
                            " WHERE tenant_id = %s AND log_position = %s",
                            (self.committer.tenant_id, entry["position"])).fetchone()
         if row is not None:                     # step 3 already ran: decide from its row
+            stored = self.committer.open_result(conn, row[1])
+            recorded = CommitResult(row[2], row[0], stored, True, row[1])
             if entry["position"] not in self.log.resolved():
-                stored = self.committer.open_result(conn, row[1])
-                self._decide(entry, CommitResult(row[2], row[0], stored, True, row[1]), request_id)
-            return self.committer.commit_bound(
+                self._decide(entry, recorded, request_id)
+            if request_id is None:
+                # Internal resolution decides from the recorded outcome; it does not execute the
+                # completed operation again, so it needs no current authorization (F-I10-01).
+                return recorded
+            return self.committer.commit_bound(                  # a caller's retry: authorized
                 binding=binding, operation=entry["kind"], result_scope="",
                 authorize=lambda txn: handler.authorize(txn.conn, binding["principal"],
                                                         entry["replayable_state"]),

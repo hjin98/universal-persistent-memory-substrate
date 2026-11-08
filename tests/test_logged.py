@@ -303,6 +303,33 @@ class Logged(LogCase):
         self.assertEqual(restarted.resolve_unresolved(), [(self.start + 1, "committed")])
         self.assertEqual(self.kinds(), [("permission_revision", None), ("commit", 1)])
 
+    def test_i10_01_startup_decides_a_self_revocation_without_reauthorizing(self):
+        rid = new_id()
+        revoke = self.args([{"who": "owner", "rights": "rw--"}])
+        try:
+            with mock.patch.object(LoggedOperations, "_decide", side_effect=SystemExit("crash")):
+                with self.assertRaises(SystemExit):
+                    self.set_perms(rid, revoke)                  # committed, then crashed before deciding
+            # A later operation entry, already logged, which this pass must also reach.
+            p = PermissionRevision().prepare(self.committer._connection(), self.ids["owner"],
+                                             PermissionRevision().validate(self.args(OPEN)))
+            self.log.append({"kind": "permission_revision", "time": "t",
+                             "request_binding": self.committer.binding(self.ids["owner"], new_id(),
+                                                                       "permission_revision", {}),
+                             "allocated_ids": p.allocated_ids, "result_id": new_id(),
+                             "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
+                             "preconditions": p.preconditions, "result_scope": p.result_scope})
+            out = self.new_ops().resolve_unresolved(startup=False)   # one pass, no exception
+            self.assertEqual(out[0], (self.start + 1, "committed"))
+            self.assertEqual(len(out), 2)                        # it reached the later entry too
+            self.assertEqual([k for k, p_ in self.kinds() if p_ == 1], ["commit"])   # one decision
+        finally:
+            self.sql("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id,"
+                     " commit_position, committed_at, entries) VALUES (%s, %s, %s, 1, now(), %s)",
+                     (self.ids["scope"], self.revision() + 1, self.tenant,
+                      '[{"who": "owner", "rights": "rwcm"}]'))
+            self.ops.resolve_unresolved(startup=False)
+
     def test_f08_decided_effect_reapplies_from_the_entry(self):
         r = self.set_perms(new_id(), args=self.args(CLOSED))
         entry = self.log.entries()[self.start].body
