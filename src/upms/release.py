@@ -167,6 +167,10 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
 def begin_send(committer: Committer, right_id: str) -> None:
     """The send owner asks to write; refused with ``release_revoked`` once fenced (§13.2)."""
     def fn(txn: Txn) -> None:
+        # A right over a scope contained at start-up may not begin sending (F-I7-01).
+        _, scopes, _, _ = _state(txn.conn, txn.tenant_id, right_id)
+        for s in scopes:
+            committer.check_open(s)
         state = _move(txn.conn, txn.tenant_id, right_id, ("committed",), "sending")
         if state == "fenced":
             raise UpmsError("release_revoked")
@@ -191,29 +195,40 @@ def cancel(committer: Committer, right_id: str) -> None:
     _internal(committer, lambda txn: _move(txn.conn, txn.tenant_id, right_id, OPEN_STATES, "cancelled"))
 
 
-def fence(txn: Txn, scopes: list[str]) -> list[str]:
+@dataclass(frozen=True)
+class Fence:
+    """What a barrier's committing transaction fenced, and its cutoff: the barrier epoch each
+    scope reaches with this barrier. Only rights recorded below the cutoff are older (§13.2)."""
+
+    fenced: list[str]
+    cutoff: dict[str, int]
+
+
+def fence(txn: Txn, scopes: list[str]) -> Fence:
     """In a barrier's committing transaction: advance the scopes' barrier epochs and fence every
     ``held`` or ``committed`` right over them recorded at an older epoch (§13.2)."""
     for s in scopes:
         txn.advance_epoch(s, evidence=False, barrier=True)   # applied when the transaction finishes
+    current = _epochs(txn.conn, txn.tenant_id, scopes)
+    cutoff = {s: e + 1 for s, e in current.items()}           # the epoch this barrier establishes
     fenced = []
     for right, rscopes, recorded in txn.conn.execute(
             "SELECT right_id, release_scope_set, barrier_epochs_at_check FROM canonical.release_right"
             " WHERE tenant_id = %s AND state IN ('held', 'committed') FOR UPDATE",
             (txn.tenant_id,)).fetchall():
-        # The new epoch is the current one plus one, so every recorded epoch is older.
-        current = _epochs(txn.conn, txn.tenant_id, scopes)
-        if any(s in rscopes and recorded.get(s, -1) <= current.get(s, 0) for s in scopes):
+        if any(s in rscopes and recorded.get(s, -1) < cutoff[s] for s in cutoff):
             txn.conn.execute("UPDATE canonical.release_right SET state = 'fenced' WHERE right_id = %s",
                              (right,))
             fenced.append(right)
-    return fenced
+    return Fence(fenced, cutoff)
 
 
-def wait_for_senders(committer: Committer, scopes: list[str],
+def wait_for_senders(committer: Committer, cutoff: dict[str, int],
                      deadline_seconds: float = BARRIER_DEADLINE_SECONDS,
                      clock=time.monotonic, sleep=time.sleep) -> None:
-    """After the barrier commits: wait until no right over the scopes is sending or uncertain.
+    """After the barrier commits: wait until no right **older than the barrier** (recorded below
+    its cutoff epoch) over its scopes is sending or uncertain (§13.2; F-I7-03). Rights taken
+    after the barrier do not hold it up.
 
     At the deadline raises ``barrier_deadline_failed``; the barrier's restriction is
     already committed and stays so, and the caller's request stays pending.
@@ -221,10 +236,12 @@ def wait_for_senders(committer: Committer, scopes: list[str],
     end = clock() + deadline_seconds
     with psycopg.connect(committer.conninfo, autocommit=True) as c:
         while True:
-            busy = c.execute(
+            busy = sum(c.execute(
                 "SELECT count(*) FROM canonical.release_right WHERE tenant_id = %s"
-                " AND state IN ('sending', 'uncertain') AND release_scope_set ?| %s",
-                (committer.tenant_id, scopes)).fetchone()[0]
+                " AND state IN ('sending', 'uncertain') AND release_scope_set ? %s"
+                " AND (barrier_epochs_at_check ->> %s)::bigint < %s",
+                (committer.tenant_id, scope, scope, epoch)).fetchone()[0]
+                for scope, epoch in cutoff.items())
             if busy == 0:
                 return
             if clock() >= end:

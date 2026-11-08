@@ -182,6 +182,20 @@ MUTANTS += [
      ["test_i6_05_exclusion_after_preflight_is_honoured"]),
 ]
 
+MUTANTS += [
+    ("i7_01_send_ignores_containment", "F-I7-01", "upms/release.py",
+     [("        for s in scopes:\n            committer.check_open(s)\n        state = _move(", "        state = _move(")],
+     ["test_failed_precondition_at_startup_is_contained"]),
+    ("i7_02_capture_any_tenant", "F-I7-02", "upms/capture.py",
+     [("\" WHERE s.scope_id = %s AND s.tenant_id = %s AND p.tenant_id = %s\",",
+       "\" WHERE s.scope_id = %s AND (s.tenant_id = %s OR true) AND (p.tenant_id = %s OR true)\",")],
+     ["test_i7_02_another_tenants_owner_and_scope_are_refused"]),
+    ("i7_03_wait_for_every_right", "F-I7-03", "upms/release.py",
+     [("\" AND (barrier_epochs_at_check ->> %s)::bigint < %s\",",
+       "\" AND ((barrier_epochs_at_check ->> %s)::bigint < %s OR true)\",")],
+     ["test_barrier_does_not_wait_for_newer_rights"]),
+]
+
 EQUIVALENT = [
     ("i3_01_validate_first", "F-I3-01", "Validating before looking up the pending entry: since F-I4-01 the committer "
      "itself refuses a request reference held by a pending log entry, so the refusal path conflicts either way; "

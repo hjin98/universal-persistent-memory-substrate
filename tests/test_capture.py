@@ -305,6 +305,21 @@ class CaptureRepairs(TenantCase):
             self.sql("DELETE FROM canonical.scope_config WHERE scope_id = %s AND revision_no ="
                      " (SELECT max(revision_no) FROM canonical.scope_config WHERE scope_id = %s)", (scope, scope))
 
+    def test_i7_02_another_tenants_owner_and_scope_are_refused(self):
+        from unittest import mock
+        from .base import second_tenant
+        b = second_tenant(self.core_dsn)
+        try:
+            manifests = self.sql("SELECT count(*) FROM canonical.input_manifest")[0][0]
+            with mock.patch("upms.capture.spans_for") as tagger:
+                r = capture_direct(self.committer, self.store, principal=b["owner"], request_id=new_id(),
+                                   scope=b["scope"], text=b"cross-tenant")
+            tagger.assert_not_called()
+            self.assertEqual(r.result, {"error": "not_found_or_unauthorized"})
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.input_manifest")[0][0], manifests)
+        finally:
+            b["committer"].close()
+
     def test_i5_07_processing_output_carries_m(self):
         r = self.cap(b"typed text only", input_modes=[ClassRun(0, 15, "A")])
         rev = r.result["revision_id"]

@@ -163,6 +163,14 @@ Each is a D4 concretization choice. If a reviewer finds that one changes the spe
 | F-I6-04 containment elsewhere | `Committer.contained` and `check_open`, checked by log-first operations, capture and release | `test_failed_precondition_at_startup_is_contained` |
 | F-I6-05 stale eligibility | Eligibility read and bound in the fenced attempt admission with its manifest | `test_i6_05_exclusion_after_preflight_is_honoured` |
 
+## Review repairs (seventh review)
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| F-I7-01 a committed right sends after containment | `begin_send` checks the right's scopes against the containment in its fenced transaction | `test_failed_precondition_at_startup_is_contained` |
+| F-I7-02 cross-tenant capture | Owner and scope bound to the committer's tenant before processing admission and again under the fence | `test_i7_02_another_tenants_owner_and_scope_are_refused` |
+| F-I7-03 a barrier waits for newer rights | `fence` returns the barrier's cutoff epochs; `wait_for_senders` counts only rights recorded below them | `test_barrier_does_not_wait_for_newer_rights` |
+
 Schema version 1 was corrected in place rather than by later migrations, since no deployed database exists; its digest changed accordingly.
 
 ## Not yet implemented

@@ -313,6 +313,10 @@ class StartupContainment(LogCase):
     """SC-I2-01, interim: at start-up a failed precondition contains the scope (§14.4)."""
 
     def test_failed_precondition_at_startup_is_contained(self):
+        from upms import release as release_module
+        from upms.authz import Caller
+        right = release_module.hold(self.committer, scopes=[self.ids["scope"]], connection_id="c", process_id="p")
+        release_module.commit(self.committer, right, caller=Caller(self.ids["owner"]), operation="recall", items=[])
         rid, args = new_id(), self.args()
         self.off.up = False
         with self.assertRaises(UpmsError):
@@ -342,6 +346,11 @@ class StartupContainment(LogCase):
         with self.assertRaises(UpmsError) as e:
             release.hold(self.committer, scopes=[self.ids["scope"]], connection_id="c", process_id="p")
         self.assertEqual(e.exception.code, "restore_unresolved")
+        with self.assertRaises(UpmsError) as e:                  # a right committed before (F-I7-01)
+            release.begin_send(self.committer, right.right_id)
+        self.assertEqual(e.exception.code, "restore_unresolved")
+        self.assertEqual(self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s",
+                                  (right.right_id,)), [("committed",)])
         self.committer.contained.clear()
 
 

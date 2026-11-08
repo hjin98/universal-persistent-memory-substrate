@@ -212,7 +212,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
 
     def authorize(txn: Txn) -> None:
         committer.check_open(scope)
-        _authorize(txn.conn, caller, scope)
+        _authorize(txn.conn, caller, scope, txn.tenant_id)
 
     with psycopg.connect(committer.conninfo, autocommit=True) as c:
         result_scope = committer.result_scope_for(c, principal, scope)
@@ -246,7 +246,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
             raise UpmsError("capture_rejected", reason="input_mode_marks")
         committer.check_open(scope)                      # contained at start-up (F-I6-04)
         with psycopg.connect(committer.conninfo, autocommit=True) as c:
-            _authorize(c, caller, scope)
+            _authorize(c, caller, scope, committer.tenant_id)
             if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:
                 # Resolved inside the commit, before quota (equal bytes: the same event).
                 return finish(commit(lambda txn: duplicate(txn) or _never_new(txn)))
@@ -270,6 +270,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
     def record_attempt(txn: Txn) -> bool:
         # §5.2: the manifest is committed before the processor receives input (F-I3-13), and
         # eligibility is read and bound in this same fenced transaction (F-I6-05).
+        _authorize(txn.conn, caller, scope, txn.tenant_id)   # bound again under the fence (F-I7-02)
         ok, config_revision = _language_processor_eligible(txn.conn, scope)
         if not ok:
             return False
@@ -370,9 +371,13 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
     return finish(commit(apply))
 
 
-def _authorize(conn, caller: authz.Caller, scope: str) -> None:
-    """Direct entry is the scope owner's (§8.1) and needs the current ``write`` right (F-I3-06)."""
-    row = conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s", (scope,)).fetchone()
+def _authorize(conn, caller: authz.Caller, scope: str, tenant: str) -> None:
+    """Direct entry is the scope owner's (§8.1), in the committer's tenant (F-I7-02), and needs
+    the current ``write`` right (F-I3-06)."""
+    row = conn.execute(
+        "SELECT s.owner FROM canonical.scope s JOIN canonical.principal p ON p.principal_id = s.owner"
+        " WHERE s.scope_id = %s AND s.tenant_id = %s AND p.tenant_id = %s",
+        (scope, tenant, tenant)).fetchone()
     if row is None or row[0] != caller.principal:
         raise UpmsError("not_found_or_unauthorized")
     authz.require_scope(conn, caller, scope, "w")

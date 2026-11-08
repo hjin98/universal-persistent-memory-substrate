@@ -50,7 +50,7 @@ class Releases(TenantCase):
         held, committed = self.held(), self.held()
         release.commit(self.committer, committed, caller=Caller(self.ids["owner"]), operation="recall",
                        items=[item])
-        fenced = release._internal(self.committer, lambda t: release.fence(t, [self.ids["scope"]]))
+        fenced = release._internal(self.committer, lambda t: release.fence(t, [self.ids["scope"]])).fenced
         self.assertEqual(set(fenced), {held.right_id, committed.right_id})
         with self.assertRaises(UpmsError) as e:
             release.begin_send(self.committer, committed.right_id)
@@ -70,18 +70,34 @@ class Releases(TenantCase):
         h = self.held()
         release.commit(self.committer, h, caller=Caller(self.ids["owner"]), operation="recall", items=[item])
         release.begin_send(self.committer, h.right_id)
+        cutoff = release._internal(self.committer, lambda t: release.fence(t, [self.ids["scope"]])).cutoff
         t = [0.0]
         with self.assertRaises(UpmsError) as e:
-            release.wait_for_senders(self.committer, [self.ids["scope"]], deadline_seconds=1.0,
+            release.wait_for_senders(self.committer, cutoff, deadline_seconds=1.0,
                                      clock=lambda: t[0], sleep=lambda s: t.__setitem__(0, t[0] + 0.5))
         self.assertEqual(e.exception.code, "barrier_deadline_failed")
         release.connection_lost(self.committer, h.right_id)
         self.assertEqual(self.state(h.right_id), "uncertain")            # still blocking
         with self.assertRaises(UpmsError):
-            release.wait_for_senders(self.committer, [self.ids["scope"]], deadline_seconds=0.0)
+            release.wait_for_senders(self.committer, cutoff, deadline_seconds=0.0)
         release.process_exited(self.committer, h.right_id)
         self.assertEqual(self.state(h.right_id), "aborted")
-        release.wait_for_senders(self.committer, [self.ids["scope"]], deadline_seconds=0.0)
+        release.wait_for_senders(self.committer, cutoff, deadline_seconds=0.0)
+
+    def test_barrier_does_not_wait_for_newer_rights(self):              # F-I7-03
+        item = self.note()
+        older = self.held()
+        release.commit(self.committer, older, caller=Caller(self.ids["owner"]), operation="recall", items=[item])
+        release.begin_send(self.committer, older.right_id)
+        cutoff = release._internal(self.committer, lambda t: release.fence(t, [self.ids["scope"]])).cutoff
+        newer = self.held()                                  # taken after the barrier
+        release.commit(self.committer, newer, caller=Caller(self.ids["owner"]), operation="recall", items=[item])
+        release.begin_send(self.committer, newer.right_id)
+        with self.assertRaises(UpmsError):                   # the older sender still blocks
+            release.wait_for_senders(self.committer, cutoff, deadline_seconds=0.0)
+        release.end_send(self.committer, older.right_id)
+        release.wait_for_senders(self.committer, cutoff, deadline_seconds=0.0)   # the newer one does not
+        release.end_send(self.committer, newer.right_id)
 
     def test_epochs_moved_since_check_are_revalidated(self):
         item = self.note()
