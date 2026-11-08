@@ -1,10 +1,10 @@
 # Review-repair mutant run
 
-- Time: 2026-11-08T11:12:34+00:00
+- Time: 2026-11-08T11:44:10+00:00
 - Runner: `tests/review_mutants.py` (definitions there)
-- Source code (`src/**/*.py`, `*.sql`) SHA-256: `f553928158039340b6d1f75153506358e7ffd9f2e85dbdef06dc1191a39c076b`
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `119ab1aed4f1f3d31c689b8a8fac59ff787c7225ccc4d068dd01e82d34aac5e4`
 - Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport TCP 127.0.0.1
-- Control run: passed, 148 tests
+- Control run: passed, 151 tests
 
 | Mutant | Finding | File | Edits digest | Intended test | Failing tests | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -22,7 +22,7 @@
 | `i3_10_quota_first` | F-I3-10 | `upms/capture.py` | `b0c92962a90a` | `test_f10_duplicate_delivery_at_full_quota` | test_f10_duplicate_delivery_at_full_quota (tests.test_capture.CaptureRepairs) | **killed** |
 | `i3_11_old_fallback_group` | F-I3-11 | `upms/sessions.py` | `981ebfa59c59` | `test_per_session_resume_and_fork` | test_per_session_resume_and_fork (tests.test_sessions.Sessions) | **killed** |
 | `i3_12_owner_any_tenant` | F-I3-12 | `upms/sessions.py` | `d6a21fd9c1fc` | `test_other_tenants_owner_is_refused` | test_other_tenants_owner_is_refused (tests.test_sessions.TenantBinding) | **killed** |
-| `i3_13_tag_before_manifest` | F-I3-13 | `upms/capture.py` | `9bfa9ba7aad4` | `test_f13_manifest_commits_before_the_processor_runs` | test_f13_manifest_commits_before_the_processor_runs (tests.test_capture.CaptureRepairs) | **killed** |
+| `i3_13_tag_before_manifest` | F-I3-13 | `upms/capture.py` | `3f18bfdba127` | `test_f13_manifest_commits_before_the_processor_runs` | test_f13_manifest_commits_before_the_processor_runs (tests.test_capture.CaptureRepairs); test_i6_05_exclusion_after_preflight_is_honoured (tests.test_capture.CaptureRepairs) | **killed** |
 | `i4_01_no_reservation` | F-I4-01 | `upms/committer.py` | `3fb9053fb4d5` | `test_i4_01_other_operation_cannot_take_a_pending_identity` | test_i4_01_other_operation_cannot_take_a_pending_identity (tests.test_logged.Logged); test_i4_02_uncertain_local_append_then_retry (tests.test_logged.Logged); test_i5_01_refused_call_cannot_take_a_pending_identity (tests.test_logged.Logged); test_log_first_then_canonical_then_decision (tests.test_logged.Logged); test_offsite_outage_is_pending_then_completes (tests.test_logged.Logged) | **killed** |
 | `i4_02_no_reload` | F-I4-02 | `upms/recovery_log.py` | `7388027b5414` | `test_i4_02_uncertain_local_append_then_retry` | test_i4_02_uncertain_local_append_then_retry (tests.test_logged.Logged); test_i5_01_refused_call_cannot_take_a_pending_identity (tests.test_logged.Logged); test_log_first_then_canonical_then_decision (tests.test_logged.Logged); test_offsite_outage_is_pending_then_completes (tests.test_logged.Logged) | **killed** |
 | `i4_03_refusal_skips_publication` | F-I4-03 | `upms/capture.py` | `e78a0f6078c0` | `test_i4_03_full_quota_replay_still_publishes` | test_i4_03_full_quota_replay_still_publishes (tests.test_capture.CaptureRepairs) | **killed** |
@@ -34,11 +34,16 @@
 | `i5_01_reservation_after_authorize` | F-I5-01 | `upms/committer.py` | `c72a2589436a` | `test_i5_01_refused_call_cannot_take_a_pending_identity` | test_i5_01_refused_call_cannot_take_a_pending_identity (tests.test_logged.Logged); test_log_first_then_canonical_then_decision (tests.test_logged.Logged); test_offsite_outage_is_pending_then_completes (tests.test_logged.Logged) | **killed** |
 | `i5_01_admission_unchecked` | F-I5-01 | `upms/logged.py` | `fbc6ff663618` | `test_i5_01_admission_and_a_racing_claim` | test_i5_01_admission_and_a_racing_claim (tests.test_logged.Logged); test_i5_01_refused_call_cannot_take_a_pending_identity (tests.test_logged.Logged); test_log_first_then_canonical_then_decision (tests.test_logged.Logged); test_offsite_outage_is_pending_then_completes (tests.test_logged.Logged) | **killed** |
 | `i5_02_no_restart_sync` | F-I5-02 | `upms/recovery_log.py` | `7f6cb5ab8b2c` | `test_offsite_sync_failure_then_restart` | test_offsite_sync_failure_then_restart (tests.test_recovery_log.RestartDurability); test_unreachable_offsite_at_restart_leaves_everything_pending (tests.test_recovery_log.RestartDurability) | **killed** |
-| `i5_03_no_init_sync` | F-I5-03 | `upms/objectstore.py` | `57f5c26c5edc` | `test_initialization_makes_its_directories_durable` | test_initialization_makes_its_directories_durable (tests.test_objectstore.Store) | **killed** |
-| `i5_04_unlisted_scripts_merge` | F-I5-04 | `upms/lang.py` | `f411de9c52fd` | `test_scripts_outside_the_table_stay_apart` | test_scripts_outside_the_table_stay_apart (tests.test_lang.Tags) | **killed** |
+| `i5_03_no_init_sync` | F-I5-03 | `upms/objectstore.py` | `7eb6f2a60556` | `test_initialization_makes_its_directories_durable` | test_initialization_makes_its_directories_durable (tests.test_objectstore.Store) | **killed** |
+| `i6_01_name_prefix_scripts` | F-I5-04, F-I6-01 | `upms/lang.py` | `786b6b907266` | `test_scripts_are_unicode_scripts` | test_evaluation_set (tests.test_lang.Tags); test_kanji_in_japanese_text_is_not_chinese (tests.test_lang.Tags); test_scripts_are_unicode_scripts (tests.test_lang.Tags) | **killed** |
 | `i5_05_group_any_tenant` | F-I5-05 | `upms/sessions.py` | `0b5205e5db48` | `test_exposure_cannot_name_another_tenants_session` | test_exposure_cannot_name_another_tenants_session (tests.test_release.TenantBinding) | **killed** |
-| `i5_06_no_eligibility_check` | F-I5-06 | `upms/capture.py` | `5113e753fe34` | `test_i5_06_ineligible_language_processor_receives_nothing` | test_i5_06_ineligible_language_processor_receives_nothing (tests.test_capture.CaptureRepairs) | **killed** |
+| `i5_06_no_eligibility_check` | F-I5-06 | `upms/capture.py` | `8fd5adc1388a` | `test_i5_06_ineligible_language_processor_receives_nothing` | test_i5_06_ineligible_language_processor_receives_nothing (tests.test_capture.CaptureRepairs); test_i6_05_exclusion_after_preflight_is_honoured (tests.test_capture.CaptureRepairs) | **killed** |
 | `i5_07_no_m_class` | F-I5-07 | `upms/capture.py` | `1a42a1efb99a` | `test_i5_07_processing_output_carries_m` | test_i5_07_processing_output_carries_m (tests.test_capture.CaptureRepairs) | **killed** |
+| `i6_02_recursive_store` | F-I6-02 | `upms/objectstore.py` | `fc560019d34c` | `test_store_root_needs_an_existing_parent` | test_store_root_needs_an_existing_parent (tests.test_objectstore.Store) | **killed** |
+| `i6_03_no_directory_sync_on_open` | F-I6-03 | `upms/recovery_log.py` | `a54160d16ed2` | `test_reopen_after_failed_directory_sync` | test_reopen_after_failed_directory_sync (tests.test_recovery_log.DirectoryDurability) | **killed** |
+| `i6_03_sync_file_only` | F-I6-03 | `upms/recovery_log.py` | `6c873aa03e21` | `test_reopen_after_failed_directory_sync` | test_reopen_after_failed_directory_sync (tests.test_recovery_log.DirectoryDurability) | **killed** |
+| `i6_04_containment_local_only` | F-I6-04 | `upms/committer.py` | `073281e253ac` | `test_failed_precondition_at_startup_is_contained` | test_failed_precondition_at_startup_is_contained (tests.test_logged.StartupContainment) | **killed** |
+| `i6_05_preflight_eligibility_only` | F-I6-05 | `upms/capture.py` | `daf94e573704` | `test_i6_05_exclusion_after_preflight_is_honoured` | test_i6_05_exclusion_after_preflight_is_honoured (tests.test_capture.CaptureRepairs) | **killed** |
 
 Equivalent mutants (cannot be killed):
 
