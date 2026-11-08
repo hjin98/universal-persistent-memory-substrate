@@ -264,5 +264,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_4_D4_0_38.md` | Review request (OpenAI Astra) | Repairs of SC-I3-01 and F-I3-01 to F-I3-14, increment 4 (release, §13), D4 0.38 with evidence 1.40 and profile 0.44 |
 | `UPMS_Slice_1a_Core_Increment_4_D4_0_38_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D4 0.38 with evidence 1.40 as the successor pair of 0.36 and 1.38 (SC-I3-01 closed; profile 0.44 changes only companions); **NO-PASS** for increments 1 to 3 as repaired and for increment 4: blocking F-I4-01 to F-I4-09, nonblocking F-I4-10; I-12 not admissible as written |
 | `UPMS_Review_Request_Slice_1a_Core_Fourth_Review_Repairs.md` | Review request (OpenAI Astra) | Repairs of F-I4-01 to F-I4-10 and the implementation as repaired (increments 1 to 4) |
+| `UPMS_Owner_Questions_6_2026-11-08.md` | Owner questions | Ratify D4 0.38 with evidence 1.40 (D-150; Astra PASS); name the second machine for Gate 0 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
