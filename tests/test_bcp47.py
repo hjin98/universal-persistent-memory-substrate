@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import unittest
 
+import psycopg
+
 from upms.bcp47 import is_well_formed
+
+from .base import DbCase
 
 
 class Tags(unittest.TestCase):
@@ -22,11 +26,32 @@ class Tags(unittest.TestCase):
             with self.subTest(tag=t):
                 self.assertFalse(is_well_formed(t))
 
-    def test_sql_constraint_accepts_what_the_validator_accepts(self):
-        import re
-        from importlib import resources
-        ddl = resources.files("upms.db").joinpath("migrations", "0001_canonical.sql").read_text()
-        sql = re.compile(re.search(r"CHECK \(language ~ '([^']+)'\)", ddl).group(1))
-        for t in self.GOOD:
+
+
+class DatabaseAgrees(DbCase):
+    """The database enforces the same rules at every canonical span write (F-I2-01)."""
+
+    def test_sql_function_agrees_with_python(self):
+        tags = Tags.GOOD + Tags.BAD + ["de-DE-1901-1901", "en-a-bbb-x-a-ccc", "x-a-b", "zh-Hant-TW",
+                                        "en-US-POSIX", "abcdefghi", "en-123", "en-1234", "i-unknown"]
+        for t in tags:
             with self.subTest(tag=t):
-                self.assertIsNotNone(sql.match(t))
+                self.assertEqual(self.sql("SELECT canonical.bcp47_well_formed(%s)", (t,))[0][0],
+                                 is_well_formed(t))
+
+    def test_invalid_tag_cannot_be_written(self):
+        self.sql("INSERT INTO upms_meta.tenant (tenant_id) VALUES ('t') ON CONFLICT DO NOTHING")
+        with psycopg.connect(self.super_dsn, autocommit=True) as c:
+            c.execute("SET session_replication_role = replica")   # skip foreign keys for this check
+            row = ("r-bcp47", "t", 1, "2026-11-08T00:00:00Z", "A")
+            for tag, ok in (("de-419-DE", False), ("sl-rozaj-rozaj", False), ("x-whatever", True)):
+                with self.subTest(tag=tag):
+                    insert = ("INSERT INTO canonical.span (revision_id, span_no, tenant_id, commit_position,"
+                              " committed_at, byte_start, byte_end, source_class, language)"
+                              " VALUES (%s, %s, %s, %s, %s, 0, 1, %s, %s)")
+                    args = (row[0] + tag, 0, *row[1:], tag)
+                    if ok:
+                        c.execute(insert, args)
+                    else:
+                        with self.assertRaises(psycopg.errors.CheckViolation):
+                            c.execute(insert, args)

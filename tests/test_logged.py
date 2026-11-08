@@ -1,8 +1,9 @@
-"""Log-first operations (D4 §14.2 steps 1-4, start-up step d), with permission_revision as the kind."""
+"""Log-first operations (D4 §14.2 steps 1-4 and start-up step d; F-I2-02 to F-I2-08; SC-I2-01 interim)."""
 from __future__ import annotations
 
 import os
 import tempfile
+from unittest import mock
 
 from upms import recovery_log as rl
 from upms.errors import UpmsError
@@ -14,18 +15,10 @@ from .test_recovery_log import Unavailable
 
 KEY = b"L" * 32
 OPEN = [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "r---"}]
+CLOSED = [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "----"}]
 
 
-class StalePrecondition(PermissionRevision):
-    """Prepares against a revision that is no longer current, as a concurrent change would leave it."""
-
-    def prepare(self, conn, args):
-        p = super().prepare(conn, args)
-        p.preconditions = {"current_revision": p.preconditions["current_revision"] - 1}
-        return p
-
-
-class Logged(TenantCase):
+class LogCase(TenantCase):
     # One recovery log per tenant, as in production: positions never repeat.
     @classmethod
     def setUpClass(cls):
@@ -34,63 +27,74 @@ class Logged(TenantCase):
         cls.local = rl.FileLogCopy(os.path.join(d, "local.log"))
         cls.offfile = rl.FileLogCopy(os.path.join(d, "offsite.log"))
         cls.off = Unavailable(cls.offfile)
+        cls.off.up = True
         cls.log = rl.RecoveryLog(KEY, cls.local, cls.off)
-        cls.ops = LoggedOperations(cls.committer, cls.log,
-                                   {"permission_revision": PermissionRevision()})
+        cls.ops = cls.new_ops()
+
+    @classmethod
+    def new_ops(cls):
+        """A fresh operations object over the same log and store, as after a restart."""
+        return LoggedOperations(cls.committer, cls.log, {"permission_revision": PermissionRevision()})
 
     def setUp(self):
         self.off.up = True
-        self.log.flush_pending()
-        self.ops.resolve_unresolved()
         self.start = self.log.head
 
-    def set_perms(self, rid: str, entries=OPEN):
-        return self.ops.run(principal=self.ids["owner"], request_id=rid,
-                            operation="permission_revision",
-                            args={"scope_id": self.ids["scope"], "entries": entries})
+    def revision(self) -> int:
+        return self.sql("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
+                        (self.ids["scope"],))[0][0]
+
+    def args(self, entries=OPEN, expected=None):
+        return {"scope_id": self.ids["scope"], "entries": entries,
+                "expected_revision": self.revision() if expected is None else expected}
+
+    def set_perms(self, rid, args=None, principal=None, ops=None):
+        return (ops or self.ops).run(principal=principal or self.ids["owner"], request_id=rid,
+                                     operation="permission_revision", args=args or self.args())
 
     def kinds(self):
         """This test's entries, with positions relative to its first."""
         return [(e.body["kind"], e.body["decides"] - self.start if "decides" in e.body else None)
                 for e in self.log.entries()[self.start:]]
 
-    def revision(self) -> int:
-        return self.sql("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
-                        (self.ids["scope"],))[0][0]
+    def idem(self, rid, principal=None):
+        b = self.committer.binding(principal or self.ids["owner"], rid, "permission_revision", {})
+        return self.sql("SELECT outcome, log_position FROM canonical.idempotency WHERE request_ref = %s",
+                        (bytes.fromhex(b["request_ref"]),))
 
+
+class Logged(LogCase):
     def test_log_first_then_canonical_then_decision(self):
-        rid = new_id()
-        r = self.set_perms(rid)
+        rid, args = new_id(), self.args()
+        r = self.set_perms(rid, args)
         self.assertEqual(r.outcome, "committed")
         self.assertEqual(self.kinds(), [("permission_revision", None), ("commit", 1)])
         self.assertEqual(self.local.raw(), self.offfile.raw())
-        self.assertEqual(self.sql("SELECT log_position FROM canonical.idempotency WHERE request_id = %s",
-                                  (rid,)), [(self.start + 1,)])
-        decision = self.log.entries()[self.start + 1].body
-        self.assertEqual((decision["canonical_position"], decision["result_ref"]),
-                         (r.position, r.result_id))
-        self.assertEqual(decision["created"], [r.result["control_id"]])
-        again = self.set_perms(rid)
+        self.assertEqual(self.idem(rid), [("committed", self.start + 1)])
+        d = self.log.entries()[self.start + 1].body
+        self.assertEqual((d["canonical_position"], d["result_ref"], d["created"]),
+                         (r.position, r.result_id, [r.result["control_id"]]))
+        again = self.set_perms(rid, args)
         self.assertTrue(again.replayed)
-        self.assertEqual(self.log.head, self.start + 2)       # no new entry for a stored request
+        self.assertEqual(self.log.head, self.start + 2)          # no new entry for a stored request
 
     def test_offsite_outage_is_pending_then_completes(self):
-        rid, before = new_id(), self.revision()
+        rid, before, args = new_id(), self.revision(), self.args()
         self.off.up = False
         for _ in range(2):
             with self.assertRaises(UpmsError) as e:
-                self.set_perms(rid)
-            self.assertEqual(e.exception.code, "recovery_log_unavailable")
-            self.assertEqual(e.exception.fields, {"pending": True, "request_id": rid})
-        self.assertEqual(self.revision(), before)                # nothing canonical yet
+                self.set_perms(rid, args)
+            self.assertEqual((e.exception.code, e.exception.fields), ("recovery_log_unavailable",
+                                                                      {"pending": True, "request_id": rid}))
+        self.assertEqual(self.revision(), before)
         self.assertEqual(self.kinds(), [("permission_revision", None)])   # one entry, not two
         self.off.up = True
-        r = self.set_perms(rid)
+        r = self.set_perms(rid, args)
         self.assertEqual((r.outcome, self.revision()), ("committed", before + 1))
         self.assertEqual(self.kinds(), [("permission_revision", None), ("commit", 1)])
 
     def test_decision_pending_is_not_acknowledged(self):
-        rid = new_id()
+        rid, args = new_id(), self.args()
         real_append = self.log.append
 
         def append(body):
@@ -98,66 +102,131 @@ class Logged(TenantCase):
                 self.off.up = False
             return real_append(body)
 
-        self.log.append = append
-        try:
+        with mock.patch.object(self.log, "append", side_effect=append):
             with self.assertRaises(UpmsError) as e:
-                self.set_perms(rid)
+                self.set_perms(rid, args)
             self.assertEqual(e.exception.code, "recovery_log_unavailable")
-            with self.assertRaises(UpmsError):                  # still pending: decision not off-site
-                self.set_perms(rid)
-        finally:
-            self.log.append = real_append
+            with self.assertRaises(UpmsError):                 # still pending: decision not off-site
+                self.set_perms(rid, args)
         self.off.up = True
-        r = self.set_perms(rid)
+        r = self.set_perms(rid, args)
         self.assertTrue(r.replayed)
         self.assertEqual(self.local.raw(), self.offfile.raw())
 
-    def test_failed_precondition_is_voided(self):
-        ops = LoggedOperations(self.committer, self.log, {"permission_revision": StalePrecondition()})
-        rid, before = new_id(), self.revision()
-        r = ops.run(principal=self.ids["owner"], request_id=rid, operation="permission_revision",
-                    args={"scope_id": self.ids["scope"], "entries": OPEN})
-        self.assertEqual((r.outcome, r.result["error"]), ("void", "revision_conflict"))
-        self.assertEqual(self.revision(), before)
-        d = self.log.entries()[self.start + 1].body
-        self.assertEqual((d["kind"], d["reason_class"], d["receipt"]["error"], d["receipt"]["result_ref"]),
-                         ("void", "revision_changed", "revision_conflict", r.result_id))
-        self.assertEqual(self.sql("SELECT outcome, log_position FROM canonical.idempotency"
-                                  " WHERE request_id = %s", (rid,)), [("void", self.start + 1)])
+    def test_f07_refusals_before_logging(self):
+        head = self.log.head
+        stale = self.set_perms(new_id(), args=self.args(expected=self.revision() + 5))
+        self.assertEqual(stale.result["error"], "revision_conflict")
+        other = self.set_perms(new_id(), principal=self.ids["services"]["cli"])
+        self.assertEqual(other.result, {"error": "forbidden"})
+        with self.assertRaises(ValueError):
+            self.set_perms("")
+        self.assertEqual(self.log.head, head)                     # nothing logged for any of them
 
-    def test_startup_decides_from_idempotency_row(self):
-        # Crash after step 3, before step 4: the canonical commit exists, the decision does not.
-        rid = new_id()
-        args = {"scope_id": self.ids["scope"], "entries": OPEN}
-        h = PermissionRevision()
-        with self.committer._connection().transaction():
-            p = h.prepare(self.committer._connection(), args)
-        entry = self.log.append({"kind": "permission_revision", "time": "t",
-                                 "request_binding": rl.request_binding(KEY, self.ids["owner"], rid, b"0" * 32),
-                                 "allocated_ids": p.allocated_ids, "result_id": new_id(),
-                                 "replayable_state": p.replayable_state,
-                                 "needed_refs": p.needed_refs, "preconditions": p.preconditions,
-                                 "result_scope": p.result_scope}).body
-        self.committer.commit(principal=self.ids["owner"], request_id=rid, operation="permission_revision",
-                              logical_args=args, result_scope=p.result_scope,
-                              authorize=lambda t: None, apply=lambda t: h.apply(t, entry),
-                              log_position=entry["position"], result_id=entry["result_id"])
-        self.assertEqual(self.ops.resolve_unresolved(), [(entry["position"], "committed")])
-        self.assertEqual(self.kinds()[-1], ("commit", entry["position"] - self.start))
-        self.assertEqual(self.ops.resolve_unresolved(), [])
+    def test_f06_only_closed_content_free_state_is_logged(self):
+        head = self.log.head
+        marker = "private payload " + new_id()
+        bad = self.args()
+        bad["entries"] = [{"who": "owner", "rights": "rwcm", "note": marker}]
+        r = self.set_perms(new_id(), args=bad)
+        self.assertEqual(r.result, {"error": "plan_invalid", "reason": "permission_entries"})
+        extra = {**self.args(), "comment": marker}
+        self.assertEqual(self.set_perms(new_id(), args=extra).result["error"], "plan_invalid")
+        self.assertEqual(self.log.head, head)
+        self.set_perms(new_id())
+        for copy in (self.local, self.offfile):
+            self.assertNotIn(marker.encode(), copy.raw())
 
-    def test_startup_runs_step_three_for_an_entry_without_canonical_commit(self):
-        rid, before = new_id(), self.revision()
-        args = {"scope_id": self.ids["scope"], "entries": OPEN}
-        with self.committer._connection().transaction():
-            p = PermissionRevision().prepare(self.committer._connection(), args)
-        entry = self.log.append({"kind": "permission_revision", "time": "t",
-                                 "request_binding": rl.request_binding(KEY, self.ids["owner"], rid, b"0" * 32),
-                                 "allocated_ids": p.allocated_ids, "result_id": new_id(),
-                                 "replayable_state": p.replayable_state,
-                                 "needed_refs": p.needed_refs, "preconditions": p.preconditions,
-                                 "result_scope": p.result_scope}).body
-        self.assertEqual(self.ops.resolve_unresolved(), [(entry["position"], "unresolved")])
-        out = self.ops.resolve_unresolved(lambda e: (self.ids["owner"], rid, args))
-        self.assertEqual(out, [(entry["position"], "committed")])
+    def test_f03_changed_arguments_while_pending(self):
+        rid, args = new_id(), self.args(OPEN)
+        self.off.up = False
+        with self.assertRaises(UpmsError):
+            self.set_perms(rid, args)
+        head = self.log.head
+        with self.assertRaises(UpmsError) as e:
+            self.set_perms(rid, {**args, "entries": CLOSED})
+        self.assertEqual(e.exception.code, "idempotency_conflict")
+        self.assertEqual(self.log.head, head)                     # no second entry
+        self.off.up = True
+        self.assertEqual(self.set_perms(rid, args).outcome, "committed")
+
+    def test_f04_pending_entries_resolve_in_position_order(self):
+        a, b, args = new_id(), new_id(), self.args()
+        self.off.up = False
+        for rid in (a, b):
+            with self.assertRaises(UpmsError):
+                self.set_perms(rid, args)                         # both prepared at the same revision
+        self.off.up = True
+        rb = self.set_perms(b, args)                              # B retried first
+        decisions = [(k, p) for k, p in self.kinds() if p is not None]
+        self.assertEqual(decisions, [("commit", 1), ("void", 2)])   # A decided first, B voided after
+        self.assertEqual((rb.outcome, rb.result["error"]), ("void", "revision_conflict"))
+        void = self.log.entries()[self.log.head - 1].body
+        self.assertEqual((void["reason_class"], set(void["receipt"]["identities"])),
+                         ("revision_changed", {"current_revision"}))
+        self.assertEqual(self.set_perms(a, args).outcome, "committed")
+
+    def test_f02_startup_completes_an_entry_from_the_log_alone(self):
+        rid, args, before = new_id(), self.args(), self.revision()
+        self.off.up = False
+        with self.assertRaises(UpmsError):
+            self.set_perms(rid, args)                             # logged locally; then a crash
+        self.off.up = True
+        restarted = self.new_ops()
+        self.assertEqual(restarted.resolve_unresolved(), [(self.start + 1, "committed")])
         self.assertEqual(self.revision(), before + 1)
+        r = self.set_perms(rid, args, ops=restarted)              # the client's retry
+        self.assertTrue(r.replayed)
+        self.assertEqual(self.kinds(), [("permission_revision", None), ("commit", 1)])
+
+    def test_f02_startup_decides_from_the_canonical_row(self):
+        rid, args = new_id(), self.args()
+        with mock.patch.object(LoggedOperations, "_decide", side_effect=SystemExit("crash")):
+            with self.assertRaises(SystemExit):
+                self.set_perms(rid, args)                         # committed, then crashed before deciding
+        self.assertEqual(self.kinds(), [("permission_revision", None)])
+        restarted = self.new_ops()
+        self.assertEqual(restarted.resolve_unresolved(), [(self.start + 1, "committed")])
+        self.assertEqual(self.kinds(), [("permission_revision", None), ("commit", 1)])
+
+    def test_f08_decided_effect_reapplies_from_the_entry(self):
+        r = self.set_perms(new_id(), args=self.args(CLOSED))
+        entry = self.log.entries()[self.start].body
+        h = PermissionRevision()
+        scope, n = self.ids["scope"], entry["replayable_state"]["revision_no"]
+        self.sql("DELETE FROM canonical.permission_revision WHERE scope_id = %s AND revision_no = %s",
+                 (scope, n))                                       # a cut without that row
+
+        def reapply(t):
+            h.apply_decided(t, entry)
+            h.apply_decided(t, entry)                              # idempotent
+            return {}
+
+        self.committer.commit(principal=self.ids["owner"], request_id=new_id(), operation="replay",
+                              logical_args={}, result_scope=scope, authorize=lambda t: None, apply=reapply)
+        self.assertEqual(self.sql("SELECT entries FROM canonical.permission_revision WHERE scope_id = %s"
+                                  " AND revision_no = %s", (scope, n)),
+                         [(sorted(CLOSED, key=lambda e: e["who"]),)])
+        self.assertEqual(r.outcome, "committed")
+
+
+class StartupContainment(LogCase):
+    """SC-I2-01, interim: at start-up a failed precondition contains the scope (§14.4)."""
+
+    def test_failed_precondition_at_startup_is_contained(self):
+        rid, args = new_id(), self.args()
+        self.off.up = False
+        with self.assertRaises(UpmsError):
+            self.set_perms(rid, args)
+        # Another revision lands meanwhile (as from an earlier, already decided entry).
+        self.sql("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
+                 " committed_at, entries) VALUES (%s, %s, %s, 1, now(), %s)",
+                 (self.ids["scope"], self.revision() + 1, self.tenant,
+                  '[{"who": "owner", "rights": "rwcm"}]'))
+        self.off.up = True
+        restarted = self.new_ops()
+        self.assertEqual(restarted.resolve_unresolved(), [(self.start + 1, "contained")])
+        self.assertEqual(self.kinds(), [("permission_revision", None)])   # not voided
+        with self.assertRaises(UpmsError) as e:
+            self.set_perms(new_id(), ops=restarted)
+        self.assertEqual(e.exception.code, "restore_unresolved")

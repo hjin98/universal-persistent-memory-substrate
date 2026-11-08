@@ -27,8 +27,12 @@ The first result of every mutating call is stored as a sealed result record
 outcomes (pending completion, delivery failure, authentication, fencing,
 admission) are not the call's result and are never stored (reading I-3).
 
-The idempotency row never holds an unkeyed digest of the arguments: it holds
-an HMAC under the tenant's request key (reading I-13; core §5.6).
+A request is identified only by keyed digests (reading I-13; core §5.6): the
+**request reference**, an HMAC of (tenant, principal, ``request_id``), and the
+**request digest**, an HMAC of (request reference, argument digest), both under
+the request key, which ``derive_request_key`` derives from the recovery-log
+key. A log entry's request binding carries the same two values, so start-up
+can decide or apply an entry from the log alone (``commit_bound``).
 """
 from __future__ import annotations
 
@@ -73,11 +77,22 @@ def _lock_key(tenant_id: str) -> int:
     return (0x5550 << 32) | zlib.crc32(tenant_id.encode("utf-8"))
 
 
-def request_digest(request_key: bytes, tenant_id: str, principal: str, request_id: str,
-                   argument_digest: bytes) -> bytes:
-    """Keyed digest stored in the idempotency row (reading I-13)."""
-    msg = canonical.dumps([tenant_id, principal, request_id, argument_digest.hex()])
-    return hmac.new(request_key, b"upms/request/v1|" + msg, hashlib.sha256).digest()
+def derive_request_key(log_key: bytes) -> bytes:
+    """The request key, derived from the recovery-log key (HKDF-SHA-256, RFC 5869, one block)."""
+    prk = hmac.new(b"upms/v1", log_key, hashlib.sha256).digest()
+    return hmac.new(prk, b"upms/request-key/v1\x01", hashlib.sha256).digest()
+
+
+def request_ref(request_key: bytes, tenant_id: str, principal: str, request_id: str) -> bytes:
+    """Keyed identity of a request: the idempotency row's key and the log binding's reference."""
+    msg = canonical.dumps([tenant_id, principal, request_id])
+    return hmac.new(request_key, b"upms/request-ref/v1|" + msg, hashlib.sha256).digest()
+
+
+def request_digest(request_key: bytes, ref: bytes, argument_digest: bytes) -> bytes:
+    """Keyed digest of a request's logical arguments (reading I-13)."""
+    return hmac.new(request_key, b"upms/request-digest/v1|" + ref + argument_digest,
+                    hashlib.sha256).digest()
 
 
 @dataclass
@@ -301,7 +316,7 @@ class Committer:
             "UPDATE upms_meta.tenant SET last_position = last_position + 1 WHERE tenant_id = %s"
             " RETURNING last_position, clock_timestamp()", (self.tenant_id,)).fetchone()
 
-    def _store_result(self, txn: Txn, *, principal: str, request_id: str, operation: str,
+    def _store_result(self, txn: Txn, *, principal: str, ref: bytes, operation: str,
                       digest: bytes, outcome: str, result: dict, result_scope: str,
                       result_id: str, log_position: int | None) -> None:
         error_code = result.get("error") if outcome == "void" else None
@@ -310,7 +325,7 @@ class Committer:
             "error_code": error_code,
             "sealed": txn.seal(result_id, result_scope, "result", result)})
         txn.insert("idempotency", {
-            "principal": principal, "request_id": request_id, "operation": operation,
+            "principal": principal, "request_ref": ref, "operation": operation,
             "request_digest": digest, "outcome": outcome, "result_ref": result_id,
             "log_position": log_position})
 
@@ -327,6 +342,14 @@ class Committer:
         for kind, refs in txn._outbox:
             txn.insert("outbox", {"event_kind": kind, "refs": refs})
 
+    def binding(self, principal: str, request_id: str, operation: str, logical_args: dict) -> dict:
+        """The request's identity without content, as a log entry carries it (§14.1)."""
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+            raise ValueError("request_id must be 1 to 128 characters")
+        ref = request_ref(self.request_key, self.tenant_id, principal, request_id)
+        digest = request_digest(self.request_key, ref, canonical.argument_digest(operation, logical_args))
+        return {"principal": principal, "request_ref": ref.hex(), "request_digest": digest.hex()}
+
     def commit(self, *, principal: str, request_id: str, operation: str, logical_args: dict,
                result_scope: str, authorize: Callable[[Txn], None], apply: Callable[[Txn], dict],
                log_position: int | None = None, result_id: str | None = None) -> CommitResult:
@@ -340,17 +363,33 @@ class Committer:
         passes its entry's position and the result identity it pre-allocated
         (§14.1–§14.2); both terminal paths use that identity.
         """
+        b = self.binding(principal, request_id, operation, logical_args)
+        return self.commit_bound(binding=b, operation=operation, result_scope=result_scope,
+                                 authorize=authorize, apply=apply, log_position=log_position,
+                                 result_id=result_id)
+
+    def commit_bound(self, *, binding: dict, operation: str, result_scope: str,
+                     authorize: Callable[[Txn], None], apply: Callable[[Txn], dict],
+                     log_position: int | None = None, result_id: str | None = None) -> CommitResult:
+        """``commit`` for a request known only by its binding, as a log entry holds it."""
         if result_id is not None and not is_id(result_id):
             raise ValueError("result_id must be an identifier")
-        if not request_id or len(request_id) > 128:
-            raise ValueError("request_id must be 1 to 128 characters")
-        digest = request_digest(self.request_key, self.tenant_id, principal, request_id,
-                                canonical.argument_digest(operation, logical_args))
+        ref, digest = bytes.fromhex(binding["request_ref"]), bytes.fromhex(binding["request_digest"])
+        if len(ref) != 32 or len(digest) != 32:
+            raise ValueError("malformed request binding")
         with self._commit_lock:
-            return self._commit(principal, request_id, operation, digest, result_scope,
+            return self._commit(binding["principal"], ref, operation, digest, result_scope,
                                 authorize, apply, log_position, result_id or new_id())
 
-    def _commit(self, principal, request_id, operation, digest, result_scope, authorize, apply,
+    def stored(self, conn: psycopg.Connection, binding: dict):
+        """The idempotency row of a binding's request: (request_digest, outcome, result_ref,
+        commit_position, log_position), or None."""
+        return conn.execute(
+            "SELECT request_digest, outcome, result_ref, commit_position, log_position"
+            " FROM canonical.idempotency WHERE tenant_id = %s AND principal = %s AND request_ref = %s",
+            (self.tenant_id, binding["principal"], bytes.fromhex(binding["request_ref"]))).fetchone()
+
+    def _commit(self, principal, ref, operation, digest, result_scope, authorize, apply,
                 log_position, result_id) -> CommitResult:
         conn = self._connection()
         refusal: UpmsError | None = None
@@ -360,8 +399,8 @@ class Committer:
                 txn = Txn(conn, self.tenant_id, position, at, self)
                 prior = conn.execute(
                     "SELECT request_digest, outcome, result_ref FROM canonical.idempotency"
-                    " WHERE tenant_id = %s AND principal = %s AND request_id = %s",
-                    (self.tenant_id, principal, request_id)).fetchone()
+                    " WHERE tenant_id = %s AND principal = %s AND request_ref = %s",
+                    (self.tenant_id, principal, ref)).fetchone()
                 try:
                     authorize(txn)
                 except UpmsError as e:
@@ -370,7 +409,7 @@ class Committer:
                     raise _Refused() from e
                 if prior is not None:
                     if not hmac.compare_digest(bytes(prior[0]), digest):
-                        raise UpmsError("idempotency_conflict", request_id=request_id)
+                        raise UpmsError("idempotency_conflict")
                     # Nothing new is written; the position allocation rolls back.
                     stored = self.open_result(conn, prior[2])
                     raise _Replay(CommitResult(None, prior[1], stored, True, prior[2]))
@@ -381,7 +420,7 @@ class Committer:
                         raise
                     raise _Refused() from e    # rolls back everything apply wrote
                 self._finish(txn)
-                self._store_result(txn, principal=principal, request_id=request_id,
+                self._store_result(txn, principal=principal, ref=ref,
                                    operation=operation, digest=digest, outcome="committed",
                                    result=result, result_scope=result_scope,
                                    result_id=result_id, log_position=log_position)
@@ -395,7 +434,7 @@ class Committer:
         with conn.transaction():
             position, at = self._begin(conn)
             txn = Txn(conn, self.tenant_id, position, at, self)
-            self._store_result(txn, principal=principal, request_id=request_id, operation=operation,
+            self._store_result(txn, principal=principal, ref=ref, operation=operation,
                                digest=digest, outcome="void", result=result,
                                result_scope=result_scope, result_id=result_id,
                                log_position=log_position)

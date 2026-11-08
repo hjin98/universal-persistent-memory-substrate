@@ -199,13 +199,13 @@ def main():
         prev = out["crash_rounds"][-1]["acknowledged_total"] if out["crash_rounds"] else 0
         reader = Committer(core, "p1-tenant", crypto.LocalKeyStore(keys), request_key)
         with psycopg.connect(core) as c:
-            rows = {r[0]: (r[1], r[2]) for r in c.execute(
-                "SELECT request_id, result_ref, commit_position FROM canonical.idempotency"
+            rows = {bytes(r[0]).hex(): (r[1], r[2]) for r in c.execute(
+                "SELECT request_ref, result_ref, commit_position FROM canonical.idempotency"
                 " WHERE tenant_id = 'p1-tenant'").fetchall()}
             events = {r[0] for r in c.execute("SELECT revision_id FROM canonical.event").fetchall()}
             missing = wrong_result_ref = wrong_position = result_mismatch = 0
             for rid, rev, result_id, position, result in acked:
-                row = rows.get(rid)
+                row = rows.get(reader.binding(ids["owner"], rid, "capture_direct", {})["request_ref"])
                 if row is None:
                     missing += 1
                     continue

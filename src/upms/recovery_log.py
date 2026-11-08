@@ -99,6 +99,7 @@ def _validate(body: dict) -> None:
                   "preconditions"):
             if f not in body:
                 raise ValueError(f"an operation entry carries {f}")
+        check_binding(body["request_binding"])
     elif kind in RESERVED_KINDS:
         raise ValueError(f"kind {kind!r} is reserved for a later slice")
     else:
@@ -125,12 +126,14 @@ def parse(key: bytes, framed: bytes) -> Entry | None:
     return Entry(body, framed)
 
 
-def request_binding(key: bytes, principal: str, request_id: str, argument_digest: bytes) -> dict:
-    """The request's identity without content: keyed digests under the log key (§14.1)."""
-    def kd(label: str, value: bytes) -> str:
-        return hmac.new(key, label.encode() + b"|" + value, hashlib.sha256).hexdigest()
-    return {"principal": principal, "request_id_digest": kd("request_id", request_id.encode()),
-            "argument_digest_digest": kd("argument_digest", argument_digest)}
+def check_binding(binding: object) -> None:
+    """A request binding holds identities only: the principal and two keyed digests (§14.1)."""
+    if not isinstance(binding, dict) or set(binding) != {"principal", "request_ref", "request_digest"}:
+        raise ValueError("a request binding is principal, request_ref and request_digest")
+    for f in ("request_ref", "request_digest"):
+        v = binding[f]
+        if not isinstance(v, str) or len(v) != 64 or any(c not in "0123456789abcdef" for c in v):
+            raise ValueError(f"{f} must be a keyed digest")
 
 
 def read_frames(raw: bytes) -> tuple[list[bytes], int]:

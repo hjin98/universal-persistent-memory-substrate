@@ -38,6 +38,47 @@ CREATE SCHEMA upms_meta AUTHORIZATION upms_owner;
 
 SET LOCAL ROLE upms_owner;
 
+-- ---------------------------------------------------------------- BCP 47 (§5.2; F-I1-08, F-I2-01)
+
+-- Well-formedness by RFC 5646 §2.1, with its §2.2.9 checks that need no
+-- registry (no repeated variant, no repeated extension singleton). The same
+-- rules as upms.bcp47.is_well_formed; tests check that the two agree.
+CREATE FUNCTION canonical.bcp47_well_formed(tag text) RETURNS boolean
+LANGUAGE plpgsql IMMUTABLE STRICT AS $fn$
+DECLARE
+  t text := lower(tag);
+  m text[];
+  parts text[];
+BEGIN
+  IF t !~ '^[a-z0-9]+(-[a-z0-9]+)*$' THEN
+    RETURN false;
+  END IF;
+  IF t IN ('en-gb-oed', 'i-ami', 'i-bnn', 'i-default', 'i-enochian', 'i-hak', 'i-klingon',
+           'i-lux', 'i-mingo', 'i-navajo', 'i-pwn', 'i-tao', 'i-tay', 'i-tsu', 'sgn-be-fr',
+           'sgn-be-nl', 'sgn-ch-de', 'art-lojban', 'cel-gaulish', 'no-bok', 'no-nyn',
+           'zh-guoyu', 'zh-hakka', 'zh-min', 'zh-min-nan', 'zh-xiang')
+     OR t ~ '^x(-[a-z0-9]{1,8})+$' THEN
+    RETURN true;
+  END IF;
+  m := regexp_match(t,
+    '^([a-z]{2,3}(?:-[a-z]{3}){0,3}|[a-z]{4}|[a-z]{5,8})'
+    '(?:-([a-z]{4}))?'
+    '(?:-([a-z]{2}|[0-9]{3}))?'
+    '((?:-(?:[a-z0-9]{5,8}|[0-9][a-z0-9]{3}))*)'
+    '((?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*)'
+    '(?:-(x(?:-[a-z0-9]{1,8})+))?$');
+  IF m IS NULL THEN
+    RETURN false;
+  END IF;
+  parts := array_remove(string_to_array(m[4], '-'), '');
+  IF cardinality(parts) <> (SELECT count(DISTINCT v) FROM unnest(parts) AS v) THEN
+    RETURN false;
+  END IF;
+  parts := ARRAY(SELECT p FROM unnest(string_to_array(m[5], '-')) AS p WHERE length(p) = 1);
+  RETURN cardinality(parts) = (SELECT count(DISTINCT v) FROM unnest(parts) AS v);
+END
+$fn$;
+
 -- ---------------------------------------------------------------- committer (§6.1)
 
 CREATE TABLE upms_meta.tenant (
@@ -223,9 +264,7 @@ CREATE TABLE canonical.span (
   byte_start           bigint NOT NULL CHECK (byte_start >= 0),
   byte_end             bigint NOT NULL,
   source_class         text NOT NULL CHECK (source_class IN ('A', 'R', 'X', 'C', 'M')),
-  -- A superset of BCP 47's syntax (subtags of 1 to 8 ASCII letters or digits);
-  -- upms.bcp47 checks well-formedness before a tag is written.
-  language             text NOT NULL CHECK (language ~ '^[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*$'),
+  language             text NOT NULL CHECK (canonical.bcp47_well_formed(language)),
   script               text,
   language_confidence  numeric(4, 3) CHECK (language_confidence BETWEEN 0 AND 1),
   notation             text,
@@ -395,21 +434,25 @@ CREATE TABLE canonical.result_record (
   CHECK ((outcome = 'void') = (error_code IS NOT NULL))
 );
 
+-- A request is identified by keyed digests only (reading I-13): request_ref is
+-- the HMAC of (tenant, principal, request_id) under the request key, which is
+-- derived from the recovery-log key, so a log entry's request binding names
+-- the same row and start-up can decide an entry from durable state alone.
 CREATE TABLE canonical.idempotency (
   tenant_id        text NOT NULL REFERENCES upms_meta.tenant,
   principal        text NOT NULL,
-  request_id       text NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
+  request_ref      bytea NOT NULL CHECK (length(request_ref) = 32),
   commit_position  bigint NOT NULL,
   committed_at     timestamptz NOT NULL,
   operation        text NOT NULL,
-  -- HMAC-SHA-256 under the tenant's request key of (tenant, principal,
-  -- request_id, argument digest): never the unkeyed digest of the arguments,
-  -- which would let a copy of the database confirm guessed content (core §5.6).
+  -- HMAC-SHA-256 under the request key of (request_ref, argument digest):
+  -- never the unkeyed digest of the arguments, which would let a copy of the
+  -- database confirm guessed content (core §5.6).
   request_digest   bytea NOT NULL CHECK (length(request_digest) = 32),
   outcome          text NOT NULL CHECK (outcome IN ('committed', 'void')),
   result_ref       text NOT NULL REFERENCES canonical.result_record,
   log_position     bigint,             -- the operation entry's position (§14.2 step 3)
-  PRIMARY KEY (tenant_id, principal, request_id)
+  PRIMARY KEY (tenant_id, principal, request_ref)
 );
 -- One row per recovery-log operation entry: the log is per tenant and its
 -- positions never repeat; start-up step (d) looks rows up by position.

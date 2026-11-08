@@ -2,42 +2,63 @@
 
 An operation whose kind the recovery log records runs as:
 
-1. **Validate** in a read transaction, pre-allocate the identities it will
-   create, and build its operation entry (replayable state, needed records,
-   preconditions, request binding).
-2. **Append** the entry locally and off-site. No canonical transaction is open.
-   If the off-site copy does not acknowledge, the caller gets
-   ``recovery_log_unavailable{pending, request_id}``.
-3. **Commit** the canonical transaction through the fenced committer; it
-   re-checks the preconditions and applies the operation **from the entry
-   alone** (the same function restore uses), writing the idempotency row with
+1. **Validate**: the request's shape and its closed, content-free state
+   (``Handler.validate``); then, in a read transaction, authorization and the
+   caller's expected revision (``Handler.authorize``, ``Handler.prepare``),
+   pre-allocating the identities the operation will create. A refusal here is
+   stored as the request's void result, and nothing is logged.
+2. **Append** the operation entry locally and off-site. No canonical
+   transaction is open. If the off-site copy does not acknowledge, the caller
+   gets ``recovery_log_unavailable{pending, request_id}``.
+3. **Commit** through the fenced committer, by the entry's request binding
+   alone: authorization and the preconditions are checked again and the effect
+   applied from the entry (``Handler.apply_live``); the idempotency row carries
    the entry's position.
-4. **Decide**: append a ``commit`` decision (or, if step 3 refused, a ``void``
-   decision with the reason class and terminal receipt), then acknowledge.
+4. **Decide**: append a ``commit`` decision, or, if step 3 refused, a ``void``
+   decision with its reason class and a typed, content-free receipt; then
+   acknowledge.
 
-Each kind is a ``Handler``: ``prepare`` (step 1) and ``apply`` (step 3, also
-used to resolve entries at start-up and at restore). Log-first operations of
-one tenant are serialized by ``upmsd``; the off-site wait releases nothing but
-this module's lock, never a canonical lock.
+**Request identity.** The entry's request binding is the committer's: the
+principal, the keyed request reference and the keyed request digest (reading
+I-13). The idempotency row is keyed by the same reference, so every step can
+run from the entry alone, at start-up as at run time (F-I2-02). A retry is
+matched to a pending entry by principal and reference; different arguments
+under one reference are ``idempotency_conflict``, and nothing new is logged
+(F-I2-03).
 
-``resolve_unresolved`` is start-up step (d): an operation entry without a
-decision is decided from the canonical store's idempotency row for its
-position, or by running step 3 against the current state.
+**Order.** Before a new entry is appended, and before a pending entry is
+completed, every earlier unresolved entry is resolved in position order
+(F-I2-04): its decision comes from the canonical row for its position, or from
+step 3 run now.
+
+**Start-up and SC-I2-01.** D4 0.36 §14.2(d) says an unresolved entry without a
+canonical row runs steps 3 and 4 (a failed precondition is decided ``void``);
+§14.4 says start-up resolution applies restore's rule, under which such an
+entry's scope is **contained** rather than voided. Until the owner resolves
+SERIOUS CHALLENGE SC-I2-01, ``resolve_unresolved(startup=True)`` follows the
+more conservative §14.4: an entry whose preconditions fail at start-up is left
+undecided and its scope contained (``restore_unresolved``). At run time (the
+off-site copy returning), steps 3 and 4 run as §14.2 states.
+
+**Replay.** ``Handler.apply_decided`` re-establishes an already-decided effect
+from the entry alone, idempotently, honouring newer revisions; restore (§14.4)
+will use it. It is separate from ``apply_live``'s precondition check (F-I2-08).
 """
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import threading
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Protocol
 
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import canonical, recovery_log as rl
-from .committer import CommitResult, Committer, Txn
+from . import recovery_log as rl
+from .committer import TERMINAL, CommitResult, Committer, Txn
 from .errors import UpmsError
-from .ids import new_id
+from .ids import is_id, new_id
 
 # Refusal codes of step 3 and the void reason class each records (§14.1, §14.2 step 4).
 VOID_REASON = {
@@ -47,6 +68,8 @@ VOID_REASON = {
     "preview_changed": "preview_changed",
     "schema_unsupported": "schema",
 }
+# Fields a void receipt may carry: identities only (§14.1 "content-free fields").
+RECEIPT_IDENTITY_FIELDS = ("current_revision", "fresh_confirmation_token_id")
 
 
 @dataclass
@@ -63,11 +86,17 @@ class Prepared:
 class Handler(Protocol):
     kind: str
 
-    def authorize(self, txn: Txn, principal: str, args: dict) -> None: ...
+    def validate(self, args: dict) -> dict: ...
 
-    def prepare(self, conn: psycopg.Connection, args: dict) -> Prepared: ...
+    def authorize(self, conn: psycopg.Connection, principal: str, state: dict) -> None: ...
 
-    def apply(self, txn: Txn, entry: dict) -> dict: ...
+    def prepare(self, conn: psycopg.Connection, principal: str, state: dict) -> Prepared: ...
+
+    def preconditions_hold(self, conn: psycopg.Connection, entry: dict) -> bool: ...
+
+    def apply_live(self, txn: Txn, entry: dict) -> dict: ...
+
+    def apply_decided(self, txn: Txn, entry: dict) -> None: ...
 
 
 def _now() -> str:
@@ -80,93 +109,162 @@ class LoggedOperations:
         self.committer = committer
         self.log = log
         self.handlers = handlers
+        self.contained: dict[str, int] = {}      # scope -> position of the entry containing it
         self._lock = threading.Lock()
 
     # ---------------------------------------------------------------- the operation
 
     def run(self, *, principal: str, request_id: str, operation: str, args: dict) -> CommitResult:
         handler = self.handlers[operation]
-        digest = canonical.argument_digest(operation, args)
-        binding = rl.request_binding(self.log.key, principal, request_id, digest)
+        binding = self.committer.binding(principal, request_id, operation, args)   # validates request_id
         with self._lock:
+            try:
+                state = handler.validate(args)
+            except UpmsError as e:
+                return self._refuse_unlogged(binding, operation, e, scope=None)
+            scope = state.get("scope_id")
+            if scope in self.contained:
+                raise UpmsError("restore_unresolved", scope=scope)
             conn = self.committer._connection()
-            stored = self._stored(conn, principal, request_id, operation, args)
-            if stored is not None:
-                return stored
-            entry = self._unresolved_for(binding)
-            if entry is None:
-                with conn.transaction():
-                    conn.execute("SET TRANSACTION READ ONLY")
-                    p = handler.prepare(conn, args)
+            row = self.committer.stored(conn, binding)
+            if row is not None:
+                return self._stored(binding, operation, handler, state, row, request_id)
+            pending = self._pending_for(binding)
+            if pending is None:
+                try:
+                    with conn.transaction():
+                        conn.execute("SET TRANSACTION READ ONLY")
+                        handler.authorize(conn, principal, state)
+                        p = handler.prepare(conn, principal, state)
+                except UpmsError as e:
+                    if e.code not in TERMINAL:
+                        raise
+                    return self._refuse_unlogged(binding, operation, e, scope=scope)
                 body = {"kind": handler.kind, "time": _now(), "request_binding": binding,
                         "allocated_ids": p.allocated_ids, "result_id": new_id(),
-                        "replayable_state": p.replayable_state,
-                        "needed_refs": p.needed_refs, "preconditions": p.preconditions,
-                        "result_scope": p.result_scope}
+                        "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
+                        "preconditions": p.preconditions, "result_scope": p.result_scope}
                 try:
                     entry = self.log.append(body).body
                 except rl.CopyUnavailable:
                     raise UpmsError("recovery_log_unavailable", pending=True,
                                     request_id=request_id) from None
             else:
-                try:
-                    self.log.flush_pending()
-                except rl.CopyUnavailable:
-                    raise UpmsError("recovery_log_unavailable", pending=True,
-                                    request_id=request_id) from None
-            return self._commit_and_decide(entry, principal=principal, request_id=request_id,
-                                           operation=operation, args=args)
+                entry = pending
+            try:
+                self.log.flush_pending()
+            except rl.CopyUnavailable:
+                raise UpmsError("recovery_log_unavailable", pending=True,
+                                request_id=request_id) from None
+            self._resolve_before(entry["position"], startup=False)
+            result = self._resolve(entry, request_id=request_id)
+            return result
 
-    def _stored(self, conn, principal, request_id, operation, args) -> CommitResult | None:
-        """A request already applied returns its stored result (§6.2) without a new entry,
-        but only once its decision is durable in both copies (§14.2: nothing is
-        acknowledged before its decision is); a decision lost to a crash is appended."""
-        row = conn.execute(
-            "SELECT log_position, outcome, result_ref, commit_position FROM canonical.idempotency"
-            " WHERE tenant_id = %s AND principal = %s AND request_id = %s",
-            (self.committer.tenant_id, principal, request_id)).fetchone()
+    def _refuse_unlogged(self, binding: dict, operation: str, e: UpmsError,
+                         scope: str | None) -> CommitResult:
+        """A refusal before step 2 is the request's stored void result; nothing is logged."""
+        def refuse(txn: Txn) -> dict:
+            raise e
+        result_scope = scope if scope and is_id(scope) and self._scope_exists(scope) \
+            else self._personal_scope(binding["principal"])
+        return self.committer.commit_bound(binding=binding, operation=operation,
+                                           result_scope=result_scope,
+                                           authorize=lambda t: None, apply=refuse)
+
+    def _scope_exists(self, scope: str) -> bool:
+        return self.committer._connection().execute(
+            "SELECT 1 FROM canonical.scope WHERE scope_id = %s", (scope,)).fetchone() is not None
+
+    def _personal_scope(self, principal: str) -> str:
+        row = self.committer._connection().execute(
+            "SELECT scope_id FROM canonical.scope WHERE owner = %s AND scope_type = 'personal'",
+            (principal,)).fetchone()
         if row is None:
-            return None
-        # The committer compares digests and returns the stored result, or idempotency_conflict.
-        handler = self.handlers[operation]
-        replay = self.committer.commit(principal=principal, request_id=request_id,
-                                       operation=operation, logical_args=args, result_scope="",
-                                       authorize=lambda t: handler.authorize(t, principal, args),
-                                       apply=_never)
-        log_position = row[0]
+            raise UpmsError("not_found_or_unauthorized")
+        return row[0]
+
+    def _stored(self, binding, operation, handler, state, row, request_id) -> CommitResult:
+        """A request with a canonical row returns its stored result (§6.2) once its decision,
+        if it has a log entry, is durable in both copies; a lost decision is appended."""
+        replay = self.committer.commit_bound(
+            binding=binding, operation=operation, result_scope="",
+            authorize=lambda t: handler.authorize(t.conn, binding["principal"], state),
+            apply=_never)                       # compares digests: idempotency_conflict if different
+        log_position = row[4]
         if log_position is not None:
-            result = CommitResult(row[3], row[1], replay.result, True, row[2])
             if log_position not in self.log.resolved():
                 entry = next(e.body for e in self.log.entries() if e.position == log_position)
-                self._decide(entry, result, request_id)
-            else:
-                try:
-                    self.log.flush_pending()
-                except rl.CopyUnavailable:
-                    raise UpmsError("recovery_log_unavailable", pending=True,
-                                    request_id=request_id) from None
+                self._decide(entry, CommitResult(row[3], row[1], replay.result, True, row[2]),
+                             request_id)
+            try:
+                self.log.flush_pending()
+            except rl.CopyUnavailable:
+                raise UpmsError("recovery_log_unavailable", pending=True,
+                                request_id=request_id) from None
         return replay
 
-    def _unresolved_for(self, binding: dict) -> dict | None:
+    def _pending_for(self, binding: dict) -> dict | None:
+        """The unresolved entry of this request, matched by principal and reference (F-I2-03)."""
         decided = self.log.resolved()
         for e in self.log.entries():
             b = e.body
-            if b["kind"] in rl.OPERATION_KINDS and b["position"] not in decided \
-                    and b["request_binding"] == binding:
+            if b["kind"] not in rl.OPERATION_KINDS or b["position"] in decided:
+                continue
+            rb = b["request_binding"]
+            if rb["principal"] == binding["principal"] and rb["request_ref"] == binding["request_ref"]:
+                if rb["request_digest"] != binding["request_digest"]:
+                    raise UpmsError("idempotency_conflict")
                 return b
         return None
 
-    def _commit_and_decide(self, entry: dict, *, principal: str, request_id: str,
-                           operation: str, args: dict) -> CommitResult:
-        handler = self.handlers[operation]
-        result = self.committer.commit(
-            principal=principal, request_id=request_id, operation=operation, logical_args=args,
-            result_scope=entry["result_scope"],
-            authorize=lambda txn: handler.authorize(txn, principal, args),
-            apply=lambda txn: handler.apply(txn, entry),
+    def _resolve(self, entry: dict, *, request_id: str | None,
+                 startup: bool = False) -> CommitResult | None:
+        """Steps 3 and 4 for one entry, from the entry alone; None if its scope is contained."""
+        handler = self.handlers[entry["kind"]]
+        binding = entry["request_binding"]
+        conn = self.committer._connection()
+        row = conn.execute("SELECT outcome, result_ref, commit_position FROM canonical.idempotency"
+                           " WHERE tenant_id = %s AND log_position = %s",
+                           (self.committer.tenant_id, entry["position"])).fetchone()
+        if row is not None:                     # step 3 already ran: decide from its row
+            if entry["position"] not in self.log.resolved():
+                stored = self.committer.open_result(conn, row[1])
+                self._decide(entry, CommitResult(row[2], row[0], stored, True, row[1]), request_id)
+            return self.committer.commit_bound(
+                binding=binding, operation=entry["kind"], result_scope="",
+                authorize=lambda txn: handler.authorize(txn.conn, binding["principal"],
+                                                        entry["replayable_state"]),
+                apply=_never)
+        if startup and not handler.preconditions_hold(conn, entry):
+            # SC-I2-01, interim: §14.4's rule at start-up; the scope is contained, not voided.
+            self.contained[entry["replayable_state"].get("scope_id", "")] = entry["position"]
+            return None
+        result = self.committer.commit_bound(
+            binding=binding, operation=entry["kind"], result_scope=entry["result_scope"],
+            authorize=lambda txn: handler.authorize(txn.conn, binding["principal"],
+                                                    entry["replayable_state"]),
+            apply=lambda txn: handler.apply_live(txn, entry),
             log_position=entry["position"], result_id=entry["result_id"])
         self._decide(entry, result, request_id)
         return result
+
+    def _resolve_before(self, position: int, *, startup: bool) -> list[tuple[int, str]]:
+        """Resolve every unresolved operation entry before ``position``, in position order."""
+        out = []
+        decided = self.log.resolved()
+        for e in self.log.entries():
+            b = e.body
+            if b["position"] >= position:
+                break
+            if b["kind"] not in rl.OPERATION_KINDS or b["position"] in decided:
+                continue
+            scope = b["replayable_state"].get("scope_id")
+            if scope in self.contained:
+                out.append((b["position"], "contained"))
+                continue
+            r = self._resolve(b, request_id=None, startup=startup)
+            out.append((b["position"], "contained" if r is None else r.outcome))
+        return out
 
     def _decide(self, entry: dict, result: CommitResult, request_id: str | None) -> None:
         if result.outcome == "committed":
@@ -178,11 +276,12 @@ class LoggedOperations:
             reason = VOID_REASON.get(code)
             if reason is None:
                 raise rl.LogError(f"refusal {code!r} has no void reason class")
-            receipt = {"error": code, "result_ref": result.result_id,
-                       "identities": {k: v for k, v in result.result.items()
-                                      if k != "error" and isinstance(v, str)}}
+            identities = {k: result.result[k] for k in RECEIPT_IDENTITY_FIELDS
+                          if isinstance(result.result.get(k), str)
+                          and (is_id(result.result[k]) or result.result[k].isdigit())}
             body = {"kind": "void", "decides": entry["position"], "time": _now(),
-                    "reason_class": reason, "receipt": receipt}
+                    "reason_class": reason,
+                    "receipt": {"error": code, "result_ref": result.result_id, "identities": identities}}
         try:
             self.log.append(body)
         except rl.CopyUnavailable:
@@ -191,42 +290,12 @@ class LoggedOperations:
 
     # ---------------------------------------------------------------- start-up step (d)
 
-    def resolve_unresolved(self, request_ids: Callable[[dict], tuple[str, str, dict] | None]
-                           = lambda e: None) -> list[tuple[int, str]]:
-        """Decide every operation entry that has no decision (§14.2 start-up (d)).
-
-        If the canonical store holds the idempotency row for the entry's position,
-        its outcome decides it. Otherwise step 3 runs against the current state,
-        which needs the request's identity and logical arguments: ``request_ids``
-        supplies them for an entry, or returns ``None``, in which case the entry
-        stays unresolved and is reported (it is retried when the request is).
-        """
-        out = []
+    def resolve_unresolved(self, *, startup: bool = True) -> list[tuple[int, str]]:
+        """Decide every operation entry that has no decision, in position order (§14.2 (d)),
+        from the log and the canonical store alone."""
         with self._lock:
-            conn = self.committer._connection()
-            decided = self.log.resolved()
-            for e in self.log.entries():
-                b = e.body
-                if b["kind"] not in rl.OPERATION_KINDS or b["position"] in decided:
-                    continue
-                row = conn.execute(
-                    "SELECT outcome, result_ref, commit_position FROM canonical.idempotency"
-                    " WHERE tenant_id = %s AND log_position = %s",
-                    (self.committer.tenant_id, b["position"])).fetchone()
-                if row is not None:
-                    stored = self.committer.open_result(conn, row[1])
-                    self._decide(b, CommitResult(row[2], row[0], stored, True, row[1]), None)
-                    out.append((b["position"], row[0]))
-                    continue
-                ident = request_ids(b)
-                if ident is None:
-                    out.append((b["position"], "unresolved"))
-                    continue
-                principal, request_id, args = ident
-                r = self._commit_and_decide(b, principal=principal, request_id=request_id,
-                                            operation=b["kind"], args=args)
-                out.append((b["position"], r.outcome))
-        return out
+            self.log.flush_pending()
+            return self._resolve_before(self.log.head + 1, startup=startup)
 
 
 def _never(txn: Txn) -> dict:
@@ -235,50 +304,81 @@ def _never(txn: Txn) -> dict:
 
 # -------------------------------------------------------------------- one kind: permission_revision
 
+_RIGHTS = re.compile(r"^[r-][w-][c-][m-]$")
+
+
 class PermissionRevision:
     """``set_permissions`` (§7.3) as a log-first operation of kind ``permission_revision``.
 
-    The replayable state is the scope, the new revision number and the complete
-    entry list (§14.1). The precondition is the expected current revision. The
-    caller's authorization (owner, direct entry only, §7.3) is checked by the
-    operation layer, which is not in this increment.
+    Arguments: ``scope_id``, ``expected_revision`` (the caller's current
+    revision) and ``entries`` (exactly one ``owner`` and at most one ``other``
+    entry, each only ``who`` and ``rights``). The replayable state is the scope,
+    the new revision number and the complete entry list (§14.1); nothing else
+    from the caller enters the log. Only the scope's owner may revise its
+    permissions; that direct entry is the only route (§7.3) is checked by the
+    operation layer once the command line exists.
     """
 
     kind = "permission_revision"
 
-    def authorize(self, txn: Txn, principal: str, args: dict) -> None:
-        """Only the scope's owner may revise its permissions (§7.3; direct entry is checked
-        by the operation layer once sessions exist)."""
-        row = txn.conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s",
-                               (args.get("scope_id"),)).fetchone()
+    def validate(self, args: dict) -> dict:
+        if set(args) != {"scope_id", "expected_revision", "entries"}:
+            raise UpmsError("plan_invalid", reason="permission_arguments")
+        scope, expected, entries = args["scope_id"], args["expected_revision"], args["entries"]
+        if not is_id(scope) or not isinstance(expected, int) or isinstance(expected, bool) or expected < 1:
+            raise UpmsError("plan_invalid", reason="permission_arguments")
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 2:
+            raise UpmsError("plan_invalid", reason="permission_entries")
+        clean = []
+        for e in entries:
+            if not isinstance(e, dict) or set(e) != {"who", "rights"} \
+                    or e["who"] not in ("owner", "other") or not isinstance(e["rights"], str) \
+                    or not _RIGHTS.fullmatch(e["rights"]):
+                raise UpmsError("plan_invalid", reason="permission_entries")
+            clean.append({"who": e["who"], "rights": e["rights"]})
+        whos = [e["who"] for e in clean]
+        if len(set(whos)) != len(whos) or "owner" not in whos:
+            raise UpmsError("plan_invalid", reason="permission_entries")
+        return {"scope_id": scope, "expected_revision": expected,
+                "entries": sorted(clean, key=lambda e: e["who"])}
+
+    def authorize(self, conn: psycopg.Connection, principal: str, state: dict) -> None:
+        row = conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s",
+                           (state["scope_id"],)).fetchone()
         if row is None:
             raise UpmsError("not_found_or_unauthorized")
         if row[0] != principal:
             raise UpmsError("forbidden")
 
-    def prepare(self, conn: psycopg.Connection, args: dict) -> Prepared:
-        scope, entries = args["scope_id"], args["entries"]
-        for e in entries:
-            if e.get("who") not in ("owner", "other") or not _rights(e.get("rights")):
-                raise UpmsError("plan_invalid", reason="permission_entry")
-        current = conn.execute("SELECT max(revision_no) FROM canonical.permission_revision"
-                               " WHERE scope_id = %s", (scope,)).fetchone()[0]
-        if current is None:
-            raise UpmsError("not_found_or_unauthorized")
-        control_id = new_id()
-        return Prepared(
-            replayable_state={"scope_id": scope, "revision_no": current + 1, "entries": entries},
-            allocated_ids=[control_id], needed_refs=[scope],
-            preconditions={"current_revision": current}, result_scope=scope)
+    def _current(self, conn: psycopg.Connection, scope: str) -> int | None:
+        return conn.execute("SELECT max(revision_no) FROM canonical.permission_revision"
+                            " WHERE scope_id = %s", (scope,)).fetchone()[0]
 
-    def apply(self, txn: Txn, entry: dict) -> dict:
-        s, pre = entry["replayable_state"], entry["preconditions"]
-        current = txn.conn.execute("SELECT max(revision_no) FROM canonical.permission_revision"
-                                   " WHERE scope_id = %s", (s["scope_id"],)).fetchone()[0]
+    def prepare(self, conn: psycopg.Connection, principal: str, state: dict) -> Prepared:
+        current = self._current(conn, state["scope_id"])
         if current is None:
             raise UpmsError("not_found_or_unauthorized")
-        if current != pre["current_revision"]:
+        if current != state["expected_revision"]:           # the caller's expected revision (§6.2)
             raise UpmsError("revision_conflict", current_revision=str(current))
+        return Prepared(
+            replayable_state={"scope_id": state["scope_id"], "revision_no": current + 1,
+                              "entries": state["entries"]},
+            allocated_ids=[new_id()], needed_refs=[state["scope_id"]],
+            preconditions={"current_revision": current}, result_scope=state["scope_id"])
+
+    def preconditions_hold(self, conn: psycopg.Connection, entry: dict) -> bool:
+        return self._current(conn, entry["replayable_state"]["scope_id"]) == \
+            entry["preconditions"]["current_revision"]
+
+    def _insert_revision(self, txn: Txn, s: dict) -> None:
+        txn.conn.execute(
+            "INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id,"
+            " commit_position, committed_at, entries) VALUES (%s, %s, %s, %s, %s, %s)",
+            (s["scope_id"], s["revision_no"], txn.tenant_id, txn.position, txn.committed_at,
+             Jsonb(s["entries"])))
+
+    def _write(self, txn: Txn, entry: dict) -> None:
+        s = entry["replayable_state"]
         control_id = entry["allocated_ids"][0]
         txn.insert("record", {"revision_id": control_id, "logical_id": control_id, "kind": "control",
                               "home_scope": s["scope_id"],
@@ -286,16 +386,41 @@ class PermissionRevision:
                               "source_classes": ["A"]})
         txn.insert("control", {"revision_id": control_id, "control_kind": "permission_revision",
                                "target_refs": [s["scope_id"]], "state": "applied"})
-        txn.conn.execute(
-            "INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id,"
-            " commit_position, committed_at, entries) VALUES (%s, %s, %s, %s, %s, %s)",
-            (s["scope_id"], s["revision_no"], txn.tenant_id, txn.position, txn.committed_at,
-             Jsonb(s["entries"])))
+        self._insert_revision(txn, s)
         txn.advance_epoch(s["scope_id"], evidence=False, barrier=True)
         txn.outbox("permission_revised", [s["scope_id"]])
+
+    def apply_live(self, txn: Txn, entry: dict) -> dict:
+        s = entry["replayable_state"]
+        current = self._current(txn.conn, s["scope_id"])
+        if current is None:
+            raise UpmsError("not_found_or_unauthorized")
+        if current != entry["preconditions"]["current_revision"]:
+            raise UpmsError("revision_conflict", current_revision=str(current))
+        self._write(txn, entry)
         return {"scope_id": s["scope_id"], "revision_no": s["revision_no"],
-                "control_id": control_id}
+                "control_id": entry["allocated_ids"][0]}
 
+    def apply_decided(self, txn: Txn, entry: dict) -> None:
+        """Re-establish a decided revision from the entry alone (restore, §14.4), idempotently.
 
-def _rights(r: object) -> bool:
-    return isinstance(r, str) and len(r) == 4 and all(c in (x, "-") for c, x in zip(r, "rwcm"))
+        If that revision is present it must hold the entry's list; a newer revision
+        stands (only newer permission state replaces older, §14.4). If it is missing,
+        it and its control record are written with the entry's identities.
+        """
+        s = entry["replayable_state"]
+        row = txn.conn.execute("SELECT entries FROM canonical.permission_revision WHERE scope_id = %s"
+                               " AND revision_no = %s", (s["scope_id"], s["revision_no"])).fetchone()
+        if row is not None:
+            if row[0] != s["entries"]:
+                raise rl.LogError(f"permission revision {s['revision_no']} differs from its log entry")
+            return
+        current = self._current(txn.conn, s["scope_id"])
+        if current is not None and current > s["revision_no"]:
+            return                              # a newer revision stands; the older one is history
+        exists = txn.conn.execute("SELECT 1 FROM canonical.record WHERE revision_id = %s",
+                                  (entry["allocated_ids"][0],)).fetchone()
+        if exists is None:
+            self._write(txn, entry)
+        else:
+            self._insert_revision(txn, s)

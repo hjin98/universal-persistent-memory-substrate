@@ -12,7 +12,7 @@ KEY = b"k" * 32
 
 def op(kind: str = "tombstone", **extra) -> dict:
     return {"kind": kind, "time": "2026-11-08T00:00:00Z",
-            "request_binding": rl.request_binding(KEY, "p", "req-1", b"\x00" * 32),
+            "request_binding": {"principal": "p", "request_ref": "0" * 64, "request_digest": "1" * 64},
             "allocated_ids": [], "replayable_state": {"unit": "u1"}, "needed_refs": [],
             "preconditions": {}, **extra}
 
@@ -62,10 +62,13 @@ class Entries(Base):
         with self.assertRaises(ValueError):
             rl.frame(KEY, {**body, "position": 1, "previous_digest": rl.GENESIS})
 
-    def test_binding_has_no_plaintext(self):
-        b = rl.request_binding(KEY, "principal-1", "my-request-id", b"\x01" * 32)
-        self.assertNotIn("my-request-id", repr(b))
-        self.assertNotIn(("01" * 32), repr(b))
+    def test_binding_holds_keyed_digests_only(self):
+        body = {**op(), "position": 1, "previous_digest": rl.GENESIS}
+        for bad in ({"principal": "p", "request_id": "my-request-id"},
+                    {"principal": "p", "request_ref": "plain text", "request_digest": "1" * 64},
+                    {**body["request_binding"], "note": "payload"}):
+            with self.subTest(binding=bad), self.assertRaises(ValueError):
+                rl.frame(KEY, {**body, "request_binding": bad})
 
     def test_chain_breaks_on_reorder(self):
         log = rl.RecoveryLog(KEY, self.local, self.off)

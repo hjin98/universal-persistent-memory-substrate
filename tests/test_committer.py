@@ -14,6 +14,11 @@ from upms.ids import new_id
 from .base import TenantCase
 
 
+def ref(committer, principal: str, rid: str) -> bytes:
+    """The keyed request reference the idempotency row is keyed by (reading I-13)."""
+    return bytes.fromhex(committer.binding(principal, rid, "any", {})["request_ref"])
+
+
 def allow(txn) -> None:
     """Authorization phase for tests whose principal holds the right."""
 
@@ -114,8 +119,8 @@ class Commits(TenantCase):
         with self.assertRaises(UpmsError):
             self.committer.commit(principal=owner, request_id=rid, operation="capture_direct",
                                   authorize=allow, logical_args={"text": "later"}, result_scope=scope, apply=unavailable)
-        self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency WHERE request_id = %s",
-                                  (rid,))[0][0], 0)
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency WHERE request_ref = %s",
+                                  (ref(self.committer, owner, rid),))[0][0], 0)
         self.assertEqual(self.note(rid, "later").outcome, "committed")
 
     def test_protected_values_sealed(self):                    # S-5, for these tables
@@ -229,16 +234,20 @@ class ReviewRepairs(TenantCase):
         text = "one of two guessable texts"
         rid = new_id()
         self.commit(rid, args={"text": text})
-        stored = bytes(self.sql("SELECT request_digest FROM canonical.idempotency WHERE request_id = %s",
-                                (rid,))[0][0])
+        r_ref = ref(self.committer, self.ids["owner"], rid)
+        stored = bytes(self.sql("SELECT request_digest FROM canonical.idempotency WHERE request_ref = %s",
+                                (r_ref,))[0][0])
         guess = canonical.argument_digest("capture_direct", {"text": text})
         self.assertNotEqual(stored, guess)
         dump = self.sql("SELECT string_agg(encode(request_digest, 'hex'), '|') FROM canonical.idempotency")[0][0]
         self.assertNotIn(guess.hex(), dump)
         # The stored value depends on the tenant's key, not on the arguments alone.
         from upms.committer import request_digest
-        self.assertEqual(stored, request_digest(self.request_key, self.tenant, self.ids["owner"], rid, guess))
-        self.assertNotEqual(stored, request_digest(b"x" * 32, self.tenant, self.ids["owner"], rid, guess))
+        self.assertEqual(stored, request_digest(self.request_key, r_ref, guess))
+        self.assertNotEqual(stored, request_digest(b"x" * 32, r_ref, guess))
+        # Nor is the plaintext request_id stored: the row is keyed by the keyed reference.
+        dump = self.sql("SELECT string_agg(row_to_json(i)::text, '|') FROM canonical.idempotency i")[0][0]
+        self.assertNotIn(rid, dump)
 
     def test_f02_unwrap_overlapping_a_barrier_is_redone(self):
         cache = crypto.KeyCache()
@@ -334,8 +343,8 @@ class ReviewRepairs(TenantCase):
 
                 with self.assertRaises(UpmsError):
                     self.commit(rid, apply=pending)
-                self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency WHERE request_id = %s",
-                                          (rid,))[0][0], 0)
+                self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency WHERE request_ref = %s",
+                                          (ref(self.committer, self.ids["owner"], rid),))[0][0], 0)
                 self.assertEqual(self.commit(rid).outcome, "committed")   # the retry can complete
 
     def test_f09_deleted_result_content_keeps_its_receipt(self):
