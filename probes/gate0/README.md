@@ -5,6 +5,7 @@ Scripts and retained outputs for the probes of the pilot profile (`workplans/act
 | Script | Probe | Output in `results/` |
 | --- | --- | --- |
 | `p1_storage.py` | P-1 storage durability under process kill | `p1.json` |
+| `p1_migrations.py` | P-1 migration step: the implementation's schema migrated, interrupted migrations, and acknowledged commits through the committer under postmaster kills (8 November 2026). All five kills of the interrupted-migration rounds landed before the migration's commit, so they show rollback on a crash, not a crash after commit | `p1_migrations.json` |
 | `p4_probe_mcp_server.py` | P-4 and P-6: what Codex sends an MCP server | `p4_mcp_observations.json` (summary of the server's logs) |
 | `p5_session_structure.py` | P-5: structure, never content, of Codex's session records | `p5_structure.json` |
 | `p5_adapter_check.py` | P-5: a candidate capture rule on the synthetic probe sessions | `p5_adapter_check.json` (expected prompts in `p5_adapter_expected.json`) |

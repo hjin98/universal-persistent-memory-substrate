@@ -1,0 +1,180 @@
+"""Schema versions and migrations (D4 0.36 §5.4).
+
+The database schema has a version; this code knows versions 1..``CODE_VERSION``.
+A database at an unknown (newer) version is rejected with ``schema_unsupported``,
+never read with defaults. A database at an older version is migrated.
+
+Each migration is recorded in ``upms_migration.record`` with the SHA-256 of its
+definition, so a changed migration file is detected rather than silently
+trusted. Two kinds exist:
+
+* ``ddl``: one SQL file applied in a single transaction together with its
+  record row. An interruption rolls the whole step back, so nothing is half
+  applied and no row of any kind is dropped.
+* ``batched``: a function applied batch by batch, each batch in its own
+  transaction together with the cursor it reached. An interruption leaves the
+  record ``running`` at the last committed cursor; the next run resumes from
+  there. Batched migrations must only add or transform; rollback of a batched
+  migration is a new forward migration, so no restriction, tombstone, barrier
+  or history row is dropped and no erased byte is restored (T16 part a).
+
+Migrations run as the cluster's bootstrap superuser (``upms init`` or the
+operator); ``upmsd`` itself only checks the version at start.
+"""
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from importlib import resources
+from typing import Callable
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from ..errors import UpmsError
+
+# A batched step: (connection, cursor or None) -> new cursor, or None when done.
+BatchFn = Callable[[psycopg.Connection, object], object]
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    kind: str                       # "ddl" or "batched"
+    sql_file: str | None = None
+    batch: BatchFn | None = None
+    batch_identity: str | None = None  # stable text hashed in place of SQL for batched steps
+
+    def definition(self) -> bytes:
+        if self.kind == "ddl":
+            return resources.files("upms.db").joinpath("migrations", self.sql_file).read_bytes()
+        return (self.batch_identity or "").encode("utf-8")
+
+    def digest(self) -> str:
+        return hashlib.sha256(self.definition()).hexdigest()
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(1, "canonical", "ddl", sql_file="0001_canonical.sql"),
+)
+CODE_VERSION = MIGRATIONS[-1].version
+
+_LOCK_KEY = 0x55504D53_4D494752  # "UPMSMIGR"
+
+_BOOTSTRAP = """
+CREATE SCHEMA IF NOT EXISTS upms_migration;
+REVOKE ALL ON SCHEMA upms_migration FROM PUBLIC;
+CREATE TABLE IF NOT EXISTS upms_migration.record (
+  version      integer PRIMARY KEY,
+  name         text NOT NULL,
+  digest       text NOT NULL,
+  state        text NOT NULL CHECK (state IN ('running', 'applied')),
+  cursor       jsonb,
+  started_at   timestamptz NOT NULL DEFAULT clock_timestamp(),
+  finished_at  timestamptz
+);
+"""
+
+
+@dataclass
+class Report:
+    applied: list[int] = field(default_factory=list)
+    resumed: list[int] = field(default_factory=list)
+    version: int = 0
+
+
+def _recorded(conn: psycopg.Connection) -> dict[int, tuple[str, str, object]]:
+    exists = conn.execute(
+        "SELECT to_regclass('upms_migration.record') IS NOT NULL").fetchone()[0]
+    if not exists:
+        return {}
+    rows = conn.execute("SELECT version, digest, state, cursor FROM upms_migration.record").fetchall()
+    return {v: (d, s, c) for v, d, s, c in rows}
+
+
+def _check_known(recorded: dict, migrations: tuple[Migration, ...]) -> None:
+    known = {m.version: m for m in migrations}
+    for version, (digest, _state, _cursor) in recorded.items():
+        m = known.get(version)
+        if m is None:
+            raise UpmsError("schema_unsupported", schema_version=version,
+                            code_version=migrations[-1].version)
+        if m.digest() != digest:
+            raise UpmsError("schema_unsupported", schema_version=version,
+                            reason="migration_definition_changed")
+
+
+def current_version(conn: psycopg.Connection,
+                    migrations: tuple[Migration, ...] = MIGRATIONS) -> int:
+    """The applied schema version, after checking every recorded step is known and unchanged."""
+    recorded = _recorded(conn)
+    _check_known(recorded, migrations)
+    applied = [v for v, (_d, s, _c) in recorded.items() if s == "applied"]
+    return max(applied, default=0)
+
+
+def require_current(conn: psycopg.Connection,
+                    migrations: tuple[Migration, ...] = MIGRATIONS) -> None:
+    """Refuse to serve unless the database is exactly at this code's version (upmsd start)."""
+    version = current_version(conn, migrations)
+    if version != migrations[-1].version:
+        raise UpmsError("schema_unsupported", schema_version=version,
+                        code_version=migrations[-1].version, reason="migration_pending")
+
+
+def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS) -> Report:
+    """Apply every pending migration in order; resume an interrupted batched one."""
+    report = Report()
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        conn.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))
+        try:
+            with conn.transaction():
+                conn.execute(_BOOTSTRAP)
+            recorded = _recorded(conn)
+            _check_known(recorded, migrations)
+            for m in migrations:
+                state = recorded.get(m.version)
+                if state and state[1] == "applied":
+                    continue
+                if m.kind == "ddl":
+                    with conn.transaction():
+                        conn.execute(m.definition().decode("utf-8"))
+                        conn.execute(
+                            "INSERT INTO upms_migration.record (version, name, digest, state, finished_at)"
+                            " VALUES (%s, %s, %s, 'applied', clock_timestamp())",
+                            (m.version, m.name, m.digest()))
+                    report.applied.append(m.version)
+                elif m.kind == "batched":
+                    cursor = None
+                    if state is None:
+                        with conn.transaction():
+                            conn.execute(
+                                "INSERT INTO upms_migration.record (version, name, digest, state)"
+                                " VALUES (%s, %s, %s, 'running')",
+                                (m.version, m.name, m.digest()))
+                    else:
+                        cursor = state[2]
+                        report.resumed.append(m.version)
+                    while True:
+                        with conn.transaction():
+                            nxt = m.batch(conn, cursor)
+                            if nxt is None:
+                                conn.execute(
+                                    "UPDATE upms_migration.record SET state = 'applied', cursor = NULL,"
+                                    " finished_at = clock_timestamp() WHERE version = %s",
+                                    (m.version,))
+                            else:
+                                conn.execute(
+                                    "UPDATE upms_migration.record SET cursor = %s WHERE version = %s",
+                                    (Jsonb(nxt), m.version))
+                        if nxt is None:
+                            break
+                        cursor = nxt
+                    report.applied.append(m.version)
+                else:
+                    raise ValueError(f"unknown migration kind {m.kind!r}")
+            report.version = current_version(conn, migrations)
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+    return report

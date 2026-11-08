@@ -1,0 +1,140 @@
+{
+ "versions": {
+  "postgres": "postgres (PostgreSQL) 16.15",
+  "psycopg": "3.3.8",
+  "code_schema_version": 1,
+  "migration_digest": "0d3cca0cb02b4f29f7a16bfa05ea056f0a2c25fcc47f0440fd98624efb661ae5"
+ },
+ "migration": {
+  "applied": [
+   1
+  ],
+  "version": 1,
+  "seconds": 0.8,
+  "rerun_applied": []
+ },
+ "interrupted_migration": [
+  {
+   "round": 0,
+   "kill_after_s": 0.79,
+   "child_rc": 1,
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0
+   },
+   "consistent": true,
+   "remigrated_version": 1
+  },
+  {
+   "round": 1,
+   "kill_after_s": 0.36,
+   "child_rc": 1,
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0
+   },
+   "consistent": true,
+   "remigrated_version": 1
+  },
+  {
+   "round": 2,
+   "kill_after_s": 0.178,
+   "child_rc": 1,
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0
+   },
+   "consistent": true,
+   "remigrated_version": 1
+  },
+  {
+   "round": 3,
+   "kill_after_s": 0.239,
+   "child_rc": 1,
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0
+   },
+   "consistent": true,
+   "remigrated_version": 1
+  },
+  {
+   "round": 4,
+   "kill_after_s": 0.443,
+   "child_rc": 1,
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0
+   },
+   "consistent": true,
+   "remigrated_version": 1
+  }
+ ],
+ "crash_rounds": [
+  {
+   "round": 0,
+   "acknowledged_total": 173,
+   "acknowledged_this_round": 173,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "acked_event_missing": 0,
+   "positions_unique": true
+  },
+  {
+   "round": 1,
+   "acknowledged_total": 373,
+   "acknowledged_this_round": 200,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "acked_event_missing": 0,
+   "positions_unique": true
+  },
+  {
+   "round": 2,
+   "acknowledged_total": 519,
+   "acknowledged_this_round": 146,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "acked_event_missing": 0,
+   "positions_unique": true
+  },
+  {
+   "round": 3,
+   "acknowledged_total": 753,
+   "acknowledged_this_round": 234,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "acked_event_missing": 0,
+   "positions_unique": true
+  },
+  {
+   "round": 4,
+   "acknowledged_total": 950,
+   "acknowledged_this_round": 197,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "acked_event_missing": 0,
+   "positions_unique": true
+  }
+ ],
+ "initdb_s": 1.13,
+ "start_s": 0.1,
+ "settings": {
+  "data_checksums": "on",
+  "wal_level": "replica",
+  "synchronous_commit": "on",
+  "fsync": "on",
+  "listen_addresses": ""
+ },
+ "checksums": {
+  "rc": 0,
+  "output": "Checksum operation completed\nFiles scanned:   4447\nBlocks scanned:  10453\nBad checksums:  0\nData checksum version: 1"
+ },
+ "verdict": {
+  "all_crash_rounds_valid": true,
+  "checksums_ok": true,
+  "migrations_apply": true,
+  "interrupted_migrations_consistent": true,
+  "no_acknowledged_commit_lost": true
+ }
+}

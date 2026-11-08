@@ -10,3 +10,7 @@ Thumbs.db
 
 # Local agent settings
 .claude/settings.local.json
+
+# Python residue
+__pycache__/
+*.egg-info/

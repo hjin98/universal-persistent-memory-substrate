@@ -1,0 +1,229 @@
+"""Gate 0 probe P-1, migration step (profile 0.42 §6, P-1 row).
+
+The first P-1 run (results/p1.json) showed acknowledged commits survive
+postmaster kills on a synthetic table, and could not run D4 schema migrations,
+which did not exist. This probe runs the implementation's own schema
+(src/upms/db/migrations) and committer on the profile's cluster settings:
+
+1. **Migrate** an empty database; record the time and the resulting version.
+2. **Interrupted migration**: in fresh databases, SIGKILL the postmaster at a
+   random moment while the migration runs; after restart the database is at
+   version 0 with no UPMS schema, or at version 1 complete; migrating again
+   reaches version 1.
+3. **Acknowledged commits**: a writer commits synthetic notes through the
+   committer and records each acknowledged request (after ``commit`` returns)
+   in an fsync'ed side file; the postmaster is killed mid-load; after restart
+   every acknowledged request has its idempotency row, result record and event.
+
+Synthetic data only; everything is written under WORK_DIR. The cluster listens
+only on a Unix-domain socket (SOCKET_DIR must be short: 107-byte limit).
+
+Usage: python -I p1_migrations.py PG_BIN_DIR WORK_DIR SOCKET_DIR REPO_SRC [ROUNDS]
+"""
+import getpass, json, os, random, signal, subprocess, sys, time
+
+BIN, WORK, SOCK, SRC = sys.argv[1:5]
+ROUNDS = int(sys.argv[5]) if len(sys.argv) > 5 else 5
+sys.path.insert(0, SRC)
+
+import psycopg  # noqa: E402
+
+from upms import bootstrap, crypto  # noqa: E402
+from upms.db import migrate  # noqa: E402
+
+DATA = os.path.join(WORK, "pgdata")
+USER = getpass.getuser()
+
+
+def run(*a):
+    return subprocess.run([os.path.join(BIN, a[0]), *a[1:]], check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def dsn(db="postgres", user=USER):
+    return f"host={SOCK} dbname={db} user={user}"
+
+
+def start():
+    t = time.monotonic()
+    run("pg_ctl", "-D", DATA, "-w", "-l", os.path.join(WORK, "pg.log"), "-o",
+        f"-c listen_addresses='' -c unix_socket_directories={SOCK} -c wal_level=replica"
+        " -c synchronous_commit=on -c fsync=on", "start")
+    return round(time.monotonic() - t, 2)
+
+
+def postmaster_pid():
+    with open(os.path.join(DATA, "postmaster.pid")) as f:
+        return int(f.readline())
+
+
+def kill9():
+    os.kill(postmaster_pid(), signal.SIGKILL)
+    # Children of a killed postmaster exit on their own; give them time, then
+    # restart (crash recovery replays the WAL), as p1_storage.py does.
+    time.sleep(1.0)
+
+
+def create_db(name):
+    with psycopg.connect(dsn(), autocommit=True) as c:
+        c.execute(f'CREATE DATABASE "{name}"')
+
+
+def state(db):
+    with psycopg.connect(dsn(db)) as c:
+        ver = migrate.current_version(c)
+        has_schema = c.execute("SELECT count(*) FROM pg_namespace WHERE nspname IN"
+                               " ('canonical', 'serving', 'upms_meta')").fetchone()[0]
+    return ver, has_schema
+
+
+MIGRATE_CHILD = """
+import sys; sys.path.insert(0, sys.argv[1])
+from upms.db import migrate
+migrate.migrate(sys.argv[2])
+"""
+
+WRITER_CHILD = """
+import json, os, sys; sys.path.insert(0, sys.argv[1])
+from upms import crypto
+from upms.committer import Committer
+from upms.ids import new_id
+dsn, ack_path, ids_path, keys = sys.argv[2:6]
+ids = json.load(open(ids_path))
+c = Committer(dsn, ids["tenant"], crypto.LocalKeyStore(keys), lease_seconds=2)
+c.acquire()
+def note(t):
+    rev = new_id()
+    t.insert("record", {"revision_id": rev, "logical_id": new_id(), "kind": "event",
+             "home_scope": ids["scope"], "owner": ids["owner"], "schema_version": 1,
+             "source_classes": ["A"]})
+    t.insert("event", {"revision_id": rev, "channel": "direct_entry",
+             "witness_principal": ids["owner"], "source_namespace": "p1",
+             "observed_at": t.committed_at, "observed_precision": "exact",
+             "payload_ref": "obj/" + rev, "payload_bytes": 0, "declarations_state": "not_required"})
+    t.advance_epoch(ids["scope"]); t.outbox("event_committed", [rev])
+    return {"revision_id": rev}
+fd = os.open(ack_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+while True:
+    rid = new_id()
+    try:
+        r = c.commit(principal=ids["owner"], request_id=rid, operation="capture_direct",
+                     logical_args={"n": rid}, result_scope=ids["scope"], apply=note)
+    except Exception as e:
+        import psycopg
+        kind = "server_gone" if isinstance(e, psycopg.OperationalError) else "other"
+        print("writer_exit", kind, type(e).__name__); break
+    os.write(fd, (json.dumps([rid, r.result["revision_id"]]) + "\\n").encode()); os.fsync(fd)
+"""
+
+
+def main():
+    os.makedirs(WORK, exist_ok=True)
+    out = {"versions": {}, "migration": {}, "interrupted_migration": [], "crash_rounds": []}
+    out["versions"]["postgres"] = run("postgres", "-V").stdout.strip()
+    out["versions"]["psycopg"] = psycopg.__version__
+    out["versions"]["code_schema_version"] = migrate.CODE_VERSION
+    out["versions"]["migration_digest"] = migrate.MIGRATIONS[0].digest()
+    t = time.monotonic()
+    run("initdb", "-D", DATA, "--data-checksums", "-A", "peer", "-E", "UTF8", "--locale=C", "-U", USER)
+    out["initdb_s"] = round(time.monotonic() - t, 2)
+    out["start_s"] = start()
+    with psycopg.connect(dsn()) as c:
+        out["settings"] = {k: c.execute(f"SHOW {k}").fetchone()[0] for k in
+                           ("data_checksums", "wal_level", "synchronous_commit", "fsync",
+                            "listen_addresses")}
+
+    # 1. migrate an empty database
+    create_db("upms")
+    t = time.monotonic()
+    rep = migrate.migrate(dsn("upms"))
+    out["migration"] = {"applied": rep.applied, "version": rep.version,
+                        "seconds": round(time.monotonic() - t, 2),
+                        "rerun_applied": migrate.migrate(dsn("upms")).applied}
+
+    # 2. interrupted migrations
+    rng = random.Random(20261108)
+    for i in range(ROUNDS):
+        db = f"mig{i}"
+        create_db(db)
+        delay = rng.uniform(0.0, max(0.05, out["migration"]["seconds"]))
+        child = subprocess.Popen([sys.executable, "-I", "-c", MIGRATE_CHILD, SRC, dsn(db)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(delay)
+        kill9()
+        child.wait()
+        out_round = {"round": i, "kill_after_s": round(delay, 3), "child_rc": child.returncode}
+        start()
+        ver, schemas = state(db)
+        out_round["after_restart"] = {"version": ver, "upms_schemas": schemas}
+        out_round["consistent"] = (ver == 0 and schemas == 0) or (ver == 1 and schemas == 3)
+        out_round["remigrated_version"] = migrate.migrate(dsn(db)).version
+        out["interrupted_migration"].append(out_round)
+
+    # 3. acknowledged commits survive postmaster kills
+    keys = os.path.join(WORK, "scope_keys.json")
+    from upms.committer import Committer
+    # Peer authentication maps only the OS user; the committer runs as that
+    # user with its role set to upms_core, so its writes use upms_core's grants.
+    with psycopg.connect(dsn("upms"), autocommit=True) as c:
+        c.execute("GRANT upms_core TO CURRENT_USER")
+    core = dsn("upms") + " options=-crole=upms_core"
+    cm = Committer(core, "p1-tenant", crypto.LocalKeyStore(keys), lease_seconds=2)
+    cm.acquire()
+    ids = bootstrap.init_tenant(cm, server_key=os.urandom(32), owner_credential=os.urandom(32),
+                                service_credentials={s: os.urandom(32) for s in bootstrap.SERVICES},
+                                quota_bytes=1 << 30)
+    cm.close()
+    ids["tenant"] = "p1-tenant"
+    ids_path = os.path.join(WORK, "ids.json")
+    with open(ids_path, "w") as f:
+        json.dump(ids, f)
+    ack = os.path.join(WORK, "acked.jsonl")
+    for i in range(ROUNDS):
+        time.sleep(2.2)              # the previous writer's lease expires
+        w = subprocess.Popen([sys.executable, "-I", "-c", WRITER_CHILD, SRC, core, ack, ids_path, keys],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(rng.uniform(1.0, 2.5))
+        kill9()
+        wout, _ = w.communicate(timeout=60)
+        start()
+        acked = [json.loads(l) for l in open(ack)]
+        prev = out["crash_rounds"][-1]["acknowledged_total"] if out["crash_rounds"] else 0
+        with psycopg.connect(dsn("upms")) as c:
+            present = {r[0] for r in c.execute(
+                "SELECT i.request_id FROM canonical.idempotency i"
+                " JOIN canonical.result_record r ON r.result_id = i.result_ref"
+                " WHERE i.tenant_id = 'p1-tenant'").fetchall()}
+            events = {r[0] for r in c.execute("SELECT revision_id FROM canonical.event").fetchall()}
+            positions = [r[0] for r in c.execute(
+                "SELECT commit_position FROM canonical.idempotency WHERE tenant_id = 'p1-tenant'"
+                " ORDER BY commit_position").fetchall()]
+        out["crash_rounds"].append({
+            "round": i, "acknowledged_total": len(acked), "acknowledged_this_round": len(acked) - prev,
+            "writer_exit": wout.strip().splitlines()[-1] if wout.strip() else "",
+            "missing_after_recovery": sum(1 for rid, _ in acked if rid not in present),
+            "acked_event_missing": sum(1 for _, rev in acked if rev not in events),
+            "positions_unique": len(positions) == len(set(positions))})
+    run("pg_ctl", "-D", DATA, "-w", "-m", "fast", "stop")
+    chk = subprocess.run([os.path.join(BIN, "pg_checksums"), "--check", "-D", DATA],
+                         capture_output=True, text=True)
+    out["checksums"] = {"rc": chk.returncode, "output": chk.stdout.strip()[-400:]}
+    out["verdict"] = {
+        # A crash round counts only if the writer made progress and stopped
+        # because the server died, not because of its own error.
+        "all_crash_rounds_valid": all(r["acknowledged_this_round"] > 0
+                                      and r["writer_exit"].startswith("writer_exit server_gone")
+                                      for r in out["crash_rounds"]),
+        "checksums_ok": chk.returncode == 0,
+        "migrations_apply": out["migration"]["version"] == migrate.CODE_VERSION,
+        "interrupted_migrations_consistent": all(r["consistent"] and r["remigrated_version"] == 1
+                                                 for r in out["interrupted_migration"]),
+        "no_acknowledged_commit_lost": all(r["missing_after_recovery"] == 0 and r["acked_event_missing"] == 0
+                                           for r in out["crash_rounds"]),
+    }
+    json.dump(out, sys.stdout, indent=1)
+    print()
+
+
+if __name__ == "__main__":
+    main()

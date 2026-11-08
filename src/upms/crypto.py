@@ -1,0 +1,164 @@
+"""Per-unit encryption and the KMS boundary (D4 0.36 §15; algorithms an initial default, §22).
+
+Each deletion unit has its own 256-bit data key. Protected fields and payloads
+are sealed with AES-256-GCM; the associated data binds the ciphertext to its
+tenant, its unit and its purpose, so a sealed value cannot be moved to another
+unit or field and still open. Data keys are wrapped by a scope key held by the
+KMS. Unwrapped keys are cached for at most 60 s from their unwrap and dropped
+at any barrier on their unit.
+
+``LocalKeyStore`` is profile option (c), a file-based key store on the same
+host. It is **not a qualifying KMS** (profile 0.42 §3.6): per-unit erasure is
+not claimable with it. It exists so that the implementation and its tests run
+before the owner's OpenBao deployment exists (D-126).
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable, Protocol
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .ids import new_id
+
+FORMAT = b"\x01"          # sealed-value format version
+NONCE_BYTES = 12
+KEY_BYTES = 32
+KEY_CACHE_SECONDS = 60.0  # core §14.2; D4 §15
+
+
+def _ad(tenant: str, unit: str, purpose: str) -> bytes:
+    for part in (tenant, unit, purpose):
+        if "|" in part:
+            raise ValueError("associated-data parts may not contain '|'")
+    return f"upms/v1|{tenant}|{unit}|{purpose}".encode("utf-8")
+
+
+def seal(key: bytes, tenant: str, unit: str, purpose: str, plaintext: bytes) -> bytes:
+    """Encrypt ``plaintext`` for (tenant, unit, purpose); returns format||nonce||ciphertext."""
+    nonce = secrets.token_bytes(NONCE_BYTES)
+    return FORMAT + nonce + AESGCM(key).encrypt(nonce, plaintext, _ad(tenant, unit, purpose))
+
+
+def open_sealed(key: bytes, tenant: str, unit: str, purpose: str, sealed: bytes) -> bytes:
+    """Decrypt a value from ``seal``; raises ``cryptography.exceptions.InvalidTag`` on any mismatch."""
+    if not sealed or sealed[:1] != FORMAT:
+        raise ValueError("unknown sealed-value format")
+    nonce, body = sealed[1:1 + NONCE_BYTES], sealed[1 + NONCE_BYTES:]
+    return AESGCM(key).decrypt(nonce, body, _ad(tenant, unit, purpose))
+
+
+class Kms(Protocol):
+    """What ``upmsd`` needs from a KMS. Only ``upmsd`` holds its credentials (D4 §3.2)."""
+
+    qualifying: bool
+
+    def create_scope_key(self) -> str: ...
+    def wrap(self, scope_key_ref: str, data_key: bytes, context: bytes) -> bytes: ...
+    def unwrap(self, scope_key_ref: str, wrapped: bytes, context: bytes) -> bytes: ...
+
+
+class KmsUnavailable(Exception):
+    """The KMS cannot unwrap now; reads of affected payloads report payload_unavailable{kms}."""
+
+
+class LocalKeyStore:
+    """Profile option (c): scope keys in one file of mode 0600. Not a qualifying KMS."""
+
+    qualifying = False
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self.available = True  # tests flip this to exercise KMS outage
+        if not os.path.exists(path):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({}, f)
+
+    def _load(self) -> dict:
+        with open(self._path) as f:
+            return json.load(f)
+
+    def create_scope_key(self) -> str:
+        with self._lock:
+            keys = self._load()
+            ref = new_id()
+            keys[ref] = secrets.token_bytes(KEY_BYTES).hex()
+            tmp = self._path + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(keys, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._path)
+            return ref
+
+    def _scope_key(self, ref: str) -> bytes:
+        if not self.available:
+            raise KmsUnavailable(ref)
+        return bytes.fromhex(self._load()[ref])
+
+    def wrap(self, scope_key_ref: str, data_key: bytes, context: bytes) -> bytes:
+        nonce = secrets.token_bytes(NONCE_BYTES)
+        return FORMAT + nonce + AESGCM(self._scope_key(scope_key_ref)).encrypt(nonce, data_key, context)
+
+    def unwrap(self, scope_key_ref: str, wrapped: bytes, context: bytes) -> bytes:
+        if wrapped[:1] != FORMAT:
+            raise ValueError("unknown wrapped-key format")
+        key = self._scope_key(scope_key_ref)
+        return AESGCM(key).decrypt(wrapped[1:1 + NONCE_BYTES], wrapped[1 + NONCE_BYTES:], context)
+
+
+def wrap_context(tenant: str, key_id: str, key_version: int, subject_ref: str) -> bytes:
+    """Associated data for wrapping one key version: binds it to its inventory row."""
+    return f"upms/v1|wrap|{tenant}|{key_id}|{key_version}|{subject_ref}".encode("utf-8")
+
+
+@dataclass
+class _Cached:
+    key: bytes
+    unwrapped_at: float
+
+
+class KeyCache:
+    """Unwrapped keys, each kept at most ``KEY_CACHE_SECONDS`` from its unwrap (D4 §15, R-14).
+
+    ``drop_subject`` implements barrier invalidation: it removes every cached
+    key protecting the subject before any new release.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, int], tuple[str, _Cached]] = {}
+
+    def get(self, key_id: str, version: int, subject_ref: str,
+            unwrap: Callable[[], bytes]) -> bytes:
+        now = self._clock()
+        with self._lock:
+            hit = self._entries.get((key_id, version))
+            if hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:
+                return hit[1].key
+            self._entries.pop((key_id, version), None)
+        key = unwrap()  # outside the lock: the KMS may be slow
+        with self._lock:
+            self._entries[(key_id, version)] = (subject_ref, _Cached(key, self._clock()))
+        return key
+
+    def drop_subject(self, subject_ref: str) -> None:
+        with self._lock:
+            for k in [k for k, (s, _) in self._entries.items() if s == subject_ref]:
+                del self._entries[k]
+
+    def purge_expired(self) -> None:
+        now = self._clock()
+        with self._lock:
+            for k in [k for k, (_, c) in self._entries.items()
+                      if now - c.unwrapped_at >= KEY_CACHE_SECONDS]:
+                del self._entries[k]

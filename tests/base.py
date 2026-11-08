@@ -1,0 +1,74 @@
+"""Shared fixtures: one PostgreSQL cluster per test run, one database per test class."""
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+import psycopg
+
+from upms import bootstrap, crypto
+from upms.committer import Committer
+from upms.db import migrate
+from upms.ids import new_id
+
+from .pgcluster import Cluster
+
+_cluster: Cluster | None = None
+
+
+def cluster() -> Cluster:
+    global _cluster
+    if _cluster is None:
+        _cluster = Cluster().start()
+    return _cluster
+
+
+def stop_cluster() -> None:
+    global _cluster
+    if _cluster is not None:
+        _cluster.stop()
+        _cluster = None
+
+
+class DbCase(unittest.TestCase):
+    """A fresh, migrated database per test class."""
+
+    migrate_on_setup = True
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        c = cluster()
+        cls.dbname = "t_" + new_id()[:12]
+        c.create_database(cls.dbname)
+        cls.super_dsn = c.conninfo(cls.dbname)
+        cls.core_dsn = c.conninfo(cls.dbname, "upms_core")
+        cls.worker_dsn = c.conninfo(cls.dbname, "upms_worker")
+        if cls.migrate_on_setup:
+            migrate.migrate(cls.super_dsn)
+
+    def sql(self, query: str, params=(), dsn: str | None = None):
+        with psycopg.connect(dsn or self.super_dsn, autocommit=True) as c:
+            cur = c.execute(query, params)
+            return cur.fetchall() if cur.description else None
+
+
+class TenantCase(DbCase):
+    """A migrated database with a bootstrapped tenant and a live committer."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.keydir = tempfile.mkdtemp(prefix="upmskeys")
+        cls.kms = crypto.LocalKeyStore(os.path.join(cls.keydir, "scope_keys.json"))
+        cls.tenant = "tenant-" + new_id()[:8]
+        cls.committer = Committer(cls.core_dsn, cls.tenant, cls.kms)
+        cls.committer.acquire()
+        cls.ids = bootstrap.init_tenant(
+            cls.committer, server_key=os.urandom(32), owner_credential=os.urandom(32),
+            service_credentials={s: os.urandom(32) for s in bootstrap.SERVICES},
+            quota_bytes=64 << 30)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.committer.close()

@@ -1,0 +1,123 @@
+"""Schema versions and migrations (D4 §5.4)."""
+from __future__ import annotations
+
+import psycopg
+
+from upms.db import migrate
+from upms.errors import UpmsError
+
+from .base import DbCase
+
+# Every table of D4 §5.2, plus the implementation's supporting tables.
+SPEC_TABLES = {
+    "record", "event", "span", "context_frame", "declaration", "rendering", "coordination",
+    "key_registry_entry", "processing", "input_manifest", "release", "ancestry_edge", "control",
+    "scope", "permission_revision", "scope_config", "epoch", "outbox", "idempotency",
+    "release_right", "deletion", "tombstone", "key_inventory", "segment", "plan",
+    "restore_record", "backup_inventory", "session_group_history",
+}
+SUPPORT_TABLES = {"principal", "session", "result_record"}
+
+
+class AppliedSchema(DbCase):
+    def test_version_and_tables(self):
+        with psycopg.connect(self.super_dsn) as c:
+            self.assertEqual(migrate.current_version(c), migrate.CODE_VERSION)
+            migrate.require_current(c)
+        tables = {r[0] for r in self.sql(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'canonical'")}
+        self.assertEqual(tables, SPEC_TABLES | SUPPORT_TABLES)
+
+    def test_rerun_is_noop(self):
+        report = migrate.migrate(self.super_dsn)
+        self.assertEqual(report.applied, [])
+        self.assertEqual(report.version, migrate.CODE_VERSION)
+
+    def test_every_canonical_table_has_commit_columns(self):
+        rows = self.sql(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+            " WHERE n.nspname = 'canonical' AND c.relkind = 'r' AND NOT EXISTS ("
+            "  SELECT 1 FROM information_schema.columns k WHERE k.table_schema = 'canonical'"
+            "   AND k.table_name = c.relname AND k.column_name = 'commit_position')")
+        self.assertEqual(rows, [])
+
+
+class UnknownVersion(DbCase):
+    def test_newer_version_rejected(self):
+        self.sql("INSERT INTO upms_migration.record (version, name, digest, state)"
+                 " VALUES (99, 'future', 'x', 'applied')")
+        try:
+            with psycopg.connect(self.super_dsn) as c, self.assertRaises(UpmsError) as e:
+                migrate.current_version(c)
+            self.assertEqual(e.exception.code, "schema_unsupported")
+            with self.assertRaises(UpmsError):
+                migrate.migrate(self.super_dsn)
+        finally:
+            self.sql("DELETE FROM upms_migration.record WHERE version = 99")
+
+    def test_changed_definition_rejected(self):
+        self.sql("UPDATE upms_migration.record SET digest = 'tampered' WHERE version = 1")
+        with psycopg.connect(self.super_dsn) as c, self.assertRaises(UpmsError) as e:
+            migrate.current_version(c)
+        self.assertEqual(e.exception.fields.get("reason"), "migration_definition_changed")
+
+
+class Pending(DbCase):
+    migrate_on_setup = False
+
+    def test_unmigrated_database_refused(self):
+        with psycopg.connect(self.super_dsn) as c, self.assertRaises(UpmsError) as e:
+            migrate.require_current(c)
+        self.assertEqual(e.exception.fields.get("reason"), "migration_pending")
+
+
+class _Interrupt(Exception):
+    pass
+
+
+class BatchedResume(DbCase):
+    """A batched migration interrupted between batches resumes from its cursor."""
+
+    def test_resume(self):
+        self.sql("CREATE TABLE public.src (n int)")
+        self.sql("CREATE TABLE public.dst (n int PRIMARY KEY)")
+        self.sql("INSERT INTO public.src SELECT generate_series(1, 10)")
+        calls = {"n": 0, "fail_at": 3}
+
+        def batch(conn, cursor):
+            start = cursor or 0
+            calls["n"] += 1
+            if calls["n"] == calls["fail_at"]:
+                raise _Interrupt()
+            conn.execute("INSERT INTO public.dst SELECT n FROM public.src WHERE n > %s AND n <= %s",
+                         (start, start + 3))
+            return None if start + 3 >= 10 else start + 3
+
+        steps = migrate.MIGRATIONS + (
+            migrate.Migration(2, "copy", "batched", batch=batch, batch_identity="copy-v1"),)
+        with self.assertRaises(_Interrupt):
+            migrate.migrate(self.super_dsn, steps)
+        state = self.sql("SELECT state, cursor FROM upms_migration.record WHERE version = 2")
+        self.assertEqual(state, [("running", 6)])
+        calls["fail_at"] = -1
+        report = migrate.migrate(self.super_dsn, steps)
+        self.assertEqual(report.resumed, [2])
+        self.assertEqual(self.sql("SELECT count(*), min(n), max(n) FROM public.dst"), [(10, 1, 10)])
+        self.assertEqual(self.sql("SELECT state FROM upms_migration.record WHERE version = 2"),
+                         [("applied",)])
+        self.sql("DELETE FROM upms_migration.record WHERE version = 2")
+
+
+class DdlAtomic(DbCase):
+    """A DDL step that fails part-way applies nothing and records nothing."""
+
+    def test_rolls_back(self):
+        class Bad(migrate.Migration):
+            def definition(self):
+                return b"CREATE TABLE public.half (n int); SELECT 1/0;"
+
+        steps = migrate.MIGRATIONS + (Bad(2, "bad", "ddl"),)
+        with self.assertRaises(psycopg.errors.DivisionByZero):
+            migrate.migrate(self.super_dsn, steps)
+        self.assertEqual(self.sql("SELECT to_regclass('public.half')"), [(None,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM upms_migration.record WHERE version = 2"), [(0,)])

@@ -4,7 +4,7 @@ UPMS is a model-independent memory service for continuing project work by people
 
 ## Status
 
-UPMS is in architecture design. There is no implementation yet, and no architecture manual is accepted-current. The latest manual is a review candidate awaiting independent review before Gate 0 entry. See [`workplans/README.md`](workplans/README.md) for the documents and their lineage.
+The architecture, the Slice 1a-core specification and its evidence specification are accepted (see [`AGENTS.md`](AGENTS.md)); Gate 0 is not yet passed. Implementation of Slice 1a-core has begun in [`src/upms`](src/upms/README.md) and is not accepted. See [`workplans/README.md`](workplans/README.md) for the documents and their lineage.
 
 ## Method
 
@@ -18,6 +18,10 @@ Development follows the Scientific Software Development Protocol (SSDP) 7.2.1. A
 | `workplans/active/` | Architecture proposals, manual candidates, reviews and review requests in progress |
 | `workplans/archive/` | Completed or superseded workplans |
 | `history/SEMANTIC_EVOLUTION.md` | Reasons for material semantic changes |
+| `src/upms/` | Slice 1a-core implementation, in progress |
+| `tests/` | Tests against a real PostgreSQL server |
+| `tools/hostcheck/` | The host confidentiality check (D4 §16.1) |
+| `probes/gate0/` | Gate 0 feasibility probes and their retained results |
 
 ## License
 
