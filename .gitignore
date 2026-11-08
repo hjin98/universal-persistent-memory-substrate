@@ -14,3 +14,6 @@ Thumbs.db
 # Python residue
 __pycache__/
 *.egg-info/
+
+# Local development environment and agent runners (rebuilt from probes/gate0 locks)
+/.dev/

@@ -452,3 +452,9 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the findings closure ledger (`UPMS_Core_6_25_Findings_Closure_Ledger_Astra.md`) and the 6.26 review, which named them as scope rather than defects; owner questions set 5.
 - **Affected:** no text changed; the ledger items stay open with a recorded scope disposition.
 - **Disposition:** decided by the owner on 7 November 2026 ("Approve as recommended", `UPMS_Owner_Ratification_Core_6_26_D4_0_36_Evidence_1_38_2026-11-07.md`).
+
+## Start-up resolution of a logged operation whose preconditions fail (8 November 2026)
+
+**Affected:** D4 0.36 §14.2(d) and §14.4 step 3; the implementation's `upms.logged`.
+
+**What changed and why.** Astra's review of increment 2 (`UPMS_Slice_1a_Core_Increment_2_Astra_Review.md`, SC-I2-01) found that accepted D4 0.36 gives two incompatible start-up dispositions for an operation entry with no decision, no canonical idempotency row and failing preconditions. §14.2(d) decides it `void`; §14.4 contains its scope and says start-up applies that rule too. The owner chose the direction (D-150): ordinary start-up decides `void`, because it runs against the latest committed state, and a missing row then proves the operation never applied. Restore contains, because its replay state is an earlier cut. The D4 text change follows as 0.37 for review and ratification; until then the implementation contains at start-up.
