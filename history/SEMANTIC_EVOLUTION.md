@@ -467,3 +467,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 
 **Disposition:** ratified by the owner on 9 November 2026 (`UPMS_Owner_Ratification_D4_0_41_Evidence_1_43_2026-11-09.md`). The owner then asked that F-39 be refined to person-level reputation (D-162), which goes to D1 1.21.
 
+## F-39 guards reputation, not relevance (9 November 2026)
+
+- **Previous:** D1 1.20 F-39, from D-32: "Authorship is never an input to a work's assessment, to a source assessment or to retrieval ranking."
+- **Replacement:** D1 1.22 F-39 keeps every ban on person-level output and on authorship in assessments. In retrieval, authorship may enter matching and ordering only through the request's resolved author relations ("works by Bob", "what I said"), never as a sealed or withheld identity. Retrieval must be identity-neutral: renaming persons consistently leaves selection, order and scores unchanged beyond numerical error.
+- **Trigger:** the owner's clarification (D-162): "The 'ranking' that D1 forbids is only for reputation … the ranking for relevance of a search … does not count as 'reputation'." Astra's review of 1.21 showed that an order-only permutation check misses a per-person boost (SC-D121-01), which led to the neutrality statement.
+- **Affected:** D1 F-39 only. Core 6.26 §§9.13 and 10.2, D2 1.11 §6 and D4 0.41 stay stricter, as conforming concretizations.
+- **Disposition:** ratified by the owner on 9 November 2026 (`UPMS_Owner_Ratification_D1_1_22_2026-11-09.md`).
+
