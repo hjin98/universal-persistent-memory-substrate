@@ -1,6 +1,6 @@
 # Review-repair mutant run
 
-- Time: 2026-11-08T19:44:14+00:00
+- Time: 2026-11-09T08:07:17+00:00
 - Runner: `tests/review_mutants.py` (definitions there)
 - Source code (`src/**/*.py`, `*.sql`) SHA-256: `432b82a7185028154a38abd3acbb82919888ce96b49d3600a7890f89acb57b15`
 - Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport TCP 127.0.0.1
@@ -54,7 +54,7 @@
 | `i9_01_shared_temporary` | F-I9-01 | `upms/objectstore.py` | `ab32d76b8e9b` | `test_two_publishers_of_one_staged_object` | test_two_publishers_of_one_staged_object (tests.test_objectstore.Store) | **killed** |
 | `i9_03_frame_not_tenant_bound` | F-I9-03 | `upms/db/migrations/0001_canonical.sql` | `cac5f5a0baa3` | `test_every_canonical_reference_is_tenant_bound` | test_every_canonical_reference_is_tenant_bound (tests.test_structure.TenantKeys) | **killed** |
 | `i10_01_internal_resolution_reauthorizes` | F-I10-01 | `upms/logged.py` | `f6ab0f3ec955` | `test_i10_01_startup_decides_a_self_revocation_without_reauthorizing` | test_i10_01_startup_decides_a_self_revocation_without_reauthorizing (tests.test_logged.Logged) | **killed** |
-| `d150_startup_contains` | D-150 | `upms/logged.py` | `dc22ccc02e18` | `test_stale_entry_at_startup_is_voided` | test_f02_startup_decides_from_the_canonical_row (tests.test_logged.Logged); test_f03_changed_arguments_while_pending (tests.test_logged.Logged); test_f04_pending_entries_resolve_in_position_order (tests.test_logged.Logged); test_f06_only_closed_content_free_state_is_logged (tests.test_logged.Logged); test_f07_refusals_before_logging (tests.test_logged.Logged); test_f08_decided_effect_reapplies_from_the_entry (tests.test_logged.Logged); test_i10_01_startup_decides_a_self_revocation_without_reauthorizing (tests.test_logged.Logged); test_i3_01_malformed_retry_cannot_take_a_pending_identity (tests.test_logged.Logged); test_i3_06_revoked_manage_refuses_a_permission_revision (tests.test_logged.Logged); test_i4_01_other_operation_cannot_take_a_pending_identity (tests.test_logged.Logged); test_i4_02_uncertain_local_append_then_retry (tests.test_logged.Logged); test_i5_01_admission_and_a_racing_claim (tests.test_logged.Logged); test_i5_01_refused_call_cannot_take_a_pending_identity (tests.test_logged.Logged); test_i8_01_foreign_tenant_request_is_refused_before_logging (tests.test_logged.Logged); test_log_first_then_canonical_then_decision (tests.test_logged.Logged); test_offsite_outage_is_pending_then_completes (tests.test_logged.Logged); test_stale_entry_at_startup_is_voided (tests.test_logged.StartupVoid) | **killed** |
+| `d150_startup_contains` | D-150 | `upms/logged.py` | `e7f9f9a30a9b` | `test_stale_entry_at_startup_is_voided` | test_stale_entry_at_startup_is_voided (tests.test_logged.StartupVoid) | **killed** |
 
 Equivalent mutants (cannot be killed):
 

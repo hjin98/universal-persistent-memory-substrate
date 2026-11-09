@@ -231,11 +231,14 @@ MUTANTS += [
 
 MUTANTS += [
     ("d150_startup_contains", "D-150", "upms/logged.py",
-     [("    def _resolve(self, entry: dict, *, request_id: str | None) -> CommitResult:\n",
-       "    def _resolve(self, entry: dict, *, request_id: str | None) -> CommitResult:\n"
-       "        if request_id is None and not self.handlers[entry[\"kind\"]].preconditions_hold(self.committer._connection(), entry):\n"
+     # Only the no-row branch is mutated: an entry with a canonical row still resolves from it (F-B39-01).
+     [("        result = self.committer.commit_bound(\n"
+       "            binding=binding, operation=entry[\"kind\"], result_scope=entry[\"result_scope\"],\n",
+       "        if request_id is None and not handler.preconditions_hold(conn, entry):\n"
        "            self.committer.contained[entry[\"replayable_state\"][\"scope_id\"]] = entry[\"position\"]\n"
-       "            return CommitResult(None, \"contained\", {}, False, None)\n")],
+       "            return CommitResult(None, \"contained\", {}, False, None)\n"
+       "        result = self.committer.commit_bound(\n"
+       "            binding=binding, operation=entry[\"kind\"], result_scope=entry[\"result_scope\"],\n")],
      ["test_stale_entry_at_startup_is_voided"]),
 ]
 
