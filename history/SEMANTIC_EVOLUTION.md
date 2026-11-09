@@ -458,3 +458,12 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 **Affected:** D4 0.36 §14.2(d) and §14.4 step 3; the implementation's `upms.logged`.
 
 **What changed and why.** Astra's review of increment 2 (`UPMS_Slice_1a_Core_Increment_2_Astra_Review.md`, SC-I2-01) found that accepted D4 0.36 gives two incompatible start-up dispositions for an operation entry with no decision, no canonical idempotency row and failing preconditions. §14.2(d) decides it `void`; §14.4 contains its scope and says start-up applies that rule too. The owner chose the direction (D-150): ordinary start-up decides `void`, because it runs against the latest committed state, and a missing row then proves the operation never applied. Restore contains, because its replay state is an earlier cut. The D4 text change became 0.37 (reviewed sound by Astra), then 0.38 with evidence 1.40 (RL-1(n)), which Astra passed as a pair and the owner ratified on 8 November 2026 (`UPMS_Owner_Ratification_D4_0_38_Evidence_1_40_2026-11-08.md`); the implementation then moved from containment to `void` at ordinary start-up.
+
+## The retrieval design of 9 November 2026
+
+**Affected:** D4 0.38 §§9.2, 9.4, 9.7 (new), 10.1 to 10.3, 10.8, 16, 19, 22 to 25; evidence 1.40 §§2, 4.12 (new), 6.10 (new), 8.1 and Appendix B; the new retrieval bench plan.
+
+**What changed and why.** The owner asked where embeddings and vector search fit and how to make retrieval more accurate without machinery that does not pay for itself (D-154, D-155). D4 0.41 adds the query in two forms written by the calling agent, at most five similarity proposals per page, chunk-aware `expand`, and a second, structure-aware embedding configuration. It keeps D4 0.38's retrieval in service until a bench shows another configuration wins on development and fresh held-out data and the owner ratifies the adoption. Three Astra rounds removed a speaker identity from the embedded header (D1 F-39), divided text at hard boundaries before packing, and made the bench unable to adopt a configuration that has not won.
+
+**Disposition:** ratified by the owner on 9 November 2026 (`UPMS_Owner_Ratification_D4_0_41_Evidence_1_43_2026-11-09.md`). The owner then asked that F-39 be refined to person-level reputation (D-162), which goes to D1 1.21.
+
