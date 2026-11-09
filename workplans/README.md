@@ -297,5 +297,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D1_1_21_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D1 1.21: SERIOUS CHALLENGE SC-D121-01 (an order-permutation check misses a person prior; aggregate tolerance hides a top-result change); F-D121-02 (named-person queries and shared weights), F-D121-03 (relevance is an assessment in Definition 16.3), F-D121-04 (stale predecessor metadata) |
 | `UPMS_Theory_Evidence_Formulation_D1_Candidate_1_22.md`, with change map X | D1 candidate | Repairs of the 1.21 review: identity neutrality under consistent renaming, dependence only through resolved author relations, relevance judgments still exclude authorship, current metadata; not yet reviewed |
 | `UPMS_Review_Request_D1_1_22.md` | Review request (OpenAI Astra) | D1 1.22 as the successor of D1 1.20 |
+| `UPMS_D1_1_22_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D1 1.22 as the successor of D1 1.20; SC-D121-01 and F-D121-02, 03 closed, F-D121-04 substantially closed; nonblocking editorial F-D122-01 (a historical predecessor label in §0.1) |
+| `UPMS_Owner_Questions_8_2026-11-09.md` | Owner questions | Ratify D1 1.22 (F-39 refined to person-level reputation, identity neutrality; Astra PASS) |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
