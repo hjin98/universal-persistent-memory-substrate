@@ -304,5 +304,16 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Architecture_Manual_Review_Candidate_6_27.md` | Core candidate (proposed D3) | Core 6.27, the proposed successor of core 6.26: §12.7 backup methods and the protection statement; D-65 and D-84 hold while the online replica is enabled; unproven restores open on the owner's acknowledgment; B1, T174 to T179 |
 | `UPMS_Architecture_Manual_Candidate_6_27_Change_History.md` | Change history A.37 | 6.26 → 6.27, verbatim and replayable, with the tension assessment |
 | `UPMS_Review_Request_Core_6_27_Optional_Backup.md` | Review request (OpenAI Astra) | Core 6.27 as the successor of core 6.26 |
+| `UPMS_Core_6_27_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for core 6.27: SC627-01 (lost restrictions not contained), SC627-02 (`complete` despite an untracked archive), SC627-03 (annex R12, T04, T13 unreconciled), F627-04 (warning rule) |
+| `UPMS_Architecture_Manual_Review_Candidate_6_28.md` | Core candidate (proposed D3) | Core 6.28: contained unproven restore with restore review, `managed_complete`, warning repair |
+| `UPMS_Architecture_Manual_Candidate_6_28_Change_History.md` | Change history A.38 | 6.27 → 6.28, with dispositions and the corrected D2 assessment |
+| `UPMS_Architecture_Manual_Review_Candidate_6_28_Annex_Retrieval_Scale.md` | Annex candidate (proposed D3) | Retrieval annex 6.28: R11 states, R12 item 1 and T156 for contained unproven restores |
+| `UPMS_Architecture_Manual_Candidate_6_28_Annex_Retrieval_Scale_Change_History.md` | Change history A.38R | Annex 6.26 → 6.28 |
+| `UPMS_Review_Request_Core_6_28_Backup_Repairs.md` | Review request (OpenAI Astra) | Core 6.28 with annex 6.28 |
+| `UPMS_Core_6_28_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for core 6.28: SC628-01 (a revoked local processor survives containment); F628-02 (lost copy inventory), F628-03, F628-04 |
+| `UPMS_Architecture_Manual_Review_Candidate_6_29.md` | Core candidate (proposed D3) | Core 6.29: no processor before restore review; unresolved-copy entry |
+| `UPMS_Architecture_Manual_Candidate_6_29_Change_History.md` | Change history A.39 | 6.28 → 6.29 |
+| `UPMS_Review_Request_Core_6_29_Backup_Repairs.md` | Review request (OpenAI Astra) | Core 6.29 with annex 6.28 |
+| `UPMS_Core_6_29_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for core 6.29 with retrieval annex 6.28 as the successor of core 6.26 with annex 6.26; nonblocking F629-01 (T177's attestation wording weaker than §12.7) |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
