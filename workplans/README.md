@@ -346,5 +346,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_51.md` | Profile candidate | Profile 0.51: names D4 0.45 and evidence 1.47 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_51_Change_History.md` | Change map | Profile 0.50 → 0.51 |
 | `UPMS_Review_Request_D4_0_45_Backup_Repairs.md` | Review request (OpenAI Astra) | D4 0.45 with evidence 1.47 and profile 0.51 |
+| `UPMS_D4_0_45_Backup_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D4 0.45 package: SC-D445-01 (the resolution request's own binding is lost); F-D445-01 (`unknown` closure not serializable) |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_46.md` | D4 candidate | D4 0.46: `restore_resolution` operation kind; `unknown` closure in `archive_copy` |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_46_Change_History.md` | Change map | D4 0.45 → 0.46 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_48.md` | Evidence candidate | Evidence 1.48: BK-10 (g), BK-5 (f) extended; 735 inventory rows |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_48_Change_History.md` | Change map | Evidence 1.47 → 1.48 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_52.md` | Profile candidate | Profile 0.52: names D4 0.46 and evidence 1.48 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_52_Change_History.md` | Change map | Profile 0.51 → 0.52 |
+| `UPMS_Review_Request_D4_0_46_Backup_Repairs.md` | Review request (OpenAI Astra) | D4 0.46 with evidence 1.48 and profile 0.52 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
