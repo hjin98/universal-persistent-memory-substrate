@@ -315,5 +315,12 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Architecture_Manual_Candidate_6_29_Change_History.md` | Change history A.39 | 6.28 → 6.29 |
 | `UPMS_Review_Request_Core_6_29_Backup_Repairs.md` | Review request (OpenAI Astra) | Core 6.29 with annex 6.28 |
 | `UPMS_Core_6_29_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for core 6.29 with retrieval annex 6.28 as the successor of core 6.26 with annex 6.26; nonblocking F629-01 (T177's attestation wording weaker than §12.7) |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_42.md` | D4 candidate | D4 0.42: optional backup (§14.5 archives, targets, copy policy, triggers, protection statement; §14.6 containment); conditional on ratification of core 6.29 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_42_Change_History.md` | Change map | D4 0.41 → 0.42 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_44.md` | Evidence candidate | Evidence 1.44: BK-1 to BK-9, F-REMOTE, F-MODE; Appendix B 714 rows |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_44_Change_History.md` | Change map | Evidence 1.43 → 1.44 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_48.md` | Profile candidate | Profile 0.48: archive mode with an owner-chosen cloud drive and a local target; local key store and recovery kit; probes P-13 and P-14 required, replica probes optional |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_48_Change_History.md` | Change map | Profile 0.47 → 0.48 |
+| `UPMS_Review_Request_D4_0_42_Optional_Backup.md` | Review request (OpenAI Astra) | D4 0.42 with evidence 1.44 and profile 0.48 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
