@@ -330,5 +330,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_49.md` | Profile candidate | Profile 0.49: egress via `upms-backup`, recovery per mode, P-13 target proposed, P-14 visibility only |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_49_Change_History.md` | Change map | Profile 0.48 → 0.49 |
 | `UPMS_Review_Request_D4_0_43_Backup_Repairs.md` | Review request (OpenAI Astra) | D4 0.43 with evidence 1.45 and profile 0.49 |
+| `UPMS_D4_0_43_Backup_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D4 0.43 package: SC-D443-01 (waiting does not put decisions inside the copied prefix); F-D443-01 to F-D443-05 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_44.md` | D4 candidate | D4 0.44: decision-closed log prefix or `undecided[]`; residuals for every remote target; disposition with `--set-aside`/`--reissue`; typed attestations; complete discovery validation |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_44_Change_History.md` | Change map | D4 0.43 → 0.44 with dispositions |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_46.md` | Evidence candidate | Evidence 1.46: BK-1, BK-2, BK-3, BK-5, BK-10 extended; 731 inventory rows |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_46_Change_History.md` | Change map | Evidence 1.45 → 1.46 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_50.md` | Profile candidate | Profile 0.50: names D4 0.44 and evidence 1.46 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_50_Change_History.md` | Change map | Profile 0.49 → 0.50 |
+| `UPMS_Review_Request_D4_0_44_Backup_Repairs.md` | Review request (OpenAI Astra) | D4 0.44 with evidence 1.46 and profile 0.50 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
