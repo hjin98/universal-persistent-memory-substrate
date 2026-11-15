@@ -370,5 +370,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_54.md` | Profile candidate | Profile 0.54: names D4 0.48 and evidence 1.50 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_54_Change_History.md` | Change map | Profile 0.53 → 0.54 |
 | `UPMS_Review_Request_D4_0_48_Evidence_1_50.md` | Review request (OpenAI Astra) | D4 0.48 with evidence 1.50 and profile 0.54 |
+| `UPMS_D4_0_48_Evidence_1_50_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D4 0.48 with evidence 1.50 and profile 0.54, conditional on core 6.29 and annex 6.28; no new finding |
+| `UPMS_Owner_Questions_9_2026-11-15.md` | Owner questions (open) | Ratify core 6.29 with annex 6.28; ratify D4 0.48 with evidence 1.50; confirm backup defaults; choose the cloud drive and sign in; recovery-kit custody |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
