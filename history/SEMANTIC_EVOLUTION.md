@@ -475,3 +475,15 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Affected:** D1 F-39 only. Core 6.26 §§9.13 and 10.2, D2 1.11 §6 and D4 0.41 stay stricter, as conforming concretizations.
 - **Disposition:** ratified by the owner on 9 November 2026 (`UPMS_Owner_Ratification_D1_1_22_2026-11-09.md`).
 
+
+## Backup becomes optional (15 November 2026)
+
+- **Previous:** core 6.26 §§12.4 and 14.2, from D-65, D-84 and D-125: a synchronous off-site copy of the recovery log on a second machine on another site, no commit writing the log acknowledged while that copy is unreachable, and no Gate 0 without the second machine.
+- **Replacement (proposed):** core 6.27 makes backup optional and highly recommended (D-163, D-164).
+  - **Methods.** A portable archive (compressed, encrypted under the owner's recovery key, complete, restored in one step) to local folders or cloud drives, as a single updated copy or as dated copies keeping the latest N; and an online replica.
+  - **Protection statement.** The instance always states what it would lose.
+  - **Unproven restore.** A restore that cannot prove its log position opens only on the owner's acknowledgment, with grants suspended and the interval disclosed.
+  - **Deletion.** Deletion status lists every archive copy, including provider-held versions and trash.
+- **Trigger:** the owner: "not every user have an available second machine … the backup is highly recommended but optional", with cloud drives as "probably the most practical" target.
+- **Affected:** core §§1, 4.3, 12.4, 12.7 (new), 13, 14.2, 14.3, 15, 16, 18; D1 1.22 and D2 1.11 unchanged. The accepted D4 0.41 and pilot profile still require the second node until their next revisions.
+- **Disposition:** proposed; under review by Astra (`UPMS_Review_Request_Core_6_27_Optional_Backup.md`).
