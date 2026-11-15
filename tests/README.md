@@ -50,5 +50,7 @@ The cluster listens on a Unix-domain socket. In a sandbox that forbids creating 
 | `test_backup.Protection`, `ProtectionNone` | BK-6 (none, local and declared targets, configured versus effective, the age warning, the L0 line) | No replica configurations |
 | `test_backup.Prefix` | BK-10 (b) and (d): the decision-closed prefix, its single deadline, closure `undecided` in the inventory, the `archive_copy` entries and the status | Restoring such an archive is not built |
 | `test_backup.LogModeArchive` | BK-9 (part): mode `archive`, decided with local durability only; reconciliation with one copy | RL-1's crash points are not rerun in this mode; mode `none`'s process-kill case not run |
+| `test_backup.Repairs` | The repairs of Astra's review of increment 5, F-I5B-01 to F-I5B-12: aliases, the archive lock, no unwrapped key in staging, two-phase kit activation, cleanup and *may exist*, the protection statement's boundary and surviving copies, admission before any record, the pin's deadline and cut, closure shapes and immutable copy fields, discovery's isolation of bad names, the bound payload set, and decryption in the test restore | Crash points are exceptions at hooks, not process kills; the remote stand-in is rclone's local backend |
+| `review_mutants.py` (labels `b5_`, `r5_`) | One mutant per claimed rule and per repair of increment 5; result in `review_mutants_result_increment_5.md` | — |
 
 None of these is a full qualification of its case; each realizes the part named.

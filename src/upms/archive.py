@@ -9,6 +9,10 @@ signing public key and the instance identity; it is shown to the owner once and
 never stored by UPMS (BK-8). Archives are encrypted to the public half, so the
 writer runs unattended without the secret that reads them.
 
+**Admission and lifetime.** Before anything is staged, and again before each part,
+the build checks the instance's allocation and the host volume against the
+reserve (``Admission``; D4 §16). It aborts before its pin would lapse.
+
 **Build** (``build``), in §14.5's five steps:
 
 1. *Database*: a repeatable-read, read-only transaction exports its snapshot;
@@ -24,8 +28,10 @@ writer runs unattended without the secret that reads them.
    object that is missing all the same fails the build with
    ``archive_failed{incomplete}``, and nothing is published.
 3. *Keys*: the scope keys every scope and live key-inventory row names, the log
-   key and the archive signing private key. The key inventory itself (wrapped
-   data keys) is in the database part.
+   key and the archive signing private key, encrypted to the recovery key in
+   memory before the part is written (``keys/keys.json.age``), so no unwrapped
+   key is ever in staging. The key inventory itself (wrapped data keys) is in
+   the database part.
 4. *Log*: a **decision-closed prefix** ``P`` (SC-D443-01, F-D444-01): ``P = H``
    is set before any wait; the writer waits for the decisions of the operation
    entries at or before ``P``, raises ``P`` to the highest decision received
@@ -80,7 +86,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pyrage import x25519
 
-from . import recovery_log as rl
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from . import crypto, recovery_log as rl
 from .capture import parse_payload_ref
 from .db import migrate
 from .errors import UpmsError
@@ -94,7 +102,8 @@ MAX_HEADER = 4096
 ZSTD_LEVEL = 3                       # §22
 PIN_SECONDS = 2 * 3600               # §14.5 step 2, initial default
 PREFIX_DEADLINE_SECONDS = 600        # §14.5 step 4, initial default
-REQUIRED_PARTS = ("db/canonical.dump", "db/tenant.dump", "keys/keys.json", "log/log.bin",
+KEYS_PART = "keys/keys.json.age"     # encrypted to the recovery key on its own (F-I5B-03)
+REQUIRED_PARTS = ("db/canonical.dump", "db/tenant.dump", KEYS_PART, "log/log.bin",
                   "config/backup_config.json", "config/instance.json")
 _ARCHIVE_ID = re.compile(r"^[0-9a-f]{32}$")
 NAME = re.compile(r"^upms-(?P<instance>[A-Za-z0-9-]{1,64})-(?P<ts>\d{8}T\d{6}Z)-(?P<id8>[0-9a-f]{8})\.upmsarc$")
@@ -122,7 +131,10 @@ def name_time(name: str) -> _dt.datetime | None:
     m = NAME.fullmatch(name)
     if m is None:
         return None
-    return _dt.datetime.strptime(m["ts"], "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
+    try:                            # a name is an untrusted hint: an impossible date is no date
+        return _dt.datetime.strptime(m["ts"], "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
 
 
 # ==================================================================== the kit (§15)
@@ -198,6 +210,7 @@ class Built:
     archive_id: str
     name: str
     cut: int
+    cut_at: _dt.datetime            # when the snapshot was taken: what was committed after is not in it
     created_at: _dt.datetime
     closure: dict
     size: int
@@ -221,10 +234,69 @@ def _write_file(path: str, data: bytes) -> None:
         os.fsync(f.fileno())
 
 
-def _pg_dump(pg_bin: str, conninfo: str, snapshot: str, out: str, selector: list[str]) -> None:
-    p = subprocess.run([os.path.join(pg_bin, "pg_dump"), "-d", conninfo, f"--snapshot={snapshot}",
-                        "--data-only", "-Fc", "--no-owner", "--no-privileges", *selector, "-f", out],
-                       capture_output=True, text=True)
+# ==================================================================== disk admission (§14.5, §16)
+
+GIB = 1 << 30
+
+
+def reserve_for(allocation_bytes: int | None) -> int:
+    """§16: max(2 GiB, 20% of allocated capacity)."""
+    return max(2 * GIB, (allocation_bytes or 0) // 5)
+
+
+def tree_size(path: str) -> int:
+    total = 0
+    for d, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(d, f)).st_size
+            except FileNotFoundError:
+                pass
+    return total
+
+
+@dataclass
+class Admission:
+    """The instance's allocation and its reserve (D4 §16), checked against both the measured
+    size of the data directory and the host volume's free space (F-I5B-07)."""
+
+    data_dir: str
+    allocation_bytes: int | None = None
+
+    def headroom(self) -> int:
+        """Bytes that may still be written before either space falls to the reserve."""
+        reserve = reserve_for(self.allocation_bytes)
+        st = os.statvfs(self.data_dir)
+        room = st.f_bavail * st.f_frsize - reserve
+        if self.allocation_bytes is not None:
+            room = min(room, self.allocation_bytes - tree_size(self.data_dir) - reserve)
+        return room
+
+    def require(self, need: int) -> None:
+        if self.headroom() < need:
+            raise UpmsError("archive_failed", reason="disk_reserve")
+
+
+def staging_estimate(conn: psycopg.Connection, tenant_id: str, log_bytes: int) -> int:
+    """An upper bound on what one build stages at once: the database part, the payloads, the
+    log copy, the key and configuration parts, and the compressed and the encrypted stream
+    (each at most the size of what it holds, plus framing)."""
+    db, payloads = conn.execute(
+        "SELECT pg_database_size(current_database()),"
+        " coalesce((SELECT sum(payload_bytes) + 64 * count(*) FROM canonical.event"
+        "           WHERE tenant_id = %s), 0)", (tenant_id,)).fetchone()
+    parts = int(db) + int(payloads) + log_bytes + (1 << 20)
+    return 3 * parts
+
+
+def _pg_dump(pg_bin: str, conninfo: str, snapshot: str, out: str, selector: list[str],
+             timeout: float) -> None:
+    try:
+        p = subprocess.run([os.path.join(pg_bin, "pg_dump"), "-d", conninfo, f"--snapshot={snapshot}",
+                            "--data-only", "-Fc", "--no-owner", "--no-privileges", *selector, "-f", out],
+                           capture_output=True, text=True, timeout=max(timeout, 1))
+    except subprocess.TimeoutExpired:
+        raise UpmsError("archive_failed", reason="incomplete", part="db", detail="deadline") from None
     if p.returncode != 0:
         raise UpmsError("archive_failed", reason="incomplete", part="db",
                         detail=p.stderr.strip()[-200:])
@@ -257,14 +329,22 @@ def decision_closed_prefix(log: rl.RecoveryLog, *, deadline_s: float = PREFIX_DE
         sleep(poll_s)
 
 
+PIN_MARGIN_SECONDS = 300            # a build aborts this long before its pin would lapse
+
+
 def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, kms,
           log: rl.RecoveryLog, log_key: bytes, recovery_public_key: str, staging_root: str,
-          pg_bin: str, reserve_bytes: int = 0, prefix_deadline_s: float = PREFIX_DEADLINE_SECONDS,
+          pg_bin: str, admission: Admission, prefix_deadline_s: float = PREFIX_DEADLINE_SECONDS,
           poll_s: float = 0.2, effective_mode: str = "archive",
           hook: Callable[[str], None] = lambda point: None,
           clock: Callable[[], float] = time.monotonic,
-          archive_id: str | None = None, created: _dt.datetime | None = None) -> Built:
-    """Build one signed archive in ``staging_root``; see the module docstring for the steps."""
+          archive_id: str | None = None, created: _dt.datetime | None = None,
+          pin_seconds: float = PIN_SECONDS) -> Built:
+    """Build one signed archive in ``staging_root``; see the module docstring for the steps.
+
+    The caller checks admission before any record changes; the build checks it again before
+    each part it stages, and stops with ``archive_failed{disk_reserve}`` if writing would breach
+    the reserve. It stops with ``archive_failed{incomplete}`` before its pin could lapse."""
     signing_private = kms.get_secret(SIGNING_SECRET)
     if signing_private is None:
         raise UpmsError("archive_failed", reason="incomplete", part="signing_key")
@@ -273,28 +353,25 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
         raise ValueError("an archive identity is 32 hex digits")
     created = created or _dt.datetime.now(_dt.timezone.utc)
     name = archive_name(instance, created, archive_id)
+    deadline = clock() + pin_seconds - PIN_MARGIN_SECONDS
     with psycopg.connect(conninfo, autocommit=True) as meta:
-        # Admission (§14.5 "Staging"): staging must not breach the disk reserve; nothing changes.
-        need = meta.execute(
-            "SELECT pg_database_size(current_database())"
-            " + coalesce((SELECT sum(payload_bytes) + 64 * count(*) FROM canonical.event"
-            "             WHERE tenant_id = %s), 0)", (tenant_id,)).fetchone()[0]
-        st = os.statvfs(staging_root)
-        if st.f_bavail * st.f_frsize - 3 * int(need) < reserve_bytes:
-            raise UpmsError("archive_failed", reason="disk_reserve")
+        admission.require(staging_estimate(meta, tenant_id, os.path.getsize(log.local.path)))
         workdir = os.path.join(staging_root, archive_id)
         os.mkdir(workdir, 0o700)
+        # The pin is taken before the snapshot exists, so no removal can slip between them.
         meta.execute("INSERT INTO upms_meta.archive_pin (archive_id, tenant_id, cut, expires_at)"
                      " SELECT %s, tenant_id, last_position, clock_timestamp() + make_interval(secs => %s)"
                      " FROM upms_meta.tenant WHERE tenant_id = %s",
-                     (archive_id, PIN_SECONDS, tenant_id))
+                     (archive_id, pin_seconds, tenant_id))
+        hook("archive.after_pin")
         try:
             built = _build(conninfo=conninfo, tenant_id=tenant_id, instance=instance, store=store,
                            kms=kms, log=log, log_key=log_key, signing_private=signing_private,
                            recovery_public_key=recovery_public_key, workdir=workdir, pg_bin=pg_bin,
                            prefix_deadline_s=prefix_deadline_s, poll_s=poll_s,
                            effective_mode=effective_mode, hook=hook, clock=clock,
-                           archive_id=archive_id, created=created, name=name)
+                           archive_id=archive_id, created=created, name=name, meta=meta,
+                           admission=admission, deadline=deadline)
         except BaseException:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
@@ -303,9 +380,18 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
     return built
 
 
+def _check_deadline(clock, deadline) -> None:
+    if clock() >= deadline:
+        raise UpmsError("archive_failed", reason="incomplete", detail="pin_deadline")
+
+
+def _encrypt_bytes(data: bytes, recipient: str) -> bytes:
+    return pyrage.encrypt(data, [x25519.Recipient.from_str(recipient)])
+
+
 def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_private,
            recovery_public_key, workdir, pg_bin, prefix_deadline_s, poll_s, effective_mode, hook,
-           clock, archive_id, created, name) -> Built:
+           clock, archive_id, created, name, meta, admission, deadline) -> Built:
     parts = os.path.join(workdir, "parts")
     for d in ("", "db", "payloads", "keys", "log", "config"):
         os.makedirs(os.path.join(parts, d), mode=0o700, exist_ok=True)
@@ -313,8 +399,9 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     with psycopg.connect(conninfo, autocommit=True) as snap:
         snap.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot = snap.execute("SELECT pg_export_snapshot()").fetchone()[0]
-        cut = snap.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
-                           (tenant_id,)).fetchone()[0]
+        cut, cut_at = snap.execute("SELECT last_position, clock_timestamp() FROM upms_meta.tenant"
+                                   " WHERE tenant_id = %s", (tenant_id,)).fetchone()
+        meta.execute("UPDATE upms_meta.archive_pin SET cut = %s WHERE archive_id = %s", (cut, archive_id))
         schema = [list(r) for r in snap.execute(
             "SELECT version, digest FROM upms_migration.record WHERE state = 'applied' ORDER BY version")]
         tables = [r[0] for r in snap.execute(
@@ -322,10 +409,11 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
             " AND table_type = 'BASE TABLE' ORDER BY table_name")]
         counts = {t: snap.execute(f'SELECT count(*) FROM canonical."{t}"').fetchone()[0] for t in tables}
         hook("archive.after_snapshot")
-        _pg_dump(pg_bin, conninfo, snapshot, os.path.join(parts, "db", "canonical.dump"),
-                 ["-n", "canonical"])
-        _pg_dump(pg_bin, conninfo, snapshot, os.path.join(parts, "db", "tenant.dump"),
-                 ["-t", "upms_meta.tenant"])
+        for out, selector in (("canonical.dump", ["-n", "canonical"]), ("tenant.dump", ["-t", "upms_meta.tenant"])):
+            _check_deadline(clock, deadline)
+            _pg_dump(pg_bin, conninfo, snapshot, os.path.join(parts, "db", out), selector,
+                     timeout=deadline - clock())
+            admission.require(0)
         # Step 2: payloads referenced at the cut, except tombstoned units.
         refs = [r[0] for r in snap.execute(
             "SELECT e.payload_ref FROM canonical.event e WHERE e.tenant_id = %s AND NOT EXISTS"
@@ -333,14 +421,19 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
             "  AND t.logical_or_revision_id = e.revision_id) ORDER BY e.revision_id", (tenant_id,))]
         hook("archive.before_payloads")
         payload_bytes = 0
-        for ref in refs:
+        units = []
+        for i, ref in enumerate(refs):
             unit, digest, _run = parse_payload_ref(ref)
             try:
                 data = store.get(unit, digest)
             except ObjectUnavailable:
                 raise UpmsError("archive_failed", reason="incomplete", part="payloads") from None
             _write_file(os.path.join(parts, "payloads", unit), data)
+            units.append(unit)
             payload_bytes += len(data)
+            if i % 256 == 255:
+                _check_deadline(clock, deadline)
+                admission.require(0)
         # Step 3: keys. Every scope key a scope or a live key version names.
         scope_refs = sorted({r[0] for r in snap.execute(
             "SELECT scope_key_ref FROM canonical.scope WHERE tenant_id = %s UNION"
@@ -358,11 +451,15 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
                       " signing_public_key FROM canonical.backup_config WHERE tenant_id = %s"
                       " ORDER BY revision_no", (tenant_id,))]
         snap.execute("COMMIT")
-    _write_file(os.path.join(parts, "keys", "keys.json"), json.dumps({
-        "scope_keys": scope_keys, "log_key": log_key.hex(),
-        "archive_signing_key": signing_private.hex()}, sort_keys=True).encode())
-    # Step 4: the decision-closed log prefix.
-    p, undecided = decision_closed_prefix(log, deadline_s=prefix_deadline_s, poll_s=poll_s, clock=clock)
+    # The key part is encrypted to the recovery key before it is written: no unwrapped key is
+    # ever on disk, even if the process dies before the archive is sealed (F-I5B-03).
+    keys = json.dumps({"scope_keys": scope_keys, "log_key": log_key.hex(),
+                       "archive_signing_key": signing_private.hex()}, sort_keys=True).encode()
+    _write_file(os.path.join(parts, KEYS_PART), _encrypt_bytes(keys, recovery_public_key))
+    del keys, scope_keys
+    # Step 4: the decision-closed log prefix, within the build's deadline.
+    p, undecided = decision_closed_prefix(log, deadline_s=max(0.0, min(prefix_deadline_s, deadline - clock())),
+                                          poll_s=poll_s, clock=clock)
     entries = log.entries()[:p]
     _write_file(os.path.join(parts, "log", "log.bin"), b"".join(e.framed for e in entries))
     closure = {"closure": "undecided", "positions": undecided} if undecided else {"closure": "closed"}
@@ -377,14 +474,17 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     targets = config[-1]["targets"] if config else []
     manifest = {
         "format": FORMAT, "instance": instance, "tenant_id": tenant_id, "archive_id": archive_id,
-        "cut": cut, "created_at": created.isoformat(), "effective_mode": effective_mode,
+        "cut": cut, "cut_at": cut_at.isoformat(), "created_at": created.isoformat(),
+        "effective_mode": effective_mode,
         "log": {"first": 1 if p else 0, "last": p, "undecided": undecided},
         "closure": closure, "schema": schema, "row_counts": counts,
-        "payloads": len(refs), "payload_bytes": payload_bytes, "parts": digests,
-        "targets": [t["target_id"] for t in targets],
+        "payloads": len(units), "payload_units": units, "payload_bytes": payload_bytes,
+        "parts": digests, "targets": [t["target_id"] for t in targets],
     }
     _write_file(os.path.join(parts, "manifest.json"), json.dumps(manifest, sort_keys=True).encode())
     hook("archive.before_encrypt")
+    _check_deadline(clock, deadline)
+    admission.require(0)
     # Tar (manifest first), zstd, age.
     plain = os.path.join(workdir, "archive.tar.zst")
     with open(plain, "wb") as raw:
@@ -401,6 +501,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         raw.flush()
         os.fsync(raw.fileno())
     shutil.rmtree(parts)
+    admission.require(0)
     cipher = os.path.join(workdir, "archive.age")
     with open(plain, "rb") as src, open(cipher, "wb") as dst:
         pyrage.encrypt_io(src, dst, [x25519.Recipient.from_str(recipient_or_raise(recovery_public_key))])
@@ -416,7 +517,8 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         dst.flush()
         os.fsync(dst.fileno())
     os.unlink(cipher)
-    return Built(path=out, archive_id=archive_id, name=name, cut=cut, created_at=created,
+    _check_deadline(clock, deadline)
+    return Built(path=out, archive_id=archive_id, name=name, cut=cut, cut_at=cut_at, created_at=created,
                  closure=closure, size=os.path.getsize(out), sha256=_sha256_file(out),
                  manifest=manifest)
 
@@ -435,9 +537,19 @@ class Validated:
     root: str                       # the decrypted parts, under the caller's work directory
     files: list[str] = field(default_factory=list)
     kit_signing_public_key: str = ""
+    _identity: str = field(default="", repr=False)   # the recovery private key, in memory only
 
     def part(self, name: str) -> str:
         return os.path.join(self.root, name)
+
+    def keys(self) -> dict:
+        """The decrypted key part: scope keys, the log key and the signing private key."""
+        with open(self.part(KEYS_PART), "rb") as f:
+            data = f.read()
+        try:
+            return json.loads(pyrage.decrypt(data, [x25519.Identity.from_str(self._identity)]))
+        except (pyrage.DecryptError, ValueError):
+            raise UpmsError("archive_failed", reason="verification_failed", part=KEYS_PART) from None
 
 
 class _Range:
@@ -565,7 +677,15 @@ def validate(path: str, kit: Kit, workdir: str) -> Validated:
             raise UpmsError("archive_failed", reason="verification_failed", part="listing")
         if _sha256_file(os.path.join(root, name)) != digest:
             raise UpmsError("archive_failed", reason="verification_failed", part=name)
-    return Validated(archive_id, manifest, root, present, kit.signing_public_key)
+    # The payload set is bound by the signed manifest, which lists every payload object the
+    # snapshot references; a missing member is refused, not discovered at load (F-I5B-11).
+    units = manifest.get("payload_units")
+    if not isinstance(units, list) or len(units) != manifest.get("payloads") \
+            or sorted(f"payloads/{u}" for u in units) != sorted(n for n in listed if n.startswith("payloads/")):
+        raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
+    v = Validated(archive_id, manifest, root, present, kit.signing_public_key, kit.recovery_identity)
+    v.keys()                        # the key part opens with this kit
+    return v
 
 
 # ==================================================================== test restore (§14.5)
@@ -596,7 +716,7 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str) -> dict:
                             detail=p.stderr.strip()[-200:])
     report: dict = {"archive_id": v.archive_id, "cut": m["cut"], "signature": "valid",
                     "digests": "valid"}
-    keys = json.loads(open(v.part("keys/keys.json"), "rb").read())
+    keys = v.keys()
     with psycopg.connect(scratch_conninfo, autocommit=True) as c:
         counts = {t: c.execute(f'SELECT count(*) FROM canonical."{t}"').fetchone()[0]
                   for t in m["row_counts"]}
@@ -611,7 +731,29 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str) -> dict:
             f = v.part(f"payloads/{unit}")
             if not os.path.exists(f) or _sha256_file(f) != digest:
                 bad += 1
-        report["payloads"] = {"referenced": len(refs), "in_archive": m["payloads"], "mismatched": bad}
+        # Every payload opens with the archived keys: the archived scope key unwraps the unit's
+        # data key from the restored key inventory, which decrypts the payload (F-I5B-12).
+        undecryptable = 0
+        for ref in refs:
+            unit, _, _ = parse_payload_ref(ref)
+            row = c.execute("SELECT key_id, key_version, wrapped_key, scope_key_ref, tenant_id"
+                            " FROM canonical.key_inventory WHERE subject_ref = %s AND key_kind = 'unit_data'"
+                            " ORDER BY key_version DESC LIMIT 1", (unit,)).fetchone()
+            try:
+                if row is None:
+                    raise ValueError("no key")
+                key_id, version, wrapped, scope_ref, tenant = row
+                scope_key = bytes.fromhex(keys["scope_keys"][scope_ref])
+                wrapped = bytes(wrapped)
+                data_key = AESGCM(scope_key).decrypt(
+                    wrapped[1:1 + crypto.NONCE_BYTES], wrapped[1 + crypto.NONCE_BYTES:],
+                    crypto.wrap_context(tenant, key_id, version, unit))
+                with open(v.part(f"payloads/{unit}"), "rb") as fh:
+                    crypto.open_sealed(data_key, tenant, unit, "payload", fh.read())
+            except Exception:
+                undecryptable += 1
+        report["payloads"] = {"referenced": len(refs), "in_archive": m["payloads"], "mismatched": bad,
+                              "undecryptable": undecryptable}
         scope_refs = {r[0] for r in c.execute(
             "SELECT scope_key_ref FROM canonical.scope UNION"
             " SELECT scope_key_ref FROM canonical.key_inventory WHERE state <> 'destroyed'")}
@@ -627,7 +769,8 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str) -> dict:
     # A restored instance signs later archives with this key, so the owner's kit must verify it.
     report["signing_key_matches_kit"] = (
         signing_public_hex(bytes.fromhex(keys["archive_signing_key"])) == v.kit_signing_public_key)
-    report["ok"] = (report["row_counts_match"] and bad == 0 and len(refs) == m["payloads"]
+    report["ok"] = (report["row_counts_match"] and bad == 0 and undecryptable == 0
+                    and len(refs) == m["payloads"]
                     and not report["scope_keys_missing"] and report["cut_matches"]
                     and len(chain) == len(frames) == m["log"]["last"]
                     and report["log"]["trailing_bytes"] == 0 and report["signing_key_matches_kit"])

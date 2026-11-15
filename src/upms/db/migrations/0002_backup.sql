@@ -50,10 +50,15 @@ ALTER TABLE canonical.backup_inventory
                            'expired_by_provider_policy', 'attested')),
   ADD COLUMN state_at    timestamptz,
   ADD COLUMN current_at  timestamptz,      -- when the copy was recorded verified and current
+  ADD COLUMN cut_at      timestamptz,      -- when the archive's snapshot was taken (its loss boundary)
+  -- Whether bytes of this copy may still be on the target, whatever its state: a failed or
+  -- abandoned publication keeps it true until a deletion has been verified (F-I5B-05).
+  ADD COLUMN may_exist   boolean,
   ADD COLUMN failure     text;
 ALTER TABLE canonical.backup_inventory ADD CONSTRAINT backup_inventory_archive_fields CHECK (
   (kind = 'archive') = (archive_id IS NOT NULL AND target IS NOT NULL AND name IS NOT NULL
-                        AND state IS NOT NULL AND closure IS NOT NULL AND state_at IS NOT NULL));
+                        AND state IS NOT NULL AND closure IS NOT NULL AND state_at IS NOT NULL
+                        AND cut_at IS NOT NULL AND may_exist IS NOT NULL));
 CREATE UNIQUE INDEX backup_inventory_one_copy
   ON canonical.backup_inventory (tenant_id, target, name) WHERE kind = 'archive';
 
@@ -65,9 +70,11 @@ ALTER TABLE canonical.control ADD CONSTRAINT control_control_kind_check CHECK (c
 
 -- ---------------------------------------------------------------- archive pin (§14.5 step 2)
 
--- While a build is open, purge and key destruction defer removing any payload
--- object or key version at or before the pinned cut, until the build ends or the
--- pin expires (2 h, initial default).
+-- While a build is open, purge and key destruction defer removing **any** payload
+-- object or key version of the tenant (the pin is tenant-wide; `cut` is the
+-- build's exact snapshot cut, recorded for diagnosis, not a removal boundary).
+-- A build never outlives its pin: it aborts before `expires_at` (2 h, initial
+-- default), so a lapsed pin belongs to a build that has ended or crashed (F-I5B-08).
 CREATE TABLE upms_meta.archive_pin (
   archive_id   text PRIMARY KEY,
   tenant_id    text NOT NULL REFERENCES upms_meta.tenant,
