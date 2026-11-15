@@ -44,5 +44,11 @@ The cluster listens on a Unix-domain socket. In a sandbox that forbids creating 
 | `test_release` | T02 and T63 parts (§13): rights, fencing, the bounded wait, exposure; tenant and session binding | No send owner process, no `C_ref`/`E_ref` accounting yet |
 | `test_migrate` | D4 §5.4 | — |
 | `test_committer.KeyCacheBounds`, `ReviewRepairs.test_f02_*` | D4 §15 cache bound and barrier drop (S-7 part) | — |
+| `test_backup.KitAndBuild` | BK-1 (build, the pin, the incomplete build, negatives (a) to (e), test restore), BK-8 (kit; no recovery private key stored; new key pair keeps the signing key; only the owner configures), BK-7 (part: names and bytes carry no marker) | No restore over a live instance or replay (§14.4 steps 2 to 5); no re-authentication; no command line |
+| `test_backup.Publication` | BK-2 (first and seeded publication under every crash point, deletion only after the new `current` record, verification failure, no name written over, dated `keep_latest` 3, the disk reserve, discovery rejecting a bad digest) | Local targets; the 10-min stalled upload under capture load is not run |
+| `test_backup.Remote` | BK-2 and BK-5 (part) on a remote target: rclone's local backend stands in for F-REMOTE (provider-held replaced copy, a target that cannot move, a corrupted upload, an unreachable target) | No real provider, hidden versions or retention transitions |
+| `test_backup.Protection`, `ProtectionNone` | BK-6 (none, local and declared targets, configured versus effective, the age warning, the L0 line) | No replica configurations |
+| `test_backup.Prefix` | BK-10 (b) and (d): the decision-closed prefix, its single deadline, closure `undecided` in the inventory, the `archive_copy` entries and the status | Restoring such an archive is not built |
+| `test_backup.LogModeArchive` | BK-9 (part): mode `archive`, decided with local durability only; reconciliation with one copy | RL-1's crash points are not rerun in this mode; mode `none`'s process-kill case not run |
 
 None of these is a full qualification of its case; each realizes the part named.

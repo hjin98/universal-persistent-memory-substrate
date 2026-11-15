@@ -14,9 +14,10 @@ SPEC_TABLES = {
     "key_registry_entry", "processing", "input_manifest", "release", "ancestry_edge", "control",
     "scope", "permission_revision", "scope_config", "epoch", "outbox", "idempotency",
     "release_right", "deletion", "tombstone", "key_inventory", "segment", "plan",
-    "restore_record", "backup_inventory", "session_group_history",
+    "restore_record", "backup_inventory", "session_group_history", "backup_config",
 }
 SUPPORT_TABLES = {"principal", "session", "result_record"}
+NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
 
 class AppliedSchema(DbCase):
@@ -94,18 +95,18 @@ class BatchedResume(DbCase):
             return None if start + 3 >= 10 else start + 3
 
         steps = migrate.MIGRATIONS + (
-            migrate.Migration(2, "copy", "batched", batch=batch, batch_identity="copy-v1"),)
+            migrate.Migration(NEXT, "copy", "batched", batch=batch, batch_identity="copy-v1"),)
         with self.assertRaises(_Interrupt):
             migrate.migrate(self.super_dsn, steps)
-        state = self.sql("SELECT state, cursor FROM upms_migration.record WHERE version = 2")
+        state = self.sql("SELECT state, cursor FROM upms_migration.record WHERE version = %s", (NEXT,))
         self.assertEqual(state, [("running", 6)])
         calls["fail_at"] = -1
         report = migrate.migrate(self.super_dsn, steps)
-        self.assertEqual(report.resumed, [2])
+        self.assertEqual(report.resumed, [NEXT])
         self.assertEqual(self.sql("SELECT count(*), min(n), max(n) FROM public.dst"), [(10, 1, 10)])
-        self.assertEqual(self.sql("SELECT state FROM upms_migration.record WHERE version = 2"),
+        self.assertEqual(self.sql("SELECT state FROM upms_migration.record WHERE version = %s", (NEXT,)),
                          [("applied",)])
-        self.sql("DELETE FROM upms_migration.record WHERE version = 2")
+        self.sql("DELETE FROM upms_migration.record WHERE version = %s", (NEXT,))
 
 
 class DdlAtomic(DbCase):
@@ -116,8 +117,8 @@ class DdlAtomic(DbCase):
             def definition(self):
                 return b"CREATE TABLE public.half (n int); SELECT 1/0;"
 
-        steps = migrate.MIGRATIONS + (Bad(2, "bad", "ddl"),)
+        steps = migrate.MIGRATIONS + (Bad(NEXT, "bad", "ddl"),)
         with self.assertRaises(psycopg.errors.DivisionByZero):
             migrate.migrate(self.super_dsn, steps)
         self.assertEqual(self.sql("SELECT to_regclass('public.half')"), [(None,)])
-        self.assertEqual(self.sql("SELECT count(*) FROM upms_migration.record WHERE version = 2"), [(0,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM upms_migration.record WHERE version = %s", (NEXT,)), [(0,)])

@@ -1,4 +1,4 @@
-"""The recovery log: entries, the local copy, the off-site copy and reconciliation (D4 0.38 §14.1–§14.2).
+"""The recovery log: entries, the local copy, the off-site copy and reconciliation (D4 0.48 §14.1–§14.2).
 
 An entry is canonical JSON (no payload, only identities, kinds, times, reason
 classes and access metadata, §14.1) framed with an HMAC-SHA-256 under the log
@@ -6,9 +6,12 @@ key. Each entry names its position and the SHA-256 of the previous framed
 entry, so the log is a hash chain: an entry is **authenticated** only if its
 MAC verifies, its position is the next one and its previous digest matches.
 
-Two copies exist: the local file, appended and ``fsync``ed, and the off-site
-copy, a separate service that appends at the same position idempotently and
-acknowledges after durability, accepting ``p + 1`` only after ``p``.
+Two copies exist while the online replica is enabled: the local file, appended
+and ``fsync``ed, and the off-site copy, a separate service that appends at the
+same position idempotently and acknowledges after durability, accepting
+``p + 1`` only after ``p``. In modes ``archive`` and ``none`` (D4 0.48 §14.5)
+there is no off-site copy: ``RecoveryLog`` and ``reconcile`` take ``None`` for
+it, every entry is durable once it is local, and nothing waits (BK-9).
 
 ``reconcile`` does start-up steps (a) to (c) of §14.2; step (d), deciding
 unresolved operation entries against the canonical store, belongs to the
@@ -35,6 +38,8 @@ OPERATION_KINDS = frozenset({
     "tombstone", "permission_revision", "scope_config", "restriction_tag", "correction",
     "redaction", "deletion_barrier", "deletion_schedule", "deletion_cancel", "session_grant",
     "restore",
+    # Optional backup (D4 0.48 §14.1): configuration revisions and archive copies.
+    "backup_config", "archive_copy",
 })
 # Core §12.4 kinds that do not occur in this slice; the format reserves them (§14.1).
 RESERVED_KINDS = frozenset({
@@ -287,7 +292,7 @@ class ReconcileReport:
     local_replaced_from: int | None  # first position replaced from the off-site copy
 
 
-def reconcile(key: bytes, local: FileLogCopy, offsite: LogCopy) -> ReconcileReport:
+def reconcile(key: bytes, local: FileLogCopy, offsite: LogCopy | None) -> ReconcileReport:
     """Start-up steps (a)–(c) of §14.2: bring both copies to their common authenticated log.
 
     An entry exists if a complete, authenticated copy of it is present in either
@@ -300,7 +305,8 @@ def reconcile(key: bytes, local: FileLogCopy, offsite: LogCopy) -> ReconcileRepo
     local_frames, end = read_frames(raw)
     torn_bytes = len(raw) - end
     loc = authenticated_prefix(key, local_frames)
-    off = authenticated_prefix(key, offsite.frames())
+    # With the replica disabled there is one copy, and (a) and (b) apply to it alone (§14.2).
+    off = authenticated_prefix(key, offsite.frames()) if offsite is not None else []
     common = 0
     for a, b in zip(loc, off):
         if a.framed != b.framed:
@@ -315,11 +321,13 @@ def reconcile(key: bytes, local: FileLogCopy, offsite: LogCopy) -> ReconcileRepo
     to_local = [e.position for e in off[len(loc):]]
     if to_local:
         local.replace_from(len(loc) + 1, [e.framed for e in off[len(loc):]])
-    to_offsite = [e.position for e in loc[len(off):]]
-    for e in loc[len(off):]:
-        offsite.append(e.position, e.framed)
+    to_offsite = [e.position for e in loc[len(off):]] if offsite is not None else []
+    if offsite is not None:
+        for e in loc[len(off):]:
+            offsite.append(e.position, e.framed)
     local.sync()                                 # what both copies hold is now durable (F-I5-02)
-    offsite.sync()
+    if offsite is not None:
+        offsite.sync()
     return ReconcileReport(head=max(len(loc), len(off)), copied_to_local=to_local,
                            copied_to_offsite=to_offsite,
                            local_tail_discarded=len(raw) - sum(len(e.framed) for e in loc),
@@ -333,9 +341,13 @@ class RecoveryLog:
     the off-site copy. If the off-site copy does not acknowledge, the entry
     stays local and ``CopyUnavailable`` is raised; later entries queue behind it
     (``flush_pending`` sends them in order once the copy is reachable).
+
+    ``offsite`` is ``None`` when the online replica is disabled (modes ``archive``
+    and ``none``): an entry is then complete once it is durable locally, nothing
+    is ever pending, and ``flush_pending`` has nothing to send (D4 0.48 §14.2).
     """
 
-    def __init__(self, key: bytes, local: FileLogCopy, offsite: LogCopy) -> None:
+    def __init__(self, key: bytes, local: FileLogCopy, offsite: LogCopy | None) -> None:
         self.key = key
         self.local = local
         self.offsite = offsite
@@ -349,6 +361,9 @@ class RecoveryLog:
         local.sync()
         self._head = len(entries)
         self._last_digest = entries[-1].digest if entries else GENESIS
+        if offsite is None:
+            self._offsite_head = self._head
+            return
         try:
             offsite.sync()
             self._offsite_head = len(authenticated_prefix(key, offsite.frames()))
@@ -361,6 +376,8 @@ class RecoveryLog:
 
     @property
     def pending(self) -> list[int]:
+        if self.offsite is None:
+            return []
         return list(range(self._offsite_head + 1, self._head + 1))
 
     def entries(self) -> list[Entry]:
@@ -391,6 +408,8 @@ class RecoveryLog:
                     pass                          # still uncertain; the next call reloads again
                 raise
             self._head, self._last_digest = entry.position, entry.digest
+            if self.offsite is None:
+                self._offsite_head = self._head  # one copy: local durability completes it
         if flush:
             self.flush_pending()
         return entry
@@ -400,6 +419,9 @@ class RecoveryLog:
         with self._lock:
             if len(authenticated_prefix(self.key, self.local.frames())) != self._head:
                 self._reload()                    # an uncertain append left an entry in the file
+            if self.offsite is None:
+                self._offsite_head = self._head
+                return
             frames = self.local.frames()
             for pos in range(self._offsite_head + 1, self._head + 1):
                 self.offsite.append(pos, frames[pos - 1])

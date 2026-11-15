@@ -1,4 +1,4 @@
-"""Typed errors (D4 0.38 §18).
+"""Typed errors (D4 0.48 §18).
 
 Every error is a code with fields. No field may carry content the caller is
 not allowed to read; callers construct errors with identities and reason
@@ -18,6 +18,9 @@ CODES = frozenset({
     "restore_unresolved", "replica_unavailable", "exposure_required",
     "payload_unavailable", "processor_ineligible", "unsupported_in_slice",
     "schema_unsupported",
+    # Backup and restore (D4 0.48 §18, §14.4–§14.6).
+    "archive_signature_invalid", "recovery_key_mismatch", "archive_failed",
+    "archive_identity_mismatch", "restore_unproven", "scope_contained",
 })
 
 

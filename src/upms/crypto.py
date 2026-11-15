@@ -99,6 +99,56 @@ class LocalKeyStore:
             os.replace(tmp, self._path)
             return ref
 
+    # Named instance secrets (D4 0.48 §15: the archive signing key is held under the KMS).
+    # Their names contain "/", so they never collide with a scope key's identifier.
+    def _write(self, keys: dict) -> None:
+        tmp = self._path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(keys, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._path)
+        dfd = os.open(os.path.dirname(os.path.abspath(self._path)), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+    def put_secret(self, name: str, value: bytes) -> None:
+        if "/" not in name:
+            raise ValueError("a secret's name contains '/'")
+        with self._lock:
+            keys = self._load()
+            keys[name] = value.hex()
+            self._write(keys)
+
+    def get_secret(self, name: str) -> bytes | None:
+        if not self.available:
+            raise KmsUnavailable(name)
+        v = self._load().get(name)
+        return bytes.fromhex(v) if v is not None else None
+
+    def export_scope_keys(self, refs: list[str]) -> dict[str, str]:
+        """The named scope keys, hex-encoded, for an archive's key part (§14.5 step 3)."""
+        if not self.available:
+            raise KmsUnavailable("export")
+        keys = self._load()
+        missing = [r for r in refs if r not in keys]
+        if missing:
+            raise KeyError(missing[0])
+        return {r: keys[r] for r in refs}
+
+    def import_scope_keys(self, exported: dict[str, str]) -> None:
+        """Load scope keys from an archive into this (fresh) store (§14.4 step 1)."""
+        with self._lock:
+            keys = self._load()
+            for ref, v in exported.items():
+                if ref in keys and keys[ref] != v:
+                    raise ValueError(f"scope key {ref} differs from the archive's")
+                keys[ref] = v
+            self._write(keys)
+
     def _scope_key(self, ref: str) -> bytes:
         if not self.available:
             raise KmsUnavailable(ref)
