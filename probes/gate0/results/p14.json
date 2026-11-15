@@ -1,0 +1,172 @@
+{
+  "probe": "P-14",
+  "remote": "upms-gdrive:",
+  "folder": "upms-probe",
+  "started": "2026-11-15T16:21:53Z",
+  "rclone": "rclone v1.76.0",
+  "steps": [
+    {
+      "step": "first publication",
+      "at": "2026-11-15T16:22:11Z",
+      "name": "upms-probe-20261115T162155Z-9ac1c0a0.upmsarc",
+      "size": 33554432,
+      "sha256": "8748283dd9edf16747cebae8944413c8a4a092f16f64c2e0c075873c80641ecd",
+      "upload_s": 7.44,
+      "provider_hash_kinds": [
+        "md5",
+        "sha1",
+        "sha256"
+      ],
+      "provider_sha256_matches": true,
+      "download_verify_matches": true,
+      "download_verify_s": 7.92,
+      "verify_s": 8.38,
+      "listing_after": [
+        {
+          "name": "upms-probe-20261115T162155Z-9ac1c0a0.upmsarc",
+          "size": 33554432,
+          "hashes": [
+            "md5",
+            "sha1",
+            "sha256"
+          ]
+        }
+      ]
+    },
+    {
+      "step": "replacement 1",
+      "at": "2026-11-15T16:22:29Z",
+      "name": "upms-probe-20261115T162211Z-95e7f785.upmsarc",
+      "size": 33554432,
+      "sha256": "0f97e8873ec794ae25349e59e19cf00c1b71ef2fa5a72d631f7db5473b1b4e67",
+      "upload_s": 7.3,
+      "provider_hash_kinds": [
+        "md5",
+        "sha1",
+        "sha256"
+      ],
+      "provider_sha256_matches": true,
+      "download_verify_matches": true,
+      "download_verify_s": 7.76,
+      "verify_s": 8.22,
+      "removed": "upms-probe-20261115T162155Z-9ac1c0a0.upmsarc",
+      "hard_delete_exit": 0,
+      "delete_s": 0.99,
+      "listing_after": [
+        {
+          "name": "upms-probe-20261115T162211Z-95e7f785.upmsarc",
+          "size": 33554432,
+          "hashes": [
+            "md5",
+            "sha1",
+            "sha256"
+          ]
+        }
+      ],
+      "trash_after": [],
+      "only_new_listed": true,
+      "removed_absent_from_trash": true
+    },
+    {
+      "step": "replacement 2",
+      "at": "2026-11-15T16:22:47Z",
+      "name": "upms-probe-20261115T162229Z-a307b1f0.upmsarc",
+      "size": 33554432,
+      "sha256": "1db2459fb06166df666bc83ffd5698029bcc86de992d30ea7fe1e84dbddffa2f",
+      "upload_s": 7.36,
+      "provider_hash_kinds": [
+        "md5",
+        "sha1",
+        "sha256"
+      ],
+      "provider_sha256_matches": true,
+      "download_verify_matches": true,
+      "download_verify_s": 8.23,
+      "verify_s": 8.65,
+      "removed": "upms-probe-20261115T162211Z-95e7f785.upmsarc",
+      "hard_delete_exit": 0,
+      "delete_s": 1.07,
+      "listing_after": [
+        {
+          "name": "upms-probe-20261115T162229Z-a307b1f0.upmsarc",
+          "size": 33554432,
+          "hashes": [
+            "md5",
+            "sha1",
+            "sha256"
+          ]
+        }
+      ],
+      "trash_after": [],
+      "only_new_listed": true,
+      "removed_absent_from_trash": true
+    },
+    {
+      "step": "replacement 3",
+      "at": "2026-11-15T16:23:04Z",
+      "name": "upms-probe-20261115T162247Z-34670251.upmsarc",
+      "size": 33554432,
+      "sha256": "bc2a5cd4b8c2165c5be4e74d1d23be3132b0aa1816e9f0fb1579ddf5da993e6f",
+      "upload_s": 7.15,
+      "provider_hash_kinds": [
+        "md5",
+        "sha1",
+        "sha256"
+      ],
+      "provider_sha256_matches": true,
+      "download_verify_matches": true,
+      "download_verify_s": 7.69,
+      "verify_s": 8.13,
+      "removed": "upms-probe-20261115T162229Z-a307b1f0.upmsarc",
+      "hard_delete_exit": 0,
+      "delete_s": 0.91,
+      "listing_after": [
+        {
+          "name": "upms-probe-20261115T162247Z-34670251.upmsarc",
+          "size": 33554432,
+          "hashes": [
+            "md5",
+            "sha1",
+            "sha256"
+          ]
+        }
+      ],
+      "trash_after": [],
+      "only_new_listed": true,
+      "removed_absent_from_trash": true
+    },
+    {
+      "step": "interrupted publication",
+      "at": "2026-11-15T16:23:23Z",
+      "name": "upms-probe-20261115T162304Z-e469bd1c.upmsarc",
+      "size": 536870912,
+      "killed_after_s": 10,
+      "finished_before_kill": false,
+      "listing_after": [
+        {
+          "name": "upms-probe-20261115T162247Z-34670251.upmsarc",
+          "size": 33554432,
+          "hashes": [
+            "md5",
+            "sha1",
+            "sha256"
+          ]
+        }
+      ],
+      "trash_after": [],
+      "interrupted_name_visible": false,
+      "current_copy_provider_sha256_matches": true,
+      "current_copy_download_verify_matches": true
+    }
+  ],
+  "left_in_place": "upms-probe-20261115T162247Z-34670251.upmsarc",
+  "finished": "2026-11-15T16:23:31Z",
+  "quota_delta_bytes": {
+    "used": 33554432,
+    "trashed": 0,
+    "other": 0,
+    "free": -33554432,
+    "total": 0
+  },
+  "quota_note": "Absolute quota figures of the owner's account were removed from this retained output; only the differences between the start and the end of the run are kept."
+}

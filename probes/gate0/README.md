@@ -14,6 +14,7 @@ Scripts and retained outputs for the probes of the pilot profile (`workplans/act
 | `p7_telemetry_trace.sh` | P-7: ONNX Runtime outbound connection attempts, traced with `strace` | `p7_telemetry_trace/` |
 | `p6_hook_logger.py` | P-6: what a Codex hook receives (not yet run with trusted hooks) | — |
 | `p9_purge_proxy.py` | P-9 single-segment purge, on a proxy segment | `p9.json` |
+| `p14_provider.py` | P-14 provider behaviour (profile 0.54 §6): single-copy publication under unique names, verification by provider hash and by download, hard-deleted replacement, and an upload killed mid-way, on random test bytes in one probe folder of the owner's rclone remote (`upms-gdrive:`, scope `drive.file`). Results are read in `workplans/active/UPMS_Gate0_Probe_P14_Provider_2026-11-15.md` | `p14.json` |
 
 **Environment.** A conda-forge environment (`conda-explicit.txt`; create it with `conda create -p ENV --file conda-explicit.txt`) plus the pip packages of `pip-freeze.txt`, and `intfloat/multilingual-e5-small` at revision `614241f622f53c4eeff9890bdc4f31cfecc418b3` (`onnx/model.onnx`, `onnx/tokenizer.json`). Run every Python script with `python -I`, and with `ORT_DISABLE_TELEMETRY=1` set: ONNX Runtime otherwise connects to Microsoft's telemetry endpoint.
 
