@@ -371,6 +371,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_54_Change_History.md` | Change map | Profile 0.53 → 0.54 |
 | `UPMS_Review_Request_D4_0_48_Evidence_1_50.md` | Review request (OpenAI Astra) | D4 0.48 with evidence 1.50 and profile 0.54 |
 | `UPMS_D4_0_48_Evidence_1_50_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D4 0.48 with evidence 1.50 and profile 0.54, conditional on core 6.29 and annex 6.28; no new finding |
-| `UPMS_Owner_Questions_9_2026-11-15.md` | Owner questions (open) | Ratify core 6.29 with annex 6.28; ratify D4 0.48 with evidence 1.50; confirm backup defaults; choose the cloud drive and sign in; recovery-kit custody |
+| `UPMS_Owner_Questions_9_2026-11-15.md` | Owner questions (partly answered) | Ratify core 6.29 with annex 6.28 and D4 0.48 with evidence 1.50: ratified; backup defaults: confirmed (D-165); the cloud drive and sign-in, and recovery-kit custody: open |
+| `UPMS_Owner_Ratification_Core_6_29_D4_0_48_Evidence_1_50_2026-11-15.md` | Owner ratification record and decision | Core 6.29 with retrieval annex 6.28, and D4 0.48 with evidence 1.50 (bench 1.2 as §6.10), accepted-current, replacing core 6.26 with annex 6.26 and D4 0.41 with evidence 1.43; D-165 (backup defaults); profile 0.54 a proposal; Gate 0 not passed (P-8, P-13, P-14) |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
