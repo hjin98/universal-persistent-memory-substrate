@@ -362,5 +362,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_53.md` | Profile candidate | Profile 0.53: names D4 0.47 and evidence 1.49 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_53_Change_History.md` | Change map | Profile 0.52 → 0.53 |
 | `UPMS_Review_Request_D4_0_47_Backup_Repairs.md` | Review request (OpenAI Astra) | D4 0.47 with evidence 1.49 and profile 0.53 |
+| `UPMS_D4_0_47_Backup_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D4 0.47 package on F-D447-01 only (evidence C-14.4-8 and T13 (g) still demand the forbidden commit inference); no serious challenge |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_48.md` | D4 candidate | D4 0.48: no rule change; names evidence 1.50 and profile 0.54 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_48_Change_History.md` | Change map | D4 0.47 → 0.48 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_50.md` | Evidence candidate | Evidence 1.50: C-14.4-8 and T13 (g) reconciled with D4 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_50_Change_History.md` | Change map | Evidence 1.49 → 1.50 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_54.md` | Profile candidate | Profile 0.54: names D4 0.48 and evidence 1.50 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_54_Change_History.md` | Change map | Profile 0.53 → 0.54 |
+| `UPMS_Review_Request_D4_0_48_Evidence_1_50.md` | Review request (OpenAI Astra) | D4 0.48 with evidence 1.50 and profile 0.54 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
