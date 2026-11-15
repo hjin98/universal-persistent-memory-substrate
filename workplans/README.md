@@ -383,5 +383,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_5_Repairs.md` | Review request (OpenAI Astra) | The repairs of F-I5B-01 to F-I5B-12 |
 | `UPMS_Slice_1a_Core_Increment_5_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for the repairs: SERIOUS CHALLENGE SC-I5R-01 (exclusive remote folder cited from a profile that lacks it), F-I5R-01 to F-I5R-09 blocking, F-I5R-10 an evidence limitation |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_5_Second_Repairs.md` | Review request (OpenAI Astra) | The repairs of SC-I5R-01 and F-I5R-01 to F-I5R-10 |
+| `UPMS_Slice_1a_Core_Increment_5_Second_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for the second repairs: SERIOUS CHALLENGE SC-I5S-01 (cleanup changes records before a reserve refusal), F-I5S-01 to F-I5S-05 blocking (claimed names across a crash, target rebinding, physical aliases, reserve not reserved, unbounded build lifetime), F-I5S-06 documentation |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
