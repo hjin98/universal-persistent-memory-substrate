@@ -322,5 +322,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_48.md` | Profile candidate | Profile 0.48: archive mode with an owner-chosen cloud drive and a local target; local key store and recovery kit; probes P-13 and P-14 required, replica probes optional |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_48_Change_History.md` | Change map | Profile 0.47 → 0.48 |
 | `UPMS_Review_Request_D4_0_42_Optional_Backup.md` | Review request (OpenAI Astra) | D4 0.42 with evidence 1.44 and profile 0.48 |
+| `UPMS_D4_0_42_Optional_Backup_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D4 0.42 package: SC-D442-01 (replay turns a durably voided request into a commit, retained from D4 0.41) and F-D442-01 to F-D442-10 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_43.md` | D4 candidate | D4 0.43: repairs of the 0.42 review (no inferred historical success; continuity witnesses; listed secondary copies; recorded rescans; own archive names; signing key and archive pin; containment `und`; re-authenticated administration) |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_43_Change_History.md` | Change map | D4 0.42 → 0.43 with dispositions |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_45.md` | Evidence candidate | Evidence 1.45: BK-1 to BK-10 repaired and extended, F-MODE per case, F-MULTI; 728 inventory rows |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_45_Change_History.md` | Change map | Evidence 1.44 → 1.45 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_49.md` | Profile candidate | Profile 0.49: egress via `upms-backup`, recovery per mode, P-13 target proposed, P-14 visibility only |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_49_Change_History.md` | Change map | Profile 0.48 → 0.49 |
+| `UPMS_Review_Request_D4_0_43_Backup_Repairs.md` | Review request (OpenAI Astra) | D4 0.43 with evidence 1.45 and profile 0.49 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
