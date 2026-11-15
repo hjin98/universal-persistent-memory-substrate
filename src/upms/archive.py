@@ -9,9 +9,13 @@ signing public key and the instance identity; it is shown to the owner once and
 never stored by UPMS (BK-8). Archives are encrypted to the public half, so the
 writer runs unattended without the secret that reads them.
 
-**Admission and lifetime.** Before anything is staged, and again before each part,
-the build checks the instance's allocation and the host volume against the
-reserve (``Admission``; D4 §16). It aborts before its pin would lapse.
+**Admission and lifetime.** Before anything is staged, and again before each
+write, the build checks the instance's allocation and the host volume against
+the reserve (``Admission``; D4 §16). The checks observe space; they do not
+reserve it, so a concurrent writer can still consume space between a check and
+its write (reading I-31). The build checks before every step and payload that
+its deadline has not passed and that its pin's session still holds the pin; a
+single call that blocks past the deadline is not interrupted (reading I-20).
 
 **Build** (``build``), in §14.5's five steps:
 
@@ -23,8 +27,9 @@ reserve (``Admission``; D4 §16). It aborts before its pin would lapse.
 2. *Payloads*: every payload object referenced by an event in the snapshot,
    except those of tombstoned units, read through the object store with its
    digest check. An **archive pin** (``upms_meta.archive_pin``) is held from
-   before the snapshot until the build ends, at most 2 h; purge and key
-   destruction must defer removals while it is held (``pinned``). A referenced
+   before the snapshot until the build ends, by a session advisory lock of the
+   build's own connection; purge and key destruction must defer removals while
+   it is held (``pinned``). A referenced
    object that is missing all the same fails the build with
    ``archive_failed{incomplete}``, and nothing is published.
 3. *Keys*: the scope keys every scope and live key-inventory row names, the log
@@ -286,9 +291,10 @@ class Admission:
 
 
 def staging_estimate(conn: psycopg.Connection, tenant_id: str, log_bytes: int) -> int:
-    """An upper bound on what one build stages at once: the database part, the payloads, the
-    log copy, the key and configuration parts, and the compressed and the encrypted stream
-    (each at most the size of what it holds, plus framing)."""
+    """An estimate of what one build stages at once: the database size, the payloads, the log
+    copy, the key and configuration parts, and room for the compressed and the encrypted stream.
+    It is not a proven bound (a data-only dump's text form can exceed its tables' size on disk);
+    the checks before each write are what stop a build at the reserve (reading I-31)."""
     db, payloads = conn.execute(
         "SELECT pg_database_size(current_database()),"
         " coalesce((SELECT sum(payload_bytes) + 64 * count(*) FROM canonical.event"
@@ -387,20 +393,35 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
                            recovery_public_key=recovery_public_key, workdir=workdir, pg_bin=pg_bin,
                            prefix_deadline_s=prefix_deadline_s, poll_s=poll_s,
                            effective_mode=effective_mode, hook=hook, clock=clock,
-                           archive_id=archive_id, created=created, name=name, meta=meta,
+                           archive_id=archive_id, created=created, name=name, meta=meta, pin_key=key,
                            admission=admission, deadline=deadline)
         except BaseException:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
         finally:
-            meta.execute("DELETE FROM upms_meta.archive_pin WHERE archive_id = %s", (archive_id,))
-            meta.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            try:
+                meta.execute("DELETE FROM upms_meta.archive_pin WHERE archive_id = %s", (archive_id,))
+                meta.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            except psycopg.Error:
+                pass                     # a lost session has released its lock; the next build drops the row
     return built
 
 
-def _check_deadline(clock, deadline) -> None:
+def _check_deadline(clock, deadline, meta: psycopg.Connection | None = None, key: int | None = None) -> None:
+    """The build stops at its deadline, and as soon as its session no longer holds the pin: a
+    lost session has released the pin, so payloads read after it are unprotected (F-I5S-05)."""
     if clock() >= deadline:
         raise UpmsError("archive_failed", reason="incomplete", detail="pin_deadline")
+    if meta is not None:
+        try:
+            held = meta.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'"
+                " AND granted AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = %s)",
+                (key,)).fetchone()[0]
+        except psycopg.Error:
+            held = False
+        if not held:
+            raise UpmsError("archive_failed", reason="incomplete", detail="pin_lost")
 
 
 def _encrypt_bytes(data: bytes, recipient: str) -> bytes:
@@ -409,7 +430,7 @@ def _encrypt_bytes(data: bytes, recipient: str) -> bytes:
 
 def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_private,
            recovery_public_key, workdir, pg_bin, prefix_deadline_s, poll_s, effective_mode, hook,
-           clock, archive_id, created, name, meta, admission, deadline) -> Built:
+           clock, archive_id, created, name, meta, admission, deadline, pin_key=None) -> Built:
     parts = os.path.join(workdir, "parts")
     for d in ("", "db", "payloads", "keys", "log", "config"):
         os.makedirs(os.path.join(parts, d), mode=0o700, exist_ok=True)
@@ -434,7 +455,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         hook("archive.after_snapshot")
         db_size = meta.execute("SELECT pg_database_size(current_database())").fetchone()[0]
         for out, selector in (("canonical.dump", ["-n", "canonical"]), ("tenant.dump", ["-t", "upms_meta.tenant"])):
-            _check_deadline(clock, deadline)
+            _check_deadline(clock, deadline, meta, pin_key)
             admission.require(int(db_size))       # a data-only dump is no larger than the database
             _pg_dump(pg_bin, conninfo, snapshot, os.path.join(parts, "db", out), selector,
                      timeout=deadline - clock())
@@ -448,7 +469,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         payload_bytes = 0
         units = []
         for ref in refs:
-            _check_deadline(clock, deadline)
+            _check_deadline(clock, deadline, meta, pin_key)
             unit, digest, _run = parse_payload_ref(ref)
             try:
                 data = store.get(unit, digest)
@@ -488,7 +509,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
                                           poll_s=poll_s, clock=clock)
     entries = log.entries()[:p]
     log_bytes = b"".join(e.framed for e in entries)
-    _check_deadline(clock, deadline)
+    _check_deadline(clock, deadline, meta, pin_key)
     admission.require(len(log_bytes))
     _write_file(os.path.join(parts, "log", "log.bin"), log_bytes)
     del log_bytes
@@ -516,7 +537,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     admission.require(len(manifest_bytes))
     _write_file(os.path.join(parts, "manifest.json"), manifest_bytes)
     hook("archive.before_encrypt")
-    _check_deadline(clock, deadline)
+    _check_deadline(clock, deadline, meta, pin_key)
     # The compressed tar holds the parts plus 512-byte headers and padding per member; zstd
     # adds at most its block overhead. The age stream adds 16 bytes per 64 KiB chunk.
     parts_size = tree_size(parts)
@@ -538,7 +559,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         raw.flush()
         os.fsync(raw.fileno())
     shutil.rmtree(parts)
-    _check_deadline(clock, deadline)
+    _check_deadline(clock, deadline, meta, pin_key)
     admission.require(os.path.getsize(plain) + os.path.getsize(plain) // 1000 + (1 << 16))
     cipher = os.path.join(workdir, "archive.age")
     with open(plain, "rb") as src, open(cipher, "wb") as dst:
@@ -547,7 +568,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     digest = bytes.fromhex(_sha256_file(cipher))
     signature = Ed25519PrivateKey.from_private_bytes(signing_private).sign(_sign_message(archive_id, digest))
     out = os.path.join(workdir, name)
-    _check_deadline(clock, deadline)
+    _check_deadline(clock, deadline, meta, pin_key)
     admission.require(os.path.getsize(cipher) + 4096)
     header = json.dumps({"format": FORMAT, "archive_id": archive_id}, sort_keys=True).encode()
     with open(out, "wb") as dst, open(cipher, "rb") as src:
@@ -557,7 +578,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         dst.flush()
         os.fsync(dst.fileno())
     os.unlink(cipher)
-    _check_deadline(clock, deadline)
+    _check_deadline(clock, deadline, meta, pin_key)
     return Built(path=out, archive_id=archive_id, name=name, cut=cut, cut_at=cut_at, created_at=created,
                  closure=closure, size=os.path.getsize(out), sha256=_sha256_file(out),
                  manifest=manifest)
@@ -610,6 +631,28 @@ class _Range:
         b = self.read(len(buf))
         buf[:len(b)] = b
         return len(b)
+
+
+def ownership(head: bytes, archive_id: str) -> str:
+    """Whose bytes a name holds, from its first ``len(MAGIC) + MAX_HEADER`` bytes (F-I5S-01).
+
+    ``"ours"``: an archive header naming ``archive_id``. ``"other"``: anything that cannot be
+    the start of that archive. ``"unknown"``: too short to tell (an empty file, or a prefix of
+    an archive header), which cleanup never deletes."""
+    if len(head) < len(MAGIC):
+        return "unknown" if MAGIC.startswith(head) else "other"
+    if not head.startswith(MAGIC):
+        return "other"
+    rest = head[len(MAGIC):]
+    if b"\n" not in rest:
+        return "unknown" if len(rest) < MAX_HEADER else "other"
+    try:
+        header = json.loads(rest.split(b"\n", 1)[0])
+    except ValueError:
+        return "other"
+    if isinstance(header, dict) and header.get("format") == FORMAT and header.get("archive_id") == archive_id:
+        return "ours"
+    return "other"
 
 
 def read_header(path: str) -> tuple[str, int, int, bytes]:
