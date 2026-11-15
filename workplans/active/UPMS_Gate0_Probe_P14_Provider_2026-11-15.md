@@ -58,4 +58,9 @@ Nothing is overwritten or renamed.
 
 - **None against the profile or D4.** The behaviour matches what profile 0.54 assumed for Google Drive.
 - **Note for the next profile revision:** Drive offers SHA-256 directly, so verification can use it without a download. D4 §14.5's verification rule is unchanged by this. Whether a download check is still also wanted is a profile choice for that revision.
-- **Pending:** the owner's web-view check (§3), and the removal of the probe folder afterwards.
+## 6. The owner's web-view check and clean-up (15 November 2026)
+
+- **The owner looked at the Drive web view** and answered "Yes, as expected" to: one file in `upms-probe/`, one version under Manage versions, and no probe files in Trash. This is the owner's observation; the author did not see the web view.
+- **Clean-up.** The author then removed the folder with `rclone purge --drive-use-trash=false`. Afterwards, rclone listed nothing at the remote's top level and nothing in its trash.
+
+With the web-view check done, P-14's observations are complete for this run. The limits of §4 still apply, and the retention statement stays `unknown`.
