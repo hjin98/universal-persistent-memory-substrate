@@ -246,11 +246,11 @@ MUTANTS += [
 # the r5_ mutants each undo one repair of Astra's review (F-I5B-01 to F-I5B-12).
 MUTANTS += [
     ("b5_delete_old_before_current", "D4 §14.5 step 4", "upms/backup.py",
-     [("            self.hook(\"archive.after_move\")\n            self.record(**common, state=\"current\"",
+     [("            self.hook(\"archive.after_move\")\n            self._transition(c, \"current\"",
        "            self.hook(\"archive.after_move\")\n"
        "            for old in [o for o in self.copies(tid) if o[\"state\"] == \"current\"]:\n"
        "                target.delete(old[\"name\"])\n"
-       "            self.record(**common, state=\"current\"")],
+       "            self._transition(c, \"current\"")],
      ["test_old_copy_deleted_only_after_new_current_record"]),
     ("b5_move_over_a_name", "F-D442-04", "upms/backup.py",
      [("        os.link(os.path.join(self.path, src_name), os.path.join(self.path, dst_name))",
@@ -304,20 +304,21 @@ MUTANTS += [
        "            if False:\n                self._transition(c, \"provider_held\",")],
      ["test_single_on_remote_keeps_the_replaced_copy_provider_held"]),
     ("b5_abandoned_copy_not_deleted", "D4 §14.5 crash safety", "upms/backup.py",
-     [("        for n in seen:\n            target.delete(n)\n", "")],
+     [("        for n in claimed:\n            if n in listed:\n                target.delete(n)\n", "")],
      ["test_first_publication_crashes_leave_nothing_current", "test_seeded_single_target_survives_every_crash_point"]),
     ("r5_01_alias_accepted", "F-I5B-01", "upms/backup.py",
-     [("        if len({place_of(t) for t in targets}) != len(targets):\n", "        if False:\n")],
+     [("        if len({place_of(t) for t in targets}) != len(targets):    # rclone types are checked at run time\n",
+       "        if False:\n")],
      ["test_01_aliased_targets_are_refused_by_configuration"]),
     ("r5_01_no_runtime_alias_check", "F-I5B-01", "upms/backup.py",
-     [("                if place in places:\n", "                if False:\n")],
+     [("            if others - {t[\"target_id\"]}:\n", "            if False:\n")],
      ["test_01_an_alias_that_reached_the_configuration_never_deletes_the_other_copy"]),
     ("r5_02_no_archive_lock", "F-I5B-02", "upms/backup.py",
      [("            lock.execute(\"SELECT pg_advisory_lock(%s)\", (_lock_key(self.tenant_id),))", "            pass")],
      ["test_02_two_runs_are_serialized_by_the_archive_lock"]),
     ("r5_03_plain_key_part_in_staging", "F-I5B-03", "upms/archive.py",
-     [("    _write_file(os.path.join(parts, KEYS_PART), _encrypt_bytes(keys, recovery_public_key))",
-       "    _write_file(os.path.join(parts, KEYS_PART), _encrypt_bytes(keys, recovery_public_key))\n"
+     [("    _write_file(os.path.join(parts, KEYS_PART), sealed_keys)",
+       "    _write_file(os.path.join(parts, KEYS_PART), sealed_keys)\n"
        "    _write_file(os.path.join(workdir, \"keys.json\"), keys)")],
      ["test_03_staging_never_holds_an_unwrapped_key"]),
     ("r5_04_activation_unconfirmed", "F-I5B-04", "upms/backup.py",
@@ -328,7 +329,7 @@ MUTANTS += [
        "            if c[\"state\"] in STAGING_STATES:")],
      ["test_05_a_failed_direct_upload_is_cleaned_up_or_kept_listed"]),
     ("r5_05_remote_removal_not_held", "F-I5B-05", "upms/backup.py",
-     [("        if target.remote and ever_present:", "        if False:")],
+     [("        if target.remote and claimed:", "        if False:")],
      ["test_05_an_interrupted_remote_copy_becomes_provider_held", "test_05_a_failed_direct_upload_is_cleaned_up_or_kept_listed"]),
     ("r5_06_loss_from_publication_time", "F-I5B-06", "upms/backup.py",
      [("            return {\"name\": r[0], \"cut\": r[1], \"cut_at\": r[7].isoformat(), \"closure\": r[5]}",
@@ -342,7 +343,8 @@ MUTANTS += [
      [("        self.admission.require(archive.staging_estimate(self._conn(), self.tenant_id,\n"
        "                                                        os.path.getsize(self.ops.log.local.path)))\n",
        "")],
-     ["test_07_reserve_after_an_interrupted_run_changes_no_record"]),
+     ["test_07_reserve_after_an_interrupted_run_changes_no_record",
+      "test_r06_the_attempt_is_admitted_whole_before_it_starts"]),
     ("r5_08_no_build_deadline", "F-I5B-08", "upms/archive.py",
      [("    if clock() >= deadline:\n        raise UpmsError(\"archive_failed\", reason=\"incomplete\", detail=\"pin_deadline\")",
        "    pass")],
@@ -368,7 +370,72 @@ MUTANTS += [
     ("r5_12_decryption_not_checked", "F-I5B-12", "upms/archive.py",
      [("    report[\"ok\"] = (report[\"row_counts_match\"] and bad == 0 and undecryptable == 0",
        "    report[\"ok\"] = (report[\"row_counts_match\"] and bad == 0")],
-     ["test_12_a_wrong_scope_key_fails_the_test_restore"]),
+     ["test_12_a_wrong_scope_key_fails_the_test_restore",
+      "test_r12_an_unopenable_payload_alone_fails_the_test_restore"]),
+]
+
+# Second review of increment 5 (SC-I5R-01, F-I5R-01 to F-I5R-10): each s5_ mutant undoes one repair.
+MUTANTS += [
+    ("s5_sc_shared_folder_accepted", "SC-I5R-01", "upms/backup.py",
+     [("                    if foreign:\n", "                    if False:\n")],
+     ["test_sc_a_shared_remote_folder_is_refused"]),
+    ("s5_01_claim_kept_after_collision", "F-I5R-01", "upms/backup.py",
+     [("                    self._transition(c, \"verified\", may_exist=True, claimed=[first])  # the final is not ours\n", "")],
+     ["test_r01_a_taken_final_name_survives_failed_cleanup_and_recovery"]),
+    ("s5_01_taken_name_claimed", "F-I5R-01", "upms/backup.py",
+     [("        if first in present or name in present:\n", "        if False:\n")],
+     ["test_r01_a_name_taken_before_the_run_is_not_claimed"]),
+    ("s5_02_due_targets_only", "F-I5R-02", "upms/backup.py",
+     [("            others = (holders.get(place, set()) | set(due_places[place])\n",
+       "            others = (set(due_places[place])\n")],
+     ["test_r02_a_stale_alias_row_never_deletes_another_targets_copy",
+      "test_r02_a_historical_target_still_holds_its_place"]),
+    ("s5_02_rclone_local_not_resolved", "F-I5R-02", "upms/backup.py",
+     [("        if (rclone_types or {}).get(loc[\"remote\"]) == \"local\":", "        if False:")],
+     ["test_r02_an_rclone_local_remote_aliases_a_local_target"]),
+    ("s5_03_direct_name_unclaimed", "F-I5R-03", "upms/backup.py",
+     [("        bid = self.record(**common, state=\"staged\", prior_state=None, may_exist=True, claimed=[first])",
+       "        bid = self.record(**common, state=\"staged\", prior_state=None, may_exist=True,"
+       " claimed=[] if direct else [first])")],
+     ["test_r03_an_interrupted_direct_upload_is_reconciled"]),
+    ("s5_04_attempt_from_state", "F-I5R-04", "upms/backup.py",
+     [("        attempts = [r for r in rows if r[8] is not None]\n        last_attempt = max(attempts, key=lambda r: r[9], default=None)\n"
+       "        last_outcome = last_attempt[8] if last_attempt is not None else None\n",
+       "        attempts = [r for r in rows if r[2] == \"failed\" or r[3] is not None]\n"
+       "        last_attempt = max(attempts, key=lambda r: r[4], default=None)\n"
+       "        last_outcome = None if last_attempt is None else (\"failed\" if last_attempt[2] == \"failed\" else \"succeeded\")\n")],
+     ["test_r04_effective_and_last_attempt"]),
+    ("s5_04_effective_from_history", "F-I5R-04", "upms/backup.py",
+     [("            \"configured\": True, \"effective\": bool(current),     # a surviving copy, now",
+       "            \"configured\": True, \"effective\": last_success is not None,")],
+     ["test_r04_effective_and_last_attempt"]),
+    ("s5_05_cut_time_after_snapshot", "F-I5R-05", "upms/archive.py",
+     [("        hook(\"archive.after_export\")\n", "        hook(\"archive.after_export\")\n"
+       "        cut_at = meta.execute(\"SELECT clock_timestamp()\").fetchone()[0]\n")],
+     ["test_r05_a_commit_after_the_export_is_after_the_boundary"]),
+    ("s5_06_no_write_checks", "F-I5R-06", "upms/archive.py",
+     [("            admission.require(len(data))\n", "")],
+     ["test_r06_reserve_breached_mid_build", "test_r06_no_payload_is_written_after_the_space_is_gone"]),
+    ("s5_07_pin_by_expiry", "F-I5R-07", "upms/archive.py",
+     [("        \"SELECT EXISTS (SELECT 1 FROM upms_meta.archive_pin p JOIN pg_locks l\"\n"
+       "        \" ON l.locktype = 'advisory' AND l.granted AND l.objsubid = 1\"\n"
+       "        \" AND ((l.classid::bigint << 32) | l.objid::bigint) = p.lock_key\"\n"
+       "        \" WHERE p.tenant_id = %s)\", (tenant_id,)).fetchone()[0]",
+       "        \"SELECT EXISTS (SELECT 1 FROM upms_meta.archive_pin p WHERE p.tenant_id = %s\"\n"
+       "        \" AND p.expires_at > clock_timestamp())\", (tenant_id,)).fetchone()[0]")],
+     ["test_r07_the_pin_holds_past_its_deadline_while_the_build_runs"]),
+    ("s5_08_no_manifest_schema", "F-I5R-08", "upms/archive.py",
+     [("        raise UpmsError(\"archive_identity_mismatch\")\n    check_manifest(manifest)\n",
+       "        raise UpmsError(\"archive_identity_mismatch\")\n")],
+     ["test_r08_a_malformed_manifest_is_isolated"]),
+    ("s5_09_no_snapshot_check", "F-I5R-09", "upms/archive.py",
+     [("    if snapshot_payload_units(pg_bin, os.path.join(root, \"db/canonical.dump\")) != sorted(units):\n",
+       "    if False:\n")],
+     ["test_r09_a_consistently_omitted_payload_is_refused"]),
+    ("s5_10_sealed_records_not_checked", "F-I5R-10", "upms/archive.py",
+     [("                crypto.open_sealed(unit_key(rid), tenant, rid, \"result\", bytes(sealed))\n",
+       "                pass\n")],
+     ["test_r10_sealed_result_records_open"]),
 ]
 
 EQUIVALENT = [

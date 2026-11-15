@@ -96,7 +96,7 @@ STAGING_STATES = ("staged", "verified")
 TRANSITIONS = {
     None: {"staged"},
     "staged": {"verified", "failed", "provider_held"},
-    "verified": {"current", "failed", "provider_held"},
+    "verified": {"verified", "current", "failed", "provider_held"},
     "current": {"replaced", "removed", "provider_held", "unreachable"},
     "unreachable": {"current", "replaced", "removed", "provider_held"},
     "failed": {"failed", "provider_held"},
@@ -157,12 +157,32 @@ def _check_target(t: object) -> dict:
             "keep_latest": keep, "schedule": schedule, "retention": retention, "locator": loc}
 
 
-def place_of(t: dict) -> tuple:
-    """The physical place a target names, for alias detection (F-I5B-01)."""
+def place_of(t: dict, rclone_types: dict | None = None) -> tuple:
+    """The physical place a target names, for alias detection (F-I5B-01, F-I5R-02).
+
+    A local path is its real path. A remote is its remote name and path, except that an rclone
+    remote of type ``local`` is the real path it names, so it aliases a local target on the same
+    directory. Two rclone remotes for one provider account cannot be told apart from here; the
+    exclusive-folder check of the preflight is what refuses a folder another writer uses."""
     loc = t["locator"]
     if t["class"] == "remote":
+        if (rclone_types or {}).get(loc["remote"]) == "local":
+            return ("dir", os.path.realpath(loc["path"]))
         return ("remote", loc["remote"], loc["path"].strip("/"))
     return ("dir", os.path.realpath(loc["path"]))
+
+
+def rclone_config_dump(config: str | None, rclone: str = "rclone") -> dict | None:
+    """Each configured rclone remote's backend type, and nothing else of the configuration."""
+    if config is None or not os.path.exists(config):
+        return None
+    try:
+        p = subprocess.run([rclone, "--config", config, "config", "dump"], capture_output=True, text=True,
+                           timeout=60, env={"PATH": os.environ.get("PATH", "")})
+        data = json.loads(p.stdout) if p.returncode == 0 else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return {name: v.get("type") for name, v in data.items() if isinstance(v, dict)}
 
 
 def _owner(conn: psycopg.Connection, tenant_id: str) -> str | None:
@@ -221,7 +241,7 @@ class BackupConfig:
         targets = [_check_target(t) for t in args["targets"]]
         if len({t["target_id"] for t in targets}) != len(targets):
             raise UpmsError("plan_invalid", reason="backup_target")
-        if len({place_of(t) for t in targets}) != len(targets):
+        if len({place_of(t) for t in targets}) != len(targets):    # rclone types are checked at run time
             raise UpmsError("plan_invalid", reason="target_alias")
         rk, sk = args["recovery_public_key"], args["signing_public_key"]
         if targets and (rk is None or sk is None):
@@ -310,10 +330,12 @@ class ArchiveCopy:
     """One transition of one archive copy (§14.1 ``archive_copy``) as a log-first operation.
 
     Arguments: ``archive_id``, ``target_id``, ``name``, ``cut``, ``cut_at``, ``closure``,
-    ``state``, ``prior_state``, ``may_exist``, ``backup_id`` (absent for a new copy) and
-    optionally ``failure`` and ``exit_basis`` (reason classes). Only the ``recovery``
-    service principal writes it. A transition must repeat the copy's immutable fields
-    exactly; its precondition is the copy's prior state.
+    ``state``, ``prior_state``, ``may_exist``, ``claimed`` (the names on the target this copy
+    has claimed: each is ``name`` or ``name.partial``), ``backup_id`` (absent for a new copy)
+    and optionally ``failure``, ``exit_basis`` (reason classes) and ``attempt``
+    (``succeeded`` or ``failed``, set once when the publication attempt concludes). Only the
+    ``recovery`` service principal writes it. A transition must repeat the copy's immutable
+    fields exactly; its precondition is the copy's prior state.
     """
 
     kind = "archive_copy"
@@ -323,8 +345,8 @@ class ArchiveCopy:
 
     def validate(self, args: dict) -> dict:
         need = {"archive_id", "target_id", "name", "cut", "cut_at", "closure", "state", "prior_state",
-                "may_exist"}
-        if not need <= set(args) <= need | {"backup_id", "failure", "exit_basis"}:
+                "may_exist", "claimed"}
+        if not need <= set(args) <= need | {"backup_id", "failure", "exit_basis", "attempt"}:
             raise UpmsError("plan_invalid", reason="archive_copy_arguments")
         if args["state"] not in TRANSITIONS.get(args["prior_state"], set()) \
                 or (args["prior_state"] is None) != ("backup_id" not in args) \
@@ -343,7 +365,14 @@ class ArchiveCopy:
                 raise UpmsError("plan_invalid", reason="archive_copy_arguments")
         if "backup_id" in args and not is_id(args["backup_id"]):
             raise UpmsError("plan_invalid", reason="archive_copy_arguments")
+        claimed = args["claimed"]
+        if not isinstance(claimed, list) or len(set(claimed)) != len(claimed) \
+                or not set(claimed) <= {args["name"], args["name"] + ".partial"}:
+            raise UpmsError("plan_invalid", reason="archive_copy_arguments")
+        if args.get("attempt") not in (None, "succeeded", "failed"):
+            raise UpmsError("plan_invalid", reason="archive_copy_arguments")
         out = dict(args)
+        out["claimed"] = sorted(claimed)
         out["closure"] = check_closure(args["closure"])
         return out
 
@@ -401,20 +430,25 @@ class ArchiveCopy:
             txn.conn.execute(
                 "INSERT INTO canonical.backup_inventory (backup_id, tenant_id, commit_position, committed_at,"
                 " kind, covered_positions, location, rotation_due, archive_id, target, name, state, closure,"
-                " exit_basis, state_at, current_at, cut_at, may_exist, failure)"
+                " exit_basis, state_at, current_at, cut_at, may_exist, claimed_names, attempt, attempt_at,"
+                " failure)"
                 " VALUES (%s, %s, %s, %s, 'archive', int8range(%s, %s, '[]'), %s, NULL, %s, %s, %s, %s, %s,"
-                " %s, %s, %s, %s, %s, %s)",
+                " %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (s["backup_id"], txn.tenant_id, txn.position, txn.committed_at, s["cut"], s["cut"],
                  s["target_id"], s["archive_id"], s["target_id"], s["name"], s["state"], Jsonb(s["closure"]),
-                 s.get("exit_basis"), at, current_at, s["cut_at"], s["may_exist"], s.get("failure")))
+                 s.get("exit_basis"), at, current_at, s["cut_at"], s["may_exist"], Jsonb(s["claimed"]),
+                 s.get("attempt"), at if s.get("attempt") else None, s.get("failure")))
         else:
+            # An attempt's outcome, once set, is kept through the copy's later lifecycle (F-I5R-04).
             txn.conn.execute(
                 "UPDATE canonical.backup_inventory SET state = %s, state_at = %s, commit_position = %s,"
-                " committed_at = %s, exit_basis = coalesce(%s, exit_basis), failure = %s,"
-                " current_at = coalesce(%s, current_at), may_exist = %s"
+                " committed_at = %s, exit_basis = coalesce(%s, exit_basis), failure = coalesce(%s, failure),"
+                " current_at = coalesce(%s, current_at), may_exist = %s, claimed_names = %s,"
+                " attempt = coalesce(attempt, %s), attempt_at = coalesce(attempt_at, %s)"
                 " WHERE backup_id = %s AND tenant_id = %s",
                 (s["state"], at, txn.position, txn.committed_at, s.get("exit_basis"), s.get("failure"),
-                 current_at, s["may_exist"], s["backup_id"], txn.tenant_id))
+                 current_at, s["may_exist"], Jsonb(s["claimed"]), s.get("attempt"),
+                 at if s.get("attempt") else None, s["backup_id"], txn.tenant_id))
 
     def apply_live(self, txn: Txn, entry: dict) -> dict:
         s, prior = entry["replayable_state"], entry["preconditions"]["prior_state"]
@@ -735,17 +769,16 @@ class Writer:
         return self.ops.committer._connection()
 
     def record(self, *, archive_id: str, target_id: str, name: str, cut: int, cut_at: str, closure: dict,
-               state: str, prior_state: str | None, may_exist: bool, backup_id: str | None = None,
-               failure: str | None = None, exit_basis: str | None = None) -> str:
+               state: str, prior_state: str | None, may_exist: bool, claimed: list[str],
+               backup_id: str | None = None, failure: str | None = None, exit_basis: str | None = None,
+               attempt: str | None = None) -> str:
         args = {"archive_id": archive_id, "target_id": target_id, "name": name, "cut": cut,
                 "cut_at": cut_at, "closure": closure, "state": state, "prior_state": prior_state,
-                "may_exist": may_exist}
-        if backup_id is not None:
-            args["backup_id"] = backup_id
-        if failure is not None:
-            args["failure"] = failure
-        if exit_basis is not None:
-            args["exit_basis"] = exit_basis
+                "may_exist": may_exist, "claimed": claimed}
+        for k, v in (("backup_id", backup_id), ("failure", failure), ("exit_basis", exit_basis),
+                     ("attempt", attempt)):
+            if v is not None:
+                args[k] = v
         r = self.ops.run(principal=self.principal, request_id=new_id(), operation="archive_copy", args=args)
         if r.outcome != "committed":
             raise UpmsError("revision_conflict")
@@ -753,8 +786,8 @@ class Writer:
 
     def copies(self, target_id: str | None = None) -> list[dict]:
         q = ("SELECT backup_id, archive_id, target, name, lower(covered_positions), cut_at, closure, state,"
-             " current_at, state_at, may_exist FROM canonical.backup_inventory WHERE tenant_id = %s"
-             " AND kind = 'archive'")
+             " current_at, state_at, may_exist, claimed_names, failure, attempt"
+             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive'")
         params: list = [self.tenant_id]
         if target_id is not None:
             q += " AND target = %s"
@@ -762,57 +795,60 @@ class Writer:
         rows = self._conn().execute(q + " ORDER BY name", params).fetchall()
         return [{"backup_id": r[0], "archive_id": r[1], "target_id": r[2], "name": r[3], "cut": r[4],
                  "cut_at": r[5].isoformat(), "closure": r[6], "state": r[7], "current_at": r[8],
-                 "state_at": r[9], "may_exist": r[10]} for r in rows]
+                 "state_at": r[9], "may_exist": r[10], "claimed": list(r[11]), "failure": r[12],
+                 "attempt": r[13]} for r in rows]
 
-    def _transition(self, c: dict, state: str, *, may_exist: bool, **kw) -> None:
+    def _transition(self, c: dict, state: str, *, may_exist: bool, claimed: list[str] | None = None,
+                    **kw) -> None:
         self.record(archive_id=c["archive_id"], target_id=c["target_id"], name=c["name"], cut=c["cut"],
                     cut_at=c["cut_at"], closure=c["closure"], state=state, prior_state=c["state"],
-                    may_exist=may_exist, backup_id=c["backup_id"], **kw)
+                    may_exist=may_exist, claimed=c["claimed"] if claimed is None else claimed,
+                    backup_id=c["backup_id"], **kw)
+        c["state"] = state
+        if claimed is not None:
+            c["claimed"] = claimed
 
     # ------------------------------------------------------------ cleanup of abandoned copies
 
-    def _remove_owned(self, c: dict, target: Target, names: list[str], *, reason: str) -> None:
-        """Delete the names this copy created, verify by listing, and record what may remain.
-
-        A copy's names are its own: the name carries its archive identity, at most one copy per
-        target holds a name (the inventory's unique index), two targets never share a place
-        (``place_of``, ``Target.place``), and a name found taken is never deleted (``name_exists``)."""
-        listed = target.names()
-        seen = [n for n in names if n in listed]
-        for n in seen:
-            target.delete(n)
-        remaining = set(seen) & set(target.names())
-        if remaining:
+    def _remove_claimed(self, c: dict, target: Target, *, reason: str, attempt: str | None) -> None:
+        """Delete the names this copy has claimed, verify the deletion by listing, and record what
+        may remain. **Only claimed names are deleted** (F-I5R-01): a name is claimed only after it
+        was seen absent under the tenant's archive lock, so it can hold only this copy's bytes. On
+        a remote target, a copy that claimed a name may have left bytes with the provider whatever
+        a listing shows now, so it becomes ``provider_held`` (F-I5R-03)."""
+        claimed = list(c["claimed"])
+        listed = set(target.names())
+        for n in claimed:
+            if n in listed:
+                target.delete(n)
+        if set(claimed) & set(target.names()):
             raise UpmsError("archive_failed", reason="target_unavailable", detail="deletion_unverified")
-        ever_present = bool(seen) or c["state"] in ("verified", "failed")
-        if target.remote and ever_present:
-            # A provider may keep versions or trash of what was uploaded (§12.6, profile §3.5).
-            self._transition(c, "provider_held", may_exist=True, failure=reason, exit_basis="verified_removal")
+        if target.remote and claimed:
+            self._transition(c, "provider_held", may_exist=True, claimed=[], failure=reason,
+                             exit_basis="verified_removal", attempt=attempt)
         else:
-            self._transition(c, "failed", may_exist=False, failure=reason)
+            self._transition(c, "failed", may_exist=False, claimed=[], failure=reason, attempt=attempt)
 
     def recover(self, cfg_target: dict, target: Target) -> list[str]:
-        """Clean up after interrupted or failed publications and apply the copy policy.
+        """Clean up after interrupted or failed publications, then apply the copy policy.
 
-        Runs under the tenant's archive lock. A copy left ``staged`` or ``verified``, or
-        ``failed`` with *may exist*, has the names it created deleted (only names no other
-        copy is recorded for), the deletion verified by listing, and is recorded
-        ``failed{interrupted}``, or ``provider_held`` on a remote target that received bytes.
-        A deletion that cannot be verified leaves it *may exist*, to be retried."""
+        Runs under the tenant's archive lock, after every target of the run has passed the
+        preflight. A copy left ``staged`` or ``verified``, or ``failed`` with *may exist*, has
+        its claimed names deleted and the deletion verified (``_remove_claimed``). A deletion
+        that cannot be verified leaves the copy *may exist*, to be retried at the next run."""
         tid = cfg_target["target_id"]
         for c in self.copies(tid):
             if c["state"] in STAGING_STATES or (c["state"] == "failed" and c["may_exist"]):
-                names = [c["name"] + ".partial"]
-                if c["state"] == "verified" or c["state"] == "failed":
-                    names.append(c["name"])   # a crash after the move; a direct upload
+                reason = c["failure"] or "interrupted"
                 try:
-                    self._remove_owned(c, target, names, reason="interrupted" if c["state"] != "failed"
-                                       else (c.get("failure") or "interrupted"))
+                    self._remove_claimed(c, target, reason=reason,
+                                         attempt="failed" if c["attempt"] is None else None)
                 except UpmsError as e:
                     if e.code != "archive_failed":
                         raise
                     if c["state"] in STAGING_STATES:
-                        self._transition(c, "failed", may_exist=True, failure="interrupted")
+                        self._transition(c, "failed", may_exist=True, failure="interrupted",
+                                         attempt="failed")
         return self._apply_policy(cfg_target, target)
 
     def _apply_policy(self, cfg_target: dict, target: Target) -> list[str]:
@@ -828,90 +864,162 @@ class Writer:
                 raise UpmsError("archive_failed", reason="target_unavailable", detail="deletion_unverified")
             basis = "replaced" if cfg_target["policy"] == "single" else "verified_removal"
             if target.remote:
-                self._transition(c, "provider_held", may_exist=True, exit_basis=basis)
+                self._transition(c, "provider_held", may_exist=True, claimed=[], exit_basis=basis)
             elif cfg_target["policy"] == "single":
-                self._transition(c, "replaced", may_exist=False, exit_basis=basis)
+                self._transition(c, "replaced", may_exist=False, claimed=[], exit_basis=basis)
             else:
-                self._transition(c, "removed", may_exist=False, exit_basis=basis)
+                self._transition(c, "removed", may_exist=False, claimed=[], exit_basis=basis)
             removed.append(c["name"])
         return removed
 
     # ------------------------------------------------------------ one publication
 
     def publish(self, built: archive.Built, cfg_target: dict, target: Target) -> Outcome:
+        """Publish one built archive to one target under the archive lock; see the module docstring.
+
+        Each name is **claimed** in the inventory only after it was seen absent, and before
+        anything is written under it; a name seen taken is ``name_exists`` and is never claimed
+        or deleted (F-I5R-01, F-I5R-03)."""
         tid, name = cfg_target["target_id"], built.name
         common = {"archive_id": built.archive_id, "target_id": tid, "name": name, "cut": built.cut,
                   "cut_at": built.cut_at.isoformat(), "closure": built.closure}
-        bid = self.record(**common, state="staged", prior_state=None, may_exist=True)
         direct = not target.can_move
         first = name if direct else name + ".partial"
-        created: list[str] = []
+        present = set(target.names())
+        if first in present or name in present:
+            bid = self.record(**common, state="staged", prior_state=None, may_exist=False, claimed=[])
+            self.record(**common, state="failed", prior_state="staged", backup_id=bid, may_exist=False,
+                        claimed=[], failure="name_exists", attempt="failed")
+            return Outcome(tid, "failed", name, bid, "name_exists")
+        bid = self.record(**common, state="staged", prior_state=None, may_exist=True, claimed=[first])
+        c = {**common, "backup_id": bid, "state": "staged", "claimed": [first]}
         try:
             try:
                 target.put(built.path, first)
             except FileExistsError:
-                # The name is someone else's: nothing of ours exists, nothing is deleted.
-                self.record(**common, state="failed", prior_state="staged", backup_id=bid, may_exist=False,
-                            failure="name_exists")
+                # Taken between the listing and the put (only a writer outside UPMS can do that):
+                # the claim is withdrawn and nothing is deleted.
+                self._transition(c, "failed", may_exist=False, claimed=[], failure="name_exists",
+                                 attempt="failed")
                 return Outcome(tid, "failed", name, bid, "name_exists")
-            created.append(first)
             self.hook("archive.after_partial")
             if not target.verify(first, built.size, built.sha256):
-                return self._abandon(common, bid, "staged", target, created, "verification_failed")
-            self.record(**common, state="verified", prior_state="staged", backup_id=bid, may_exist=True)
+                return self._abandon(c, target, "verification_failed")
+            if not direct:
+                if name in target.names():
+                    return self._abandon(c, target, "name_exists")
+                self._transition(c, "verified", may_exist=True, claimed=[first, name])
+            else:
+                self._transition(c, "verified", may_exist=True)
             self.hook("archive.after_verify")
             if not direct:
                 try:
                     target.move(first, name)
                 except FileExistsError:
-                    return self._abandon(common, bid, "verified", target, created, "name_exists")
-                created.append(name)
+                    self._transition(c, "verified", may_exist=True, claimed=[first])  # the final is not ours
+                    return self._abandon(c, target, "name_exists")
             self.hook("archive.after_move")
-            self.record(**common, state="current", prior_state="verified", backup_id=bid, may_exist=True)
+            self._transition(c, "current", may_exist=True, claimed=[name], attempt="succeeded")
             self.hook("archive.after_record")
         except UpmsError as e:
             if e.code != "archive_failed":
                 raise
-            state = self._conn().execute("SELECT state FROM canonical.backup_inventory WHERE backup_id = %s",
-                                         (bid,)).fetchone()[0]
             reason = e.fields.get("reason", "target_unavailable")
-            if state in STAGING_STATES:
-                # ``first`` was exclusively ours (absent before the put); the final name only once moved.
-                return self._abandon(common, bid, state, target, created + [first], reason)
+            if c["state"] in STAGING_STATES:
+                return self._abandon(c, target, reason)
             return Outcome(tid, "failed", name, bid, reason)
         removed = self._apply_policy(cfg_target, target)
         return Outcome(tid, "current", name, bid, removed=removed)
 
-    def _abandon(self, common: dict, bid: str, state: str, target: Target, names: list[str],
-                 reason: str) -> Outcome:
-        c = {**common, "backup_id": bid, "state": state}
+    def _abandon(self, c: dict, target: Target, reason: str) -> Outcome:
         try:
-            self._remove_owned(c, target, list(dict.fromkeys(names)), reason=reason)
+            self._remove_claimed(c, target, reason=reason, attempt="failed")
         except UpmsError as e:
             if e.code != "archive_failed":
                 raise
-            self._transition(c, "failed", may_exist=True, failure=reason)   # retried by recover
-        return Outcome(common["target_id"], "failed", common["name"], bid, reason)
+            self._transition(c, "failed", may_exist=True, failure=reason, attempt="failed")  # retried later
+        return Outcome(c["target_id"], "failed", c["name"], c["backup_id"], reason)
 
     # ------------------------------------------------------------ one run
 
     def _clear_staging(self) -> None:
-        """Remove what a crashed build left in staging (encrypted parts and dumps only)."""
+        """Remove what a crashed build left in staging (encrypted keys, dumps, ciphertext payloads)."""
         for n in os.listdir(self.staging_root):
             p = os.path.join(self.staging_root, n)
             if os.path.isdir(p) and archive._ARCHIVE_ID.fullmatch(n):
                 shutil.rmtree(p, ignore_errors=True)
 
-    def _failed_attempt(self, opened, *, archive_id: str, name: str, reason: str,
+    def _failed_attempt(self, targets_: list[dict], *, archive_id: str, name: str, reason: str,
                         cut: int = 0, cut_at: str | None = None, closure: dict | None = None) -> None:
         cut_at = cut_at or _now().isoformat()
-        for t, _ in opened:
-            bid = self.record(archive_id=archive_id, target_id=t["target_id"], name=name, cut=cut,
-                              cut_at=cut_at, closure=closure or {"closure": "unknown"}, state="staged",
-                              prior_state=None, may_exist=False)
-            self.record(archive_id=archive_id, target_id=t["target_id"], name=name, cut=cut, cut_at=cut_at,
-                        closure=closure or {"closure": "unknown"}, state="failed", prior_state="staged",
-                        backup_id=bid, may_exist=False, failure=reason)
+        for t in targets_:
+            common = dict(archive_id=archive_id, target_id=t["target_id"], name=name, cut=cut, cut_at=cut_at,
+                          closure=closure or {"closure": "unknown"})
+            bid = self.record(**common, state="staged", prior_state=None, may_exist=False, claimed=[])
+            self.record(**common, state="failed", prior_state="staged", backup_id=bid, may_exist=False,
+                        claimed=[], failure=reason, attempt="failed")
+
+    def _places(self, rclone_dump: dict | None) -> dict[str, tuple]:
+        """The place of every target any configuration revision ever named (F-I5R-02)."""
+        out = {}
+        for (targets_,) in self._conn().execute("SELECT targets FROM canonical.backup_config"
+                                                " WHERE tenant_id = %s ORDER BY revision_no",
+                                                (self.tenant_id,)).fetchall():
+            for t in targets_:
+                out[t["target_id"]] = place_of(t, rclone_dump)
+        return out
+
+    def _preflight(self, cfg: dict, due: list[dict]) -> list[tuple[dict, Target | None, str | None]]:
+        """Before any cleanup or publication: open each due target and refuse it if it shares its
+        place with another target that has or may have copies (any configuration revision, any
+        state), or, for a remote target, if its folder holds names that are not this instance's
+        archives (the exclusive folder of reading I-21). Nothing is deleted or recorded here."""
+        dump = rclone_config_dump(self.rclone_config, self.rclone)
+        places = self._places(dump)
+        holders: dict[tuple, set[str]] = {}
+        for c in self.copies():
+            if c["state"] not in ("failed", "replaced", "removed", "expired_by_provider_policy",
+                                  "attested_destroyed") or c["may_exist"]:
+                if c["target_id"] in places:
+                    holders.setdefault(places[c["target_id"]], set()).add(c["target_id"])
+        due_places: dict[tuple, list[str]] = {}
+        for t in due:
+            due_places.setdefault(place_of(t, dump), []).append(t["target_id"])
+        out = []
+        for t in due:
+            place = place_of(t, dump)
+            others = (holders.get(place, set()) | set(due_places[place])
+                      | {i for i, p in places.items() if p == place and i in {x["target_id"] for x in cfg["targets"]}})
+            if others - {t["target_id"]}:
+                out.append((t, None, "target_alias"))
+                continue
+            try:
+                tgt = open_target(t, rclone_config=self.rclone_config, rclone=self.rclone)
+                if tgt.remote:
+                    own = re.compile(rf"^upms-{re.escape(self.instance)}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{8}}\.upmsarc(\.partial)?$")
+                    foreign = [n for n in tgt.names() if not own.fullmatch(n)]
+                    if foreign:
+                        out.append((t, None, "target_not_exclusive"))
+                        continue
+                out.append((t, tgt, None))
+            except UpmsError as e:
+                if e.code != "archive_failed":
+                    raise
+                out.append((t, None, "target_unavailable"))
+            except OSError:
+                out.append((t, None, "target_unavailable"))
+        # Two local targets on one device and inode are aliases whatever their paths (bind mounts).
+        seen: dict[tuple, int] = {}
+        for i, (t, tgt, why) in enumerate(out):
+            if isinstance(tgt, LocalTarget):
+                phys = tgt.place()
+                if phys in seen:
+                    j = seen[phys]
+                    out[j] = (out[j][0], None, "target_alias")
+                    out[i] = (t, None, "target_alias")
+                else:
+                    seen[phys] = i
+        return [(t, tgt, why) for t, tgt, why in out]
 
     def run(self, *, targets: list[str] | None = None) -> list[Outcome]:
         """``upms backup run [--target ⟨t⟩]``: build one archive and publish it to every due target,
@@ -924,32 +1032,29 @@ class Writer:
                 lock.execute("SELECT pg_advisory_unlock(%s)", (_lock_key(self.tenant_id),))
 
     def _run(self, targets: list[str] | None) -> list[Outcome]:
+        """Three steps, in order: **preflight** (nothing changes), **cleanup** (its own operation:
+        recovery of interrupted copies and the copy policy, which may change records whatever the
+        build does next), then the **archive attempt**, admitted against the reserve before it
+        records anything (F-I5R-06)."""
         cfg = current_config(self._conn(), self.tenant_id)
         if cfg is None or not cfg["targets"]:
             raise UpmsError("plan_invalid", reason="archives_not_enabled")
-        # Admission comes before any record changes (§14.5 "Staging"; F-I5B-07).
+        due = [t for t in cfg["targets"] if targets is None or t["target_id"] in targets]
+        checked = self._preflight(cfg, due)
+        self._clear_staging()
+        usable: list[tuple[dict, Target | None, str | None]] = []
+        for t, tgt, why in checked:
+            if tgt is not None:
+                try:
+                    self.recover(t, tgt)
+                except UpmsError as e:
+                    if e.code != "archive_failed":
+                        raise
+                    tgt, why = None, "target_unavailable"
+            usable.append((t, tgt, why))
+        # The archive attempt is admitted before it records anything (§14.5 "Staging").
         self.admission.require(archive.staging_estimate(self._conn(), self.tenant_id,
                                                         os.path.getsize(self.ops.log.local.path)))
-        self._clear_staging()
-        due = [t for t in cfg["targets"] if targets is None or t["target_id"] in targets]
-        opened: list[tuple[dict, Target | None]] = []
-        places: dict[tuple, str] = {}
-        for t in due:
-            try:
-                tgt = open_target(t, rclone_config=self.rclone_config, rclone=self.rclone)
-                place = tgt.place()
-                if place in places:
-                    # Two targets name one place: neither publishes there (F-I5B-01).
-                    raise UpmsError("archive_failed", reason="target_unavailable", detail="target_alias")
-                places[place] = t["target_id"]
-                self.recover(t, tgt)
-                opened.append((t, tgt))
-            except UpmsError as e:
-                if e.code != "archive_failed":
-                    raise
-                opened.append((t, None))
-            except OSError:
-                opened.append((t, None))
         archive_id = archive.new_archive_id()
         created = _now()
         name = archive.archive_name(self.instance, created, archive_id)
@@ -964,22 +1069,22 @@ class Writer:
                 pin_seconds=self.pin_seconds)
         except UpmsError as e:
             if e.code != "archive_failed" or e.fields.get("reason") == "disk_reserve":
-                raise                      # at the reserve no record changes (§14.5)
-            self._failed_attempt(opened, archive_id=archive_id, name=name,
+                raise                      # at the reserve the attempt records nothing (§14.5)
+            self._failed_attempt([t for t, _, _ in usable], archive_id=archive_id, name=name,
                                  reason=e.fields.get("reason", "incomplete"))
             raise
         except (OSError, crypto.KmsUnavailable) as e:
             # A key-store or file-system error is a failed attempt too (I-24).
-            self._failed_attempt(opened, archive_id=archive_id, name=name, reason="incomplete")
+            self._failed_attempt([t for t, _, _ in usable], archive_id=archive_id, name=name,
+                                 reason="incomplete")
             raise UpmsError("archive_failed", reason="incomplete", detail=type(e).__name__) from None
         try:
             out = []
-            for t, tgt in opened:
+            for t, tgt, why in usable:
                 if tgt is None:
-                    self._failed_attempt([(t, None)], archive_id=archive_id, name=name,
-                                         reason="target_unavailable", cut=built.cut,
-                                         cut_at=built.cut_at.isoformat(), closure=built.closure)
-                    out.append(Outcome(t["target_id"], "failed", name, None, "target_unavailable"))
+                    self._failed_attempt([t], archive_id=archive_id, name=name, reason=why,
+                                         cut=built.cut, cut_at=built.cut_at.isoformat(), closure=built.closure)
+                    out.append(Outcome(t["target_id"], "failed", name, None, why))
                     continue
                 out.append(self.publish(built, t, tgt))
             return out
@@ -996,21 +1101,23 @@ class Discovered:
     rejected: str | None             # the error code, when rejected
 
 
-def discover(target: Target, kit: archive.Kit, workdir: str) -> tuple[Discovered | None, list[Discovered]]:
+def discover(target: Target, kit: archive.Kit, workdir: str, *,
+             pg_bin: str) -> tuple[Discovered | None, list[Discovered]]:
     """Apply §14.4 step 1's complete validation to every candidate on a target; returns the
     valid one with the greatest cut (then the latest creation), and every candidate with its
     outcome. A name is only a hint: a candidate whose name or content fails is rejected without
-    stopping the scan (F-I5B-10)."""
+    stopping the scan (F-I5B-10, F-I5R-08). Ordering uses only validated manifest fields."""
     names = [n for n in target.names() if archive.NAME.fullmatch(n)]
     epoch = _dt.datetime.min.replace(tzinfo=_dt.timezone.utc)
     names.sort(key=lambda n: (archive.name_time(n) or epoch, n), reverse=True)
     seen: list[Discovered] = []
-    best = None
+    best, best_key = None, None
     for i, n in enumerate(names):
         local = os.path.join(workdir, f"candidate-{i}.upmsarc")
         try:
             target.fetch(n, local)
-            v = archive.validate(local, kit, os.path.join(workdir, f"candidate-{i}"))
+            v = archive.validate(local, kit, os.path.join(workdir, f"candidate-{i}"), pg_bin=pg_bin)
+            key = (v.manifest["cut"], _dt.datetime.fromisoformat(v.manifest["created_at"]))
         except UpmsError as e:
             seen.append(Discovered(n, None, e.code))
             continue
@@ -1022,9 +1129,8 @@ def discover(target: Target, kit: archive.Kit, workdir: str) -> tuple[Discovered
                 os.unlink(local)
         d = Discovered(n, v, None)
         seen.append(d)
-        key = (v.manifest["cut"], v.manifest["created_at"])
-        if best is None or key > (best.validated.manifest["cut"], best.validated.manifest["created_at"]):
-            best = d
+        if best is None or key > best_key:
+            best, best_key = d, key
     return best, seen
 
 
@@ -1056,7 +1162,8 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
     any_failed_last = False
     for t in (cfg or {}).get("targets", []):
         rows = conn.execute(
-            "SELECT name, lower(covered_positions), state, current_at, state_at, closure, failure, cut_at"
+            "SELECT name, lower(covered_positions), state, current_at, state_at, closure, failure, cut_at,"
+            " attempt, attempt_at"
             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive' AND target = %s",
             (tenant_id, t["target_id"])).fetchall()
 
@@ -1064,24 +1171,23 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
             return {"name": r[0], "cut": r[1], "cut_at": r[7].isoformat(), "closure": r[5]}
         successes = [r for r in rows if r[3] is not None]
         last_success = max(successes, key=lambda r: r[3], default=None)
-        attempts = [r for r in rows if r[2] == "failed" or r[3] is not None]
-        last_attempt = max(attempts, key=lambda r: r[3] if r[3] is not None and r[2] != "failed" else r[4],
-                           default=None)
-        last_outcome = None
-        if last_attempt is not None:
-            last_outcome = "failed" if last_attempt[2] == "failed" else "succeeded"
+        # An attempt's outcome is recorded when it concludes and kept whatever happens to the copy
+        # later, so a failed attempt whose bytes became provider-held still counts (F-I5R-04).
+        attempts = [r for r in rows if r[8] is not None]
+        last_attempt = max(attempts, key=lambda r: r[9], default=None)
+        last_outcome = last_attempt[8] if last_attempt is not None else None
         any_failed_last |= last_outcome == "failed"
         current = sorted((r for r in rows if r[2] == "current"), key=lambda r: r[7])
         entry = {
             "target_id": t["target_id"], "class": t["class"], "policy": t["policy"],
-            "configured": True, "effective": last_success is not None,
+            "configured": True, "effective": bool(current),     # a surviving copy, now
             "verified_off_machine": t["class"] == "remote",
             "declared": t["class"] == "declared_off_machine",
             "last_verified_success": None if last_success is None else
                 {**arch(last_success), "time": last_success[3].isoformat(), "state_now": last_success[2]},
             "last_attempt": None if last_attempt is None else
-                {"time": (last_attempt[3] if last_outcome == "succeeded" else last_attempt[4]).isoformat(),
-                 "outcome": last_outcome, "failure": last_attempt[6] if last_outcome == "failed" else None},
+                {"time": last_attempt[9].isoformat(), "outcome": last_outcome,
+                 "failure": last_attempt[6] if last_outcome == "failed" else None},
             "current": [arch(r) for r in current],
             "period_hours": int(_period(t.get("schedule", DEFAULT_SCHEDULE)).total_seconds() // 3600),
         }

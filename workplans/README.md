@@ -369,6 +369,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_50_Change_History.md` | Change map | Evidence 1.49 → 1.50 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_54.md` | Profile candidate | Profile 0.54: names D4 0.48 and evidence 1.50 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_54_Change_History.md` | Change map | Profile 0.53 → 0.54 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_55.md` | Profile candidate | Profile 0.55: records D-166, D-167 and P-14; proposes the exclusive remote folder (§3.5) |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_55_Change_History.md` | Change map | Profile 0.54 → 0.55 |
 | `UPMS_Review_Request_D4_0_48_Evidence_1_50.md` | Review request (OpenAI Astra) | D4 0.48 with evidence 1.50 and profile 0.54 |
 | `UPMS_D4_0_48_Evidence_1_50_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D4 0.48 with evidence 1.50 and profile 0.54, conditional on core 6.29 and annex 6.28; no new finding |
 | `UPMS_Owner_Questions_9_2026-11-15.md` | Owner questions (answered) | Ratify core 6.29 with annex 6.28 and D4 0.48 with evidence 1.50: ratified; backup defaults: confirmed (D-165); the cloud drive: Google Drive (D-166), signed in by the owner; recovery-kit custody: D-167 |
@@ -379,5 +381,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_5.md` | Review request (OpenAI Astra) | Slice 1a-core increment 5: optional backup's archives, targets, publication, inventory and protection statement against D4 0.48 §14.5, §14.4 step 1, §15 |
 | `UPMS_Slice_1a_Core_Increment_5_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for increment 5: F-I5B-01 to F-I5B-11 blocking (target aliasing, lifecycle exclusion, plaintext keys in staging, kit activation before delivery, failed-copy accounting, protection statement, disk admission, pin lifetime, closure metadata, discovery robustness, payload set), F-I5B-12 an evidence limitation |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_5_Repairs.md` | Review request (OpenAI Astra) | The repairs of F-I5B-01 to F-I5B-12 |
+| `UPMS_Slice_1a_Core_Increment_5_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for the repairs: SERIOUS CHALLENGE SC-I5R-01 (exclusive remote folder cited from a profile that lacks it), F-I5R-01 to F-I5R-09 blocking, F-I5R-10 an evidence limitation |
+| `UPMS_Review_Request_Slice_1a_Core_Increment_5_Second_Repairs.md` | Review request (OpenAI Astra) | The repairs of SC-I5R-01 and F-I5R-01 to F-I5R-10 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

@@ -54,11 +54,17 @@ ALTER TABLE canonical.backup_inventory
   -- Whether bytes of this copy may still be on the target, whatever its state: a failed or
   -- abandoned publication keeps it true until a deletion has been verified (F-I5B-05).
   ADD COLUMN may_exist   boolean,
+  -- The names on the target this copy has claimed: a name is claimed only after it was seen
+  -- absent under the tenant's archive lock, and only claimed names are ever deleted (F-I5R-01).
+  ADD COLUMN claimed_names jsonb,
+  -- The outcome of the publication attempt, kept apart from the copy's later lifecycle (F-I5R-04).
+  ADD COLUMN attempt     text CHECK (attempt IN ('succeeded', 'failed')),
+  ADD COLUMN attempt_at  timestamptz,
   ADD COLUMN failure     text;
 ALTER TABLE canonical.backup_inventory ADD CONSTRAINT backup_inventory_archive_fields CHECK (
   (kind = 'archive') = (archive_id IS NOT NULL AND target IS NOT NULL AND name IS NOT NULL
                         AND state IS NOT NULL AND closure IS NOT NULL AND state_at IS NOT NULL
-                        AND cut_at IS NOT NULL AND may_exist IS NOT NULL));
+                        AND cut_at IS NOT NULL AND may_exist IS NOT NULL AND claimed_names IS NOT NULL));
 CREATE UNIQUE INDEX backup_inventory_one_copy
   ON canonical.backup_inventory (tenant_id, target, name) WHERE kind = 'archive';
 
@@ -73,12 +79,16 @@ ALTER TABLE canonical.control ADD CONSTRAINT control_control_kind_check CHECK (c
 -- While a build is open, purge and key destruction defer removing **any** payload
 -- object or key version of the tenant (the pin is tenant-wide; `cut` is the
 -- build's exact snapshot cut, recorded for diagnosis, not a removal boundary).
--- A build never outlives its pin: it aborts before `expires_at` (2 h, initial
--- default), so a lapsed pin belongs to a build that has ended or crashed (F-I5B-08).
+-- The pin is held by the build's own database session: `lock_key` names a
+-- session advisory lock that the build holds for its whole life, so the pin ends
+-- exactly when the build's process or connection ends (F-I5R-07). `expires_at`
+-- is the build's deadline (2 h, initial default), which the build enforces on
+-- itself; it never releases the pin of a build that is still running.
 CREATE TABLE upms_meta.archive_pin (
   archive_id   text PRIMARY KEY,
   tenant_id    text NOT NULL REFERENCES upms_meta.tenant,
   cut          bigint NOT NULL,
+  lock_key     bigint NOT NULL,
   pinned_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
   expires_at   timestamptz NOT NULL
 );
