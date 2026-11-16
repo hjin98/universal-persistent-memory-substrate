@@ -46,6 +46,13 @@ def crash_at(point: str):
     return hook
 
 
+def off_machine_stand_in():
+    """The tests have no provider. Where a test needs an off-machine copy, a remote target stands
+    in for one here, and only here: in production a remote whose bytes resolve to this machine is
+    not off-machine (F-I5U-03)."""
+    return mock.patch.object(backup, "off_machine", lambda t, dump: t["class"] == "remote")
+
+
 class BackupCase(TenantCase):
     """One tenant in mode ``archive``: a local-only recovery log (no off-site copy)."""
 
@@ -489,6 +496,7 @@ class Remote(BackupCase):
                 "locator": {"remote": "fremote", "path": self.dir("remote"), "backend": "local",
                             "can_move": can_move}}
 
+    @off_machine_stand_in()
     def test_single_on_remote_keeps_the_replaced_copy_provider_held(self):
         t = self.remote_target()
         kit = self.enable([t])
@@ -564,6 +572,7 @@ class Protection(BackupCase):
         self.assertTrue(entry["configured"])
         self.assertFalse(entry["effective"])
 
+    @off_machine_stand_in()
     def test_old_off_machine_copy_warns(self):
         t = {"target_id": new_id(), "class": "remote", "policy": "single",
              "locator": {"remote": "x", "path": "p", "backend": "drive"}}
@@ -846,6 +855,7 @@ class Repairs(BackupCase):
         self.assertEqual(self.row(names[0])[0], "provider_held")
 
     # F-I5B-06
+    @off_machine_stand_in()
     def test_06_loss_is_measured_from_the_cut_and_only_surviving_copies_count(self):
         t = self.remote_target()
         self.enable([t])
@@ -1328,8 +1338,9 @@ class SecondRepairs(BackupCase):
 
 
 class _RepairHelpers:
-    """Fixtures for the third and fourth repair tests: an rclone configuration with a local
-    remote, alias remotes, a wrapper remote and two WebDAV remotes that are never contacted."""
+    """Fixtures for the third to fifth repair tests: an rclone configuration with a local
+    remote, alias remotes (``via`` over the bare local remote, ``via2`` over ``via``), a wrapper
+    remote, and WebDAV and Drive remotes that are never contacted."""
 
     @classmethod
     def setUpClass(cls):
@@ -1346,7 +1357,10 @@ class _RepairHelpers:
                       f"[rl]\ntype = alias\nremote = {cls.aliasdir}\n"
                       f"[rk]\ntype = chunker\nremote = {cls.wrapdir}\n"
                       "[wa]\ntype = webdav\nurl = http://127.0.0.1:9/a\n"
-                      "[wb]\ntype = webdav\nurl = http://127.0.0.1:9/b\n").encode())
+                      "[wb]\ntype = webdav\nurl = http://127.0.0.1:9/b\n"
+                      "[via]\ntype = alias\nremote = fremote:\n"
+                      "[via2]\ntype = alias\nremote = via:sub\n"
+                      "[gd]\ntype = drive\n").encode())
         os.close(fd)
 
     def remote_target(self, remote="fremote", path=None) -> dict:
@@ -1356,6 +1370,9 @@ class _RepairHelpers:
 
     def writer(self, **kw):
         return super().writer(**{"rclone_config": self.rclone_conf, **kw})
+
+    def plain(self, path: str) -> dict:
+        return {"target_id": new_id(), "class": "local", "policy": "single", "locator": {"path": path}}
 
     def fixed_name(self):
         aid = archive.new_archive_id()
@@ -1559,9 +1576,6 @@ class FourthRepairs(_RepairHelpers, BackupCase):
         self.assertEqual(out.state, "current")
         return out, next(c for c in self.writer().copies(t["target_id"]) if c["name"] == out.name)
 
-    def plain(self, path: str) -> dict:
-        return {"target_id": new_id(), "class": "local", "policy": "single", "locator": {"path": path}}
-
     # F-I5T-01: a local target folder is UPMS's alone, as a remote one is.
     def test_t01_a_local_folder_holding_a_foreign_name_is_refused(self):
         t = self.local_target()
@@ -1704,3 +1718,173 @@ class FourthRepairs(_RepairHelpers, BackupCase):
         self.assertEqual((e.exception.fields.get("reason"), e.exception.fields.get("detail")),
                          ("incomplete", "pin_lost"))
         exported.assert_not_called()
+
+
+@unittest.skipUnless(PG_BIN and shutil.which("rclone"), "needs the PostgreSQL binaries and rclone")
+class FifthRepairs(_RepairHelpers, BackupCase):
+    """The repairs of Astra's review of the fourth repairs (F-I5U-01 to F-I5U-05)."""
+
+    # F-I5U-01: an alias over a bare local remote keeps rclone's relative path; it is never made
+    # absolute, and a relative local path is unresolved.
+    def test_u01_a_relative_path_through_an_alias_is_unresolved(self):
+        dump = backup.rclone_config_dump(self.rclone_conf)
+        rel = self.remote_target("via", "upms-relative-backups")
+        self.assertEqual(backup.physical_place(rel, dump), ("unresolved", "via"))
+        self.assertIsNone(backup.storage_dir(rel, dump))
+        self.assertEqual(backup.physical_place(self.remote_target("via2", "x"), dump), ("unresolved", "via2"))
+        self.assertEqual(backup.physical_place(self.remote_target("fremote", "rel"), dump),
+                         ("unresolved", "fremote"))
+        # An absolute path through the same alias is the local directory itself.
+        d = self.dir("through-via")
+        self.assertEqual(backup.physical_place(self.remote_target("via", d), dump),
+                         backup.physical_place(self.plain(d), dump))
+        self.assertEqual(backup.storage_dir(self.remote_target("via", d), dump), os.path.realpath(d))
+
+    def test_u01_a_relative_alias_target_is_refused_and_writes_nothing(self):
+        rel = "upms-relative-" + new_id()[:8]
+        where = (os.path.join(os.getcwd(), rel), "/" + rel)
+        self.enable([self.remote_target("via", rel)])
+        try:
+            out = self.writer().run()[0]
+            self.assertEqual((out.state, out.failure), ("failed", "target_unavailable"))
+            for w in where:
+                self.assertFalse(os.path.exists(w), w)
+        finally:                                   # a wrong resolution leaves nothing behind
+            shutil.rmtree(where[0], ignore_errors=True)
+
+    # F-I5U-02: the writer lock lasts as long as the run, not as long as its database session.
+    def test_u02_a_lost_lock_session_does_not_let_a_second_writer_in(self):
+        t = self.local_target()
+        self.enable([t])
+        self.writer().run()
+        paused, resume, entered = threading.Event(), threading.Event(), threading.Event()
+        results: dict[str, object] = {}
+
+        def hold(point):
+            if point == "archive.after_move":
+                paused.set()
+                resume.wait(30)
+
+        def note(point):
+            entered.set()
+
+        def go(key, w):
+            try:
+                results[key] = w.run()
+            except BaseException as e:      # noqa: BLE001 - reported by the assertions below
+                results[key] = e
+        a = threading.Thread(target=go, args=("a", self.writer(hook=hold)))
+        a.start()
+        self.assertTrue(paused.wait(60))
+        self.sql("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1"
+                 " AND ((classid::bigint << 32) | objid::bigint) = %s", (backup._lock_key(self.tenant),))
+        b = threading.Thread(target=go, args=("b", self.writer(hook=note)))
+        b.start()
+        try:
+            self.assertFalse(entered.wait(3), "a second writer started while the first could still act")
+        finally:
+            resume.set()
+            a.join(60)
+            b.join(120)
+        self.assertEqual(results["a"][0].state, "current")
+        self.assertEqual(results["b"][0].state, "current")
+        current = [n for n, st in self.state_of(t["target_id"]) if st == "current"]
+        self.assertEqual(current, [results["b"][0].name])
+        self.assertEqual(os.listdir(t["locator"]["path"]), current)
+
+    # F-I5U-03: off-machine is where the bytes resolve, never the transport label.
+    def test_u03_a_local_backed_remote_is_not_off_machine(self):
+        dump = backup.rclone_config_dump(self.rclone_conf)
+        self.assertFalse(backup.off_machine(self.remote_target(), dump))
+        self.assertFalse(backup.off_machine(self.remote_target("via", self.dir("v")), dump))
+        self.assertTrue(backup.off_machine(self.remote_target("gd", "upms"), dump))
+        self.assertFalse(backup.off_machine(self.remote_target("gd", "upms"), None))   # unresolved
+        self.enable([self.remote_target()])
+        self.assertEqual(self.writer().run()[0].state, "current")
+        for conf in (self.rclone_conf, None):
+            p = backup.protection(self.committer._connection(), self.tenant, rclone_config=conf)
+            self.assertFalse(p["targets"][0]["verified_off_machine"])
+            self.assertIsNone(p["newest_verified_off_machine"])
+            self.assertIn("no_verified_off_machine_copy", p["warnings"])
+            self.assertEqual(p["would_lose"], {"row": "none", "text": "everything"})
+
+    # F-I5U-04: with no provider hash, the copy is hashed as it streams back, not downloaded.
+    def test_u04_verification_without_a_provider_hash_writes_nothing_locally(self):
+        t = self.remote_target()
+        self.enable([t])
+        real = backup.RcloneTarget._listing
+
+        def no_hashes(self_):
+            return [{k: v for k, v in e.items() if k != "Hashes"} for e in real(self_)]
+        with mock.patch.object(backup.RcloneTarget, "_listing", no_hashes), \
+                mock.patch.object(backup.RcloneTarget, "fetch", side_effect=AssertionError("downloaded")):
+            out = self.writer().run()[0]
+            self.assertEqual(out.state, "current")
+            tgt = backup.open_target(t, rclone_config=self.rclone_conf)
+            size = os.path.getsize(os.path.join(t["locator"]["path"], out.name))
+            self.assertFalse(tgt.verify(out.name, size, "0" * 64))
+            self.assertFalse(tgt.verify(out.name, size + 1, "0" * 64))
+
+    def test_u04_a_stalled_verification_stream_is_killed_and_unverified(self):
+        t = self.remote_target()
+        self.enable([t])
+        out = self.writer().run()[0]
+        fake = os.path.join(self.dir("bin"), "rclone")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\ncase " $* " in *" cat "*) exec sleep 30;; esac\nexec {shutil.which("rclone")} "$@"\n')
+        os.chmod(fake, 0o700)
+        real = backup.RcloneTarget._listing
+
+        def no_hashes(self_):
+            return [{k: v for k, v in e.items() if k != "Hashes"} for e in real(self_)]
+        tgt = backup.RcloneTarget(t["target_id"], t["locator"], self.rclone_conf, rclone=fake, timeout=1)
+        path = os.path.join(t["locator"]["path"], out.name)
+        with open(path, "rb") as f:
+            good = hashlib.sha256(f.read()).hexdigest()       # the right hash: only the stall fails it
+        start = time.monotonic()
+        with mock.patch.object(backup.RcloneTarget, "_listing", no_hashes):
+            self.assertFalse(tgt.verify(out.name, os.path.getsize(path), good))
+        self.assertLess(time.monotonic() - start, 10)
+
+    # F-I5U-05: a pin lost while the log part is written stops the build before step 5.
+    def test_u05_a_pin_lost_during_the_log_write_stops_before_step_5(self):
+        self.enable([self.local_target()])
+        written = []
+        real = archive._write_file
+
+        def write(path, data):
+            real(path, data)
+            written.append(os.path.basename(path))
+            if path.endswith("log.bin"):
+                self.sql("SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN upms_meta.archive_pin p"
+                         " ON ((l.classid::bigint << 32) | l.objid::bigint) = p.lock_key"
+                         " WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND p.tenant_id = %s",
+                         (self.tenant,))
+        with mock.patch.object(archive, "_write_file", write):
+            with self.assertRaises(UpmsError) as e:
+                self.writer().run()
+        self.assertEqual(e.exception.fields.get("detail"), "pin_lost")
+        self.assertIn("log.bin", written)
+        self.assertNotIn("backup_config.json", written)
+
+    def test_u05_a_pin_lost_during_key_export_stops_before_the_key_part(self):
+        self.enable([self.local_target()])
+        written = []
+        real_write, real_export = archive._write_file, self.kms.export_scope_keys
+
+        def write(path, data):
+            real_write(path, data)
+            written.append(os.path.basename(path))
+
+        def export(refs):
+            keys = real_export(refs)
+            self.sql("SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN upms_meta.archive_pin p"
+                     " ON ((l.classid::bigint << 32) | l.objid::bigint) = p.lock_key"
+                     " WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND p.tenant_id = %s", (self.tenant,))
+            return keys
+        with mock.patch.object(archive, "_write_file", write), \
+                mock.patch.object(self.kms, "export_scope_keys", export):
+            with self.assertRaises(UpmsError) as e:
+                self.writer().run()
+        self.assertEqual(e.exception.fields.get("detail"), "pin_lost")
+        self.assertNotIn(os.path.basename(archive.KEYS_PART), written)

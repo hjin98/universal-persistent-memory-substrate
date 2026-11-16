@@ -13,9 +13,14 @@ writer runs unattended without the secret that reads them.
 write, the build checks the instance's allocation and the host volume against
 the reserve (``Admission``; D4 §16). The checks observe space; they do not
 reserve it, so a concurrent writer can still consume space between a check and
-its write (reading I-31). The build checks before every step and payload that
-its deadline has not passed and that its pin's session still holds the pin; a
-single call that blocks past the deadline is not interrupted (reading I-20).
+its write (reading I-31). The build checks that its deadline has not passed and
+that its pin's session still holds the pin (``_check_deadline``) at each of these
+boundaries, and only there: before each ``pg_dump``, before each payload read,
+before the key export, before the configuration read, before the key part's
+write, before the prefix wait, before the log part's write, before step 5, before
+compression, before encryption, before the final file, and when the build ends.
+A call already running at the deadline (a dump, a read, a write, a query) is not
+interrupted; the build stops at the next boundary (reading I-20, F-I5U-05).
 
 **Build** (``build``), in §14.5's five steps:
 
@@ -373,7 +378,8 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
     configuration and manifest parts, the compressed and the encrypted stream, the final file),
     that the write fits above the reserve, and before each ``pg_dump`` that the database's
     size does; it stops with ``archive_failed{disk_reserve}`` otherwise. It stops with
-    ``archive_failed{incomplete}`` at its deadline, checked before every step and payload."""
+    ``archive_failed{incomplete}`` at its deadline or once its pin is lost, checked at the
+    boundaries the module docstring lists."""
     signing_private = kms.get_secret(SIGNING_SECRET)
     if signing_private is None:
         raise UpmsError("archive_failed", reason="incomplete", part="signing_key")
@@ -503,6 +509,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         except KeyError:
             raise UpmsError("archive_failed", reason="incomplete", part="keys") from None
         # Step 5's configuration is read at the same snapshot.
+        _check_deadline(clock, deadline, meta, pin_key)
         config = [{"revision_no": r[0], "replica_enabled": r[1], "targets": r[2],
                    "recovery_public_key": r[3], "signing_public_key": r[4]}
                   for r in snap.execute(
@@ -515,6 +522,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     keys = json.dumps({"scope_keys": scope_keys, "log_key": log_key.hex(),
                        "archive_signing_key": signing_private.hex()}, sort_keys=True).encode()
     sealed_keys = _encrypt_bytes(keys, recovery_public_key)
+    _check_deadline(clock, deadline, meta, pin_key)
     admission.require(len(sealed_keys))
     _write_file(os.path.join(parts, KEYS_PART), sealed_keys)
     del keys, scope_keys
@@ -530,6 +538,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     del log_bytes
     closure = {"closure": "undecided", "positions": undecided} if undecided else {"closure": "closed"}
     # Step 5: configuration and instance identity.
+    _check_deadline(clock, deadline, meta, pin_key)
     config_bytes = json.dumps(config, sort_keys=True).encode()
     admission.require(len(config_bytes) + 4096)
     _write_file(os.path.join(parts, "config", "backup_config.json"), config_bytes)

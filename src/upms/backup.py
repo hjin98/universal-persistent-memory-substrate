@@ -27,9 +27,11 @@ them exactly and names the prior state as its precondition (F-I5B-09). Each row
 also says whether bytes of the copy **may still exist** on the target, whatever
 its state, until a deletion has been verified (F-I5B-05).
 
-**One writer per tenant** (F-I5B-02). ``Writer.run`` holds the tenant's archive
-lock, a PostgreSQL advisory lock on its own connection, across the build,
-recovery and publication, so no two runs, recoveries or policy deletions overlap.
+**One writer per tenant** (F-I5B-02, F-I5U-02). ``Writer.run`` holds the
+tenant's archive lock across the build, recovery and publication, so no two runs,
+recoveries or policy deletions overlap: an exclusive ``flock`` on a file in the
+data directory, which lasts until the run returns or its process dies, and a
+PostgreSQL advisory lock, which alone would end with a lost session.
 The canonical commit lock is never held across a transfer. A run is a preflight
 that changes nothing, then the build, then per target recovery and publication;
 a build refused at the reserve has therefore changed no record (SC-I5S-01).
@@ -73,6 +75,7 @@ three warnings with the one-line L0 form (F-I5B-06).
 from __future__ import annotations
 
 import datetime as _dt
+import fcntl
 import hashlib
 import json
 import os
@@ -80,7 +83,7 @@ import re
 import shutil
 import stat
 import subprocess
-import tempfile
+import threading
 import zlib
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
@@ -181,13 +184,25 @@ WRAPPER_BACKENDS = frozenset({"union", "combine", "crypt", "chunker", "hasher", 
 
 
 def _join(a: str, b: str) -> str:
-    return a.rstrip("/") + "/" + b.lstrip("/") if b.strip("/") else a
+    """rclone's root join: an empty root keeps the suffix as it is, relative or not (F-I5U-01)."""
+    if not b.strip("/"):
+        return a
+    if not a:
+        return b
+    return a.rstrip("/") + "/" + b.lstrip("/")
+
+
+def _local(path: str) -> tuple | None:
+    """A local directory as rclone reaches it. A relative path depends on the working directory
+    of whichever rclone process runs, so it is unresolved, never guessed (F-I5U-01)."""
+    return ("local", None, path) if os.path.isabs(path) else None
 
 
 def _resolve(remote: str, path: str, dump: dict | None, depth: int = 0) -> tuple | None:
     """``(backend type, remote, path)`` after following ``alias`` remotes; type ``local`` names a
-    local directory. ``None`` when it cannot be read: no configuration, an unknown remote, a
-    wrapper backend, an on-the-fly or connection-string remote, or too deep a chain."""
+    local directory, always by an absolute path. ``None`` when it cannot be read: no
+    configuration, an unknown remote, a wrapper backend, an on-the-fly or connection-string
+    remote, too deep a chain, or a local directory reached by a relative path."""
     if dump is None or depth > 8 or remote not in dump:
         return None
     kind, inner = dump[remote].get("type"), dump[remote].get("remote")
@@ -197,9 +212,11 @@ def _resolve(remote: str, path: str, dump: dict | None, depth: int = 0) -> tuple
         if ":" in inner and not inner.startswith("/"):
             r, _, sub = inner.partition(":")
             return _resolve(r, _join(sub, path), dump, depth + 1) if r else None
-        return ("local", None, _join(inner, path))
+        return _local(_join(inner, path))
     if kind is None or kind in WRAPPER_BACKENDS:
         return None
+    if kind == "local":
+        return _local(path)
     return (kind, remote, path)
 
 
@@ -234,6 +251,14 @@ def physical_place(t: dict, rclone_dump: dict | None) -> tuple:
     except OSError:
         return ("dir", path)
     return ("inode", st.st_dev, st.st_ino)
+
+
+def off_machine(t: dict, rclone_dump: dict | None) -> bool:
+    """Whether a target's copies count as off this machine (core 6.29 §12.7; F-I5U-03): a remote
+    target whose bytes resolve to a provider backend. A remote that resolves to a local directory
+    (an rclone ``local`` remote, or an alias to one) is on this machine, and a remote whose chain
+    cannot be read is not verified; neither counts. The transport label alone never does."""
+    return t["class"] == "remote" and physical_place(t, rclone_dump)[0] == "remote"
 
 
 def _binding(t: dict) -> tuple:
@@ -792,10 +817,30 @@ class RcloneTarget:
         offered = entries[0].get("Hashes", {}).get("sha256")
         if offered:
             return offered == sha256
-        with tempfile.TemporaryDirectory() as d:     # no matching provider hash: download and hash
-            dest = os.path.join(d, "copy")
-            self.fetch(name, dest)
-            return _sha256(dest) == sha256
+        # No provider hash: hash the copy as it streams back. Nothing is written locally, so the
+        # check needs no space on this machine (F-I5U-04).
+        return self._stream_sha256(name, size) == sha256
+
+    def _stream_sha256(self, name: str, size: int) -> str | None:
+        try:
+            p = subprocess.Popen([self.rclone, "--config", self.config, "cat", f"{self.base}/{name}"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 env={"PATH": os.environ.get("PATH", "")})
+        except OSError as e:
+            raise _unavailable(e) from None
+        # A stalled stream is killed at the transfer timeout and leaves the copy unverified.
+        timer = threading.Timer(self.timeout, p.kill)
+        timer.start()
+        h, n = hashlib.sha256(), 0
+        try:
+            for chunk in iter(lambda: p.stdout.read(1 << 20), b""):
+                h.update(chunk)
+                n += len(chunk)
+            rc = p.wait()
+        finally:
+            timer.cancel()
+            p.stdout.close()
+        return h.hexdigest() if rc == 0 and n == size else None
 
     def move(self, src_name: str, dst_name: str) -> None:
         if dst_name in self.names():
@@ -1171,13 +1216,25 @@ class Writer:
 
     def run(self, *, targets: list[str] | None = None) -> list[Outcome]:
         """``upms backup run [--target ⟨t⟩]``: build one archive and publish it to every due target,
-        under the tenant's archive lock."""
-        with psycopg.connect(self.ops.committer.conninfo, autocommit=True) as lock:
-            lock.execute("SELECT pg_advisory_lock(%s)", (_lock_key(self.tenant_id),))
-            try:
-                return self._run(targets)
-            finally:
-                lock.execute("SELECT pg_advisory_unlock(%s)", (_lock_key(self.tenant_id),))
+        under the tenant's archive lock.
+
+        The lock that excludes another writer is an exclusive ``flock`` on a file in the data
+        directory, held by this process for the whole run: it ends only when the run returns or
+        the process dies, so a successor cannot start cleanup while this run's transfers can
+        still act (F-I5U-02). The PostgreSQL advisory lock is also taken; on its own it would
+        end with its session, which can be lost while the run goes on."""
+        path = os.path.join(self.admission.data_dir, f".upms-backup-{self.tenant_id}.lock")
+        with open(path, "a+b") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with psycopg.connect(self.ops.committer.conninfo, autocommit=True) as lock:
+                lock.execute("SELECT pg_advisory_lock(%s)", (_lock_key(self.tenant_id),))
+                try:
+                    return self._run(targets)
+                finally:
+                    try:
+                        lock.execute("SELECT pg_advisory_unlock(%s)", (_lock_key(self.tenant_id),))
+                    except psycopg.Error:
+                        pass                      # a lost session has released it already
 
     def _run(self, targets: list[str] | None) -> list[Outcome]:
         """In order: the **preflight** (nothing changes); the **build**, admitted against the
@@ -1293,14 +1350,19 @@ def _period(schedule: dict) -> _dt.timedelta:
     return _dt.timedelta(days=1)            # every schedule in this slice is daily
 
 
-def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | None = None) -> dict:
+def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | None = None, *,
+               rclone_config: str | None = None, rclone: str = "rclone") -> dict:
     """What ``upms status`` and ``upms backup status`` show (core 6.29 §12.7; D4 §14.5).
 
     Present protection comes only from **surviving** copies, those now ``current``; history
     (``last_verified_success``) is shown but never counted. An archive's loss boundary and age
-    are its cut time, not its publication time. Every archive projection carries its closure."""
+    are its cut time, not its publication time. Every archive projection carries its closure.
+    A remote target counts as off-machine only by where its bytes resolve (``off_machine``), so
+    without the rclone configuration no remote copy is verified off-machine (F-I5U-03)."""
     now = now or _now()
     cfg = current_config(conn, tenant_id)
+    dump = rclone_config_dump(rclone_config, rclone) if rclone_config and any(
+        t["class"] == "remote" for t in (cfg or {}).get("targets", [])) else None
     mode = effective_mode(cfg)
     targets_out = []
     newest: dict[str, dict | None] = {"remote": None, "declared_off_machine": None}
@@ -1335,7 +1397,7 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
             "target_id": t["target_id"], "class": t["class"], "policy": t["policy"],
             "configured": True, "effective": bool(current),     # a surviving copy, now
             "rebound": rebound,
-            "verified_off_machine": t["class"] == "remote",
+            "verified_off_machine": off_machine(t, dump),
             "declared": t["class"] == "declared_off_machine",
             "last_verified_success": None if last_success is None else
                 {**arch(last_success), "time": last_success[3].isoformat(), "state_now": last_success[2]},
@@ -1349,11 +1411,14 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
             "period_hours": int(_period(t.get("schedule", DEFAULT_SCHEDULE)).total_seconds() // 3600),
         }
         targets_out.append(entry)
-        if t["class"] in newest and current:
+        # A remote target on this machine counts in neither bucket: its copies die with the machine.
+        bucket = ("remote" if entry["verified_off_machine"] else
+                  "declared_off_machine" if t["class"] == "declared_off_machine" else None)
+        if bucket is not None and current:
             cand = {**arch(current[-1]), "target_id": t["target_id"], "_at": current[-1][7],
                     "_period": _period(t.get("schedule", DEFAULT_SCHEDULE))}
-            if newest[t["class"]] is None or cand["_at"] > newest[t["class"]]["_at"]:
-                newest[t["class"]] = cand
+            if newest[bucket] is None or cand["_at"] > newest[bucket]["_at"]:
+                newest[bucket] = cand
     off = newest["remote"]
     warnings = []
     if mode != "replica":
