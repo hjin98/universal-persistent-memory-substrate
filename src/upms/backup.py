@@ -49,18 +49,20 @@ an existing name (F-D442-04):
 
 On any failure, and in recovery after a crash, the writer deletes only names the
 copy has claimed **and** whose first bytes are this archive's header
-(``archive.ownership``); a name holding anything else is left, and one too short
-to tell is kept and reported (F-I5S-01). It verifies each deletion by listing and
+(``archive.ownership``); a claimed name holding anything else is kept, *may
+exist* and reported, never counted as gone (F-I5S-01, F-I5T-02). It verifies each deletion by listing and
 records what may remain: a remote copy whose deletion was verified becomes
 ``provider_held``; one whose deletion could not be verified stays ``failed`` with
 *may exist*, and is retried at every run.
 
-**Remote namespace.** rclone has no conditional create. The remote folder is
-required to be **exclusive to this instance** (profile 0.55 §3.5, proposed), and the
-tenant's archive lock makes this writer its only writer, so the check of the
-listing before a put or move cannot race another UPMS writer; ``--ignore-existing``
-also refuses to replace an existing name. A foreign writer in that folder is
-outside the guarantee (reading I-21).
+**Target namespace.** rclone has no conditional create, and cleanup deletes a
+name by path after reading its header. Every target folder, local or remote, is
+therefore required to be **exclusive to this instance** (profile 0.55 §3.5,
+proposed, for remote folders; the writer applies it to local ones too, F-I5T-01),
+and the tenant's archive lock makes this writer its only writer, so the check of
+the listing before a put or move cannot race another UPMS writer;
+``--ignore-existing`` also refuses to replace an existing name. A foreign writer
+in a target folder is outside the guarantee (reading I-21).
 
 **Protection statement** (``protection``): the effective mode; per target its
 class, whether it is effective, its last verified success and last attempt; the
@@ -163,33 +165,70 @@ def _check_target(t: object) -> dict:
             "keep_latest": keep, "schedule": schedule, "retention": retention, "locator": loc}
 
 
-def place_of(t: dict, rclone_types: dict | None = None) -> tuple:
+def place_of(t: dict) -> tuple:
     """The place a target names as configured, for the configuration's own alias check
     (F-I5B-01): a local path is its real path, a remote its remote name and path. The writer's
     preflight compares physical places (``physical_place``) before every run."""
     loc = t["locator"]
     if t["class"] == "remote":
-        if (rclone_types or {}).get(loc["remote"]) == "local":
-            return ("dir", os.path.realpath(loc["path"]))
         return ("remote", loc["remote"], loc["path"].strip("/"))
     return ("dir", os.path.realpath(loc["path"]))
 
 
-def physical_place(t: dict, rclone_types: dict | None) -> tuple:
-    """The place a target's bytes live, as the preflight compares them (F-I5S-03).
+# rclone backends that wrap other remotes. Their own type says nothing about where the bytes
+# live, so a target through one is unresolved and refused (F-I5T-03). ``alias`` is followed.
+WRAPPER_BACKENDS = frozenset({"union", "combine", "crypt", "chunker", "hasher", "compress", "cache"})
 
-    Anything on a local file system (a local target, or an rclone remote of type ``local``) is
-    the device and inode of its directory, so bind mounts and symbolic links compare equal;
-    a directory that does not exist now is its real path. Any other remote is its rclone backend
-    type, remote name and path; a remote whose type cannot be read is ``unresolved``."""
+
+def _join(a: str, b: str) -> str:
+    return a.rstrip("/") + "/" + b.lstrip("/") if b.strip("/") else a
+
+
+def _resolve(remote: str, path: str, dump: dict | None, depth: int = 0) -> tuple | None:
+    """``(backend type, remote, path)`` after following ``alias`` remotes; type ``local`` names a
+    local directory. ``None`` when it cannot be read: no configuration, an unknown remote, a
+    wrapper backend, an on-the-fly or connection-string remote, or too deep a chain."""
+    if dump is None or depth > 8 or remote not in dump:
+        return None
+    kind, inner = dump[remote].get("type"), dump[remote].get("remote")
+    if kind == "alias":
+        if not inner:
+            return None
+        if ":" in inner and not inner.startswith("/"):
+            r, _, sub = inner.partition(":")
+            return _resolve(r, _join(sub, path), dump, depth + 1) if r else None
+        return ("local", None, _join(inner, path))
+    if kind is None or kind in WRAPPER_BACKENDS:
+        return None
+    return (kind, remote, path)
+
+
+def storage_dir(t: dict, rclone_dump: dict | None) -> str | None:
+    """The local directory a target's bytes are written to, or ``None`` for remote storage."""
+    loc = t["locator"]
+    if t["class"] != "remote":
+        return os.path.realpath(loc["path"])
+    r = _resolve(loc["remote"], loc["path"], rclone_dump)
+    return os.path.realpath(r[2]) if r is not None and r[0] == "local" else None
+
+
+def physical_place(t: dict, rclone_dump: dict | None) -> tuple:
+    """The place a target's bytes live, as the preflight compares them (F-I5S-03, F-I5T-03).
+
+    Anything on a local file system (a local target, or an rclone remote that resolves through
+    ``alias`` remotes to type ``local``) is the device and inode of its directory, so bind
+    mounts, symbolic links and aliases compare equal; a directory that does not exist now is its
+    real path. Any other remote is its backend type, the resolved remote name and path. A remote
+    whose chain cannot be read (``_resolve``) is ``unresolved``."""
     loc = t["locator"]
     if t["class"] == "remote":
-        kind = None if rclone_types is None else rclone_types.get(loc["remote"])
-        if kind is None:
+        r = _resolve(loc["remote"], loc["path"], rclone_dump)
+        if r is None:
             return ("unresolved", loc["remote"])
+        kind = r[0]
         if kind != "local":
-            return ("remote", kind, loc["remote"], loc["path"].strip("/"))
-    path = os.path.realpath(loc["path"])
+            return ("remote", kind, r[1], r[2].strip("/"))
+    path = storage_dir(t, rclone_dump)
     try:
         st = os.stat(path)
     except OSError:
@@ -203,7 +242,8 @@ def _binding(t: dict) -> tuple:
 
 
 def rclone_config_dump(config: str | None, rclone: str = "rclone") -> dict | None:
-    """Each configured rclone remote's backend type, and nothing else of the configuration."""
+    """Each configured rclone remote's backend type and, for an ``alias``, the remote it names;
+    nothing else of the configuration (no credential) is kept."""
     if config is None or not os.path.exists(config):
         return None
     try:
@@ -212,7 +252,8 @@ def rclone_config_dump(config: str | None, rclone: str = "rclone") -> dict | Non
         data = json.loads(p.stdout) if p.returncode == 0 else {}
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
-    return {name: v.get("type") for name, v in data.items() if isinstance(v, dict)}
+    return {name: {"type": v.get("type"), "remote": v.get("remote") if v.get("type") == "alias" else None}
+            for name, v in data.items() if isinstance(v, dict)}
 
 
 def _owner(conn: psycopg.Connection, tenant_id: str) -> str | None:
@@ -581,7 +622,7 @@ class Target(Protocol):
     def move(self, src_name: str, dst_name: str) -> None: ...
     def delete(self, name: str) -> None: ...
     def fetch(self, name: str, dest: str) -> None: ...
-    def place(self) -> tuple: ...
+    def head(self, name: str, n: int) -> bytes: ...
 
 
 def _sha256(path: str) -> str:
@@ -614,6 +655,7 @@ class LocalTarget:
 
     def __init__(self, target_id: str, path: str) -> None:
         self.target_id, self.path = target_id, path
+        self.storage_dir = os.path.realpath(path)       # where publication consumes local space
         if not os.path.isdir(path):
             raise UpmsError("archive_failed", reason="target_unavailable")
 
@@ -695,6 +737,7 @@ class RcloneTarget:
         self.backend = locator["backend"]
         self.can_move = locator.get("can_move", True)
         self.config, self.rclone, self.timeout = config, rclone, timeout
+        self.storage_dir: str | None = None              # the preflight sets it for a local backend
         try:
             st = os.lstat(config)
         except OSError:
@@ -867,12 +910,17 @@ class Writer:
 
         A claim records an intention: the name was seen absent, but another writer may have
         created it before this copy's bytes reached it, and a crash can leave the claim behind.
-        So a claimed name is deleted only if its first bytes are this archive's header
-        (``archive.ownership``). A name holding anything else is left and its claim dropped; one
-        too short to tell is kept, and the copy is recorded ``failed`` with *may exist* and
-        failure ``ownership_unproven``, listed by the protection statement and never deleted
-        automatically. On a remote target, a copy that claimed a name may have left bytes with
-        the provider whatever a listing shows now, so it becomes ``provider_held`` (F-I5R-03)."""
+        So a claimed name is deleted only if its first bytes are this archive's header, which
+        names its random identity (``archive.ownership``). A claimed name that still exists and
+        holds anything else is kept: it may be another writer's file, or this copy with a damaged
+        header, so failing to recognize it is no evidence that this copy is gone (F-I5T-02). The
+        copy is then recorded ``failed`` with *may exist*, failure ``ownership_unproven`` and the
+        kept names claimed; it is listed by the protection statement and never deleted
+        automatically. Between reading a header and deleting the name, another writer could
+        replace it; the exclusive target folder (reading I-21) excludes that writer, and its
+        check detects only a visible violation (F-I5T-01). On a remote target, a copy that
+        claimed a name may have left bytes with the provider whatever a listing shows now, so it
+        becomes ``provider_held`` (F-I5R-03)."""
         claimed = list(c["claimed"])
         listed = set(target.names())
         deleted, unproven = [], []
@@ -883,7 +931,7 @@ class Writer:
             if who == "ours":
                 target.delete(n)
                 deleted.append(n)
-            elif who == "unknown":
+            else:
                 unproven.append(n)
         if set(deleted) & set(target.names()):
             raise UpmsError("archive_failed", reason="target_unavailable", detail="deletion_unverified")
@@ -957,10 +1005,16 @@ class Writer:
         first = name if direct else name + ".partial"
         present = set(target.names())
         refused = "name_exists" if first in present or name in present else None
-        if refused is None and not target.remote and self._inside_allocation(target.path):
-            # A local target inside the instance's allocation consumes it too (F-I5S-04).
+        store = getattr(target, "storage_dir", None)
+        if refused is None and store is not None:
+            # A copy written to local storage consumes the allocation when it lies inside it, and
+            # the protected host volume when it shares it (F-I5S-04, F-I5T-05). Each copy is
+            # checked against what earlier copies of this run left.
             try:
-                self.admission.require(built.size)
+                if self._inside_allocation(store):
+                    self.admission.require(built.size)
+                elif self._on_host_volume(store):
+                    self.admission.require_volume(built.size)
             except UpmsError:
                 refused = "disk_reserve"
         if refused is not None:
@@ -1012,6 +1066,12 @@ class Writer:
         data = os.path.realpath(self.admission.data_dir)
         return os.path.commonpath([os.path.realpath(path), data]) == data
 
+    def _on_host_volume(self, path: str) -> bool:
+        try:
+            return os.stat(path).st_dev == os.stat(self.admission.data_dir).st_dev
+        except OSError:
+            return True                      # cannot tell: checked as if it shared the volume
+
     def _abandon(self, c: dict, target: Target, reason: str) -> Outcome:
         try:
             self._remove_claimed(c, target, reason=reason, attempt="failed")
@@ -1040,44 +1100,48 @@ class Writer:
             self.record(**common, state="failed", prior_state="staged", backup_id=bid, may_exist=False,
                         claimed=[], failure=reason, attempt="failed")
 
-    def _places(self, rclone_dump: dict | None) -> dict[str, set[tuple]]:
-        """Every place each target identity was ever bound to, over all configuration revisions
-        (F-I5R-02, F-I5S-02). More than one is a rebinding, which the preflight refuses."""
-        out: dict[str, set[tuple]] = {}
+    def _history(self, rclone_dump: dict | None) -> tuple[dict[str, set[tuple]], dict[str, set[tuple]]]:
+        """Every binding (``_binding``) and every physical place each target identity had, over all
+        configuration revisions (F-I5R-02, F-I5S-02, F-I5T-04)."""
+        places: dict[str, set[tuple]] = {}
+        bindings: dict[str, set[tuple]] = {}
         for (targets_,) in self._conn().execute("SELECT targets FROM canonical.backup_config"
                                                 " WHERE tenant_id = %s ORDER BY revision_no",
                                                 (self.tenant_id,)).fetchall():
             for t in targets_:
-                out.setdefault(t["target_id"], set()).add(physical_place(t, rclone_dump))
-        return out
+                places.setdefault(t["target_id"], set()).add(physical_place(t, rclone_dump))
+                bindings.setdefault(t["target_id"], set()).add(_binding(t))
+        return places, bindings
 
     def _preflight(self, cfg: dict, due: list[dict]) -> list[tuple[dict, Target | None, str | None]]:
         """Before the build and any cleanup: refuse each due target that cannot be cleaned up
         safely. Nothing is deleted or recorded here. One place model covers every target
         (``physical_place``), and every target identity that is configured or has or may have
-        copies, in any configuration revision (F-I5S-02, F-I5S-03):
+        copies, in any configuration revision (F-I5S-02, F-I5S-03, F-I5T-03, F-I5T-04):
 
-        * ``target_rebound``: the identity was bound to more than one place;
-        * ``target_unavailable``: a remote whose backend type cannot be read, or that cannot be opened;
-        * ``target_alias``: another such identity shares the place; or, for a remote other than
-          ``local``, another remote identity has the same backend type, or an unresolved one, since
-          two rclone remotes of one provider account cannot be told apart (an enforced
-          restriction: one remote target per provider type while the other may hold copies);
-        * ``target_not_exclusive``: a remote folder holds a name that is not this instance's
-          archive (the exclusive folder of reading I-21)."""
+        * ``target_rebound``: the identity was bound to more than one class or locator, the
+          same rule configuration applies (``_binding``);
+        * ``target_unavailable``: a remote whose chain cannot be resolved, or that cannot be opened;
+        * ``target_alias``: another such identity shares the place; or another one is unresolved,
+          so it could be anywhere; or, for remote storage, another remote identity has the same
+          backend type, since two rclone remotes of one provider account cannot be told apart
+          (an enforced restriction: one remote target per provider type while the other may
+          hold copies);
+        * ``target_not_exclusive``: the target folder, local or remote, holds a name that is not
+          this instance's archive (the exclusive folder of reading I-21)."""
         dump = rclone_config_dump(self.rclone_config, self.rclone)
-        places = self._places(dump)
+        places, bindings = self._history(dump)
         closed = ("failed", "replaced", "removed", "expired_by_provider_policy", "attested_destroyed")
         relevant = {x["target_id"] for x in cfg["targets"]} | {
             c["target_id"] for c in self.copies() if c["state"] not in closed or c["may_exist"]}
+        own = re.compile(rf"^upms-{re.escape(self.instance)}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{8}}\.upmsarc(\.partial)?$")
         out = []
         for t in due:
             tid = t["target_id"]
-            mine = places.get(tid, set())
-            if len(mine) != 1:
+            if len(bindings.get(tid, set())) != 1 or len(places.get(tid, set())) != 1:
                 out.append((t, None, "target_rebound"))
                 continue
-            (place,) = mine
+            (place,) = places[tid]
             if place[0] == "unresolved":
                 out.append((t, None, "target_unavailable"))
                 continue
@@ -1085,18 +1149,17 @@ class Writer:
             for i in relevant - {tid}:
                 for p in places.get(i, set()):
                     alias |= p == place
-                    alias |= place[0] == "remote" and (p[0] == "unresolved" or (p[0] == "remote" and p[1] == place[1]))
+                    alias |= p[0] == "unresolved" or (place[0] == "remote" and p[0] == "remote" and p[1] == place[1])
             if alias:
                 out.append((t, None, "target_alias"))
                 continue
             try:
                 tgt = open_target(t, rclone_config=self.rclone_config, rclone=self.rclone)
-                if tgt.remote:
-                    own = re.compile(rf"^upms-{re.escape(self.instance)}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{8}}\.upmsarc(\.partial)?$")
-                    foreign = [n for n in tgt.names() if not own.fullmatch(n)]
-                    if foreign:
-                        out.append((t, None, "target_not_exclusive"))
-                        continue
+                tgt.storage_dir = storage_dir(t, dump)
+                foreign = [n for n in tgt.names() if not own.fullmatch(n)]
+                if foreign:
+                    out.append((t, None, "target_not_exclusive"))
+                    continue
                 out.append((t, tgt, None))
             except UpmsError as e:
                 if e.code != "archive_failed":
@@ -1306,6 +1369,15 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
              "last_attempt_failed": "last archive attempt failed"}
     return {"mode": mode, "configured_replica": bool(cfg and cfg["replica_enabled"]),
             "replica_synchronized": False, "targets": targets_out,
+            # Kept remnants of targets no longer configured stay in the inventory and are listed
+            # here, so leaving the configuration does not hide them (F-I5T-07).
+            "unconfigured_unproven_remnants": [
+                {"target_id": r[0], "name": n} for r in conn.execute(
+                    "SELECT target, claimed_names FROM canonical.backup_inventory WHERE tenant_id = %s"
+                    " AND kind = 'archive' AND state = 'failed' AND failure = 'ownership_unproven'"
+                    " AND NOT (target = ANY(%s)) ORDER BY target, name",
+                    (tenant_id, [t["target_id"] for t in (cfg or {}).get("targets", [])])).fetchall()
+                for n in r[1]],
             "newest_verified_off_machine": public(off),
             "newest_declared_off_machine": public(newest["declared_off_machine"]),
             "warnings": warnings,

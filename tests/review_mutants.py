@@ -378,7 +378,7 @@ MUTANTS += [
 # Second review of increment 5 (SC-I5R-01, F-I5R-01 to F-I5R-10): each s5_ mutant undoes one repair.
 MUTANTS += [
     ("s5_sc_shared_folder_accepted", "SC-I5R-01", "upms/backup.py",
-     [("                    if foreign:\n", "                    if False:\n")],
+     [("                if foreign:\n", "                if False:\n")],
      ["test_sc_a_shared_remote_folder_is_refused"]),
     ("s5_01_claim_kept_after_collision", "F-I5R-01", "upms/backup.py",
      [("                    self._transition(c, \"verified\", may_exist=True, claimed=[first])  # the final is not ours\n", "")],
@@ -497,8 +497,9 @@ MUTANTS += [
      [("            raise UpmsError(\"plan_invalid\", reason=\"target_rebound\")", "            pass")],
      ["test_02_configuration_refuses_rebinding_a_target"]),
     ("t5_02_rebound_target_runs", "F-I5S-02", "upms/backup.py",
-     [("            if len(mine) != 1:\n                out.append((t, None, \"target_rebound\"))\n"
-       "                continue\n            (place,) = mine\n",
+     [("            if len(bindings.get(tid, set())) != 1 or len(places.get(tid, set())) != 1:\n"
+       "                out.append((t, None, \"target_rebound\"))\n"
+       "                continue\n            (place,) = places[tid]\n",
        "            place = physical_place(t, dump)\n")],
      ["test_02_a_rebinding_written_past_validation_is_refused"]),
     ("t5_02_rebound_still_effective", "F-I5S-02", "upms/backup.py",
@@ -508,16 +509,52 @@ MUTANTS += [
      [("    return (\"inode\", st.st_dev, st.st_ino)", "    return (\"dir\", path)")],
      ["test_03_a_historical_bind_mount_alias_is_refused"]),
     ("t5_03_provider_type_ignored", "F-I5S-03", "upms/backup.py",
-     [("                    alias |= place[0] == \"remote\" and (p[0] == \"unresolved\" or (p[0] == \"remote\" and p[1] == place[1]))\n", "")],
+     [("                    alias |= p[0] == \"unresolved\" or (place[0] == \"remote\" and p[0] == \"remote\" and p[1] == place[1])\n",
+       "                    alias |= p[0] == \"unresolved\"\n")],
      ["test_03_two_remotes_of_one_provider_type_are_refused"]),
     ("t5_04_local_publish_unadmitted", "F-I5S-04", "upms/backup.py",
-     [("        if refused is None and not target.remote and self._inside_allocation(target.path):",
-       "        if False:")],
+     [("        if refused is None and store is not None:", "        if False:")],
      ["test_04_local_publication_inside_the_allocation_is_admitted"]),
     ("t5_05_pin_session_unchecked", "F-I5S-05", "upms/archive.py",
      [("        if not held:\n            raise UpmsError(\"archive_failed\", reason=\"incomplete\", detail=\"pin_lost\")",
        "        if False:\n            raise UpmsError(\"archive_failed\", reason=\"incomplete\", detail=\"pin_lost\")")],
      ["test_05_a_build_stops_when_its_pin_session_is_lost"]),
+]
+
+# Fourth review of increment 5 (F-I5T-01 to F-I5T-06): each u5_ mutant undoes one repair.
+MUTANTS += [
+    ("u5_01_local_folder_not_exclusive", "F-I5T-01", "upms/backup.py",
+     [("                foreign = [n for n in tgt.names() if not own.fullmatch(n)]\n",
+       "                foreign = [n for n in tgt.names() if tgt.remote and not own.fullmatch(n)]\n")],
+     ["test_t01_a_local_folder_holding_a_foreign_name_is_refused"]),
+    ("u5_02_unrecognized_counts_as_absent", "F-I5T-02", "upms/backup.py",
+     [("            else:\n                unproven.append(n)\n",
+       "            elif who == \"unknown\":\n                unproven.append(n)\n")],
+     ["test_t02_a_copy_with_a_damaged_header_is_kept_and_reported"]),
+    ("u5_03_unresolved_holder_ignored_for_local", "F-I5T-03", "upms/backup.py",
+     [("                    alias |= p[0] == \"unresolved\" or (place[0] == \"remote\" and p[0] == \"remote\" and p[1] == place[1])\n",
+       "                    alias |= place[0] == \"remote\" and (p[0] == \"unresolved\" or (p[0] == \"remote\" and p[1] == place[1]))\n")],
+     ["test_t03_an_unresolved_historical_remote_refuses_a_local_target"]),
+    ("u5_03_alias_not_followed", "F-I5T-03", "upms/backup.py",
+     [("    if kind == \"alias\":\n", "    if False:\n")],
+     ["test_t03_an_alias_remote_and_a_local_target_on_one_directory_are_refused"]),
+    ("u5_03_wrapper_accepted", "F-I5T-03", "upms/backup.py",
+     [("    if kind is None or kind in WRAPPER_BACKENDS:\n", "    if kind is None:\n")],
+     ["test_t03_a_wrapper_remote_is_refused"]),
+    ("u5_04_rebinding_by_place_only", "F-I5T-04", "upms/backup.py",
+     [("            if len(bindings.get(tid, set())) != 1 or len(places.get(tid, set())) != 1:\n",
+       "            if len(places.get(tid, set())) != 1:\n")],
+     ["test_t04_a_class_change_past_validation_is_refused"]),
+    ("u5_05_host_volume_unadmitted", "F-I5T-05", "upms/backup.py",
+     [("                elif self._on_host_volume(store):\n", "                elif False:\n")],
+     ["test_t05_a_local_target_on_the_host_volume_is_admitted"]),
+    ("u5_05_rclone_local_unadmitted", "F-I5T-05", "upms/backup.py",
+     [("                tgt.storage_dir = storage_dir(t, dump)\n", "")],
+     ["test_t05_an_rclone_local_target_inside_the_allocation_is_admitted"]),
+    ("u5_06_no_check_before_keys", "F-I5T-06", "upms/archive.py",
+     [("        # after the deadline or once the pin is lost (F-I5T-06).\n        _check_deadline(clock, deadline, meta, pin_key)\n",
+       "        # after the deadline or once the pin is lost (F-I5T-06).\n")],
+     ["test_t06_a_pin_lost_during_the_last_payload_stops_before_key_export"]),
 ]
 
 def main(out: str) -> int:

@@ -206,8 +206,9 @@ def pinned(conn: psycopg.Connection, tenant_id: str) -> bool:
 
     Purge and key destruction call this before removing a payload object or a key
     version, and defer while it holds. A pin holds exactly while its build's session
-    holds the pin's advisory lock, so it can neither lapse under a running build nor
-    outlive a crashed one (F-I5R-07)."""
+    holds the pin's advisory lock, so it cannot outlive a crashed build. If that session
+    is lost, the pin lapses while the build may still be running; the build sees this at
+    its next check and stops with ``pin_lost`` (F-I5R-07, F-I5S-05)."""
     return conn.execute(
         "SELECT EXISTS (SELECT 1 FROM upms_meta.archive_pin p JOIN pg_locks l"
         " ON l.locktype = 'advisory' AND l.granted AND l.objsubid = 1"
@@ -289,12 +290,23 @@ class Admission:
         if self.headroom() < need:
             raise UpmsError("archive_failed", reason="disk_reserve")
 
+    def volume_headroom(self) -> int:
+        """Bytes that may still be written on the host volume before its free space falls to the reserve."""
+        st = os.statvfs(self.data_dir)
+        return st.f_bavail * st.f_frsize - reserve_for(self.allocation_bytes)
+
+    def require_volume(self, need: int) -> None:
+        """For a write outside the allocation on the protected host volume (F-I5T-05)."""
+        if self.volume_headroom() < need:
+            raise UpmsError("archive_failed", reason="disk_reserve")
+
 
 def staging_estimate(conn: psycopg.Connection, tenant_id: str, log_bytes: int) -> int:
     """An estimate of what one build stages at once: the database size, the payloads, the log
     copy, the key and configuration parts, and room for the compressed and the encrypted stream.
-    It is not a proven bound (a data-only dump's text form can exceed its tables' size on disk);
-    the checks before each write are what stop a build at the reserve (reading I-31)."""
+    It is not a proven bound (a data-only dump's text form can exceed its tables' size on disk).
+    The checks before each write observe free space; they stop a build that would start a write
+    at the reserve, but reserve nothing against a concurrent writer (reading I-31)."""
     db, payloads = conn.execute(
         "SELECT pg_database_size(current_database()),"
         " coalesce((SELECT sum(payload_bytes) + 64 * count(*) FROM canonical.event"
@@ -456,7 +468,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         db_size = meta.execute("SELECT pg_database_size(current_database())").fetchone()[0]
         for out, selector in (("canonical.dump", ["-n", "canonical"]), ("tenant.dump", ["-t", "upms_meta.tenant"])):
             _check_deadline(clock, deadline, meta, pin_key)
-            admission.require(int(db_size))       # a data-only dump is no larger than the database
+            admission.require(int(db_size))       # an estimate of the dump, not a bound (I-31)
             _pg_dump(pg_bin, conninfo, snapshot, os.path.join(parts, "db", out), selector,
                      timeout=deadline - clock())
             admission.require(0)
@@ -479,7 +491,9 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
             _write_file(os.path.join(parts, "payloads", unit), data)
             units.append(unit)
             payload_bytes += len(data)
-        # Step 3: keys. Every scope key a scope or a live key version names.
+        # Step 3: keys. Every scope key a scope or a live key version names. No step starts
+        # after the deadline or once the pin is lost (F-I5T-06).
+        _check_deadline(clock, deadline, meta, pin_key)
         scope_refs = sorted({r[0] for r in snap.execute(
             "SELECT scope_key_ref FROM canonical.scope WHERE tenant_id = %s UNION"
             " SELECT scope_key_ref FROM canonical.key_inventory WHERE tenant_id = %s"
@@ -505,6 +519,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     _write_file(os.path.join(parts, KEYS_PART), sealed_keys)
     del keys, scope_keys
     # Step 4: the decision-closed log prefix, within the build's deadline.
+    _check_deadline(clock, deadline, meta, pin_key)
     p, undecided = decision_closed_prefix(log, deadline_s=max(0.0, min(prefix_deadline_s, deadline - clock())),
                                           poll_s=poll_s, clock=clock)
     entries = log.entries()[:p]

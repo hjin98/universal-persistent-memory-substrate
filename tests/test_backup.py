@@ -101,7 +101,10 @@ class BackupCase(TenantCase):
     def writer(self, **kw) -> backup.Writer:
         args = dict(ops=self.ops, store=self.store, kms=self.kms, log_key=LOG_KEY, instance=self.instance,
                     data_dir=self.tmp, staging_root=self.staging, pg_bin=PG_BIN,
-                    recovery_principal=self.recovery)
+                    recovery_principal=self.recovery,
+                    # A class that configures remotes keeps its rclone configuration for every run:
+                    # without it, its remotes are unresolved and refuse every target (F-I5T-03).
+                    rclone_config=getattr(self, "rclone_conf", None))
         args.update(kw)
         return backup.Writer(**args)
 
@@ -1324,20 +1327,26 @@ class SecondRepairs(BackupCase):
         self.assertEqual(os.listdir(t["locator"]["path"]), ["holiday-photos.zip"])
 
 
-@unittest.skipUnless(PG_BIN and shutil.which("rclone"), "needs the PostgreSQL binaries and rclone")
-class ThirdRepairs(BackupCase):
-    """The repairs of Astra's review of the second repairs (SC-I5S-01, F-I5S-01 to F-I5S-05)."""
+class _RepairHelpers:
+    """Fixtures for the third and fourth repair tests: an rclone configuration with a local
+    remote, alias remotes, a wrapper remote and two WebDAV remotes that are never contacted."""
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         d = tempfile.mkdtemp(prefix="upmsrclone")
         cls.shared = tempfile.mkdtemp(prefix="upmsshared", dir=cls.tmp)
+        cls.aliasdir = tempfile.mkdtemp(prefix="upmsalias", dir=cls.tmp)
+        cls.wrapdir = tempfile.mkdtemp(prefix="upmswrap", dir=cls.tmp)
         cls.rclone_conf = os.path.join(d, "rclone.conf")
         fd = os.open(cls.rclone_conf, os.O_WRONLY | os.O_CREAT, 0o600)
         os.write(fd, ("[fremote]\ntype = local\n"
                       f"[ra]\ntype = alias\nremote = {cls.shared}\n"
-                      f"[rb]\ntype = alias\nremote = {cls.shared}\n").encode())
+                      f"[rb]\ntype = alias\nremote = {cls.shared}\n"
+                      f"[rl]\ntype = alias\nremote = {cls.aliasdir}\n"
+                      f"[rk]\ntype = chunker\nremote = {cls.wrapdir}\n"
+                      "[wa]\ntype = webdav\nurl = http://127.0.0.1:9/a\n"
+                      "[wb]\ntype = webdav\nurl = http://127.0.0.1:9/b\n").encode())
         os.close(fd)
 
     def remote_target(self, remote="fremote", path=None) -> dict:
@@ -1372,6 +1381,11 @@ class ThirdRepairs(BackupCase):
         self.writer().record(archive_id=copy["archive_id"], target_id=holder["target_id"], name=copy["name"],
                              cut=copy["cut"], cut_at=copy["cut_at"], closure=copy["closure"], state="staged",
                              prior_state=None, may_exist=True, claimed=[copy["name"]])
+
+
+@unittest.skipUnless(PG_BIN and shutil.which("rclone"), "needs the PostgreSQL binaries and rclone")
+class ThirdRepairs(_RepairHelpers, BackupCase):
+    """The repairs of Astra's review of the second repairs (SC-I5S-01, F-I5S-01 to F-I5S-05)."""
 
     # SC-I5S-01: a build refused at the reserve during staging has changed nothing either.
     def test_sc_a_reserve_refusal_during_the_build_changes_no_record(self):
@@ -1491,7 +1505,7 @@ class ThirdRepairs(BackupCase):
         self.assertIn(first.name, os.listdir(a["locator"]["path"]))
 
     def test_03_two_remotes_of_one_provider_type_are_refused(self):
-        a, b = self.remote_target("ra", ""), self.remote_target("rb", "")
+        a, b = self.remote_target("wa", "x"), self.remote_target("wb", "x")     # never contacted
         self.enable([a])
         self.enable([a, b])
         out = {o.target_id: o for o in self.writer().run()}
@@ -1534,3 +1548,159 @@ class ThirdRepairs(BackupCase):
         self.assertEqual((e.exception.fields.get("reason"), e.exception.fields.get("detail")),
                          ("incomplete", "pin_lost"))
         self.assertFalse(archive.pinned(self.committer._connection(), self.tenant))
+
+
+@unittest.skipUnless(PG_BIN and shutil.which("rclone"), "needs the PostgreSQL binaries and rclone")
+class FourthRepairs(_RepairHelpers, BackupCase):
+    """The repairs of Astra's review of the third repairs (F-I5T-01 to F-I5T-07)."""
+
+    def first_copy(self, t: dict) -> tuple[backup.Outcome, dict]:
+        out = self.writer().run()[0]
+        self.assertEqual(out.state, "current")
+        return out, next(c for c in self.writer().copies(t["target_id"]) if c["name"] == out.name)
+
+    def plain(self, path: str) -> dict:
+        return {"target_id": new_id(), "class": "local", "policy": "single", "locator": {"path": path}}
+
+    # F-I5T-01: a local target folder is UPMS's alone, as a remote one is.
+    def test_t01_a_local_folder_holding_a_foreign_name_is_refused(self):
+        t = self.local_target()
+        self.enable([t])
+        first, _ = self.first_copy(t)
+        path = t["locator"]["path"]
+        with open(os.path.join(path, "notes.txt"), "wb") as f:
+            f.write(b"someone else's")
+        out = self.writer().run()[0]
+        self.assertEqual((out.state, out.failure), ("failed", "target_not_exclusive"))
+        self.assertEqual(sorted(os.listdir(path)), sorted([first.name, "notes.txt"]))
+
+    # F-I5T-02: a claimed name not recognized as ours is kept, never counted as gone.
+    def test_t02_a_copy_with_a_damaged_header_is_kept_and_reported(self):
+        t = self.local_target()
+        self.enable([t])
+        aid, at, name = self.fixed_name()
+        part = os.path.join(t["locator"]["path"], name + ".partial")
+
+        def hook(point):
+            if point == "archive.after_partial":
+                with open(part, "r+b") as f:
+                    f.write(b"X")                              # one byte of the magic
+        out = self.run_named(aid, at, hook=hook)[0]
+        self.assertEqual((out.state, out.failure), ("failed", "verification_failed"))
+        self.assertTrue(os.path.exists(part))
+        c = next(c for c in self.writer().copies(t["target_id"]) if c["archive_id"] == aid)
+        self.assertEqual((c["state"], c["may_exist"], c["claimed"], c["failure"]),
+                         ("failed", True, [name + ".partial"], "ownership_unproven"))
+        self.writer().run()
+        self.assertTrue(os.path.exists(part))                  # never deleted automatically
+        p = backup.protection(self.committer._connection(), self.tenant)
+        self.assertEqual(p["targets"][0]["unproven_remnants"], [name + ".partial"])
+        # F-I5T-07: leaving the configuration does not hide the remnant.
+        self.enable([self.local_target()])
+        p = backup.protection(self.committer._connection(), self.tenant)
+        self.assertIn({"target_id": t["target_id"], "name": name + ".partial"},
+                      p["unconfigured_unproven_remnants"])
+
+    # F-I5T-03: an unresolved holder could be anywhere, a local target's directory too.
+    def test_t03_an_unresolved_historical_remote_refuses_a_local_target(self):
+        t = self.local_target()
+        self.enable([t])
+        first, c = self.first_copy(t)
+        gone = self.remote_target("gone", t["locator"]["path"])  # its rclone remote was since removed
+        self.enable([t, gone])
+        self.stale_row(gone, c)
+        self.enable([t])
+        try:
+            out = self.writer().run()[0]
+            self.assertEqual((out.state, out.failure), ("failed", "target_alias"))
+            self.assertIn(first.name, os.listdir(t["locator"]["path"]))
+        finally:                                               # later tests share the tenant
+            for x in self.writer().copies(gone["target_id"]):
+                self.writer()._transition(x, "failed", may_exist=False, claimed=[])
+
+    def test_t03_an_alias_remote_and_a_local_target_on_one_directory_are_refused(self):
+        r = self.remote_target("rl", "")                       # rl is an alias of aliasdir
+        self.enable([r])
+        first, c = self.first_copy(r)
+        local = self.plain(self.aliasdir)
+        self.stale_row(local, c)                               # a stale row claims r's archive
+        self.enable([local])
+        out = self.writer().run()[0]
+        self.assertEqual((out.state, out.failure), ("failed", "target_alias"))
+        self.assertIn(first.name, os.listdir(self.aliasdir))
+
+    def test_t03_a_wrapper_remote_is_refused(self):
+        local = self.plain(self.wrapdir)
+        self.enable([local])
+        first, _ = self.first_copy(local)
+        w = self.remote_target("rk", "")                       # rk is a chunker over wrapdir
+        dump = backup.rclone_config_dump(self.rclone_conf)
+        self.assertEqual(backup.physical_place(w, dump)[0], "unresolved")
+        self.enable([w])
+        out = self.writer().run()[0]
+        self.assertEqual((out.state, out.failure), ("failed", "target_unavailable"))
+        self.assertIn(first.name, os.listdir(self.wrapdir))
+
+    # F-I5T-04: the preflight's rebinding rule is configuration's.
+    def test_t04_a_class_change_past_validation_is_refused(self):
+        t = self.local_target()
+        self.enable([t])
+        self.first_copy(t)
+        self.write_config([dict(t, **{"class": "declared_off_machine"})])
+        out = self.writer().run()[0]
+        self.assertEqual((out.state, out.failure), ("failed", "target_rebound"))
+
+    # F-I5T-05: every copy written to local storage is admitted.
+    def _late_refusal(self, attr: str, t: dict) -> backup.Outcome:
+        self.enable([t])
+        late = {"v": False}
+        real, real_recover = getattr(archive.Admission, attr), backup.Writer.recover
+
+        def recover(self_, *a, **kw):
+            late["v"] = True                                   # the build is done; space vanishes
+            return real_recover(self_, *a, **kw)
+        with mock.patch.object(archive.Admission, attr, lambda s_: -1 if late["v"] else real(s_)), \
+                mock.patch.object(backup.Writer, "recover", recover):
+            return self.writer().run()[0]
+
+    def test_t05_a_local_target_on_the_host_volume_is_admitted(self):
+        outside = tempfile.mkdtemp(prefix="upmsvol")           # outside the allocation, same volume
+        self.assertEqual(os.stat(outside).st_dev, os.stat(self.tmp).st_dev)
+        out = self._late_refusal("volume_headroom", self.plain(outside))
+        self.assertEqual((out.state, out.failure), ("failed", "disk_reserve"))
+        self.assertEqual(os.listdir(outside), [])
+
+    def test_t05_an_rclone_local_target_inside_the_allocation_is_admitted(self):
+        path = self.dir("rclonelocal")
+        out = self._late_refusal("headroom", self.remote_target("fremote", path))
+        self.assertEqual((out.state, out.failure), ("failed", "disk_reserve"))
+        self.assertEqual(os.listdir(path), [])
+
+    # F-I5T-06: no step starts once the pin is lost, key export included.
+    def test_t06_a_pin_lost_during_the_last_payload_stops_before_key_export(self):
+        t = self.local_target()
+        self.enable([t])
+        n = len(self.sql("SELECT e.payload_ref FROM canonical.event e WHERE e.tenant_id = %s AND NOT EXISTS"
+                         " (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
+                         "  AND t.logical_or_revision_id = e.revision_id)", (self.tenant,)))
+        self.assertGreater(n, 0)
+        calls = {"n": 0}
+        real_get = self.store.get
+
+        def get(unit, digest):
+            data = real_get(unit, digest)
+            calls["n"] += 1
+            if calls["n"] == n:                                # during the last payload read
+                self.sql("SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN upms_meta.archive_pin p"
+                         " ON ((l.classid::bigint << 32) | l.objid::bigint) = p.lock_key"
+                         " WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND p.tenant_id = %s",
+                         (self.tenant,))
+            return data
+        exported = mock.Mock(side_effect=self.kms.export_scope_keys)
+        with mock.patch.object(self.store, "get", get), \
+                mock.patch.object(self.kms, "export_scope_keys", exported):
+            with self.assertRaises(UpmsError) as e:
+                self.writer().run()
+        self.assertEqual((e.exception.fields.get("reason"), e.exception.fields.get("detail")),
+                         ("incomplete", "pin_lost"))
+        exported.assert_not_called()
