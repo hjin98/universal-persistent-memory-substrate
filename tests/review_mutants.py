@@ -391,8 +391,8 @@ MUTANTS += [
        "        refused = None\n")],
      ["test_r01_a_name_taken_before_the_run_is_not_claimed"]),
     ("s5_02_due_targets_only", "F-I5R-02", "upms/backup.py",
-     [("        relevant = {x[\"target_id\"] for x in cfg[\"targets\"]} | {\n",
-       "        relevant = {x[\"target_id\"] for x in cfg[\"targets\"]} or {\n")],
+     [("        relevant = {x[\"target_id\"] for x in cfg[\"targets\"]} | {c[\"target_id\"] for c in live}\n",
+       "        relevant = {x[\"target_id\"] for x in cfg[\"targets\"]}\n")],
      ["test_r02_a_stale_alias_row_never_deletes_another_targets_copy",
       "test_r02_a_historical_target_still_holds_its_place"]),
     ("s5_02_rclone_local_not_resolved", "F-I5R-02", "upms/backup.py",
@@ -585,12 +585,32 @@ MUTANTS += [
      [("    # Step 5: configuration and instance identity.\n    _check_deadline(clock, deadline, meta, pin_key)\n",
        "    # Step 5: configuration and instance identity.\n")],
      ["test_u05_a_pin_lost_during_the_log_write_stops_before_step_5"]),
+    # The test loses the pin during the key export, so it shows only that the key part is then
+    # never written; it does not observe the configuration read, nor isolate either check
+    # (F-I5V-04). The mutant removes both checks and claims no more than that.
     ("v5_05_no_checks_after_key_export", "F-I5U-05", "upms/archive.py",
      [("        # Step 5's configuration is read at the same snapshot.\n        _check_deadline(clock, deadline, meta, pin_key)\n",
        "        # Step 5's configuration is read at the same snapshot.\n"),
       ("    sealed_keys = _encrypt_bytes(keys, recovery_public_key)\n    _check_deadline(clock, deadline, meta, pin_key)\n",
        "    sealed_keys = _encrypt_bytes(keys, recovery_public_key)\n")],
      ["test_u05_a_pin_lost_during_key_export_stops_before_the_key_part"]),
+    # Sixth review (F-I5V-01, F-I5V-02).
+    ("v6_01_dotted_chain_resolved", "F-I5V-01", "upms/backup.py",
+     [("    if dump is None or depth > 8 or remote not in dump or _dotted(path):\n",
+       "    if dump is None or depth > 8 or remote not in dump:\n")],
+     ["test_v01_a_dotted_alias_root_is_unresolved_and_refused"]),
+    ("v6_01_dotted_plain_alias_resolved", "F-I5V-01", "upms/backup.py",
+     [("        return None if _dotted(joined) else _local(joined)\n", "        return _local(joined)\n")],
+     ["test_v01_a_dotted_alias_root_is_unresolved_and_refused"]),
+    ("v6_02_place_not_recorded", "F-I5V-02", "upms/backup.py",
+     [("        away = [r for r in current if t[\"class\"] == \"remote\" and r[11]]\n",
+       "        away = [r for r in current if t[\"class\"] == \"remote\"]\n")],
+     ["test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration"]),
+    ("v6_02_no_rebind_check", "F-I5V-02", "upms/backup.py",
+     [("            if any(c[\"target_id\"] == tid and c[\"off_machine\"] != away for c in live):\n",
+       "            if False:\n")],
+     ["test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration",
+      "test_v02_a_copy_recorded_off_machine_keeps_its_place"]),
 ]
 
 def main(out: str) -> int:

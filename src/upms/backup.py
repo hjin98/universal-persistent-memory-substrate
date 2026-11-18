@@ -198,12 +198,20 @@ def _local(path: str) -> tuple | None:
     return ("local", None, path) if os.path.isabs(path) else None
 
 
+def _dotted(path: str) -> bool:
+    """Whether a path has a ``.`` or ``..`` part. rclone cleans such a path lexically before the
+    file system sees it, while the real path follows symbolic links first, so the two can name
+    different directories; such a path is not resolved at all (F-I5V-01)."""
+    return any(p in (".", "..") for p in path.split("/"))
+
+
 def _resolve(remote: str, path: str, dump: dict | None, depth: int = 0) -> tuple | None:
     """``(backend type, remote, path)`` after following ``alias`` remotes; type ``local`` names a
     local directory, always by an absolute path. ``None`` when it cannot be read: no
     configuration, an unknown remote, a wrapper backend, an on-the-fly or connection-string
-    remote, too deep a chain, or a local directory reached by a relative path."""
-    if dump is None or depth > 8 or remote not in dump:
+    remote, too deep a chain, a path with a ``.`` or ``..`` part anywhere in the chain, or a
+    local directory reached by a relative path."""
+    if dump is None or depth > 8 or remote not in dump or _dotted(path):
         return None
     kind, inner = dump[remote].get("type"), dump[remote].get("remote")
     if kind == "alias":
@@ -212,7 +220,8 @@ def _resolve(remote: str, path: str, dump: dict | None, depth: int = 0) -> tuple
         if ":" in inner and not inner.startswith("/"):
             r, _, sub = inner.partition(":")
             return _resolve(r, _join(sub, path), dump, depth + 1) if r else None
-        return _local(_join(inner, path))
+        joined = _join(inner, path)
+        return None if _dotted(joined) else _local(joined)
     if kind is None or kind in WRAPPER_BACKENDS:
         return None
     if kind == "local":
@@ -429,7 +438,7 @@ def check_closure(c: object) -> dict:
     raise UpmsError("plan_invalid", reason="closure")
 
 
-IMMUTABLE = ("archive_id", "target_id", "name", "cut", "cut_at", "closure")
+IMMUTABLE = ("archive_id", "target_id", "name", "cut", "cut_at", "closure", "off_machine")
 
 
 class ArchiveCopy:
@@ -437,7 +446,9 @@ class ArchiveCopy:
 
     Arguments: ``archive_id``, ``target_id``, ``name``, ``cut``, ``cut_at``, ``closure``,
     ``state``, ``prior_state``, ``may_exist``, ``claimed`` (the names on the target this copy
-    has claimed: each is ``name`` or ``name.partial``), ``backup_id`` (absent for a new copy)
+    has claimed: each is ``name`` or ``name.partial``), ``off_machine`` (whether the bytes are
+    written to a provider backend, resolved when the copy is staged: immutable, F-I5V-02),
+    ``backup_id`` (absent for a new copy)
     and optionally ``failure``, ``exit_basis`` (reason classes) and ``attempt``
     (``succeeded`` or ``failed``, set once when the publication attempt concludes). Only the
     ``recovery`` service principal writes it. A transition must repeat the copy's immutable
@@ -451,7 +462,7 @@ class ArchiveCopy:
 
     def validate(self, args: dict) -> dict:
         need = {"archive_id", "target_id", "name", "cut", "cut_at", "closure", "state", "prior_state",
-                "may_exist", "claimed"}
+                "may_exist", "claimed", "off_machine"}
         if not need <= set(args) <= need | {"backup_id", "failure", "exit_basis", "attempt"}:
             raise UpmsError("plan_invalid", reason="archive_copy_arguments")
         if args["state"] not in TRANSITIONS.get(args["prior_state"], set()) \
@@ -460,7 +471,7 @@ class ArchiveCopy:
                 or not is_id(args["target_id"]) or not isinstance(args["cut"], int) \
                 or isinstance(args["cut"], bool) or args["cut"] < 0 \
                 or not isinstance(args["name"], str) or not archive.NAME.fullmatch(args["name"]) \
-                or not isinstance(args["may_exist"], bool):
+                or not isinstance(args["may_exist"], bool) or not isinstance(args["off_machine"], bool):
             raise UpmsError("plan_invalid", reason="archive_copy_arguments")
         try:
             _dt.datetime.fromisoformat(args["cut_at"])
@@ -492,13 +503,13 @@ class ArchiveCopy:
     def _row(self, conn, backup_id: str | None) -> dict | None:
         if backup_id is None:
             return None
-        r = conn.execute("SELECT state, archive_id, target, name, lower(covered_positions), cut_at, closure"
-                         " FROM canonical.backup_inventory WHERE backup_id = %s AND tenant_id = %s",
+        r = conn.execute("SELECT state, archive_id, target, name, lower(covered_positions), cut_at, closure,"
+                         " off_machine FROM canonical.backup_inventory WHERE backup_id = %s AND tenant_id = %s",
                          (backup_id, self.tenant_id)).fetchone()
         if r is None:
             return {"state": "absent"}
         return {"state": r[0], "archive_id": r[1], "target_id": r[2], "name": r[3], "cut": r[4],
-                "cut_at": r[5].isoformat(), "closure": r[6]}
+                "cut_at": r[5].isoformat(), "closure": r[6], "off_machine": r[7]}
 
     def _check(self, conn, s: dict, prior: str | None) -> None:
         row = self._row(conn, s["backup_id"] if prior is not None else None)
@@ -537,13 +548,13 @@ class ArchiveCopy:
                 "INSERT INTO canonical.backup_inventory (backup_id, tenant_id, commit_position, committed_at,"
                 " kind, covered_positions, location, rotation_due, archive_id, target, name, state, closure,"
                 " exit_basis, state_at, current_at, cut_at, may_exist, claimed_names, attempt, attempt_at,"
-                " failure)"
+                " failure, off_machine)"
                 " VALUES (%s, %s, %s, %s, 'archive', int8range(%s, %s, '[]'), %s, NULL, %s, %s, %s, %s, %s,"
-                " %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                " %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (s["backup_id"], txn.tenant_id, txn.position, txn.committed_at, s["cut"], s["cut"],
                  s["target_id"], s["archive_id"], s["target_id"], s["name"], s["state"], Jsonb(s["closure"]),
                  s.get("exit_basis"), at, current_at, s["cut_at"], s["may_exist"], Jsonb(s["claimed"]),
-                 s.get("attempt"), at if s.get("attempt") else None, s.get("failure")))
+                 s.get("attempt"), at if s.get("attempt") else None, s.get("failure"), s["off_machine"]))
         else:
             # An attempt's outcome, once set, is kept through the copy's later lifecycle (F-I5R-04).
             txn.conn.execute(
@@ -908,12 +919,12 @@ class Writer:
         return self.ops.committer._connection()
 
     def record(self, *, archive_id: str, target_id: str, name: str, cut: int, cut_at: str, closure: dict,
-               state: str, prior_state: str | None, may_exist: bool, claimed: list[str],
+               state: str, prior_state: str | None, may_exist: bool, claimed: list[str], off_machine: bool,
                backup_id: str | None = None, failure: str | None = None, exit_basis: str | None = None,
                attempt: str | None = None) -> str:
         args = {"archive_id": archive_id, "target_id": target_id, "name": name, "cut": cut,
                 "cut_at": cut_at, "closure": closure, "state": state, "prior_state": prior_state,
-                "may_exist": may_exist, "claimed": claimed}
+                "may_exist": may_exist, "claimed": claimed, "off_machine": off_machine}
         for k, v in (("backup_id", backup_id), ("failure", failure), ("exit_basis", exit_basis),
                      ("attempt", attempt)):
             if v is not None:
@@ -925,7 +936,7 @@ class Writer:
 
     def copies(self, target_id: str | None = None) -> list[dict]:
         q = ("SELECT backup_id, archive_id, target, name, lower(covered_positions), cut_at, closure, state,"
-             " current_at, state_at, may_exist, claimed_names, failure, attempt"
+             " current_at, state_at, may_exist, claimed_names, failure, attempt, off_machine"
              " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive'")
         params: list = [self.tenant_id]
         if target_id is not None:
@@ -935,14 +946,14 @@ class Writer:
         return [{"backup_id": r[0], "archive_id": r[1], "target_id": r[2], "name": r[3], "cut": r[4],
                  "cut_at": r[5].isoformat(), "closure": r[6], "state": r[7], "current_at": r[8],
                  "state_at": r[9], "may_exist": r[10], "claimed": list(r[11]), "failure": r[12],
-                 "attempt": r[13]} for r in rows]
+                 "attempt": r[13], "off_machine": r[14]} for r in rows]
 
     def _transition(self, c: dict, state: str, *, may_exist: bool, claimed: list[str] | None = None,
                     **kw) -> None:
         self.record(archive_id=c["archive_id"], target_id=c["target_id"], name=c["name"], cut=c["cut"],
                     cut_at=c["cut_at"], closure=c["closure"], state=state, prior_state=c["state"],
                     may_exist=may_exist, claimed=c["claimed"] if claimed is None else claimed,
-                    backup_id=c["backup_id"], **kw)
+                    off_machine=c["off_machine"], backup_id=c["backup_id"], **kw)
         c["state"] = state
         if claimed is not None:
             c["claimed"] = claimed
@@ -1044,8 +1055,10 @@ class Writer:
         anything is written under it; a name seen taken is ``name_exists`` and is never claimed
         or deleted (F-I5R-01, F-I5R-03)."""
         tid, name = cfg_target["target_id"], built.name
+        # Where the bytes go is resolved once, by the preflight, and recorded with the copy.
         common = {"archive_id": built.archive_id, "target_id": tid, "name": name, "cut": built.cut,
-                  "cut_at": built.cut_at.isoformat(), "closure": built.closure}
+                  "cut_at": built.cut_at.isoformat(), "closure": built.closure,
+                  "off_machine": bool(getattr(target, "off_machine", False))}
         direct = not target.can_move
         first = name if direct else name + ".partial"
         present = set(target.names())
@@ -1140,7 +1153,7 @@ class Writer:
         cut_at = cut_at or _now().isoformat()
         for t in targets_:
             common = dict(archive_id=archive_id, target_id=t["target_id"], name=name, cut=cut, cut_at=cut_at,
-                          closure=closure or {"closure": "unknown"})
+                          closure=closure or {"closure": "unknown"}, off_machine=False)
             bid = self.record(**common, state="staged", prior_state=None, may_exist=False, claimed=[])
             self.record(**common, state="failed", prior_state="staged", backup_id=bid, may_exist=False,
                         claimed=[], failure=reason, attempt="failed")
@@ -1165,7 +1178,9 @@ class Writer:
         copies, in any configuration revision (F-I5S-02, F-I5S-03, F-I5T-03, F-I5T-04):
 
         * ``target_rebound``: the identity was bound to more than one class or locator, the
-          same rule configuration applies (``_binding``);
+          same rule configuration applies (``_binding``); or it now resolves on or off this
+          machine where a copy that may still exist was recorded the other way, so the rclone
+          name has changed meaning under it (F-I5V-02);
         * ``target_unavailable``: a remote whose chain cannot be resolved, or that cannot be opened;
         * ``target_alias``: another such identity shares the place; or another one is unresolved,
           so it could be anywhere; or, for remote storage, another remote identity has the same
@@ -1177,8 +1192,8 @@ class Writer:
         dump = rclone_config_dump(self.rclone_config, self.rclone)
         places, bindings = self._history(dump)
         closed = ("failed", "replaced", "removed", "expired_by_provider_policy", "attested_destroyed")
-        relevant = {x["target_id"] for x in cfg["targets"]} | {
-            c["target_id"] for c in self.copies() if c["state"] not in closed or c["may_exist"]}
+        live = [c for c in self.copies() if c["state"] not in closed or c["may_exist"]]
+        relevant = {x["target_id"] for x in cfg["targets"]} | {c["target_id"] for c in live}
         own = re.compile(rf"^upms-{re.escape(self.instance)}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{8}}\.upmsarc(\.partial)?$")
         out = []
         for t in due:
@@ -1189,6 +1204,10 @@ class Writer:
             (place,) = places[tid]
             if place[0] == "unresolved":
                 out.append((t, None, "target_unavailable"))
+                continue
+            away = off_machine(t, dump)
+            if any(c["target_id"] == tid and c["off_machine"] != away for c in live):
+                out.append((t, None, "target_rebound"))
                 continue
             alias = False
             for i in relevant - {tid}:
@@ -1201,6 +1220,7 @@ class Writer:
             try:
                 tgt = open_target(t, rclone_config=self.rclone_config, rclone=self.rclone)
                 tgt.storage_dir = storage_dir(t, dump)
+                tgt.off_machine = away
                 foreign = [n for n in tgt.names() if not own.fullmatch(n)]
                 if foreign:
                     out.append((t, None, "target_not_exclusive"))
@@ -1220,9 +1240,11 @@ class Writer:
 
         The lock that excludes another writer is an exclusive ``flock`` on a file in the data
         directory, held by this process for the whole run: it ends only when the run returns or
-        the process dies, so a successor cannot start cleanup while this run's transfers can
-        still act (F-I5U-02). The PostgreSQL advisory lock is also taken; on its own it would
-        end with its session, which can be lost while the run goes on."""
+        the process dies, so while this process lives a successor cannot start cleanup
+        (F-I5U-02). It does not outlive the process: an rclone child of a killed writer can still
+        complete a transfer after a successor has recovered the copy (F-I5V-03; process kills
+        are not claimed). The PostgreSQL advisory lock is also taken; on its own it would end
+        with its session, which can be lost while the run goes on."""
         path = os.path.join(self.admission.data_dir, f".upms-backup-{self.tenant_id}.lock")
         with open(path, "a+b") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -1350,19 +1372,17 @@ def _period(schedule: dict) -> _dt.timedelta:
     return _dt.timedelta(days=1)            # every schedule in this slice is daily
 
 
-def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | None = None, *,
-               rclone_config: str | None = None, rclone: str = "rclone") -> dict:
+def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | None = None) -> dict:
     """What ``upms status`` and ``upms backup status`` show (core 6.29 §12.7; D4 §14.5).
 
     Present protection comes only from **surviving** copies, those now ``current``; history
     (``last_verified_success``) is shown but never counted. An archive's loss boundary and age
     are its cut time, not its publication time. Every archive projection carries its closure.
-    A remote target counts as off-machine only by where its bytes resolve (``off_machine``), so
-    without the rclone configuration no remote copy is verified off-machine (F-I5U-03)."""
+    A copy counts as verified off-machine only if it was recorded so when it was staged: its
+    target then resolved to a provider backend (``off_machine``, F-I5U-03). What a remote name
+    means now never moves an existing copy (F-I5V-02)."""
     now = now or _now()
     cfg = current_config(conn, tenant_id)
-    dump = rclone_config_dump(rclone_config, rclone) if rclone_config and any(
-        t["class"] == "remote" for t in (cfg or {}).get("targets", [])) else None
     mode = effective_mode(cfg)
     targets_out = []
     newest: dict[str, dict | None] = {"remote": None, "declared_off_machine": None}
@@ -1377,7 +1397,7 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
     for t in (cfg or {}).get("targets", []):
         rows = conn.execute(
             "SELECT name, lower(covered_positions), state, current_at, state_at, closure, failure, cut_at,"
-            " attempt, attempt_at, claimed_names"
+            " attempt, attempt_at, claimed_names, off_machine"
             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive' AND target = %s",
             (tenant_id, t["target_id"])).fetchall()
 
@@ -1393,11 +1413,12 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
         any_failed_last |= last_outcome == "failed"
         rebound = len(bindings.get(t["target_id"], set())) > 1
         current = [] if rebound else sorted((r for r in rows if r[2] == "current"), key=lambda r: r[7])
+        away = [r for r in current if t["class"] == "remote" and r[11]]
         entry = {
             "target_id": t["target_id"], "class": t["class"], "policy": t["policy"],
             "configured": True, "effective": bool(current),     # a surviving copy, now
             "rebound": rebound,
-            "verified_off_machine": off_machine(t, dump),
+            "verified_off_machine": bool(away),     # a surviving copy recorded off-machine
             "declared": t["class"] == "declared_off_machine",
             "last_verified_success": None if last_success is None else
                 {**arch(last_success), "time": last_success[3].isoformat(), "state_now": last_success[2]},
@@ -1411,11 +1432,11 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
             "period_hours": int(_period(t.get("schedule", DEFAULT_SCHEDULE)).total_seconds() // 3600),
         }
         targets_out.append(entry)
-        # A remote target on this machine counts in neither bucket: its copies die with the machine.
-        bucket = ("remote" if entry["verified_off_machine"] else
-                  "declared_off_machine" if t["class"] == "declared_off_machine" else None)
-        if bucket is not None and current:
-            cand = {**arch(current[-1]), "target_id": t["target_id"], "_at": current[-1][7],
+        # A copy on this machine counts in neither bucket: it dies with the machine.
+        bucket, held = (("remote", away) if away else
+                        ("declared_off_machine", current) if t["class"] == "declared_off_machine" else (None, []))
+        if bucket is not None and held:
+            cand = {**arch(held[-1]), "target_id": t["target_id"], "_at": held[-1][7],
                     "_period": _period(t.get("schedule", DEFAULT_SCHEDULE))}
             if newest[bucket] is None or cand["_at"] > newest[bucket]["_at"]:
                 newest[bucket] = cand

@@ -572,17 +572,17 @@ class Protection(BackupCase):
         self.assertTrue(entry["configured"])
         self.assertFalse(entry["effective"])
 
-    @off_machine_stand_in()
     def test_old_off_machine_copy_warns(self):
         t = {"target_id": new_id(), "class": "remote", "policy": "single",
              "locator": {"remote": "x", "path": "p", "backend": "drive"}}
         self.enable([t])
-        # Record a verified success directly through the inventory operation, as a stand-in.
+        # Record a verified success off the machine directly through the inventory operation, as a
+        # stand-in for a provider.
         w = self.writer()
         name = archive.archive_name(self.instance, dt.datetime.now(dt.timezone.utc), archive.new_archive_id())
         common = dict(archive_id=name.split("-")[-1][:8] * 4, target_id=t["target_id"], name=name, cut=1,
                       cut_at=dt.datetime.now(dt.timezone.utc).isoformat(), closure={"closure": "closed"},
-                      may_exist=True, claimed=[])
+                      may_exist=True, claimed=[], off_machine=True)
         bid = w.record(**common, state="staged", prior_state=None)
         w.record(**common, state="verified", prior_state="staged", backup_id=bid)
         w.record(**common, state="current", prior_state="verified", backup_id=bid)
@@ -944,7 +944,8 @@ class Repairs(BackupCase):
         w = self.writer()
         name = archive.archive_name(self.instance, dt.datetime.now(dt.timezone.utc), archive.new_archive_id())
         common = dict(archive_id="ab" * 16, target_id=t["target_id"], name=name, cut=1,
-                      cut_at=dt.datetime.now(dt.timezone.utc).isoformat(), may_exist=True, claimed=[])
+                      cut_at=dt.datetime.now(dt.timezone.utc).isoformat(), may_exist=True, claimed=[],
+                      off_machine=False)
         for bad in ({"closure": "undecided", "positions": [17], "note": "x"},
                     {"closure": "undecided", "positions": ["17"]}, {"closure": "undecided", "positions": []},
                     {"closure": "closed", "positions": [1]}):
@@ -1082,7 +1083,7 @@ class SecondRepairs(BackupCase):
         # T2 holds a stale `verified` row claiming A's names, as an older defect could leave.
         w.record(archive_id=c["archive_id"], target_id=b["target_id"], name=c["name"], cut=c["cut"],
                  cut_at=c["cut_at"], closure=c["closure"], state="staged", prior_state=None,
-                 may_exist=True, claimed=[c["name"]])
+                 may_exist=True, claimed=[c["name"]], off_machine=c["off_machine"])
         rev = self.sql("SELECT max(revision_no) FROM canonical.backup_config WHERE tenant_id = %s",
                        (self.tenant,))[0][0]
         self.sql("INSERT INTO canonical.backup_config (tenant_id, revision_no, commit_position, committed_at,"
@@ -1254,7 +1255,7 @@ class SecondRepairs(BackupCase):
         c = next(c for c in w.copies(a["target_id"]) if c["name"] == first.name)
         w.record(archive_id=c["archive_id"], target_id=b["target_id"], name=c["name"], cut=c["cut"],
                  cut_at=c["cut_at"], closure=c["closure"], state="staged", prior_state=None,
-                 may_exist=True, claimed=[c["name"]])
+                 may_exist=True, claimed=[c["name"]], off_machine=c["off_machine"])
         rev = self.sql("SELECT max(revision_no) FROM canonical.backup_config WHERE tenant_id = %s",
                        (self.tenant,))[0][0]
         # A is no longer configured; only its copies' records keep the place.
@@ -1338,9 +1339,10 @@ class SecondRepairs(BackupCase):
 
 
 class _RepairHelpers:
-    """Fixtures for the third to fifth repair tests: an rclone configuration with a local
-    remote, alias remotes (``via`` over the bare local remote, ``via2`` over ``via``), a wrapper
-    remote, and WebDAV and Drive remotes that are never contacted."""
+    """Fixtures for the third to sixth repair tests: an rclone configuration with a local
+    remote, alias remotes (``via`` over the bare local remote, ``via2`` over ``via``, and two
+    whose roots end in ``/link/..``), a wrapper remote, and WebDAV and Drive remotes that are
+    never contacted."""
 
     @classmethod
     def setUpClass(cls):
@@ -1349,6 +1351,14 @@ class _RepairHelpers:
         cls.shared = tempfile.mkdtemp(prefix="upmsshared", dir=cls.tmp)
         cls.aliasdir = tempfile.mkdtemp(prefix="upmsalias", dir=cls.tmp)
         cls.wrapdir = tempfile.mkdtemp(prefix="upmswrap", dir=cls.tmp)
+        # F-I5V-01: <dotbase>/link points at <dotother>/child, so <dotbase>/link/../backups is
+        # <dotbase>/backups to rclone (a lexical join) and <dotother>/backups to the file system.
+        cls.dotbase = tempfile.mkdtemp(prefix="upmsdotbase", dir=cls.tmp)
+        cls.dotother = tempfile.mkdtemp(prefix="upmsdotother", dir=cls.tmp)
+        os.makedirs(os.path.join(cls.dotother, "child"))
+        os.symlink(os.path.join(cls.dotother, "child"), os.path.join(cls.dotbase, "link"))
+        for b in (cls.dotbase, cls.dotother):
+            os.makedirs(os.path.join(b, "backups"))
         cls.rclone_conf = os.path.join(d, "rclone.conf")
         fd = os.open(cls.rclone_conf, os.O_WRONLY | os.O_CREAT, 0o600)
         os.write(fd, ("[fremote]\ntype = local\n"
@@ -1360,7 +1370,9 @@ class _RepairHelpers:
                       "[wb]\ntype = webdav\nurl = http://127.0.0.1:9/b\n"
                       "[via]\ntype = alias\nremote = fremote:\n"
                       "[via2]\ntype = alias\nremote = via:sub\n"
-                      "[gd]\ntype = drive\n").encode())
+                      "[gd]\ntype = drive\n"
+                      f"[dotted]\ntype = alias\nremote = fremote:{cls.dotbase}/link/..\n"
+                      f"[dottedplain]\ntype = alias\nremote = {cls.dotbase}/link/..\n").encode())
         os.close(fd)
 
     def remote_target(self, remote="fremote", path=None) -> dict:
@@ -1397,7 +1409,8 @@ class _RepairHelpers:
     def stale_row(self, holder: dict, copy: dict) -> None:
         self.writer().record(archive_id=copy["archive_id"], target_id=holder["target_id"], name=copy["name"],
                              cut=copy["cut"], cut_at=copy["cut_at"], closure=copy["closure"], state="staged",
-                             prior_state=None, may_exist=True, claimed=[copy["name"]])
+                             prior_state=None, may_exist=True, claimed=[copy["name"]],
+                             off_machine=copy["off_machine"])
 
 
 @unittest.skipUnless(PG_BIN and shutil.which("rclone"), "needs the PostgreSQL binaries and rclone")
@@ -1801,12 +1814,11 @@ class FifthRepairs(_RepairHelpers, BackupCase):
         self.assertFalse(backup.off_machine(self.remote_target("gd", "upms"), None))   # unresolved
         self.enable([self.remote_target()])
         self.assertEqual(self.writer().run()[0].state, "current")
-        for conf in (self.rclone_conf, None):
-            p = backup.protection(self.committer._connection(), self.tenant, rclone_config=conf)
-            self.assertFalse(p["targets"][0]["verified_off_machine"])
-            self.assertIsNone(p["newest_verified_off_machine"])
-            self.assertIn("no_verified_off_machine_copy", p["warnings"])
-            self.assertEqual(p["would_lose"], {"row": "none", "text": "everything"})
+        p = backup.protection(self.committer._connection(), self.tenant)
+        self.assertFalse(p["targets"][0]["verified_off_machine"])
+        self.assertIsNone(p["newest_verified_off_machine"])
+        self.assertIn("no_verified_off_machine_copy", p["warnings"])
+        self.assertEqual(p["would_lose"], {"row": "none", "text": "everything"})
 
     # F-I5U-04: with no provider hash, the copy is hashed as it streams back, not downloaded.
     def test_u04_verification_without_a_provider_hash_writes_nothing_locally(self):
@@ -1888,3 +1900,80 @@ class FifthRepairs(_RepairHelpers, BackupCase):
                 self.writer().run()
         self.assertEqual(e.exception.fields.get("detail"), "pin_lost")
         self.assertNotIn(os.path.basename(archive.KEYS_PART), written)
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class SixthRepairs(_RepairHelpers, BackupCase):
+    """The repairs of Astra's review of the fifth repairs (F-I5V-01 and F-I5V-02)."""
+
+    # F-I5V-01: a path with a ``.`` or ``..`` part anywhere in an alias chain is unresolved, since
+    # rclone cleans it lexically while the real path follows the symbolic link first.
+    def test_v01_a_dotted_alias_root_is_unresolved_and_refused(self):
+        dump = backup.rclone_config_dump(self.rclone_conf)
+        for remote in ("dotted", "dottedplain"):
+            t = self.remote_target(remote, "backups")
+            self.assertEqual(backup.physical_place(t, dump), ("unresolved", remote))
+            self.assertIsNone(backup.storage_dir(t, dump))
+        d = self.dir("dot-direct")
+        self.assertEqual(backup.physical_place(self.remote_target("fremote", d + "/./x"), dump),
+                         ("unresolved", "fremote"))
+        self.enable([self.remote_target("dotted", "backups")])
+        out = self.writer().run()[0]
+        self.assertEqual((out.state, out.failure), ("failed", "target_unavailable"))
+        for b in (self.dotbase, self.dotother):
+            self.assertEqual(os.listdir(os.path.join(b, "backups")), [])
+
+    def changed_conf(self, remote: str, meaning: str) -> str:
+        """A copy of the rclone configuration in which ``remote`` means something else."""
+        lines, out, skip = open(self.rclone_conf).read().splitlines(), [], False
+        for line in lines:
+            if line.startswith("["):
+                skip = line == f"[{remote}]"
+            if not skip:
+                out.append(line)
+        path = os.path.join(self.dir("conf"), "rclone.conf")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.write(fd, ("\n".join(out) + f"\n[{remote}]\n{meaning}\n").encode())
+        os.close(fd)
+        return path
+
+    # F-I5V-02: a copy's place on or off this machine is recorded when it is staged; a later
+    # change of what the remote name means neither promotes it nor lets the target be reused.
+    def test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration(self):
+        t = self.remote_target("via", self.dir("v02"))
+        self.enable([t])
+        first = self.writer().run()[0]
+        self.assertEqual(first.state, "current")
+        w = self.writer()
+        (c,) = w.copies(t["target_id"])
+        self.assertFalse(c["off_machine"])
+        conf = self.changed_conf("via", "type = alias\nremote = gd:backups")
+        self.assertTrue(backup.off_machine(t, backup.rclone_config_dump(conf)))
+        p = backup.protection(self.committer._connection(), self.tenant)
+        self.assertFalse(p["targets"][0]["verified_off_machine"])
+        self.assertIsNone(p["newest_verified_off_machine"])
+        self.assertEqual(p["would_lose"], {"row": "none", "text": "everything"})
+        out = self.writer(rclone_config=conf).run()[0]
+        self.assertEqual((out.state, out.failure), ("failed", "target_rebound"))
+        self.assertEqual(dict(self.state_of(t["target_id"]))[first.name], "current")
+        # The recorded place is an immutable field of the copy.
+        with self.assertRaises(UpmsError):
+            w.record(archive_id=c["archive_id"], target_id=c["target_id"], name=c["name"], cut=c["cut"],
+                     cut_at=c["cut_at"], closure=c["closure"], state="replaced", prior_state="current",
+                     backup_id=c["backup_id"], may_exist=False, claimed=[], off_machine=True,
+                     exit_basis="replaced")
+
+    def test_v02_a_copy_recorded_off_machine_keeps_its_place(self):
+        t = self.remote_target()
+        self.enable([t])
+        with off_machine_stand_in():
+            first = self.writer().run()[0]
+        (c,) = self.writer().copies(t["target_id"])
+        self.assertTrue(c["off_machine"])
+        # Without the stand-in the same name resolves on this machine: the copy keeps the place
+        # it was written to, and the target is not reused under the new meaning.
+        p = backup.protection(self.committer._connection(), self.tenant)
+        self.assertEqual(p["newest_verified_off_machine"]["name"], first.name)
+        out = self.writer().run()[0]
+        self.assertEqual((out.state, out.failure), ("failed", "target_rebound"))
+

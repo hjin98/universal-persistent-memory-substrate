@@ -60,11 +60,15 @@ ALTER TABLE canonical.backup_inventory
   -- The outcome of the publication attempt, kept apart from the copy's later lifecycle (F-I5R-04).
   ADD COLUMN attempt     text CHECK (attempt IN ('succeeded', 'failed')),
   ADD COLUMN attempt_at  timestamptz,
-  ADD COLUMN failure     text;
+  ADD COLUMN failure     text,
+  -- Whether this copy's bytes were written to a provider backend, resolved when the copy was
+  -- staged and kept for good: a later change of what a remote name means never moves it (F-I5V-02).
+  ADD COLUMN off_machine boolean;
 ALTER TABLE canonical.backup_inventory ADD CONSTRAINT backup_inventory_archive_fields CHECK (
   (kind = 'archive') = (archive_id IS NOT NULL AND target IS NOT NULL AND name IS NOT NULL
                         AND state IS NOT NULL AND closure IS NOT NULL AND state_at IS NOT NULL
-                        AND cut_at IS NOT NULL AND may_exist IS NOT NULL AND claimed_names IS NOT NULL));
+                        AND cut_at IS NOT NULL AND may_exist IS NOT NULL AND claimed_names IS NOT NULL
+                        AND off_machine IS NOT NULL));
 CREATE UNIQUE INDEX backup_inventory_one_copy
   ON canonical.backup_inventory (tenant_id, target, name) WHERE kind = 'archive';
 
