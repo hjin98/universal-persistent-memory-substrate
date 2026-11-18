@@ -391,5 +391,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_5_Fifth_Repairs.md` | Review request (OpenAI Astra) | The repairs of F-I5U-01 to F-I5U-05 |
 | `UPMS_Slice_1a_Core_Increment_5_Fifth_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for the fifth repairs: no new SERIOUS CHALLENGE; F-I5V-01 and 02 blocking (alias roots with parent components resolved through symlinks, a copy promoted off-machine by a changed configuration), F-I5V-03 (parent death is not transfer death) and 04 (combined key-export mutant) nonblocking |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_5_Sixth_Repairs.md` | Review request (OpenAI Astra) | The repairs of F-I5V-01 to F-I5V-04 |
+| `UPMS_Slice_1a_Core_Increment_5_Sixth_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for the sixth repairs: no new SERIOUS CHALLENGE; F-I5W-01 (a configuration changed during the build records a local archive as verified off-machine) and F-I5W-02 (an interrupted empty failed attempt permanently refuses an unchanged provider target) blocking; F-I5V-01, 03 and 04 closed, F-I5V-02 original counterexample closed |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
