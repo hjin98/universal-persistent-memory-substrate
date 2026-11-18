@@ -633,8 +633,8 @@ MUTANTS += [
 # Seventh review of increment 5 (F-I5X-01 to F-I5X-04): each x8_ mutant undoes one repair.
 MUTANTS += [
     ("x8_01_rejected_falls_back", "F-I5X-01", "upms/backup.py",
-     [("            return None, None                   # not this user's private regular file\n",
-       "            return config, None\n")],
+     [("    if chunks is None:\n        return None, None\n",
+       "    if chunks is None:\n        return config, None\n")],
      ["test_x01_a_configuration_rejected_at_the_copy_stays_rejected"]),
     ("x8_01_missing_falls_back", "F-I5X-01", "upms/backup.py",
      [("        return None, None                       # missing or unreadable: no configuration\n",

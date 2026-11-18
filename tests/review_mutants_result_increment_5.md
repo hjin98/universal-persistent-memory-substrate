@@ -1,10 +1,10 @@
 # Review-repair mutant run
 
-- Time: 2026-11-18T14:41:00+00:00
+- Time: 2026-11-18T21:14:52+00:00
 - Runner: `tests/review_mutants.py` (definitions there)
-- Source code (`src/**/*.py`, `*.sql`) SHA-256: `460f028d5434f77a34839d82854625453bf325bbd78a5142d9d1ec46fdec06c9`
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `46abe1a38e53e7db560f7540968b13877ee841357a420304eb2d537174e6d09b`
 - Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport TCP 127.0.0.1
-- Control run: passed, 267 tests
+- Control run: passed, 269 tests
 
 | Mutant | Finding | File | Edits digest | Intended test | Failing tests | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -85,15 +85,16 @@
 | `v6_01_dotted_plain_alias_resolved` | F-I5V-01 | `upms/backup.py` | `6920e4bef5cc` | `test_v01_a_dotted_alias_root_is_unresolved_and_refused` | test_v01_a_dotted_alias_root_is_unresolved_and_refused (tests.test_backup.SixthRepairs) | **killed** |
 | `v6_02_place_not_recorded` | F-I5V-02 | `upms/backup.py` | `a63deb4c7c82` | `test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration` | test_u03_a_local_backed_remote_is_not_off_machine (tests.test_backup.FifthRepairs); test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration (tests.test_backup.SixthRepairs) | **killed** |
 | `v6_02_no_rebind_check` | F-I5V-02 | `upms/backup.py` | `8767bb951282` | `test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration`, `test_v02_a_copy_recorded_off_machine_keeps_its_place` | test_v02_a_copy_recorded_off_machine_keeps_its_place (tests.test_backup.SixthRepairs); test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration (tests.test_backup.SixthRepairs) | **killed** |
-| `w7_01_configuration_not_copied` | F-I5W-01 | `upms/backup.py` | `5ba570c7a189` | `test_w01_a_configuration_changed_during_the_build_does_not_move_the_destination` | test_w01_a_configuration_changed_during_the_build_does_not_move_the_destination (tests.test_backup.SeventhRepairs); test_x01_a_configuration_rejected_at_the_copy_stays_rejected (tests.test_backup.EighthRepairs) | **killed** |
+| `w7_01_configuration_not_copied` | F-I5W-01 | `upms/backup.py` | `5ba570c7a189` | `test_w01_a_configuration_changed_during_the_build_does_not_move_the_destination` | test_w01_a_configuration_changed_during_the_build_does_not_move_the_destination (tests.test_backup.SeventhRepairs); test_x01_a_configuration_rejected_at_the_copy_stays_rejected (tests.test_backup.EighthRepairs); test_y02_a_failed_removal_leaves_the_copy_and_the_next_run_retries (tests.test_backup.NinthRepairs) | **killed** |
 | `w7_02_empty_attempt_is_evidence` | F-I5W-02 | `upms/backup.py` | `d9a634b66590` | `test_w02_an_interrupted_empty_attempt_does_not_block_an_unchanged_target` | test_w02_an_interrupted_empty_attempt_does_not_block_an_unchanged_target (tests.test_backup.SeventhRepairs) | **killed** |
 | `w7_02_empty_attempt_cleaned_on_target` | F-I5W-02 | `upms/backup.py` | `92c44d7def1c` | `test_w02_an_interrupted_empty_attempt_does_not_block_an_unchanged_target` | test_w02_an_interrupted_empty_attempt_does_not_block_an_unchanged_target (tests.test_backup.SeventhRepairs) | **killed** |
-| `x8_01_rejected_falls_back` | F-I5X-01 | `upms/backup.py` | `08a58c03b104` | `test_x01_a_configuration_rejected_at_the_copy_stays_rejected` | test_w01_a_configuration_that_fails_its_check_is_not_copied (tests.test_backup.SeventhRepairs); test_x01_a_configuration_rejected_at_the_copy_stays_rejected (tests.test_backup.EighthRepairs); test_x04_a_fifo_configuration_does_not_hold_the_run (tests.test_backup.EighthRepairs) | **killed** |
+| `x8_01_rejected_falls_back` | F-I5X-01 | `upms/backup.py` | `525aa00295df` | `test_x01_a_configuration_rejected_at_the_copy_stays_rejected` | test_w01_a_configuration_that_fails_its_check_is_not_copied (tests.test_backup.SeventhRepairs); test_x01_a_configuration_rejected_at_the_copy_stays_rejected (tests.test_backup.EighthRepairs); test_x04_a_fifo_configuration_does_not_hold_the_run (tests.test_backup.EighthRepairs); test_y01_a_failed_close_of_the_original_gives_no_configuration (tests.test_backup.NinthRepairs) | **killed** |
 | `x8_01_missing_falls_back` | F-I5X-01 | `upms/backup.py` | `a00d5cd2f78a` | `test_x01_a_configuration_rejected_at_the_copy_stays_rejected` | test_x01_a_configuration_rejected_at_the_copy_stays_rejected (tests.test_backup.EighthRepairs) | **killed** |
 | `x8_02_short_write_unchecked` | F-I5X-02 | `upms/backup.py` | `1b74574291d4` | `test_x02_a_short_write_is_resumed_and_a_failed_write_gives_no_copy` | test_x02_a_short_write_is_resumed_and_a_failed_write_gives_no_copy (tests.test_backup.EighthRepairs) | **killed** |
 | `x8_03_no_cleanup_before_handover` | F-I5X-03 | `upms/backup.py` | `331b750ac81d` | `test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps` | test_x02_a_short_write_is_resumed_and_a_failed_write_gives_no_copy (tests.test_backup.EighthRepairs); test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps (tests.test_backup.EighthRepairs) | **killed** |
-| `x8_03_no_sweep` | F-I5X-03 | `upms/backup.py` | `ade81b8ff760` | `test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps` | test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps (tests.test_backup.EighthRepairs) | **killed** |
+| `x8_03_no_sweep` | F-I5X-03 | `upms/backup.py` | `ade81b8ff760` | `test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps` | test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps (tests.test_backup.EighthRepairs); test_y02_a_failed_removal_leaves_the_copy_and_the_next_run_retries (tests.test_backup.NinthRepairs) | **killed** |
 | `x8_04_open_waits` | F-I5X-04 | `upms/backup.py` | `55187eb977e0` | `test_x04_a_fifo_configuration_does_not_hold_the_run` | test_x04_a_fifo_configuration_does_not_hold_the_run (tests.test_backup.EighthRepairs) | **killed** |
+| `y9_01_close_escapes` | F-I5Y-01 | `upms/backup.py` | `3d66152428b1` | `test_y01_a_failed_close_of_the_original_gives_no_configuration` | test_y01_a_failed_close_of_the_original_gives_no_configuration (tests.test_backup.NinthRepairs) | **killed** |
 
 Equivalent mutants (cannot be killed):
 
