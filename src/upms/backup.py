@@ -83,6 +83,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import zlib
 from dataclasses import dataclass, field
@@ -288,6 +289,53 @@ def rclone_config_dump(config: str | None, rclone: str = "rclone") -> dict | Non
         return None
     return {name: {"type": v.get("type"), "remote": v.get("remote") if v.get("type") == "alias" else None}
             for name, v in data.items() if isinstance(v, dict)}
+
+
+def _snapshot_config(config: str | None) -> tuple[str | None, str | None]:
+    """One run's copy of the rclone configuration: ``(path, directory to remove)``.
+
+    Every target operation of a run, from the preflight's resolution to the last verification,
+    reads this copy, so a change to the owner's configuration during the run cannot move the
+    destination away from the place the preflight resolved and recorded (F-I5W-01). The copy is
+    read from the descriptor whose file type, owner and mode were checked (a regular file of
+    this user, mode 0600 or stricter), written mode 0600 into a new mode-0700 directory beside
+    the configuration (``upms-backup``'s private directory, never the data directory, an
+    archive or a log), and removed when the run ends. A configuration that is missing or fails
+    the check is passed on unchanged, so every remote target is refused as before
+    (``rclone_config``, ``rclone_config_mode``); it is read only to place earlier copies.
+
+    Credentials an rclone process refreshes during the run are written to the copy and dropped
+    with it, so the owner's file keeps the refresh token it had. That assumes the provider does
+    not replace the refresh token when it is used; this is not probed, and a provider that did
+    would need the refreshed token written back (a claim limit of reading I-38). A killed run
+    leaves the copy behind in that private directory."""
+    if config is None:
+        return None, None
+    try:
+        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return config, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return config, None
+        data = b""
+        while chunk := os.read(fd, 1 << 16):
+            data += chunk
+    finally:
+        os.close(fd)
+    try:
+        d = tempfile.mkdtemp(prefix=".upms-run-", dir=os.path.dirname(os.path.abspath(config)))
+    except OSError:
+        return None, None                       # no copy: every remote target is unresolved
+    path = os.path.join(d, "rclone.conf")
+    out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(out, data)
+        os.fsync(out)
+    finally:
+        os.close(out)
+    return path, d
 
 
 def _owner(conn: psycopg.Connection, tenant_id: str) -> str | None:
@@ -1012,6 +1060,11 @@ class Writer:
         for c in self.copies(tid):
             if c["failure"] == "ownership_unproven":
                 continue                    # never deleted automatically; the status lists it
+            if c["state"] in STAGING_STATES and not c["may_exist"] and not c["claimed"]:
+                # An attempt interrupted between its two records wrote nothing (F-I5W-02).
+                self._transition(c, "failed", may_exist=False, failure=c["failure"] or "interrupted",
+                                 attempt="failed" if c["attempt"] is None else None)
+                continue
             if c["state"] in STAGING_STATES or (c["state"] == "failed" and c["may_exist"]):
                 reason = c["failure"] or "interrupted"
                 try:
@@ -1171,7 +1224,8 @@ class Writer:
                 bindings.setdefault(t["target_id"], set()).add(_binding(t))
         return places, bindings
 
-    def _preflight(self, cfg: dict, due: list[dict]) -> list[tuple[dict, Target | None, str | None]]:
+    def _preflight(self, cfg: dict, due: list[dict],
+                   config: str | None) -> list[tuple[dict, Target | None, str | None]]:
         """Before the build and any cleanup: refuse each due target that cannot be cleaned up
         safely. Nothing is deleted or recorded here. One place model covers every target
         (``physical_place``), and every target identity that is configured or has or may have
@@ -1189,11 +1243,12 @@ class Writer:
           hold copies);
         * ``target_not_exclusive``: the target folder, local or remote, holds a name that is not
           this instance's archive (the exclusive folder of reading I-21)."""
-        dump = rclone_config_dump(self.rclone_config, self.rclone)
+        dump = rclone_config_dump(config, self.rclone)
         places, bindings = self._history(dump)
-        closed = ("failed", "replaced", "removed", "expired_by_provider_policy", "attested_destroyed")
-        live = [c for c in self.copies() if c["state"] not in closed or c["may_exist"]]
-        relevant = {x["target_id"] for x in cfg["targets"]} | {c["target_id"] for c in live}
+        # The copies that may hold bytes somewhere. An attempt recorded without *may exist* wrote
+        # nothing, so its recorded place is no evidence of where the target was (F-I5W-02).
+        held = [c for c in self.copies() if c["may_exist"]]
+        relevant = {x["target_id"] for x in cfg["targets"]} | {c["target_id"] for c in held}
         own = re.compile(rf"^upms-{re.escape(self.instance)}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{8}}\.upmsarc(\.partial)?$")
         out = []
         for t in due:
@@ -1206,7 +1261,7 @@ class Writer:
                 out.append((t, None, "target_unavailable"))
                 continue
             away = off_machine(t, dump)
-            if any(c["target_id"] == tid and c["off_machine"] != away for c in live):
+            if any(c["target_id"] == tid and c["off_machine"] != away for c in held):
                 out.append((t, None, "target_rebound"))
                 continue
             alias = False
@@ -1218,7 +1273,7 @@ class Writer:
                 out.append((t, None, "target_alias"))
                 continue
             try:
-                tgt = open_target(t, rclone_config=self.rclone_config, rclone=self.rclone)
+                tgt = open_target(t, rclone_config=config, rclone=self.rclone)
                 tgt.storage_dir = storage_dir(t, dump)
                 tgt.off_machine = away
                 foreign = [n for n in tgt.names() if not own.fullmatch(n)]
@@ -1268,7 +1323,15 @@ class Writer:
         if cfg is None or not cfg["targets"]:
             raise UpmsError("plan_invalid", reason="archives_not_enabled")
         due = [t for t in cfg["targets"] if targets is None or t["target_id"] in targets]
-        checked = self._preflight(cfg, due)
+        config, scratch = _snapshot_config(self.rclone_config)
+        try:
+            return self._run_with(cfg, due, config)
+        finally:
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+
+    def _run_with(self, cfg: dict, due: list[dict], config: str | None) -> list[Outcome]:
+        checked = self._preflight(cfg, due, config)
         self._clear_staging()
         self.admission.require(archive.staging_estimate(self._conn(), self.tenant_id,
                                                         os.path.getsize(self.ops.log.local.path)))

@@ -391,7 +391,7 @@ MUTANTS += [
        "        refused = None\n")],
      ["test_r01_a_name_taken_before_the_run_is_not_claimed"]),
     ("s5_02_due_targets_only", "F-I5R-02", "upms/backup.py",
-     [("        relevant = {x[\"target_id\"] for x in cfg[\"targets\"]} | {c[\"target_id\"] for c in live}\n",
+     [("        relevant = {x[\"target_id\"] for x in cfg[\"targets\"]} | {c[\"target_id\"] for c in held}\n",
        "        relevant = {x[\"target_id\"] for x in cfg[\"targets\"]}\n")],
      ["test_r02_a_stale_alias_row_never_deletes_another_targets_copy",
       "test_r02_a_historical_target_still_holds_its_place"]),
@@ -481,8 +481,8 @@ def run_suite(src: str) -> tuple[bool, int, list[str], str]:
 # Third review of increment 5 (SC-I5S-01, F-I5S-01 to F-I5S-05): each t5_ mutant undoes one repair.
 MUTANTS += [
     ("t5_sc_cleanup_before_build", "SC-I5S-01", "upms/backup.py",
-     [("        checked = self._preflight(cfg, due)\n        self._clear_staging()\n",
-       "        checked = self._preflight(cfg, due)\n"
+     [("        checked = self._preflight(cfg, due, config)\n        self._clear_staging()\n",
+       "        checked = self._preflight(cfg, due, config)\n"
        "        for t_, tgt_, _ in checked:\n            if tgt_ is not None:\n                self.recover(t_, tgt_)\n"
        "        self._clear_staging()\n")],
      ["test_07_reserve_after_an_interrupted_run_changes_no_record",
@@ -607,10 +607,27 @@ MUTANTS += [
        "        away = [r for r in current if t[\"class\"] == \"remote\"]\n")],
      ["test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration"]),
     ("v6_02_no_rebind_check", "F-I5V-02", "upms/backup.py",
-     [("            if any(c[\"target_id\"] == tid and c[\"off_machine\"] != away for c in live):\n",
+     [("            if any(c[\"target_id\"] == tid and c[\"off_machine\"] != away for c in held):\n",
        "            if False:\n")],
      ["test_v02_a_copy_written_here_is_not_promoted_by_a_changed_configuration",
       "test_v02_a_copy_recorded_off_machine_keeps_its_place"]),
+]
+
+# Sixth review of increment 5 (F-I5W-01, F-I5W-02): each w7_ mutant undoes one repair.
+MUTANTS += [
+    ("w7_01_configuration_not_copied", "F-I5W-01", "upms/backup.py",
+     [("        config, scratch = _snapshot_config(self.rclone_config)\n",
+       "        config, scratch = self.rclone_config, None\n")],
+     ["test_w01_a_configuration_changed_during_the_build_does_not_move_the_destination"]),
+    ("w7_02_empty_attempt_is_evidence", "F-I5W-02", "upms/backup.py",
+     [("        held = [c for c in self.copies() if c[\"may_exist\"]]\n",
+       "        held = [c for c in self.copies() if c[\"state\"] not in (\"failed\", \"replaced\", \"removed\","
+       " \"expired_by_provider_policy\", \"attested_destroyed\") or c[\"may_exist\"]]\n")],
+     ["test_w02_an_interrupted_empty_attempt_does_not_block_an_unchanged_target"]),
+    ("w7_02_empty_attempt_cleaned_on_target", "F-I5W-02", "upms/backup.py",
+     [("            if c[\"state\"] in STAGING_STATES and not c[\"may_exist\"] and not c[\"claimed\"]:\n",
+       "            if False:\n")],
+     ["test_w02_an_interrupted_empty_attempt_does_not_block_an_unchanged_target"]),
 ]
 
 def main(out: str) -> int:

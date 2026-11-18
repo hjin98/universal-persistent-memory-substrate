@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import tarfile
 import tempfile
 import threading
@@ -1341,7 +1342,7 @@ class SecondRepairs(BackupCase):
 class _RepairHelpers:
     """Fixtures for the third to sixth repair tests: an rclone configuration with a local
     remote, alias remotes (``via`` over the bare local remote, ``via2`` over ``via``, and two
-    whose roots end in ``/link/..``), a wrapper remote, and WebDAV and Drive remotes that are
+    whose roots end in ``/link/..``, and ``mv`` over a directory of its own), a wrapper remote, and WebDAV and Drive remotes that are
     never contacted."""
 
     @classmethod
@@ -1355,6 +1356,7 @@ class _RepairHelpers:
         # <dotbase>/backups to rclone (a lexical join) and <dotother>/backups to the file system.
         cls.dotbase = tempfile.mkdtemp(prefix="upmsdotbase", dir=cls.tmp)
         cls.dotother = tempfile.mkdtemp(prefix="upmsdotother", dir=cls.tmp)
+        cls.mvdir = tempfile.mkdtemp(prefix="upmsmv", dir=cls.tmp)       # F-I5W-01
         os.makedirs(os.path.join(cls.dotother, "child"))
         os.symlink(os.path.join(cls.dotother, "child"), os.path.join(cls.dotbase, "link"))
         for b in (cls.dotbase, cls.dotother):
@@ -1372,7 +1374,8 @@ class _RepairHelpers:
                       "[via2]\ntype = alias\nremote = via:sub\n"
                       "[gd]\ntype = drive\n"
                       f"[dotted]\ntype = alias\nremote = fremote:{cls.dotbase}/link/..\n"
-                      f"[dottedplain]\ntype = alias\nremote = {cls.dotbase}/link/..\n").encode())
+                      f"[dottedplain]\ntype = alias\nremote = {cls.dotbase}/link/..\n"
+                      f"[mv]\ntype = alias\nremote = {cls.mvdir}\n").encode())
         os.close(fd)
 
     def remote_target(self, remote="fremote", path=None) -> dict:
@@ -1976,4 +1979,82 @@ class SixthRepairs(_RepairHelpers, BackupCase):
         self.assertEqual(p["newest_verified_off_machine"]["name"], first.name)
         out = self.writer().run()[0]
         self.assertEqual((out.state, out.failure), ("failed", "target_rebound"))
+
+
+class SeventhRepairs(_RepairHelpers, BackupCase):
+    """The repairs of Astra's review of the sixth repairs (F-I5W-01 and F-I5W-02)."""
+
+    # F-I5W-01: every target operation of a run reads one copy of the rclone configuration, so
+    # a change to the owner's file during the build cannot move the destination.
+    def test_w01_a_configuration_changed_during_the_build_does_not_move_the_destination(self):
+        conf_dir = self.dir("w01conf")
+        first, second = self.mvdir, self.dir("w01b")
+        conf = os.path.join(conf_dir, "rclone.conf")
+        before = open(self.rclone_conf).read()
+        after = before.replace(f"[mv]\ntype = alias\nremote = {first}\n",
+                               f"[mv]\ntype = alias\nremote = {second}\n")
+        self.assertNotEqual(before, after)
+        fd = os.open(conf, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.write(fd, before.encode())
+        os.close(fd)
+        t = self.remote_target("mv", "backups")
+        self.enable([t])
+
+        def repoint(point):
+            if point == "archive.before_payloads":
+                with open(conf, "w") as f:       # the owner's file, in place, still mode 0600
+                    f.write(after)
+        out = self.writer(rclone_config=conf, hook=repoint).run()[0]
+        self.assertEqual(out.state, "current")
+        self.assertEqual(os.listdir(os.path.join(first, "backups")), [out.name])
+        self.assertFalse(os.path.exists(os.path.join(second, "backups")))
+        # The run's copy is gone; the owner's file is untouched by the run.
+        self.assertEqual(os.listdir(conf_dir), ["rclone.conf"])
+        self.assertEqual(open(conf).read(), after)
+
+    def test_w01_a_configuration_that_fails_its_check_is_not_copied(self):
+        conf = os.path.join(self.dir("w01mode"), "rclone.conf")
+        fd = os.open(conf, os.O_WRONLY | os.O_CREAT, 0o644)
+        os.write(fd, b"[fremote]\ntype = local\n")
+        os.close(fd)
+        os.chmod(conf, 0o644)
+        self.assertEqual(backup._snapshot_config(conf), (conf, None))
+        path, d = backup._snapshot_config(self.rclone_conf)
+        try:
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(open(path).read(), open(self.rclone_conf).read())
+        finally:
+            shutil.rmtree(d)
+
+    # F-I5W-02: an attempt interrupted between its two records wrote nothing; its recorded
+    # place is no evidence, and recovery closes it without touching the target.
+    def test_w02_an_interrupted_empty_attempt_does_not_block_an_unchanged_target(self):
+        t = self.remote_target()
+        self.enable([t])
+        real = backup.Writer.record
+
+        def lost_second_record(w, **kw):
+            if kw["state"] == "failed" and kw["prior_state"] == "staged" and not kw["may_exist"]:
+                raise OSError("local log append failed")
+            return real(w, **kw)
+        with off_machine_stand_in(), \
+                mock.patch.object(archive, "build",
+                                  side_effect=UpmsError("archive_failed", reason="incomplete")), \
+                mock.patch.object(backup.Writer, "record", lost_second_record):
+            with self.assertRaises(OSError):
+                self.writer().run()
+        (c,) = self.writer().copies(t["target_id"])
+        self.assertEqual((c["state"], c["may_exist"], c["claimed"], c["off_machine"]),
+                         ("staged", False, [], False))
+        # Closing the empty attempt touches no target: a cleanup that would fail does not keep
+        # it open, which would leave it *may exist* at its placeholder place.
+        with off_machine_stand_in(), mock.patch.object(
+                backup.Writer, "_remove_claimed",
+                side_effect=UpmsError("archive_failed", reason="target_unavailable")):
+            out = self.writer().run()[0]
+        self.assertEqual((out.state, out.failure), ("current", None))
+        rows = {x["name"]: x for x in self.writer().copies(t["target_id"])}
+        self.assertEqual((rows[c["name"]]["state"], rows[c["name"]]["may_exist"]), ("failed", False))
+        self.assertTrue(rows[out.name]["off_machine"])
 
