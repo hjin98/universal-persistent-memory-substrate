@@ -291,51 +291,108 @@ def rclone_config_dump(config: str | None, rclone: str = "rclone") -> dict | Non
             for name, v in data.items() if isinstance(v, dict)}
 
 
-def _snapshot_config(config: str | None) -> tuple[str | None, str | None]:
-    """One run's copy of the rclone configuration: ``(path, directory to remove)``.
+_SNAPSHOT_PREFIX = ".upms-run-"
+
+
+def _snapshot_config(config: str | None, tenant_id: str) -> tuple[str | None, str | None]:
+    """One run's copy of the rclone configuration: ``(path, directory to remove)``, or
+    ``(None, None)`` when no complete, checked copy could be made.
 
     Every target operation of a run, from the preflight's resolution to the last verification,
     reads this copy, so a change to the owner's configuration during the run cannot move the
-    destination away from the place the preflight resolved and recorded (F-I5W-01). The copy is
-    read from the descriptor whose file type, owner and mode were checked (a regular file of
-    this user, mode 0600 or stricter), written mode 0600 into a new mode-0700 directory beside
-    the configuration (``upms-backup``'s private directory, never the data directory, an
-    archive or a log), and removed when the run ends. A configuration that is missing or fails
-    the check is passed on unchanged, so every remote target is refused as before
-    (``rclone_config``, ``rclone_config_mode``); it is read only to place earlier copies.
+    destination away from the place the preflight resolved and recorded (F-I5W-01).
+
+    * The original is opened without following a final symbolic link and without waiting
+      (``O_NONBLOCK``: a FIFO cannot hold the run, F-I5X-04); the descriptor must then be a
+      regular file of this user with no group or other permission, and its bytes are read from
+      that descriptor, to the size it reported.
+    * The copy is written mode 0600 into a new mode-0700 directory beside the configuration
+      (``upms-backup``'s private directory, never the data directory, an archive or a log),
+      every byte of it, partial writes resumed (F-I5X-02), and synchronized.
+    * Any failure gives ``(None, None)``: there is then **no** configuration for the run, so
+      every remote is unresolved and refused, and the original path is never used in its place,
+      whatever it becomes later in the run (F-I5X-01).
+    * From the moment its directory exists until it is handed over, this function removes the
+      copy on every failure (F-I5X-03); after handover the run removes it when it ends. What
+      cannot be removed, or what a killed run left, is removed by the tenant's next run before it
+      makes its own copy (``_sweep_snapshots``).
 
     Credentials an rclone process refreshes during the run are written to the copy and dropped
     with it, so the owner's file keeps the refresh token it had. That assumes the provider does
     not replace the refresh token when it is used; this is not probed, and a provider that did
-    would need the refreshed token written back (a claim limit of reading I-38). A killed run
-    leaves the copy behind in that private directory."""
+    would need the refreshed token written back (a claim limit of reading I-38)."""
     if config is None:
         return None, None
     try:
-        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError:
-        return config, None
+        return None, None                       # missing or unreadable: no configuration
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-            return config, None
-        data = b""
+            return None, None                   # not this user's private regular file
+        chunks = []
         while chunk := os.read(fd, 1 << 16):
-            data += chunk
+            chunks.append(chunk)
+    except OSError:
+        return None, None
     finally:
         os.close(fd)
+    data = b"".join(chunks)
+    if len(data) != st.st_size:
+        return None, None                       # changed while it was read
     try:
-        d = tempfile.mkdtemp(prefix=".upms-run-", dir=os.path.dirname(os.path.abspath(config)))
+        d = tempfile.mkdtemp(prefix=f"{_SNAPSHOT_PREFIX}{tenant_id}-",
+                             dir=os.path.dirname(os.path.abspath(config)))
     except OSError:
-        return None, None                       # no copy: every remote target is unresolved
-    path = os.path.join(d, "rclone.conf")
-    out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        return None, None
+    handed_over = False
     try:
-        os.write(out, data)
-        os.fsync(out)
+        path = os.path.join(d, "rclone.conf")
+        out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            rest = memoryview(data)
+            while rest:
+                n = os.write(out, rest)
+                if n <= 0:
+                    raise OSError("short write")
+                rest = rest[n:]
+            os.fsync(out)
+        finally:
+            os.close(out)
+        if os.path.getsize(path) != len(data):
+            return None, None
+        handed_over = True
+        return path, d
+    except OSError:
+        return None, None
     finally:
-        os.close(out)
-    return path, d
+        if not handed_over:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def _sweep_snapshots(config: str | None, tenant_id: str) -> None:
+    """Remove the copies earlier runs of this tenant left beside the configuration (a removal
+    that failed, or a killed run). Runs under the tenant's archive lock, so no live run of the
+    tenant on this host owns one (reading I-36)."""
+    if config is None:
+        return
+    parent = os.path.dirname(os.path.abspath(config))
+    mine = re.compile(rf"^{re.escape(_SNAPSHOT_PREFIX + tenant_id)}-[A-Za-z0-9_]{{8}}$")
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        return
+    for n in names:
+        if not mine.fullmatch(n):
+            continue
+        p = os.path.join(parent, n)
+        try:
+            if not stat.S_ISDIR(os.lstat(p).st_mode):
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(p, ignore_errors=True)
 
 
 def _owner(conn: psycopg.Connection, tenant_id: str) -> str | None:
@@ -1323,7 +1380,8 @@ class Writer:
         if cfg is None or not cfg["targets"]:
             raise UpmsError("plan_invalid", reason="archives_not_enabled")
         due = [t for t in cfg["targets"] if targets is None or t["target_id"] in targets]
-        config, scratch = _snapshot_config(self.rclone_config)
+        _sweep_snapshots(self.rclone_config, self.tenant_id)
+        config, scratch = _snapshot_config(self.rclone_config, self.tenant_id)
         try:
             return self._run_with(cfg, due, config)
         finally:

@@ -616,7 +616,7 @@ MUTANTS += [
 # Sixth review of increment 5 (F-I5W-01, F-I5W-02): each w7_ mutant undoes one repair.
 MUTANTS += [
     ("w7_01_configuration_not_copied", "F-I5W-01", "upms/backup.py",
-     [("        config, scratch = _snapshot_config(self.rclone_config)\n",
+     [("        config, scratch = _snapshot_config(self.rclone_config, self.tenant_id)\n",
        "        config, scratch = self.rclone_config, None\n")],
      ["test_w01_a_configuration_changed_during_the_build_does_not_move_the_destination"]),
     ("w7_02_empty_attempt_is_evidence", "F-I5W-02", "upms/backup.py",
@@ -628,6 +628,32 @@ MUTANTS += [
      [("            if c[\"state\"] in STAGING_STATES and not c[\"may_exist\"] and not c[\"claimed\"]:\n",
        "            if False:\n")],
      ["test_w02_an_interrupted_empty_attempt_does_not_block_an_unchanged_target"]),
+]
+
+# Seventh review of increment 5 (F-I5X-01 to F-I5X-04): each x8_ mutant undoes one repair.
+MUTANTS += [
+    ("x8_01_rejected_falls_back", "F-I5X-01", "upms/backup.py",
+     [("            return None, None                   # not this user's private regular file\n",
+       "            return config, None\n")],
+     ["test_x01_a_configuration_rejected_at_the_copy_stays_rejected"]),
+    ("x8_01_missing_falls_back", "F-I5X-01", "upms/backup.py",
+     [("        return None, None                       # missing or unreadable: no configuration\n",
+       "        return config, None\n")],
+     ["test_x01_a_configuration_rejected_at_the_copy_stays_rejected"]),
+    ("x8_02_short_write_unchecked", "F-I5X-02", "upms/backup.py",
+     [("            rest = memoryview(data)\n            while rest:\n                n = os.write(out, rest)\n"
+       "                if n <= 0:\n                    raise OSError(\"short write\")\n                rest = rest[n:]\n",
+       "            os.write(out, data)\n")],
+     ["test_x02_a_short_write_is_resumed_and_a_failed_write_gives_no_copy"]),
+    ("x8_03_no_cleanup_before_handover", "F-I5X-03", "upms/backup.py",
+     [("        if not handed_over:\n", "        if False:\n")],
+     ["test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps"]),
+    ("x8_03_no_sweep", "F-I5X-03", "upms/backup.py",
+     [("        _sweep_snapshots(self.rclone_config, self.tenant_id)\n", "")],
+     ["test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps"]),
+    ("x8_04_open_waits", "F-I5X-04", "upms/backup.py",
+     [("os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY")],
+     ["test_x04_a_fifo_configuration_does_not_hold_the_run"]),
 ]
 
 def main(out: str) -> int:

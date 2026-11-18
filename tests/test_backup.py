@@ -2018,8 +2018,8 @@ class SeventhRepairs(_RepairHelpers, BackupCase):
         os.write(fd, b"[fremote]\ntype = local\n")
         os.close(fd)
         os.chmod(conf, 0o644)
-        self.assertEqual(backup._snapshot_config(conf), (conf, None))
-        path, d = backup._snapshot_config(self.rclone_conf)
+        self.assertEqual(backup._snapshot_config(conf, self.tenant), (None, None))
+        path, d = backup._snapshot_config(self.rclone_conf, self.tenant)
         try:
             self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
@@ -2058,3 +2058,107 @@ class SeventhRepairs(_RepairHelpers, BackupCase):
         self.assertEqual((rows[c["name"]]["state"], rows[c["name"]]["may_exist"]), ("failed", False))
         self.assertTrue(rows[out.name]["off_machine"])
 
+
+class EighthRepairs(_RepairHelpers, BackupCase):
+    """The repairs of Astra's review of the seventh repairs (F-I5X-01 to F-I5X-04): the run's
+    copy of the rclone configuration is complete and checked, or there is none."""
+
+    def own_conf(self, name: str, mode: int = 0o600) -> tuple[str, str]:
+        d = self.dir(name)
+        conf = os.path.join(d, "rclone.conf")
+        fd = os.open(conf, os.O_WRONLY | os.O_CREAT, mode)
+        os.write(fd, open(self.rclone_conf, "rb").read())
+        os.close(fd)
+        os.chmod(conf, mode)
+        return d, conf
+
+    def leftovers(self, d: str) -> list[str]:
+        return [n for n in os.listdir(d) if n.startswith(backup._SNAPSHOT_PREFIX)]
+
+    # F-I5X-01: a configuration that is missing or fails its check when the run copies it gives
+    # the run no configuration, even if it becomes valid before the preflight.
+    def test_x01_a_configuration_rejected_at_the_copy_stays_rejected(self):
+        real = backup.Writer._preflight
+        for case in ("mode", "missing"):
+            d, conf = self.own_conf("x01" + case, 0o644)
+            if case == "missing":
+                os.rename(conf, conf + ".later")
+
+            def repair_then_preflight(w, cfg, due, config, conf=conf, case=case):
+                if case == "missing":
+                    os.rename(conf + ".later", conf)
+                os.chmod(conf, 0o600)          # valid from here on
+                return real(w, cfg, due, config)
+            t = self.remote_target("fremote", self.dir("x01dest" + case))
+            self.enable([t])
+            with off_machine_stand_in(), mock.patch.object(backup.Writer, "_preflight",
+                                                           repair_then_preflight):
+                out = self.writer(rclone_config=conf).run()[0]
+            self.assertEqual((out.state, out.failure), ("failed", "target_unavailable"))
+            self.assertEqual(os.listdir(t["locator"]["path"]), [])
+            self.assertEqual(self.leftovers(d), [])
+
+    # F-I5X-02: every byte is written; a short write is resumed, and a failed write gives no copy.
+    def test_x02_a_short_write_is_resumed_and_a_failed_write_gives_no_copy(self):
+        d, conf = self.own_conf("x02")
+        real = os.write
+        calls = []
+
+        def short_first(fd, b):
+            calls.append(len(b))
+            return real(fd, bytes(b[:-1]) if len(calls) == 1 else b)
+        with mock.patch.object(backup.os, "write", short_first):
+            path, scratch = backup._snapshot_config(conf, self.tenant)
+        try:
+            self.assertGreater(len(calls), 1)
+            self.assertEqual(open(path, "rb").read(), open(conf, "rb").read())
+        finally:
+            shutil.rmtree(scratch)
+
+        def half_then_full(fd, b):
+            if len(b) == len(open(conf, "rb").read()):
+                return real(fd, bytes(b[: len(b) // 2]))
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(backup.os, "write", half_then_full):
+            self.assertEqual(backup._snapshot_config(conf, self.tenant), (None, None))
+        self.assertEqual(self.leftovers(d), [])
+
+    # F-I5X-03: a failure after the copy's directory exists removes it; what a killed run left is
+    # removed by the tenant's next run.
+    def test_x03_a_failed_copy_leaves_nothing_and_the_next_run_sweeps(self):
+        d, conf = self.own_conf("x03")
+        for target in ("fsync", "open"):
+            if target == "fsync":
+                patch = mock.patch.object(backup.os, "fsync", side_effect=OSError(5, "I/O error"))
+            else:
+                real_open = os.open
+
+                def fail_create(path, flags, mode=0o777, *a, **k):
+                    if flags & os.O_CREAT:
+                        raise OSError(5, "I/O error")
+                    return real_open(path, flags, mode, *a, **k)
+                patch = mock.patch.object(backup.os, "open", fail_create)
+            with patch:
+                self.assertEqual(backup._snapshot_config(conf, self.tenant), (None, None))
+            self.assertEqual(self.leftovers(d), [])
+        left = os.path.join(d, f"{backup._SNAPSHOT_PREFIX}{self.tenant}-abcd_123")
+        other = os.path.join(d, f"{backup._SNAPSHOT_PREFIX}{'b' * 26}-abcd_123")
+        for x in (left, other):
+            os.mkdir(x, 0o700)
+            open(os.path.join(x, "rclone.conf"), "w").close()
+        t = self.plain(self.dir("x03dest"))
+        self.enable([t])
+        self.writer(rclone_config=conf).run()
+        self.assertEqual(self.leftovers(d), [os.path.basename(other)])   # another tenant's stays
+
+    # F-I5X-04: a FIFO in the configuration's place is refused without waiting for a writer.
+    def test_x04_a_fifo_configuration_does_not_hold_the_run(self):
+        conf = os.path.join(self.dir("x04"), "rclone.conf")
+        os.mkfifo(conf, 0o600)
+        got = []
+        th = threading.Thread(target=lambda: got.append(backup._snapshot_config(conf, self.tenant)),
+                              daemon=True)
+        th.start()
+        th.join(10)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(got, [(None, None)])
