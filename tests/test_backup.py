@@ -2162,3 +2162,45 @@ class EighthRepairs(_RepairHelpers, BackupCase):
         th.join(10)
         self.assertFalse(th.is_alive())
         self.assertEqual(got, [(None, None)])
+
+
+class NinthRepairs(_RepairHelpers, BackupCase):
+    """The repairs of Astra's review of the eighth repairs (nonblocking F-I5Y-01, F-I5Y-02)."""
+
+    own_conf = EighthRepairs.own_conf
+    leftovers = EighthRepairs.leftovers
+
+    # F-I5Y-01: a failed close of the original's descriptor gives no configuration, not an
+    # exception, and nothing is left behind.
+    def test_y01_a_failed_close_of_the_original_gives_no_configuration(self):
+        d, conf = self.own_conf("y01")
+        real_close = os.close
+        calls = []
+
+        def close_once_failing(fd):
+            real_close(fd)
+            calls.append(fd)
+            if len(calls) == 1:                 # the first close is the original's descriptor
+                raise OSError(5, "I/O error")
+        with mock.patch.object(backup.os, "close", close_once_failing):
+            self.assertEqual(backup._snapshot_config(conf, self.tenant), (None, None))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.leftovers(d), [])
+
+    # F-I5Y-02: removal is attempted, not assured. A removal that fails silently leaves the
+    # run's copy; the tenant's next run, with removal working, removes it and its own.
+    def test_y02_a_failed_removal_leaves_the_copy_and_the_next_run_retries(self):
+        d, conf = self.own_conf("y02")
+        t = self.plain(self.dir("y02dest"))
+        self.enable([t])
+        real_rmtree = shutil.rmtree
+
+        def keep_copies(path, *a, **k):
+            if os.path.basename(path).startswith(backup._SNAPSHOT_PREFIX):
+                return                          # as ignore_errors=True hides a failure
+            return real_rmtree(path, *a, **k)
+        with mock.patch.object(backup.shutil, "rmtree", keep_copies):
+            self.writer(rclone_config=conf).run()
+        self.assertEqual(len(self.leftovers(d)), 1)
+        self.writer(rclone_config=conf).run()
+        self.assertEqual(self.leftovers(d), [])

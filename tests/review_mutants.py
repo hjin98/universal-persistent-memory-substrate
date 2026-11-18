@@ -654,6 +654,10 @@ MUTANTS += [
     ("x8_04_open_waits", "F-I5X-04", "upms/backup.py",
      [("os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY", "os.O_RDONLY | os.O_NOFOLLOW | os.O_NOCTTY")],
      ["test_x04_a_fifo_configuration_does_not_hold_the_run"]),
+    ("y9_01_close_escapes", "F-I5Y-01", "upms/backup.py",
+     [("        try:\n            os.close(fd)                        # not retried (close(2)); a failed close rejects\n        except OSError:\n            chunks = None\n",
+       "        os.close(fd)\n")],
+     ["test_y01_a_failed_close_of_the_original_gives_no_configuration"]),
 ]
 
 def main(out: str) -> int:

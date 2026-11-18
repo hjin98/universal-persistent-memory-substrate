@@ -309,13 +309,17 @@ def _snapshot_config(config: str | None, tenant_id: str) -> tuple[str | None, st
     * The copy is written mode 0600 into a new mode-0700 directory beside the configuration
       (``upms-backup``'s private directory, never the data directory, an archive or a log),
       every byte of it, partial writes resumed (F-I5X-02), and synchronized.
-    * Any failure gives ``(None, None)``: there is then **no** configuration for the run, so
+    * Any failure, the close of the original's descriptor included (F-I5Y-01), gives
+      ``(None, None)``: there is then **no** configuration for the run, so
       every remote is unresolved and refused, and the original path is never used in its place,
       whatever it becomes later in the run (F-I5X-01).
-    * From the moment its directory exists until it is handed over, this function removes the
-      copy on every failure (F-I5X-03); after handover the run removes it when it ends. What
-      cannot be removed, or what a killed run left, is removed by the tenant's next run before it
-      makes its own copy (``_sweep_snapshots``).
+    * From the moment its directory exists until it is handed over, this function attempts to
+      remove the copy on every failure (F-I5X-03); after handover the run attempts it when it
+      ends. A failed removal is not reported. What a failed removal or a killed run left is
+      attempted again by the tenant's next run before it makes its own copy
+      (``_sweep_snapshots``), but only beside the configuration's present path and only for
+      directories named for this tenant; a persistent failure leaves a private copy behind
+      (F-I5Y-02).
 
     Credentials an rclone process refreshes during the run are written to the copy and dropped
     with it, so the owner's file keeps the refresh token it had. That assumes the provider does
@@ -327,17 +331,22 @@ def _snapshot_config(config: str | None, tenant_id: str) -> tuple[str | None, st
         fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError:
         return None, None                       # missing or unreadable: no configuration
+    chunks = None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-            return None, None                   # not this user's private regular file
-        chunks = []
-        while chunk := os.read(fd, 1 << 16):
-            chunks.append(chunk)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
+            chunks = []                         # this user's private regular file
+            while chunk := os.read(fd, 1 << 16):
+                chunks.append(chunk)
     except OSError:
-        return None, None
+        chunks = None
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)                        # not retried (close(2)); a failed close rejects
+        except OSError:
+            chunks = None
+    if chunks is None:
+        return None, None
     data = b"".join(chunks)
     if len(data) != st.st_size:
         return None, None                       # changed while it was read
@@ -865,7 +874,8 @@ class RcloneTarget:
 
     ``config`` is the rclone configuration file in ``upms-backup``'s private
     directory: it must be a regular file of this user with no group or other
-    permission (mode 0600), and it is passed with ``--config``, never copied.
+    permission (mode 0600). A run passes it the run's own copy of that file
+    (``_snapshot_config``, reading I-38) with ``--config``.
     """
 
     remote = True
