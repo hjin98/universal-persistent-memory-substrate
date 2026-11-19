@@ -371,6 +371,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_54_Change_History.md` | Change map | Profile 0.53 → 0.54 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_55.md` | Profile candidate | Profile 0.55: records D-166, D-167 and P-14; proposes the exclusive remote folder (§3.5) |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_55_Change_History.md` | Change map | Profile 0.54 → 0.55 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_56.md` | Profile candidate | Profile 0.56: records D-168 to D-172; the exclusive folder decided for cloud and local targets (§3.5), the pilot's backup claim limits, probe P-15 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_56_Change_History.md` | Change map | Profile 0.55 → 0.56 |
 | `UPMS_Review_Request_D4_0_48_Evidence_1_50.md` | Review request (OpenAI Astra) | D4 0.48 with evidence 1.50 and profile 0.54 |
 | `UPMS_D4_0_48_Evidence_1_50_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D4 0.48 with evidence 1.50 and profile 0.54, conditional on core 6.29 and annex 6.28; no new finding |
 | `UPMS_Owner_Questions_9_2026-11-15.md` | Owner questions (answered) | Ratify core 6.29 with annex 6.28 and D4 0.48 with evidence 1.50: ratified; backup defaults: confirmed (D-165); the cloud drive: Google Drive (D-166), signed in by the owner; recovery-kit custody: D-167 |
@@ -399,5 +401,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Slice_1a_Core_Increment_5_Eighth_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for increment 5 within its stated scope: no new SERIOUS CHALLENGE; F-I5X-01 to F-I5X-04 and F-I5W-01 closed, F-I5W-02 remains closed; nonblocking F-I5Y-01 (a failed close of the original escapes the failure return) and F-I5Y-02 (configuration-lifecycle wording overstates cleanup); not owner acceptance, profile ratification or Gate 0 |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_5_Ninth_Repairs.md` | Review request (OpenAI Astra) | Closure check of the repairs of nonblocking F-I5Y-01 and F-I5Y-02 |
 | `UPMS_Slice_1a_Core_Increment_5_Ninth_Repairs_Astra_Closure_Check.md` | Review record (OpenAI Astra) | Closure check: **the PASS for increment 5 within its stated scope stands** for the repaired code; F-I5Y-01 and F-I5Y-02 closed, no new findings; supplies the full hash its ninth review shortened; not owner acceptance, profile ratification or Gate 0 |
+| `UPMS_Review_Request_Pilot_Profile_0_56.md` | Review request (OpenAI Astra) | Profile 0.56 against 0.55 and D-168 to D-172 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
