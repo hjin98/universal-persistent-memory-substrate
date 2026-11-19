@@ -10,6 +10,8 @@ import io
 import json
 import os
 import shutil
+import stat
+import subprocess
 import tempfile
 import unittest
 
@@ -21,10 +23,21 @@ spec.loader.exec_module(p13)
 SMALL = ["--events", "120", "--payload-bytes", str(12 << 20), "--tagged", "8"]
 
 
+@contextlib.contextmanager
+def patched(obj, name, value):
+    orig = getattr(obj, name)
+    setattr(obj, name, value)
+    try:
+        yield orig
+    finally:
+        setattr(obj, name, orig)
+
+
 class Stage1(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="p13t")
         self.work = os.path.join(self.tmp, "work")
+        self.folder = os.path.join(self.tmp, "remote-folder")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -39,13 +52,22 @@ class Stage1(unittest.TestCase):
         return json.loads(text), code
 
     def rclone_local(self):
-        conf_dir = os.path.join(self.tmp, "conf")
-        os.mkdir(conf_dir, 0o700)
-        conf = os.path.join(conf_dir, "rclone.conf")
-        with open(conf, "w") as f:
+        self.conf_dir = os.path.join(self.tmp, "conf")
+        os.mkdir(self.conf_dir, 0o700)
+        self.conf = os.path.join(self.conf_dir, "rclone.conf")
+        with open(self.conf, "w") as f:
             f.write("[loc]\ntype = local\n")
-        os.chmod(conf, 0o600)
-        return conf_dir, conf
+        os.chmod(self.conf, 0o600)
+        return ["--remote", "loc:", "--backend", "local", "--folder", self.folder, "--config", self.conf]
+
+    def archives(self):
+        return [n for n in os.listdir(self.folder) if n.endswith(".upmsarc")] if os.path.isdir(self.folder) else []
+
+    def assert_copy_removed(self, res):
+        self.assertTrue(res["cleanup"]["config_copy_removed"])
+        self.assertEqual(os.listdir(self.conf_dir), ["rclone.conf"])
+
+    # ------------------------------------------------------------ passes
 
     def test_local_target_passes_every_check(self):
         target = os.path.join(self.tmp, "target")
@@ -53,37 +75,74 @@ class Stage1(unittest.TestCase):
         res, code = self.go("--local-target", target)
         self.assertEqual((res["outcome"], code, res["reasons"]), ("pass", 0, []))
         self.assertTrue(all(res["checks"].values()))
-        self.assertEqual(res["corpus"]["events"], 120)
         self.assertEqual(res["test_restore"]["payloads"]["referenced"], 120)
-        self.assertEqual(res["record_for_record"]["differing_tables"], [])
-        self.assertTrue(res["work_removed"])
+        self.assertEqual(res["record_for_record"]["live_tables_not_in_archive"], [])
+        self.assertEqual(res["cleanup"]["work"], "removed")
+        self.assertTrue(res["cleanup"]["cluster_stopped"])
         self.assertFalse(os.path.exists(self.work))
 
-    def test_rclone_remote_publishes_partial_then_moves_and_is_removed_after(self):
-        conf_dir, conf = self.rclone_local()
-        folder = os.path.join(self.tmp, "remote-folder")
-        res, code = self.go("--remote", "loc:", "--backend", "local", "--folder", folder, "--config", conf)
+    def test_rclone_remote_publishes_in_order_and_is_removed_after(self):
+        res, code = self.go(*self.rclone_local())
         self.assertEqual((res["outcome"], code), ("pass", 0))
-        self.assertEqual(res["publication"]["sequence"], ["archive.after_partial", "archive.after_verify",
-                                                          "archive.after_move", "archive.after_record"])
-        self.assertTrue(res["remote_removed"])
-        self.assertFalse(os.path.exists(folder))
-        self.assertEqual(os.listdir(conf_dir), ["rclone.conf"])     # no configuration copy left
+        self.assertEqual(res["publication"]["sequence"], p13.EXPECTED_SEQUENCE)
+        self.assertEqual(res["cleanup"]["remote"], "removed")
+        self.assertFalse(os.path.exists(self.folder))
+        self.assert_copy_removed(res)
+
+    # ------------------------------------------------------------ F-P13S1-01
+
+    def test_an_exception_in_the_first_listing_never_purges(self):
+        args = self.rclone_local()
+        os.mkdir(self.folder)
+        with open(os.path.join(self.folder, "owner-file.txt"), "w") as f:
+            f.write("not the probe's")
+        orig = p13.rclone_run
+
+        def timeout(snap, *a, timeout):
+            if a[0] == "lsf":
+                raise subprocess.TimeoutExpired("rclone", timeout)
+            return orig(snap, *a, timeout=timeout)
+        with patched(p13, "rclone_run", timeout):
+            res, code = self.go(*args)
+        self.assertEqual((res["outcome"], code), ("error", 2))
+        self.assertEqual(res["cleanup"]["remote"], "untouched")
+        self.assertEqual(os.listdir(self.folder), ["owner-file.txt"])
+        self.assert_copy_removed(res)
 
     def test_a_non_empty_probe_folder_is_refused_and_untouched(self):
-        _, conf = self.rclone_local()
-        folder = os.path.join(self.tmp, "remote-folder")
-        os.mkdir(folder)
-        with open(os.path.join(folder, "owner-file.txt"), "w") as f:
+        args = self.rclone_local()
+        os.mkdir(self.folder)
+        with open(os.path.join(self.folder, "owner-file.txt"), "w") as f:
             f.write("not the probe's")
-        res, code = self.go("--remote", "loc:", "--backend", "local", "--folder", folder, "--config", conf)
+        res, code = self.go(*args)
         self.assertEqual((res["outcome"], code), ("error", 2))
         self.assertIn("probe_folder_not_empty", res["reasons"])
-        self.assertEqual(os.listdir(folder), ["owner-file.txt"])
+        self.assertEqual(os.listdir(self.folder), ["owner-file.txt"])
+        self.assert_copy_removed(res)
 
-    def test_a_changed_restored_row_fails_and_keeps_the_remote(self):
-        _, conf = self.rclone_local()
-        folder = os.path.join(self.tmp, "remote-folder")
+    def test_an_interrupt_after_publication_keeps_the_archive_and_the_kit(self):
+        args = self.rclone_local()
+
+        def boom(*a, **k):
+            raise KeyboardInterrupt
+        with patched(p13.backup, "discover", boom):
+            res, code = self.go(*args)
+        self.assertEqual((res["outcome"], code), ("error", 2))
+        self.assertEqual(res["cleanup"]["remote"], "kept")
+        self.assertEqual(len(self.archives()), 1)
+        kit = os.path.join(self.work, "retained", "probe-kit.txt")
+        self.assertEqual(stat.S_IMODE(os.stat(kit).st_mode), 0o600)
+        self.assertEqual(res["cleanup"]["work"], "removed_except_retained")
+        self.assertEqual(os.listdir(self.work), ["retained"])
+        self.assert_copy_removed(res)
+        # The retained kit opens the kept archive (F-P13S1-06).
+        with open(kit) as f:
+            kitobj = p13.archive.Kit.parse(f.read())
+        path = os.path.join(self.folder, self.archives()[0])
+        self.assertTrue(p13.archive.verify_signature(path, kitobj))
+
+    def test_a_failed_check_keeps_the_remote(self):
+        args = self.rclone_local()
         orig = p13.archive.test_restore
 
         def tampered(v, *, scratch_conninfo, pg_bin):
@@ -92,16 +151,114 @@ class Stage1(unittest.TestCase):
                 c.execute("UPDATE canonical.event SET payload_bytes = payload_bytes + 1"
                           " WHERE revision_id = (SELECT min(revision_id) FROM canonical.event)")
             return report
-        p13.archive.test_restore = tampered
-        try:
-            res, code = self.go("--remote", "loc:", "--backend", "local", "--folder", folder, "--config", conf)
-        finally:
-            p13.archive.test_restore = orig
+        with patched(p13.archive, "test_restore", tampered):
+            res, code = self.go(*args)
         self.assertEqual((res["outcome"], code), ("fail", 1))
         self.assertEqual(res["record_for_record"]["differing_tables"], ["event"])
-        self.assertIn("record_for_record", res["reasons"])
-        self.assertFalse(res["remote_removed"])
-        self.assertEqual(len([n for n in os.listdir(folder) if n.endswith(".upmsarc")]), 1)
+        self.assertEqual(res["cleanup"]["remote"], "kept")
+        self.assertEqual(len(self.archives()), 1)
+        self.assertTrue(res["cleanup"]["probe_kit_retained"])
+
+    # ------------------------------------------------------------ F-P13S1-02
+
+    def test_a_purge_timeout_still_removes_the_copy_and_the_work(self):
+        args = self.rclone_local()
+        orig = p13.rclone_run
+
+        def timeout(snap, *a, timeout):
+            if a[0] == "purge":
+                raise subprocess.TimeoutExpired("rclone", timeout)
+            return orig(snap, *a, timeout=timeout)
+        with patched(p13, "rclone_run", timeout):
+            res, code = self.go(*args)
+        self.assertEqual((res["outcome"], code), ("pass", 0))
+        self.assertEqual(res["cleanup"]["remote"], "error_TimeoutExpired")
+        self.assertEqual(res["cleanup"]["work"], "removed")
+        self.assert_copy_removed(res)
+
+    # ------------------------------------------------------------ F-P13S1-03
+
+    def test_a_repointed_original_after_admission_does_not_move_the_run(self):
+        args = self.rclone_local()
+        orig = p13.generate
+
+        def generate_then_repoint(env, a, clock):
+            out = orig(env, a, clock)
+            with open(self.conf, "w") as f:               # the owner's file changes meaning mid-run
+                f.write("[loc]\ntype = alias\nremote = nowhere:\n")
+            return out
+        with patched(p13, "generate", generate_then_repoint):
+            res, code = self.go(*args)
+        self.assertEqual((res["outcome"], code), ("pass", 0))
+        self.assertEqual(res["cleanup"]["remote"], "removed")
+
+    # ------------------------------------------------------------ F-P13S1-04
+
+    def test_a_table_missing_from_the_manifest_fails(self):
+        for drop in (["permission_revision"], None):
+            with self.subTest(drop=drop):
+                self.tearDown()
+                self.setUp()
+                args = self.rclone_local()
+                orig = p13.backup.discover
+
+                def discover(*a, **k):
+                    best, seen = orig(*a, **k)
+                    rc = best.validated.manifest["row_counts"]
+                    for t in (drop if drop is not None else list(rc)):
+                        rc.pop(t)
+                    return best, seen
+                with patched(p13.backup, "discover", discover):
+                    res, code = self.go(*args)
+                self.assertEqual((res["outcome"], code), ("fail", 1))
+                self.assertFalse(res["checks"]["table_population"])
+                self.assertFalse(res["checks"]["record_for_record"])
+
+    # ------------------------------------------------------------ F-P13S1-05
+
+    def test_the_sequence_is_read_in_occurrence_order(self):
+        seq = ["archive.after_pin", "archive.after_partial", "archive.after_move", "archive.after_verify",
+               "archive.after_record"]
+        self.assertNotEqual(p13.publication_sequence(seq), p13.EXPECTED_SEQUENCE)
+        self.assertNotEqual(p13.publication_sequence(p13.EXPECTED_SEQUENCE + ["archive.after_move"]),
+                            p13.EXPECTED_SEQUENCE)
+        self.assertEqual(p13.publication_sequence(["x", *p13.EXPECTED_SEQUENCE]), p13.EXPECTED_SEQUENCE)
+
+    # ------------------------------------------------------------ F-P13S1-07
+
+    def test_a_setup_failure_after_the_cluster_started_stops_it(self):
+        target = os.path.join(self.tmp, "target")
+        os.mkdir(target, 0o700)
+
+        def fail(*a, **k):
+            raise RuntimeError("migration")
+        with patched(p13.migrate, "migrate", fail):
+            res, code = self.go("--local-target", target)
+        self.assertEqual(code, 2)
+        self.assertTrue(res["cleanup"]["cluster_stopped"])
+        self.assertEqual(res["cleanup"]["work"], "removed")
+
+    # ------------------------------------------------------------ F-P13S1-08
+
+    def test_an_extra_rejected_candidate_fails(self):
+        args = self.rclone_local()
+        orig = p13.backup.discover
+
+        def discover(*a, **k):
+            best, seen = orig(*a, **k)
+            return best, seen + [p13.backup.Discovered("extra", None, "archive_signature_invalid")]
+        with patched(p13.backup, "discover", discover):
+            res, _ = self.go(*args)
+        self.assertEqual(res["outcome"], "fail")
+        self.assertFalse(res["checks"]["discovery_exactly_one"])
+
+    def test_a_build_beyond_the_pin_bound_fails(self):
+        target = os.path.join(self.tmp, "target")
+        os.mkdir(target, 0o700)
+        with patched(p13.archive, "PIN_SECONDS", -1):    # the writer's own pin keeps its default
+            res, _ = self.go("--local-target", target)
+        self.assertEqual(res["outcome"], "fail")
+        self.assertFalse(res["checks"]["build_within_pin_bound"])
 
     def test_an_existing_workdir_is_refused(self):
         os.mkdir(self.work)
