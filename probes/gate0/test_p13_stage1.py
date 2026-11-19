@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -21,6 +22,9 @@ p13 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p13)
 
 SMALL = ["--events", "120", "--payload-bytes", str(12 << 20), "--tagged", "8"]
+PG_BIN = os.environ.get("UPMS_PG_BIN") or os.path.join(HERE, "..", "..", ".dev", "env", "bin")
+TIMED = ["archive.build", "target.put", "target.verify", "target.move", "discover.fetch", "discover.total",
+         "test_restore", "generate.bulk", "digest.live", "digest.restored"]
 
 
 @contextlib.contextmanager
@@ -77,9 +81,11 @@ class Stage1(unittest.TestCase):
         self.assertTrue(all(res["checks"].values()))
         self.assertEqual(res["test_restore"]["payloads"]["referenced"], 120)
         self.assertEqual(res["record_for_record"]["live_tables_not_in_archive"], [])
-        self.assertEqual(res["cleanup"]["work"], "removed")
         self.assertTrue(res["cleanup"]["cluster_stopped"])
-        self.assertFalse(os.path.exists(self.work))
+        # A local target is never removed by the probe, so its kit stays (F-P13S1R-03).
+        self.assertTrue(res["cleanup"]["probe_kit_retained"])
+        self.assertEqual(res["cleanup"]["work"], "removed_except_retained")
+        self.assertEqual(os.listdir(self.work), ["retained"])
 
     def test_rclone_remote_publishes_in_order_and_is_removed_after(self):
         res, code = self.go(*self.rclone_local())
@@ -87,7 +93,13 @@ class Stage1(unittest.TestCase):
         self.assertEqual(res["publication"]["sequence"], p13.EXPECTED_SEQUENCE)
         self.assertEqual(res["cleanup"]["remote"], "removed")
         self.assertFalse(os.path.exists(self.folder))
+        self.assertFalse(res["cleanup"]["probe_kit_retained"])
+        self.assertEqual(res["cleanup"]["work"], "removed")
+        self.assertFalse(os.path.exists(self.work))
         self.assert_copy_removed(res)
+        for name in TIMED:                                    # F-P13S1R-01
+            self.assertIn(name, res["times_s"]["spans"])
+        self.assertEqual(p13.publication_sequence(res["times_s"]["events"]), p13.EXPECTED_SEQUENCE)
 
     # ------------------------------------------------------------ F-P13S1-01
 
@@ -135,11 +147,13 @@ class Stage1(unittest.TestCase):
         self.assertEqual(res["cleanup"]["work"], "removed_except_retained")
         self.assertEqual(os.listdir(self.work), ["retained"])
         self.assert_copy_removed(res)
-        # The retained kit opens the kept archive (F-P13S1-06).
+        # The retained kit opens the kept archive: full validation decrypts it (F-P13S1R-03).
         with open(kit) as f:
             kitobj = p13.archive.Kit.parse(f.read())
         path = os.path.join(self.folder, self.archives()[0])
-        self.assertTrue(p13.archive.verify_signature(path, kitobj))
+        v = p13.archive.validate(path, kitobj, os.path.join(self.tmp, "reopen"), pg_bin=PG_BIN)
+        self.assertEqual(v.manifest["payloads"], 120)
+        self.assertIn("target.put", res["times_s"]["spans"])          # F-P13S1R-01
 
     def test_a_failed_check_keeps_the_remote(self):
         args = self.rclone_local()
@@ -173,7 +187,8 @@ class Stage1(unittest.TestCase):
             res, code = self.go(*args)
         self.assertEqual((res["outcome"], code), ("pass", 0))
         self.assertEqual(res["cleanup"]["remote"], "error_TimeoutExpired")
-        self.assertEqual(res["cleanup"]["work"], "removed")
+        self.assertTrue(res["cleanup"]["probe_kit_retained"])          # the archive may remain
+        self.assertEqual(res["cleanup"]["work"], "removed_except_retained")
         self.assert_copy_removed(res)
 
     # ------------------------------------------------------------ F-P13S1-03
@@ -237,6 +252,35 @@ class Stage1(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertTrue(res["cleanup"]["cluster_stopped"])
         self.assertEqual(res["cleanup"]["work"], "removed")
+
+    def test_f_p13s1r_02_a_signal_while_postgresql_starts_still_stops_it(self):
+        target = os.path.join(self.tmp, "target")
+        os.mkdir(target, 0o700)
+        orig = p13.start_cluster
+
+        def started_then_signalled(cl):
+            orig(cl)
+            raise SystemExit(128 + signal.SIGTERM)       # after launch, before registration could matter
+        with patched(p13, "start_cluster", started_then_signalled):
+            res, code = self.go("--local-target", target)
+        self.assertEqual(code, 2)
+        self.assertTrue(res["cleanup"]["cluster_stopped"])
+        self.assertEqual(res["cleanup"]["work"], "removed")
+
+    def test_f_p13s1r_04_a_signal_during_cleanup_is_held_until_it_ends(self):
+        args = self.rclone_local()
+        orig = p13.stop_cluster
+
+        def signalled(cl):
+            os.kill(os.getpid(), signal.SIGTERM)          # arrives between cleanup steps
+            return orig(cl)
+        with patched(p13, "stop_cluster", signalled):
+            res, code = self.go(*args)
+        self.assertEqual(code, 2)                          # delivered once the cleanup ended
+        self.assertIn("error_SystemExit", res["reasons"])
+        self.assertEqual(res["cleanup"]["remote"], "removed")
+        self.assertEqual(res["cleanup"]["work"], "removed")
+        self.assert_copy_removed(res)
 
     # ------------------------------------------------------------ F-P13S1-08
 

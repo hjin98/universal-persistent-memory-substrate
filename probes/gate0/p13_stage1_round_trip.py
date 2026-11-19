@@ -28,11 +28,12 @@ Steps:
   6. Cleanup, each step attempted on its own and reported (F-P13S1-02): PostgreSQL is stopped;
      the probe folder is removed with hard delete only after a pass, only if it was absent or
      empty at admission and only if it then holds nothing but this run's archive (F-P13S1-01);
-     after any other outcome, or an exception or interrupt, it is kept, and the synthetic probe
-     kit is kept privately in ``<workdir>/retained/`` so the kept archive can be opened again
-     (F-P13S1-06). The work directory is removed unless ``--keep-work`` (which keeps the stopped
-     databases too), and never while PostgreSQL could not be stopped. The configuration copy is
-     removed last, whatever happened before.
+     after any other outcome, or an exception or interrupt, it is kept. The synthetic probe kit
+     is written to ``<workdir>/retained/`` before publication and kept there whenever an archive
+     may remain, so a kept archive can be opened again (F-P13S1R-03). The work directory is
+     removed unless ``--keep-work`` (which keeps the stopped databases too), and never while
+     PostgreSQL is not confirmed stopped. SIGINT, SIGTERM and SIGHUP are held during cleanup and
+     delivered after it; the configuration copy is removed in a ``finally`` (F-P13S1R-04).
 
 One configuration lineage (F-P13S1-03): the probe copies the rclone configuration once, checks
 the folder with that copy, and gives the same copy to the writer (which makes its own per-run
@@ -241,8 +242,8 @@ def start_instance(work: str, res: dict) -> dict:
         cl = Cluster()
     finally:
         tempfile.tempdir = saved
-    cl.start()
-    res["cluster"] = cl                                 # stopped by the cleanup, whatever fails next
+    res["cluster"] = cl                                 # registered before it can run (F-P13S1R-02)
+    start_cluster(cl)
     cl.create_database("upms")
     super_dsn = cl.conninfo("upms")
     migrate.migrate(super_dsn)
@@ -253,8 +254,8 @@ def start_instance(work: str, res: dict) -> dict:
     tenant = "p13-" + new_id()[:8]
     log_key = os.urandom(32)
     com = Committer(cl.conninfo("upms", "upms_core"), tenant, kms, os.urandom(32))
-    com.acquire()
     res["committer"] = com
+    com.acquire()
     ids = bootstrap.init_tenant(com, server_key=os.urandom(32), owner_credential=os.urandom(32),
                                 service_credentials={s: os.urandom(32) for s in bootstrap.SERVICES},
                                 quota_bytes=64 * GiB)
@@ -274,6 +275,19 @@ def tree_bytes(path: str) -> int:
 
 # ------------------------------------------------------------------ the run
 
+def start_cluster(cl) -> None:
+    """``Cluster.start`` without its deletion of the files on a failed start: the cleanup stops
+    the server, or confirms there is none, before anything is removed (F-P13S1R-02)."""
+    cl._run("initdb", "-D", cl.data, "--data-checksums", "-A", "trust", "-E", "UTF8", "--locale=C",
+            "-U", cl.superuser)
+    if cl.tcp:
+        listen = f"-c listen_addresses=127.0.0.1 -c port={cl.port} -c unix_socket_directories=''"
+    else:
+        listen = f"-c listen_addresses='' -c unix_socket_directories={cl.sock}"
+    cl._run("pg_ctl", "-D", cl.data, "-w", "-l", os.path.join(cl.root, "log"),
+            "-o", f"{listen} -c wal_level=replica -c synchronous_commit=on -c fsync=on", "start")
+
+
 def stop_cluster(cl) -> bool:
     """Stop PostgreSQL without deleting its files; True only once it is confirmed stopped."""
     for mode in ("fast", "immediate"):
@@ -283,8 +297,21 @@ def stop_cluster(cl) -> bool:
             return True
         except BaseException:
             continue
+    if not os.path.exists(os.path.join(cl.data, "PG_VERSION")):
+        return True                                     # never initialized: no server can run from it
     st = subprocess.run([os.path.join(cl.bin, "pg_ctl"), "-D", cl.data, "status"], capture_output=True)
     return st.returncode == 3                           # 3: no server running
+
+
+def retain_kit(work: str, text: str) -> None:
+    """The synthetic probe kit, private, beside nothing else in ``<workdir>/retained/``."""
+    d = os.path.join(work, "retained")
+    os.mkdir(d, 0o700)
+    fd = os.open(os.path.join(d, "probe-kit.txt"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def rclone_run(snap: str, *args: str, timeout: float) -> subprocess.CompletedProcess:
@@ -298,7 +325,11 @@ def run(args, result: dict, clock: Clock) -> int:
     try:
         return body(args, result, clock, st, res)
     finally:
-        cleanup(args, result, st, res)
+        try:
+            cleanup(args, result, st, res)
+        finally:
+            result["times_s"] = {"spans": dict(clock.spans), "points": dict(clock.points),
+                                 "events": list(clock.events)}                 # F-P13S1R-01
 
 
 def body(args, result: dict, clock: Clock, st: dict, res: dict) -> int:
@@ -354,6 +385,8 @@ def body(args, result: dict, clock: Clock, st: dict, res: dict) -> int:
     offer = backup.offer_kit(env["kms"], env["instance"])
     offer.activate(env["ops"], owner=env["ids"]["owner"], typed_code=offer.code, targets=[target])
     res["kit_text"] = offer.kit.dumps()                 # the probe kit: this synthetic instance's only
+    retain_kit(work, res["kit_text"])                   # before any copy can exist (F-P13S1R-03)
+    res["kit_retained"] = True
     tables = canonical_tables(env["super_dsn"])
     with clock.span("digest.live"):
         live = digests(env["super_dsn"], tables)
@@ -444,9 +477,15 @@ def body(args, result: dict, clock: Clock, st: dict, res: dict) -> int:
     return 0 if st["success"] else 1
 
 
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
 def cleanup(args, result: dict, st: dict, res: dict) -> None:
-    """Each step attempted on its own; its outcome reported, never assumed (F-P13S1-02)."""
+    """Each step attempted on its own; its outcome reported, never assumed (F-P13S1-02). SIGINT,
+    SIGTERM and SIGHUP are held until the cleanup ends, then delivered (F-P13S1R-04); the
+    configuration copy is removed in a ``finally`` in any case."""
     c = result["cleanup"] = {}
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
 
     def attempt(name, f):
         try:
@@ -454,54 +493,56 @@ def cleanup(args, result: dict, st: dict, res: dict) -> None:
         except BaseException as e:
             c[name] = f"error_{type(e).__name__}"
 
-    if res.get("committer") is not None:
-        attempt("committer_closed", lambda: (res["committer"].close(), True)[1])
-    if res.get("cluster") is not None:
-        attempt("cluster_stopped", lambda: stop_cluster(res["cluster"]))
-    if res.get("snap") is not None:
-        target = f"{args.remote.rstrip(':')}:{args.folder}"
+    try:
+        if res.get("committer") is not None:
+            attempt("committer_closed", lambda: (res["committer"].close(), True)[1])
+        if res.get("cluster") is not None:
+            attempt("cluster_stopped", lambda: stop_cluster(res["cluster"]))
+        if res.get("snap") is not None:
+            target = f"{args.remote.rstrip(':')}:{args.folder}"
 
-        def purge():
-            if not (st["success"] and st["admitted"]) or args.keep_remote:
-                return "kept" if st["published"] else "untouched"
-            listed = rclone_run(res["snap"], "lsf", target, timeout=600)
-            if listed.returncode != 0 or listed.stdout.split() != [res.get("archive_name")]:
-                return "kept_not_only_this_archive"
-            rclone_run(res["snap"], "purge", *backup.HARD_DELETE[args.backend], target, timeout=3600)
-            after = rclone_run(res["snap"], "lsf", target, timeout=600)
-            return "removed" if after.returncode != 0 and "directory not found" in after.stderr else "purge_failed"
-        attempt("remote", purge)
-    if not st["success"] and st["published"] and res.get("kit_text") and res.get("work"):
-        def retain():
-            d = os.path.join(res["work"], "retained")
-            os.makedirs(d, mode=0o700, exist_ok=True)
-            fd = os.open(os.path.join(d, "probe-kit.txt"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(res["kit_text"])
-            return True
-        attempt("probe_kit_retained", retain)
-    if res.get("work") is not None:
-        def remove_work():
-            if args.keep_work:
-                return "kept"
-            if res.get("cluster") is not None and c.get("cluster_stopped") is not True:
-                return "kept_postgresql_not_confirmed_stopped"
-            keep = {"retained"} if c.get("probe_kit_retained") is True else set()
-            for n in os.listdir(res["work"]):
-                if n not in keep:
-                    pth = os.path.join(res["work"], n)
-                    shutil.rmtree(pth, ignore_errors=True) if os.path.isdir(pth) else os.unlink(pth)
-            if not keep:
-                os.rmdir(res["work"])
-            left = sorted(os.listdir(res["work"])) if os.path.lexists(res["work"]) else []
-            return "removed" if not os.path.lexists(res["work"]) else (
-                "removed_except_retained" if left == ["retained"] else "partly_removed")
-        attempt("work", remove_work)
-    if res.get("snap_dir") is not None:
-        def remove_copy():
-            shutil.rmtree(res["snap_dir"], ignore_errors=True)
-            return not os.path.lexists(res["snap_dir"])
-        attempt("config_copy_removed", remove_copy)
+            def purge():
+                if not (st["success"] and st["admitted"]) or args.keep_remote:
+                    return "kept" if st["published"] else "untouched"
+                listed = rclone_run(res["snap"], "lsf", target, timeout=600)
+                if listed.returncode != 0 or listed.stdout.split() != [res.get("archive_name")]:
+                    return "kept_not_only_this_archive"
+                rclone_run(res["snap"], "purge", *backup.HARD_DELETE[args.backend], target, timeout=3600)
+                after = rclone_run(res["snap"], "lsf", target, timeout=600)
+                return "removed" if after.returncode != 0 and "directory not found" in after.stderr \
+                    else "purge_failed"
+            attempt("remote", purge)
+        # The kit stays while an archive may remain: anything published and not confirmed removed
+        # (a local target is never removed by the probe).
+        archive_may_remain = st["published"] and c.get("remote") != "removed"
+        if res.get("kit_retained"):
+            c["probe_kit_retained"] = archive_may_remain
+        if res.get("work") is not None:
+            def remove_work():
+                if args.keep_work:
+                    return "kept"
+                if res.get("cluster") is not None and c.get("cluster_stopped") is not True:
+                    return "kept_postgresql_not_confirmed_stopped"
+                keep = {"retained"} if res.get("kit_retained") and archive_may_remain else set()
+                for n in os.listdir(res["work"]):
+                    if n not in keep:
+                        pth = os.path.join(res["work"], n)
+                        shutil.rmtree(pth, ignore_errors=True) if os.path.isdir(pth) else os.unlink(pth)
+                if not keep:
+                    os.rmdir(res["work"])
+                left = sorted(os.listdir(res["work"])) if os.path.lexists(res["work"]) else []
+                return "removed" if not os.path.lexists(res["work"]) else (
+                    "removed_except_retained" if left == ["retained"] else "partly_removed")
+            attempt("work", remove_work)
+    finally:
+        try:
+            if res.get("snap_dir") is not None:
+                def remove_copy():
+                    shutil.rmtree(res["snap_dir"], ignore_errors=True)
+                    return not os.path.lexists(res["snap_dir"])
+                attempt("config_copy_removed", remove_copy)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, held)    # a held signal is delivered now
 
 
 def main(argv=None) -> int:
