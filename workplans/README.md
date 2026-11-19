@@ -375,6 +375,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_56_Change_History.md` | Change map | Profile 0.55 → 0.56 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_57.md` | Profile candidate | Profile 0.57: repairs F-P056-01 to 03 (P-15's oracle, the repoint limit, the header); no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_57_Change_History.md` | Change map | Profile 0.56 → 0.57 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_58.md` | Profile candidate | Profile 0.58: repairs F-P057-01 to 03 (P-15's oracle and recovery, the historical parents); no binding change |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_58_Change_History.md` | Change map | Profile 0.57 → 0.58 |
 | `UPMS_Review_Request_D4_0_48_Evidence_1_50.md` | Review request (OpenAI Astra) | D4 0.48 with evidence 1.50 and profile 0.54 |
 | `UPMS_D4_0_48_Evidence_1_50_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D4 0.48 with evidence 1.50 and profile 0.54, conditional on core 6.29 and annex 6.28; no new finding |
 | `UPMS_Owner_Questions_9_2026-11-15.md` | Owner questions (answered) | Ratify core 6.29 with annex 6.28 and D4 0.48 with evidence 1.50: ratified; backup defaults: confirmed (D-165); the cloud drive: Google Drive (D-166), signed in by the owner; recovery-kit custody: D-167 |
@@ -407,5 +409,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_0_56_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for profile 0.56: no SERIOUS CHALLENGE; F-P056-01 (P-15 can pass after a rotated refresh token is lost) blocking; F-P056-02 (repoint limit loses the on/off-machine distinction) and F-P056-03 (stale parents, date and status metadata) nonblocking; change map exact |
 | `UPMS_Review_Request_Pilot_Profile_0_57.md` | Review request (OpenAI Astra) | Profile 0.57, the repairs of F-P056-01 to 03 |
 | `UPMS_Pilot_Profile_Binding_0_57_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for profile 0.57: no SERIOUS CHALLENGE; F-P057-01 (a replacement during B's exchange passes) and F-P057-02 (overlapping outcomes, incomplete credential recovery) blocking; F-P057-03 (historical parents) nonblocking; F-P056-02 closed, F-P056-01 partly repaired; change map exact |
+| `UPMS_Review_Request_Pilot_Profile_0_58.md` | Review request (OpenAI Astra) | Profile 0.58, the repairs of F-P057-01 to 03 |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
