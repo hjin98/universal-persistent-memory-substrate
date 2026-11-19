@@ -487,3 +487,10 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the owner: "not every user have an available second machine … the backup is highly recommended but optional", with cloud drives as "probably the most practical" target.
 - **Affected:** core §§1, 4.3, 12.4, 12.7 (new), 13, 14.2, 14.3, 15, 16, 18; D1 1.22 and D2 1.11 unchanged. The accepted D4 0.41 and pilot profile still require the second node until their next revisions.
 - **Disposition:** ratified by the owner on 15 November 2026 with D4 0.48 and evidence 1.50, and the defaults confirmed as D-165 (`UPMS_Owner_Ratification_Core_6_29_D4_0_48_Evidence_1_50_2026-11-15.md`). Astra passed core 6.29 with annex 6.28 after three rounds (`UPMS_Core_6_29_Astra_Review.md`), and D4 0.48 with evidence 1.50 and profile 0.54 after eight (`UPMS_D4_0_48_Evidence_1_50_Astra_Review.md`). The D4 rounds also removed a restore rule inherited from D4 0.41 that inferred a historical commit from preconditions holding at an earlier state: an unknown outcome is now contained and resolved only by the owner's recorded disposition. Ratification was asked in `UPMS_Owner_Questions_9_2026-11-15.md`.
+
+## The pilot profile is ratified before Gate 0 (18 November 2026)
+
+- **Previous:** every pilot profile revision stayed a proposal until Gate 0, which was to accept a profile together with its evidence (profile 0.54 in the ratification of 15 November; D-165).
+- **Replacement:** the owner ratified profile 0.58 at its hash (`UPMS_Owner_Ratification_Pilot_Profile_0_58_2026-11-18.md`). Its instance bindings, including the exclusive cloud and local folders (D-171), the backup claim limits (D-168 to D-170, D-172) and probe P-15, are accepted-current. Gate 0 still judges the evidence bound to it.
+- **Trigger:** the owner's "Ratify 0.58", after Astra's PASS of 0.58 as a proposal (`UPMS_Pilot_Profile_Binding_0_58_Astra_Review.md`).
+- **Affected:** what counts as accepted-current authority (`AGENTS.md`); later profile changes need a reviewed and ratified revision, and a probe result that contradicts a binding (for example a P-15 Fail) needs one.
