@@ -54,7 +54,10 @@ FAKE = textwrap.dedent('''\
     text = open(conf).read()
     m = re.search(r"^token = (.*)$", text, re.M)
     tok = json.loads(m.group(1))
-    expired = tok["expiry"].startswith("2000")
+    from datetime import datetime, timezone
+    mm = re.fullmatch(r"(.{19})(\\.\\d+)?(Z|[+-]\\d\\d:\\d\\d)", tok["expiry"])
+    zone = "+00:00" if mm.group(3) == "Z" else mm.group(3)
+    expired = datetime.fromisoformat(mm.group(1) + (mm.group(2) or "")[:7] + zone) <= datetime.now(timezone.utc)
     if expired:
         if tok["refresh_token"] not in ctl["valid"]:
             print("invalid_grant", file=sys.stderr); sys.exit(1)
@@ -87,7 +90,7 @@ CONF = textwrap.dedent('''\
     type = drive
     client_id = cid
     scope = drive.file
-    token = {"access_token":"%s","token_type":"Bearer","refresh_token":"%s","expiry":"2026-11-19T10:00:00.5+00:00"}
+    token = {"access_token":"%s","token_type":"Bearer","refresh_token":"%s","expiry":"2999-11-19T10:00:00.5+00:00"}
     team_drive =
 ''') % (A0, R0)
 
@@ -125,8 +128,10 @@ class P15Case(unittest.TestCase):
         with open(os.path.join(self.bin, "control.json")) as f:
             return json.load(f)
 
-    def go(self, *extra, config=True):
+    def go(self, *extra, config=True, extra_config=None):
         argv = [*extra, "--rclone", self.rclone] + (["--config", self.config] if config else [])
+        if extra_config:
+            argv += ["--config", extra_config]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = p15.main(argv)
@@ -135,6 +140,8 @@ class P15Case(unittest.TestCase):
         for secret in ("SECRET", "cid"):
             self.assertNotIn(secret, text)
         self.assertNotIn(self.tmp, text)          # no machine path
+        import hashlib
+        self.assertNotIn(hashlib.sha256(CONF.encode()).hexdigest(), text)
         return json.loads(text), code
 
     def leftovers(self):
@@ -143,6 +150,15 @@ class P15Case(unittest.TestCase):
     def original(self):
         with open(self.config) as f:
             return f.read()
+
+    def reconnect(self, refresh="R-reconnected-SECRET"):
+        """What `rclone config reconnect` leaves: a new token in the original, valid at the provider."""
+        self.write_conf(CONF.replace(R0, refresh).replace(A0, "A-reconnected-SECRET"))
+        ctl = self.ctl()
+        ctl["valid"].append(refresh)
+        ctl["steps"] = []
+        with open(os.path.join(self.bin, "control.json"), "w") as f:
+            json.dump(ctl, f)
 
 
 class Outcomes(P15Case):
@@ -338,30 +354,151 @@ class Expire(P15Case):
 
 
 class Cleanup(P15Case):
-    def test_cleanup_removes_kept_copies_once_the_original_lists(self):
-        self.control(steps=["fail"])
+    def test_cleanup_after_reconnect_removes_the_copies(self):
+        self.control(steps=["rotate"])
         self.go()
         self.assertEqual(len(self.leftovers()), 2)
-        self.control(steps=[])
-        res, code = self.go("cleanup")
-        self.assertEqual((res["done"], code), (True, 0))
+        self.reconnect()
+        res, code = self.go("cleanup", "--reconnected")
+        self.assertEqual((res["done"], res["copies_removed"], code), (True, 2, 0))
         self.assertEqual(self.leftovers(), [])
-        call = self.ctl()["calls"][0]["argv"]
+        call = self.ctl()["calls"][-1]["argv"]
         self.assertEqual(call[call.index("--config") + 1], self.config)
+
+    def test_f_p15_01_a_cached_access_token_does_not_authorize_removal(self):
+        # A replaced R0 and invalidated it; the original still lists on its cached access token.
+        self.control(steps=["rotate"])
+        self.go()
+        self.assertTrue(p15.listing(self.rclone, self.config, "upms-gdrive:", None))   # the trap
+        res, code = self.go("cleanup")
+        self.assertEqual((res["done"], res["reason"], code), (False, "reconnect_not_confirmed", 3))
+        res, _ = self.go("cleanup", "--reconnected")                 # claimed, but nothing rewritten
+        self.assertEqual((res["done"], res["reason"]), (False, "config_unchanged_since_the_run"))
+        self.assertEqual(len(self.leftovers()), 2)
 
     def test_cleanup_keeps_copies_while_the_original_does_not_list(self):
         self.control(steps=["rotate"])
         self.go()
-        self.control(steps=["fail"])
-        res, code = self.go("cleanup")
-        self.assertEqual((res["done"], code), (False, 3))
-        self.assertIn("rclone config reconnect", res["next"])
+        self.reconnect()
+        self.control(steps=["fail"], valid=self.ctl()["valid"])
+        res, code = self.go("cleanup", "--reconnected")
+        self.assertEqual((res["done"], res["reason"], code), (False, "original_does_not_list", 3))
         self.assertEqual(len(self.leftovers()), 2)
+
+    def test_copies_of_a_run_without_exchanges_go_without_reconnect(self):
+        orig, calls = p15.expire, []
+        def second_fails(path, section):
+            calls.append(path)
+            if len(calls) == 2:
+                raise p15.Stop("token_line_not_unique")
+            return orig(path, section)
+        p15.expire = second_fails
+        try:
+            res, _ = self.go()
+        finally:
+            p15.expire = orig
+        self.assertEqual((res["outcome"], res["copies_kept"]), ("inconclusive", 2))
+        self.assertEqual(self.ctl().get("calls", []), [])
+        res, code = self.go("cleanup")
+        self.assertEqual((res["done"], code), (True, 0))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_f_p15_03_cleanup_with_another_configuration_removes_nothing(self):
+        self.control(steps=["rotate"])
+        self.go()
+        other = os.path.join(self.cdir, "other.conf")
+        with open(other, "w") as f:
+            f.write(CONF.replace(R0, "R-other-SECRET"))
+        os.chmod(other, 0o600)
+        res, code = self.go("cleanup", "--reconnected", config=False, extra_config=other)
+        self.assertEqual((res["done"], res["copies_found"], res["copies_of_other_runs"], code), (False, 0, 2, 3))
+        self.assertEqual(len(self.leftovers()), 2)
+
+    def test_f_p15_03_cleanup_with_another_remote_removes_nothing(self):
+        self.control(steps=["rotate"])
+        self.go()
+        self.reconnect()
+        res, _ = self.go("cleanup", "--reconnected", "--remote", "other:")
+        self.assertEqual((res["done"], res["copies_of_other_runs"]), (False, 2))
+        self.assertEqual(len(self.leftovers()), 2)
+
+    def test_an_unidentified_copy_directory_is_not_removed(self):
+        d = os.path.join(self.cdir, ".upms-run-p15-probe-a-abcdefgh")
+        os.mkdir(d, 0o700)
+        res, code = self.go("cleanup")
+        self.assertEqual((res["done"], res["copies_unidentified"], code), (False, 1, 3))
+        self.assertTrue(os.path.isdir(d))
 
     def test_cleanup_with_nothing_kept(self):
         res, code = self.go("cleanup")
         self.assertEqual((res["done"], res["copies_found"], code), (True, 0, 0))
         self.assertEqual(self.ctl().get("calls", []), [])
+
+    def test_the_run_record_is_private(self):
+        self.control(steps=["fail"])
+        self.go()
+        for d in self.leftovers():
+            path = os.path.join(self.cdir, d, p15.RUN_FILE)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            with open(path) as f:
+                ident = json.load(f)
+            self.assertEqual((ident["config"], ident["remote"], ident["exchanges_started"]),
+                             (os.path.realpath(self.config), "upms-gdrive:", True))
+
+
+class Interrupts(P15Case):
+    def patched(self, name, fn, *argv):
+        orig = getattr(p15, name)
+        setattr(p15, name, fn)
+        try:
+            return self.go(*argv)
+        finally:
+            setattr(p15, name, orig)
+
+    def test_f_p15_02_an_interrupt_in_b_after_a_replaced_is_a_fail(self):
+        self.control(steps=["rotate"])
+        orig, n = p15.listing, []
+        def b_interrupted(*a, **k):
+            n.append(1)
+            if len(n) == 2:
+                raise KeyboardInterrupt
+            return orig(*a, **k)
+        res, code = self.patched("listing", b_interrupted)
+        self.assertEqual((res["outcome"], code), ("fail", 1))
+        self.assertIn("error_KeyboardInterrupt", res["reasons"])
+        self.assertFalse(res["copies"]["A"]["refresh_token_equals_r0"])
+        self.assertEqual(len(self.leftovers()), 2)
+
+    def test_f_p15_04_an_interrupt_in_version_discovery_gives_json(self):
+        def boom(*a, **k):
+            raise KeyboardInterrupt
+        res, code = self.patched("rclone_version", boom)
+        self.assertEqual((res["outcome"], code), ("inconclusive", 2))
+        self.assertIn("error_KeyboardInterrupt", res["reasons"])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_f_p15_04_an_interrupt_in_cleanup_gives_json(self):
+        def boom(*a, **k):
+            raise KeyboardInterrupt
+        res, code = self.patched("kept", boom, "cleanup")
+        self.assertEqual((res["done"], res["reason"], code), (False, "error_KeyboardInterrupt", 3))
+
+    def test_an_unlistable_configuration_directory_is_unknown(self):
+        res, _ = self.patched("kept", lambda c: None)
+        self.assertIn("config_directory_unlistable", res["reasons"])
+        res, code = self.patched("kept", lambda c: None, "cleanup")
+        self.assertEqual((res["done"], res["reason"], code), (False, "config_directory_unlistable", 3))
+
+    def test_a_failed_removal_after_a_pass_is_reported(self):
+        orig = p15.shutil.rmtree
+        p15.shutil.rmtree = lambda *a, **k: None
+        try:
+            res, code = self.go()
+        finally:
+            p15.shutil.rmtree = orig
+        self.assertEqual((res["outcome"], res["copies_removed"], code), ("pass", False, 0))
+        self.assertIn("remove it by hand", res["next"])
+        self.assertEqual(len(self.leftovers()), 2)
 
 
 if __name__ == "__main__":

@@ -9,26 +9,33 @@ when rclone uses it (D-172). This probe looks for a replacement in two exchanges
 ``run`` (the default):
   1. Read the original configuration once: its SHA-256, the remote's ``token`` and its
      refresh token R0, kept in memory only.
-  2. Make two private copies, A and B, with the archive writer's own function, and set the
-     access-token expiry in both in the past.
+  2. Make two private copies, A and B, with the archive writer's own function, record in each
+     copy's directory which configuration and remote the run used, and set the access-token
+     expiry in both copies in the past.
   3. List the remote with A, then with B, each with ``--config`` and the writer's
      environment (``PATH`` only), so R0 is exchanged twice.
-  4. Reread both copies and the original, and decide exactly one outcome, in this order:
-     **fail** (either copy's refresh token differs from R0), **inconclusive** (any listing,
-     write-back, parse or comparison failed, or the original changed), **pass**.
+  4. Reread every copy that exists and the original, even after a failure or an interrupt
+     (F-P15-02), and decide exactly one outcome, in this order: **fail** (a copy's refresh
+     token differs from R0), **inconclusive** (any listing, write-back, parse or comparison
+     failed, the original changed, or the run stopped early), **pass**.
   5. After a pass, remove both copies. After any other outcome, keep them, private and
      unchanged, until the owner has working access again (``cleanup``).
 
-``cleanup``: lists the remote with the original configuration. If that works, it removes
-the kept copies; if not, it says to sign in again with ``rclone config reconnect`` first.
+``cleanup`` removes only the copies of a run that used this configuration and this remote
+(F-P15-03). Where that run started an exchange, a listing proves nothing (a cached access
+token can serve it after its refresh token stopped working, F-P15-01), so cleanup also
+requires the owner's ``--reconnected`` (they signed in again with ``rclone config reconnect``
+on this configuration) and that the configuration has changed since the run; then a listing
+with it must succeed. Copies of a run that stopped before any exchange go without that.
 
-Output: one JSON document on stdout, credential-free. No token, no token digest and no
-subprocess output is printed; each listing's stderr is kept in a private file in its own
-copy's directory, for the owner only, and goes with it. The configuration's path is not
-printed either (it names the owner's home directory). A run refuses to start while copies
-of an earlier run are kept (no rerun before recovery).
+Output: one JSON document on stdout, credential-free, also after a failure or an interrupt
+that Python can catch (F-P15-04; not after SIGKILL or power loss). No token, no token digest,
+no exception text and no subprocess output is printed; each listing's stderr is kept in a
+private file in its own copy's directory, for the owner only, and goes with it. The
+configuration's path is not printed either (it names the owner's home directory). A run
+refuses to start while copies of an earlier run are kept (no rerun before recovery).
 
-Exit status: 0 pass, 1 fail, 2 inconclusive, 3 cleanup not done.
+Exit status: 0 pass or cleanup done, 1 fail, 2 inconclusive, 3 cleanup not done.
 """
 import argparse
 import configparser
@@ -44,13 +51,17 @@ import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
-from upms.backup import _snapshot_config  # noqa: E402  the archive writer's own copy
+try:
+    from upms.backup import _snapshot_config  # the archive writer's own copy
+except Exception:                                  # reported as a fixed reason, never a traceback
+    _snapshot_config = None
 
 PROBE = "P-15"
 COPIES = ("p15-probe-a", "p15-probe-b")          # the tenant ids naming the two copies
 PAST = "2000-01-01T00:00:00Z"
 LIST_TIMEOUT_S = 300
 ENCRYPTED = b"# Encrypted rclone configuration File"
+RUN_FILE = "probe-run.json"                       # private: which configuration and remote, digest
 
 
 class Stop(Exception):
@@ -96,6 +107,27 @@ def read_bytes(path: str) -> bytes:
     finally:
         os.close(fd)
     return b"".join(chunks)
+
+
+def write_private(path: str, data: bytes) -> None:
+    """Replace ``path`` atomically with ``data``, mode 0600."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".write-")
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            rest = memoryview(data)
+            while rest:
+                rest = rest[os.write(fd, rest):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def token_of(data: bytes, section: str) -> dict:
@@ -160,31 +192,35 @@ def expire(path: str, section: str) -> None:
             hits += 1
     if hits != 1:
         raise Stop("token_line_not_unique")
-    out = "".join(lines).encode("utf-8")
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".expire-")
-    try:
-        os.fchmod(fd, 0o600)
-        rest = memoryview(out)
-        while rest:
-            rest = rest[os.write(fd, rest):]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+    write_private(path, "".join(lines).encode("utf-8"))
 
 
-def kept(config: str) -> list[str]:
-    """Copy directories of earlier probe runs beside the configuration."""
+def kept(config: str) -> list[str] | None:
+    """Copy directories of probe runs beside the configuration; ``None`` when the directory
+    cannot be listed (unknown, not empty)."""
     parent = os.path.dirname(os.path.abspath(config))
     pat = re.compile(r"^\.upms-run-(%s)-[A-Za-z0-9_]{8}$" % "|".join(map(re.escape, COPIES)))
     try:
         return sorted(os.path.join(parent, n) for n in os.listdir(parent) if pat.fullmatch(n))
     except OSError:
-        return []
+        return None
+
+
+def record(d: str, ident: dict) -> None:
+    write_private(os.path.join(d, RUN_FILE), json.dumps(ident, sort_keys=True).encode("utf-8"))
+
+
+def identity(d: str) -> dict | None:
+    try:
+        v = json.loads(read_bytes(os.path.join(d, RUN_FILE)))
+    except (OSError, ValueError):
+        return None
+    return v if isinstance(v, dict) else None
 
 
 def listing(rclone: str, config: str, remote: str, err_path: str | None) -> bool:
-    """One listing of the remote's top level; True when rclone exits 0. Output is never printed."""
+    """One listing of the remote's top level; True when rclone exits 0. Output is never printed.
+    An interrupt kills and reaps rclone (``subprocess.run``) and propagates."""
     try:
         with open(err_path or os.devnull, "wb") as err:
             if err_path:
@@ -211,19 +247,55 @@ def decide(per: dict, original_unchanged, reasons: list[str]) -> str:
     return "inconclusive" if reasons else "pass"
 
 
+def observe(copies, per, section, r0, a0, config, digest0, reasons) -> bool | None:
+    """Read-only final observation of every copy that exists and of the original. Runs after
+    any outcome of the exchanges, so a replacement already persisted is seen (F-P15-02).
+    Returns whether the original is unchanged (``None`` when unknown)."""
+    checked = now()
+    for (path, _), name in zip(copies, "AB"):
+        entry = per.setdefault(name, {})
+        entry.setdefault("listing_ok", None)
+        try:
+            tok = token_of(read_bytes(path), section)
+        except (OSError, Stop):
+            entry.update(parsed=False, written_back=False, refresh_token_equals_r0=None)
+            continue
+        except BaseException as e:
+            reasons.append(f"observation_error_{type(e).__name__}")
+            entry.update(parsed=None, written_back=None, refresh_token_equals_r0=None)
+            continue
+        exp, acc = expiry_of(tok), tok.get("access_token")
+        entry["parsed"] = True
+        entry["written_back"] = bool(exp is not None and exp > checked and isinstance(acc, str) and acc
+                                     and not same(acc, a0))
+        entry["refresh_token_equals_r0"] = same(tok["refresh_token"], r0)
+    if config is None or digest0 is None:
+        return None
+    try:
+        return hashlib.sha256(read_bytes(config)).hexdigest() == digest0
+    except BaseException:
+        return None
+
+
 def run(args) -> tuple[dict, int]:
-    started = now()
-    result = {"probe": PROBE, "profile": "0.58", "remote": args.remote, "rclone": rclone_version(args.rclone),
-              "started_utc": stamp(started)}
+    result = {"probe": PROBE, "profile": "0.58", "remote": args.remote, "started_utc": stamp(now())}
     section = args.remote.rstrip(":")
     copies: list[tuple[str, str]] = []            # (path, directory) of A and B
-    per = {}
+    per: dict = {}
     reasons: list[str] = []
+    config = digest0 = r0 = None
+    a0 = ""
     try:
+        result["rclone"] = rclone_version(args.rclone)
+        if _snapshot_config is None:
+            raise Stop("archive_writer_unavailable")
         config = args.config or default_config(args.rclone)
         if config is None:
             raise Stop("config_path_unknown")
-        if kept(config):
+        found = kept(config)
+        if found is None:
+            raise Stop("config_directory_unlistable")
+        if found:
             raise Stop("copies_of_an_earlier_run_kept_run_cleanup_first")
         try:
             original = read_bytes(config)
@@ -233,79 +305,115 @@ def run(args) -> tuple[dict, int]:
         tok0 = token_of(original, section)
         r0 = tok0["refresh_token"]
         a0 = tok0.get("access_token") if isinstance(tok0.get("access_token"), str) else ""
+        ident = {"config": os.path.realpath(config), "remote": args.remote, "digest0": digest0,
+                 "exchanges_started": False}
         for tenant in COPIES:
             path, d = _snapshot_config(config, tenant)
             if path is None:
                 raise Stop("copy_refused")          # not a private regular file of this user, or changed
             copies.append((path, d))
+            record(d, ident)
             if hashlib.sha256(read_bytes(path)).hexdigest() != digest0:
                 raise Stop("original_changed_during_copy")
             expire(path, section)
             if expiry_of(token_of(read_bytes(path), section)) != expiry_of({"expiry": PAST}):
                 raise Stop("expiry_not_set")
+        ident["exchanges_started"] = True          # recorded before the first exchange can begin
+        for _, d in copies:
+            record(d, ident)
         for (path, d), name in zip(copies, "AB"):
-            per[name] = {"listing_ok": listing(args.rclone, path, args.remote, os.path.join(d, "stderr.txt"))}
-        checked = now()
-        for (path, _), name in zip(copies, "AB"):
-            entry = per[name]
-            try:
-                tok = token_of(read_bytes(path), section)
-            except (OSError, Stop):
-                entry.update(parsed=False, written_back=False, refresh_token_equals_r0=None)
-                continue
-            exp = expiry_of(tok)
-            acc = tok.get("access_token")
-            entry["parsed"] = True
-            entry["written_back"] = bool(exp is not None and exp > checked and isinstance(acc, str) and acc
-                                         and not same(acc, a0))
-            entry["refresh_token_equals_r0"] = same(tok["refresh_token"], r0)
-        try:
-            result["original_unchanged"] = hashlib.sha256(read_bytes(config)).hexdigest() == digest0
-        except OSError:
-            result["original_unchanged"] = None
+            per[name] = {"listing_ok": None}
+            per[name]["listing_ok"] = listing(args.rclone, path, args.remote, os.path.join(d, "stderr.txt"))
     except Stop as s:
         reasons.append(str(s))
     except BaseException as e:                     # interrupted or unexpected: never a pass
         reasons.append(f"error_{type(e).__name__}")
-    outcome = decide(per, result.get("original_unchanged"), reasons)
+    if copies and r0 is not None:
+        result["original_unchanged"] = observe(copies, per, section, r0, a0, config, digest0, reasons)
     result["copies"] = per
+    outcome = decide(per, result.get("original_unchanged"), reasons)
     result["outcome"] = outcome
     if reasons:
         result["reasons"] = reasons
     if outcome == "pass":
-        for _, d in copies:
-            shutil.rmtree(d, ignore_errors=True)
-        left = [d for _, d in copies if os.path.lexists(d)]
-        result["copies_removed"] = not left
+        try:
+            for _, d in copies:
+                shutil.rmtree(d, ignore_errors=True)
+            result["copies_removed"] = not any(os.path.lexists(d) for _, d in copies)
+        except BaseException as e:
+            result["copies_removed"] = False
+            result.setdefault("reasons", []).append(f"removal_error_{type(e).__name__}")
+        if not result["copies_removed"]:
+            result["next"] = ("The pass stands, but a copy holding credentials is left beside the configuration "
+                              "(a directory named .upms-run-p15-probe-*); remove it by hand.")
     else:
         result["copies_kept"] = len(copies)
         if copies:
-            result["recovery"] = ("The original may no longer work. Keep the copies; do not rerun. Restore access "
-                                  "(a configuration that still lists, or `rclone config reconnect "
-                                  f"{args.remote}`), then run this script with `cleanup`.")
+            result["recovery"] = ("The original may no longer work. Keep the copies; do not rerun. Sign in again "
+                                  f"with `rclone config reconnect {args.remote}` on this configuration, then run "
+                                  "this script with `cleanup --reconnected`.")
     result["finished_utc"] = stamp(now())
     return result, {"pass": 0, "fail": 1}.get(outcome, 2)
 
 
 def cleanup(args) -> tuple[dict, int]:
-    result = {"probe": PROBE, "action": "cleanup", "remote": args.remote, "at_utc": stamp(now())}
-    config = args.config or default_config(args.rclone)
-    if config is None:
-        result.update(done=False, reason="config_path_unknown")
+    result = {"probe": PROBE, "action": "cleanup", "remote": args.remote, "at_utc": stamp(now()), "done": False}
+    try:
+        config = args.config or default_config(args.rclone)
+        if config is None:
+            result["reason"] = "config_path_unknown"
+            return result, 3
+        dirs = kept(config)
+        if dirs is None:
+            result["reason"] = "config_directory_unlistable"
+            return result, 3
+        mine, unidentified, other = [], 0, 0
+        for d in dirs:
+            ident = identity(d)
+            if ident is None:
+                unidentified += 1
+            elif ident.get("config") == os.path.realpath(config) and ident.get("remote") == args.remote:
+                mine.append((d, ident))
+            else:
+                other += 1
+        result.update(copies_found=len(mine), copies_unidentified=unidentified, copies_of_other_runs=other)
+        if not mine:
+            result["done"] = not unidentified and not other
+            if not result["done"]:
+                result["reason"] = "only_copies_this_cleanup_may_not_remove"
+            return result, 0 if result["done"] else 3
+        if any(i.get("exchanges_started") is not False for _, i in mine):
+            if not args.reconnected:
+                result.update(reason="reconnect_not_confirmed",
+                              next=f"Sign in again with `rclone config reconnect {args.remote}` on this "
+                                   "configuration, then run cleanup with --reconnected.")
+                return result, 3
+            try:
+                current = hashlib.sha256(read_bytes(config)).hexdigest()
+            except OSError:
+                current = None
+            if current is None or any(current == i.get("digest0") for _, i in mine):
+                result.update(reason="config_unchanged_since_the_run",
+                              next=f"The configuration is as the run left it; `rclone config reconnect "
+                                   f"{args.remote}` rewrites it. Sign in again, then rerun cleanup.")
+                return result, 3
+            if not listing(args.rclone, config, args.remote, None):
+                result.update(reason="original_does_not_list",
+                              next=f"Sign in again with `rclone config reconnect {args.remote}`, then rerun cleanup.")
+                return result, 3
+        for d, _ in mine:
+            shutil.rmtree(d, ignore_errors=True)
+        left = sum(os.path.lexists(d) for d, _ in mine)
+        result["copies_removed"] = len(mine) - left
+        result["done"] = left == 0 and not unidentified and not other
+        if left:
+            result["reason"] = "removal_failed"
+        elif not result["done"]:
+            result["reason"] = "only_copies_this_cleanup_may_not_remove"
+        return result, 0 if result["done"] else 3
+    except BaseException as e:
+        result["reason"] = f"error_{type(e).__name__}"
         return result, 3
-    dirs = kept(config)
-    result["copies_found"] = len(dirs)
-    if not dirs:
-        result["done"] = True
-        return result, 0
-    if not listing(args.rclone, config, args.remote, None):
-        result.update(done=False, reason="original_does_not_list",
-                      next=f"Sign in again with `rclone config reconnect {args.remote}`, then rerun cleanup.")
-        return result, 3
-    for d in dirs:
-        shutil.rmtree(d, ignore_errors=True)
-    result["done"] = not kept(config)
-    return result, 0 if result["done"] else 3
 
 
 def main(argv=None) -> int:
@@ -314,10 +422,17 @@ def main(argv=None) -> int:
     ap.add_argument("--remote", default="upms-gdrive:")
     ap.add_argument("--config", default=None, help="rclone configuration (default: `rclone config file`)")
     ap.add_argument("--rclone", default="rclone")
+    ap.add_argument("--reconnected", action="store_true",
+                    help="cleanup: you signed in again with `rclone config reconnect` on this configuration")
     args = ap.parse_args(argv)
     if not args.remote.endswith(":") or ":" in args.remote[:-1]:
         ap.error("--remote must be a remote name ending in ':'")
-    result, code = (run if args.action == "run" else cleanup)(args)
+    try:
+        result, code = (run if args.action == "run" else cleanup)(args)
+    except BaseException as e:                     # last boundary: a fixed reason, never a traceback
+        result = {"probe": PROBE, "action": args.action, "outcome": "inconclusive",
+                  "reasons": [f"error_{type(e).__name__}"]}
+        code = 2 if args.action == "run" else 3
     print(json.dumps(result, indent=2, sort_keys=True))
     return code
 
