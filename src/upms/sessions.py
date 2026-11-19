@@ -72,9 +72,9 @@ def session_open(committer: Committer, *, owner: str, transmitter: str, request_
                 return {"session_id": row[0], "resumed": True}
         parent = None
         if forked_from_key is not None:
-            p = txn.conn.execute(
+            p = txn.conn.execute(          # the open session under the key, else the latest ended one
                 "SELECT session_id FROM canonical.session WHERE tenant_id = %s AND session_key_hmac = %s"
-                " AND principal_id = %s",
+                " AND principal_id = %s ORDER BY (ended_by_restore IS NULL) DESC, commit_position DESC LIMIT 1",
                 (txn.tenant_id, _key_hmac(committer, forked_from_key), owner)).fetchone()
             if p is None:
                 raise UpmsError("not_found_or_unauthorized")     # F-I3-11: fail closed

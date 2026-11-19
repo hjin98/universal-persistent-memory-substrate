@@ -57,8 +57,12 @@ ALTER TABLE canonical.scope ADD COLUMN containment text REFERENCES canonical.res
 ALTER TABLE canonical.scope_config ADD COLUMN restore_ref text REFERENCES canonical.restore_record;
 ALTER TABLE canonical.permission_revision ADD COLUMN restore_ref text REFERENCES canonical.restore_record;
 
--- Every session that existed before an unproven restore is ended (§14.6).
+-- Every session that existed before an unproven restore is ended (§14.6). A stable session
+-- key binds at most one session that is not ended; ended ones keep their history (F-R6A-05).
 ALTER TABLE canonical.session ADD COLUMN ended_by_restore text REFERENCES canonical.restore_record;
+DROP INDEX canonical.session_key_unique;
+CREATE UNIQUE INDEX session_key_unique ON canonical.session (tenant_id, session_key_hmac)
+  WHERE session_key_hmac IS NOT NULL AND ended_by_restore IS NULL;
 
 -- ---------------------------------------------------------------- outcomes and receipts (§14.4 step 3)
 

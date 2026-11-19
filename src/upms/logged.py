@@ -172,9 +172,16 @@ class LoggedOperations:
             except UpmsError as e:
                 return self._refuse_unlogged(binding, operation, e, scope=None)
             scope = state.get("scope_id")
-            if scope in self.contained:
+            if scope in self.contained and operation not in RESTORE_OPERATIONS:
                 raise UpmsError("restore_unresolved", scope=scope)
+            if pending is not None and pending["position"] in self.unresolved:
+                # A retry of an entry restore left unresolved is never executed (F-R6A-01).
+                raise UpmsError("restore_unresolved", scope=entry_scope(pending))
             if row is not None:
+                if row[4] is not None and operation not in RESTORE_OPERATIONS:
+                    logged = next((e.body for e in self.log.entries() if e.position == row[4]), None)
+                    if logged is not None and entry_scope(logged) in self.contained:
+                        raise UpmsError("restore_unresolved", scope=entry_scope(logged))
                 return self._stored(binding, operation, handler, state, row, request_id)
             if pending is None:
                 try:
@@ -189,6 +196,11 @@ class LoggedOperations:
                     if e.code not in TERMINAL:
                         raise
                     return self._refuse_unlogged(binding, operation, e, scope=scope)
+                # Scope-level admission by the scope the entry would contain, which for kinds that
+                # name no scope is its result scope (F-R6A-01).
+                admit = scope or p.result_scope
+                if admit in self.contained and operation not in RESTORE_OPERATIONS:
+                    raise UpmsError("restore_unresolved", scope=admit)
                 body = {"kind": handler.kind, "time": _now(), "request_binding": binding,
                         "allocated_ids": p.allocated_ids, "result_id": new_id(),
                         "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
@@ -233,10 +245,14 @@ class LoggedOperations:
             apply=_never)                       # compares digests: idempotency_conflict if different
         log_position = row[4]
         if log_position is not None:
-            if log_position not in self.log.resolved():
-                entry = next(e.body for e in self.log.entries() if e.position == log_position)
+            entry = next((e.body for e in self.log.entries() if e.position == log_position), None)
+            if entry is not None and log_position not in self.log.resolved():
                 self._decide(entry, CommitResult(row[3], row[1], replay.result, True, row[2]),
                              request_id)
+            if entry is not None:
+                # Before a stored result returns, what it implies is durable too (F-R6A-02).
+                self._after_commit(entry, CommitResult(row[3], row[1], replay.result, True, row[2]),
+                                   request_id)
             try:
                 self.log.flush_pending()
             except rl.CopyUnavailable:
@@ -268,6 +284,9 @@ class LoggedOperations:
 
     def _resolve(self, entry: dict, *, request_id: str | None) -> CommitResult:
         """Steps 3 and 4 for one entry, from the entry alone; None if its scope is contained."""
+        if entry["position"] in self.unresolved:
+            # No rule decides an entry restore left unresolved, at start-up or on a retry (F-R6A-01).
+            raise UpmsError("restore_unresolved", scope=entry_scope(entry))
         handler = self.handlers[entry["kind"]]
         binding = entry["request_binding"]
         conn = self.committer._connection()
@@ -373,7 +392,26 @@ class LoggedOperations:
         from the log and the canonical store alone."""
         with self._lock:
             self.log.flush_pending()
-            return self._resolve_before(self.log.head + 1)
+            out = self._resolve_before(self.log.head + 1)
+            self.complete_implied()
+            return out
+
+    def complete_implied(self) -> None:
+        """Every committed entry's implications, appended where a crash left them out: a
+        ``restore_resolution`` whose disposition is missing gets it (SC-D445-01, F-R6A-02)."""
+        decided = self.log.resolved()
+        for e in self.log.entries():
+            b = e.body
+            d = decided.get(b["position"])
+            if b["kind"] in rl.OPERATION_KINDS and d is not None and d.body["kind"] == "commit" \
+                    and hasattr(self.handlers.get(b["kind"]), "after_commit"):
+                self._after_commit(b, CommitResult(d.body.get("canonical_position"), "committed", {}, True,
+                                                   d.body.get("result_ref")), None)
+
+
+# Operations that act on restore's own state and may run while a scope is contained: the owner's
+# resolutions and reviews, and the restore record (§14.4 step 3, §14.6).
+RESTORE_OPERATIONS = frozenset({"restore", "restore_resolution", "restore_review"})
 
 
 def entry_scope(body: dict) -> str:

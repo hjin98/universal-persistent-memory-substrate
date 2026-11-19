@@ -106,14 +106,14 @@ def session_grant(conn: psycopg.Connection, session_id: str, scope_id: str,
 
 
 def _grant_letters(grant: dict) -> set[str]:
-    letters = set()
-    if grant.get("read"):
+    letters = set()                     # only a literal True grants (F-R6A-04)
+    if grant.get("read") is True:
         letters.add("r")
-    if grant.get("write_own") or grant.get("write_others"):
+    if grant.get("write_own") is True or grant.get("write_others") is True:
         letters.add("w")
-    if grant.get("curate"):
+    if grant.get("curate") is True:
         letters.add("c")
-    if grant.get("manage"):
+    if grant.get("manage") is True:
         letters.add("m")
     return letters
 
@@ -218,6 +218,9 @@ def require_scope(conn: psycopg.Connection, caller: Caller, scope_id: str, right
         raise UpmsError("not_found_or_unauthorized")
     contained = containment(conn, caller, scope_id)
     if contained is not None:
+        # Only a caller that could read the scope outside containment learns of it (F-R6A-07).
+        if "r" not in rights:
+            raise UpmsError("not_found_or_unauthorized")
         raise UpmsError("scope_contained", restore_id=contained)
     if right not in rights:
         raise UpmsError("forbidden")

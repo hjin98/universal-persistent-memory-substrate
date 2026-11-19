@@ -71,6 +71,11 @@ from .errors import UpmsError
 from .ids import is_id, new_id
 from .logged import LoggedOperations, PermissionRevision, Prepared, VOID_REASON, entry_scope
 from .objectstore import ObjectStore
+from .bootstrap import DEFAULT_SESSION_GRANT
+from .capture import LANGUAGE_PROCESSOR
+
+# The processor bindings this slice builds; a review may bind only these (F-R6A-04).
+KNOWN_PROCESSORS = frozenset({LANGUAGE_PROCESSOR})
 
 FAULT_CLASS = "machine_loss"            # an archive restore (§14.3; reading I-42)
 LOG_KEY_SECRET = "upms/log_key"
@@ -169,6 +174,12 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
 
 # ==================================================================== step 2: the proof
 
+def _cannot_apply(position: int, kind: str) -> UpmsError:
+    """A decided entry this slice cannot re-establish: the restore stops, closed (F-R6A-08). A known
+    outcome is never dispositioned as though it were unknown."""
+    return UpmsError("unsupported_in_slice", reason="replay_cannot_apply", position=position, kind=kind)
+
+
 @dataclass
 class Proof:
     proven: bool
@@ -177,20 +188,35 @@ class Proof:
     heads: dict
 
 
-def _chain(log_key: bytes, raw: bytes) -> list[rl.Entry]:
-    frames, _ = rl.read_frames(raw)
-    return rl.authenticated_prefix(log_key, frames)
+class DamagedLog(rl.LogError):
+    """A log copy holds a complete frame that does not authenticate, or bytes beyond the archive's
+    manifest: restore refuses it rather than read a shorter chain as the whole (F-R6A-06)."""
 
 
-def prove(log_key: bytes, archive_log: bytes, surviving: bytes | None, in_place: bool) -> Proof:
+def _chain(log_key: bytes, raw: bytes, *, torn_tail_allowed: bool) -> list[rl.Entry]:
+    frames, end = rl.read_frames(raw)
+    chain = rl.authenticated_prefix(log_key, frames)
+    if len(chain) != len(frames):
+        raise DamagedLog(f"complete frame {len(chain) + 1} does not authenticate")
+    if end != len(raw) and not torn_tail_allowed:
+        raise DamagedLog("trailing bytes after the last complete frame")
+    return chain
+
+
+def prove(log_key: bytes, archive_log: bytes, surviving: bytes | None, in_place: bool,
+          archive_last: int | None = None) -> Proof:
     """§14.4 step 2 for an archive restore without the online replica.
 
-    The chains must agree at every position both hold (otherwise a log copy was altered or
-    belongs elsewhere: ``restore_unproven`` cannot be repaired by choosing one). Only the
-    live writer's surviving log in place, whose head is at least every other head found,
-    proves the latest position; the archive's log never does."""
-    a = _chain(log_key, archive_log)
-    s = _chain(log_key, surviving) if surviving is not None else []
+    Every complete frame of either log must authenticate as one chain; the archive's log must
+    end exactly at its manifest's last position. Only a surviving log may end in a torn tail
+    (a write that never completed, §14.2 (b)), which is dropped. Anything else is refused, not
+    read as a shorter proof (F-R6A-06). The chains must agree at every position both hold.
+    Only the live writer's surviving log in place, whose head is at least every other head
+    found, proves the latest position; the archive's log never does."""
+    a = _chain(log_key, archive_log, torn_tail_allowed=False)
+    if archive_last is not None and len(a) != archive_last:
+        raise DamagedLog("the archive's log does not end at its manifest's last position")
+    s = _chain(log_key, surviving, torn_tail_allowed=True) if surviving is not None else []
     for x, y in zip(a, s):
         if x.framed != y.framed:
             raise rl.PositionConflict(x.position)
@@ -216,18 +242,19 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
         return {"state": "not_confirmed"}
     places = Places(data_dir)
     _fresh(admin_conninfo, places)
-    os.makedirs(data_dir, mode=0o700)
-    restore_id = new_id()
-    loaded = _load(v, admin_conninfo, places, pg_bin, restore_id)
-    hook("restore.after_load")
-    log_key = loaded["log_key"]
+    # The proof is classified before anything is written, so a damaged log changes nothing.
+    log_key = bytes.fromhex(v.keys()["log_key"])
     with open(v.part("log/log.bin"), "rb") as f:
         archive_log = f.read()
     surviving = None
     if surviving_log is not None:
         with open(surviving_log, "rb") as f:
             surviving = f.read()
-    proof = prove(log_key, archive_log, surviving, surviving_log_in_place)
+    proof = prove(log_key, archive_log, surviving, surviving_log_in_place, archive_last=m["log"]["last"])
+    os.makedirs(data_dir, mode=0o700)
+    restore_id = new_id()
+    _load(v, admin_conninfo, places, pg_bin, restore_id)
+    hook("restore.after_load")
     local = rl.FileLogCopy(places.log)
     local.replace_from(1, proof.frames)
     now = _now()
@@ -390,8 +417,8 @@ def replay(ops: LoggedOperations, restore_id: str, head: int) -> dict:
             continue
         handler = ops.handlers.get(b["kind"])
         d = decisions.get(b["position"])
-        if handler is None:
-            leave(b)                            # a kind this slice cannot apply keeps its scope closed
+        if d is None and handler is None:
+            leave(b)                            # outcome unknown, and nothing here could apply it
             continue
         if d is None:
             conn = committer._connection()
@@ -413,10 +440,11 @@ def replay(ops: LoggedOperations, restore_id: str, head: int) -> dict:
                 try:
                     committer.internal(lambda txn: handler.apply_decided(txn, b))
                 except (UpmsError, rl.LogError):
-                    leave(b)
-                    continue
+                    raise _cannot_apply(b["position"], b["kind"]) from None
                 ops._after_commit(b, CommitResult(row[2], "committed", stored, True, row[1]), None)
             continue
+        if d["kind"] == "commit" and handler is None:
+            raise _cannot_apply(b["position"], b["kind"])
         try:
             if d["kind"] == "commit":
                 committer.internal(lambda txn: (handler.apply_decided(txn, b),
@@ -431,7 +459,7 @@ def replay(ops: LoggedOperations, restore_id: str, head: int) -> dict:
             else:
                 committer.internal(lambda txn: _recreate_row(txn, b, d, restore_id))
         except (UpmsError, rl.LogError):
-            leave(b)                            # an entry that cannot be applied keeps its scope closed
+            raise _cannot_apply(b["position"], b["kind"]) from None
     # An entry a later resolution in this log dispositioned is no longer unresolved.
     unresolved = [p for p in unresolved if p in ops.unresolved]
     return {"unresolved_entries": unresolved, "missing_references": missing, "applied": applied,
@@ -647,11 +675,19 @@ def resolve(ops: LoggedOperations, *, owner: str, position: int, choice: str,
     """The owner's resolution of one restore-unresolved entry, then, for ``--reissue``, the new
     request through the ordinary path. A repeated resolution of a dispositioned entry returns the
     first disposition, and logs nothing."""
-    for e in ops.log.entries():
-        if e.body["kind"] == "disposition" and e.body["decides"] == position:
-            return {"disposition": e.body, "repeated": True}
-    r = ops.run(principal=owner, request_id=request_id or f"resolve:{position}:{choice}",
-                operation="restore_resolution", args={"position": position, "choice": choice})
+    rid = request_id or f"resolve:{position}:{choice}"
+    args = {"position": position, "choice": choice}
+    binding = ops.committer.binding(owner, rid, "restore_resolution", args)
+    conn = ops.committer._connection()
+    known = ops.committer.stored(conn, binding) is not None or ops._pending_for(binding) is not None
+    if not known:
+        # A new request: authorized first; then a repeated target returns its first disposition.
+        # A known request identity is a retry of R, replayed or refused as a conflict (F-R6A-03).
+        _require_owner(conn, owner)
+        for e in ops.log.entries():
+            if e.body["kind"] == "disposition" and e.body["decides"] == position:
+                return {"disposition": e.body, "repeated": True}
+    r = ops.run(principal=owner, request_id=rid, operation="restore_resolution", args=args)
     out = {"resolution": r}
     if r.outcome == "committed" and choice == "reissue":
         old = next(e.body for e in ops.log.entries() if e.position == position)
@@ -685,17 +721,22 @@ class RestoreReview:
     kind = "restore_review"
 
     def validate(self, args: dict) -> dict:
+        """Closed and content-free before anything is logged (F-R6A-04): the grant has exactly the
+        default grant's fields, each a Boolean; processors are bindings this slice knows."""
         if set(args) != {"scope_id", "restore_id", "eligible_processors", "entries", "default_session_grant"} \
                 or not is_id(args["scope_id"]) or not is_id(args["restore_id"]) \
                 or not isinstance(args["eligible_processors"], list) \
-                or not all(isinstance(p, str) for p in args["eligible_processors"]) \
-                or not isinstance(args["default_session_grant"], dict):
+                or not all(isinstance(p, str) and p in KNOWN_PROCESSORS for p in args["eligible_processors"]):
             raise UpmsError("plan_invalid", reason="review_arguments")
+        g = args["default_session_grant"]
+        if not isinstance(g, dict) or set(g) != set(DEFAULT_SESSION_GRANT) \
+                or not all(isinstance(v, bool) for v in g.values()):
+            raise UpmsError("plan_invalid", reason="review_session_grant")
         entries = PermissionRevision().validate({"scope_id": args["scope_id"], "expected_revision": 1,
                                                  "entries": args["entries"]})["entries"]
         return {"review_scope": args["scope_id"], "restore_id": args["restore_id"],
                 "eligible_processors": sorted(set(args["eligible_processors"])), "entries": entries,
-                "default_session_grant": args["default_session_grant"]}
+                "default_session_grant": {k: g[k] for k in sorted(DEFAULT_SESSION_GRANT)}}
 
     def authorize(self, conn, principal: str, state: dict) -> None:
         row = conn.execute("SELECT owner FROM canonical.scope WHERE scope_id = %s",

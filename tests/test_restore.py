@@ -10,7 +10,7 @@ from unittest import mock
 
 import psycopg
 
-from upms import archive, authz, crypto, recovery_log as rl, restore, sessions
+from upms import archive, authz, backup, crypto, recovery_log as rl, restore, sessions
 from upms.capture import capture_direct, parse_payload_ref
 from upms.committer import Committer, derive_request_key
 from upms.errors import UpmsError
@@ -221,6 +221,66 @@ class ArchiveOnly(RestoreCase):
                 c.acquire()
             self.assertIn(e.exception.code, ("restore_incomplete", "restore_unproven"), point)
 
+    def extended(self, bodies: list[dict]) -> bytes:
+        """The source log followed by authenticated entries with these bodies."""
+        raw = self.local_log.raw()
+        chain = rl.authenticated_prefix(LOG_KEY, rl.read_frames(raw)[0])
+        prev, pos, out = chain[-1].digest, len(chain), raw
+        for b in bodies:
+            pos += 1
+            e = rl.frame(LOG_KEY, {**b, "position": pos, "previous_digest": prev, "time": "2026-11-19T00:00:00+00:00"})
+            out, prev = out + e.framed, e.digest
+        return out
+
+    def test_r06_a_damaged_frame_after_the_archive_head_is_refused_not_read_as_proof(self):
+        v = self.validated(self.path)
+        archive_log = open(v.part("log/log.bin"), "rb").read()
+        good = self.extended([{"kind": "commit", "decides": 1, "canonical_position": 1, "result_ref": new_id(),
+                               "created": []}] * 2)
+        frames, _ = rl.read_frames(good)
+        bad = bytearray(frames[-2]); bad[-1] ^= 1           # frame P+1 fails, P+2 is complete
+        damaged = b"".join(frames[:-2]) + bytes(bad) + frames[-1]
+        with self.assertRaises(restore.DamagedLog):
+            restore.prove(LOG_KEY, archive_log, damaged, True, archive_last=v.manifest["log"]["last"])
+        with self.assertRaises(restore.DamagedLog):
+            restore.prove(LOG_KEY, archive_log + b"\x00\x01", None, False, archive_last=v.manifest["log"]["last"])
+        with self.assertRaises(restore.DamagedLog):     # an archive log longer than its manifest says
+            restore.prove(LOG_KEY, b"".join(frames[:v.manifest["log"]["last"] + 1]), None, False,
+                          archive_last=v.manifest["log"]["last"])
+        torn = restore.prove(LOG_KEY, archive_log, good + frames[-1][:9], True,
+                             archive_last=v.manifest["log"]["last"])
+        self.assertTrue(torn.proven)                      # a torn tail is the supported case
+        # And begin refuses before writing anything.
+        admin, core, data = self.fresh()
+        path = os.path.join(self.dir("damaged"), "local.log")
+        with open(path, "wb") as f:
+            f.write(damaged)
+        with self.assertRaises(restore.DamagedLog):
+            restore.begin(v, admin_conninfo=admin, core_conninfo=core, data_dir=data, pg_bin=PG_BIN,
+                          confirm=lambda info: True, surviving_log=path, surviving_log_in_place=True)
+        self.assertFalse(os.path.exists(data))
+
+    def test_r08_a_decided_entry_this_slice_cannot_apply_refuses_the_restore(self):
+        binding = {"principal": self.owner, "request_ref": "a" * 64, "request_digest": "b" * 64}
+        n = len(rl.authenticated_prefix(LOG_KEY, rl.read_frames(self.local_log.raw())[0]))
+        log = self.extended([
+            {"kind": "tombstone", "request_binding": binding, "allocated_ids": [], "needed_refs": [],
+             "replayable_state": {"scope_id": self.ids["scope"]}, "preconditions": {},
+             "result_scope": self.ids["scope"], "result_id": new_id()},
+            {"kind": "commit", "decides": n + 1, "canonical_position": 1, "result_ref": new_id(), "created": []}])
+        admin, core, data = self.fresh()
+        path = os.path.join(self.dir("unapplied"), "local.log")
+        with open(path, "wb") as f:
+            f.write(log)
+        with self.assertRaises(UpmsError) as e:
+            restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                          pg_bin=PG_BIN, confirm=lambda info: True, surviving_log=path, surviving_log_in_place=True)
+        self.assertEqual(e.exception.fields["reason"], "replay_cannot_apply")
+        c = Committer(core, self.tenant, crypto.LocalKeyStore(restore.Places(data).keys), os.urandom(32))
+        with self.assertRaises(UpmsError) as e:
+            c.acquire()
+        self.assertEqual(e.exception.code, "restore_incomplete")
+
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
 class SurvivingLog(RestoreCase):
@@ -250,6 +310,22 @@ class SurvivingLog(RestoreCase):
                 pass
         cls.pending_position = cls.log.head
         cls.surviving = cls.local_log.raw()
+        # A scope-less kind left pending the same way (F-R6A-01): a backup configuration change.
+        # Resolve the permission entry first in the source, so this log holds only the new one.
+        cls.ops.resolve_unresolved()
+        with psycopg.connect(cls.super_dsn, autocommit=True) as conn:
+            cfg = backup.current_config(conn, cls.tenant)
+        cls.config_rid = new_id()
+        cls.config_args = {"replica_enabled": False, "targets": cfg["targets"],
+                           "recovery_public_key": cfg["recovery_public_key"],
+                           "signing_public_key": cfg["signing_public_key"]}
+        with mock.patch.object(cls.committer, "commit_bound", side_effect=Crash("before_commit")):
+            try:
+                backup.set_config(cls.ops, owner=cls.owner, request_id=cls.config_rid, **cls.config_args)
+            except Crash:
+                pass
+        cls.config_position = cls.log.head
+        cls.surviving_config = cls.local_log.raw()
 
     @classmethod
     def sql_cls(cls, query, params=()):
@@ -283,8 +359,10 @@ class SurvivingLog(RestoreCase):
     def test_an_altered_log_is_refused(self):
         frames, _ = rl.read_frames(self.surviving)
         other = rl.frame(LOG_KEY, {**rl.parse(LOG_KEY, frames[0]).body, "time": "2000-01-01T00:00:00+00:00"})
-        with self.assertRaises(rl.PositionConflict):
+        with self.assertRaises(rl.LogError):         # a conflicting entry, or a chain it breaks
             restore.prove(LOG_KEY, b"".join(frames[:2]), other.framed + b"".join(frames[1:]), True)
+        with self.assertRaises(rl.PositionConflict):  # two authenticated chains that disagree
+            restore.prove(LOG_KEY, b"".join(frames[:2]), other.framed, True)
 
     def test_retry_after_restore_returns_the_result_or_its_receipt(self):
         out = self.restore(self.path, surviving=self.surviving, in_place=True)
@@ -367,7 +445,6 @@ class SurvivingLog(RestoreCase):
         conn = c._connection()
         cfg = conn.execute("SELECT revision_no, recovery_public_key, signing_public_key FROM canonical.backup_config"
                            " ORDER BY revision_no DESC LIMIT 1").fetchone()
-        from upms import backup
         backup.set_config(ops, owner=self.owner, replica_enabled=False, targets=[tgt],
                           recovery_public_key=cfg[1], signing_public_key=cfg[2])
         store = ObjectStore(restore.Places(out["data"]).objects)
@@ -388,6 +465,60 @@ class SurvivingLog(RestoreCase):
         self.assertEqual(self.q(second["core"], "SELECT outcome FROM canonical.idempotency WHERE log_position = %s",
                                 (self.pending_position,)), [("dispositioned",)])
 
+    # ---------------------------------------------------------------- repairs of Astra's review
+
+    def test_r01_a_retry_of_an_unresolved_entry_without_a_scope_is_never_executed(self):
+        out = self.restore(self.path, surviving=self.surviving_config, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        self.assertIn(self.config_position, ops.unresolved)
+        head = log.head
+        with self.assertRaises(UpmsError) as e:
+            backup.set_config(ops, owner=self.owner, request_id=self.config_rid, **self.config_args)
+        self.assertEqual(e.exception.code, "restore_unresolved")
+        self.assertEqual(log.head, head)                   # neither executed nor decided
+        # A new request of the same scope-less kind is refused while its result scope is contained.
+        with self.assertRaises(UpmsError) as e:
+            backup.set_config(ops, owner=self.owner, request_id=new_id(), **self.config_args)
+        self.assertEqual(e.exception.code, "restore_unresolved")
+        self.assertEqual(log.head, head)
+
+    def test_r02_a_resolution_interrupted_before_its_disposition_completes_on_retry_and_at_startup(self):
+        for path in ("retry", "startup"):
+            out = self.restore(self.path, surviving=self.surviving, in_place=True)
+            c, kms, log, ops = self.opened(out)
+            handler = ops.handlers["restore_resolution"]
+            with mock.patch.object(handler, "after_commit", side_effect=Crash("before_disposition")):
+                with self.assertRaises(Crash):
+                    restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside",
+                                    request_id="r-" + path)
+            self.assertNotIn(self.pending_position, {e.body["decides"] for e in log.entries()
+                                                     if e.body["kind"] == "disposition"})
+            if path == "retry":
+                restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside",
+                                request_id="r-" + path)
+            else:
+                c.close()
+                c, kms, log, ops = self.opened(out)          # restart
+                self.assertIn(self.pending_position, ops.unresolved)
+                ops.resolve_unresolved()
+            self.assertIn(self.pending_position, {e.body["decides"] for e in log.entries()
+                                                  if e.body["kind"] == "disposition"}, path)
+            self.assertEqual(ops.contained, {}, path)
+
+    def test_r03_a_repeated_resolution_keeps_authorization_and_request_identity(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside",
+                        request_id="r1")
+        with self.assertRaises(UpmsError) as e:              # the same request identity, another meaning
+            restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+                            request_id="r1")
+        self.assertEqual(e.exception.code, "idempotency_conflict")
+        with self.assertRaises(UpmsError) as e:              # a service learns nothing
+            restore.resolve(ops, owner=self.ids["services"]["mcp"], position=self.pending_position,
+                            choice="set_aside")
+        self.assertEqual(e.exception.code, "forbidden")
+
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
 class Containment(RestoreCase):
@@ -399,6 +530,10 @@ class Containment(RestoreCase):
         cls.before_session = sessions.session_open(
             cls.committer, owner=cls.owner, transmitter=cls.ids["services"]["mcp"], request_id=new_id(),
             integration_name="codex", integration_build="t", binding="conservative").result["session_id"]
+        cls.keyed = sessions.session_open(
+            cls.committer, owner=cls.owner, transmitter=cls.ids["services"]["mcp"], request_id=new_id(),
+            integration_name="codex", integration_build="t", binding="per_session",
+            session_key="stable-key-K").result["session_id"]
         cls.path = cls.archive_cls()
         cls.note = cls.sql_cls("SELECT revision_id FROM canonical.event WHERE tenant_id = %s LIMIT 1",
                                (cls.tenant,))[0][0]
@@ -455,12 +590,66 @@ class Containment(RestoreCase):
     def test_an_agent_session_cannot_review(self):
         out = self.restore(self.path)
         c, kms, log, ops = self.opened(out)
+        items = restore.review_items(c._connection(), self.ids["scope"])
         r = ops.run(principal=self.ids["services"]["mcp"], request_id=new_id(), operation="restore_review",
                     args={"scope_id": self.ids["scope"], "restore_id": out["restore_id"],
-                          "eligible_processors": [], "entries": [{"who": "owner", "rights": "rwcm"}],
-                          "default_session_grant": {}})
+                          "eligible_processors": items["eligible_processors"],
+                          "entries": items["permission_entries"],
+                          "default_session_grant": items["default_session_grant"]})
         self.assertEqual(r.outcome, "void")
         self.assertIn(r.result["error"], ("forbidden", "not_found_or_unauthorized"))
+
+    def test_r04_a_review_refuses_content_and_mistyped_grants_before_logging(self):
+        out = self.restore(self.path)
+        c, kms, log, ops = self.opened(out)
+        head = log.head
+        base = restore.review_items(c._connection(), self.ids["scope"])
+        for grant, procs in (({"read": "false", "notes": "private payload text"}, base["eligible_processors"]),
+                             ({**base["default_session_grant"], "read": "false"}, base["eligible_processors"]),
+                             ({**base["default_session_grant"], "extra": True}, base["eligible_processors"]),
+                             (base["default_session_grant"], ["some.other.processor"])):
+            r = restore.review(ops, owner=self.owner, scope_id=self.ids["scope"], restore_id=out["restore_id"],
+                               eligible_processors=procs, entries=base["permission_entries"],
+                               default_session_grant=grant, request_id=new_id())
+            self.assertEqual(r.outcome, "void")
+            self.assertEqual(r.result["error"], "plan_invalid")
+        self.assertEqual(log.head, head)
+        self.assertNotIn(b"private payload text", log.local.raw())
+
+    def test_r05_a_stable_session_key_reconnects_after_its_session_was_ended(self):
+        out = self.restore(self.path)
+        c, kms, log, ops = self.opened(out)
+        r = sessions.session_open(c, owner=self.owner, transmitter=self.ids["services"]["mcp"], request_id=new_id(),
+                                  integration_name="codex", integration_build="t", binding="per_session",
+                                  session_key="stable-key-K")
+        self.assertEqual(r.outcome, "committed", r.result)
+        self.assertFalse(r.result["resumed"])
+        self.assertNotEqual(r.result["session_id"], self.keyed)
+        again = sessions.session_open(c, owner=self.owner, transmitter=self.ids["services"]["mcp"],
+                                      request_id=new_id(), integration_name="codex", integration_build="t",
+                                      binding="per_session", session_key="stable-key-K")
+        self.assertEqual(again.result["session_id"], r.result["session_id"])   # the new one resumes
+
+    def test_r07_containment_is_not_disclosed_to_a_write_only_session(self):
+        out = self.restore(self.path)
+        c, kms, log, ops = self.opened(out)
+        s = self.session(c)
+        with psycopg.connect(out["admin"], autocommit=True) as conn:   # a grant without read
+            conn.execute("INSERT INTO canonical.scope_config (scope_id, revision_no, tenant_id, commit_position,"
+                         " committed_at, eligible_processors, narrative_language, quota_bytes, default_session_grant)"
+                         " SELECT scope_id, revision_no + 1, tenant_id, commit_position, committed_at,"
+                         " eligible_processors, narrative_language, quota_bytes,"
+                         " default_session_grant || '{\"read\": false}'::jsonb FROM canonical.scope_config"
+                         " WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1", (self.ids["scope"],))
+        conn = c._connection()
+        codes = []
+        for scope in (self.ids["scope"], new_id()):
+            try:
+                authz.require_scope(conn, authz.Caller(self.owner, s), scope, "w")
+                codes.append("served")
+            except UpmsError as e:
+                codes.append(e.code)
+        self.assertEqual(codes, ["not_found_or_unauthorized", "not_found_or_unauthorized"])
 
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
@@ -547,3 +736,4 @@ class ReplayDecisions(RestoreCase):
         self.assertEqual(r.outcome, "void")
         self.assertEqual(r.result["error"], "revision_conflict")
         self.assertEqual(r.result["result_missing_since_restore"], out["restore_id"])
+
