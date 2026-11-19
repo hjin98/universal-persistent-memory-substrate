@@ -1,0 +1,25 @@
+{
+  "copies": {
+    "A": {
+      "listing_ok": true,
+      "parsed": true,
+      "refresh_token_equals_r0": true,
+      "written_back": true
+    },
+    "B": {
+      "listing_ok": true,
+      "parsed": true,
+      "refresh_token_equals_r0": true,
+      "written_back": true
+    }
+  },
+  "copies_removed": true,
+  "finished_utc": "2026-11-19T08:10:09Z",
+  "original_unchanged": true,
+  "outcome": "pass",
+  "probe": "P-15",
+  "profile": "0.58",
+  "rclone": "rclone v1.76.0",
+  "remote": "upms-gdrive:",
+  "started_utc": "2026-11-19T08:10:08Z"
+}
