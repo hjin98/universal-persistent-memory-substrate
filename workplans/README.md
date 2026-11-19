@@ -406,5 +406,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Pilot_Profile_0_56.md` | Review request (OpenAI Astra) | Profile 0.56 against 0.55 and D-168 to D-172 |
 | `UPMS_Pilot_Profile_Binding_0_56_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for profile 0.56: no SERIOUS CHALLENGE; F-P056-01 (P-15 can pass after a rotated refresh token is lost) blocking; F-P056-02 (repoint limit loses the on/off-machine distinction) and F-P056-03 (stale parents, date and status metadata) nonblocking; change map exact |
 | `UPMS_Review_Request_Pilot_Profile_0_57.md` | Review request (OpenAI Astra) | Profile 0.57, the repairs of F-P056-01 to 03 |
+| `UPMS_Pilot_Profile_Binding_0_57_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for profile 0.57: no SERIOUS CHALLENGE; F-P057-01 (a replacement during B's exchange passes) and F-P057-02 (overlapping outcomes, incomplete credential recovery) blocking; F-P057-03 (historical parents) nonblocking; F-P056-02 closed, F-P056-01 partly repaired; change map exact |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
