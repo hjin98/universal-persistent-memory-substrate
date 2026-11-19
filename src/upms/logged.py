@@ -178,7 +178,7 @@ class LoggedOperations:
                 # A retry of an entry restore left unresolved is never executed (F-R6A-01).
                 raise UpmsError("restore_unresolved", scope=entry_scope(pending))
             if row is not None:
-                if row[4] is not None and operation not in RESTORE_OPERATIONS:
+                if row[4] is not None and operation not in SCOPE_ADMISSION_EXEMPT:
                     logged = next((e.body for e in self.log.entries() if e.position == row[4]), None)
                     if logged is not None and entry_scope(logged) in self.contained:
                         raise UpmsError("restore_unresolved", scope=entry_scope(logged))
@@ -199,7 +199,7 @@ class LoggedOperations:
                 # Scope-level admission by the scope the entry would contain, which for kinds that
                 # name no scope is its result scope (F-R6A-01).
                 admit = scope or p.result_scope
-                if admit in self.contained and operation not in RESTORE_OPERATIONS:
+                if admit in self.contained and operation not in SCOPE_ADMISSION_EXEMPT:
                     raise UpmsError("restore_unresolved", scope=admit)
                 body = {"kind": handler.kind, "time": _now(), "request_binding": binding,
                         "allocated_ids": p.allocated_ids, "result_id": new_id(),
@@ -412,6 +412,9 @@ class LoggedOperations:
 # Operations that act on restore's own state and may run while a scope is contained: the owner's
 # resolutions and reviews, and the restore record (§14.4 step 3, §14.6).
 RESTORE_OPERATIONS = frozenset({"restore", "restore_resolution", "restore_review"})
+# Kinds admitted by scope even while their result scope is contained: the backup writer's
+# inventory, which keeps running (§14.6) and names no scope of its own (reading I-49).
+SCOPE_ADMISSION_EXEMPT = RESTORE_OPERATIONS | {"archive_copy"}
 
 
 def entry_scope(body: dict) -> str:

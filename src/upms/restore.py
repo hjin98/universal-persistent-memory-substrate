@@ -33,8 +33,9 @@ the instance. The steps:
      outcome, and the matching decision is appended; with no row, the entry is
      **unresolved**: never decided ``commit`` or ``void``, its scope contained
      (``restore_unresolved``), listed in the restore record (SC-D442-01);
-   - an entry whose kind this slice cannot apply (no handler), or whose application
-     fails, is unresolved too: its scope stays closed.
+   - a known committed outcome (a ``commit`` decision, or a committed row) that this
+     slice cannot re-establish (no handler, or an application that fails) refuses the
+     restore, which stays closed: a known outcome is never treated as unknown (I-51).
    Needed references found nowhere are listed as ``missing_references``. Then
    tombstones purge restored payloads.
 4. **The restore record** is a log-first operation of kind ``restore`` by the tenant's
@@ -65,7 +66,7 @@ from psycopg.types.range import Range
 
 from . import archive, backup, crypto, recovery_log as rl
 from .capture import parse_payload_ref
-from .committer import CommitResult, Committer, Txn, derive_request_key
+from .committer import CommitResult, Committer, Txn, derive_request_key, request_ref
 from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -193,13 +194,22 @@ class DamagedLog(rl.LogError):
     manifest: restore refuses it rather than read a shorter chain as the whole (F-R6A-06)."""
 
 
+def _torn(tail: bytes) -> bool:
+    """Whether bytes after the last complete frame can be an append that never completed: an
+    incomplete length header, or an admissible length with the frame incomplete (F-R6R-01)."""
+    if len(tail) < 4:
+        return True
+    n = int.from_bytes(tail[:4], "big")
+    return n <= rl.MAX_ENTRY_BYTES and len(tail) < 4 + n + rl.MAC_BYTES
+
+
 def _chain(log_key: bytes, raw: bytes, *, torn_tail_allowed: bool) -> list[rl.Entry]:
     frames, end = rl.read_frames(raw)
     chain = rl.authenticated_prefix(log_key, frames)
     if len(chain) != len(frames):
         raise DamagedLog(f"complete frame {len(chain) + 1} does not authenticate")
-    if end != len(raw) and not torn_tail_allowed:
-        raise DamagedLog("trailing bytes after the last complete frame")
+    if end != len(raw) and not (torn_tail_allowed and _torn(raw[end:])):
+        raise DamagedLog("bytes after the last complete frame are not an incomplete append")
     return chain
 
 
@@ -417,9 +427,6 @@ def replay(ops: LoggedOperations, restore_id: str, head: int) -> dict:
             continue
         handler = ops.handlers.get(b["kind"])
         d = decisions.get(b["position"])
-        if d is None and handler is None:
-            leave(b)                            # outcome unknown, and nothing here could apply it
-            continue
         if d is None:
             conn = committer._connection()
             row = conn.execute("SELECT outcome, result_ref, commit_position FROM canonical.idempotency"
@@ -428,6 +435,8 @@ def replay(ops: LoggedOperations, restore_id: str, head: int) -> dict:
             if row is None:
                 leave(b)                        # its outcome cannot be established (SC-D442-01)
                 continue
+            if row[0] == "committed" and handler is None:
+                raise _cannot_apply(b["position"], b["kind"])    # a known outcome (F-R6R-04)
             stored = committer.open_result(conn, row[1])
             code = stored.get("error")
             if row[0] == "void" and code not in VOID_REASON or \
@@ -690,9 +699,32 @@ def resolve(ops: LoggedOperations, *, owner: str, position: int, choice: str,
     r = ops.run(principal=owner, request_id=rid, operation="restore_resolution", args=args)
     out = {"resolution": r}
     if r.outcome == "committed" and choice == "reissue":
-        old = next(e.body for e in ops.log.entries() if e.position == position)
-        out["reissue"] = _reissue(ops, old, r.result["reissue_request"])
+        out["reissue"] = _deliver_reissue(ops, binding)
     return out
+
+
+def _deliver_reissue(ops: LoggedOperations, binding: dict):
+    """The reissued request N, by its own pre-allocated identity (§14.4 step 3; F-R6R-02, F-R6R-03).
+
+    N's identity comes from R's logged state, never from R's result, which may survive a
+    restore only as a receipt. If N already has a stored result, that result is returned; if
+    it is pending, it completes by its own identity; only if it was never submitted is it
+    built, from the state at that moment, once."""
+    c = ops.committer
+    row = c.stored(c._connection(), binding)
+    r_entry = next(e.body for e in ops.log.entries() if e.position == row[4])
+    s = r_entry["replayable_state"]
+    principal, nid = s["old_binding"]["principal"], s["reissue_request"]
+    ref = request_ref(c.request_key, c.tenant_id, principal, nid)
+    done = c._connection().execute(
+        "SELECT outcome, result_ref, commit_position FROM canonical.idempotency WHERE tenant_id = %s"
+        " AND principal = %s AND request_ref = %s", (c.tenant_id, principal, ref)).fetchone()
+    if done is not None:
+        return CommitResult(done[2], done[0], c.open_result(c._connection(), done[1]), True, done[1])
+    if ops._pending_reference(principal, ref):
+        return "pending"
+    old = next(e.body for e in ops.log.entries() if e.position == s["old_position"])
+    return _reissue(ops, old, nid)
 
 
 def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:

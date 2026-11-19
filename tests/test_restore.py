@@ -250,6 +250,14 @@ class ArchiveOnly(RestoreCase):
         torn = restore.prove(LOG_KEY, archive_log, good + frames[-1][:9], True,
                              archive_last=v.manifest["log"]["last"])
         self.assertTrue(torn.proven)                      # a torn tail is the supported case
+        self.assertTrue(restore.prove(LOG_KEY, archive_log, good + b"\x00\x00", True,
+                                      archive_last=v.manifest["log"]["last"]).proven)   # a torn header
+        # F-R6R-01: a complete, impossible length header after the archive head is damage.
+        n = v.manifest["log"]["last"]
+        oversized = (rl.MAX_ENTRY_BYTES + 1).to_bytes(4, "big")
+        header_damaged = b"".join(frames[:n]) + oversized + frames[n][4:] + b"".join(frames[n + 1:])
+        with self.assertRaises(restore.DamagedLog):
+            restore.prove(LOG_KEY, archive_log, header_damaged, True, archive_last=n)
         # And begin refuses before writing anything.
         admin, core, data = self.fresh()
         path = os.path.join(self.dir("damaged"), "local.log")
@@ -430,6 +438,17 @@ class SurvivingLog(RestoreCase):
         latest = self.q(out["core"], "SELECT entries FROM canonical.permission_revision WHERE scope_id = %s"
                                      " ORDER BY revision_no DESC LIMIT 1", (self.scope,))[0][0]
         self.assertEqual({e["who"]: e["rights"] for e in latest}["other"], "rw--")
+        # F-R6R-02: an identical retry of R returns R's result and N's, without rebuilding N.
+        again = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue")
+        self.assertTrue(again["resolution"].replayed)
+        self.assertEqual(again["reissue"].result, r["reissue"].result)
+        conn = c._connection()
+        cur = conn.execute("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
+                           (self.scope,)).fetchone()[0]
+        ops.run(principal=self.owner, request_id=new_id(), operation="permission_revision",
+                args=perm_args(self.scope, cur, "r---"))                   # an intervening change
+        third = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue")
+        self.assertEqual(third["reissue"].outcome, "committed")
         # The new request is a different request: the old one still returns only its receipt.
         old = ops.run(principal=self.owner, request_id=self.pending_rid, operation="permission_revision",
                       args=perm_args(self.scope, self.after_result["revision_no"], "rw--"))
@@ -518,6 +537,76 @@ class SurvivingLog(RestoreCase):
             restore.resolve(ops, owner=self.ids["services"]["mcp"], position=self.pending_position,
                             choice="set_aside")
         self.assertEqual(e.exception.code, "forbidden")
+
+    def test_the_backup_writer_keeps_running_while_a_scope_is_restore_unresolved(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        self.assertTrue(ops.contained)
+        store = ObjectStore(restore.Places(out["data"]).objects)
+        self.addCleanup(store.close)
+        staging = os.path.join(out["data"], "staging")
+        os.mkdir(staging, 0o700)
+        w = backup.Writer(ops=ops, store=store, kms=kms, log_key=LOG_KEY, instance=self.instance,
+                          data_dir=out["data"], staging_root=staging, pg_bin=PG_BIN,
+                          recovery_principal=self.recovery, prefix_deadline_s=0.5)
+        res = w.run()
+        self.assertEqual([o.state for o in res], ["current"], res)
+        self.assertEqual(ops.unresolved, {self.pending_position})      # still unresolved
+        # The unresolved entry has no decision to wait for: the prefix stays open to its deadline
+        # and the archive records it undecided, so a restore of it contains the scope again.
+        closure = self.q(out["core"], "SELECT closure FROM canonical.backup_inventory WHERE name = %s",
+                         (res[0].name,))[0][0]
+        self.assertEqual(closure, {"closure": "undecided", "positions": [self.pending_position]})
+
+    def test_r6r03_a_resolution_restored_as_a_receipt_retries_without_its_result(self):
+        first = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c1, kms1, log1, ops1 = self.opened(first)
+        restore.resolve(ops1, owner=self.owner, position=self.pending_position, choice="reissue",
+                        request_id="r-receipt")
+        later_log = log1.local.raw()
+        c1.close()
+        # The archive predates the resolution; the surviving log holds R, its disposition and N.
+        second = self.restore(self.path, surviving=later_log, in_place=True)
+        self.assertEqual(second["unresolved_entries"], [])
+        c2, kms2, log2, ops2 = self.opened(second)
+        r = restore.resolve(ops2, owner=self.owner, position=self.pending_position, choice="reissue",
+                            request_id="r-receipt")
+        self.assertEqual(r["resolution"].result["result_missing_since_restore"], second["restore_id"])
+        self.assertEqual(r["reissue"].outcome, "committed")
+        self.assertEqual(r["reissue"].result["result_missing_since_restore"], second["restore_id"])
+
+    def test_r6r04_a_committed_row_without_a_handler_refuses_the_restore(self):
+        binding = {"principal": self.owner, "request_ref": "c" * 64, "request_digest": "d" * 64}
+        raw = self.surviving
+        chain = rl.authenticated_prefix(LOG_KEY, rl.read_frames(raw)[0])
+        e = rl.frame(LOG_KEY, {"kind": "tombstone", "request_binding": binding, "allocated_ids": [],
+                               "needed_refs": [], "replayable_state": {"scope_id": self.scope},
+                               "preconditions": {}, "result_scope": self.scope, "result_id": new_id(),
+                               "position": len(chain) + 1, "previous_digest": chain[-1].digest,
+                               "time": "2026-11-19T00:00:00+00:00"})
+        position = len(chain) + 1
+
+        def plant(point):                  # the restored state holds E's committed row (as archived)
+            if point != "restore.after_proof":
+                return
+            rid = new_id()
+            with psycopg.connect(admin, autocommit=True) as conn:
+                conn.execute("INSERT INTO canonical.result_record (result_id, tenant_id, commit_position,"
+                             " committed_at, operation, outcome, sealed) VALUES (%s, %s, 1, now(), 'tombstone',"
+                             " 'committed', NULL)", (rid, self.tenant))
+                conn.execute("INSERT INTO canonical.idempotency (tenant_id, principal, request_ref, commit_position,"
+                             " committed_at, operation, request_digest, outcome, result_ref, log_position)"
+                             " VALUES (%s, %s, %s, 1, now(), 'tombstone', %s, 'committed', %s, %s)",
+                             (self.tenant, self.owner, b"c" * 32, b"d" * 32, rid, position))
+        admin, core, data = self.fresh()
+        path = os.path.join(self.dir("planted"), "local.log")
+        with open(path, "wb") as f:
+            f.write(raw + e.framed)
+        with self.assertRaises(UpmsError) as ex:
+            restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                          pg_bin=PG_BIN, confirm=lambda info: True, surviving_log=path,
+                          surviving_log_in_place=True, hook=plant)
+        self.assertEqual(ex.exception.fields["reason"], "replay_cannot_apply")
 
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
