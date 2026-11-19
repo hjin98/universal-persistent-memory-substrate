@@ -38,7 +38,7 @@ FAKE = textwrap.dedent('''\
     if args[:2] == ["config", "file"]:
         print("Configuration file is stored at:"); print(ctl["config"]); sys.exit(0)
     conf = args[args.index("--config") + 1] if "--config" in args else None
-    ctl.setdefault("calls", []).append({"argv": args, "env": sorted(os.environ)})
+    ctl.setdefault("calls", []).append({"argv": args, "env": sorted(os.environ), "pid": os.getpid()})
     step = ctl["steps"].pop(0) if ctl["steps"] else "refresh"
     save()
     if "leak" in step:
@@ -468,6 +468,87 @@ class Interrupts(P15Case):
         self.assertIn("error_KeyboardInterrupt", res["reasons"])
         self.assertFalse(res["copies"]["A"]["refresh_token_equals_r0"])
         self.assertEqual(len(self.leftovers()), 2)
+
+    def test_f_p15_r01_an_interrupt_in_b_observation_after_a_replaced_is_a_fail(self):
+        self.control(steps=["rotate_keep", "refresh"])  # A replaces, R0 stays valid, B refreshes
+        orig, seen = p15.expiry_of, []
+        def b_observation_interrupted(tok):
+            if tok.get("expiry") != p15.PAST:         # only the final observations see written-back tokens
+                seen.append(1)
+                if len(seen) == 2:
+                    raise KeyboardInterrupt
+            return orig(tok)
+        res, code = self.patched("expiry_of", b_observation_interrupted)
+        self.assertEqual((res["outcome"], code), ("fail", 1))
+        self.assertIn("observation_error_KeyboardInterrupt", res["reasons"])
+        self.assertEqual(len(self.leftovers()), 2)
+        self.assertIn("recovery", res)
+
+    def test_f_p15_r01_an_interrupt_in_a_own_observation_still_records_its_replacement(self):
+        self.control(steps=["rotate_keep", "refresh"])
+        orig, seen = p15.expiry_of, []
+        def a_observation_interrupted(tok):
+            if tok.get("expiry") != p15.PAST:
+                seen.append(1)
+                if len(seen) == 1:                    # A's own observation, after its token was read
+                    raise KeyboardInterrupt
+            return orig(tok)
+        res, code = self.patched("expiry_of", a_observation_interrupted)
+        self.assertEqual((res["outcome"], code), ("fail", 1))
+        self.assertFalse(res["copies"]["A"]["refresh_token_equals_r0"])
+        self.assertTrue(res["copies"]["B"]["refresh_token_equals_r0"])
+
+    def test_f_p15_r01_an_interrupt_after_observation_keeps_the_fail(self):
+        self.control(steps=["rotate"])
+        def boom(*a, **k):
+            raise KeyboardInterrupt
+        res, code = self.patched("decide", boom)
+        self.assertEqual((res["outcome"], code), ("fail", 1))
+        self.assertFalse(res["copies"]["A"]["refresh_token_equals_r0"])
+        self.assertIn("recovery", res)
+
+    def test_f_p15_r02_an_interrupt_in_the_writer_import_gives_json(self):
+        def boom(*a, **k):
+            raise KeyboardInterrupt
+        orig = p15.importlib.import_module
+        p15.importlib.import_module = boom
+        try:
+            res, code = self.go()
+        finally:
+            p15.importlib.import_module = orig
+        self.assertEqual((res["outcome"], code), ("inconclusive", 2))
+        self.assertIn("error_KeyboardInterrupt", res["reasons"])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_f_p15_r02_a_missing_writer_is_a_fixed_reason(self):
+        def missing(*a, **k):
+            raise ImportError("no module")
+        orig = p15.importlib.import_module
+        p15.importlib.import_module = missing
+        try:
+            res, _ = self.go()
+        finally:
+            p15.importlib.import_module = orig
+        self.assertIn("archive_writer_unavailable", res["reasons"])
+
+    def test_f_p15_r03_an_interrupted_rclone_is_killed_and_reaped(self):
+        import signal
+        self.control(steps=["sleep"])
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+        old = signal.signal(signal.SIGALRM, interrupt)
+        signal.setitimer(signal.ITIMER_REAL, 1.5)
+        try:
+            res, code = self.go()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertEqual((res["outcome"], code), ("inconclusive", 2))
+        self.assertNotIn("rclone_end_unconfirmed", res)
+        pid = self.ctl()["calls"][0]["pid"]
+        with self.assertRaises(ProcessLookupError):   # a zombie would still accept signal 0
+            os.kill(pid, 0)
+        self.assertEqual(len(self.ctl()["calls"]), 1)  # B never ran
 
     def test_f_p15_04_an_interrupt_in_version_discovery_gives_json(self):
         def boom(*a, **k):

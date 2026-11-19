@@ -29,7 +29,12 @@ on this configuration) and that the configuration has changed since the run; the
 with it must succeed. Copies of a run that stopped before any exchange go without that.
 
 Output: one JSON document on stdout, credential-free, also after a failure or an interrupt
-that Python can catch (F-P15-04; not after SIGKILL or power loss). No token, no token digest,
+that Python can catch from the start of ``main`` until the document is printed (F-P15-04,
+F-P15-R02). Not covered: an interrupt while Python loads its standard library before ``main``,
+or while the document is being printed; invalid arguments, which argparse reports as text;
+SIGKILL, power loss and an unwritable stdout. A replacement already observed stays a fail
+whatever is interrupted later (F-P15-R01). An interrupted rclone is killed and waited for;
+if its end cannot be confirmed, the result says so (F-P15-R03). No token, no token digest,
 no exception text and no subprocess output is printed; each listing's stderr is kept in a
 private file in its own copy's directory, for the owner only, and goes with it. The
 configuration's path is not printed either (it names the owner's home directory). A run
@@ -50,11 +55,20 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
-try:
-    from upms.backup import _snapshot_config  # the archive writer's own copy
-except Exception:                                  # reported as a fixed reason, never a traceback
-    _snapshot_config = None
+import importlib
+
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src")
+UNCONFIRMED: list[str] = []                       # rclone processes whose end was not confirmed
+
+
+def writer_snapshot():
+    """The archive writer's own copy function, imported inside the guarded run (F-P15-R02)."""
+    if SRC not in sys.path:
+        sys.path.insert(0, SRC)
+    try:
+        return importlib.import_module("upms.backup")._snapshot_config
+    except Exception:
+        raise Stop("archive_writer_unavailable") from None
 
 PROBE = "P-15"
 COPIES = ("p15-probe-a", "p15-probe-b")          # the tenant ids naming the two copies
@@ -218,18 +232,35 @@ def identity(d: str) -> dict | None:
     return v if isinstance(v, dict) else None
 
 
-def listing(rclone: str, config: str, remote: str, err_path: str | None) -> bool:
+def end(p: subprocess.Popen, name: str) -> None:
+    """Kill rclone and wait for it; record it when its end cannot be confirmed (F-P15-R03)."""
+    try:
+        p.kill()
+        p.wait(timeout=30)
+    except BaseException:
+        if p.poll() is None:
+            UNCONFIRMED.append(name)
+
+
+def listing(rclone: str, config: str, remote: str, err_path: str | None, name: str = "listing") -> bool:
     """One listing of the remote's top level; True when rclone exits 0. Output is never printed.
-    An interrupt kills and reaps rclone (``subprocess.run``) and propagates."""
+    On a timeout or an interrupt rclone is killed and waited for before this returns or raises."""
     try:
         with open(err_path or os.devnull, "wb") as err:
             if err_path:
                 os.fchmod(err.fileno(), 0o600)
-            p = subprocess.run([rclone, "--config", config, "lsjson", "--max-depth", "1", remote],
-                               stdout=subprocess.DEVNULL, stderr=err, timeout=LIST_TIMEOUT_S, env=env())
-        return p.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+            p = subprocess.Popen([rclone, "--config", config, "lsjson", "--max-depth", "1", remote],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, env=env())
+    except OSError:
         return False
+    try:
+        return p.wait(timeout=LIST_TIMEOUT_S) == 0
+    except subprocess.TimeoutExpired:
+        end(p, name)
+        return False
+    except BaseException:
+        end(p, name)
+        raise
 
 
 def decide(per: dict, original_unchanged, reasons: list[str]) -> str:
@@ -255,20 +286,21 @@ def observe(copies, per, section, r0, a0, config, digest0, reasons) -> bool | No
     for (path, _), name in zip(copies, "AB"):
         entry = per.setdefault(name, {})
         entry.setdefault("listing_ok", None)
+        for k in ("parsed", "written_back", "refresh_token_equals_r0"):
+            entry.setdefault(k, None)
         try:
-            tok = token_of(read_bytes(path), section)
-        except (OSError, Stop):
-            entry.update(parsed=False, written_back=False, refresh_token_equals_r0=None)
-            continue
-        except BaseException as e:
+            try:
+                tok = token_of(read_bytes(path), section)
+            except (OSError, Stop):
+                entry["parsed"] = False
+                continue
+            entry["parsed"] = True
+            entry["refresh_token_equals_r0"] = same(tok["refresh_token"], r0)   # first: nothing can hide it
+            exp, acc = expiry_of(tok), tok.get("access_token")
+            entry["written_back"] = bool(exp is not None and exp > checked and isinstance(acc, str) and acc
+                                         and not same(acc, a0))
+        except BaseException as e:                 # what was observed so far is kept
             reasons.append(f"observation_error_{type(e).__name__}")
-            entry.update(parsed=None, written_back=None, refresh_token_equals_r0=None)
-            continue
-        exp, acc = expiry_of(tok), tok.get("access_token")
-        entry["parsed"] = True
-        entry["written_back"] = bool(exp is not None and exp > checked and isinstance(acc, str) and acc
-                                     and not same(acc, a0))
-        entry["refresh_token_equals_r0"] = same(tok["refresh_token"], r0)
     if config is None or digest0 is None:
         return None
     try:
@@ -277,18 +309,19 @@ def observe(copies, per, section, r0, a0, config, digest0, reasons) -> bool | No
         return None
 
 
-def run(args) -> tuple[dict, int]:
-    result = {"probe": PROBE, "profile": "0.58", "remote": args.remote, "started_utc": stamp(now())}
-    section = args.remote.rstrip(":")
-    copies: list[tuple[str, str]] = []            # (path, directory) of A and B
+def run(args, result: dict) -> tuple[dict, int]:
+    """Fills ``result`` in place, so ``main``'s last boundary still holds every observation."""
     per: dict = {}
     reasons: list[str] = []
+    result.update(probe=PROBE, profile="0.58", remote=args.remote, started_utc=stamp(now()),
+                  copies=per, reasons=reasons)
+    section = args.remote.rstrip(":")
+    copies: list[tuple[str, str]] = []            # (path, directory) of A and B
     config = digest0 = r0 = None
     a0 = ""
     try:
         result["rclone"] = rclone_version(args.rclone)
-        if _snapshot_config is None:
-            raise Stop("archive_writer_unavailable")
+        snapshot = writer_snapshot()
         config = args.config or default_config(args.rclone)
         if config is None:
             raise Stop("config_path_unknown")
@@ -308,7 +341,7 @@ def run(args) -> tuple[dict, int]:
         ident = {"config": os.path.realpath(config), "remote": args.remote, "digest0": digest0,
                  "exchanges_started": False}
         for tenant in COPIES:
-            path, d = _snapshot_config(config, tenant)
+            path, d = snapshot(config, tenant)
             if path is None:
                 raise Stop("copy_refused")          # not a private regular file of this user, or changed
             copies.append((path, d))
@@ -323,18 +356,24 @@ def run(args) -> tuple[dict, int]:
             record(d, ident)
         for (path, d), name in zip(copies, "AB"):
             per[name] = {"listing_ok": None}
-            per[name]["listing_ok"] = listing(args.rclone, path, args.remote, os.path.join(d, "stderr.txt"))
+            per[name]["listing_ok"] = listing(args.rclone, path, args.remote, os.path.join(d, "stderr.txt"),
+                                              name)
     except Stop as s:
         reasons.append(str(s))
     except BaseException as e:                     # interrupted or unexpected: never a pass
         reasons.append(f"error_{type(e).__name__}")
+    if UNCONFIRMED:
+        result["rclone_end_unconfirmed"] = list(UNCONFIRMED)
+        reasons.append("rclone_end_unconfirmed")
     if copies and r0 is not None:
-        result["original_unchanged"] = observe(copies, per, section, r0, a0, config, digest0, reasons)
-    result["copies"] = per
+        try:
+            result["original_unchanged"] = observe(copies, per, section, r0, a0, config, digest0, reasons)
+        except BaseException as e:
+            reasons.append(f"observation_error_{type(e).__name__}")
     outcome = decide(per, result.get("original_unchanged"), reasons)
     result["outcome"] = outcome
-    if reasons:
-        result["reasons"] = reasons
+    if not reasons:
+        del result["reasons"]
     if outcome == "pass":
         try:
             for _, d in copies:
@@ -342,7 +381,7 @@ def run(args) -> tuple[dict, int]:
             result["copies_removed"] = not any(os.path.lexists(d) for _, d in copies)
         except BaseException as e:
             result["copies_removed"] = False
-            result.setdefault("reasons", []).append(f"removal_error_{type(e).__name__}")
+            result.setdefault("reasons", reasons).append(f"removal_error_{type(e).__name__}")
         if not result["copies_removed"]:
             result["next"] = ("The pass stands, but a copy holding credentials is left beside the configuration "
                               "(a directory named .upms-run-p15-probe-*); remove it by hand.")
@@ -356,8 +395,8 @@ def run(args) -> tuple[dict, int]:
     return result, {"pass": 0, "fail": 1}.get(outcome, 2)
 
 
-def cleanup(args) -> tuple[dict, int]:
-    result = {"probe": PROBE, "action": "cleanup", "remote": args.remote, "at_utc": stamp(now()), "done": False}
+def cleanup(args, result: dict) -> tuple[dict, int]:
+    result.update(probe=PROBE, action="cleanup", remote=args.remote, at_utc=stamp(now()), done=False)
     try:
         config = args.config or default_config(args.rclone)
         if config is None:
@@ -427,12 +466,24 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if not args.remote.endswith(":") or ":" in args.remote[:-1]:
         ap.error("--remote must be a remote name ending in ':'")
+    result: dict = {}
     try:
-        result, code = (run if args.action == "run" else cleanup)(args)
+        result, code = (run if args.action == "run" else cleanup)(args, result)
     except BaseException as e:                     # last boundary: a fixed reason, never a traceback
-        result = {"probe": PROBE, "action": args.action, "outcome": "inconclusive",
-                  "reasons": [f"error_{type(e).__name__}"]}
-        code = 2 if args.action == "run" else 3
+        result.setdefault("probe", PROBE)
+        reason = f"error_{type(e).__name__}"
+        if args.action == "run":
+            result.setdefault("reasons", []).append(reason)
+            failed = any(isinstance(v, dict) and v.get("refresh_token_equals_r0") is False
+                         for v in result.get("copies", {}).values())
+            result["outcome"] = "fail" if failed else "inconclusive"   # an observed replacement stays a fail
+            result["recovery"] = ("Copies of this run may be kept beside the configuration. Keep them; do not rerun. "
+                                  f"Sign in again with `rclone config reconnect {args.remote}` on this "
+                                  "configuration, then run this script with `cleanup --reconnected`.")
+            code = 1 if failed else 2
+        else:
+            result.update(done=False, reason=reason)
+            code = 3
     print(json.dumps(result, indent=2, sort_keys=True))
     return code
 
