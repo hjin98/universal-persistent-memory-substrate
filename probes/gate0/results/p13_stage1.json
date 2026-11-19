@@ -1,0 +1,154 @@
+{
+  "archive": {
+    "build_seconds": 1007.048,
+    "cut": 101005,
+    "manifest_payloads": 100000,
+    "pin_seconds": 7200,
+    "sha256": "3d31166e1d99f00ba72999d0b797a72165e6b29cf39803f5fee4149dce5e543d",
+    "size_bytes": 10922706320
+  },
+  "checks": {
+    "build_within_pin_bound": true,
+    "discovery_exactly_one": true,
+    "every_payload_decrypts": true,
+    "only_the_archive_on_target": true,
+    "publication_current": true,
+    "publication_sequence": true,
+    "record_for_record": true,
+    "table_population": true,
+    "test_restore_ok": true
+  },
+  "cleanup": {
+    "cluster_stopped": true,
+    "committer_closed": true,
+    "config_copy_removed": true,
+    "probe_kit_retained": false,
+    "remote": "removed",
+    "work": "removed"
+  },
+  "corpus": {
+    "canonical_records": 102004,
+    "canonical_rows": 909261,
+    "events": 100000,
+    "events_tagged": 1000,
+    "logged_operations": 3,
+    "object_store_bytes": 10740318240,
+    "payload_bytes": 10737418240,
+    "payload_bytes_tagged": 2048000,
+    "seed": 13
+  },
+  "discovery": {
+    "candidates": 1,
+    "rejected": [],
+    "selected_expected": true
+  },
+  "disk": {
+    "free_bytes": 159163846656,
+    "needed_bytes": 53687091200
+  },
+  "finished_utc": "2026-11-19T16:15:33+00:00",
+  "outcome": "pass",
+  "parameters": {
+    "events": 100000,
+    "payload_bytes": 10737418240,
+    "seed": 13,
+    "tagged": 1000
+  },
+  "probe": "P-13 stage 1",
+  "profile": "0.58",
+  "publication": {
+    "names_on_target": 1,
+    "outcomes": [
+      {
+        "failure": null,
+        "state": "current"
+      }
+    ],
+    "sequence": [
+      "archive.after_partial",
+      "archive.after_verify",
+      "archive.after_move",
+      "archive.after_record"
+    ]
+  },
+  "rclone": "rclone v1.76.0",
+  "reasons": [],
+  "record_for_record": {
+    "archive_tables_not_live": [],
+    "differing_tables": [],
+    "live_tables_not_in_archive": [],
+    "rows": 909261,
+    "tables": 32
+  },
+  "started_utc": "2026-11-19T09:57:25+00:00",
+  "target": {
+    "backend": "drive",
+    "class": "remote",
+    "folder": "upms-probe-p13",
+    "remote": "upms-gdrive:"
+  },
+  "test_restore": {
+    "cut_matches": true,
+    "log": {
+      "authenticated": 8,
+      "entries": 8,
+      "expected": 8,
+      "trailing_bytes": 0
+    },
+    "ok": true,
+    "payloads": {
+      "in_archive": 100000,
+      "mismatched": 0,
+      "referenced": 100000,
+      "undecryptable": 0
+    },
+    "row_counts_match": true,
+    "scope_keys_missing": [],
+    "sealed_records": {
+      "checked": 100004,
+      "undecryptable": 0
+    },
+    "signing_key_matches_kit": true
+  },
+  "times_s": {
+    "events": [
+      "archive.after_pin",
+      "archive.after_export",
+      "archive.after_snapshot",
+      "archive.before_payloads",
+      "archive.before_encrypt",
+      "archive.after_partial",
+      "archive.after_verify",
+      "archive.after_move",
+      "archive.after_record"
+    ],
+    "points": {
+      "archive.after_export": 14557.328,
+      "archive.after_move": 17563.907,
+      "archive.after_partial": 17561.048,
+      "archive.after_pin": 14557.325,
+      "archive.after_record": 17563.925,
+      "archive.after_snapshot": 14557.43,
+      "archive.after_verify": 17561.988,
+      "archive.before_encrypt": 15485.739,
+      "archive.before_payloads": 14562.572
+    },
+    "spans": {
+      "archive.build": 1007.048,
+      "digest.live": 2.888,
+      "digest.restored": 2.885,
+      "discover.fetch": 2884.527,
+      "discover.total": 2943.16,
+      "generate.bulk": 14095.87,
+      "generate.logged": 0.076,
+      "generate.tagged": 449.668,
+      "setup": 3.576,
+      "target.move": 1.919,
+      "target.names": 3.349,
+      "target.put": 1995.691,
+      "target.verify": 0.421,
+      "test_restore": 2164.544,
+      "writer.run": 3009.093
+    }
+  }
+}
