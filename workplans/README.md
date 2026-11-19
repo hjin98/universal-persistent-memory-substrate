@@ -439,5 +439,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Slice_1a_Core_Increment_6_Fourth_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS**: F-R6T-01 closed; F-R6U-01 (overlapping resolutions return a child's result before its decision) blocking |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6_Fifth_Repairs.md` | Review request (OpenAI Astra) | Whole resolutions serialized for F-R6U-01 (302 tests) |
 | `UPMS_Slice_1a_Core_Increment_6_Fifth_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **PASS for increment 6 within its stated scope**: F-R6U-01 closed under whole-call serialization; fit for a library-level full P-13 probe with SC-R6A-01's trusted-caller assumptions declared; SC-R6A-01 open at D4; nonblocking F-R6V-01 (overlap test evidence) since repaired |
+| `UPMS_Review_Request_Gate0_Probe_P13_Full_Script.md` | Review request (OpenAI Astra) | The full P-13 probe script (library level, increment 6's restore, trusted-caller assumptions declared) and its 6 tests, before one run at the envelope through `upms-gdrive:` |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
