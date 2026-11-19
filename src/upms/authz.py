@@ -95,7 +95,8 @@ def session_grant(conn: psycopg.Connection, session_id: str, scope_id: str,
     """
     known = conn.execute(
         "SELECT 1 FROM canonical.session s JOIN canonical.scope c ON c.scope_id = %s"
-        " WHERE s.session_id = %s AND s.principal_id = %s AND s.tenant_id = c.tenant_id",
+        " WHERE s.session_id = %s AND s.principal_id = %s AND s.tenant_id = c.tenant_id"
+        "   AND s.ended_by_restore IS NULL",                 # ended by a restore: no grant (§14.6)
         (scope_id, session_id, principal)).fetchone()
     if known is None:
         return None
@@ -159,11 +160,45 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str) -> set
     return rights
 
 
+def containment(conn: psycopg.Connection, caller: Caller, scope_id: str) -> str | None:
+    """The restore that contains this scope for this caller, if any (§14.6).
+
+    While a scope is contained only the tenant owner's direct entry is served on it. After the
+    scope's review, a session opened before that review (its grant issued before it) still is
+    not: it keeps getting ``scope_contained`` until a grant issued after the review covers it.
+    Applied only after the ordinary visibility check, so a caller that could not read the
+    target gets ``not_found_or_unauthorized`` as before (reading I-47)."""
+    row = conn.execute("SELECT s.containment, s.owner, s.tenant_id FROM canonical.scope s WHERE s.scope_id = %s",
+                       (scope_id,)).fetchone()
+    if row is None:
+        return None
+    contained, owner, tenant = row
+    direct_owner = caller.session_id is None and caller.principal == owner and conn.execute(
+        "SELECT 1 FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s AND principal_kind = 'human'",
+        (caller.principal, tenant)).fetchone() is not None
+    if contained is not None:
+        return None if direct_owner else contained
+    if caller.session_id is None:
+        return None
+    review = conn.execute("SELECT commit_position, restore_ref FROM canonical.scope_config WHERE scope_id = %s"
+                          " AND restore_ref IS NOT NULL ORDER BY revision_no DESC LIMIT 1", (scope_id,)).fetchone()
+    if review is None:
+        return None
+    opened = conn.execute("SELECT commit_position FROM canonical.session WHERE session_id = %s",
+                          (caller.session_id,)).fetchone()
+    return review[1] if opened is not None and opened[0] < review[0] else None
+
+
 def require(conn: psycopg.Connection, caller: Caller, revision_id: str, right: str) -> None:
-    """Refuse unless the caller holds ``right`` on the target, with §7.2's indistinguishable refusal."""
+    """Refuse unless the caller holds ``right`` on the target, with §7.2's indistinguishable refusal;
+    then containment (§14.6)."""
     rights = rights_on(conn, caller, revision_id)
     if "r" not in rights:
         raise UpmsError("not_found_or_unauthorized")
+    scope = _target(conn, revision_id)[0]
+    contained = containment(conn, caller, scope)
+    if contained is not None:
+        raise UpmsError("scope_contained", restore_id=contained)
     if right not in rights:
         raise UpmsError("forbidden")
 
@@ -181,5 +216,8 @@ def require_scope(conn: psycopg.Connection, caller: Caller, scope_id: str, right
         rights = rights & _grant_letters(grant) if grant is not None else None
     if not rights:
         raise UpmsError("not_found_or_unauthorized")
+    contained = containment(conn, caller, scope_id)
+    if contained is not None:
+        raise UpmsError("scope_contained", restore_id=contained)
     if right not in rights:
         raise UpmsError("forbidden")

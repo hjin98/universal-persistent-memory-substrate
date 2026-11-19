@@ -15,6 +15,7 @@ SPEC_TABLES = {
     "scope", "permission_revision", "scope_config", "epoch", "outbox", "idempotency",
     "release_right", "deletion", "tombstone", "key_inventory", "segment", "plan",
     "restore_record", "backup_inventory", "session_group_history", "backup_config",
+    "unresolved_copy",
 }
 SUPPORT_TABLES = {"principal", "session", "result_record"}
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses

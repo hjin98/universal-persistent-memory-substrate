@@ -66,7 +66,8 @@ def session_open(committer: Committer, *, owner: str, transmitter: str, request_
         if binding == "per_session" and key_hmac is not None:
             row = txn.conn.execute(
                 "SELECT session_id FROM canonical.session WHERE tenant_id = %s AND session_key_hmac = %s"
-                " AND principal_id = %s", (txn.tenant_id, key_hmac, owner)).fetchone()
+                " AND principal_id = %s AND ended_by_restore IS NULL",   # an ended session never resumes
+                (txn.tenant_id, key_hmac, owner)).fetchone()
             if row is not None:
                 return {"session_id": row[0], "resumed": True}
         parent = None

@@ -183,7 +183,7 @@ class Committer:
 
     def __init__(self, conninfo: str, tenant_id: str, kms: crypto.Kms, request_key: bytes,
                  key_cache: crypto.KeyCache | None = None,
-                 lease_seconds: int = LEASE_SECONDS) -> None:
+                 lease_seconds: int = LEASE_SECONDS, restoring: bool = False) -> None:
         if len(request_key) < 32:
             raise ValueError("the request key is at least 256 bits")
         self.conninfo = conninfo
@@ -192,6 +192,8 @@ class Committer:
         self.request_key = request_key
         self.key_cache = key_cache or crypto.KeyCache()
         self.lease_seconds = lease_seconds
+        # Only restore itself may commit to an instance whose restore has not completed (I-40).
+        self.restoring = restoring
         self.holder = f"{socket.gethostname()}:{os.getpid()}:{new_id()}"
         self.generation: int | None = None
         self._lock_conn: psycopg.Connection | None = None
@@ -210,6 +212,16 @@ class Committer:
         lock_conn = psycopg.connect(self.conninfo, autocommit=True)
         try:
             migrate.require_current(lock_conn)          # §5.4: never serve an unknown schema
+            # A restore that has not completed keeps the instance closed (§14.4 step 2; I-40).
+            st = lock_conn.execute(
+                "SELECT restore_id, state, unproven_interval FROM upms_meta.restore_state"
+                " WHERE tenant_id = %s AND state <> 'open' ORDER BY started_at DESC LIMIT 1",
+                (self.tenant_id,)).fetchone()
+            if st is not None and not self.restoring:
+                if st[1] == "closed_unproven":
+                    raise UpmsError("restore_unproven", restore_id=st[0],
+                                    interval=[st[2].lower.isoformat(), st[2].upper.isoformat()])
+                raise UpmsError("restore_incomplete", restore_id=st[0])
         except BaseException:
             lock_conn.close()
             raise
@@ -291,12 +303,16 @@ class Committer:
         """
         row = conn.execute(
             "SELECT r.sealed, r.outcome, r.error_code, k.key_id, k.key_version, k.wrapped_key,"
-            "       k.scope_key_ref"
+            "       k.scope_key_ref, r.missing_since_restore, r.receipt"
             " FROM canonical.result_record r LEFT JOIN canonical.key_inventory k"
             "   ON k.subject_ref = r.result_id AND k.key_kind = 'unit_data' AND k.state = 'live'"
             " WHERE r.result_id = %s", (result_id,)).fetchone()
         if row is None:
             return {"result_missing": result_id}
+        if row[7] is not None:
+            # The result record did not survive a restore: its receipt (outcome, error code, the
+            # identities it names) and the restore it is missing since, never a recomputed result.
+            return {**row[8], "result_missing_since_restore": row[7]}
         sealed, outcome, error_code = row[0], row[1], row[2]
         if sealed is None or row[3] is None:
             receipt = {"outcome": outcome, "result_content_deleted": result_id}

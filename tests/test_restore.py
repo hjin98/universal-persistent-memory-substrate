@@ -1,0 +1,549 @@
+"""Restore from an archive, increment 6 (D4 0.48 §14.4 steps 1 to 4, §14.2 (d), §14.6; evidence 1.50
+BK-1 (restore), BK-3 (i), (iv), BK-4 (in part), BK-10 (c) and RETRY-1 (c), in the parts this
+increment builds)."""
+from __future__ import annotations
+
+import os
+import shutil
+import unittest
+from unittest import mock
+
+import psycopg
+
+from upms import archive, authz, crypto, recovery_log as rl, restore, sessions
+from upms.capture import capture_direct, parse_payload_ref
+from upms.committer import Committer, derive_request_key
+from upms.errors import UpmsError
+from upms.ids import new_id
+from upms.logged import LoggedOperations
+from upms.objectstore import ObjectStore
+
+from .base import cluster
+from .test_backup import LOG_KEY, MARKER, PG_BIN, BackupCase, Crash
+
+COMPARED = ("event", "span", "record", "control", "permission_revision", "scope_config", "key_inventory",
+            "result_record", "idempotency", "backup_config", "principal")
+
+
+def perm_args(scope: str, expected: int, other: str) -> dict:
+    return {"scope_id": scope, "expected_revision": expected,
+            "entries": [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": other}]}
+
+
+class RestoreCase(BackupCase):
+    """A source instance whose request key is derived from its log key, as a restored instance's is."""
+
+    fixed_request_key = derive_request_key(LOG_KEY)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.target = {"target_id": new_id(), "class": "local", "policy": "dated", "keep_latest": 9,
+                      "locator": {"path": os.path.join(cls.tmp, "target")}}
+        os.mkdir(cls.target["locator"]["path"], 0o700)
+        cls.kit = cls.enable_cls([cls.target])
+
+    @classmethod
+    def archive_cls(cls) -> str:
+        out = cls.writer(cls).run()
+        assert [o.state for o in out] == ["current"], out
+        return os.path.join(cls.target["locator"]["path"], out[0].name)
+
+    def validated(self, path: str) -> archive.Validated:
+        return archive.validate(path, self.kit, os.path.join(self.dir("work"), "v"), pg_bin=PG_BIN)
+
+    def fresh(self) -> tuple[str, str, str]:
+        name = "restored_" + new_id()[:10]
+        cluster().create_database(name)
+        return cluster().conninfo(name), cluster().conninfo(name, "upms_core"), \
+            os.path.join(self.tmp, "instance-" + new_id()[:6])
+
+    def restore(self, path: str, *, surviving: bytes | None = None, in_place: bool = False,
+                acknowledge: bool = True, hook=lambda p: None):
+        admin, core, data = self.fresh()
+        log_path = None
+        if surviving is not None:
+            log_path = os.path.join(self.dir("surviving"), "local.log")
+            with open(log_path, "wb") as f:
+                f.write(surviving)
+        out = restore.begin(self.validated(path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                            pg_bin=PG_BIN, confirm=lambda info: True, surviving_log=log_path,
+                            surviving_log_in_place=in_place, hook=hook)
+        if out["state"] == "restore_unproven" and acknowledge:
+            first = out
+            out = restore.acknowledge_unproven(out["restore_id"], core_conninfo=core, data_dir=data,
+                                               confirm_warning=lambda w: True, hook=hook)
+            out["first"] = first
+        out.update(admin=admin, core=core, data=data)
+        return out
+
+    def opened(self, out):
+        """The restored instance as ``upmsd`` would open it: committer, log and operations."""
+        c, kms, log, ops = restore.instance(out["core"], out["data"], self.tenant)
+        self.addCleanup(c.close)
+        return c, kms, log, ops
+
+    def q(self, dsn: str, query: str, params=()):
+        with psycopg.connect(dsn, autocommit=True) as c:
+            return c.execute(query, params).fetchall()
+
+    def digest(self, dsn: str, table: str, cut: int) -> tuple:
+        cols = [r[0] for r in self.q(self.super_dsn,
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = 'canonical'"
+                " AND table_name = %s ORDER BY ordinal_position", (table,))]
+        sel = ", ".join(f'"{c}"' for c in cols)
+        where = "WHERE commit_position <= %s" if "commit_position" in cols else ""
+        params = (cut,) if where else ()
+        return tuple(self.q(dsn, f"SELECT count(*), md5(coalesce(string_agg(h, '' ORDER BY h), ''))"
+                                 f" FROM (SELECT md5(row({sel})::text) h FROM canonical.\"{table}\" {where}) s",
+                            params)[0])
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class ArchiveOnly(RestoreCase):
+    """BK-1's restore and BK-3's unproven branch: the machine and the local log are lost."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.path = cls.archive_cls()
+        cls.cut = archive.validate(cls.path, cls.kit, os.path.join(cls.tmp, "cutv"), pg_bin=PG_BIN).manifest["cut"]
+
+    def test_unproven_restore_stays_closed_until_acknowledged(self):
+        admin, core, data = self.fresh()
+        out = restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                            pg_bin=PG_BIN, confirm=lambda info: True)
+        self.assertEqual(out["state"], "restore_unproven")
+        self.assertEqual(out["log_source"], "archive")
+        # Closed: no committer serves it, and the status says why.
+        c = Committer(core, self.tenant, crypto.LocalKeyStore(restore.Places(data).keys), os.urandom(32))
+        with self.assertRaises(UpmsError) as e:
+            c.acquire()
+        self.assertEqual(e.exception.code, "restore_unproven")
+        self.assertEqual(e.exception.fields["restore_id"], out["restore_id"])
+        with psycopg.connect(core, autocommit=True) as conn:
+            st = restore.status(conn, self.tenant)
+        self.assertEqual(st["restore_unproven"]["restore_id"], out["restore_id"])
+        # Declining the warning changes nothing.
+        again = restore.acknowledge_unproven(out["restore_id"], core_conninfo=core, data_dir=data,
+                                             confirm_warning=lambda w: False)
+        self.assertEqual(again["state"], "restore_unproven")
+        shown = []
+        done = restore.acknowledge_unproven(out["restore_id"], core_conninfo=core, data_dir=data,
+                                            confirm_warning=lambda w: shown.append(w) or True)
+        self.assertIn("deleted content may return", shown[0])
+        self.assertEqual(done["state"], "open")
+        self.assertEqual(done["proof"], "unproven_acknowledged")
+
+    def test_declined_confirmation_writes_nothing(self):
+        admin, core, data = self.fresh()
+        shown = []
+        out = restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                            pg_bin=PG_BIN, confirm=lambda info: shown.append(info) or False)
+        self.assertEqual(out["state"], "not_confirmed")
+        self.assertEqual(set(shown[0]), {"archive_id", "cut", "cut_at", "created_at"})
+        self.assertFalse(os.path.exists(data))
+        self.assertEqual(self.q(admin, "SELECT to_regnamespace('upms_migration') IS NULL")[0][0], True)
+
+    def test_restore_matches_the_cut_record_for_record_and_payloads_decrypt(self):
+        out = self.restore(self.path)
+        self.assertEqual(out["state"], "open")
+        for t in COMPARED:
+            self.assertEqual(self.digest(out["core"], t, self.cut), self.digest(self.super_dsn, t, self.cut), t)
+        c, kms, log, ops = self.opened(out)
+        store = ObjectStore(restore.Places(out["data"]).objects)
+        self.addCleanup(store.close)
+        src = {r[0]: r[1] for r in self.sql("SELECT revision_id, payload_ref FROM canonical.event"
+                                            " WHERE tenant_id = %s", (self.tenant,))}
+        for rev, ref in src.items():
+            unit, digest, _ = parse_payload_ref(ref)
+            data = store.get(unit, digest)
+            self.assertEqual(data, self.store.get(unit, digest))
+            key_id, ver, wrapped, sref = self.q(out["core"], "SELECT key_id, key_version, wrapped_key, scope_key_ref"
+                                               " FROM canonical.key_inventory WHERE subject_ref = %s"
+                                               " AND key_kind = 'unit_data'", (unit,))[0]
+            key = c.unwrap(key_id, ver, unit, bytes(wrapped), sref)
+            self.assertIn(MARKER.encode(), crypto.open_sealed(key, self.tenant, unit, "payload", data))
+
+    def test_acknowledged_restore_opens_under_containment(self):
+        out = self.restore(self.path)
+        rid = out["restore_id"]
+        rows = self.q(out["core"], "SELECT containment FROM canonical.scope WHERE tenant_id = %s", (self.tenant,))
+        self.assertTrue(rows and all(r[0] == rid for r in rows))
+        rec = self.q(out["core"], "SELECT proof, fault_class, archive_id, backup_position, unresolved_entries"
+                                  " FROM canonical.restore_record WHERE restore_id = %s", (rid,))[0]
+        self.assertEqual(rec[:2], ("unproven_acknowledged", "machine_loss"))
+        self.assertEqual(rec[3], self.cut)
+        self.assertEqual(self.q(out["core"], "SELECT state FROM canonical.unresolved_copy WHERE restore_id = %s",
+                                (rid,)), [("open",)])
+        c, kms, log, ops = self.opened(out)
+        with psycopg.connect(out["core"], autocommit=True) as conn:
+            st = restore.status(conn, self.tenant, ops)
+        self.assertIn(f"(restore {rid})", st["restore_lines"][0])
+        self.assertEqual(st["serving_plane"], "not_built")
+        # The owner's direct entry captures; tagging is deferred, so nothing is processed.
+        store = ObjectStore(restore.Places(out["data"]).objects)
+        self.addCleanup(store.close)
+        r = capture_direct(c, store, principal=self.owner, request_id=new_id(), scope=self.ids["scope"],
+                           text=b"after the restore, plainly English text")
+        self.assertEqual(r.outcome, "committed", r.result)
+        self.assertEqual(r.result["language_tags"], "deferred_contained")
+        langs = self.q(out["core"], "SELECT language FROM canonical.span WHERE revision_id = %s",
+                       (r.result["revision_id"],))
+        self.assertEqual({l for (l,) in langs}, {"und"})
+
+    def test_a_restore_never_writes_over_a_live_instance_or_data_directory(self):
+        admin, core, data = self.fresh()
+        os.mkdir(data)
+        with self.assertRaises(UpmsError) as e:
+            restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
+                          pg_bin=PG_BIN, confirm=lambda info: True)
+        self.assertEqual(e.exception.code, "unsupported_in_slice")
+        with self.assertRaises(UpmsError) as e:
+            restore.begin(self.validated(self.path), admin_conninfo=self.super_dsn, core_conninfo=self.core_dsn,
+                          data_dir=os.path.join(self.tmp, "x-" + new_id()[:5]), pg_bin=PG_BIN,
+                          confirm=lambda info: True)
+        self.assertEqual(e.exception.fields["reason"], "restore_over_live_instance")
+
+    def test_an_interrupted_restore_is_never_served(self):
+        for point in ("restore.after_load", "restore.after_proof", "restore.after_replay"):
+            def hook(p, point=point):
+                if p == point:
+                    raise Crash(point)
+            admin, core, data = self.fresh()
+            with self.assertRaises(Crash):
+                out = restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core,
+                                    data_dir=data, pg_bin=PG_BIN, confirm=lambda info: True, hook=hook)
+                restore.acknowledge_unproven(out["restore_id"], core_conninfo=core, data_dir=data,
+                                             confirm_warning=lambda w: True, hook=hook)
+            c = Committer(core, self.tenant, crypto.LocalKeyStore(restore.Places(data).keys), os.urandom(32))
+            with self.assertRaises(UpmsError) as e:
+                c.acquire()
+            self.assertIn(e.exception.code, ("restore_incomplete", "restore_unproven"), point)
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class SurvivingLog(RestoreCase):
+    """BK-3 (i) and (iv), BK-10 (c), RETRY-1 (c) and §14.2 (d): commits after the archive, and an
+    operation entry the crash left without a canonical commit."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.path = cls.archive_cls()
+        cls.scope = cls.ids["scope"]
+        cur = cls.sql_cls("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
+                          (cls.scope,))[0][0]
+        # After the archive: one committed permission revision (its commit decision is in the log only).
+        cls.after_rid = new_id()
+        r = cls.ops.run(principal=cls.owner, request_id=cls.after_rid, operation="permission_revision",
+                        args=perm_args(cls.scope, cur, "r---"))
+        assert r.outcome == "committed", r.result
+        cls.after_result = r.result
+        # Then a crash after the local append and before the canonical commit (BK-10 (c)).
+        cls.pending_rid = new_id()
+        with mock.patch.object(cls.committer, "commit_bound", side_effect=Crash("before_commit")):
+            try:
+                cls.ops.run(principal=cls.owner, request_id=cls.pending_rid, operation="permission_revision",
+                            args=perm_args(cls.scope, cur + 1, "rw--"))
+            except Crash:
+                pass
+        cls.pending_position = cls.log.head
+        cls.surviving = cls.local_log.raw()
+
+    @classmethod
+    def sql_cls(cls, query, params=()):
+        with psycopg.connect(cls.super_dsn, autocommit=True) as c:
+            return c.execute(query, params).fetchall()
+
+    def test_the_live_log_in_place_proves_and_replays_later_commits(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        self.assertEqual(out["state"], "open")
+        self.assertEqual(out["proof"], "proven")
+        self.assertNotIn("first", out)                     # never closed
+        # The revision committed after the archive is re-established from its log entry.
+        rev = self.after_result["revision_no"]
+        self.assertEqual(self.q(out["core"], "SELECT entries FROM canonical.permission_revision WHERE scope_id = %s"
+                                             " AND revision_no = %s", (self.scope, rev))[0][0][0]["rights"], "r---")
+        # The pending entry has no decision and no row: unresolved, its scope contained.
+        self.assertEqual(out["unresolved_entries"], [self.pending_position])
+        self.assertEqual(out["contained_scopes"], [self.scope])
+        rows = self.q(out["core"], "SELECT containment FROM canonical.scope WHERE scope_id = %s", (self.scope,))
+        self.assertIsNone(rows[0][0])                      # proven: no §14.6 containment
+
+    def test_a_copy_of_the_log_does_not_prove(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=False)
+        self.assertEqual(out["first"]["state"], "restore_unproven")
+        self.assertEqual(out["first"]["log_source"], "surviving_copy")
+        self.assertEqual(out["proof"], "unproven_acknowledged")
+        rev = self.after_result["revision_no"]           # the latest available log is still applied
+        self.assertEqual(len(self.q(out["core"], "SELECT 1 FROM canonical.permission_revision WHERE scope_id = %s"
+                                                 " AND revision_no = %s", (self.scope, rev))), 1)
+
+    def test_an_altered_log_is_refused(self):
+        frames, _ = rl.read_frames(self.surviving)
+        other = rl.frame(LOG_KEY, {**rl.parse(LOG_KEY, frames[0]).body, "time": "2000-01-01T00:00:00+00:00"})
+        with self.assertRaises(rl.PositionConflict):
+            restore.prove(LOG_KEY, b"".join(frames[:2]), other.framed + b"".join(frames[1:]), True)
+
+    def test_retry_after_restore_returns_the_result_or_its_receipt(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        # While the scope is restore_unresolved nothing is served on it, retries included.
+        with self.assertRaises(UpmsError) as e:
+            ops.run(principal=self.owner, request_id=self.after_rid, operation="permission_revision",
+                    args=perm_args(self.scope, self.after_result["revision_no"] - 1, "r---"))
+        self.assertEqual(e.exception.code, "restore_unresolved")
+        restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside")
+        # Committed after the archive: its result record did not survive; the receipt comes back.
+        cur = self.after_result["revision_no"] - 1
+        r = ops.run(principal=self.owner, request_id=self.after_rid, operation="permission_revision",
+                    args=perm_args(self.scope, cur, "r---"))
+        self.assertTrue(r.replayed)
+        self.assertEqual(r.result["outcome"], "committed")
+        self.assertEqual(r.result["result_missing_since_restore"], out["restore_id"])
+        with self.assertRaises(UpmsError) as e:             # other arguments under the same request
+            ops.run(principal=self.owner, request_id=self.after_rid, operation="permission_revision",
+                    args=perm_args(self.scope, cur, "----"))
+        self.assertEqual(e.exception.code, "idempotency_conflict")
+
+    def test_startup_never_decides_a_restore_unresolved_entry(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        self.assertEqual(ops.unresolved, {self.pending_position})
+        head = log.head
+        self.assertEqual(ops.resolve_unresolved(), [(self.pending_position, "restore_unresolved")])
+        self.assertEqual(log.head, head)                   # nothing decided, nothing appended
+        with self.assertRaises(UpmsError) as e:
+            ops.run(principal=self.owner, request_id=new_id(), operation="permission_revision",
+                    args=perm_args(self.scope, self.after_result["revision_no"], "r---"))
+        self.assertEqual(e.exception.code, "restore_unresolved")
+
+    def test_set_aside_dispositions_without_a_historical_outcome(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        r = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside")
+        self.assertEqual(r["resolution"].outcome, "committed")
+        d = [e.body for e in log.entries() if e.body["kind"] == "disposition"]
+        self.assertEqual(len(d), 1)
+        self.assertEqual(d[0]["decides"], self.pending_position)
+        self.assertNotIn(self.pending_position, {e.body["decides"] for e in log.entries()
+                                                 if e.body["kind"] in ("commit", "void")})
+        self.assertEqual(ops.contained, {})
+        # A retry of the old request returns its receipt, never success.
+        old = ops.run(principal=self.owner, request_id=self.pending_rid, operation="permission_revision",
+                      args=perm_args(self.scope, self.after_result["revision_no"], "rw--"))
+        self.assertEqual(old.outcome, "dispositioned")
+        self.assertEqual(old.result["error"], "unresolved_historical")
+        # A repeated resolution returns the first disposition and logs nothing.
+        head = log.head
+        again = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue")
+        self.assertTrue(again["repeated"])
+        self.assertEqual(log.head, head)
+        # Rebuilt as at a restart, nothing is contained any more.
+        ops.reload_restore_state()
+        self.assertEqual(ops.unresolved, set())
+
+    def test_reissue_runs_a_new_request_through_the_ordinary_path(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        r = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue")
+        self.assertEqual(r["reissue"].outcome, "committed", r["reissue"].result)
+        latest = self.q(out["core"], "SELECT entries FROM canonical.permission_revision WHERE scope_id = %s"
+                                     " ORDER BY revision_no DESC LIMIT 1", (self.scope,))[0][0]
+        self.assertEqual({e["who"]: e["rights"] for e in latest}["other"], "rw--")
+        # The new request is a different request: the old one still returns only its receipt.
+        old = ops.run(principal=self.owner, request_id=self.pending_rid, operation="permission_revision",
+                      args=perm_args(self.scope, self.after_result["revision_no"], "rw--"))
+        self.assertEqual(old.outcome, "dispositioned")
+
+    def test_a_later_restore_keeps_the_unresolved_entry_and_its_disposition(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside")
+        # The restored instance archives with the same kit; restoring that archive keeps the disposition.
+        tgt = {"target_id": new_id(), "class": "local", "policy": "single",
+               "locator": {"path": self.dir("t2")}}
+        conn = c._connection()
+        cfg = conn.execute("SELECT revision_no, recovery_public_key, signing_public_key FROM canonical.backup_config"
+                           " ORDER BY revision_no DESC LIMIT 1").fetchone()
+        from upms import backup
+        backup.set_config(ops, owner=self.owner, replica_enabled=False, targets=[tgt],
+                          recovery_public_key=cfg[1], signing_public_key=cfg[2])
+        store = ObjectStore(restore.Places(out["data"]).objects)
+        self.addCleanup(store.close)
+        staging = os.path.join(out["data"], "staging")
+        os.mkdir(staging, 0o700)
+        w = backup.Writer(ops=ops, store=store, kms=kms, log_key=LOG_KEY, instance=self.instance,
+                          data_dir=out["data"], staging_root=staging, pg_bin=PG_BIN,
+                          recovery_principal=self.recovery)
+        res = w.run()
+        self.assertEqual([o.state for o in res], ["current"], res)
+        c.close()
+        second = self.restore(os.path.join(tgt["locator"]["path"], res[0].name))
+        self.assertEqual(second["state"], "open")
+        self.assertEqual(second["unresolved_entries"], [])
+        c2, _, _, ops2 = self.opened(second)
+        self.assertEqual(ops2.unresolved, set())
+        self.assertEqual(self.q(second["core"], "SELECT outcome FROM canonical.idempotency WHERE log_position = %s",
+                                (self.pending_position,)), [("dispositioned",)])
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class Containment(RestoreCase):
+    """BK-4 in part: who is served while a scope is contained, and the restore review (§14.6)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.before_session = sessions.session_open(
+            cls.committer, owner=cls.owner, transmitter=cls.ids["services"]["mcp"], request_id=new_id(),
+            integration_name="codex", integration_build="t", binding="conservative").result["session_id"]
+        cls.path = cls.archive_cls()
+        cls.note = cls.sql_cls("SELECT revision_id FROM canonical.event WHERE tenant_id = %s LIMIT 1",
+                               (cls.tenant,))[0][0]
+
+    @classmethod
+    def sql_cls(cls, query, params=()):
+        with psycopg.connect(cls.super_dsn, autocommit=True) as conn:
+            return conn.execute(query, params).fetchall()
+
+    def session(self, c) -> str:
+        return sessions.session_open(c, owner=self.owner, transmitter=self.ids["services"]["mcp"],
+                                     request_id=new_id(), integration_name="codex", integration_build="t",
+                                     binding="conservative").result["session_id"]
+
+    def refusal(self, conn, caller, rev) -> str:
+        try:
+            authz.require(conn, caller, rev, "r")
+        except UpmsError as e:
+            return e.code
+        return "served"
+
+    def test_who_is_served_and_the_review(self):
+        out = self.restore(self.path)
+        rid = out["restore_id"]
+        c, kms, log, ops = self.opened(out)
+        conn = c._connection()
+        during = self.session(c)
+        self.assertEqual(self.refusal(conn, authz.Caller(self.owner), self.note), "served")       # direct entry
+        self.assertEqual(self.refusal(conn, authz.Caller(self.owner, during), self.note), "scope_contained")
+        self.assertEqual(self.refusal(conn, authz.Caller(self.owner, during), new_id()),
+                         "not_found_or_unauthorized")    # an absent identity: indistinguishable
+        # Every session that existed before the restore is ended.
+        self.assertEqual(self.refusal(conn, authz.Caller(self.owner, self.before_session), self.note),
+                         "not_found_or_unauthorized")
+        items = restore.review_items(conn, self.ids["scope"])
+        self.assertEqual(items["restore_id"], rid)
+        self.assertIn("may be missing", items["warning"])
+        r = restore.review(ops, owner=self.owner, scope_id=self.ids["scope"], restore_id=rid,
+                           eligible_processors=items["eligible_processors"],
+                           entries=items["permission_entries"], default_session_grant=items["default_session_grant"])
+        self.assertEqual(r.outcome, "committed", r.result)
+        self.assertIsNone(conn.execute("SELECT containment FROM canonical.scope WHERE scope_id = %s",
+                                       (self.ids["scope"],)).fetchone()[0])
+        refs = conn.execute("SELECT restore_ref FROM canonical.scope_config WHERE scope_id = %s"
+                            " ORDER BY revision_no DESC LIMIT 1", (self.ids["scope"],)).fetchone()
+        self.assertEqual(refs[0], rid)
+        # A session from before the review keeps getting scope_contained; a later one is served.
+        self.assertEqual(self.refusal(conn, authz.Caller(self.owner, during), self.note), "scope_contained")
+        after = self.session(c)
+        self.assertEqual(self.refusal(conn, authz.Caller(self.owner, after), self.note), "served")
+        self.assertEqual([e.body["kind"] for e in log.entries()][-1], "commit")
+        self.assertIn("restore_review", [e.body["kind"] for e in log.entries()])
+
+    def test_an_agent_session_cannot_review(self):
+        out = self.restore(self.path)
+        c, kms, log, ops = self.opened(out)
+        r = ops.run(principal=self.ids["services"]["mcp"], request_id=new_id(), operation="restore_review",
+                    args={"scope_id": self.ids["scope"], "restore_id": out["restore_id"],
+                          "eligible_processors": [], "entries": [{"who": "owner", "rights": "rwcm"}],
+                          "default_session_grant": {}})
+        self.assertEqual(r.outcome, "void")
+        self.assertIn(r.result["error"], ("forbidden", "not_found_or_unauthorized"))
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class ReplayDecisions(RestoreCase):
+    """BK-10 (a) and an undecided prefix: a void decided after the archive, and an entry committed
+    at the cut whose decision the archive's log does not hold (§14.4 step 3, §14.5 step 4)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        scope = cls.ids["scope"]
+        cur = cls.current(scope)
+        # A crash after the canonical commit and before the commit decision (RL-1 (g)).
+        cls.undecided_rid = new_id()
+        real = cls.ops._decide
+        state = {"n": 0}
+
+        def crash_once(entry, result, request_id):
+            if state["n"] == 0 and entry["kind"] == "permission_revision":
+                state["n"] = 1
+                raise Crash("before_decision")
+            return real(entry, result, request_id)
+        with mock.patch.object(cls.ops, "_decide", side_effect=crash_once):
+            try:
+                cls.ops.run(principal=cls.owner, request_id=cls.undecided_rid, operation="permission_revision",
+                            args=perm_args(scope, cur, "r---"))
+            except Crash:
+                pass
+        cls.undecided_position = cls.log.head
+        out = cls.writer(cls, prefix_deadline_s=0.2).run()      # the prefix cannot close: undecided
+        assert [o.state for o in out] == ["current"], out
+        cls.path = os.path.join(cls.target["locator"]["path"], out[0].name)
+        # After the archive: an entry appended, then voided at step 3 because the revision it
+        # expected changed in between (a revision written directly stands in for that change).
+        cur = cls.current(scope)
+        cls.void_rid = new_id()
+        with mock.patch.object(cls.committer, "commit_bound", side_effect=Crash("before_commit")):
+            try:
+                cls.ops.run(principal=cls.owner, request_id=cls.void_rid, operation="permission_revision",
+                            args=perm_args(scope, cur, "rw--"))
+            except Crash:
+                pass
+        cls.void_position = cls.log.head
+        with psycopg.connect(cls.super_dsn, autocommit=True) as c:
+            c.execute("INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
+                      " committed_at, entries) SELECT scope_id, revision_no + 1, tenant_id, commit_position,"
+                      " committed_at, entries FROM canonical.permission_revision WHERE scope_id = %s"
+                      " AND revision_no = %s", (scope, cur))
+        decided = cls.ops.resolve_unresolved()
+        assert (cls.void_position, "void") in decided, decided
+        cls.surviving = cls.local_log.raw()
+
+    @classmethod
+    def current(cls, scope):
+        with psycopg.connect(cls.super_dsn, autocommit=True) as c:
+            return c.execute("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
+                             (scope,)).fetchone()[0]
+
+    def test_an_entry_committed_at_the_cut_without_its_decision_is_decided_by_its_row(self):
+        v = self.validated(self.path)
+        self.assertEqual(v.manifest["closure"], {"closure": "undecided", "positions": [self.undecided_position]})
+        out = self.restore(self.path)
+        self.assertEqual(out["state"], "open")
+        self.assertEqual(out["unresolved_entries"], [])
+        c, kms, log, ops = self.opened(out)
+        decisions = [e.body for e in log.entries() if e.body.get("decides") == self.undecided_position]
+        self.assertEqual([d["kind"] for d in decisions], ["commit"])
+
+    def test_a_void_decided_after_the_archive_is_not_applied_and_its_receipt_returns(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        self.assertEqual(out["proof"], "proven")
+        self.assertEqual(out["unresolved_entries"], [])
+        rows = self.q(out["core"], "SELECT outcome FROM canonical.idempotency WHERE log_position = %s",
+                      (self.void_position,))
+        self.assertEqual(rows, [("void",)])
+        rights = {e["who"]: e["rights"] for e in self.q(
+            out["core"], "SELECT entries FROM canonical.permission_revision WHERE scope_id = %s"
+                         " ORDER BY revision_no DESC LIMIT 1", (self.ids["scope"],))[0][0]}
+        self.assertNotEqual(rights["other"], "rw--")            # the voided revision was never applied
+        c, kms, log, ops = self.opened(out)
+        cur = self.current(self.ids["scope"]) - 1               # the revision the request expected
+        r = ops.run(principal=self.owner, request_id=self.void_rid, operation="permission_revision",
+                    args=perm_args(self.ids["scope"], cur, "rw--"))
+        self.assertEqual(r.outcome, "void")
+        self.assertEqual(r.result["error"], "revision_conflict")
+        self.assertEqual(r.result["result_missing_since_restore"], out["restore_id"])

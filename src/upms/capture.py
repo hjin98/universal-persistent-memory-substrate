@@ -82,6 +82,9 @@ def _language_processor_eligible(conn, scope: str) -> tuple[bool, int | None]:
                        " WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1", (scope,)).fetchone()
     if row is None:
         return False, None
+    contained = conn.execute("SELECT containment FROM canonical.scope WHERE scope_id = %s", (scope,)).fetchone()
+    if contained is not None and contained[0] is not None:
+        return False, row[1]        # §14.6: no processor for a contained scope's content; tags `und`
     return LANGUAGE_PROCESSOR in row[0], row[1]
 
 
@@ -354,7 +357,12 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
         if not eligible:
             txn.advance_epoch(scope)
             txn.outbox("event_committed", [rev])
-            return {"revision_id": rev, "spans": len(spans), "language_tags": "processor_ineligible"}
+            contained = txn.conn.execute("SELECT containment FROM canonical.scope WHERE scope_id = %s",
+                                         (scope,)).fetchone()[0]
+            # Under containment, language processing is deferred (§14.6, §8.3); otherwise the
+            # scope's configuration does not bind the identifier (I-15).
+            return {"revision_id": rev, "spans": len(spans),
+                    "language_tags": "deferred_contained" if contained else "processor_ineligible"}
         output = new_id()
         txn.insert("record", {"revision_id": output, "logical_id": output, "kind": "processing",
                               "home_scope": scope, "owner": principal, "schema_version": 1,

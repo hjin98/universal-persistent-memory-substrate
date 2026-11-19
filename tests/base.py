@@ -62,7 +62,8 @@ class TenantCase(DbCase):
         cls.keydir = tempfile.mkdtemp(prefix="upmskeys")
         cls.kms = crypto.LocalKeyStore(os.path.join(cls.keydir, "scope_keys.json"))
         cls.tenant = "tenant-" + new_id()[:8]
-        cls.request_key = os.urandom(32)
+        # A class may fix the request key; a restored instance derives it from the log key (I-13).
+        cls.request_key = getattr(cls, "fixed_request_key", None) or os.urandom(32)
         cls.committer = Committer(cls.core_dsn, cls.tenant, cls.kms, cls.request_key)
         cls.committer.acquire()
         cls.ids = bootstrap.init_tenant(

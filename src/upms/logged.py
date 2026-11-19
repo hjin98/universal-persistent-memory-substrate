@@ -31,13 +31,23 @@ completed, every earlier unresolved entry is resolved in position order
 (F-I2-04): its decision comes from the canonical row for its position, or from
 step 3 run now.
 
-**Start-up** (D4 0.38 §14.2(d), ratified 8 November 2026; D-150). An
-unresolved entry is decided from the canonical row for its position, or else by
-running steps 3 and 4 against the current state; at ordinary start-up that state
-is the latest committed one, so an entry whose preconditions fail is decided
-``void`` with its reason class and receipt. Containment (``restore_unresolved``)
-is restore's rule (§14.4): restore, when built, records a contained scope in
-``Committer.contained``, which every capture, release and log-first path checks.
+**Start-up** (D4 0.48 §14.2(d); D-150). An unresolved entry is decided from the
+canonical row for its position (``committed``, ``void`` or ``dispositioned``), or
+else by running steps 3 and 4 against the current state; at ordinary start-up
+that state is the latest committed one, so an entry whose preconditions fail is
+decided ``void`` with its reason class and receipt. **An entry a restore left
+unresolved** (listed in a restore record's ``unresolved_entries`` or a ``restore``
+log entry, and not yet decided) is decided by no rule: it is never committed,
+voided or executed, and its scope stays contained (``restore_unresolved``) in
+``Committer.contained``, which every capture, release and log-first path checks,
+until a decision for it is recovered or the owner dispositions it (§14.4 step 3;
+SC-D446-01). ``reload_restore_state`` rebuilds both from the canonical store and
+the log.
+
+**After a commit.** A handler with ``after_commit`` runs it once the entry's
+``commit`` decision is durable; ``restore_resolution`` appends the old entry's
+``disposition`` there. Whenever a committed ``restore_resolution`` is found without
+the disposition it implies, the disposition is appended (SC-D445-01).
 
 **Replay.** ``Handler.apply_decided`` re-establishes an already-decided effect
 from the entry alone, idempotently, honouring newer revisions; restore (§14.4)
@@ -109,8 +119,41 @@ class LoggedOperations:
         self.log = log
         self.handlers = handlers
         self.contained = committer.contained     # shared: capture and release check it too (F-I6-04)
+        # Positions of operation entries a restore left unresolved and nothing has decided since
+        # (§14.2 (d), §14.4 step 3): no rule decides them.
+        self.unresolved: set[int] = set()
         self._lock = threading.Lock()
         committer.pending_request = self._pending_reference   # one request identity across operations
+        for h in handlers.values():             # handlers that read the log (restore_resolution)
+            if hasattr(h, "ops"):
+                h.ops = self
+        self.reload_restore_state()
+
+    def reload_restore_state(self) -> None:
+        """Rebuild the restore-unresolved entries and their contained scopes (§14.2 (d)).
+
+        An entry is restore-unresolved if a restore record or a ``restore`` log entry lists it
+        and the log holds no decision for it; its scope is contained until it is decided."""
+        conn = self.committer._connection()
+        listed: set[int] = set()
+        for (positions,) in conn.execute("SELECT unresolved_entries FROM canonical.restore_record"
+                                         " WHERE tenant_id = %s", (self.committer.tenant_id,)):
+            listed |= {p for p in positions if isinstance(p, int)}
+        entries = {e.position: e.body for e in self.log.entries()}
+        for b in entries.values():
+            if b["kind"] == "restore":
+                listed |= set(b["replayable_state"].get("unresolved_entries", []))
+        decided = self.log.resolved()
+        self.unresolved = {p for p in listed if p not in decided and p in entries}
+        self.recontain()
+
+    def recontain(self) -> None:
+        """Each scope holding a restore-unresolved entry is contained, by its first such entry; a
+        scope stays contained until every unresolved entry in it is decided (§14.4 step 3)."""
+        entries = {e.position: e.body for e in self.log.entries()}
+        self.contained.clear()
+        for p in sorted(self.unresolved):
+            self.contained.setdefault(entry_scope(entries[p]), p)
 
     # ---------------------------------------------------------------- the operation
 
@@ -236,6 +279,7 @@ class LoggedOperations:
             recorded = CommitResult(row[2], row[0], stored, True, row[1])
             if entry["position"] not in self.log.resolved():
                 self._decide(entry, recorded, request_id)
+            self._after_commit(entry, recorded, request_id)
             if request_id is None:
                 # Internal resolution decides from the recorded outcome; it does not execute the
                 # completed operation again, so it needs no current authorization (F-I10-01).
@@ -251,7 +295,17 @@ class LoggedOperations:
             apply=lambda txn: handler.apply_live(txn, entry),
             log_position=entry["position"], result_id=entry["result_id"])
         self._decide(entry, result, request_id)
+        self._after_commit(entry, result, request_id)
         return result
+
+    def _after_commit(self, entry: dict, result: CommitResult, request_id: str | None) -> None:
+        """What a committed entry implies once its decision is durable (SC-D445-01)."""
+        handler = self.handlers.get(entry["kind"])
+        if result.outcome == "committed" and hasattr(handler, "after_commit"):
+            try:
+                handler.after_commit(self, entry, result)
+            except rl.CopyUnavailable:
+                raise UpmsError("recovery_log_unavailable", pending=True, request_id=request_id) from None
 
     def _authorize_entry(self, txn: Txn, handler: Handler, entry: dict) -> None:
         """Step 3's authorization, from the entry alone: the tenant binding, then the handler's."""
@@ -270,6 +324,9 @@ class LoggedOperations:
                 break
             if b["kind"] not in rl.OPERATION_KINDS or b["position"] in decided:
                 continue
+            if b["position"] in self.unresolved:        # decided by no rule (§14.2 (d))
+                out.append((b["position"], "restore_unresolved"))
+                continue
             scope = b["replayable_state"].get("scope_id")
             if scope in self.contained:
                 out.append((b["position"], "contained"))
@@ -279,7 +336,16 @@ class LoggedOperations:
         return out
 
     def _decide(self, entry: dict, result: CommitResult, request_id: str | None) -> None:
-        if result.outcome == "committed":
+        if result.outcome == "dispositioned":
+            # The row's receipt names the resolution R that dispositioned the entry (§14.2 (d)).
+            r = result.result
+            if not isinstance(r.get("dispositioned_by"), int):
+                raise rl.LogError("a dispositioned outcome names its resolution")
+            body = {"kind": "disposition", "decides": entry["position"], "time": _now(),
+                    "resolution": r["dispositioned_by"], "choice": r.get("choice"),
+                    "receipt": {"error": "unresolved_historical", "dispositioned_by": r["dispositioned_by"],
+                                "result_ref": result.result_id}}
+        elif result.outcome == "committed":
             body = {"kind": "commit", "decides": entry["position"], "time": _now(),
                     "canonical_position": result.position, "result_ref": result.result_id,
                     "created": entry["allocated_ids"]}
@@ -308,6 +374,13 @@ class LoggedOperations:
         with self._lock:
             self.log.flush_pending()
             return self._resolve_before(self.log.head + 1)
+
+
+def entry_scope(body: dict) -> str:
+    """The scope an operation entry's containment applies to: its target scope, else the scope
+    protecting its result (configuration and inventory entries name none)."""
+    s = body["replayable_state"]
+    return s.get("scope_id") or s.get("review_scope") or body["result_scope"]
 
 
 def _never(txn: Txn) -> dict:

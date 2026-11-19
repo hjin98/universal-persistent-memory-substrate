@@ -40,13 +40,18 @@ OPERATION_KINDS = frozenset({
     "restore",
     # Optional backup (D4 0.48 §14.1): configuration revisions and archive copies.
     "backup_config", "archive_copy",
+    # Restore (D4 0.48 §14.1, §14.4, §14.6): the owner's resolution of an entry restore left
+    # unresolved, and a scope's restore review.
+    "restore_resolution", "restore_review",
 })
 # Core §12.4 kinds that do not occur in this slice; the format reserves them (§14.1).
 RESERVED_KINDS = frozenset({
     "quarantine", "access_record", "marker", "objection", "objection_handling", "resolution",
     "sealing_record", "signature", "de_attribution", "block", "transfer",
 })
-DECISION_KINDS = frozenset({"commit", "void"})
+# `disposition` resolves an entry restore left unresolved, after the owner's resolution R, without
+# stating whether the operation historically committed (§14.2, §14.4 step 3).
+DECISION_KINDS = frozenset({"commit", "void", "disposition"})
 VOID_REASONS = frozenset({"revision_changed", "authorization_changed", "target_absent",
                           "preview_changed", "schema"})
 GENESIS = "0" * 64
@@ -99,6 +104,8 @@ def _validate(body: dict) -> None:
             raise ValueError("a decision names the operation entry it decides")
         if kind == "void" and body.get("reason_class") not in VOID_REASONS:
             raise ValueError("a void decision carries one of §14.1's reason classes")
+        if kind == "disposition" and not isinstance(body.get("resolution"), int):
+            raise ValueError("a disposition names the restore_resolution entry that caused it")
     elif kind in OPERATION_KINDS:
         for f in ("request_binding", "allocated_ids", "replayable_state", "needed_refs",
                   "preconditions"):

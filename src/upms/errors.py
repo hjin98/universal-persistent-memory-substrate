@@ -21,6 +21,8 @@ CODES = frozenset({
     # Backup and restore (D4 0.48 §18, §14.4–§14.6).
     "archive_signature_invalid", "recovery_key_mismatch", "archive_failed",
     "archive_identity_mismatch", "restore_unproven", "scope_contained",
+    # A restore that has not completed: the instance is never served (reading I-40).
+    "restore_incomplete",
 })
 
 
