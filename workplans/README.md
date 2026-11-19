@@ -412,5 +412,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Pilot_Profile_0_58.md` | Review request (OpenAI Astra) | Profile 0.58, the repairs of F-P057-01 to 03 |
 | `UPMS_Pilot_Profile_Binding_0_58_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for profile 0.58 as a proposal for the owner's ratification: no SERIOUS CHALLENGE, no new findings; F-P056-01, F-P057-01 to 03 closed at profile-text level; nonblocking limit L-P058-01 (a P-15 Pass does not establish continued refresh-token validity); not ratification, a P-15 result or Gate 0 |
 | `UPMS_Owner_Ratification_Pilot_Profile_0_58_2026-11-18.md` | Owner ratification record | Profile 0.58 accepted-current as the bound profile of the pilot instance, the first profile ratified; its §6 probe definitions (P-13, P-15 included) bind Gate 0 evidence; Gate 0 not passed (P-8, P-13, P-15 not run); not acceptance of any implementation or deployment |
+| `UPMS_Review_Request_Gate0_Probe_P15_Script.md` | Review request (OpenAI Astra) | The probe P-15 script and its tests (fake rclone, 26 tests), before the author runs it once against the owner's remote |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
