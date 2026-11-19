@@ -58,7 +58,7 @@ The code was written by Claude (AI, Opus 5.5) under SSDP 7.2.1. It is not accept
 
 Tests: `tests/test_backup.py` (108 tests; see `tests/README.md` for the evidence cases they realize in part).
 
-**Increment 6, restore from an archive** (D4 0.48 §14.4 steps 1 to 4, §14.2 (d), §14.5 unresolved-copy entry, §14.6; core 6.29 §12.7; reviewed NO-PASS by Astra in `workplans/active/UPMS_Slice_1a_Core_Increment_6_Astra_Review.md`, SERIOUS CHALLENGE SC-R6A-01 routed to D4 and findings F-R6A-01 to F-R6A-08 repaired, see "Review repairs (increment 6)" below). **Claim:** a restore library for the archive branch. Authenticated recovery after a machine loss is not claimed (SC-R6A-01):
+**Increment 6, restore from an archive** (D4 0.48 §14.4 steps 1 to 4, §14.2 (d), §14.5 unresolved-copy entry, §14.6; core 6.29 §12.7; reviewed by Astra in six rounds, the sixth a **PASS within its stated scope** (`workplans/active/UPMS_Slice_1a_Core_Increment_6_Fifth_Repairs_Astra_Review.md`); SERIOUS CHALLENGE SC-R6A-01 open at D4; see "Review repairs (increment 6)" below). **Claim:** a restore library for the archive branch. Authenticated recovery after a machine loss is not claimed (SC-R6A-01):
 
 | Part | D4 | Module |
 | --- | --- | --- |
@@ -190,6 +190,8 @@ The `archive_copy` exemption (I-49) came from the F-R6R-03 trajectory's need for
 | F-R6U-01 overlapping resolutions could return N's result before its decision, or rebuild N | Whole `resolve` calls serialized by `resolution_lock`; the unlogged-row lookup requires no log position (I-50) | `SurvivingLog.test_r6u01_...` (B started while A has classified N absent) |
 
 The lock's mutant is killed. The log-position filter's mutant survives and is equivalent under the lock: while calls are serialized, a logged N's row cannot appear after its entry was seen absent; the filter makes the classification correct on its own.
+
+**Sixth review: PASS.** Astra's review of the fifth repair (`workplans/active/UPMS_Slice_1a_Core_Increment_6_Fifth_Repairs_Astra_Review.md`) gave **PASS for increment 6 within its stated scope**, fit to support a library-level full P-13 probe with SC-R6A-01's trusted-caller assumptions declared and one shared operations object for resolution calls. Its nonblocking F-R6V-01 (the overlap test did not establish that B reached the lock) is repaired since: the test observes B arriving at the real resolution lock and asserts B is held there while A delivers N. The PASS is a technical review outside the author family, not implementation acceptance, Gate 0 or a P-13 result; SC-R6A-01 stays open at D4.
 
 ## Review repairs (increment 5)
 

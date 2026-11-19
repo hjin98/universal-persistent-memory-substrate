@@ -609,6 +609,17 @@ class SurvivingLog(RestoreCase):
         out = self.restore(self.path, surviving=self.surviving, in_place=True)
         c, kms, log, ops = self.opened(out)
         real, results, errors, state = restore._reissue, {}, [], {"n": 0}
+        lock, at_lock = ops.resolution_lock, threading.Event()
+
+        class Observed:                      # the real lock, with B's arrival at it made visible
+            def __enter__(self):
+                if threading.current_thread().name == "B":
+                    at_lock.set()
+                return lock.__enter__()
+
+            def __exit__(self, *exc):
+                return lock.__exit__(*exc)
+        ops.resolution_lock = Observed()
 
         def call(name):
             try:
@@ -619,15 +630,19 @@ class SurvivingLog(RestoreCase):
 
         def paused(*a):
             state["n"] += 1
-            if state["n"] == 1:              # A has classified N as absent: let B run meanwhile
-                b = threading.Thread(target=call, args=("B",))
+            if state["n"] == 1:              # A has classified N as absent: B arrives meanwhile
+                b = threading.Thread(target=call, args=("B",), name="B")
                 b.start()
-                b.join(1.0)                      # unserialized, B would build N now
+                self.assertTrue(at_lock.wait(10), "B never reached the resolution lock")
+                b.join(0.5)
+                state["b_waiting"] = b.is_alive()     # B is held at the lock while A is paused
                 state["b"] = b
             return real(*a)
         with mock.patch.object(restore, "_reissue", side_effect=paused):
             call("A")
             state["b"].join(30)
+        self.assertTrue(state["b_waiting"], "B was not held while A delivered N")
+        self.assertFalse(state["b"].is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(results["A"]["reissue"].result_id, results["B"]["reissue"].result_id)
         self.assertEqual(results["B"]["reissue"].outcome, "committed")
