@@ -583,6 +583,27 @@ class SurvivingLog(RestoreCase):
             self.assertEqual(log.resolved()[n["position"]].body["kind"], "commit", where)   # durable first
             c.close()
 
+    def test_r6t01_a_reissue_refused_before_logging_returns_its_result_on_retry(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        refused = UpmsError("revision_conflict", current_revision="9")   # an interleaved revision
+        with mock.patch.object(ops.handlers["permission_revision"], "prepare", side_effect=refused):
+            first = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+                                    request_id="r-unlogged")
+        self.assertEqual(first["reissue"].outcome, "void")
+        n_rows = self.q(out["core"], "SELECT log_position FROM canonical.idempotency WHERE result_ref = %s",
+                        (first["reissue"].result_id,))
+        self.assertEqual(n_rows, [(None,)])                               # stored, never logged
+        cur = c._connection().execute("SELECT max(revision_no) FROM canonical.permission_revision"
+                                      " WHERE scope_id = %s", (self.scope,)).fetchone()[0]
+        ops.run(principal=self.owner, request_id=new_id(), operation="permission_revision",
+                args=perm_args(self.scope, cur, "r---"))                  # the revision moves on
+        again = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+                                request_id="r-unlogged")
+        self.assertTrue(again["resolution"].replayed)
+        self.assertEqual(again["reissue"].outcome, "void")
+        self.assertEqual(again["reissue"].result_id, first["reissue"].result_id)
+
     def test_r6r03_a_resolution_restored_as_a_receipt_retries_without_its_result(self):
         first = self.restore(self.path, surviving=self.surviving, in_place=True)
         c1, kms1, log1, ops1 = self.opened(first)

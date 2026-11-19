@@ -712,7 +712,9 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
     log-first completion by that entry alone: earlier entries are resolved first, and an
     undecided N is decided from its canonical row or by steps 3 and 4, so its result returns
     only once its decision is durable; a restore-unresolved N is refused ``restore_unresolved``.
-    Only if N was never submitted is it built, once, from the state at that moment."""
+    Only if N was never submitted is it built, once, from the state at that moment. N refused before
+    it was logged has a stored terminal result and no entry; that result is returned as it is, never
+    rebuilt (F-R6T-01)."""
     c = ops.committer
     row = c.stored(c._connection(), binding)
     r_entry = next(e.body for e in ops.log.entries() if e.position == row[4])
@@ -723,6 +725,11 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
                   and e.body["request_binding"]["principal"] == principal
                   and e.body["request_binding"]["request_ref"] == ref), None)
     if entry is None:
+        done = c._connection().execute(
+            "SELECT outcome, result_ref, commit_position FROM canonical.idempotency WHERE tenant_id = %s"
+            " AND principal = %s AND request_ref = %s", (c.tenant_id, principal, bytes.fromhex(ref))).fetchone()
+        if done is not None:            # submitted, and refused before it was logged (F-R6T-01)
+            return CommitResult(done[2], done[0], c.open_result(c._connection(), done[1]), True, done[1])
         old = next(e.body for e in ops.log.entries() if e.position == s["old_position"])
         return _reissue(ops, old, nid)
     with ops._lock:
