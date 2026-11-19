@@ -558,6 +558,31 @@ class SurvivingLog(RestoreCase):
                          (res[0].name,))[0][0]
         self.assertEqual(closure, {"closure": "undecided", "positions": [self.pending_position]})
 
+    def test_r6s01_a_reissue_interrupted_after_its_commit_or_before_it_completes_on_retry(self):
+        for where in ("before_decision", "before_commit"):
+            out = self.restore(self.path, surviving=self.surviving, in_place=True)
+            c, kms, log, ops = self.opened(out)
+            target = ops._decide if where == "before_decision" else c.commit_bound
+            real = target
+
+            def crash(*a, **kw):
+                kind = (a[0]["kind"] if a else None) if where == "before_decision" else kw.get("operation")
+                if kind == "permission_revision":
+                    raise Crash(where)
+                return real(*a, **kw)
+            name = "_decide" if where == "before_decision" else "commit_bound"
+            with mock.patch.object(ops if where == "before_decision" else c, name, side_effect=crash):
+                with self.assertRaises(Crash):
+                    restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+                                    request_id="r-" + where)
+            n = [e.body for e in log.entries() if e.body["kind"] == "permission_revision"][-1]
+            self.assertNotIn(n["position"], log.resolved())
+            r = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+                                request_id="r-" + where)
+            self.assertEqual(r["reissue"].outcome, "committed", where)
+            self.assertEqual(log.resolved()[n["position"]].body["kind"], "commit", where)   # durable first
+            c.close()
+
     def test_r6r03_a_resolution_restored_as_a_receipt_retries_without_its_result(self):
         first = self.restore(self.path, surviving=self.surviving, in_place=True)
         c1, kms1, log1, ops1 = self.opened(first)
@@ -826,3 +851,48 @@ class ReplayDecisions(RestoreCase):
         self.assertEqual(r.result["error"], "revision_conflict")
         self.assertEqual(r.result["result_missing_since_restore"], out["restore_id"])
 
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class InventoryUnresolved(RestoreCase):
+    """F-R6S-02: a backup run while an inventory transition is restore-unresolved."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.path = cls.archive_cls()
+        real = cls.committer.commit_bound
+
+        def crash(**kw):
+            if kw["operation"] == "archive_copy":
+                raise Crash("before_commit")
+            return real(**kw)
+        with mock.patch.object(cls.committer, "commit_bound", side_effect=crash):
+            try:
+                cls.writer(cls).run()
+            except Crash:
+                pass
+        cls.position = cls.log.head
+        cls.surviving = cls.local_log.raw()
+
+    def test_no_backup_run_touches_targets_or_copies_while_a_transition_is_unresolved(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        self.assertIn(self.position, ops.unresolved)
+        listing = sorted(os.listdir(self.target["locator"]["path"]))
+        rows = self.q(out["core"], "SELECT backup_id, state, attempt FROM canonical.backup_inventory ORDER BY backup_id")
+        head = log.head
+        store = ObjectStore(restore.Places(out["data"]).objects)
+        self.addCleanup(store.close)
+        staging = os.path.join(out["data"], "staging")
+        os.mkdir(staging, 0o700)
+        w = backup.Writer(ops=ops, store=store, kms=kms, log_key=LOG_KEY, instance=self.instance,
+                          data_dir=out["data"], staging_root=staging, pg_bin=PG_BIN,
+                          recovery_principal=self.recovery, prefix_deadline_s=0.5)
+        with self.assertRaises(UpmsError) as e:
+            w.run()
+        self.assertEqual(e.exception.code, "restore_unresolved")
+        self.assertEqual(sorted(os.listdir(self.target["locator"]["path"])), listing)
+        self.assertEqual(self.q(out["core"], "SELECT backup_id, state, attempt FROM canonical.backup_inventory"
+                                             " ORDER BY backup_id"), rows)
+        self.assertEqual(log.head, head)

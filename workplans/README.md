@@ -432,5 +432,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6_Repairs.md` | Review request (OpenAI Astra) | The repairs of F-R6A-01 to 08 (295 tests); SC-R6A-01 scoped: a restore library, not authenticated recovery, pending D4 |
 | `UPMS_Slice_1a_Core_Increment_6_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for the increment 6 repairs: SC-R6A-01 open at D4, library scoping accepted; F-R6A-01, 02, 04, 05, 07 closed, 03, 06, 08 closed for their counterexamples; F-R6R-01 (impossible length header as a torn tail) to 03 blocking, F-R6R-04 bounded |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6_Second_Repairs.md` | Review request (OpenAI Astra) | The repairs of F-R6R-01 to 04 and the `archive_copy` exemption under §14.6 (298 tests) |
+| `UPMS_Slice_1a_Core_Increment_6_Second_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS**: every earlier finding closed for its counterexample; F-R6S-01 (a reissue's success returned before its decision was durable) and F-R6S-02 (backup cleanup over an unresolved inventory transition) blocking, F-R6S-03 low |
+| `UPMS_Review_Request_Slice_1a_Core_Increment_6_Third_Repairs.md` | Review request (OpenAI Astra) | The repairs of F-R6S-01 to 03 (300 tests) |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

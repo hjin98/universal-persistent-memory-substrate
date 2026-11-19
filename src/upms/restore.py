@@ -703,28 +703,35 @@ def resolve(ops: LoggedOperations, *, owner: str, position: int, choice: str,
     return out
 
 
-def _deliver_reissue(ops: LoggedOperations, binding: dict):
-    """The reissued request N, by its own pre-allocated identity (§14.4 step 3; F-R6R-02, F-R6R-03).
+def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
+    """The reissued request N, by its own pre-allocated identity (§14.4 step 3; F-R6R-02, F-R6R-03,
+    F-R6S-01, F-R6S-03).
 
     N's identity comes from R's logged state, never from R's result, which may survive a
-    restore only as a receipt. If N already has a stored result, that result is returned; if
-    it is pending, it completes by its own identity; only if it was never submitted is it
-    built, from the state at that moment, once."""
+    restore only as a receipt. If N's operation entry exists, N goes through the ordinary
+    log-first completion by that entry alone: earlier entries are resolved first, and an
+    undecided N is decided from its canonical row or by steps 3 and 4, so its result returns
+    only once its decision is durable; a restore-unresolved N is refused ``restore_unresolved``.
+    Only if N was never submitted is it built, once, from the state at that moment."""
     c = ops.committer
     row = c.stored(c._connection(), binding)
     r_entry = next(e.body for e in ops.log.entries() if e.position == row[4])
     s = r_entry["replayable_state"]
     principal, nid = s["old_binding"]["principal"], s["reissue_request"]
-    ref = request_ref(c.request_key, c.tenant_id, principal, nid)
-    done = c._connection().execute(
-        "SELECT outcome, result_ref, commit_position FROM canonical.idempotency WHERE tenant_id = %s"
-        " AND principal = %s AND request_ref = %s", (c.tenant_id, principal, ref)).fetchone()
-    if done is not None:
-        return CommitResult(done[2], done[0], c.open_result(c._connection(), done[1]), True, done[1])
-    if ops._pending_reference(principal, ref):
-        return "pending"
-    old = next(e.body for e in ops.log.entries() if e.position == s["old_position"])
-    return _reissue(ops, old, nid)
+    ref = request_ref(c.request_key, c.tenant_id, principal, nid).hex()
+    entry = next((e.body for e in ops.log.entries() if e.body["kind"] in rl.OPERATION_KINDS
+                  and e.body["request_binding"]["principal"] == principal
+                  and e.body["request_binding"]["request_ref"] == ref), None)
+    if entry is None:
+        old = next(e.body for e in ops.log.entries() if e.position == s["old_position"])
+        return _reissue(ops, old, nid)
+    with ops._lock:
+        try:
+            ops.log.flush_pending()
+        except rl.CopyUnavailable:
+            raise UpmsError("recovery_log_unavailable", pending=True, request_id=nid) from None
+        ops._resolve_before(entry["position"])
+        return ops._resolve(entry, request_id=None)
 
 
 def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:

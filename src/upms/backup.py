@@ -1367,6 +1367,14 @@ class Writer:
         complete a transfer after a successor has recovered the copy (F-I5V-03; process kills
         are not claimed). The PostgreSQL advisory lock is also taken; on its own it would end
         with its session, which can be lost while the run goes on."""
+        # While an inventory transition is restore-unresolved, no run touches any target or copy:
+        # its outcome is unknown, so cleanup could not tell an interrupted publication from a
+        # finished one (§14.4 step 3; F-R6S-02). Refused before anything, until the owner
+        # dispositions it.
+        entries = {e.position: e.body for e in self.ops.log.entries()}
+        held_back = sorted(p for p in self.ops.unresolved if entries.get(p, {}).get("kind") == "archive_copy")
+        if held_back:
+            raise UpmsError("restore_unresolved", positions=held_back)
         path = os.path.join(self.admission.data_dir, f".upms-backup-{self.tenant_id}.lock")
         with open(path, "a+b") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
