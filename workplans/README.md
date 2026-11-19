@@ -436,5 +436,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6_Third_Repairs.md` | Review request (OpenAI Astra) | The repairs of F-R6S-01 to 03 (300 tests) |
 | `UPMS_Slice_1a_Core_Increment_6_Third_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS**: F-R6S-01 to 03 closed; F-R6T-01 (a reissue refused before logging rebuilt on retry) blocking |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6_Fourth_Repairs.md` | Review request (OpenAI Astra) | The repair of F-R6T-01 (301 tests) |
+| `UPMS_Slice_1a_Core_Increment_6_Fourth_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS**: F-R6T-01 closed; F-R6U-01 (overlapping resolutions return a child's result before its decision) blocking |
+| `UPMS_Review_Request_Slice_1a_Core_Increment_6_Fifth_Repairs.md` | Review request (OpenAI Astra) | Whole resolutions serialized for F-R6U-01 (302 tests) |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

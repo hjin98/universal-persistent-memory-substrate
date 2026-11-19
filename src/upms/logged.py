@@ -123,6 +123,9 @@ class LoggedOperations:
         # (§14.2 (d), §14.4 step 3): no rule decides them.
         self.unresolved: set[int] = set()
         self._lock = threading.Lock()
+        # Serializes whole restore resolutions, child delivery included (restore.resolve; F-R6U-01).
+        # Separate from ``_lock``, which the ordinary path takes inside a resolution.
+        self.resolution_lock = threading.Lock()
         committer.pending_request = self._pending_reference   # one request identity across operations
         for h in handlers.values():             # handlers that read the log (restore_resolution)
             if hasattr(h, "ops"):

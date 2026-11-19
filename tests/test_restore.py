@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 import unittest
 from unittest import mock
 
@@ -603,6 +604,35 @@ class SurvivingLog(RestoreCase):
         self.assertTrue(again["resolution"].replayed)
         self.assertEqual(again["reissue"].outcome, "void")
         self.assertEqual(again["reissue"].result_id, first["reissue"].result_id)
+
+    def test_r6u01_overlapping_resolutions_deliver_the_reissue_once(self):
+        out = self.restore(self.path, surviving=self.surviving, in_place=True)
+        c, kms, log, ops = self.opened(out)
+        real, results, errors, state = restore._reissue, {}, [], {"n": 0}
+
+        def call(name):
+            try:
+                results[name] = restore.resolve(ops, owner=self.owner, position=self.pending_position,
+                                                choice="reissue", request_id="r-overlap")
+            except Exception as e:           # recorded, then asserted absent
+                errors.append((name, e))
+
+        def paused(*a):
+            state["n"] += 1
+            if state["n"] == 1:              # A has classified N as absent: let B run meanwhile
+                b = threading.Thread(target=call, args=("B",))
+                b.start()
+                b.join(1.0)                      # unserialized, B would build N now
+                state["b"] = b
+            return real(*a)
+        with mock.patch.object(restore, "_reissue", side_effect=paused):
+            call("A")
+            state["b"].join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(results["A"]["reissue"].result_id, results["B"]["reissue"].result_id)
+        self.assertEqual(results["B"]["reissue"].outcome, "committed")
+        n = [e.body for e in log.entries() if e.body["kind"] == "permission_revision"][-1]
+        self.assertEqual(log.resolved()[n["position"]].body["kind"], "commit")
 
     def test_r6r03_a_resolution_restored_as_a_receipt_retries_without_its_result(self):
         first = self.restore(self.path, surviving=self.surviving, in_place=True)

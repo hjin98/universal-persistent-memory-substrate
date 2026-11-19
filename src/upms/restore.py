@@ -683,7 +683,19 @@ def resolve(ops: LoggedOperations, *, owner: str, position: int, choice: str,
             request_id: str | None = None) -> dict:
     """The owner's resolution of one restore-unresolved entry, then, for ``--reissue``, the new
     request through the ordinary path. A repeated resolution of a dispositioned entry returns the
-    first disposition, and logs nothing."""
+    first disposition, and logs nothing.
+
+    **Whole calls are serialized** (F-R6U-01): the operations' resolution lock is held from the
+    first lookup through the reissued request's delivery, so no call classifies the reissued
+    request while another is submitting it. The lock is the instance's own; one ``upmsd`` holds
+    the tenant's committer, so every resolution of the instance runs through it (reading I-50)."""
+    with ops.resolution_lock:
+        return _resolve_serialized(ops, owner=owner, position=position, choice=choice,
+                                   request_id=request_id)
+
+
+def _resolve_serialized(ops: LoggedOperations, *, owner: str, position: int, choice: str,
+                        request_id: str | None) -> dict:
     rid = request_id or f"resolve:{position}:{choice}"
     args = {"position": position, "choice": choice}
     binding = ops.committer.binding(owner, rid, "restore_resolution", args)
@@ -727,7 +739,8 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
     if entry is None:
         done = c._connection().execute(
             "SELECT outcome, result_ref, commit_position FROM canonical.idempotency WHERE tenant_id = %s"
-            " AND principal = %s AND request_ref = %s", (c.tenant_id, principal, bytes.fromhex(ref))).fetchone()
+            " AND principal = %s AND request_ref = %s AND log_position IS NULL",
+            (c.tenant_id, principal, bytes.fromhex(ref))).fetchone()
         if done is not None:            # submitted, and refused before it was logged (F-R6T-01)
             return CommitResult(done[2], done[0], c.open_result(c._connection(), done[1]), True, done[1])
         old = next(e.body for e in ops.log.entries() if e.position == s["old_position"])
