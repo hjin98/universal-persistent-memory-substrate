@@ -134,13 +134,14 @@ class LocalKeyStore:
                 raise ValueError("the store is not an object")
             v = keys.get(name)
             if v is None:
-                return None                     # a store that holds no such secret
+                return None                     # no such secret, or a present JSON null
             if not isinstance(v, str):
                 raise ValueError("a secret is not a string")
             return bytes.fromhex(v)
-        except (OSError, ValueError):
-            # Missing, inaccessible or unreadable, or a secret that does not decode: the store is
-            # unavailable (core §13), which denies; it is never read as empty (F-R6AR-01, F-R6AS-01).
+        except (OSError, ValueError, RecursionError):
+            # Missing, inaccessible, unreadable or nested past the parser's limit, or a secret that
+            # does not decode: the store is unavailable (core §13), which denies; it is never read
+            # as empty (F-R6AR-01, F-R6AS-01, F-R6AT-01).
             raise KmsUnavailable(name) from None
 
     def export_scope_keys(self, refs: list[str]) -> dict[str, str]:

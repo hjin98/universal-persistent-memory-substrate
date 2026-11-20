@@ -26,7 +26,7 @@ from .test_restore import RestoreCase, perm_args
 
 # The permission, configuration and grant tables, compared at the cut with D4 §14.6's restore
 # columns excluded; the session grant of this slice is the scope configuration's default grant.
-KINDS = ("absent", "unreadable", "malformed", "not_an_object", "undecodable_key")
+KINDS = ("absent", "unreadable", "malformed", "not_an_object", "undecodable_key", "deeply_nested")
 PRESERVED = (("permission_revision", ("restore_ref",)), ("scope_config", ("restore_ref",)),
              ("session_group_history", ()))
 
@@ -513,7 +513,7 @@ class Replacement(RestoreCase):
 
     def test_owner_commands_refuse_a_failing_target_store_and_change_nothing(self):
         """A target key store that is absent, unreadable, malformed, not an object, or whose server
-        key does not decode (F-R6AS-01) refuses every owner command
+        key does not decode (F-R6AS-01), or nested past the parser's limit (F-R6AT-01) refuses every owner command
         ``unauthenticated`` before anything changes, and is never created or rewritten."""
         b = self.run_restore()
         c = self.run_restore()
@@ -533,6 +533,9 @@ class Replacement(RestoreCase):
             elif kind == "not_an_object":
                 with open(keys, "w") as f:
                     f.write("[]")
+            elif kind == "deeply_nested":               # valid JSON past the parser's nesting limit
+                with open(keys, "w") as f:
+                    f.write("[" * 100000 + "1" + "]" * 100000)
             else:                                   # valid JSON; only the server key does not decode
                 body = json.loads(saved)
                 v = body[creds.SERVER_KEY_SECRET]
