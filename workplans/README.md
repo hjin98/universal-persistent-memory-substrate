@@ -471,5 +471,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6a_Repairs.md` | Review request (OpenAI Astra) | The gate bound to its target (F-R6A6A-01); I-56 narrowed and (f)'s C3 (F-R6A6A-02) |
 | `UPMS_Slice_1a_Core_Increment_6a_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS**: F-R6A6A-01's bypass and F-R6A6A-02 closed; F-R6AR-01 (the acknowledgment's key lookup created a missing store; store failures escaped) blocking |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6a_Second_Repairs.md` | Review request (OpenAI Astra) | Read-only target stores and failures read as unavailable (F-R6AR-01) |
+| `UPMS_Slice_1a_Core_Increment_6a_Second_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS**: F-R6AR-01's creation path and original failures closed; residual F-R6AS-01 (an undecodable stored key or a non-object store escaped) blocking |
+| `UPMS_Review_Request_Slice_1a_Core_Increment_6a_Third_Repairs.md` | Review request (OpenAI Astra) | Shape and decoding inside the key store's normalization (F-R6AS-01) |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

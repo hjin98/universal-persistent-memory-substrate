@@ -130,12 +130,18 @@ class LocalKeyStore:
             raise KmsUnavailable(name)
         try:
             keys = self._load()
+            if not isinstance(keys, dict):
+                raise ValueError("the store is not an object")
+            v = keys.get(name)
+            if v is None:
+                return None                     # a store that holds no such secret
+            if not isinstance(v, str):
+                raise ValueError("a secret is not a string")
+            return bytes.fromhex(v)
         except (OSError, ValueError):
-            # Missing, inaccessible or unreadable: the store is unavailable (core §13), which
-            # denies; it is never read as empty (F-R6AR-01).
+            # Missing, inaccessible or unreadable, or a secret that does not decode: the store is
+            # unavailable (core §13), which denies; it is never read as empty (F-R6AR-01, F-R6AS-01).
             raise KmsUnavailable(name) from None
-        v = keys.get(name)
-        return bytes.fromhex(v) if v is not None else None
 
     def export_scope_keys(self, refs: list[str]) -> dict[str, str]:
         """The named scope keys, hex-encoded, for an archive's key part (§14.5 step 3)."""

@@ -719,6 +719,13 @@ MUTANTS += [
     ("c6a_store_failure_escapes", "F-R6AR-01", "upms/crypto.py",
      [("        except (OSError, ValueError):\n", "        except KmsUnavailable:\n")],
      ["test_owner_commands_refuse_a_failing_target_store_and_change_nothing"]),
+    # F-R6AS-01: decoding outside the normalization.
+    ("c6a_key_decode_escapes", "F-R6AS-01", "upms/crypto.py",
+     [("            return bytes.fromhex(v)\n        except (OSError, ValueError):\n",
+       "        except (OSError, ValueError):\n"),
+      ("            raise KmsUnavailable(name) from None\n\n    def export_scope_keys",
+       "            raise KmsUnavailable(name) from None\n        return bytes.fromhex(v)\n\n    def export_scope_keys")],
+     ["test_owner_commands_refuse_a_failing_target_store_and_change_nothing"]),
 ]
 
 def main(out: str) -> int:

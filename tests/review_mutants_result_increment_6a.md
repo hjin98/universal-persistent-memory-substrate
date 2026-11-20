@@ -1,8 +1,8 @@
 # Review-repair mutant run
 
-- Time: 2026-11-20T18:22:57+00:00
+- Time: 2026-11-20T19:24:59+00:00
 - Runner: `tests/review_mutants.py` (definitions there)
-- Source code (`src/**/*.py`, `*.sql`) SHA-256: `31f502f85a0b282d7cde1f91a725e98ec9136f8658ddb584cd20f8dfdaa36ce0`
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `45e4a186ad51a4a3f699adf2f464bbd05961572942912bf1e808f00a04f580cc`
 - Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport TCP 127.0.0.1
 - Control run: passed, 311 tests
 
@@ -20,6 +20,7 @@
 | `c6a_gate_not_bound` | F-R6A6A-01 | `upms/restore.py` | `46c13e340428` | `test_owner_commands_refuse_another_instances_gate_and_credential` | test_owner_commands_refuse_another_instances_gate_and_credential (tests.test_credentials.Replacement) | **killed** |
 | `c6a_lookup_creates_the_store` | F-R6AR-01 | `upms/restore.py` | `4e207a2ca82b` | `test_owner_commands_refuse_a_failing_target_store_and_change_nothing` | test_owner_commands_refuse_a_failing_target_store_and_change_nothing (tests.test_credentials.Replacement) | **killed** |
 | `c6a_store_failure_escapes` | F-R6AR-01 | `upms/crypto.py` | `3956accebc2b` | `test_owner_commands_refuse_a_failing_target_store_and_change_nothing` | test_owner_commands_refuse_a_failing_target_store_and_change_nothing (tests.test_credentials.Replacement) | **killed** |
+| `c6a_key_decode_escapes` | F-R6AS-01 | `upms/crypto.py` | `65bf0b394eee` | `test_owner_commands_refuse_a_failing_target_store_and_change_nothing` | test_owner_commands_refuse_a_failing_target_store_and_change_nothing (tests.test_credentials.Replacement) | **killed** |
 
 Equivalent mutants (cannot be killed):
 

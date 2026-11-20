@@ -26,6 +26,7 @@ from .test_restore import RestoreCase, perm_args
 
 # The permission, configuration and grant tables, compared at the cut with D4 §14.6's restore
 # columns excluded; the session grant of this slice is the scope configuration's default grant.
+KINDS = ("absent", "unreadable", "malformed", "not_an_object", "undecodable_key")
 PRESERVED = (("permission_revision", ("restore_ref",)), ("scope_config", ("restore_ref",)),
              ("session_group_history", ()))
 
@@ -511,7 +512,8 @@ class Replacement(RestoreCase):
     # ------------------------------------------------------------------ a failing target store (F-R6AR-01)
 
     def test_owner_commands_refuse_a_failing_target_store_and_change_nothing(self):
-        """A target key store that is absent, unreadable or malformed refuses every owner command
+        """A target key store that is absent, unreadable, malformed, not an object, or whose server
+        key does not decode (F-R6AS-01) refuses every owner command
         ``unauthenticated`` before anything changes, and is never created or rewritten."""
         b = self.run_restore()
         c = self.run_restore()
@@ -525,9 +527,18 @@ class Replacement(RestoreCase):
                 os.unlink(keys)
             elif kind == "unreadable":
                 os.chmod(keys, 0)
-            else:
+            elif kind == "malformed":
                 with open(keys, "w") as f:
                     f.write("{not json")
+            elif kind == "not_an_object":
+                with open(keys, "w") as f:
+                    f.write("[]")
+            else:                                   # valid JSON; only the server key does not decode
+                body = json.loads(saved)
+                v = body[creds.SERVER_KEY_SECRET]
+                body[creds.SERVER_KEY_SECRET] = "g" + v[1:]
+                with open(keys, "w") as f:
+                    json.dump(body, f)
 
         def repaired():
             if os.path.exists(keys):
@@ -538,7 +549,7 @@ class Replacement(RestoreCase):
                 f.write(saved)
 
         shown = []
-        for kind in ("absent", "unreadable", "malformed"):
+        for kind in KINDS:
             for gate, cred in ((gate_b, o_b), (gate_c, o_c)):
                 with self.subTest(kind=kind, command="acknowledge", own=gate is gate_c):
                     failing(kind)
@@ -559,7 +570,7 @@ class Replacement(RestoreCase):
         head = log.head
         with psycopg.connect(c["core"], autocommit=True) as conn:
             items = restore.review_items(conn, self.scope)
-        for kind in ("absent", "unreadable", "malformed"):
+        for kind in KINDS:
             for command in ("resolve", "review"):
                 with self.subTest(kind=kind, command=command):
                     failing(kind)
