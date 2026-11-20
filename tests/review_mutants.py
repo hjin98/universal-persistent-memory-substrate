@@ -712,6 +712,13 @@ MUTANTS += [
      [("    if not auth.holds(key):\n        raise UpmsError(\"unauthenticated\")\n", ""),
       ("        if authz.authenticate(c, key, credential) != principal:\n            raise UpmsError(\"unauthenticated\")\n", "")],
      ["test_owner_commands_refuse_another_instances_gate_and_credential"]),
+    # F-R6AR-01: the acknowledgment's lookup provisions a missing store; store failures escape.
+    ("c6a_lookup_creates_the_store", "F-R6AR-01", "upms/restore.py",
+     [("kms=crypto.LocalKeyStore(Places(data_dir).keys, create=False)", "kms=crypto.LocalKeyStore(Places(data_dir).keys)")],
+     ["test_owner_commands_refuse_a_failing_target_store_and_change_nothing"]),
+    ("c6a_store_failure_escapes", "F-R6AR-01", "upms/crypto.py",
+     [("        except (OSError, ValueError):\n", "        except KmsUnavailable:\n")],
+     ["test_owner_commands_refuse_a_failing_target_store_and_change_nothing"]),
 ]
 
 def main(out: str) -> int:

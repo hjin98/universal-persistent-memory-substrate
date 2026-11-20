@@ -72,11 +72,13 @@ class LocalKeyStore:
 
     qualifying = False
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, create: bool = True) -> None:
+        """``create=False`` opens an existing store only, for a lookup that must change nothing
+        (an authentication, F-R6AR-01); a missing store then reads as unavailable."""
         self._path = path
         self._lock = threading.Lock()
         self.available = True  # tests flip this to exercise KMS outage
-        if not os.path.exists(path):
+        if create and not os.path.exists(path):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as f:
                 json.dump({}, f)
@@ -126,7 +128,13 @@ class LocalKeyStore:
     def get_secret(self, name: str) -> bytes | None:
         if not self.available:
             raise KmsUnavailable(name)
-        v = self._load().get(name)
+        try:
+            keys = self._load()
+        except (OSError, ValueError):
+            # Missing, inaccessible or unreadable: the store is unavailable (core §13), which
+            # denies; it is never read as empty (F-R6AR-01).
+            raise KmsUnavailable(name) from None
+        v = keys.get(name)
         return bytes.fromhex(v) if v is not None else None
 
     def export_scope_keys(self, refs: list[str]) -> dict[str, str]:

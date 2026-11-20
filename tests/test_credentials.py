@@ -508,6 +508,80 @@ class Replacement(RestoreCase):
         r = restore.resolve(ops, auth=gate_c, owner_credential=o_c, position=self.p_position, choice="set_aside")
         self.assertEqual(r["resolution"].outcome, "committed")
 
+    # ------------------------------------------------------------------ a failing target store (F-R6AR-01)
+
+    def test_owner_commands_refuse_a_failing_target_store_and_change_nothing(self):
+        """A target key store that is absent, unreadable or malformed refuses every owner command
+        ``unauthenticated`` before anything changes, and is never created or rewritten."""
+        b = self.run_restore()
+        c = self.run_restore()
+        gate_b, gate_c = self.gate(b["core"], b["data"], b["places"]), self.gate(c["core"], c["data"], c["places"])
+        o_b, o_c = (creds.read_credential(x["places"].path("owner")) for x in (b, c))
+        keys = restore.Places(c["data"]).keys
+        saved = raw(keys)
+
+        def failing(kind):
+            if kind == "absent":
+                os.unlink(keys)
+            elif kind == "unreadable":
+                os.chmod(keys, 0)
+            else:
+                with open(keys, "w") as f:
+                    f.write("{not json")
+
+        def repaired():
+            if os.path.exists(keys):
+                os.chmod(keys, 0o600)
+                os.unlink(keys)
+            fd = os.open(keys, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(saved)
+
+        shown = []
+        for kind in ("absent", "unreadable", "malformed"):
+            for gate, cred in ((gate_b, o_b), (gate_c, o_c)):
+                with self.subTest(kind=kind, command="acknowledge", own=gate is gate_c):
+                    failing(kind)
+                    with self.assertRaises(UpmsError) as e:
+                        restore.acknowledge_unproven(c["restore_id"], core_conninfo=c["core"], data_dir=c["data"],
+                                                     confirm_warning=lambda w: shown.append(w) or True,
+                                                     auth=gate, owner_credential=cred)
+                    self.assertEqual((e.exception.code, e.exception.fields), ("unauthenticated", {}))
+                    if kind == "absent":
+                        self.assertFalse(os.path.exists(keys))
+                    repaired()
+        self.assertEqual(shown, [])                                # the warning was never shown
+        self.assertEqual(self.q(c["core"], "SELECT state FROM upms_meta.restore_state")[0][0], "closed_unproven")
+        done = restore.acknowledge_unproven(c["restore_id"], core_conninfo=c["core"], data_dir=c["data"],
+                                            confirm_warning=lambda w: True, auth=gate_c, owner_credential=o_c)
+        self.assertEqual(done["state"], "open")
+        _, kms, log, ops = self.opened(c)
+        head = log.head
+        with psycopg.connect(c["core"], autocommit=True) as conn:
+            items = restore.review_items(conn, self.scope)
+        for kind in ("absent", "unreadable", "malformed"):
+            for command in ("resolve", "review"):
+                with self.subTest(kind=kind, command=command):
+                    failing(kind)
+                    with self.assertRaises(UpmsError) as e:
+                        if command == "resolve":
+                            restore.resolve(ops, auth=gate_c, owner_credential=o_c, position=self.p_position,
+                                            choice="set_aside")
+                        else:
+                            restore.review(ops, auth=gate_c, owner_credential=o_c, scope_id=self.scope,
+                                           restore_id=c["restore_id"], eligible_processors=items["eligible_processors"],
+                                           entries=items["permission_entries"],
+                                           default_session_grant=items["default_session_grant"])
+                    self.assertEqual((e.exception.code, e.exception.fields), ("unauthenticated", {}))
+                    if kind == "absent":
+                        self.assertFalse(os.path.exists(keys))
+                    repaired()
+        self.assertEqual(log.head, head)
+        self.assertEqual(self.q(c["core"], "SELECT count(*) FROM canonical.scope_config WHERE restore_ref = %s",
+                                (c["restore_id"],))[0][0], 0)
+        r = restore.resolve(ops, auth=gate_c, owner_credential=o_c, position=self.p_position, choice="set_aside")
+        self.assertEqual(r["resolution"].outcome, "committed")
+
     # ------------------------------------------------------------------ (g) beside a live instance
 
     def test_g_a_test_restore_changes_no_live_credential(self):

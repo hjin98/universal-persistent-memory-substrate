@@ -469,5 +469,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6a.md` | Review request (OpenAI Astra) | Increment 6a: credential replacement on restore (D4 0.51 §14.7, D-173), BK-11 at library level, and the P-13 probe under profile 0.60 |
 | `UPMS_Slice_1a_Core_Increment_6a_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for increment 6a: F-R6A6A-01 (owner commands accepted another instance's gate) blocking, F-R6A6A-02 coverage wording; SC-R6A-01 answered at specification level, implementation closure open; revised P-13 probe **fit for one envelope run** |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6a_Repairs.md` | Review request (OpenAI Astra) | The gate bound to its target (F-R6A6A-01); I-56 narrowed and (f)'s C3 (F-R6A6A-02) |
+| `UPMS_Slice_1a_Core_Increment_6a_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS**: F-R6A6A-01's bypass and F-R6A6A-02 closed; F-R6AR-01 (the acknowledgment's key lookup created a missing store; store failures escaped) blocking |
+| `UPMS_Review_Request_Slice_1a_Core_Increment_6a_Second_Repairs.md` | Review request (OpenAI Astra) | Read-only target stores and failures read as unavailable (F-R6AR-01) |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

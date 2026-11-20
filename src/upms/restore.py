@@ -313,7 +313,7 @@ def acknowledge_unproven(restore_id: str, *, core_conninfo: str, data_dir: str,
         if row is None or row[0] != "closed_unproven":
             raise UpmsError("plan_invalid", reason="no_unproven_restore")
         owner_entry(auth, owner_credential, conninfo=core_conninfo,
-                    kms=crypto.LocalKeyStore(Places(data_dir).keys), tenant_id=row[2])
+                    kms=crypto.LocalKeyStore(Places(data_dir).keys, create=False), tenant_id=row[2])
         if not confirm_warning(WARNING.format(archive_time=row[1].isoformat())):
             return {"state": "restore_unproven", "restore_id": restore_id}
         c.execute("UPDATE upms_meta.restore_state SET state = 'replaying', acknowledged_at = clock_timestamp()"
@@ -326,7 +326,7 @@ def acknowledge_unproven(restore_id: str, *, core_conninfo: str, data_dir: str,
 def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bool = False):
     """The restored instance's committer, key store, log and log-first operations."""
     places = Places(data_dir)
-    kms = crypto.LocalKeyStore(places.keys)
+    kms = crypto.LocalKeyStore(places.keys, create=False)      # an existing instance's store only
     log_key = kms.get_secret(LOG_KEY_SECRET)
     committer = Committer(core_conninfo, tenant_id, kms, derive_request_key(log_key), restoring=restoring)
     committer.acquire()
