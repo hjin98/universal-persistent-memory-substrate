@@ -448,5 +448,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_51.md` | Evidence specification candidate | Evidence 1.51: case BK-11 CRED-REPL, failpoints `restore.mid_load` and `restore.mid_credential_rename`, clauses C-4.2-5, C-14.7-1 to 8, C-15-16 (partial); proposal until ratified |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_51_Change_History.md` | Change map | Evidence 1.50 → 1.51, byte-for-byte replay |
 | `UPMS_Review_Request_D4_0_49_Evidence_1_51.md` | Review request (OpenAI Astra) | D4 0.49 with evidence 1.51 against SC-R6A-01 and D-173 |
+| `UPMS_D4_0_49_Evidence_1_51_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D4 0.49 with evidence 1.51: SERIOUS CHALLENGE SC-D449-01 (a test restore would publish scratch credentials over the live files); F-D449-01 (P-13's record-for-record oracle needs D-173's exception), F-D449-02 (tokens tested at the wrong interface), F-D449-03 (no checkpoints; nothing planted to resolve), F-D449-04 (start-up order not stimulated) blocking; F-D449-05 low; SC-R6A-01 open, the route not rejected |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_50.md` | D4 specification candidate | D4 0.50: test restores keep their credentials in the scratch instance (SC-D449-01); R-26 bounded to the single-owner directory; bound with profile 0.59 and evidence 1.52 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_50_Change_History.md` | Change map | D4 0.49 → 0.50 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_52.md` | Evidence specification candidate | Evidence 1.52: BK-11 rewritten (tokens at the search, checkpoints C1 to C3, planted entry, held start-up, test restore); C-14.7-9; Appendix B recounted (747 rows) |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_52_Change_History.md` | Change map | Evidence 1.51 → 1.52 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_59.md` | Profile candidate | Profile 0.59: P-13's comparison states D-173's credential-hash exception (F-D449-01); parents add D-173; proposal until ratified |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_59_Change_History.md` | Change map | Profile 0.58 → 0.59 |
+| `UPMS_Review_Request_D4_0_50_Evidence_1_52_Profile_0_59.md` | Review request (OpenAI Astra) | The repair of the D4 0.49 review |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
