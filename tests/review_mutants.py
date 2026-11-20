@@ -696,8 +696,9 @@ MUTANTS += [
        "    return isinstance(v, dict) and set(v) >= {\"at\", \"principals\"} and")],
      ["test_a_archive_alone_replaces_every_credential_under_containment"]),
     ("c6a_owner_not_reauthenticated", "§14.7 What it establishes", "upms/restore.py",
-     [("    principal = auth.authenticate(credential)\n    with psycopg.connect(auth.conninfo, autocommit=True) as c:\n",
-       "    with psycopg.connect(auth.conninfo, autocommit=True) as c:\n        principal = _tenant_owner(c, tenant_id)\n")],
+     [("    principal = auth.authenticate(credential)\n    with psycopg.connect(conninfo, autocommit=True) as c:\n"
+       "        if authz.authenticate(c, key, credential) != principal:\n            raise UpmsError(\"unauthenticated\")\n",
+       "    with psycopg.connect(conninfo, autocommit=True) as c:\n        principal = _tenant_owner(c, tenant_id)\n")],
      ["test_a_archive_alone_replaces_every_credential_under_containment"]),
     ("c6a_stale_pending_kept", "§14.7 Where the secrets go", "upms/credentials.py",
      [("            os.unlink(f)\n            removed.append(f)\n", "            removed.append(f)\n")],
@@ -706,6 +707,11 @@ MUTANTS += [
      [('        if restore is not None and restore[1] == "loading":\n            return                      # never ready: the load did not complete\n',
        "")],
      ["test_c_an_interrupted_instance_authenticates_nothing"]),
+    # F-R6A6A-01: both bindings removed (each alone refuses a mispaired gate, so they are redundant).
+    ("c6a_gate_not_bound", "F-R6A6A-01", "upms/restore.py",
+     [("    if not auth.holds(key):\n        raise UpmsError(\"unauthenticated\")\n", ""),
+      ("        if authz.authenticate(c, key, credential) != principal:\n            raise UpmsError(\"unauthenticated\")\n", "")],
+     ["test_owner_commands_refuse_another_instances_gate_and_credential"]),
 ]
 
 def main(out: str) -> int:

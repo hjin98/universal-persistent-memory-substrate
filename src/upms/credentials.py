@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import glob
+import hmac
 import os
 import secrets
 import threading
@@ -246,6 +247,14 @@ class Authenticator:
     @property
     def conninfo(self) -> str:
         return self._conninfo
+
+    def holds(self, key: bytes) -> bool:
+        """Whether this gate's instance is the one whose server key is ``key``: two instances
+        restored from one archive share every identity but never a server key (F-R6A6A-01)."""
+        try:
+            return hmac.compare_digest(server_key(self._kms), key)
+        except (UpmsError, crypto.KmsUnavailable):
+            return False
 
     def authenticate(self, credential: bytes) -> str:
         """The principal ``credential`` authenticates, or ``unauthenticated`` and nothing else."""

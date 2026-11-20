@@ -68,7 +68,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg.types.range import Range
 
-from . import archive, backup, credentials as creds, crypto, recovery_log as rl
+from . import archive, authz, backup, credentials as creds, crypto, recovery_log as rl
 from .capture import parse_payload_ref
 from .committer import CommitResult, Committer, Txn, derive_request_key, request_ref
 from .db import migrate
@@ -312,7 +312,8 @@ def acknowledge_unproven(restore_id: str, *, core_conninfo: str, data_dir: str,
                         (restore_id,)).fetchone()
         if row is None or row[0] != "closed_unproven":
             raise UpmsError("plan_invalid", reason="no_unproven_restore")
-        owner_entry(auth, owner_credential, row[2])
+        owner_entry(auth, owner_credential, conninfo=core_conninfo,
+                    kms=crypto.LocalKeyStore(Places(data_dir).keys), tenant_id=row[2])
         if not confirm_warning(WARNING.format(archive_time=row[1].isoformat())):
             return {"state": "restore_unproven", "restore_id": restore_id}
         c.execute("UPDATE upms_meta.restore_state SET state = 'replaying', acknowledged_at = clock_timestamp()"
@@ -523,12 +524,27 @@ def _require_owner(conn, principal: str) -> None:
         raise UpmsError("forbidden")
 
 
-def owner_entry(auth: creds.Authenticator, credential: bytes, tenant_id: str) -> str:
+def owner_entry(auth: creds.Authenticator, credential: bytes, *, conninfo: str, kms, tenant_id: str) -> str:
     """The owner's re-authenticated direct entry for one command (reading R-25): ``credential``
-    must authenticate this instance, through its start-up gate, as the tenant's human owner.
-    After a restore that is the new owner credential (§14.7 "What it establishes")."""
+    must authenticate **the command's target instance**, through that instance's start-up gate,
+    as the tenant's human owner. After a restore that is the new owner credential (§14.7 "What it
+    establishes").
+
+    Instances restored from one archive keep every tenant and principal identity, so identities
+    cannot tell them apart (F-R6A6A-01). The binding is the target's own server key and
+    database: the gate must hold the target's server key, and the credential must verify
+    against the target's stored hashes under that key, as the same principal the gate found.
+    Anything else is ``unauthenticated``, before anything changes."""
+    try:
+        key = creds.server_key(kms)
+    except (UpmsError, crypto.KmsUnavailable):
+        raise UpmsError("unauthenticated") from None
+    if not auth.holds(key):
+        raise UpmsError("unauthenticated")
     principal = auth.authenticate(credential)
-    with psycopg.connect(auth.conninfo, autocommit=True) as c:
+    with psycopg.connect(conninfo, autocommit=True) as c:
+        if authz.authenticate(c, key, credential) != principal:
+            raise UpmsError("unauthenticated")
         _require_owner(c, principal)
         if backup_tenant(c, principal) != tenant_id:
             raise UpmsError("forbidden")
@@ -733,7 +749,8 @@ def resolve(ops: LoggedOperations, *, auth: creds.Authenticator, owner_credentia
     first lookup through the reissued request's delivery, so no call classifies the reissued
     request while another is submitting it. The lock is the instance's own; one ``upmsd`` holds
     the tenant's committer, so every resolution of the instance runs through it (reading I-50)."""
-    owner = owner_entry(auth, owner_credential, ops.committer.tenant_id)
+    owner = owner_entry(auth, owner_credential, conninfo=ops.committer.conninfo, kms=ops.committer.kms,
+                        tenant_id=ops.committer.tenant_id)
     with ops.resolution_lock:
         return _resolve_serialized(ops, owner=owner, position=position, choice=choice,
                                    request_id=request_id)
@@ -923,7 +940,8 @@ def review(ops: LoggedOperations, *, auth: creds.Authenticator, owner_credential
            restore_id: str, eligible_processors: list, entries: list, default_session_grant: dict,
            request_id: str | None = None) -> CommitResult:
     """``upms restore review ⟨scope⟩``, by the owner's re-authenticated direct entry (§14.6)."""
-    owner = owner_entry(auth, owner_credential, ops.committer.tenant_id)
+    owner = owner_entry(auth, owner_credential, conninfo=ops.committer.conninfo, kms=ops.committer.kms,
+                        tenant_id=ops.committer.tenant_id)
     return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",
                    operation="restore_review",
                    args={"scope_id": scope_id, "restore_id": restore_id, "eligible_processors": eligible_processors,

@@ -313,6 +313,24 @@ class Replacement(RestoreCase):
             self.assertNotEqual(third[p], new[p])
         self.refused(auth2, self.o1)
         self.assertEqual(second["state"], "restore_unproven")
+        # Opened by the third owner credential, and C3 for the second restore (F-R6A6A-02): an archive
+        # that already holds a restore record gets a new one naming the second replacement.
+        self.data_of[second["restore_id"]] = data
+        with self.assertRaises(UpmsError):
+            restore.acknowledge_unproven(second["restore_id"], core_conninfo=core, data_dir=data,
+                                         confirm_warning=lambda w: True, auth=auth2, owner_credential=new["owner"])
+        done = restore.acknowledge_unproven(second["restore_id"], core_conninfo=core, data_dir=data,
+                                            confirm_warning=lambda w: True, auth=auth2,
+                                            owner_credential=third["owner"])
+        self.assertEqual(done["state"], "open")
+        self.check_record(core, second["restore_id"], third, places2)
+        first_rec = self.q(core, "SELECT credentials_replaced FROM canonical.restore_record WHERE restore_id = %s",
+                           (out["restore_id"],))[0][0]
+        second_rec = self.q(core, "SELECT credentials_replaced FROM canonical.restore_record WHERE restore_id = %s",
+                            (second["restore_id"],))[0][0]
+        self.assertNotEqual(first_rec["at"], second_rec["at"])
+        self.assertEqual(sorted(first_rec["principals"]), sorted(second_rec["principals"]))
+        self.assertEqual(self.secrets_at(places2), third)
 
     # ------------------------------------------------------------------ (b) proven
 
@@ -442,6 +460,53 @@ class Replacement(RestoreCase):
         else:
             self.assertFalse(ok, trace.events)                       # the oracle catches the mutant
 
+
+    # ------------------------------------------------------------------ the gate is the target's (F-R6A6A-01)
+
+    def test_owner_commands_refuse_another_instances_gate_and_credential(self):
+        """Two instances restored from one archive share every identity; an owner command on one
+        never accepts the other's gate or credential, nor the source's."""
+        b = self.run_restore()
+        c = self.run_restore()
+        gate_b = self.gate(b["core"], b["data"], b["places"])
+        gate_c = self.gate(c["core"], c["data"], c["places"])
+        gate_a = creds.Authenticator(self.core_dsn, self.kms)
+        gate_a.start(self.credential_places)
+        o_b, o_c = (creds.read_credential(x["places"].path("owner")) for x in (b, c))
+        rid = c["restore_id"]
+        for gate, cred in ((gate_b, o_b), (gate_a, self.o1), (gate_c, o_b), (gate_b, o_c), (gate_a, o_c)):
+            with self.assertRaises(UpmsError) as e:
+                restore.acknowledge_unproven(rid, core_conninfo=c["core"], data_dir=c["data"],
+                                             confirm_warning=lambda w: True, auth=gate, owner_credential=cred)
+            self.assertEqual(e.exception.code, "unauthenticated")
+            self.assertEqual(self.q(c["core"], "SELECT state FROM upms_meta.restore_state")[0][0], "closed_unproven")
+        done = restore.acknowledge_unproven(rid, core_conninfo=c["core"], data_dir=c["data"],
+                                            confirm_warning=lambda w: True, auth=gate_c, owner_credential=o_c)
+        self.assertEqual(done["state"], "open")
+        self.data_of[rid] = c["data"]
+        _, kms, log, ops = self.opened(c)
+        head = log.head
+        with psycopg.connect(c["core"], autocommit=True) as conn:
+            items = restore.review_items(conn, self.scope)
+        for gate, cred in ((gate_b, o_b), (gate_a, self.o1), (gate_c, o_b)):
+            with self.assertRaises(UpmsError) as e:
+                restore.resolve(ops, auth=gate, owner_credential=cred, position=self.p_position, choice="set_aside")
+            self.assertEqual(e.exception.code, "unauthenticated")
+            with self.assertRaises(UpmsError) as e:
+                restore.review(ops, auth=gate, owner_credential=cred, scope_id=self.scope, restore_id=rid,
+                               eligible_processors=items["eligible_processors"], entries=items["permission_entries"],
+                               default_session_grant=items["default_session_grant"])
+            self.assertEqual(e.exception.code, "unauthenticated")
+        self.assertEqual(log.head, head)                       # nothing logged
+        self.assertEqual(self.q(c["core"], "SELECT count(*) FROM canonical.scope_config WHERE restore_ref = %s",
+                                (rid,))[0][0], 0)
+        # The service credentials of the right instance are still refused as owners.
+        with self.assertRaises(UpmsError) as e:
+            restore.resolve(ops, auth=gate_c, owner_credential=creds.read_credential(c["places"].path("cli")),
+                            position=self.p_position, choice="set_aside")
+        self.assertEqual(e.exception.code, "forbidden")
+        r = restore.resolve(ops, auth=gate_c, owner_credential=o_c, position=self.p_position, choice="set_aside")
+        self.assertEqual(r["resolution"].outcome, "committed")
 
     # ------------------------------------------------------------------ (g) beside a live instance
 
