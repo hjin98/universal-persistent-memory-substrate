@@ -1,0 +1,222 @@
+{
+  "after_archive": {
+    "captures": 2,
+    "permission_revisions": [
+      5,
+      6,
+      7
+    ]
+  },
+  "archive": {
+    "build_seconds": 929.264,
+    "cut": 101005,
+    "manifest_payloads": 100000,
+    "sha256": "c2c5048feeb1bad52caeea7e7ced8541af72ab902c6e24b6b82fcceabc48ae0b",
+    "size_bytes": 10923028943
+  },
+  "checks": {
+    "a_closed_until_acknowledged": true,
+    "a_every_payload_decrypts": true,
+    "a_opens_contained": true,
+    "a_post_archive_revisions_absent": true,
+    "a_record_for_record": true,
+    "b_every_payload_decrypts": true,
+    "b_post_archive_revisions_replayed": true,
+    "b_proven": true,
+    "b_record_for_record": true,
+    "destroyed": true,
+    "digest_at_the_cut": true,
+    "discovery_exactly_one": true,
+    "only_the_archive_on_target": true,
+    "post_archive_captures_lost_as_specified": true,
+    "post_archive_operations": true,
+    "publication_current": true,
+    "publication_sequence": true,
+    "restore_time_within_target": true
+  },
+  "cleanup": {
+    "cluster_stopped": true,
+    "committer_closed": true,
+    "config_copy_removed": true,
+    "probe_kit_retained": false,
+    "remote": "removed",
+    "work": "removed"
+  },
+  "cleanup_restored": [
+    [
+      "restore_a",
+      true
+    ],
+    [
+      "restore_b",
+      true
+    ]
+  ],
+  "corpus": {
+    "events": 100000,
+    "events_tagged": 1000,
+    "logged_operations": 3,
+    "object_store_bytes": 10740318240,
+    "payload_bytes": 10737418240,
+    "payload_bytes_tagged": 2048000,
+    "seed": 13
+  },
+  "destroyed": {
+    "database": true,
+    "key_store": true,
+    "local_log_kept_in_place": true,
+    "object_store": true
+  },
+  "discovery": {
+    "candidates": 1,
+    "rejected": [],
+    "selected_expected": true
+  },
+  "disk": {
+    "free_bytes": 159538401280,
+    "needed_bytes": 75161927680
+  },
+  "finished_utc": "2026-11-20T04:55:37+00:00",
+  "level": "library (SC-R6A-01)",
+  "outcome": "pass",
+  "parameters": {
+    "events": 100000,
+    "payload_bytes": 10737418240,
+    "seed": 13,
+    "tagged": 1000
+  },
+  "probe": "P-13",
+  "profile": "0.58",
+  "publication": {
+    "outcomes": [
+      {
+        "failure": null,
+        "state": "current"
+      }
+    ],
+    "sequence": [
+      "archive.after_partial",
+      "archive.after_verify",
+      "archive.after_move",
+      "archive.after_record"
+    ]
+  },
+  "rclone": "rclone v1.76.0",
+  "reasons": [],
+  "restore_a": {
+    "closed_before_acknowledgment": {
+      "committer_refused": "restore_unproven",
+      "log_source": "archive",
+      "state": "restore_unproven"
+    },
+    "differing_tables": [],
+    "opened": "open",
+    "payloads": {
+      "checked": 100000,
+      "undecryptable": 0
+    },
+    "post_archive_captures_present": 0,
+    "post_archive_revisions_present": [],
+    "proof": "unproven_acknowledged",
+    "restore_lines": 1,
+    "scopes": {
+      "contained": 1,
+      "total": 1
+    },
+    "unresolved_entries": [],
+    "warning_shown": true
+  },
+  "restore_b": {
+    "contained_scopes": 0,
+    "differing_tables": [],
+    "payloads": {
+      "checked": 100000,
+      "undecryptable": 0
+    },
+    "post_archive_captures_present": 0,
+    "post_archive_revisions_replayed": {
+      "5": true,
+      "6": true,
+      "7": true
+    },
+    "proof": "proven",
+    "state": "open",
+    "unresolved_entries": []
+  },
+  "restore_time_s": {
+    "counts": "discovery and validation once, plus each restore",
+    "restore_a": 6879.288,
+    "restore_b": 6718.209,
+    "target_s": 14400
+  },
+  "started_utc": "2026-11-19T20:17:33+00:00",
+  "target": {
+    "backend": "drive",
+    "class": "remote",
+    "folder": "upms-probe-p13",
+    "remote": "upms-gdrive:"
+  },
+  "times_s": {
+    "events": [
+      "archive.after_pin",
+      "archive.after_export",
+      "archive.after_snapshot",
+      "archive.before_payloads",
+      "archive.before_encrypt",
+      "archive.after_partial",
+      "archive.after_verify",
+      "archive.after_move",
+      "archive.after_record",
+      "restore.after_load",
+      "restore.after_proof",
+      "restore.after_replay",
+      "restore.after_record",
+      "restore.after_load",
+      "restore.after_proof",
+      "restore.after_replay",
+      "restore.after_record"
+    ],
+    "points": {
+      "archive.after_export": 16448.154,
+      "archive.after_move": 18831.019,
+      "archive.after_partial": 18826.824,
+      "archive.after_pin": 16448.151,
+      "archive.after_record": 18831.047,
+      "archive.after_snapshot": 16448.262,
+      "archive.after_verify": 18828.075,
+      "archive.before_encrypt": 17301.919,
+      "archive.before_payloads": 16453.438,
+      "restore.after_load": 31049.173,
+      "restore.after_proof": 31049.206,
+      "restore.after_record": 31049.324,
+      "restore.after_replay": 31049.295
+    },
+    "spans": {
+      "archive.build": 929.264,
+      "digest.live": 3.043,
+      "discover.fetch": 1343.144,
+      "discover.total": 1404.083,
+      "generate.bulk": 16123.485,
+      "generate.logged": 0.077,
+      "generate.tagged": 316.594,
+      "restore_a.acknowledge": 0.104,
+      "restore_a.begin": 5475.101,
+      "restore_a.compare": 3.051,
+      "restore_a.payloads": 13.703,
+      "restore_b.begin": 5314.126,
+      "restore_b.compare": 3.014,
+      "restore_b.payloads": 13.673,
+      "setup": 1.753,
+      "target.move": 2.944,
+      "target.names": 4.314,
+      "target.put": 1448.595,
+      "target.verify": 0.466,
+      "writer.run": 2385.874
+    }
+  },
+  "trusted_caller": [
+    "the owner's identity and every confirmation are passed by the probe, standing in for the owner's re-authenticated direct entry (SC-R6A-01; authenticated recovery is not established)",
+    "the surviving log is stated to be the live writer's log in place (reading I-45); the probe kept the file at its path, which is the in-place case, not a copy",
+    "resolution calls, if any, use one shared operations object (I-50)"
+  ]
+}
