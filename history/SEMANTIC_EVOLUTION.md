@@ -494,3 +494,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Replacement:** the owner ratified profile 0.58 at its hash (`UPMS_Owner_Ratification_Pilot_Profile_0_58_2026-11-18.md`). Its instance bindings, including the exclusive cloud and local folders (D-171), the backup claim limits (D-168 to D-170, D-172) and probe P-15, are accepted-current. Gate 0 still judges the evidence bound to it.
 - **Trigger:** the owner's "Ratify 0.58", after Astra's PASS of 0.58 as a proposal (`UPMS_Pilot_Profile_Binding_0_58_Astra_Review.md`).
 - **Affected:** what counts as accepted-current authority (`AGENTS.md`); later profile changes need a reviewed and ratified revision, and a probe result that contradicts a binding (for example a P-15 Fail) needs one.
+
+## A restore replaces credentials (20 November 2026)
+
+- **Previous:** D4 0.48 §§4.2 and 14.4 to 14.6 required the owner's re-authenticated direct entry to acknowledge, resolve and review a restore, but archives did not carry the server key that keys the credential hashes, so a restored instance could authenticate no one (Astra's SERIOUS CHALLENGE SC-R6A-01).
+- **Replacement:** D4 0.51 §14.7 (D-173). Every archive restore generates a new server key and new secrets for the owner and every service principal, authorized by the recovery kit; the server key is never archived; principal identities, attributions and permissions are kept; old credentials and tokens stop working; a test restore keeps its credentials inside its scratch instance. Profile 0.60's P-13 comparison allows exactly the changed credential hashes.
+- **Trigger:** the owner's choice "(b) Kit replaces credentials" over archiving the server key, after the increment-6 review raised SC-R6A-01.
+- **Affected:** D4 §§4.2, 5.2, 14.1, 14.4, 14.5, 14.7, 15 and R-26; evidence BK-11; profile P-13. Core 6.29, D1 1.22 and D2 1.11 unchanged.
+- **Disposition:** ratified by the owner on 20 November 2026 (`UPMS_Owner_Ratification_D4_0_51_Evidence_1_53_Profile_0_60_2026-11-20.md`) after three Astra rounds (`UPMS_D4_0_51_Evidence_1_53_Astra_Review.md`, PASS). SC-R6A-01 stays open until §14.7 is implemented.

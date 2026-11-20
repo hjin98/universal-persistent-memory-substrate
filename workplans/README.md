@@ -465,5 +465,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
 | `UPMS_D4_0_51_Evidence_1_53_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D4 0.51 with evidence 1.53 and profile 0.60 as a documentary package fit for the owner's ratification; F-D450-01 to 05, F-D449-03 and 04 closed; nonblocking F-D451-01 (profile §3.5 still calls P-15 unprobed), carried to the next profile revision; SC-R6A-01 open under D-173 until implementation; not ratification, implementation acceptance or Gate 0 |
+| `UPMS_Owner_Ratification_D4_0_51_Evidence_1_53_Profile_0_60_2026-11-20.md` | Owner ratification record | D4 0.51 with evidence 1.53 (bench plan 1.2 unchanged) and profile 0.60 accepted-current, replacing D4 0.48, evidence 1.50 and profile 0.58; credential replacement on restore (D-173) specified; SC-R6A-01 open until implemented; the 19–20 November P-13 run's Gate 0 standing still the owner's; Gate 0 not passed |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
