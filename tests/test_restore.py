@@ -11,7 +11,7 @@ from unittest import mock
 
 import psycopg
 
-from upms import archive, authz, backup, crypto, recovery_log as rl, restore, sessions
+from upms import archive, authz, backup, credentials, crypto, recovery_log as rl, restore, sessions
 from upms.capture import capture_direct, parse_payload_ref
 from upms.committer import Committer, derive_request_key
 from upms.errors import UpmsError
@@ -59,23 +59,40 @@ class RestoreCase(BackupCase):
         return cluster().conninfo(name), cluster().conninfo(name, "upms_core"), \
             os.path.join(self.tmp, "instance-" + new_id()[:6])
 
+    def places(self) -> credentials.CredentialPlaces:
+        """The credential places of a new machine (§14.7): where ``upms init`` would put them."""
+        d = os.path.join(self.tmp, "machine-" + new_id()[:8])
+        return credentials.CredentialPlaces(os.path.join(d, "owner"), os.path.join(d, "services"))
+
+    def entry_at(self, core: str, data: str, places, place: str = "owner") -> dict:
+        """Re-authenticated direct entry on a restored instance (reading R-25, §14.7): its start-up
+        gate and the credential ``upms`` reads from ``place``."""
+        auth = credentials.Authenticator(core, crypto.LocalKeyStore(restore.Places(data).keys))
+        auth.start(places)
+        return {"auth": auth, "owner_credential": credentials.read_credential(places.path(place))}
+
+    def entry(self, out, place: str = "owner") -> dict:
+        return self.entry_at(out["core"], out["data"], out["places"], place)
+
     def restore(self, path: str, *, surviving: bytes | None = None, in_place: bool = False,
-                acknowledge: bool = True, hook=lambda p: None):
+                acknowledge: bool = True, hook=lambda p: None, places=None, trace=None):
         admin, core, data = self.fresh()
         log_path = None
         if surviving is not None:
             log_path = os.path.join(self.dir("surviving"), "local.log")
             with open(log_path, "wb") as f:
                 f.write(surviving)
+        places = places or self.places()
         out = restore.begin(self.validated(path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
-                            pg_bin=PG_BIN, confirm=lambda info: True, surviving_log=log_path,
-                            surviving_log_in_place=in_place, hook=hook)
+                            pg_bin=PG_BIN, confirm=lambda info: True, credentials=places, surviving_log=log_path,
+                            surviving_log_in_place=in_place, hook=hook, trace=trace)
         if out["state"] == "restore_unproven" and acknowledge:
             first = out
             out = restore.acknowledge_unproven(out["restore_id"], core_conninfo=core, data_dir=data,
-                                               confirm_warning=lambda w: True, hook=hook)
+                                               confirm_warning=lambda w: True, hook=hook,
+                                               **self.entry_at(core, data, places))
             out["first"] = first
-        out.update(admin=admin, core=core, data=data)
+        out.update(admin=admin, core=core, data=data, places=places)
         return out
 
     def opened(self, out):
@@ -88,10 +105,10 @@ class RestoreCase(BackupCase):
         with psycopg.connect(dsn, autocommit=True) as c:
             return c.execute(query, params).fetchall()
 
-    def digest(self, dsn: str, table: str, cut: int) -> tuple:
+    def digest(self, dsn: str, table: str, cut: int, exclude: tuple = ()) -> tuple:
         cols = [r[0] for r in self.q(self.super_dsn,
                 "SELECT column_name FROM information_schema.columns WHERE table_schema = 'canonical'"
-                " AND table_name = %s ORDER BY ordinal_position", (table,))]
+                " AND table_name = %s ORDER BY ordinal_position", (table,)) if r[0] not in exclude]
         sel = ", ".join(f'"{c}"' for c in cols)
         where = "WHERE commit_position <= %s" if "commit_position" in cols else ""
         params = (cut,) if where else ()
@@ -112,8 +129,9 @@ class ArchiveOnly(RestoreCase):
 
     def test_unproven_restore_stays_closed_until_acknowledged(self):
         admin, core, data = self.fresh()
+        places = self.places()
         out = restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
-                            pg_bin=PG_BIN, confirm=lambda info: True)
+                            pg_bin=PG_BIN, confirm=lambda info: True, credentials=places)
         self.assertEqual(out["state"], "restore_unproven")
         self.assertEqual(out["log_source"], "archive")
         # Closed: no committer serves it, and the status says why.
@@ -127,11 +145,12 @@ class ArchiveOnly(RestoreCase):
         self.assertEqual(st["restore_unproven"]["restore_id"], out["restore_id"])
         # Declining the warning changes nothing.
         again = restore.acknowledge_unproven(out["restore_id"], core_conninfo=core, data_dir=data,
-                                             confirm_warning=lambda w: False)
+                                             confirm_warning=lambda w: False, **self.entry_at(core, data, places))
         self.assertEqual(again["state"], "restore_unproven")
         shown = []
         done = restore.acknowledge_unproven(out["restore_id"], core_conninfo=core, data_dir=data,
-                                            confirm_warning=lambda w: shown.append(w) or True)
+                                            confirm_warning=lambda w: shown.append(w) or True,
+                                            **self.entry_at(core, data, places))
         self.assertIn("deleted content may return", shown[0])
         self.assertEqual(done["state"], "open")
         self.assertEqual(done["proof"], "unproven_acknowledged")
@@ -140,7 +159,8 @@ class ArchiveOnly(RestoreCase):
         admin, core, data = self.fresh()
         shown = []
         out = restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
-                            pg_bin=PG_BIN, confirm=lambda info: shown.append(info) or False)
+                            pg_bin=PG_BIN, confirm=lambda info: shown.append(info) or False,
+                            credentials=self.places())
         self.assertEqual(out["state"], "not_confirmed")
         self.assertEqual(set(shown[0]), {"archive_id", "cut", "cut_at", "created_at"})
         self.assertFalse(os.path.exists(data))
@@ -150,7 +170,10 @@ class ArchiveOnly(RestoreCase):
         out = self.restore(self.path)
         self.assertEqual(out["state"], "open")
         for t in COMPARED:
-            self.assertEqual(self.digest(out["core"], t, self.cut), self.digest(self.super_dsn, t, self.cut), t)
+            # §14.7: every principal's credential hash is replaced; every other field is the archive's.
+            ex = ("credential_hmac",) if t == "principal" else ()
+            self.assertEqual(self.digest(out["core"], t, self.cut, ex), self.digest(self.super_dsn, t, self.cut, ex),
+                             t)
         c, kms, log, ops = self.opened(out)
         store = ObjectStore(restore.Places(out["data"]).objects)
         self.addCleanup(store.close)
@@ -198,12 +221,12 @@ class ArchiveOnly(RestoreCase):
         os.mkdir(data)
         with self.assertRaises(UpmsError) as e:
             restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
-                          pg_bin=PG_BIN, confirm=lambda info: True)
+                          pg_bin=PG_BIN, confirm=lambda info: True, credentials=self.places())
         self.assertEqual(e.exception.code, "unsupported_in_slice")
         with self.assertRaises(UpmsError) as e:
             restore.begin(self.validated(self.path), admin_conninfo=self.super_dsn, core_conninfo=self.core_dsn,
                           data_dir=os.path.join(self.tmp, "x-" + new_id()[:5]), pg_bin=PG_BIN,
-                          confirm=lambda info: True)
+                          confirm=lambda info: True, credentials=self.places())
         self.assertEqual(e.exception.fields["reason"], "restore_over_live_instance")
 
     def test_an_interrupted_restore_is_never_served(self):
@@ -212,11 +235,14 @@ class ArchiveOnly(RestoreCase):
                 if p == point:
                     raise Crash(point)
             admin, core, data = self.fresh()
+            places = self.places()
             with self.assertRaises(Crash):
                 out = restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core,
-                                    data_dir=data, pg_bin=PG_BIN, confirm=lambda info: True, hook=hook)
+                                    data_dir=data, pg_bin=PG_BIN, confirm=lambda info: True, credentials=places,
+                                    hook=hook)
                 restore.acknowledge_unproven(out["restore_id"], core_conninfo=core, data_dir=data,
-                                             confirm_warning=lambda w: True, hook=hook)
+                                             confirm_warning=lambda w: True, hook=hook,
+                                             **self.entry_at(core, data, places))
             c = Committer(core, self.tenant, crypto.LocalKeyStore(restore.Places(data).keys), os.urandom(32))
             with self.assertRaises(UpmsError) as e:
                 c.acquire()
@@ -266,7 +292,7 @@ class ArchiveOnly(RestoreCase):
             f.write(damaged)
         with self.assertRaises(restore.DamagedLog):
             restore.begin(v, admin_conninfo=admin, core_conninfo=core, data_dir=data, pg_bin=PG_BIN,
-                          confirm=lambda info: True, surviving_log=path, surviving_log_in_place=True)
+                          confirm=lambda info: True, credentials=self.places(), surviving_log=path, surviving_log_in_place=True)
         self.assertFalse(os.path.exists(data))
 
     def test_r08_a_decided_entry_this_slice_cannot_apply_refuses_the_restore(self):
@@ -283,7 +309,7 @@ class ArchiveOnly(RestoreCase):
             f.write(log)
         with self.assertRaises(UpmsError) as e:
             restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
-                          pg_bin=PG_BIN, confirm=lambda info: True, surviving_log=path, surviving_log_in_place=True)
+                          pg_bin=PG_BIN, confirm=lambda info: True, credentials=self.places(), surviving_log=path, surviving_log_in_place=True)
         self.assertEqual(e.exception.fields["reason"], "replay_cannot_apply")
         c = Committer(core, self.tenant, crypto.LocalKeyStore(restore.Places(data).keys), os.urandom(32))
         with self.assertRaises(UpmsError) as e:
@@ -381,7 +407,7 @@ class SurvivingLog(RestoreCase):
             ops.run(principal=self.owner, request_id=self.after_rid, operation="permission_revision",
                     args=perm_args(self.scope, self.after_result["revision_no"] - 1, "r---"))
         self.assertEqual(e.exception.code, "restore_unresolved")
-        restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside")
+        restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="set_aside")
         # Committed after the archive: its result record did not survive; the receipt comes back.
         cur = self.after_result["revision_no"] - 1
         r = ops.run(principal=self.owner, request_id=self.after_rid, operation="permission_revision",
@@ -409,7 +435,7 @@ class SurvivingLog(RestoreCase):
     def test_set_aside_dispositions_without_a_historical_outcome(self):
         out = self.restore(self.path, surviving=self.surviving, in_place=True)
         c, kms, log, ops = self.opened(out)
-        r = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside")
+        r = restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="set_aside")
         self.assertEqual(r["resolution"].outcome, "committed")
         d = [e.body for e in log.entries() if e.body["kind"] == "disposition"]
         self.assertEqual(len(d), 1)
@@ -424,7 +450,7 @@ class SurvivingLog(RestoreCase):
         self.assertEqual(old.result["error"], "unresolved_historical")
         # A repeated resolution returns the first disposition and logs nothing.
         head = log.head
-        again = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue")
+        again = restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue")
         self.assertTrue(again["repeated"])
         self.assertEqual(log.head, head)
         # Rebuilt as at a restart, nothing is contained any more.
@@ -434,13 +460,13 @@ class SurvivingLog(RestoreCase):
     def test_reissue_runs_a_new_request_through_the_ordinary_path(self):
         out = self.restore(self.path, surviving=self.surviving, in_place=True)
         c, kms, log, ops = self.opened(out)
-        r = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue")
+        r = restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue")
         self.assertEqual(r["reissue"].outcome, "committed", r["reissue"].result)
         latest = self.q(out["core"], "SELECT entries FROM canonical.permission_revision WHERE scope_id = %s"
                                      " ORDER BY revision_no DESC LIMIT 1", (self.scope,))[0][0]
         self.assertEqual({e["who"]: e["rights"] for e in latest}["other"], "rw--")
         # F-R6R-02: an identical retry of R returns R's result and N's, without rebuilding N.
-        again = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue")
+        again = restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue")
         self.assertTrue(again["resolution"].replayed)
         self.assertEqual(again["reissue"].result, r["reissue"].result)
         conn = c._connection()
@@ -448,7 +474,7 @@ class SurvivingLog(RestoreCase):
                            (self.scope,)).fetchone()[0]
         ops.run(principal=self.owner, request_id=new_id(), operation="permission_revision",
                 args=perm_args(self.scope, cur, "r---"))                   # an intervening change
-        third = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue")
+        third = restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue")
         self.assertEqual(third["reissue"].outcome, "committed")
         # The new request is a different request: the old one still returns only its receipt.
         old = ops.run(principal=self.owner, request_id=self.pending_rid, operation="permission_revision",
@@ -458,7 +484,7 @@ class SurvivingLog(RestoreCase):
     def test_a_later_restore_keeps_the_unresolved_entry_and_its_disposition(self):
         out = self.restore(self.path, surviving=self.surviving, in_place=True)
         c, kms, log, ops = self.opened(out)
-        restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside")
+        restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="set_aside")
         # The restored instance archives with the same kit; restoring that archive keeps the disposition.
         tgt = {"target_id": new_id(), "class": "local", "policy": "single",
                "locator": {"path": self.dir("t2")}}
@@ -509,12 +535,12 @@ class SurvivingLog(RestoreCase):
             handler = ops.handlers["restore_resolution"]
             with mock.patch.object(handler, "after_commit", side_effect=Crash("before_disposition")):
                 with self.assertRaises(Crash):
-                    restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside",
+                    restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="set_aside",
                                     request_id="r-" + path)
             self.assertNotIn(self.pending_position, {e.body["decides"] for e in log.entries()
                                                      if e.body["kind"] == "disposition"})
             if path == "retry":
-                restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside",
+                restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="set_aside",
                                 request_id="r-" + path)
             else:
                 c.close()
@@ -528,14 +554,14 @@ class SurvivingLog(RestoreCase):
     def test_r03_a_repeated_resolution_keeps_authorization_and_request_identity(self):
         out = self.restore(self.path, surviving=self.surviving, in_place=True)
         c, kms, log, ops = self.opened(out)
-        restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="set_aside",
+        restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="set_aside",
                         request_id="r1")
         with self.assertRaises(UpmsError) as e:              # the same request identity, another meaning
-            restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+            restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue",
                             request_id="r1")
         self.assertEqual(e.exception.code, "idempotency_conflict")
         with self.assertRaises(UpmsError) as e:              # a service learns nothing
-            restore.resolve(ops, owner=self.ids["services"]["mcp"], position=self.pending_position,
+            restore.resolve(ops, **self.entry(out, "mcp"), position=self.pending_position,
                             choice="set_aside")
         self.assertEqual(e.exception.code, "forbidden")
 
@@ -574,11 +600,11 @@ class SurvivingLog(RestoreCase):
             name = "_decide" if where == "before_decision" else "commit_bound"
             with mock.patch.object(ops if where == "before_decision" else c, name, side_effect=crash):
                 with self.assertRaises(Crash):
-                    restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+                    restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue",
                                     request_id="r-" + where)
             n = [e.body for e in log.entries() if e.body["kind"] == "permission_revision"][-1]
             self.assertNotIn(n["position"], log.resolved())
-            r = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+            r = restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue",
                                 request_id="r-" + where)
             self.assertEqual(r["reissue"].outcome, "committed", where)
             self.assertEqual(log.resolved()[n["position"]].body["kind"], "commit", where)   # durable first
@@ -589,7 +615,7 @@ class SurvivingLog(RestoreCase):
         c, kms, log, ops = self.opened(out)
         refused = UpmsError("revision_conflict", current_revision="9")   # an interleaved revision
         with mock.patch.object(ops.handlers["permission_revision"], "prepare", side_effect=refused):
-            first = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+            first = restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue",
                                     request_id="r-unlogged")
         self.assertEqual(first["reissue"].outcome, "void")
         n_rows = self.q(out["core"], "SELECT log_position FROM canonical.idempotency WHERE result_ref = %s",
@@ -599,7 +625,7 @@ class SurvivingLog(RestoreCase):
                                       " WHERE scope_id = %s", (self.scope,)).fetchone()[0]
         ops.run(principal=self.owner, request_id=new_id(), operation="permission_revision",
                 args=perm_args(self.scope, cur, "r---"))                  # the revision moves on
-        again = restore.resolve(ops, owner=self.owner, position=self.pending_position, choice="reissue",
+        again = restore.resolve(ops, **self.entry(out), position=self.pending_position, choice="reissue",
                                 request_id="r-unlogged")
         self.assertTrue(again["resolution"].replayed)
         self.assertEqual(again["reissue"].outcome, "void")
@@ -623,7 +649,7 @@ class SurvivingLog(RestoreCase):
 
         def call(name):
             try:
-                results[name] = restore.resolve(ops, owner=self.owner, position=self.pending_position,
+                results[name] = restore.resolve(ops, **self.entry(out), position=self.pending_position,
                                                 choice="reissue", request_id="r-overlap")
             except Exception as e:           # recorded, then asserted absent
                 errors.append((name, e))
@@ -652,7 +678,7 @@ class SurvivingLog(RestoreCase):
     def test_r6r03_a_resolution_restored_as_a_receipt_retries_without_its_result(self):
         first = self.restore(self.path, surviving=self.surviving, in_place=True)
         c1, kms1, log1, ops1 = self.opened(first)
-        restore.resolve(ops1, owner=self.owner, position=self.pending_position, choice="reissue",
+        restore.resolve(ops1, **self.entry(first), position=self.pending_position, choice="reissue",
                         request_id="r-receipt")
         later_log = log1.local.raw()
         c1.close()
@@ -660,7 +686,7 @@ class SurvivingLog(RestoreCase):
         second = self.restore(self.path, surviving=later_log, in_place=True)
         self.assertEqual(second["unresolved_entries"], [])
         c2, kms2, log2, ops2 = self.opened(second)
-        r = restore.resolve(ops2, owner=self.owner, position=self.pending_position, choice="reissue",
+        r = restore.resolve(ops2, **self.entry(second), position=self.pending_position, choice="reissue",
                             request_id="r-receipt")
         self.assertEqual(r["resolution"].result["result_missing_since_restore"], second["restore_id"])
         self.assertEqual(r["reissue"].outcome, "committed")
@@ -695,7 +721,7 @@ class SurvivingLog(RestoreCase):
             f.write(raw + e.framed)
         with self.assertRaises(UpmsError) as ex:
             restore.begin(self.validated(self.path), admin_conninfo=admin, core_conninfo=core, data_dir=data,
-                          pg_bin=PG_BIN, confirm=lambda info: True, surviving_log=path,
+                          pg_bin=PG_BIN, confirm=lambda info: True, credentials=self.places(), surviving_log=path,
                           surviving_log_in_place=True, hook=plant)
         self.assertEqual(ex.exception.fields["reason"], "replay_cannot_apply")
 
@@ -751,7 +777,7 @@ class Containment(RestoreCase):
         items = restore.review_items(conn, self.ids["scope"])
         self.assertEqual(items["restore_id"], rid)
         self.assertIn("may be missing", items["warning"])
-        r = restore.review(ops, owner=self.owner, scope_id=self.ids["scope"], restore_id=rid,
+        r = restore.review(ops, **self.entry(out), scope_id=self.ids["scope"], restore_id=rid,
                            eligible_processors=items["eligible_processors"],
                            entries=items["permission_entries"], default_session_grant=items["default_session_grant"])
         self.assertEqual(r.outcome, "committed", r.result)
@@ -788,7 +814,7 @@ class Containment(RestoreCase):
                              ({**base["default_session_grant"], "read": "false"}, base["eligible_processors"]),
                              ({**base["default_session_grant"], "extra": True}, base["eligible_processors"]),
                              (base["default_session_grant"], ["some.other.processor"])):
-            r = restore.review(ops, owner=self.owner, scope_id=self.ids["scope"], restore_id=out["restore_id"],
+            r = restore.review(ops, **self.entry(out), scope_id=self.ids["scope"], restore_id=out["restore_id"],
                                eligible_processors=procs, entries=base["permission_entries"],
                                default_session_grant=grant, request_id=new_id())
             self.assertEqual(r.outcome, "void")

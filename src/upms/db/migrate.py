@@ -59,6 +59,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "canonical", "ddl", sql_file="0001_canonical.sql"),
     Migration(2, "backup", "ddl", sql_file="0002_backup.sql"),
     Migration(3, "restore", "ddl", sql_file="0003_restore.sql"),
+    Migration(4, "credentials", "ddl", sql_file="0004_credentials.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 

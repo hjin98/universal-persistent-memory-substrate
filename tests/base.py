@@ -7,7 +7,7 @@ import unittest
 
 import psycopg
 
-from upms import bootstrap, crypto
+from upms import bootstrap, credentials, crypto
 from upms.committer import Committer
 from upms.db import migrate
 from upms.ids import new_id
@@ -66,10 +66,10 @@ class TenantCase(DbCase):
         cls.request_key = getattr(cls, "fixed_request_key", None) or os.urandom(32)
         cls.committer = Committer(cls.core_dsn, cls.tenant, cls.kms, cls.request_key)
         cls.committer.acquire()
-        cls.ids = bootstrap.init_tenant(
-            cls.committer, server_key=os.urandom(32), owner_credential=os.urandom(32),
-            service_credentials={s: os.urandom(32) for s in bootstrap.SERVICES},
-            quota_bytes=64 << 30)
+        # ``upms init``: the server key in the KMS, every secret in its own file (§4.2).
+        cls.credential_places = credentials.CredentialPlaces(os.path.join(cls.keydir, "owner"),
+                                                             os.path.join(cls.keydir, "services"))
+        cls.ids = credentials.provision(cls.committer, cls.kms, cls.credential_places, quota_bytes=64 << 30)
 
     @classmethod
     def tearDownClass(cls) -> None:

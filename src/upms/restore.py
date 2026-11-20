@@ -10,7 +10,11 @@ the instance. The steps:
    The database is migrated to this code's schema, a restore-state row is written so
    that the committer refuses to serve the instance until the restore completes
    (reading I-40), and then the database part, the keys and the payloads are loaded.
-   The recovery private key stays in the caller's memory.
+   The recovery private key stays in the caller's memory. During the load every credential
+   is replaced (§14.7; ``credentials.replace_on_load``): a new server key, new secrets for
+   the owner and the seven services, their hashes overwritten, the secrets written under
+   pending names. When the load has completed, and before step 2's prompt, the pending
+   files are renamed over the provisioned ones.
 2. **Prove the latest position.** The archive's log and, if the caller passes one, a
    surviving local log are verified as authenticated chains under the archive's log
    key; they must agree where both hold a position. A surviving log proves the
@@ -64,7 +68,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg.types.range import Range
 
-from . import archive, backup, crypto, recovery_log as rl
+from . import archive, backup, credentials as creds, crypto, recovery_log as rl
 from .capture import parse_payload_ref
 from .committer import CommitResult, Committer, Txn, derive_request_key, request_ref
 from .db import migrate
@@ -131,7 +135,8 @@ def _schema_admissible(manifest: dict) -> None:
         raise UpmsError("schema_unsupported", schema_version=top)
 
 
-def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str, restore_id: str) -> dict:
+def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str, restore_id: str,
+          credential_places: creds.CredentialPlaces, hook: Callable[[str], None]) -> dict:
     m = v.manifest
     _schema_admissible(m)
     migrate.migrate(admin_conninfo)
@@ -153,6 +158,12 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
     kms.put_secret(archive.SIGNING_SECRET, bytes.fromhex(keys["archive_signing_key"]))
     log_key = bytes.fromhex(keys["log_key"])
     kms.put_secret(LOG_KEY_SECRET, log_key)
+    # §14.7: every credential is replaced while the restore state is still ``loading``.
+    with psycopg.connect(admin_conninfo, autocommit=True) as c:
+        replaced = creds.replace_on_load(c, kms, credential_places, m["tenant_id"], restore_id)
+        c.execute("UPDATE upms_meta.restore_state SET credentials_replaced = %s WHERE restore_id = %s",
+                  (Jsonb(replaced), restore_id))
+    hook("restore.mid_load")
     store = ObjectStore(places.objects)
     try:
         with psycopg.connect(admin_conninfo, autocommit=True) as c:
@@ -170,7 +181,7 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
             store.make_durable(unit, digest)
     finally:
         store.close()
-    return {"log_key": log_key, "payloads": len(refs)}
+    return {"log_key": log_key, "payloads": len(refs), "credentials_replaced": replaced}
 
 
 # ==================================================================== step 2: the proof
@@ -238,14 +249,17 @@ def prove(log_key: bytes, archive_log: bytes, surviving: bytes | None, in_place:
 
 
 def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data_dir: str, pg_bin: str,
-          confirm: Callable[[dict], bool], surviving_log: str | None = None,
-          surviving_log_in_place: bool = False, hook: Callable[[str], None] = lambda p: None) -> dict:
+          confirm: Callable[[dict], bool], credentials: creds.CredentialPlaces,
+          surviving_log: str | None = None, surviving_log_in_place: bool = False,
+          hook: Callable[[str], None] = lambda p: None, trace: creds.Trace | None = None) -> dict:
     """Steps 1 and 2; then steps 3 and 4 if the latest position is proven.
 
     ``confirm`` is shown the archive's identity, cut and creation time and must return True
-    before anything is written. ``surviving_log_in_place`` is the caller's statement that
-    ``surviving_log`` is this instance's live writer's log on this machine, not a copy: the
-    command line passes it only for the configured log path (reading I-45)."""
+    before anything is written. ``credentials`` are the places ``upms init`` puts the owner's
+    and the services' secrets on this machine; the new secrets replace the files there
+    (§14.7). ``surviving_log_in_place`` is the caller's statement that ``surviving_log`` is
+    this instance's live writer's log on this machine, not a copy: the command line passes
+    it only for the configured log path (reading I-45)."""
     m = v.manifest
     if not confirm({"archive_id": v.archive_id, "cut": m["cut"], "cut_at": m["cut_at"],
                     "created_at": m["created_at"]}):
@@ -263,7 +277,7 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
     proof = prove(log_key, archive_log, surviving, surviving_log_in_place, archive_last=m["log"]["last"])
     os.makedirs(data_dir, mode=0o700)
     restore_id = new_id()
-    _load(v, admin_conninfo, places, pg_bin, restore_id)
+    _load(v, admin_conninfo, places, pg_bin, restore_id, credentials, hook)
     hook("restore.after_load")
     local = rl.FileLogCopy(places.log)
     local.replace_from(1, proof.frames)
@@ -275,6 +289,10 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
                   ("replaying" if proof.proven else "closed_unproven",
                    "proven" if proof.proven else "unproven", interval, len(proof.frames), proof.source,
                    restore_id))
+    # The load has completed: the pending credentials replace the provisioned ones, owner
+    # first, before any prompt of step 2 (§14.7). A stop in between is completed by start-up.
+    creds.complete_renames(credentials, restore_id, after_owner=lambda: hook("restore.mid_credential_rename"),
+                           trace=trace)
     hook("restore.after_proof")
     if not proof.proven:
         return {"state": "restore_unproven", "restore_id": restore_id,
@@ -284,15 +302,17 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
 
 
 def acknowledge_unproven(restore_id: str, *, core_conninfo: str, data_dir: str,
-                         confirm_warning: Callable[[str], bool],
-                         hook: Callable[[str], None] = lambda p: None) -> dict:
-    """``upms restore acknowledge-unproven``: shown core 6.29 §12.7's warning, the owner opens the
-    instance under containment (§14.4 step 2, §14.6). Nothing changes unless confirmed."""
+                         confirm_warning: Callable[[str], bool], auth: creds.Authenticator,
+                         owner_credential: bytes, hook: Callable[[str], None] = lambda p: None) -> dict:
+    """``upms restore acknowledge-unproven``, by the owner's re-authenticated direct entry: shown
+    core 6.29 §12.7's warning, the owner opens the instance under containment (§14.4 step 2,
+    §14.6). Nothing changes unless the credential is the owner's and the warning is confirmed."""
     with psycopg.connect(core_conninfo, autocommit=True) as c:
-        row = c.execute("SELECT state, cut_at FROM upms_meta.restore_state WHERE restore_id = %s",
+        row = c.execute("SELECT state, cut_at, tenant_id FROM upms_meta.restore_state WHERE restore_id = %s",
                         (restore_id,)).fetchone()
         if row is None or row[0] != "closed_unproven":
             raise UpmsError("plan_invalid", reason="no_unproven_restore")
+        owner_entry(auth, owner_credential, row[2])
         if not confirm_warning(WARNING.format(archive_time=row[1].isoformat())):
             return {"state": "restore_unproven", "restore_id": restore_id}
         c.execute("UPDATE upms_meta.restore_state SET state = 'replaying', acknowledged_at = clock_timestamp()"
@@ -323,9 +343,9 @@ def handlers(tenant_id: str) -> dict:
 def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook) -> dict:
     with psycopg.connect(core_conninfo, autocommit=True) as c:
         st = c.execute("SELECT tenant_id, archive_id, cut, cut_at, proof, unproven_interval, log_head,"
-                       " acknowledged_at, state FROM upms_meta.restore_state WHERE restore_id = %s",
-                       (restore_id,)).fetchone()
-    tenant, archive_id, cut, cut_at, proof, interval, head, acknowledged_at, state = st
+                       " acknowledged_at, state, credentials_replaced FROM upms_meta.restore_state"
+                       " WHERE restore_id = %s", (restore_id,)).fetchone()
+    tenant, archive_id, cut, cut_at, proof, interval, head, acknowledged_at, state, replaced = st
     if state != "replaying":
         raise UpmsError("plan_invalid", reason="restore_not_replaying")
     committer, _kms, log, ops = instance(core_conninfo, places.data_dir, tenant, restoring=True)
@@ -340,7 +360,8 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook) -> d
                                                                      interval.upper.isoformat()],
                 "acknowledged_at": None if acknowledged_at is None else acknowledged_at.isoformat(),
                 "unresolved_entries": report["unresolved_entries"],
-                "missing_references": report["missing_references"]}
+                "missing_references": report["missing_references"],
+                "credentials_replaced": replaced}
         r = ops.run(principal=owner, request_id="restore:" + restore_id, operation="restore", args=args)
         if r.outcome != "committed":
             raise UpmsError("plan_invalid", reason="restore_record_refused", detail=r.result.get("error"))
@@ -502,8 +523,26 @@ def _require_owner(conn, principal: str) -> None:
         raise UpmsError("forbidden")
 
 
+def owner_entry(auth: creds.Authenticator, credential: bytes, tenant_id: str) -> str:
+    """The owner's re-authenticated direct entry for one command (reading R-25): ``credential``
+    must authenticate this instance, through its start-up gate, as the tenant's human owner.
+    After a restore that is the new owner credential (§14.7 "What it establishes")."""
+    principal = auth.authenticate(credential)
+    with psycopg.connect(auth.conninfo, autocommit=True) as c:
+        _require_owner(c, principal)
+        if backup_tenant(c, principal) != tenant_id:
+            raise UpmsError("forbidden")
+    return principal
+
+
 def _interval(v):
     return None if v is None else Range(_dt.datetime.fromisoformat(v[0]), _dt.datetime.fromisoformat(v[1]), "[)")
+
+
+def _credentials_value(v) -> bool:
+    """``credentials_replaced``: the time and the principal identities, nothing else (§14.7)."""
+    return isinstance(v, dict) and set(v) == {"at", "principals"} and isinstance(v["at"], str) \
+        and isinstance(v["principals"], list) and all(is_id(p) for p in v["principals"])
 
 
 class RestoreRecord:
@@ -515,13 +554,15 @@ class RestoreRecord:
 
     kind = "restore"
     _FIELDS = {"restore_id", "archive_id", "cut", "cut_at", "log_position_applied", "proof",
-               "unproven_interval", "acknowledged_at", "unresolved_entries", "missing_references"}
+               "unproven_interval", "acknowledged_at", "unresolved_entries", "missing_references",
+               "credentials_replaced"}
 
     def validate(self, args: dict) -> dict:
         if set(args) != self._FIELDS or not is_id(args["restore_id"]) \
                 or args["proof"] not in ("proven", "unproven_acknowledged") \
                 or (args["proof"] == "unproven_acknowledged") != (args["unproven_interval"] is not None) \
-                or not all(isinstance(p, int) for p in args["unresolved_entries"]):
+                or not all(isinstance(p, int) for p in args["unresolved_entries"]) \
+                or not _credentials_value(args["credentials_replaced"]):
             raise UpmsError("plan_invalid", reason="restore_record")
         return dict(args)
 
@@ -553,7 +594,10 @@ class RestoreRecord:
             "gap_interval": _interval(s["unproven_interval"]), "proof": s["proof"],
             "unproven_interval": _interval(s["unproven_interval"]),
             "acknowledged_at": s["acknowledged_at"], "missing_references": s["missing_references"],
-            "unresolved_entries": s["unresolved_entries"]})
+            "unresolved_entries": s["unresolved_entries"],
+            # Absent from a restore entry written before schema version 4.
+            "credentials_replaced": None if s.get("credentials_replaced") is None
+            else Jsonb(s["credentials_replaced"])})
         txn.insert("unresolved_copy", {"restore_id": rid, "archive_time": s["cut_at"], "state": "open"})
         if unproven:
             # §14.6: every scope contained under this restore; every earlier session ended.
@@ -679,8 +723,8 @@ def backup_tenant(conn, principal: str) -> str:
                         (principal,)).fetchone()[0]
 
 
-def resolve(ops: LoggedOperations, *, owner: str, position: int, choice: str,
-            request_id: str | None = None) -> dict:
+def resolve(ops: LoggedOperations, *, auth: creds.Authenticator, owner_credential: bytes, position: int,
+            choice: str, request_id: str | None = None) -> dict:
     """The owner's resolution of one restore-unresolved entry, then, for ``--reissue``, the new
     request through the ordinary path. A repeated resolution of a dispositioned entry returns the
     first disposition, and logs nothing.
@@ -689,6 +733,7 @@ def resolve(ops: LoggedOperations, *, owner: str, position: int, choice: str,
     first lookup through the reissued request's delivery, so no call classifies the reissued
     request while another is submitting it. The lock is the instance's own; one ``upmsd`` holds
     the tenant's committer, so every resolution of the instance runs through it (reading I-50)."""
+    owner = owner_entry(auth, owner_credential, ops.committer.tenant_id)
     with ops.resolution_lock:
         return _resolve_serialized(ops, owner=owner, position=position, choice=choice,
                                    request_id=request_id)
@@ -874,8 +919,11 @@ class RestoreReview:
             self._write(txn, entry)
 
 
-def review(ops: LoggedOperations, *, owner: str, scope_id: str, restore_id: str, eligible_processors: list,
-           entries: list, default_session_grant: dict, request_id: str | None = None) -> CommitResult:
+def review(ops: LoggedOperations, *, auth: creds.Authenticator, owner_credential: bytes, scope_id: str,
+           restore_id: str, eligible_processors: list, entries: list, default_session_grant: dict,
+           request_id: str | None = None) -> CommitResult:
+    """``upms restore review ⟨scope⟩``, by the owner's re-authenticated direct entry (§14.6)."""
+    owner = owner_entry(auth, owner_credential, ops.committer.tenant_id)
     return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",
                    operation="restore_review",
                    args={"scope_id": scope_id, "restore_id": restore_id, "eligible_processors": eligible_processors,
@@ -913,11 +961,18 @@ def status(conn, tenant_id: str, ops: LoggedOperations | None = None) -> dict:
     elif st is not None and st[1] != "open":
         out["restore_incomplete"] = {"restore_id": st[0], "state": st[1]}
     lines = []
-    for rid, lower in conn.execute("SELECT restore_id, lower(unproven_interval) FROM canonical.restore_record"
-                                   " WHERE tenant_id = %s AND proof = 'unproven_acknowledged'"
-                                   " ORDER BY commit_position", (tenant_id,)):
-        lines.append(f"records committed after {lower.isoformat()} may be missing, including deletions,"
-                     f" restrictive controls and objections (restore {rid})")
+    for rid, lower, replaced in conn.execute(
+            "SELECT restore_id, lower(unproven_interval), credentials_replaced FROM canonical.restore_record"
+            " WHERE tenant_id = %s AND (proof = 'unproven_acknowledged' OR credentials_replaced IS NOT NULL)"
+            " ORDER BY commit_position", (tenant_id,)):
+        parts = []
+        if lower is not None:
+            parts.append(f"records committed after {lower.isoformat()} may be missing, including deletions,"
+                         f" restrictive controls and objections")
+        if replaced is not None:
+            parts.append(f"credentials replaced at {replaced['at']}; earlier owner and service credentials"
+                         f" no longer authenticate")
+        lines.append("; ".join(parts) + f" (restore {rid})")
     out["restore_lines"] = lines
     out["contained_scopes"] = [{"scope_id": s, "restore_id": r} for s, r in conn.execute(
         "SELECT scope_id, containment FROM canonical.scope WHERE tenant_id = %s AND containment IS NOT NULL"

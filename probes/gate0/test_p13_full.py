@@ -78,6 +78,11 @@ class Full(unittest.TestCase):
         self.assertEqual(res["restore_a"]["closed_before_acknowledgment"]["committer_refused"], "restore_unproven")
         self.assertEqual(res["restore_b"]["proof"], "proven")
         self.assertEqual(len(res["trusted_caller"]), 3)
+        for r in ("restore_a", "restore_b"):           # profile 0.60's credential exception (D-173)
+            self.assertEqual(res[r]["credentials"], {
+                "principals": 8, "hash_differs_in_every_row": True, "authenticated_with_replacement": 8,
+                "earlier_refused": 8, "record_names_every_principal": True})
+        self.assertEqual(res["profile"], "0.60")
         self.assertTrue(res["cleanup"]["cluster_stopped"])
         self.assertEqual([x[1] for x in res["cleanup_restored"]], [True, True])
         self.assertFalse(os.path.exists(self.work) and set(os.listdir(self.work)) - {"retained"})

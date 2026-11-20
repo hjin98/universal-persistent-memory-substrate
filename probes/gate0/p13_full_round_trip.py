@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Gate 0 probe P-13: the archive round trip with restore, at the corpus envelope (profile 0.58 §6).
+"""Gate 0 probe P-13: the archive round trip with restore, at the corpus envelope (profile 0.60 §6).
 
-Profile 0.58 §6: load F-ENV-like synthetic data at the §14.2 envelope; archive it to the cloud
+Profile 0.60 §6: load F-ENV-like synthetic data at the §14.2 envelope; archive it to the cloud
 target and record the archive's size, build time and upload time; destroy the instance's data
 directory, local log and local key store; restore from the cloud target with the kit; repeat
-with a surviving local log. Pass: the restored instance matches the cut record for record and
-every payload decrypts; the unproven restore stays closed until acknowledged, then opens
+with a surviving local log. Pass: the restored instance matches the cut record for record, with
+D-173's exception (every principal's ``credential_hmac`` differs, every other principal field
+matches, and the owner and every service principal authenticate with their replacement secrets),
+and every payload decrypts; the unproven restore stays closed until acknowledged, then opens
 contained; the restore with the local log is proven; total restore time within 4 h (a proposed
 instance target); sizes and times recorded.
 
-This is a **library-level** run of increment 6 (`src/upms/restore.py`), passed by Astra within
-its stated scope. Its trusted-caller assumptions are declared in the output (SC-R6A-01): the
-probe passes the owner's identity and the confirmations, standing in for the owner's
-re-authenticated direct entry, and it states that the surviving log is the live writer's log
-in place. It does not establish authenticated recovery after a machine loss.
+This is a **library-level** run of increments 6 and 6a (`src/upms/restore.py`,
+`src/upms/credentials.py`). The instance is provisioned as ``upms init`` provisions it (the
+server key in the key store, each secret in its own file); every restore replaces every
+credential (D4 §14.7), and the owner's acknowledgment authenticates with the replacement owner
+credential through the restored instance's start-up gate. The probe still gives the prompts'
+answers itself, and it states that the surviving log is the live writer's log in place; there is
+no daemon, socket or front end in this slice.
 
 Steps (stage 1's corpus, kit, publication and cleanup are reused unchanged from
 ``p13_stage1_round_trip.py``, which Astra passed):
@@ -27,13 +31,15 @@ Steps (stage 1's corpus, kit, publication and cleanup are reused unchanged from
      captures (in neither: captures are not logged, so every restore of this archive loses them
      by design, core 6.29 §12.7).
   5. **Destruction**: the committer is closed, the instance's database is dropped and its object
-     store, staging and key store are deleted. The local log file is kept at its path for
+     store, staging, key store and credential files are deleted (their secrets are kept in the
+     probe's memory only, to show they no longer authenticate). The local log file is kept at its path for
      step 8 alone (probe reading PR-2).
   6. **Discovery** from the target with only the kit, once (its time counts towards both
      restores' totals).
   7. **Restore A, the log lost**: into a fresh database and data directory, with no surviving
-     log. It must be closed (`restore_unproven`, the committer refusing it) until acknowledged,
-     then open with every scope contained. Record for record at the cut; every payload
+     log, and credential places of a new machine. It must be closed (`restore_unproven`, the
+     committer refusing it) until acknowledged by the replacement owner credential, then open
+     with every scope contained. Record for record at the cut; every payload
      decrypts with the restored keys; the post-archive revisions are absent.
   8. **Restore B, the local log surviving in place**: into another fresh database and data
      directory. It must be proven and open without containment, with no unresolved entry and
@@ -66,7 +72,7 @@ for p in (os.path.join(ROOT, "src"), ROOT, HERE):
 import psycopg  # noqa: E402
 
 import p13_stage1_round_trip as s1  # noqa: E402
-from upms import archive, backup, bootstrap, crypto, recovery_log as rl, restore  # noqa: E402
+from upms import archive, backup, bootstrap, credentials, crypto, recovery_log as rl, restore  # noqa: E402
 from upms.capture import capture_direct, parse_payload_ref  # noqa: E402
 from upms.committer import Committer, derive_request_key  # noqa: E402
 from upms.db import migrate  # noqa: E402
@@ -77,17 +83,19 @@ from upms.objectstore import ObjectStore  # noqa: E402
 
 GiB = s1.GiB
 PROBE = "P-13"
-RESTORE_TARGET_S = 4 * 3600                        # profile 0.58 §6: a proposed instance target
+RESTORE_TARGET_S = 4 * 3600                        # profile 0.60 §6: a proposed instance target
 # Columns a restore writes on rows it did not create (§14.6 containment, ended sessions): left
 # out of the comparison at the cut (probe reading PR-1).
-RESTORE_COLUMNS = {("scope", "containment"), ("session", "ended_by_restore")}
+RESTORE_COLUMNS = {("scope", "containment"), ("session", "ended_by_restore"),
+                   # D-173: replaced in every row by design; checked separately (credential_check).
+                   ("principal", "credential_hmac")}
 # Rows a restore updates in place by design: the epochs advance with every barrier (§14.6).
 NOT_COMPARED = {"epoch"}
 POST_ARCHIVE_REVISIONS = 3
 POST_ARCHIVE_CAPTURES = 2
 TRUSTED_CALLER = [
-    "the owner's identity and every confirmation are passed by the probe, standing in for the "
-    "owner's re-authenticated direct entry (SC-R6A-01; authenticated recovery is not established)",
+    "the probe answers the restore's prompts itself; the owner's acknowledgment authenticates with "
+    "the replacement owner credential (D4 §14.7), and there is no daemon, socket or front end",
     "the surviving log is stated to be the live writer's log in place (reading I-45); the probe "
     "kept the file at its path, which is the in-place case, not a copy",
     "resolution calls, if any, use one shared operations object (I-50)",
@@ -122,9 +130,8 @@ def start_instance(work: str, res: dict) -> dict:
     com = Committer(cl.conninfo("upms", "upms_core"), tenant, kms, derive_request_key(log_key))
     res["committer"] = com
     com.acquire()
-    ids = bootstrap.init_tenant(com, server_key=os.urandom(32), owner_credential=os.urandom(32),
-                                service_credentials={s: os.urandom(32) for s in bootstrap.SERVICES},
-                                quota_bytes=64 * GiB)
+    places = credentials.CredentialPlaces(os.path.join(work, "home", "owner"), os.path.join(work, "home", "services"))
+    ids = credentials.provision(com, kms, places, quota_bytes=64 * GiB)
     store = ObjectStore(os.path.join(data, "objects"))
     log_path = os.path.join(work, "local.log")
     rlog = rl.RecoveryLog(log_key, rl.FileLogCopy(log_path), None)
@@ -134,7 +141,8 @@ def start_instance(work: str, res: dict) -> dict:
     return {"cluster": cl, "super_dsn": super_dsn, "kms": kms, "tenant": tenant, "log_key": log_key,
             "committer": com, "ids": ids, "store": store, "ops": ops, "data": data, "staging": staging,
             "log_path": log_path, "keys": os.path.join(work, "keys"),
-            "instance": "p13-" + new_id()[:8], "pg_bin": cl.bin}
+            "instance": "p13-" + new_id()[:8], "pg_bin": cl.bin, "places": places,
+            "secrets": {p: credentials.read_credential(places.path(p)) for p in places.places()}}
 
 
 # ------------------------------------------------------------------ comparison at the cut
@@ -156,6 +164,48 @@ def cut_digests(dsn: str, tables: list[str], cut: int) -> dict[str, list]:
                              (cut,) if where else ()).fetchone()
             out[t] = [n, d]
     return out
+
+
+def principal_hashes(dsn: str, tenant: str) -> dict[str, bytes]:
+    with psycopg.connect(dsn, autocommit=True) as c:
+        return {r[0]: bytes(r[1]) for r in c.execute(
+            "SELECT principal_id, credential_hmac FROM canonical.principal WHERE tenant_id = %s", (tenant,))}
+
+
+def credential_check(core_dsn: str, data_dir: str, places, restore_id: str, tenant: str, ids: dict,
+                     old_hashes: dict, old_secrets: dict) -> dict:
+    """Profile 0.60's P-13 exception (D-173): every principal's hash differs from the archive's;
+    the owner and every service authenticate with their replacement secrets as their principals;
+    the earlier secrets are refused; the restore record names every principal."""
+    auth = credentials.Authenticator(core_dsn, crypto.LocalKeyStore(restore.Places(data_dir).keys))
+    auth.start(places)
+    new = principal_hashes(core_dsn, tenant)
+    expected = {"owner": ids["owner"], **ids["services"]}
+    authenticated = refused = 0
+    for p in places.places():
+        try:
+            if auth.authenticate(credentials.read_credential(places.path(p))) == expected[p]:
+                authenticated += 1
+        except UpmsError:
+            pass
+        try:
+            auth.authenticate(old_secrets[p])
+        except UpmsError as e:
+            refused += e.code == "unauthenticated"
+    with psycopg.connect(core_dsn, autocommit=True) as c:
+        rec = c.execute("SELECT credentials_replaced FROM canonical.restore_record WHERE restore_id = %s",
+                        (restore_id,)).fetchone()
+    named = rec is not None and rec[0] is not None and sorted(rec[0]["principals"]) == sorted(expected.values())
+    return {"principals": len(new), "hash_differs_in_every_row": set(new) == set(old_hashes)
+            and all(new[k] != old_hashes[k] for k in new),
+            "authenticated_with_replacement": authenticated, "earlier_refused": refused,
+            "record_names_every_principal": named}
+
+
+def credentials_ok(c: dict) -> bool:
+    n = 1 + len(bootstrap.SERVICES)
+    return c["principals"] == n and c["hash_differs_in_every_row"] and c["authenticated_with_replacement"] == n \
+        and c["earlier_refused"] == n and c["record_names_every_principal"]
 
 
 def compared_tables(dsn: str) -> list[str]:
@@ -298,6 +348,7 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
                             (env["tenant"],)).fetchone()[0]
     with clock.span("digest.live"):
         live = cut_digests(env["super_dsn"], tables, cut_now)
+    live_hashes = principal_hashes(env["super_dsn"], env["tenant"])
 
     built: dict = {}
     orig_build = archive.build
@@ -356,13 +407,14 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
     env["store"].close()
     with psycopg.connect(env["cluster"].conninfo("postgres"), autocommit=True) as c:
         c.execute('DROP DATABASE "upms" WITH (FORCE)')
-    for d in (os.path.join(env["data"], "objects"), env["staging"], env["keys"]):
+    for d in (os.path.join(env["data"], "objects"), env["staging"], env["keys"], os.path.join(work, "home")):
         shutil.rmtree(d)
     with psycopg.connect(env["cluster"].conninfo("postgres"), autocommit=True) as c:
         db_gone = c.execute("SELECT count(*) FROM pg_database WHERE datname = 'upms'").fetchone()[0] == 0
     destroyed = {"database": db_gone,
                  "object_store": not os.path.lexists(os.path.join(env["data"], "objects")),
                  "key_store": not os.path.lexists(env["keys"]),
+                 "credential_files": not os.path.lexists(os.path.join(work, "home")),
                  "local_log_kept_in_place": os.path.isfile(env["log_path"])}
     result["destroyed"] = destroyed
 
@@ -387,14 +439,20 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
         cl.create_database(name)
         return cl.conninfo(name), cl.conninfo(name, "upms_core"), os.path.join(work, f"instance-{name}")
 
+    def machine(name):
+        """The credential places of the new machine a restore runs on."""
+        d = os.path.join(work, f"machine-{name}")
+        return credentials.CredentialPlaces(os.path.join(d, "owner"), os.path.join(d, "services"))
+
     # Step 7: restore A, the log lost.
     s1.log("restore A: the archive alone")
     admin_a, core_a, data_a = fresh("restore_a")
+    places_a = machine("a")
     shown = {}
     with clock.span("restore_a.begin"):
         a1 = restore.begin(v, admin_conninfo=admin_a, core_conninfo=core_a, data_dir=data_a, pg_bin=env["pg_bin"],
                            confirm=lambda info: shown.setdefault("archive", sorted(info)) is not None,
-                           hook=clock.at)
+                           credentials=places_a, hook=clock.at)
     closed = {"state": a1["state"], "log_source": a1.get("log_source")}
     try:
         Committer(core_a, tenant, crypto.LocalKeyStore(restore.Places(data_a).keys), os.urandom(32)).acquire()
@@ -402,9 +460,12 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
     except UpmsError as e:
         closed["committer_refused"] = e.code
     with clock.span("restore_a.acknowledge"):
+        gate_a = credentials.Authenticator(core_a, crypto.LocalKeyStore(restore.Places(data_a).keys))
+        gate_a.start(places_a)
         a2 = restore.acknowledge_unproven(a1["restore_id"], core_conninfo=core_a, data_dir=data_a,
                                           confirm_warning=lambda w: shown.setdefault("warning", "may return" in w),
-                                          hook=clock.at)
+                                          auth=gate_a, owner_credential=credentials.read_credential(
+                                              places_a.path("owner")), hook=clock.at)
     ca, _, _, ops_a = restore.instance(core_a, data_a, tenant)
     res["restored_committers"].append(["restore_a", ca])
     with psycopg.connect(core_a, autocommit=True) as c:
@@ -413,6 +474,7 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
         status_a = restore.status(c, tenant, ops_a)
     with clock.span("restore_a.compare"):
         rows_a = cut_digests(core_a, tables, b.cut)
+        cred_a = credential_check(core_a, data_a, places_a, a1["restore_id"], tenant, ids, live_hashes, env["secrets"])
     with clock.span("restore_a.payloads"):
         pay_a = payloads_decrypt(core_a, data_a, ca, tenant)
     rev_a = revisions(core_a, scope)
@@ -421,16 +483,18 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
         "warning_shown": shown.get("warning") is True, "scopes": {"total": scopes[0], "contained": scopes[1]},
         "unresolved_entries": a2["unresolved_entries"], "restore_lines": len(status_a["restore_lines"]),
         "differing_tables": [t for t in tables if rows_a[t] != live[t]],
+        "credentials": cred_a,
         "payloads": pay_a, "post_archive_revisions_present": sorted(set(after) & set(rev_a)),
         "post_archive_captures_present": present(core_a, lost)}
 
     # Step 8: restore B, the local log surviving in place.
     s1.log("restore B: the archive and the surviving local log")
     admin_b, core_b, data_b = fresh("restore_b")
+    places_b = machine("b")
     with clock.span("restore_b.begin"):
         b1 = restore.begin(v, admin_conninfo=admin_b, core_conninfo=core_b, data_dir=data_b, pg_bin=env["pg_bin"],
-                           confirm=lambda info: True, surviving_log=env["log_path"], surviving_log_in_place=True,
-                           hook=clock.at)
+                           confirm=lambda info: True, credentials=places_b, surviving_log=env["log_path"],
+                           surviving_log_in_place=True, hook=clock.at)
     cb, _, _, ops_b = restore.instance(core_b, data_b, tenant)
     res["restored_committers"].append(["restore_b", cb])
     with psycopg.connect(core_b, autocommit=True) as c:
@@ -438,6 +502,7 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
                                 " AND containment IS NOT NULL", (tenant,)).fetchone()[0]
     with clock.span("restore_b.compare"):
         rows_b = cut_digests(core_b, tables, b.cut)
+        cred_b = credential_check(core_b, data_b, places_b, b1["restore_id"], tenant, ids, live_hashes, env["secrets"])
     with clock.span("restore_b.payloads"):
         pay_b = payloads_decrypt(core_b, data_b, cb, tenant)
     rev_b = revisions(core_b, scope)
@@ -445,6 +510,7 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
     result["restore_b"] = {
         "state": b1["state"], "proof": b1.get("proof"), "contained_scopes": contained_b,
         "unresolved_entries": b1.get("unresolved_entries"), "differing_tables": [t for t in tables if rows_b[t] != live[t]],
+        "credentials": cred_b,
         "payloads": pay_b, "post_archive_revisions_replayed": replayed,
         "post_archive_captures_present": present(core_b, lost)}
 
@@ -462,7 +528,7 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
         "digest_at_the_cut": cut_ok,
         "post_archive_operations": len(after) == POST_ARCHIVE_REVISIONS and len(lost) == POST_ARCHIVE_CAPTURES,
         "destroyed": destroyed["database"] and destroyed["object_store"] and destroyed["key_store"]
-        and destroyed["local_log_kept_in_place"],
+        and destroyed["credential_files"] and destroyed["local_log_kept_in_place"],
         "discovery_exactly_one": len(seen) == 1 and not result["discovery"]["rejected"],
         "a_closed_until_acknowledged": closed["state"] == "restore_unproven"
         and closed["committer_refused"] == "restore_unproven" and ra["warning_shown"],
@@ -470,11 +536,13 @@ def body(args, result: dict, clock: s1.Clock, st: dict, res: dict) -> int:
         and ra["scopes"]["total"] > 0 and ra["scopes"]["contained"] == ra["scopes"]["total"]
         and ra["restore_lines"] == 1,
         "a_record_for_record": bool(tables) and not ra["differing_tables"],
+        "a_credentials_replaced": credentials_ok(ra["credentials"]),
         "a_every_payload_decrypts": ra["payloads"]["undecryptable"] == 0 and ra["payloads"]["checked"] == events,
         "a_post_archive_revisions_absent": ra["post_archive_revisions_present"] == [],
         "b_proven": rb["state"] == "open" and rb["proof"] == "proven" and rb["contained_scopes"] == 0
         and rb["unresolved_entries"] == [],
         "b_record_for_record": bool(tables) and not rb["differing_tables"],
+        "b_credentials_replaced": credentials_ok(rb["credentials"]),
         "b_every_payload_decrypts": rb["payloads"]["undecryptable"] == 0 and rb["payloads"]["checked"] == events,
         "b_post_archive_revisions_replayed": bool(replayed) and all(replayed.values()),
         # Captures are not logged: every restore of this archive loses them (core 6.29 §12.7).
@@ -510,7 +578,7 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
     clock = s1.Clock()
-    result: dict = {"probe": PROBE, "profile": "0.58", "level": "library (SC-R6A-01)",
+    result: dict = {"probe": PROBE, "profile": "0.60", "level": "library (increments 6 and 6a)",
                     "started_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                     "parameters": {"events": args.events, "payload_bytes": args.payload_bytes,
                                    "tagged": args.tagged, "seed": args.seed}}

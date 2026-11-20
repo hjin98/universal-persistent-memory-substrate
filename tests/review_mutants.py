@@ -660,6 +660,54 @@ MUTANTS += [
      ["test_y01_a_failed_close_of_the_original_gives_no_configuration"]),
 ]
 
+# Increment 6a: credential replacement on restore (D4 0.51 §14.7; evidence 1.53 BK-11's mutants).
+MUTANTS += [
+    ("c6a_server_key_exported", "BK-11 mutant 1", "upms/archive.py",
+     [('"archive_signing_key": signing_private.hex()}, sort_keys=True)',
+       '"archive_signing_key": signing_private.hex(),\n                       "server_key": kms.get_secret("upms/server_key").hex()},'
+       ' sort_keys=True)')],
+     ["test_the_archive_holds_p_undecided_and_never_the_server_key"]),
+    ("c6a_old_hash_kept", "BK-11 mutant 2", "upms/credentials.py",
+     [("            admin_conn.execute(\"UPDATE canonical.principal SET credential_hmac = %s WHERE principal_id = %s\",\n"
+       "                               (bootstrap.credential_hmac(key, issued[p]), pid))\n",
+       "            pass\n")],
+     ["test_a_archive_alone_replaces_every_credential_under_containment",
+      "test_b_proven_restore_keeps_the_session_for_a_transmitter_with_its_new_secret"]),
+    ("c6a_owner_only", "BK-11 mutant 3", "upms/credentials.py",
+     [("        for p, pid in by_place.items():\n            admin_conn.execute(",
+       "        for p, pid in by_place.items():\n            if p != OWNER:\n                continue\n            admin_conn.execute(")],
+     ["test_a_archive_alone_replaces_every_credential_under_containment",
+      "test_b_proven_restore_keeps_the_session_for_a_transmitter_with_its_new_secret"]),
+    ("c6a_renamed_during_load", "BK-11 mutant 4", "upms/credentials.py",
+     [("        _write_secret(pending_name(places.path(p), restore_id), secret)\n",
+       "        _write_secret(pending_name(places.path(p), restore_id), secret)\n"
+       "        os.replace(pending_name(places.path(p), restore_id), places.path(p))\n")],
+     ["test_c_an_interrupted_load_replaces_nothing_and_the_next_restore_removes_its_files",
+      "test_c_an_interrupted_instance_authenticates_nothing"]),
+    ("c6a_startup_authenticates_first", "BK-11 mutant 5", "upms/credentials.py",
+     [("        if restore is not None:\n            complete_renames(",
+       "        self._ready.set()\n        if restore is not None:\n            complete_renames(")],
+     ["test_d_startup_completes_the_renames_before_it_authenticates"]),
+    ("c6a_hash_in_record", "BK-11 mutant 6", "upms/restore.py",
+     [('                "credentials_replaced": replaced}',
+       '                "credentials_replaced": {**replaced, "hashes": [bytes(h).hex() for (h,) in committer._connection()'
+       '.execute("SELECT credential_hmac FROM canonical.principal")]}}'),
+      ("    return isinstance(v, dict) and set(v) == {\"at\", \"principals\"} and",
+       "    return isinstance(v, dict) and set(v) >= {\"at\", \"principals\"} and")],
+     ["test_a_archive_alone_replaces_every_credential_under_containment"]),
+    ("c6a_owner_not_reauthenticated", "§14.7 What it establishes", "upms/restore.py",
+     [("    principal = auth.authenticate(credential)\n    with psycopg.connect(auth.conninfo, autocommit=True) as c:\n",
+       "    with psycopg.connect(auth.conninfo, autocommit=True) as c:\n        principal = _tenant_owner(c, tenant_id)\n")],
+     ["test_a_archive_alone_replaces_every_credential_under_containment"]),
+    ("c6a_stale_pending_kept", "§14.7 Where the secrets go", "upms/credentials.py",
+     [("            os.unlink(f)\n            removed.append(f)\n", "            removed.append(f)\n")],
+     ["test_c_an_interrupted_load_replaces_nothing_and_the_next_restore_removes_its_files"]),
+    ("c6a_interrupted_load_authenticates", "§14.7 Where the secrets go", "upms/credentials.py",
+     [('        if restore is not None and restore[1] == "loading":\n            return                      # never ready: the load did not complete\n',
+       "")],
+     ["test_c_an_interrupted_instance_authenticates_nothing"]),
+]
+
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")
     control_ok, control_count, control_failing, control_tail = run_suite(src)
