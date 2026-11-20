@@ -456,5 +456,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Pilot_Profile_Binding_Candidate_0_59.md` | Profile candidate | Profile 0.59: P-13's comparison states D-173's credential-hash exception (F-D449-01); parents add D-173; proposal until ratified |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_59_Change_History.md` | Change map | Profile 0.58 → 0.59 |
 | `UPMS_Review_Request_D4_0_50_Evidence_1_52_Profile_0_59.md` | Review request (OpenAI Astra) | The repair of the D4 0.49 review |
+| `UPMS_D4_0_50_Evidence_1_52_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D4 0.50 with evidence 1.52 and profile 0.59: SC-D449-01 closed at the specification level, F-D449-01, 02, 05 closed; no defect in D4 0.50's rules; BK-11 blockers F-D450-01 (record checked before step 4), F-D450-02 (serving checks on the scratch instance), F-D450-03 (planted entry may have a canonical row), F-D450-04 (start-up mutant survives); F-D450-05 low (profile §6 summary) |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_51.md` | D4 specification candidate | D4 0.51: no rule change; names evidence 1.53 and profile 0.60 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_51_Change_History.md` | Change map | D4 0.50 → 0.51 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_53.md` | Evidence specification candidate | Evidence 1.53: BK-11 checkpoints C1 to C4, scratch branch oracle, P planted before its canonical commit, start-up trace against the mutant |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_53_Change_History.md` | Change map | Evidence 1.52 → 1.53 |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
+| `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
+| `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
