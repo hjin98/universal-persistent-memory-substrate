@@ -475,5 +475,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6a_Third_Repairs.md` | Review request (OpenAI Astra) | Shape and decoding inside the key store's normalization (F-R6AS-01) |
 | `UPMS_Slice_1a_Core_Increment_6a_Third_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS**: F-R6AS-01's counterexamples closed; F-R6AT-01 (JSON nesting raised `RecursionError` through the refusal) blocking; F-R6AT-02 (a JSON-null secret reads as absent) low |
 | `UPMS_Review_Request_Slice_1a_Core_Increment_6a_Fourth_Repairs.md` | Review request (OpenAI Astra) | `RecursionError` normalized; I-58's bounds stated (F-R6AT-01, F-R6AT-02) |
+| `UPMS_Slice_1a_Core_Increment_6a_Fourth_Repairs_Astra_Review.md` | Review record (OpenAI Astra) | **PASS for increment 6a within its stated scope**; F-R6AT-01 and 02 closed; **SC-R6A-01 closed for the implemented fresh-instance, library-level path**; nonblocking F-R6AF-01 (I-58 wording), repaired |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
