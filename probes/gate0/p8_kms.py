@@ -46,7 +46,8 @@ Steps:
  11. **Inventory completeness:** two units are unwrapped into a key cache whose clock then passes
      one copy's expiry, so the cache holds an expired copy and a fresh one. For every test unit the
      probe searches the live database (every table of every UPMS schema, as text), PostgreSQL's
-     files (by class: relation files, write-ahead log, and every other directory), every other file
+     files (classed by validated name: relation files, write-ahead-log segments, and every other
+     file by its own path, which explains no copy; F-I7R-03), every other file
      of the instance (object store, staging, key store, recovery log, credential files, the rclone
      configuration), every archive file on both targets decrypted with the kit (its database parts
      as text, its other parts as bytes), and the key cache (its entries, read directly), for the
@@ -54,7 +55,10 @@ Steps:
      (format byte and nonce) and its body after the format byte (what a write-ahead-log update
      record keeps of it). A checkpoint first writes every page PostgreSQL holds in memory to its
      files. It then compares, copy by copy and in both directions, with ``keys.inventory_copies``
-     (``compare``).
+     (``compare``). The archives expected to hold a unit's key version come from the probe's own
+     record of what it wrote after the unit's capture (a local copy until its file is gone, a remote
+     one always, since the provider may keep a replaced copy the stand-in no longer shows); each
+     must be listed exactly once before any is classed accessible or inaccessible (F-I7R-02).
  12. Cleanup: the cluster stopped, then the work directory removed.
 
 Output: one JSON document on stdout; progress on stderr; no key material, secret or path of this
@@ -64,6 +68,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -160,6 +165,7 @@ def start_instance(work: str, res: dict) -> dict:
             "committer": com, "ids": ids, "store": store, "ops": ops, "data": data, "staging": staging,
             "instance_dir": inst, "kit": offer.kit, "instance": instance, "pg_bin": cl.bin,
             "scope": ids["scope"], "rclone_conf": rclone_conf, "wraps": wraps, "observed": {},
+            "captured": [], "written": [],
             "targets": {targets[0]["target_id"]: ("local", local_dir), targets[1]["target_id"]: ("remote", remote_dir)},
             "local_target": targets[0]["target_id"], "remote_target": targets[1]["target_id"]}
 
@@ -176,6 +182,10 @@ def archive_once(env: dict) -> dict[str, str]:
     out = writer(env).run()
     if sorted(o.state for o in out) != ["current", "current"]:
         raise RuntimeError("archive not current on both targets")
+    # The probe's own record of what it wrote, and which units each archive's cut includes: the
+    # expected holders come from this record, never from the inventory (F-I7R-02).
+    units = frozenset(env["captured"])
+    env["written"] += [{"target_id": o.target_id, "name": o.name, "units": units} for o in out]
     return {o.target_id: o.name for o in out}
 
 
@@ -187,6 +197,7 @@ def capture(env: dict, n: int, label: str) -> list[str]:
         if r.outcome != "committed":
             raise RuntimeError("capture refused")
         revs.append(r.result["revision_id"])
+        env["captured"].append(r.result["revision_id"])
     observe(env, revs)
     return revs
 
@@ -445,15 +456,22 @@ def files_under(root: str, skip: tuple[str, ...] = ()) -> dict[str, bytes]:
     return out
 
 
+_RELATION = re.compile(r"base/[0-9]+/[0-9]+(_fsm|_vm|_init)?(\.[0-9]+)?")
+_SEGMENT = re.compile(r"pg_wal/[0-9A-F]{24}")
+
+
 def pg_class(rel: str) -> str:
-    """A PostgreSQL file's class: ``heap`` (relation files under ``base``), ``wal`` (``pg_wal``),
-    otherwise its top directory (or ``top`` for a file at the root)."""
-    top = rel.split(os.sep)[0]
-    if top == "base":
+    """A PostgreSQL file's class, by its validated name (F-I7R-03): ``heap`` for a relation file
+    (``base/<database>/<relfilenode>``, with its fork suffix and segment number), ``wal`` for a
+    write-ahead-log segment (``pg_wal/`` and 24 hexadecimal digits), otherwise ``other:`` and the
+    file's own relative path. Only ``heap`` and ``wal`` explain a copy; a file of another name, in
+    ``base`` or ``pg_wal`` included, stays unexplained."""
+    rel = rel.replace(os.sep, "/")
+    if _RELATION.fullmatch(rel):
         return "heap"
-    if top == "pg_wal":
+    if _SEGMENT.fullmatch(rel):
         return "wal"
-    return top if os.sep in rel else "top"
+    return "other:" + rel
 
 
 def archive_places(env: dict, work: str) -> dict[tuple[str, str], dict[str, bytes]]:
@@ -507,10 +525,15 @@ def search(env: dict, work: str, revs: list[str]) -> dict:
     pg_by_class: dict[str, list[bytes]] = {}
     for rel, blob in pg_files.items():
         pg_by_class.setdefault(pg_class(rel), []).append(blob)
+    pg_counts: dict[str, int] = {}
+    for cls, blobs in pg_by_class.items():
+        k = cls if cls in ("heap", "wal") else "other"
+        pg_counts[k] = pg_counts.get(k, 0) + len(blobs)
     other = files_under(env["instance_dir"], skip=tuple(d for _, d in env["targets"].values()))
     archives = archive_places(env, work)
     entries = dict(cache._entries)        # the cache read directly, not through held() (F-I7P-03)
-    per_unit, unlisted, missing, inaccessible = [], 0, 0, 0
+    present = {(tid, n) for tid, (_, d) in env["targets"].items() for n in os.listdir(d)}
+    per_unit, unlisted, missing, inaccessible, expected_holders = [], 0, 0, 0, 0
     totals = {"aborted_forms_found": 0, "expired_cache_copies_found": 0}
     with psycopg.connect(env["super_dsn"], autocommit=True) as c:
         for rev in revs:
@@ -541,7 +564,14 @@ def search(env: dict, work: str, revs: list[str]) -> dict:
                 expired = cache.clock() >= crypto.KeyCache.expires_at(hit[1].unwrapped_at)
                 found.append({"place": "cache", "where": "upmsd", "hits": ["unwrapped"], "expired": expired})
                 totals["expired_cache_copies_found"] += expired
-            verdict = compare(found, listed, forms, current[0] if len(current) == 1 else None)
+            # Every archive the probe wrote after the unit's capture may hold its key version: a
+            # local one until the probe sees its file gone; a remote one always, since the provider
+            # may keep a replaced copy that the stand-in no longer shows (F-I7R-02).
+            expected = {(w["target_id"], w["name"]) for w in env["written"] if rev in w["units"]
+                        and (env["targets"][w["target_id"]][0] == "remote"
+                             or (w["target_id"], w["name"]) in present)}
+            expected_holders += len(expected)
+            verdict = compare(found, listed, forms, current[0] if len(current) == 1 else None, expected)
             aborted = {fid for fid, f in forms.items() if not f["committed"]}
             totals["aborted_forms_found"] += any(
                 h.split(":", 1)[-1] in aborted for f in found for h in f["hits"])
@@ -551,29 +581,34 @@ def search(env: dict, work: str, revs: list[str]) -> dict:
             per_unit.append({"unit": rev, "forms_recorded": len(forms), "listed": len(listed),
                              "found": len(found), **verdict})
     return {"units": len(revs), "unlisted_copies": unlisted, "missing_from_search": missing,
-            "listed_but_inaccessible": inaccessible, **totals,
+            "listed_but_inaccessible": inaccessible, "expected_archive_holders": expected_holders, **totals,
             "places_searched": {"database_tables": len(db),
-                                "postgresql_files": {k: len(v) for k, v in sorted(pg_by_class.items())},
+                                "postgresql_files": dict(sorted(pg_counts.items())),
                                 "instance_files": len(other), "archive_files": len(archives),
                                 "cache_entries": len(entries)},
             "failures": [u for u in per_unit if u["unlisted"] or u["missing"]][:20],
             "sample": per_unit[:3]}
 
 
-def compare(found: list[dict], listed: list[dict], forms: dict[str, dict], current: str | None) -> dict:
+def compare(found: list[dict], listed: list[dict], forms: dict[str, dict], current: str | None,
+            expected_archives: set[tuple[str, str]]) -> dict:
     """Copy by copy, both ways (step 11). ``forms`` is the probe's own record of every form wrapped
-    for the unit (``committed``: observed in the inventory row); ``current`` the one the row holds.
+    for the unit (``committed``: observed in the inventory row); ``current`` the one the row holds;
+    ``expected_archives`` the (target, name) of every archive the probe's own record says may hold
+    the unit's key version.
 
     The listing against the record:
     - each committed form is listed exactly once as a ``wrapped`` copy under its wrapper, and every
       listed ``wrapped`` copy is a recorded committed form; the ``current`` one is the row's;
     - a form never committed (an aborted rotation's) may lie only in PostgreSQL's files, and only
-      under a listed ``candidate``.
+      under a listed ``candidate``;
+    - each expected archive is listed exactly once, and every listed archive is expected, before
+      any is classed accessible or not (F-I7R-02).
     Each place found (a form counts by its bytes, its header or its body after the format byte):
     - ``database`` ``canonical.key_inventory``: the current form and nothing else; any other table
       holds nothing;
-    - ``database_files``: only relation files (``heap``) and the write-ahead log (``wal``), and only
-      listed forms (committed, or aborted under a listed candidate);
+    - ``database_files``: only files named as relation files (``heap``) or log segments (``wal``),
+      and only listed forms (committed, or aborted under a listed candidate);
     - ``archive``: a listed archive copy on that target holding exactly the form of the wrapper its
       listing names;
     - ``cache``: the listed cache copy;
@@ -604,6 +639,13 @@ def compare(found: list[dict], listed: list[dict], forms: dict[str, dict], curre
     candidates = {x["identity"]: x for x in listed if x["kind"] == "candidate"}
     allowed_files = set(committed) | {fid for fid, f in aborted.items() if f["wrapper"] in candidates}
     archives = {(x["target_id"], x["name"]): x for x in listed if x["kind"] == "archive"}
+    keys_listed = [(x["target_id"], x["name"]) for x in listed if x["kind"] == "archive"]
+    for key in sorted(expected_archives):
+        if keys_listed.count(key) != 1:
+            unlisted.append({"listing": "expected archive holder not listed once", "target_id": key[0], "name": key[1]})
+    for key in sorted(set(keys_listed) - set(expected_archives)):
+        missing.append({"listing": "listed archive the probe did not write, or saw gone", "target_id": key[0],
+                        "name": key[1]})
     seen: set[str] = set()
     seen_archives: set[tuple] = set()
     seen_current = seen_cache = False

@@ -315,16 +315,43 @@ class ScopeKeys(RestoreCase):
         self.assertEqual(out["deferred"], ["archive_copies"])
         self.assertIn(copy.name, {x.get("name") for x in self.copies_of(rev)})
 
+    def crashed_staging(self, root: str) -> str:
+        """What a writer killed after its build leaves: its staging directory and its record."""
+        aid = archive.new_archive_id()
+        path = os.path.join(os.path.realpath(root), aid)
+        os.makedirs(path, 0o700)
+        with open(os.path.join(path, "keys.bin"), "wb") as f:
+            f.write(b"staged key part")
+        self.sql("INSERT INTO upms_meta.archive_staging (archive_id, tenant_id, staging_dir)"
+                 " VALUES (%s, %s, %s)", (aid, self.tenant, path))
+        return path
+
     def test_staging_a_crashed_writer_left_holds_until_the_next_run_clears_it(self):
         self.note("crashed staging")
         keys.rotate_scope_key(self.committer, self.scope())
         self.retire_archives()
         mid = keys.rotate_scope_key(self.committer, self.scope())["live"]
         keys.rotate_scope_key(self.committer, self.scope())    # mid: retired, cut into no archive
-        self.sql("INSERT INTO upms_meta.archive_staging (archive_id, tenant_id) VALUES (%s, %s)",
-                 (archive.new_archive_id(), self.tenant))       # what a writer killed mid-build leaves
+        left = self.crashed_staging(self.staging)
         self.assertEqual(keys.destroy_scope_key(self.committer, mid)["deferred"], ["archive_staging"])
         self.retire_archives()                                   # the next run clears it
+        self.assertFalse(os.path.lexists(left))
+        self.assertEqual(keys.destroy_scope_key(self.committer, mid)["state"], "destroyed")
+
+    def test_staging_left_under_another_staging_root_is_removed_before_its_record(self):
+        # F-I7R-01: a successor writer with another admitted staging root.
+        self.note("staging elsewhere")
+        keys.rotate_scope_key(self.committer, self.scope())
+        self.retire_archives()
+        mid = keys.rotate_scope_key(self.committer, self.scope())["live"]
+        keys.rotate_scope_key(self.committer, self.scope())
+        left = self.crashed_staging(self.staging)
+        other = os.path.join(self.tmp, "staging-other")
+        os.makedirs(other, 0o700, exist_ok=True)
+        out = self.writer(staging_root=other).run()
+        self.assertEqual([o.state for o in out], ["current"])
+        self.assertFalse(os.path.lexists(left))              # the record's own directory, removed
+        self.assertEqual(self.sql("SELECT count(*) FROM upms_meta.archive_staging"), [(0,)])
         self.assertEqual(keys.destroy_scope_key(self.committer, mid)["state"], "destroyed")
 
     def test_an_interrupted_removal_completes_later(self):

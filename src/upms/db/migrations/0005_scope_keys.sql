@@ -39,11 +39,14 @@ CREATE UNIQUE INDEX scope_key_version_one_pending
 
 -- An archive in staging (reading I-68): recorded by the writer before its build starts and removed
 -- only once its staging directory is gone, so a staged or publishing copy, or one a crashed writer
--- left behind, holds the scope-key versions it may contain. ``cut`` is the build's snapshot cut,
--- once known. The next writer run removes what a crashed one left, then its rows.
+-- left behind, holds the scope-key versions it may contain. ``staging_dir`` is that directory (the
+-- real path of the staging root joined with the archive's identifier), so a later run removes the
+-- directory the record names, whatever its own staging root (F-I7R-01). ``cut`` is the build's
+-- snapshot cut, once known. The next writer run removes each record's directory, then the record.
 CREATE TABLE upms_meta.archive_staging (
   archive_id   text PRIMARY KEY,
   tenant_id    text NOT NULL REFERENCES upms_meta.tenant,
+  staging_dir  text NOT NULL,
   cut          bigint,
   staged_at    timestamptz NOT NULL DEFAULT clock_timestamp()
 );

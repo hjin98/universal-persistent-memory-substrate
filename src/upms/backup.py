@@ -1264,14 +1264,35 @@ class Writer:
     def _clear_staging(self) -> None:
         """Remove what a crashed build left in staging (encrypted keys, dumps, ciphertext payloads),
         then the staging records of the tenant's earlier runs (reading I-68). Only one writer runs
-        per tenant (the run lock), so every such record is a crashed run's."""
+        per tenant (the run lock), so every such record is a crashed run's.
+
+        Each record names its own directory, and is deleted only once that directory is gone, so a
+        run under another staging root still removes, or keeps holding, an earlier run's staging
+        (F-I7R-01). A record whose directory lies outside this instance's data directory, or is not
+        named by its archive, is never removed from here: it is kept, still holding its versions,
+        and the run refuses."""
+        def refuse():
+            raise UpmsError("archive_failed", reason="incomplete", detail="staging_not_cleared")
+
         for n in os.listdir(self.staging_root):
             p = os.path.join(self.staging_root, n)
             if os.path.isdir(p) and archive._ARCHIVE_ID.fullmatch(n):
                 shutil.rmtree(p, ignore_errors=True)
                 if os.path.lexists(p):
-                    raise UpmsError("archive_failed", reason="incomplete", detail="staging_not_cleared")
-        self._staging("DELETE FROM upms_meta.archive_staging WHERE tenant_id = %s", (self.tenant_id,))
+                    refuse()
+        data = os.path.realpath(self.admission.data_dir)
+        with psycopg.connect(self.ops.committer.conninfo, autocommit=True) as c:
+            rows = c.execute("SELECT archive_id, staging_dir FROM upms_meta.archive_staging"
+                             " WHERE tenant_id = %s", (self.tenant_id,)).fetchall()
+        for aid, path in rows:
+            if os.path.lexists(path):
+                if (os.path.basename(path) != aid or os.path.islink(path)
+                        or os.path.commonpath([os.path.realpath(path), data]) != data):
+                    refuse()
+                shutil.rmtree(path, ignore_errors=True)
+                if os.path.lexists(path):
+                    refuse()
+            self._staging("DELETE FROM upms_meta.archive_staging WHERE archive_id = %s", (aid,))
 
     def _staging(self, sql: str, params: tuple) -> None:
         with psycopg.connect(self.ops.committer.conninfo, autocommit=True) as c:
@@ -1425,12 +1446,13 @@ class Writer:
         name = archive.archive_name(self.instance, created, archive_id)
         # Recorded before anything is staged and removed only once staging is gone: a staged or
         # publishing archive holds the scope-key versions it may contain (reading I-68).
-        self._staging("INSERT INTO upms_meta.archive_staging (archive_id, tenant_id) VALUES (%s, %s)",
-                      (archive_id, self.tenant_id))
+        staged = os.path.join(os.path.realpath(self.staging_root), archive_id)
+        self._staging("INSERT INTO upms_meta.archive_staging (archive_id, tenant_id, staging_dir)"
+                      " VALUES (%s, %s, %s)", (archive_id, self.tenant_id, staged))
         try:
             return self._build_and_publish(cfg, checked, archive_id, created, name)
         finally:
-            if not os.path.lexists(os.path.join(self.staging_root, archive_id)):
+            if not os.path.lexists(staged):
                 self._staging("DELETE FROM upms_meta.archive_staging WHERE archive_id = %s", (archive_id,))
 
     def _build_and_publish(self, cfg: dict, checked: list, archive_id: str, created, name: str) -> list[Outcome]:

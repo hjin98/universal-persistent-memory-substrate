@@ -58,6 +58,7 @@ class Probe(unittest.TestCase):
         self.assertEqual(s["units"], 11)
         self.assertEqual(s["places_searched"]["archive_files"], 2)          # A3 on each target
         self.assertGreater(s["places_searched"]["postgresql_files"]["wal"], 0)
+        self.assertGreater(s["expected_archive_holders"], 0)
         # Not vacuous: every unit's aborted form is found, under its listed candidate; an expired
         # cached copy is found and listed; provider-held copies are reported, not silently passed.
         self.assertEqual(s["aborted_forms_found"], 11)
@@ -119,6 +120,32 @@ class Probe(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("every_copy_found_is_listed", r["reasons"])
 
+    def test_an_omitted_provider_held_copy_fails_the_probe(self):
+        real = p8.keys.inventory_copies
+
+        def without_provider_held(*a, **kw):          # F-I7R-02's counterexample
+            return [x for x in real(*a, **kw) if not (x["kind"] == "archive" and x["state"] == "provider_held")]
+
+        with patched(p8.keys, "inventory_copies", without_provider_held):
+            r, code = self.go()
+        self.assertEqual(code, 1)
+        self.assertIn("every_copy_found_is_listed", r["reasons"])
+
+    def test_a_stray_file_inside_base_fails_the_probe(self):
+        real = p8.search
+
+        def planted(env, work, revs):                 # F-I7R-03's counterexample
+            current = p8.unit_keys(env, [revs[0]])[revs[0]][2]
+            with open(os.path.join(env["cluster"].data, "base", "stray.bin"), "wb") as f:
+                f.write(current)
+            return real(env, work, revs)
+
+        with patched(p8, "search", planted):
+            r, code = self.go()
+        self.assertEqual(code, 1)
+        self.assertIn("every_copy_found_is_listed", r["reasons"])
+        self.assertEqual(r["inventory"]["unlisted_copies"], 1)
+
     def test_a_remote_holder_ignored_fails_the_probe(self):
         real = p8.keys._archive_copies_holding
 
@@ -164,9 +191,10 @@ class Compare(unittest.TestCase):
                       {"place": "archive", "target_id": "t", "where": "n1", "hits": ["form:a", "key_id"]},
                       {"place": "cache", "where": "upmsd", "hits": ["unwrapped"]}]
 
-    def cmp(self, found=None, listed=None, forms=None):
+    def cmp(self, found=None, listed=None, forms=None, expected=None):
         return p8.compare(self.found if found is None else found, self.listed if listed is None else listed,
-                          self.forms if forms is None else forms, "b")
+                          self.forms if forms is None else forms, "b",
+                          {("t", "n1"), ("r", "n0")} if expected is None else expected)
 
     def test_the_fixture_passes_and_reports_the_provider_held_copy(self):
         v = self.cmp()
@@ -221,6 +249,30 @@ class Compare(unittest.TestCase):
         self.assertTrue(self.cmp(listed=listed)["missing"])
         # An archive in staging at search time is missing.
         self.assertTrue(self.cmp(listed=self.listed + [{"kind": "staging", "archive_id": "s", "cut": None}])["missing"])
+
+    def test_an_expected_holder_left_out_is_unlisted_even_if_provider_held(self):
+        # F-I7R-02: the inaccessible copy is still part of the expected population.
+        listed = [x for x in self.listed if x.get("state") != "provider_held"]
+        v = self.cmp(listed=listed)
+        self.assertTrue(v["unlisted"])
+        self.assertEqual(v["inaccessible"], [])
+        twice = self.listed + [x for x in self.listed if x.get("name") == "n0"]
+        self.assertTrue(self.cmp(listed=twice)["unlisted"])
+
+    def test_a_listed_archive_the_probe_did_not_write_is_missing(self):
+        self.assertTrue(self.cmp(expected={("t", "n1")})["missing"])
+
+    def test_postgresql_files_are_classed_by_their_names(self):
+        for rel, cls in (("base/5/16384", "heap"), ("base/5/16384_fsm", "heap"), ("base/5/16384.1", "heap"),
+                         ("base/5/16384_vm.2", "heap"), ("pg_wal/000000010000000000000001", "wal"),
+                         ("base/stray.bin", "other:base/stray.bin"), ("base/5/stray", "other:base/5/stray"),
+                         ("pg_wal/stray.bin", "other:pg_wal/stray.bin"),
+                         ("pg_wal/archive_status/000000010000000000000001.done",
+                          "other:pg_wal/archive_status/000000010000000000000001.done"),
+                         ("global/1262", "other:global/1262")):
+            self.assertEqual(p8.pg_class(rel.replace("/", os.sep)), cls, rel)
+        found = self.found + [{"place": "database_files", "where": "other:base/stray.bin", "hits": ["form:b"]}]
+        self.assertTrue(self.cmp(found)["unlisted"])
 
     def test_an_unlisted_archive_or_cache_is_unlisted(self):
         found = self.found + [{"place": "archive", "target_id": "t", "where": "n9", "hits": ["form:a"]}]
