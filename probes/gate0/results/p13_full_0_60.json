@@ -1,0 +1,245 @@
+{
+  "after_archive": {
+    "captures": 2,
+    "permission_revisions": [
+      5,
+      6,
+      7
+    ]
+  },
+  "archive": {
+    "build_seconds": 927.401,
+    "cut": 101005,
+    "manifest_payloads": 100000,
+    "sha256": "12988b6b17e8df41051004a593315c2f81b07ee05e3b8e11e2d258d995542344",
+    "size_bytes": 10922902946
+  },
+  "checks": {
+    "a_closed_until_acknowledged": true,
+    "a_credentials_replaced": true,
+    "a_every_payload_decrypts": true,
+    "a_opens_contained": true,
+    "a_post_archive_revisions_absent": true,
+    "a_record_for_record": true,
+    "b_credentials_replaced": true,
+    "b_every_payload_decrypts": true,
+    "b_post_archive_revisions_replayed": true,
+    "b_proven": true,
+    "b_record_for_record": true,
+    "destroyed": true,
+    "digest_at_the_cut": true,
+    "discovery_exactly_one": true,
+    "only_the_archive_on_target": true,
+    "post_archive_captures_lost_as_specified": true,
+    "post_archive_operations": true,
+    "publication_current": true,
+    "publication_sequence": true,
+    "restore_time_within_target": true
+  },
+  "cleanup": {
+    "cluster_stopped": true,
+    "committer_closed": true,
+    "config_copy_removed": true,
+    "probe_kit_retained": false,
+    "remote": "removed",
+    "work": "removed"
+  },
+  "cleanup_restored": [
+    [
+      "restore_a",
+      true
+    ],
+    [
+      "restore_b",
+      true
+    ]
+  ],
+  "corpus": {
+    "events": 100000,
+    "events_tagged": 1000,
+    "logged_operations": 3,
+    "object_store_bytes": 10740318240,
+    "payload_bytes": 10737418240,
+    "payload_bytes_tagged": 2048000,
+    "seed": 13
+  },
+  "destroyed": {
+    "credential_files": true,
+    "database": true,
+    "key_store": true,
+    "local_log_kept_in_place": true,
+    "object_store": true
+  },
+  "discovery": {
+    "candidates": 1,
+    "rejected": [],
+    "selected_expected": true
+  },
+  "disk": {
+    "free_bytes": 163227627520,
+    "needed_bytes": 75161927680
+  },
+  "finished_utc": "2026-11-21T08:24:58+00:00",
+  "level": "library (increments 6 and 6a)",
+  "outcome": "pass",
+  "parameters": {
+    "events": 100000,
+    "payload_bytes": 10737418240,
+    "seed": 13,
+    "tagged": 1000
+  },
+  "probe": "P-13",
+  "profile": "0.60",
+  "publication": {
+    "outcomes": [
+      {
+        "failure": null,
+        "state": "current"
+      }
+    ],
+    "sequence": [
+      "archive.after_partial",
+      "archive.after_verify",
+      "archive.after_move",
+      "archive.after_record"
+    ]
+  },
+  "rclone": "rclone v1.76.0",
+  "reasons": [],
+  "restore_a": {
+    "closed_before_acknowledgment": {
+      "committer_refused": "restore_unproven",
+      "log_source": "archive",
+      "state": "restore_unproven"
+    },
+    "credentials": {
+      "authenticated_with_replacement": 8,
+      "earlier_refused": 8,
+      "hash_differs_in_every_row": true,
+      "principals": 8,
+      "record_names_every_principal": true
+    },
+    "differing_tables": [],
+    "opened": "open",
+    "payloads": {
+      "checked": 100000,
+      "undecryptable": 0
+    },
+    "post_archive_captures_present": 0,
+    "post_archive_revisions_present": [],
+    "proof": "unproven_acknowledged",
+    "restore_lines": 1,
+    "scopes": {
+      "contained": 1,
+      "total": 1
+    },
+    "unresolved_entries": [],
+    "warning_shown": true
+  },
+  "restore_b": {
+    "contained_scopes": 0,
+    "credentials": {
+      "authenticated_with_replacement": 8,
+      "earlier_refused": 8,
+      "hash_differs_in_every_row": true,
+      "principals": 8,
+      "record_names_every_principal": true
+    },
+    "differing_tables": [],
+    "payloads": {
+      "checked": 100000,
+      "undecryptable": 0
+    },
+    "post_archive_captures_present": 0,
+    "post_archive_revisions_replayed": {
+      "5": true,
+      "6": true,
+      "7": true
+    },
+    "proof": "proven",
+    "state": "open",
+    "unresolved_entries": []
+  },
+  "restore_time_s": {
+    "counts": "discovery and validation once, plus each restore",
+    "restore_a": 8867.046,
+    "restore_b": 9318.98,
+    "target_s": 14400
+  },
+  "started_utc": "2026-11-21T00:02:09+00:00",
+  "target": {
+    "backend": "drive",
+    "class": "remote",
+    "folder": "upms-probe-p13",
+    "remote": "upms-gdrive:"
+  },
+  "times_s": {
+    "events": [
+      "archive.after_pin",
+      "archive.after_export",
+      "archive.after_snapshot",
+      "archive.before_payloads",
+      "archive.before_encrypt",
+      "archive.after_partial",
+      "archive.after_verify",
+      "archive.after_move",
+      "archive.after_record",
+      "restore.mid_load",
+      "restore.after_load",
+      "restore.mid_credential_rename",
+      "restore.after_proof",
+      "restore.after_replay",
+      "restore.after_record",
+      "restore.mid_load",
+      "restore.after_load",
+      "restore.mid_credential_rename",
+      "restore.after_proof",
+      "restore.after_replay",
+      "restore.after_record"
+    ],
+    "points": {
+      "archive.after_export": 12429.346,
+      "archive.after_move": 15266.063,
+      "archive.after_partial": 15263.09,
+      "archive.after_pin": 12429.344,
+      "archive.after_record": 15266.09,
+      "archive.after_snapshot": 12429.458,
+      "archive.after_verify": 15264.112,
+      "archive.before_encrypt": 13284.184,
+      "archive.before_payloads": 12434.624,
+      "restore.after_load": 30117.577,
+      "restore.after_proof": 30117.744,
+      "restore.after_record": 30117.997,
+      "restore.after_replay": 30117.948,
+      "restore.mid_credential_rename": 30117.68,
+      "restore.mid_load": 24193.049
+    },
+    "spans": {
+      "archive.build": 927.401,
+      "digest.live": 3.041,
+      "discover.fetch": 3322.813,
+      "discover.total": 3382.282,
+      "generate.bulk": 12119.342,
+      "generate.logged": 0.076,
+      "generate.tagged": 302.66,
+      "restore_a.acknowledge": 0.118,
+      "restore_a.begin": 5484.646,
+      "restore_a.compare": 3.186,
+      "restore_a.payloads": 37.464,
+      "restore_b.begin": 5936.698,
+      "restore_b.compare": 3.753,
+      "restore_b.payloads": 35.192,
+      "setup": 1.848,
+      "target.move": 1.951,
+      "target.names": 2.821,
+      "target.put": 1905.75,
+      "target.verify": 0.4,
+      "writer.run": 2839.092
+    }
+  },
+  "trusted_caller": [
+    "the probe answers the restore's prompts itself; the owner's acknowledgment authenticates with the replacement owner credential (D4 \u00a714.7), and there is no daemon, socket or front end",
+    "the surviving log is stated to be the live writer's log in place (reading I-45); the probe kept the file at its path, which is the in-place case, not a copy",
+    "resolution calls, if any, use one shared operations object (I-50)"
+  ]
+}
