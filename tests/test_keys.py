@@ -143,12 +143,75 @@ class ScopeKeys(RestoreCase):
                 keys.rotate_scope_key(self.committer, self.scope())
         finally:
             self.kms.available = True
-        # Unavailable during the rewrap: the transaction commits nothing.
+        self.assertEqual((self.current_ref(), self.inventory(),
+                          self.sql("SELECT * FROM canonical.scope_key_version ORDER BY scope_key_ref")), state)
+        # Unavailable during the rewrap: no key or scope changes; the candidate is abandoned and is
+        # not in the KMS.
         with mock.patch.object(self.kms, "unwrap", side_effect=crypto.KmsUnavailable("x")):
             with self.assertRaises(crypto.KmsUnavailable):
                 keys.rotate_scope_key(self.committer, self.scope())
-        self.assertEqual((self.current_ref(), self.inventory(),
-                          self.sql("SELECT * FROM canonical.scope_key_version ORDER BY scope_key_ref")), state)
+        self.assertEqual((self.current_ref(), self.inventory()), state[:2])
+        added = [v for v in self.versions() if v["scope_key_ref"] not in {r[0] for r in state[2]}]
+        self.assertEqual([v["state"] for v in added], ["abandoned"])
+        self.assertFalse(self.kms.has_scope_key(added[0]["scope_key_ref"]))
+
+    def versions(self) -> list[dict]:
+        with psycopg.connect(self.core_dsn, autocommit=True) as c:
+            return keys.versions(c, self.tenant, self.scope())
+
+    def copies_of(self, rev: str, **kw) -> list[dict]:
+        kid, ver = self.sql("SELECT key_id, key_version FROM canonical.key_inventory WHERE subject_ref = %s",
+                            (rev,))[0]
+        with psycopg.connect(self.core_dsn, autocommit=True) as c:
+            return keys.inventory_copies(c, self.tenant, kid, ver, **kw)
+
+    def test_an_aborted_rotation_leaves_no_usable_candidate_and_lists_it(self):
+        revs = [self.note(f"abort {i}") for i in range(3)]
+        old, inv = self.current_ref(), self.inventory()
+        before = {v["scope_key_ref"] for v in self.versions()}
+        calls: list[str] = []
+
+        def hook(point):
+            calls.append(point)
+            raise RuntimeError("stopped after the first rewrite")     # a row was rewritten, then aborted
+
+        with self.assertRaises(RuntimeError):
+            keys.rotate_scope_key(self.committer, self.scope(), hook=hook)
+        self.assertEqual(calls, ["rotation.after_update"])
+        self.assertEqual((self.current_ref(), self.inventory()), (old, inv))
+        cand = [v for v in self.versions() if v["scope_key_ref"] not in before]
+        self.assertEqual([v["state"] for v in cand], ["abandoned"])
+        ref = cand[0]["scope_key_ref"]
+        self.assertFalse(self.kms.has_scope_key(ref))     # the aborted forms can no longer be unwrapped
+        listed = [x for x in self.copies_of(revs[0], kms=self.kms) if x["kind"] == "candidate"]
+        self.assertEqual(listed, [{"kind": "candidate", "identity": ref, "state": "abandoned", "recoverable": False}])
+        self.assertEqual(keys.complete_destructions(self.committer), [])
+        self.assertGreater(self.decrypt_all(self.super_dsn, self.committer, self.store), 0)
+        out = keys.rotate_scope_key(self.committer, self.scope())          # a later rotation succeeds
+        self.assertEqual(out["version"], cand[0]["version"] + 1)
+
+    def test_a_candidate_left_pending_is_listed_refused_and_completed(self):
+        rev = self.note("pending")
+        before = {v["scope_key_ref"] for v in self.versions()}
+        # The rotation fails and so does its abandonment (its session lost, say).
+        with mock.patch.object(keys, "_abandon", side_effect=RuntimeError("lost")), \
+                mock.patch.object(self.kms, "unwrap", side_effect=crypto.KmsUnavailable("x")):
+            with self.assertRaises(crypto.KmsUnavailable):
+                keys.rotate_scope_key(self.committer, self.scope())
+        cand = [v for v in self.versions() if v["scope_key_ref"] not in before]
+        self.assertEqual([v["state"] for v in cand], ["pending"])
+        ref = cand[0]["scope_key_ref"]
+        self.assertTrue(self.kms.has_scope_key(ref))
+        self.assertIn({"kind": "candidate", "identity": ref, "state": "pending", "recoverable": True},
+                      self.copies_of(rev, kms=self.kms))
+        self.assertIn("rotation_pending", keys.destroy_scope_key(self.committer, ref)["deferred"])
+        with self.assertRaises(UpmsError) as e:
+            keys.rotate_scope_key(self.committer, self.scope())
+        self.assertEqual(e.exception.fields.get("reason"), "rotation_pending")
+        self.assertEqual(keys.complete_destructions(self.committer), [ref])
+        self.assertEqual({v["scope_key_ref"]: v["state"] for v in self.versions()}[ref], "abandoned")
+        self.assertFalse(self.kms.has_scope_key(ref))
+        self.assertNotEqual(keys.rotate_scope_key(self.committer, self.scope())["live"], ref)
 
     def test_rotation_of_an_unknown_scope_is_refused(self):
         with self.assertRaises(UpmsError) as e:
@@ -223,7 +286,46 @@ class ScopeKeys(RestoreCase):
                 seen.update(keys.destroy_scope_key(self.committer, r["retired"]))
 
         self.writer(hook=hook).run()
-        self.assertEqual(seen["deferred"], ["archive_pin"])
+        self.assertEqual(seen["deferred"], ["archive_pin", "archive_staging"])
+
+    def test_an_archive_between_its_build_and_its_publication_holds_the_version(self):
+        from upms import backup
+        rev = self.note("staging")
+        keys.rotate_scope_key(self.committer, self.scope())
+        self.retire_archives()                         # the target's copy is cut under this version
+        held = keys.rotate_scope_key(self.committer, self.scope())["live"]  # in use by no archive yet
+        seen: dict = {}
+        real = backup.Writer.publish
+
+        def publish(writer, built, t, tgt):
+            if not seen:                               # built, not yet published (F-I7P-02)
+                keys.rotate_scope_key(self.committer, self.scope())
+                seen["destroy"] = keys.destroy_scope_key(self.committer, held)
+                seen["copies"] = [x for x in self.copies_of(rev) if x["kind"] == "staging"]
+                seen["cut"] = built.cut
+            return real(writer, built, t, tgt)
+
+        with mock.patch.object(backup.Writer, "publish", publish):
+            copy = self.retire_archives()
+        self.assertEqual(seen["destroy"]["deferred"], ["archive_staging"])
+        self.assertEqual([x["cut"] for x in seen["copies"]], [seen["cut"]])
+        self.assertEqual(self.sql("SELECT count(*) FROM upms_meta.archive_staging"), [(0,)])
+        # Published, the copy itself holds the version.
+        out = keys.destroy_scope_key(self.committer, held)
+        self.assertEqual(out["deferred"], ["archive_copies"])
+        self.assertIn(copy.name, {x.get("name") for x in self.copies_of(rev)})
+
+    def test_staging_a_crashed_writer_left_holds_until_the_next_run_clears_it(self):
+        self.note("crashed staging")
+        keys.rotate_scope_key(self.committer, self.scope())
+        self.retire_archives()
+        mid = keys.rotate_scope_key(self.committer, self.scope())["live"]
+        keys.rotate_scope_key(self.committer, self.scope())    # mid: retired, cut into no archive
+        self.sql("INSERT INTO upms_meta.archive_staging (archive_id, tenant_id) VALUES (%s, %s)",
+                 (archive.new_archive_id(), self.tenant))       # what a writer killed mid-build leaves
+        self.assertEqual(keys.destroy_scope_key(self.committer, mid)["deferred"], ["archive_staging"])
+        self.retire_archives()                                   # the next run clears it
+        self.assertEqual(keys.destroy_scope_key(self.committer, mid)["state"], "destroyed")
 
     def test_an_interrupted_removal_completes_later(self):
         self.note()
@@ -292,6 +394,7 @@ class ScopeKeys(RestoreCase):
         wrapped = [x for x in copies if x["kind"] == "wrapped"]
         self.assertEqual([(w["identity"], w["current"]) for w in wrapped], [(first, False), (r["live"], True)])
         self.assertEqual([x["identity"] for x in copies if x["kind"] == "cache"], ["upmsd"])
+        self.assertEqual([w["wrapper_state"] for w in wrapped], ["retired", "live"])
         by_name = {x["name"]: x for x in copies if x["kind"] == "archive"}
         self.assertNotIn(a1.name, by_name)                             # removed: it may no longer exist
         self.assertEqual(by_name[a2.name]["wrapper"], r["live"])
@@ -301,6 +404,19 @@ class ScopeKeys(RestoreCase):
             kid2, ver2 = self.sql("SELECT key_id, key_version FROM canonical.key_inventory WHERE subject_ref = %s",
                                   (later,))[0]
             self.assertNotIn(a2.name, {x.get("name") for x in keys.inventory_copies(c, self.tenant, kid2, ver2)})
+
+    def test_an_expired_cached_copy_is_listed_until_removed(self):
+        rev = self.note("expired")
+        now = [1000.0]
+        cache = crypto.KeyCache(clock=lambda: now[0])
+        self.committer.key_cache = cache
+        kid, ver, wrapped, sref = self.sql("SELECT key_id, key_version, wrapped_key, scope_key_ref"
+                                           " FROM canonical.key_inventory WHERE subject_ref = %s", (rev,))[0]
+        self.committer.unwrap(kid, ver, rev, bytes(wrapped), sref)
+        now[0] += crypto.KEY_CACHE_SECONDS + 1                   # expired: never served, still held
+        self.assertEqual([x["expired"] for x in self.copies_of(rev, cache=cache) if x["kind"] == "cache"], [True])
+        cache.purge_expired()
+        self.assertEqual([x for x in self.copies_of(rev, cache=cache) if x["kind"] == "cache"], [])
 
     # ---------------------------------------------------------------- restore after rotation
 

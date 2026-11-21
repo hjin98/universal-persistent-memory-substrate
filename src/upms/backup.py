@@ -1262,11 +1262,20 @@ class Writer:
     # ------------------------------------------------------------ one run
 
     def _clear_staging(self) -> None:
-        """Remove what a crashed build left in staging (encrypted keys, dumps, ciphertext payloads)."""
+        """Remove what a crashed build left in staging (encrypted keys, dumps, ciphertext payloads),
+        then the staging records of the tenant's earlier runs (reading I-68). Only one writer runs
+        per tenant (the run lock), so every such record is a crashed run's."""
         for n in os.listdir(self.staging_root):
             p = os.path.join(self.staging_root, n)
             if os.path.isdir(p) and archive._ARCHIVE_ID.fullmatch(n):
                 shutil.rmtree(p, ignore_errors=True)
+                if os.path.lexists(p):
+                    raise UpmsError("archive_failed", reason="incomplete", detail="staging_not_cleared")
+        self._staging("DELETE FROM upms_meta.archive_staging WHERE tenant_id = %s", (self.tenant_id,))
+
+    def _staging(self, sql: str, params: tuple) -> None:
+        with psycopg.connect(self.ops.committer.conninfo, autocommit=True) as c:
+            c.execute(sql, params)
 
     def _failed_attempt(self, targets_: list[dict], *, archive_id: str, name: str, reason: str,
                         cut: int = 0, cut_at: str | None = None, closure: dict | None = None) -> None:
@@ -1414,6 +1423,17 @@ class Writer:
         archive_id = archive.new_archive_id()
         created = _now()
         name = archive.archive_name(self.instance, created, archive_id)
+        # Recorded before anything is staged and removed only once staging is gone: a staged or
+        # publishing archive holds the scope-key versions it may contain (reading I-68).
+        self._staging("INSERT INTO upms_meta.archive_staging (archive_id, tenant_id) VALUES (%s, %s)",
+                      (archive_id, self.tenant_id))
+        try:
+            return self._build_and_publish(cfg, checked, archive_id, created, name)
+        finally:
+            if not os.path.lexists(os.path.join(self.staging_root, archive_id)):
+                self._staging("DELETE FROM upms_meta.archive_staging WHERE archive_id = %s", (archive_id,))
+
+    def _build_and_publish(self, cfg: dict, checked: list, archive_id: str, created, name: str) -> list[Outcome]:
         try:
             built = archive.build(
                 conninfo=self.ops.committer.conninfo, tenant_id=self.tenant_id, instance=self.instance,
@@ -1434,6 +1454,8 @@ class Writer:
             self._failed_attempt([t for t, _, _ in checked], archive_id=archive_id, name=name,
                                  reason="incomplete")
             raise UpmsError("archive_failed", reason="incomplete", detail=type(e).__name__) from None
+        self._staging("UPDATE upms_meta.archive_staging SET cut = %s WHERE archive_id = %s",
+                      (built.cut, archive_id))
         try:
             out = []
             for t, tgt, why in checked:

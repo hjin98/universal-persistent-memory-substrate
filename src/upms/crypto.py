@@ -58,7 +58,7 @@ class Kms(Protocol):
 
     qualifying: bool
 
-    def create_scope_key(self) -> str: ...
+    def create_scope_key(self, scope_key_ref: str | None = None) -> str: ...
     def destroy_scope_key(self, scope_key_ref: str) -> bool: ...
     def wrap(self, scope_key_ref: str, data_key: bytes, context: bytes) -> bytes: ...
     def unwrap(self, scope_key_ref: str, wrapped: bytes, context: bytes) -> bytes: ...
@@ -92,10 +92,18 @@ class LocalKeyStore:
         with open(self._path) as f:
             return json.load(f)
 
-    def create_scope_key(self) -> str:
+    def create_scope_key(self, ref: str | None = None) -> str:
+        """Create a scope key, durably, under ``ref`` (a rotation names its candidate in canonical
+        state first, reading I-67) or under a new identifier."""
+        if ref is not None and (not isinstance(ref, str) or "/" in ref or not ref):
+            raise ValueError("a scope key's reference is not a secret's name")
+        if not self.available:
+            raise KmsUnavailable("create")
         with self._lock:
             keys = self._load()
-            ref = new_id()
+            ref = ref or new_id()
+            if ref in keys:
+                raise ValueError("a scope key exists under that reference")
             keys[ref] = secrets.token_bytes(KEY_BYTES).hex()
             # Durable, directory included, before any canonical commit cites it (a rotation, I-62).
             self._write(keys)
@@ -261,14 +269,12 @@ class KeyCache:
         return self.get_with_time(key_id, version, subject_ref, unwrap)[0]
 
     def held(self, key_id: str, version: int) -> float | None:
-        """Test-build introspection (§15): the unwrap time of the cached copy of this key version,
-        if one is cached and unexpired; never key material."""
-        now = self.clock()
+        """Test-build introspection (§15): the unwrap time of the copy of this key version the cache
+        holds, expired or not, until it is removed; never key material. An expired copy is never
+        served, but it is still held, so it is still a copy (F-I7P-03)."""
         with self._lock:
             hit = self._entries.get((key_id, version))
-            if hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:
-                return hit[1].unwrapped_at
-            return None
+            return hit[1].unwrapped_at if hit else None
 
     def drop_subject(self, subject_ref: str) -> None:
         with self._lock:

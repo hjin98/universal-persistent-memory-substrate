@@ -5,20 +5,23 @@ never leaves it except inside archives (§14.5 step 3). Its **versions** are KMS
 version is one key in the KMS under its own reference, and ``canonical.scope_key_version`` records
 the scope it serves, its version number and its state (reading I-61).
 
-**Rotation** (``rotate_scope_key``) creates a new version in the KMS, durably, and then in one
-fenced canonical transaction rewraps every key version the old version protects under the new one,
-points the scope at the new version and retires the old one. The data keys themselves do not
-change, so no payload is re-encrypted and the key cache stays valid (reading I-62).
+**Rotation** (``rotate_scope_key``) records a candidate version, creates it in the KMS, durably,
+and then in one fenced canonical transaction rewraps every key version the old version protects
+under it, points the scope at it and retires the old one. The data keys themselves do not change,
+so no payload is re-encrypted and the key cache stays valid (reading I-62). A candidate whose
+rotation does not commit is abandoned and removed from the KMS (reading I-67).
 
 **Destruction** (``destroy_scope_key``) removes a retired version from the KMS once nothing needs
-it (R11): no key version is wrapped under it, no archive build pins the tenant's keys, and no
-archive copy that may still exist was cut while the version was in use. Otherwise it is deferred
-with its reasons and changes nothing. The canonical state moves to ``destroyed`` first and the KMS
-removal follows; an interrupted removal completes on the next call (reading I-64).
+it (R11): no key version is wrapped under it, no archive build pins the tenant's keys, no archive
+in staging may hold it, and no archive copy that may still exist was cut while the version was in
+use. Otherwise it is deferred with its reasons. The canonical state moves to ``destroyed`` first
+and the KMS removal follows; ``complete_destructions`` finishes an interrupted removal (I-64).
 
-**Copies** (``inventory_copies``) lists every recoverable copy of one key version: its wrapped
-form under each scope-key version it has had, the ``upmsd`` key cache while it holds the version,
-and each archive copy that may still exist and was cut after the version was created (reading I-65).
+**Copies** (``inventory_copies``) lists every copy of one key version that is or may be
+recoverable: its wrapped form under each scope-key version it has had, each rotation candidate that
+may have wrapped it, the ``upmsd`` key cache while it holds the version, each archive in staging
+and each archive copy that may still exist and was cut after the version was created (readings
+I-65, I-67, I-68).
 
 Per-unit cryptographic erasure is not claimed: the local key store is not a qualifying KMS
 (profile §3.6; reading I-11). Destroying a scope key removes it from this machine's KMS; archives
@@ -27,12 +30,15 @@ archive copy holding it may still exist.
 """
 from __future__ import annotations
 
+from typing import Callable
+
 import psycopg
 from psycopg.types.json import Jsonb
 
 from . import archive, crypto
 from .committer import Committer, Txn
 from .errors import UpmsError
+from .ids import new_id
 
 # The version-1 row of every scope that has none: migration 5 runs it on an existing database, and
 # a restore runs it after loading an archive of an earlier schema (reading I-41, I-61).
@@ -65,13 +71,32 @@ def versions(conn: psycopg.Connection, tenant_id: str, scope_id: str | None = No
 
 # ==================================================================== rotation
 
-def rotate_scope_key(committer: Committer, scope_id: str) -> dict:
-    """Rotate ``scope_id``'s scope key (§15; reading I-62).
+def _noop(_: str) -> None:
+    pass
 
-    Raises ``crypto.KmsUnavailable`` if the KMS is unavailable, before or during the rewrap; the
-    transaction then commits nothing and the scope keeps its version. A new version created in the
-    KMS by a rotation that did not commit is cited by nothing: no wrap uses it and no archive
-    exports it (reading I-62).
+
+def rotate_scope_key(committer: Committer, scope_id: str, *,
+                     hook: Callable[[str], None] = _noop) -> dict:
+    """Rotate ``scope_id``'s scope key (§15; readings I-62, I-67).
+
+    1. The scope's live version must be in the KMS (``crypto.KmsUnavailable`` if the KMS is
+       unavailable, before anything changes).
+    2. The **candidate** is recorded ``pending`` in one fenced transaction, under the reference the
+       KMS will create it with, before it exists there: every key that can ever wrap a key version
+       is in canonical state first.
+    3. The KMS creates the candidate, durably.
+    4. One fenced transaction **activates** it: every key version wrapped under the old version is
+       unwrapped and wrapped again under the candidate, then rewritten; the scope points at the
+       candidate, the old version is retired and the candidate becomes live. Data keys do not
+       change, so no payload is re-encrypted and the key cache stays valid.
+
+    If steps 3 or 4 fail, the candidate is **abandoned**: a fenced transaction that finds it still
+    ``pending`` marks it ``abandoned`` and the KMS then removes it, so the wrapped forms an aborted
+    activation left in PostgreSQL's files can no longer be unwrapped. The transaction reads the
+    outcome from canonical state under the fence, so an activation that did commit, its
+    acknowledgement lost, is never abandoned. If the abandonment cannot run or the removal fails,
+    the candidate stays recorded and ``complete_destructions`` finishes it. Until then the
+    inventory lists it (``inventory_copies``, kind ``candidate``).
     """
     kms = committer.kms
     tenant = committer.tenant_id
@@ -80,18 +105,39 @@ def rotate_scope_key(committer: Committer, scope_id: str) -> dict:
                         (scope_id, tenant)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
-    if not kms.has_scope_key(row[0]):       # unavailable raises here, before a key is created
-        raise crypto.ScopeKeyAbsent(row[0])
-    new_ref = kms.create_scope_key()
+    old = row[0]
+    if not kms.has_scope_key(old):          # unavailable raises here, before anything changes
+        raise crypto.ScopeKeyAbsent(old)
+    candidate = new_id()
 
-    def fn(txn: Txn) -> dict:
+    def intend(txn: Txn) -> int:
+        conn = txn.conn
+        cur = conn.execute("SELECT scope_key_ref FROM canonical.scope WHERE scope_id = %s AND tenant_id = %s"
+                           " FOR UPDATE", (scope_id, tenant)).fetchone()
+        if cur is None or cur[0] != old:
+            raise UpmsError("revision_conflict")
+        if conn.execute("SELECT 1 FROM canonical.scope_key_version WHERE tenant_id = %s AND scope_id = %s"
+                        " AND state = 'pending'", (tenant, scope_id)).fetchone():
+            raise UpmsError("revision_conflict", reason="rotation_pending")
+        top = conn.execute("SELECT max(version) FROM canonical.scope_key_version WHERE tenant_id = %s"
+                           " AND scope_id = %s", (tenant, scope_id)).fetchone()[0] or 0
+        txn.insert("scope_key_version", {"scope_key_ref": candidate, "scope_id": scope_id,
+                                         "version": top + 1, "state": "pending"})
+        return top + 1
+
+    version = committer.internal(intend)
+
+    def activate(txn: Txn) -> dict:
         conn = txn.conn
         row = conn.execute("SELECT scope_key_ref FROM canonical.scope WHERE scope_id = %s AND tenant_id = %s"
                            " FOR UPDATE", (scope_id, tenant)).fetchone()
-        if row is None:
-            raise UpmsError("not_found_or_unauthorized")
-        old = row[0]
-        live = conn.execute("SELECT version FROM canonical.scope_key_version WHERE tenant_id = %s"
+        if row is None or row[0] != old:
+            raise UpmsError("revision_conflict")
+        cand = conn.execute("SELECT state FROM canonical.scope_key_version WHERE scope_key_ref = %s"
+                            " AND tenant_id = %s FOR UPDATE", (candidate, tenant)).fetchone()
+        if cand is None or cand[0] != "pending":
+            raise UpmsError("revision_conflict", reason="rotation_abandoned")
+        live = conn.execute("SELECT 1 FROM canonical.scope_key_version WHERE tenant_id = %s"
                             " AND scope_key_ref = %s AND scope_id = %s AND state = 'live' FOR UPDATE",
                             (tenant, old, scope_id)).fetchone()
         if live is None:
@@ -100,31 +146,63 @@ def rotate_scope_key(committer: Committer, scope_id: str) -> dict:
             "SELECT key_id, key_version, subject_ref, wrapped_key, copies FROM canonical.key_inventory"
             " WHERE tenant_id = %s AND scope_key_ref = %s AND state <> 'destroyed'"
             " ORDER BY key_id, key_version FOR UPDATE", (tenant, old)).fetchall()
-        for key_id, version, subject, wrapped, copies in rows:
-            context = crypto.wrap_context(tenant, key_id, version, subject)
+        # Every wrap first, then every write: a KMS failure aborts before any row changes.
+        rewrapped = []
+        for key_id, kv, subject, wrapped, copies in rows:
+            context = crypto.wrap_context(tenant, key_id, kv, subject)
             key = kms.unwrap(old, bytes(wrapped), context)
-            rewrapped = kms.wrap(new_ref, key, context)
+            rewrapped.append((key_id, kv, copies, kms.wrap(candidate, key, context)))
             del key
+        for key_id, kv, copies, form in rewrapped:
             history = []
             for entry in copies:
                 entry = dict(entry)
                 if entry.get("wrapper") == "kms" and entry.get("identity") == old and "until" not in entry:
                     entry["until"] = txn.position
                 history.append(entry)
-            history.append({"wrapper": "kms", "identity": new_ref, "since": txn.position})
+            history.append({"wrapper": "kms", "identity": candidate, "since": txn.position})
             conn.execute("UPDATE canonical.key_inventory SET wrapped_key = %s, scope_key_ref = %s, copies = %s"
                          " WHERE key_id = %s AND key_version = %s AND tenant_id = %s",
-                         (rewrapped, new_ref, Jsonb(history), key_id, version, tenant))
+                         (form, candidate, Jsonb(history), key_id, kv, tenant))
+            hook("rotation.after_update")
         conn.execute("UPDATE canonical.scope SET scope_key_ref = %s WHERE scope_id = %s AND tenant_id = %s",
-                     (new_ref, scope_id, tenant))
+                     (candidate, scope_id, tenant))
         conn.execute("UPDATE canonical.scope_key_version SET state = 'retired', retired_position = %s"
                      " WHERE scope_key_ref = %s AND tenant_id = %s", (txn.position, old, tenant))
-        txn.insert("scope_key_version", {"scope_key_ref": new_ref, "scope_id": scope_id,
-                                         "version": live[0] + 1, "state": "live"})
-        return {"scope_id": scope_id, "retired": old, "live": new_ref, "version": live[0] + 1,
+        conn.execute("UPDATE canonical.scope_key_version SET state = 'live' WHERE scope_key_ref = %s"
+                     " AND tenant_id = %s", (candidate, tenant))
+        return {"scope_id": scope_id, "retired": old, "live": candidate, "version": version,
                 "rewrapped": len(rows), "position": txn.position}
 
-    return committer.internal(fn)
+    try:
+        kms.create_scope_key(candidate)
+        return committer.internal(activate)
+    except BaseException:
+        try:
+            _abandon(committer, candidate)
+        except Exception:
+            pass             # the candidate stays recorded; complete_destructions finishes it
+        raise
+
+
+def _abandon(committer: Committer, ref: str) -> bool:
+    """Abandon a candidate still ``pending`` (canonical first), then remove it from the KMS.
+    Returns whether the removal completed; ``False`` leaves it to ``complete_destructions``."""
+    tenant = committer.tenant_id
+
+    def fn(txn: Txn) -> bool:
+        return bool(txn.conn.execute(
+            "UPDATE canonical.scope_key_version SET state = 'abandoned', destroyed_position = %s"
+            " WHERE scope_key_ref = %s AND tenant_id = %s AND state = 'pending'",
+            (txn.position, ref, tenant)).rowcount)
+
+    committer.internal(fn)
+    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+        state = c.execute("SELECT state FROM canonical.scope_key_version WHERE scope_key_ref = %s"
+                          " AND tenant_id = %s", (ref, tenant)).fetchone()
+    if state is None or state[0] != "abandoned":
+        return False          # it committed live after all, or it is not this tenant's
+    return _remove(committer.kms, ref)
 
 
 # ==================================================================== destruction
@@ -139,14 +217,26 @@ def _archive_copies_holding(conn: psycopg.Connection, tenant: str, created: int,
         " ORDER BY backup_id", (tenant, created, retired, retired)).fetchall()]
 
 
+def _staging_holding(conn: psycopg.Connection, tenant: str, created: int, retired: int | None) -> list[str]:
+    """Archives in staging that may hold a version: their cut is not yet known, or lies in its
+    interval (reading I-68)."""
+    return [r[0] for r in conn.execute(
+        "SELECT archive_id FROM upms_meta.archive_staging WHERE tenant_id = %s AND (cut IS NULL OR"
+        " (cut >= %s AND (%s::bigint IS NULL OR cut < %s))) ORDER BY archive_id",
+        (tenant, created, retired, retired)).fetchall()]
+
+
 def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
     """Destroy one retired scope-key version (§15, R11; reading I-64).
 
     Returns ``{"state": "destroyed", "kms_removed": bool, ...}`` or, when something still needs the
-    version, ``{"state": <its state>, "deferred": [reasons], ...}`` with nothing changed. Reasons:
-    ``live`` (the scope wraps under it), ``protects_key_versions`` (a key version is wrapped under
-    it), ``archive_pin`` (an archive build pins the tenant's keys) and ``archive_copies`` (an archive
-    copy that may still exist holds it; their ``backup_id`` values are listed).
+    version, ``{"state": <its state>, "deferred": [reasons], ...}``, which changes no key, no
+    key-version state and no copy (the fenced transaction still advances the tenant's position,
+    F-I7P-06). Reasons: ``live`` (the scope wraps under it), ``rotation_pending`` (it is a
+    rotation's candidate), ``protects_key_versions`` (a key version is wrapped under it),
+    ``archive_pin`` (an archive build pins the tenant's keys), ``archive_staging`` (an archive in
+    staging may hold it) and ``archive_copies`` (an archive copy that may still exist holds it;
+    their ``backup_id`` values are listed). An abandoned candidate is returned as it is.
     """
     tenant = committer.tenant_id
 
@@ -159,11 +249,13 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
             raise UpmsError("not_found_or_unauthorized")
         scope_id, state, created, retired = row
         out: dict = {"scope_key_ref": scope_key_ref, "scope_id": scope_id}
-        if state == "destroyed":
-            return {**out, "state": "destroyed", "already": True}
+        if state in ("destroyed", "abandoned"):
+            return {**out, "state": state, "already": True}
         reasons: list[str] = []
         if state == "live":
             reasons.append("live")
+        if state == "pending":
+            reasons.append("rotation_pending")
         cited = conn.execute("SELECT count(*) FROM canonical.key_inventory WHERE tenant_id = %s"
                              " AND scope_key_ref = %s AND state <> 'destroyed'", (tenant, scope_key_ref)).fetchone()[0]
         current = conn.execute("SELECT count(*) FROM canonical.scope WHERE tenant_id = %s AND scope_key_ref = %s",
@@ -174,6 +266,9 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
             reasons.append("live")
         if archive.pinned(conn, tenant):
             reasons.append("archive_pin")
+        staged = _staging_holding(conn, tenant, created, retired)
+        if staged:
+            reasons.append("archive_staging")
         held = _archive_copies_holding(conn, tenant, created, retired)
         if held:
             reasons.append("archive_copies")
@@ -185,14 +280,14 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
         return {**out, "state": "destroyed", "position": txn.position}
 
     out = committer.internal(fn)
-    if out["state"] == "destroyed":
+    if out["state"] == "destroyed" and not out.get("already"):
         out["kms_removed"] = _remove(committer.kms, scope_key_ref)
     return out
 
 
 def _remove(kms: crypto.Kms, ref: str) -> bool:
-    """Remove a version whose destruction committed; ``False`` if the KMS is unavailable now (the
-    removal is then pending and ``complete_destructions`` finishes it)."""
+    """Remove a version whose destruction or abandonment committed; ``False`` if the KMS is
+    unavailable now (the removal is then pending and ``complete_destructions`` finishes it)."""
     try:
         kms.destroy_scope_key(ref)
         return True
@@ -201,12 +296,26 @@ def _remove(kms: crypto.Kms, ref: str) -> bool:
 
 
 def complete_destructions(committer: Committer) -> list[str]:
-    """Remove from the KMS every version whose destruction committed but whose removal did not
-    complete (reading I-64). Returns the references removed now."""
+    """Finish what destructions and failed rotations left (readings I-64, I-67): abandon every
+    candidate still ``pending``, then remove from the KMS every destroyed or abandoned version it
+    still holds. Returns the references removed now.
+
+    Meant for start-up, when no rotation is running. A rotation still running when it is called is
+    refused safely: its activation finds its candidate abandoned and commits nothing."""
+    tenant = committer.tenant_id
+    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+        pending = [r[0] for r in c.execute(
+            "SELECT scope_key_ref FROM canonical.scope_key_version WHERE tenant_id = %s AND state = 'pending'"
+            " ORDER BY scope_key_ref", (tenant,)).fetchall()]
+    for ref in pending:
+        committer.internal(lambda txn, ref=ref: txn.conn.execute(
+            "UPDATE canonical.scope_key_version SET state = 'abandoned', destroyed_position = %s"
+            " WHERE scope_key_ref = %s AND tenant_id = %s AND state = 'pending'",
+            (txn.position, ref, tenant)).rowcount)
     with psycopg.connect(committer.conninfo, autocommit=True) as c:
         refs = [r[0] for r in c.execute(
-            "SELECT scope_key_ref FROM canonical.scope_key_version WHERE tenant_id = %s AND state = 'destroyed'"
-            " ORDER BY scope_key_ref", (committer.tenant_id,)).fetchall()]
+            "SELECT scope_key_ref FROM canonical.scope_key_version WHERE tenant_id = %s"
+            " AND state IN ('destroyed', 'abandoned') ORDER BY scope_key_ref", (tenant,)).fetchall()]
     removed = []
     for ref in refs:
         if committer.kms.has_scope_key(ref):
@@ -223,16 +332,38 @@ def _covers(entry: dict, created: int, cut: int) -> bool:
     return since <= cut and (until is None or cut < until)
 
 
-def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_version: int,
-                     cache: crypto.KeyCache | None = None) -> list[dict]:
-    """Every recoverable copy of one key version (§15: "the wrapped form, caches, replicas and
-    backups"; reading I-65). Each copy is a dict with a ``kind``:
+def _recoverable(state: str, ref: str, kms: crypto.Kms | None) -> bool | None:
+    """Whether a form wrapped under a scope-key version can still be unwrapped: yes while the
+    version is not destroyed or abandoned; after that, whether the KMS still holds it (its removal
+    may be pending), ``None`` when no KMS is given."""
+    if state in ("pending", "live", "retired"):
+        return True
+    if kms is None:
+        return None
+    try:
+        return kms.has_scope_key(ref)
+    except crypto.KmsUnavailable:
+        return None
 
-    - ``wrapped``: the inventory's wrapped form under each scope-key version, with ``identity``,
-      ``since`` and ``until`` positions; ``current`` marks the form the inventory row holds now;
-    - ``cache``: the ``upmsd`` key cache holds the unwrapped version (from ``cache.held``);
+
+def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_version: int,
+                     cache: crypto.KeyCache | None = None, kms: crypto.Kms | None = None) -> list[dict]:
+    """Every copy of one key version that is or may be recoverable (§15: "the wrapped form, caches,
+    replicas and backups"; readings I-65, I-67, I-68). Each copy is a dict with a ``kind``:
+
+    - ``wrapped``: its wrapped form under each scope-key version it has had, with ``identity``,
+      ``since`` and ``until`` positions and the version's ``wrapper_state``; ``current`` marks the
+      form the inventory row holds now. A superseded form is in the database's files (dead row
+      versions, the write-ahead log) until PostgreSQL overwrites them; ``recoverable`` says whether
+      its wrapping version can still unwrap it (``None``: unknown without the KMS);
+    - ``candidate``: a rotation candidate (``pending``, or ``abandoned`` after a failed rotation)
+      that may have wrapped it in an aborted activation, so a form wrapped under it may be in the
+      database's files; with ``recoverable`` as above;
+    - ``cache``: the ``upmsd`` key cache holds the unwrapped version (``cache.held``, expired
+      copies included until removed, with ``expired``);
+    - ``staging``: an archive in staging that may hold it (its ``cut`` once known);
     - ``archive``: an archive copy that may still exist and was cut after the key version was
-      created, with the scope-key version its key part wraps it under.
+      created, with its ``state`` and the scope-key version its key part wraps it under.
 
     The pilot has no replica (profile §3.5), so no ``replica`` copy occurs.
     """
@@ -242,17 +373,35 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
     created, current_ref, history, state = row
+    vs = {r[0]: r[1:] for r in conn.execute(
+        "SELECT scope_key_ref, scope_id, state, commit_position, destroyed_position"
+        " FROM canonical.scope_key_version WHERE tenant_id = %s", (tenant_id,)).fetchall()}
     out: list[dict] = []
     for entry in history:
         if entry.get("wrapper") != "kms":
             continue
-        out.append({"kind": "wrapped", "identity": entry["identity"], "since": entry.get("since", created),
-                    "until": entry.get("until"),
-                    "current": entry["identity"] == current_ref and "until" not in entry})
+        ident = entry["identity"]
+        wstate = vs[ident][1] if ident in vs else "unknown"
+        out.append({"kind": "wrapped", "identity": ident, "since": entry.get("since", created),
+                    "until": entry.get("until"), "wrapper_state": wstate,
+                    "current": ident == current_ref and "until" not in entry,
+                    "recoverable": _recoverable(wstate, ident, kms) if ident in vs else None})
+    scope = vs[current_ref][0] if current_ref in vs else None
+    for ref, (sid, vstate, cpos, dpos) in sorted(vs.items(), key=lambda kv: kv[1][2]):
+        if sid != scope or vstate not in ("pending", "abandoned"):
+            continue
+        if vstate == "abandoned" and dpos <= created:
+            continue          # abandoned before this key version existed
+        out.append({"kind": "candidate", "identity": ref, "state": vstate,
+                    "recoverable": _recoverable(vstate, ref, kms)})
     if cache is not None:
         at = cache.held(key_id, key_version)
         if at is not None:
-            out.append({"kind": "cache", "identity": "upmsd", "unwrapped_at": at})
+            out.append({"kind": "cache", "identity": "upmsd", "unwrapped_at": at,
+                        "expired": cache.clock() >= crypto.KeyCache.expires_at(at)})
+    for r in conn.execute("SELECT archive_id, cut FROM upms_meta.archive_staging WHERE tenant_id = %s"
+                          " AND (cut IS NULL OR cut >= %s) ORDER BY archive_id", (tenant_id, created)).fetchall():
+        out.append({"kind": "staging", "archive_id": r[0], "cut": r[1]})
     for r in conn.execute(
             "SELECT backup_id, archive_id, target, name, lower(covered_positions), state"
             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive' AND may_exist"

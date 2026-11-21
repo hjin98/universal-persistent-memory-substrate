@@ -10,35 +10,52 @@ every copy found is in the inventory, and none is missing from the search.
 
 This is a **library-level** run of increment 7 (`src/upms/keys.py`) over the earlier increments.
 The KMS is `crypto.LocalKeyStore`, profile option (c), which is **not a qualifying KMS**: per-unit
-erasure is not claimed (profile §3.6; reading I-11). The archives go to a local target inside the
-work directory (profile §3.5 binds a local target beside the cloud one); nothing leaves the machine.
+erasure is not claimed (profile §3.6; reading I-11). Archives go to the two target classes profile
+§3.5 binds: a ``local`` target and a ``remote`` one reached through rclone. The remote stands in for
+Google Drive with rclone's ``local`` backend, in a configuration file the probe writes in its work
+directory: the rclone code path and the provider-held state of a replaced remote copy are exercised,
+the provider itself is not. Nothing leaves the machine and no credential is read.
 
 Steps:
   1. A throwaway PostgreSQL 16 cluster and instance in a new private work directory, provisioned as
-     ``upms init`` provisions it; archives enabled on a single-copy local target.
+     ``upms init`` provisions it; archives enabled on a single-copy local target and a single-copy
+     remote target. The probe records **every wrap the KMS performs** (its scope-key version and
+     output), independently of the inventory, and observes each unit's committed wrapped form after
+     every step that can change it; a recorded form never observed committed is an aborted one.
   2. **Test units:** ``--events`` captures through the real capture path.
   3. **Wrap and unwrap:** every unit's data key unwraps through the KMS (a fresh cache) and opens
      its payload.
-  4. **Archive A1**, cut while the scope's first key version is live.
-  5. **Rotate:** every key version rewrapped under the new version; every payload still opens;
-     ``--after`` further captures wrap under the new version.
-  6. **Destroy:** the retired version is deferred while A1 may exist; archive A2 replaces A1; the
-     version is then destroyed and leaves the KMS; a form wrapped under it no longer unwraps; every
-     payload still opens; A2's test restore misses no key.
-  7. **KMS down:** with a fresh cache, every unwrap is refused ``payload_unavailable{kms}``; a key
+  4. **A1** on both targets, cut while version 1 is live.
+  5. **Rotate** to version 2: every key version rewrapped; every payload still opens; ``--after``
+     further captures wrap under version 2.
+  6. **Destruction deferred while any copy may exist:** version 1 is deferred by both A1 copies;
+     **A2** replaces them, the local copy leaving and the remote one ``provider_held``; version 1 is
+     still deferred, by the remote copy alone (no exit from ``provider_held`` is built: F-I7-02).
+  7. **An aborted rotation:** a rotation stopped after rewriting every row, before its commit, so
+     each unit's aborted form reaches PostgreSQL's files; nothing changes but an abandoned
+     candidate, which the KMS no longer holds; every payload opens.
+  8. **Destroy:** two rotations with no archive between them leave a version cut into no archive;
+     its destruction commits while the KMS removal fails, ``complete_destructions`` removes it, a
+     form wrapped under it no longer unwraps, and every payload opens. **A3**, cut after, restores
+     in a test restore with no scope key missing.
+  9. **KMS down:** with a fresh cache, every unwrap is refused ``payload_unavailable{kms}``; a key
      cached before the outage is dropped by a barrier on its unit and then refused; a release
      barrier still advances its epoch and fences an older right, whose send is then refused; a
-     rotation is refused and changes nothing; a destruction whose KMS removal fails completes once
-     the KMS is back. Reads resume after.
-  8. **Inventory completeness:** for every test unit's key version, the probe searches the live
-     database (every table of every UPMS schema, rendered as text), PostgreSQL's files (heap and
-     write-ahead log), every other file of the instance (object store, staging, key store, recovery
-     log, credential files, the target), every archive copy on the target decrypted with the kit
-     (its database part rendered as text, and its other parts as bytes), and the key cache, for the
-     version's identifier (``key_id``), every wrapped form it has had and each form's ciphertext
-     header (format byte and nonce). Each place found is compared with
-     ``keys.inventory_copies``: every copy found must be listed, and every listed copy must be found.
-  9. Cleanup: the cluster stopped, then the work directory removed.
+     rotation is refused and changes nothing. Reads resume after.
+ 10. A last rotation leaves a retired version that two current archive copies hold.
+ 11. **Inventory completeness:** two units are unwrapped into a key cache whose clock then passes
+     one copy's expiry, so the cache holds an expired copy and a fresh one. For every test unit the
+     probe searches the live database (every table of every UPMS schema, as text), PostgreSQL's
+     files (by class: relation files, write-ahead log, and every other directory), every other file
+     of the instance (object store, staging, key store, recovery log, credential files, the rclone
+     configuration), every archive file on both targets decrypted with the kit (its database parts
+     as text, its other parts as bytes), and the key cache (its entries, read directly), for the
+     unit's ``key_id``, **every form the probe recorded** for it, each form's ciphertext header
+     (format byte and nonce) and its body after the format byte (what a write-ahead-log update
+     record keeps of it). A checkpoint first writes every page PostgreSQL holds in memory to its
+     files. It then compares, copy by copy and in both directions, with ``keys.inventory_copies``
+     (``compare``).
+ 12. Cleanup: the cluster stopped, then the work directory removed.
 
 Output: one JSON document on stdout; progress on stderr; no key material, secret or path of this
 machine. Exit status: 0 pass, 1 fail, 2 error.
@@ -75,6 +92,7 @@ PROBE = "P-8"
 MARKER = "p8-unit"
 HEADER_BYTES = 1 + crypto.NONCE_BYTES          # a wrapped form's format byte and nonce
 SCHEMAS = ("canonical", "upms_meta", "serving", "upms_migration")
+REMOTE = "p8remote"
 
 
 def log(msg: str) -> None:
@@ -102,6 +120,15 @@ def start_instance(work: str, res: dict) -> dict:
     os.makedirs(data, 0o700)
     os.mkdir(os.path.join(inst, "keys"), 0o700)
     kms = crypto.LocalKeyStore(os.path.join(inst, "keys", "scope_keys.json"))
+    wraps: list[tuple[bytes, str, bytes]] = []
+    real_wrap = kms.wrap
+
+    def recording_wrap(ref, key, context):          # step 1: every wrap, as the KMS performs it
+        out = real_wrap(ref, key, context)
+        wraps.append((context, ref, out))
+        return out
+
+    kms.wrap = recording_wrap
     tenant = "p8-" + new_id()[:8]
     log_key = os.urandom(32)
     com = Committer(cl.conninfo("upms", "upms_core"), tenant, kms, derive_request_key(log_key))
@@ -115,29 +142,41 @@ def start_instance(work: str, res: dict) -> dict:
     ops = LoggedOperations(com, rlog, backup.handlers(tenant))
     staging = os.path.join(data, "staging")
     os.mkdir(staging, 0o700)
-    target_dir = os.path.join(inst, "target")
-    os.mkdir(target_dir, 0o700)
-    target = {"target_id": new_id(), "class": "local", "policy": "single", "locator": {"path": target_dir}}
+    local_dir = os.path.join(inst, "target-local")
+    remote_dir = os.path.join(inst, "target-remote")
+    for d in (local_dir, remote_dir):
+        os.mkdir(d, 0o700)
+    rclone_conf = os.path.join(inst, "rclone.conf")      # the stand-in remote: no credential
+    fd = os.open(rclone_conf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.write(fd, f"[{REMOTE}]\ntype = local\n".encode())
+    os.close(fd)
+    targets = [{"target_id": new_id(), "class": "local", "policy": "single", "locator": {"path": local_dir}},
+               {"target_id": new_id(), "class": "remote", "policy": "single",
+                "locator": {"remote": REMOTE, "path": remote_dir, "backend": "local", "can_move": True}}]
     instance = "p8-" + new_id()[:8]
     offer = backup.offer_kit(kms, instance)
-    offer.activate(ops, owner=ids["owner"], typed_code=offer.code, targets=[target])
+    offer.activate(ops, owner=ids["owner"], typed_code=offer.code, targets=targets)
     return {"cluster": cl, "super_dsn": super_dsn, "kms": kms, "tenant": tenant, "log_key": log_key,
             "committer": com, "ids": ids, "store": store, "ops": ops, "data": data, "staging": staging,
-            "instance_dir": inst, "target_dir": target_dir, "kit": offer.kit, "instance": instance,
-            "pg_bin": cl.bin, "scope": ids["scope"]}
+            "instance_dir": inst, "kit": offer.kit, "instance": instance, "pg_bin": cl.bin,
+            "scope": ids["scope"], "rclone_conf": rclone_conf, "wraps": wraps, "observed": {},
+            "targets": {targets[0]["target_id"]: ("local", local_dir), targets[1]["target_id"]: ("remote", remote_dir)},
+            "local_target": targets[0]["target_id"], "remote_target": targets[1]["target_id"]}
 
 
 def writer(env: dict) -> backup.Writer:
     return backup.Writer(ops=env["ops"], store=env["store"], kms=env["kms"], log_key=env["log_key"],
                          instance=env["instance"], data_dir=env["data"], staging_root=env["staging"],
-                         pg_bin=env["pg_bin"], recovery_principal=env["ids"]["services"]["recovery"])
+                         pg_bin=env["pg_bin"], recovery_principal=env["ids"]["services"]["recovery"],
+                         rclone_config=env["rclone_conf"])
 
 
-def archive_once(env: dict) -> str:
+def archive_once(env: dict) -> dict[str, str]:
+    """One writer run to both targets; returns each target's archive name."""
     out = writer(env).run()
-    if [o.state for o in out] != ["current"]:
-        raise RuntimeError("archive not current")
-    return out[0].name
+    if sorted(o.state for o in out) != ["current", "current"]:
+        raise RuntimeError("archive not current on both targets")
+    return {o.target_id: o.name for o in out}
 
 
 def capture(env: dict, n: int, label: str) -> list[str]:
@@ -148,6 +187,7 @@ def capture(env: dict, n: int, label: str) -> list[str]:
         if r.outcome != "committed":
             raise RuntimeError("capture refused")
         revs.append(r.result["revision_id"])
+    observe(env, revs)
     return revs
 
 
@@ -166,6 +206,23 @@ def unit_keys(env: dict, revs: list[str]) -> dict[str, tuple]:
         ref = q(env, "SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (rev,))[0][0]
         out[rev] = (key_id, ver, bytes(wrapped), sref, ref)
     return out
+
+
+def observe(env: dict, revs: list[str]) -> None:
+    """Record each unit's committed wrapped form now (step 1)."""
+    for rev, k in unit_keys(env, revs).items():
+        env["observed"].setdefault(rev, set()).add(k[2])
+
+
+def recorded_forms(env: dict, rev: str) -> dict[str, dict]:
+    """Every form the KMS wrapped for one unit's key version: ``w<n>`` -> its wrapper, bytes and
+    whether it was observed committed."""
+    key_id, ver = q(env, "SELECT key_id, key_version FROM canonical.key_inventory WHERE subject_ref = %s"
+                    " AND key_kind = 'unit_data'", (rev,))[0]
+    context = crypto.wrap_context(env["tenant"], key_id, ver, rev)
+    seen = env["observed"].get(rev, set())
+    return {f"w{i}": {"wrapper": ref, "bytes": out, "committed": out in seen}
+            for i, (ctx, ref, out) in enumerate(env["wraps"]) if ctx == context}
 
 
 def open_all(env: dict, revs: list[str]) -> dict:
@@ -189,7 +246,103 @@ def versions(env: dict) -> list[dict]:
         return keys.versions(c, env["tenant"], env["scope"])
 
 
-# ------------------------------------------------------------------ the KMS down
+def rotate(env: dict, revs: list[str], **kw) -> dict:
+    r = keys.rotate_scope_key(env["committer"], env["scope"], **kw)
+    observe(env, revs)
+    return r
+
+
+def copy_states(env: dict, backup_ids: list[str]) -> list[tuple]:
+    if not backup_ids:
+        return []
+    return [("remote" if r[0] == env["remote_target"] else "local", r[1]) for r in q(
+        env, "SELECT target, state FROM canonical.backup_inventory WHERE backup_id = ANY(%s) ORDER BY target",
+        (backup_ids,))]
+
+
+# ------------------------------------------------------------------ steps 6 to 9
+
+def aborted_rotation(env: dict, revs: list[str]) -> dict:
+    """Step 7: a rotation stopped after rewriting every row, before its commit."""
+    before = (q(env, "SELECT scope_key_ref FROM canonical.scope WHERE scope_id = %s", (env["scope"],)),
+              q(env, "SELECT key_id, wrapped_key, scope_key_ref, copies::text FROM canonical.key_inventory ORDER BY key_id"))
+    known = {v["scope_key_ref"] for v in versions(env)}
+    rows = q(env, "SELECT count(*) FROM canonical.key_inventory k JOIN canonical.scope s"
+             " ON s.scope_key_ref = k.scope_key_ref WHERE s.scope_id = %s AND k.state <> 'destroyed'",
+             (env["scope"],))[0][0]
+    calls = []
+
+    def stop(point):                       # after the last row is rewritten, before the commit
+        calls.append(point)
+        if len(calls) == rows:
+            raise RuntimeError("stopped")
+
+    try:
+        keys.rotate_scope_key(env["committer"], env["scope"], hook=stop)
+        stopped = False
+    except RuntimeError:
+        stopped = True
+    observe(env, revs)
+    added = [v for v in versions(env) if v["scope_key_ref"] not in known]
+    after = (q(env, "SELECT scope_key_ref FROM canonical.scope WHERE scope_id = %s", (env["scope"],)),
+             q(env, "SELECT key_id, wrapped_key, scope_key_ref, copies::text FROM canonical.key_inventory ORDER BY key_id"))
+    cand = added[0]["scope_key_ref"] if len(added) == 1 else None
+    wrapped_under = sum(1 for _, ref, _ in env["wraps"] if ref == cand)
+    return {"stopped_after_every_row_rewritten": stopped and calls == ["rotation.after_update"] * rows,
+            "rows": rows,
+            "forms_wrapped_under_the_candidate": wrapped_under,
+            "candidate": [v["state"] for v in added],
+            "candidate_in_kms": cand is not None and env["kms"].has_scope_key(cand),
+            "keys_and_scope_unchanged": before == after,
+            "opened": open_all(env, revs)}
+
+
+def destroy_unarchived(env: dict, revs: list[str]) -> dict:
+    """Step 8: a version cut into no archive, destroyed while the KMS removal fails, then completed."""
+    com, kms = env["committer"], env["kms"]
+    rotate(env, revs)
+    target = keys.rotate_scope_key(com, env["scope"])["retired"]     # in use between two rotations only
+    observe(env, revs)
+    real = kms.destroy_scope_key
+
+    def failing(ref):
+        raise crypto.KmsUnavailable(ref)
+
+    kms.destroy_scope_key = failing
+    try:
+        out = keys.destroy_scope_key(com, target)
+    finally:
+        kms.destroy_scope_key = real
+    present_after_commit = kms.has_scope_key(target)
+    completed = keys.complete_destructions(com)
+    rev = revs[0]
+    form = next(f["bytes"] for f in recorded_forms(env, rev).values() if f["wrapper"] == target and f["committed"])
+    k = unit_keys(env, [rev])[rev]
+    try:
+        kms.unwrap(target, form, crypto.wrap_context(env["tenant"], k[0], k[1], rev))
+        old_unwraps = True
+    except crypto.ScopeKeyAbsent:
+        old_unwraps = False
+    return {"state": out["state"], "deferred": out.get("deferred"), "kms_removed": out.get("kms_removed"),
+            "present_after_commit": present_after_commit, "completed": completed == [target],
+            "absent_after": not kms.has_scope_key(target), "old_form_unwraps": old_unwraps,
+            "opened": open_all(env, revs)}
+
+
+def test_restore_local(env: dict, work: str, name: str) -> dict:
+    scratch = "scratch_" + new_id()[:8]
+    env["cluster"].create_database(scratch)
+    vdir = os.path.join(work, "validate")
+    try:
+        tr = archive.test_restore(archive.validate(os.path.join(env["targets"][env["local_target"]][1], name),
+                                                   env["kit"], vdir, pg_bin=env["pg_bin"]),
+                                  scratch_conninfo=env["cluster"].conninfo(scratch), pg_bin=env["pg_bin"])
+    finally:
+        shutil.rmtree(vdir, ignore_errors=True)
+        with psycopg.connect(env["cluster"].conninfo("postgres"), autocommit=True) as c:
+            c.execute(f'DROP DATABASE "{scratch}" WITH (FORCE)')     # the probe's own copy, not a store
+    return {"ok": tr["ok"], "scope_keys_missing": tr["scope_keys_missing"]}
+
 
 def kms_down(env: dict, revs: list[str]) -> dict:
     com, kms, scope = env["committer"], env["kms"], env["scope"]
@@ -248,37 +401,19 @@ def kms_down(env: dict, revs: list[str]) -> dict:
     return out
 
 
-def destroy_with_kms_failing(env: dict) -> dict:
-    """A rotation, then a destruction whose KMS removal fails, completed once the KMS is back."""
-    com, kms = env["committer"], env["kms"]
-    r = keys.rotate_scope_key(com, env["scope"])
-    archive_once(env)                                    # replaces the copy cut before this rotation
-    real = kms.destroy_scope_key
+# ------------------------------------------------------------------ the search (step 11)
 
-    def failing(ref):
-        raise crypto.KmsUnavailable(ref)
-
-    kms.destroy_scope_key = failing
-    try:
-        out = keys.destroy_scope_key(com, r["retired"])
-    finally:
-        kms.destroy_scope_key = real
-    present_after_commit = kms.has_scope_key(r["retired"])
-    completed = keys.complete_destructions(com)
-    return {"state": out["state"], "kms_removed": out.get("kms_removed"),
-            "present_after_commit": present_after_commit, "completed": completed == [r["retired"]],
-            "absent_after": not kms.has_scope_key(r["retired"]), "rotation": r}
-
-
-# ------------------------------------------------------------------ the search (step 8)
-
-def needles(forms: dict[str, bytes], key_id: str) -> dict[str, list]:
-    """What identifies one key version's copies: its identifier, each wrapped form and each form's
+def needles(forms: dict[str, dict], key_id: str) -> dict[str, list]:
+    """What identifies one key version's copies: its identifier, each recorded form and each form's
     ciphertext header, as raw bytes and as the hex text PostgreSQL renders bytea in."""
     out = {"key_id": [key_id.encode()]}
-    for ident, w in forms.items():
-        out[f"form:{ident}"] = [w, w.hex().encode()]
-        out[f"header:{ident}"] = [w[:HEADER_BYTES], w[:HEADER_BYTES].hex().encode()]
+    for fid, f in forms.items():
+        w = f["bytes"]
+        out[f"form:{fid}"] = [w, w.hex().encode()]
+        out[f"header:{fid}"] = [w[:HEADER_BYTES], w[:HEADER_BYTES].hex().encode()]
+        # The form after its format byte: a write-ahead-log update record omits the bytes the new
+        # row shares with the old one on its page, which can end with the format byte.
+        out[f"body:{fid}"] = [w[1:], w[1:].hex().encode()]
     return out
 
 
@@ -310,131 +445,217 @@ def files_under(root: str, skip: tuple[str, ...] = ()) -> dict[str, bytes]:
     return out
 
 
-def archive_places(env: dict, work: str) -> dict[str, dict[str, bytes]]:
-    """Each archive copy on the target, decrypted with the kit: its database part as text and every
-    other part as bytes."""
+def pg_class(rel: str) -> str:
+    """A PostgreSQL file's class: ``heap`` (relation files under ``base``), ``wal`` (``pg_wal``),
+    otherwise its top directory (or ``top`` for a file at the root)."""
+    top = rel.split(os.sep)[0]
+    if top == "base":
+        return "heap"
+    if top == "pg_wal":
+        return "wal"
+    return top if os.sep in rel else "top"
+
+
+def archive_places(env: dict, work: str) -> dict[tuple[str, str], dict[str, bytes]]:
+    """Each archive file on each target, decrypted with the kit: its database parts as text and
+    every other part as bytes; keyed by (target, name)."""
     out = {}
-    for name in sorted(os.listdir(env["target_dir"])):
-        vdir = os.path.join(work, "search", name)
-        os.makedirs(os.path.dirname(vdir), exist_ok=True)
-        v = archive.validate(os.path.join(env["target_dir"], name), env["kit"], vdir, pg_bin=env["pg_bin"])
-        blobs = {}
-        for part in ("db/canonical.dump", "db/tenant.dump"):
-            p = subprocess.run([os.path.join(env["pg_bin"], "pg_restore"), "-f", "-", "--data-only", v.part(part)],
-                               capture_output=True)
-            if p.returncode != 0:
-                raise RuntimeError("archive part unreadable")
-            blobs[part + " (text)"] = p.stdout
-        keys_part = v.keys()                              # decrypted in memory only
-        blobs["keys (decrypted)"] = json.dumps(keys_part, sort_keys=True).encode()
-        del keys_part
-        for rel, data in files_under(v.root).items():
-            if not rel.startswith("db/"):
-                blobs[rel] = data
-        out[name] = blobs
-        shutil.rmtree(vdir, ignore_errors=True)
+    for tid, (_, tdir) in env["targets"].items():
+        for name in sorted(os.listdir(tdir)):
+            vdir = os.path.join(work, "search", tid, name)
+            os.makedirs(os.path.dirname(vdir), exist_ok=True)
+            v = archive.validate(os.path.join(tdir, name), env["kit"], vdir, pg_bin=env["pg_bin"])
+            blobs = {}
+            for part in ("db/canonical.dump", "db/tenant.dump"):
+                p = subprocess.run([os.path.join(env["pg_bin"], "pg_restore"), "-f", "-", "--data-only", v.part(part)],
+                                   capture_output=True)
+                if p.returncode != 0:
+                    raise RuntimeError("archive part unreadable")
+                blobs[part + " (text)"] = p.stdout
+            keys_part = v.keys()                              # decrypted in memory only
+            blobs["keys (decrypted)"] = json.dumps(keys_part, sort_keys=True).encode()
+            del keys_part
+            for rel, data in files_under(v.root).items():
+                if not rel.startswith("db/"):
+                    blobs[rel] = data
+            out[(tid, name)] = blobs
+            shutil.rmtree(vdir, ignore_errors=True)
     return out
 
 
-def search(env: dict, work: str, revs: list[str], forms_by_unit: dict[str, dict[str, bytes]]) -> dict:
-    """Step 8: every place each test unit's key version appears, against the inventory's listing."""
+def warm_cache(env: dict, revs: list[str]) -> crypto.KeyCache:
+    """A cache holding an expired copy (the first unit) and a fresh one (the last)."""
+    now = [1_000_000.0]
+    cache = crypto.KeyCache(clock=lambda: now[0])
     com = env["committer"]
-    cache = com.key_cache
-    # Warm the cache with one unit, so the cache is a place to find.
-    warm = revs[-1]
-    k = unit_keys(env, [warm])[warm]
-    com.unwrap(k[0], k[1], warm, k[2], k[3])
+    com.key_cache = cache
+    for rev in (revs[0], revs[-1]):
+        k = unit_keys(env, [rev])[rev]
+        com.unwrap(k[0], k[1], rev, k[2], k[3])
+        now[0] += crypto.KEY_CACHE_SECONDS + 1
+    now[0] -= crypto.KEY_CACHE_SECONDS + 1                # the last copy fresh again
+    return cache
+
+
+def search(env: dict, work: str, revs: list[str]) -> dict:
+    """Step 11: every place each test unit's key version appears, against the inventory."""
+    cache = warm_cache(env, revs)
+    with psycopg.connect(env["super_dsn"], autocommit=True) as c:
+        c.execute("CHECKPOINT")           # every page PostgreSQL buffers in memory reaches its files
     db = database_text(env)
     pg_files = files_under(env["cluster"].data)
-    other = files_under(env["instance_dir"], skip=(env["target_dir"],))
+    pg_by_class: dict[str, list[bytes]] = {}
+    for rel, blob in pg_files.items():
+        pg_by_class.setdefault(pg_class(rel), []).append(blob)
+    other = files_under(env["instance_dir"], skip=tuple(d for _, d in env["targets"].values()))
     archives = archive_places(env, work)
-    per_unit, unlisted, missing = [], 0, 0
+    entries = dict(cache._entries)        # the cache read directly, not through held() (F-I7P-03)
+    per_unit, unlisted, missing, inaccessible = [], 0, 0, 0
+    totals = {"aborted_forms_found": 0, "expired_cache_copies_found": 0}
     with psycopg.connect(env["super_dsn"], autocommit=True) as c:
         for rev in revs:
             key_id, ver, wrapped, sref, _ = unit_keys(env, [rev])[rev]
-            listed = keys.inventory_copies(c, env["tenant"], key_id, ver, cache)
-            forms = forms_by_unit[rev]
+            listed = keys.inventory_copies(c, env["tenant"], key_id, ver, cache, env["kms"])
+            forms = recorded_forms(env, rev)
+            current = [fid for fid, f in forms.items() if f["bytes"] == wrapped]
             ns = needles(forms, key_id)
             found: list[dict] = []
             for table, blob in db.items():
                 h = hits(blob, ns)
                 if h:
                     found.append({"place": "database", "where": table, "hits": sorted(h)})
-            pg_h = set()
-            for _, blob in pg_files.items():
-                pg_h |= hits(blob, ns)
-            if pg_h:
-                found.append({"place": "database_files", "where": "PostgreSQL data directory", "hits": sorted(pg_h)})
+            for cls, blobs in sorted(pg_by_class.items()):
+                h = set().union(*(hits(b, ns) for b in blobs))
+                if h:
+                    found.append({"place": "database_files", "where": cls, "hits": sorted(h)})
             for rel, blob in other.items():
                 h = hits(blob, ns)
                 if h:
                     found.append({"place": "instance_file", "where": rel.split(os.sep)[0], "hits": sorted(h)})
-            for name, blobs in archives.items():
-                h = set()
-                for _, blob in blobs.items():
-                    h |= hits(blob, ns)
+            for (tid, name), blobs in archives.items():
+                h = set().union(*(hits(b, ns) for b in blobs.values()))
                 if h:
-                    found.append({"place": "archive", "where": name, "hits": sorted(h)})
-            if cache.held(key_id, ver) is not None:
-                found.append({"place": "cache", "where": "upmsd", "hits": ["unwrapped"]})
-            verdict = compare(found, listed, forms, sref)
+                    found.append({"place": "archive", "target_id": tid, "where": name, "hits": sorted(h)})
+            hit = entries.get((key_id, ver))
+            if hit is not None:
+                expired = cache.clock() >= crypto.KeyCache.expires_at(hit[1].unwrapped_at)
+                found.append({"place": "cache", "where": "upmsd", "hits": ["unwrapped"], "expired": expired})
+                totals["expired_cache_copies_found"] += expired
+            verdict = compare(found, listed, forms, current[0] if len(current) == 1 else None)
+            aborted = {fid for fid, f in forms.items() if not f["committed"]}
+            totals["aborted_forms_found"] += any(
+                h.split(":", 1)[-1] in aborted for f in found for h in f["hits"])
             unlisted += len(verdict["unlisted"])
             missing += len(verdict["missing"])
-            per_unit.append({"unit": rev, "listed": len(listed), "found": len(found), **verdict})
+            inaccessible += len(verdict["inaccessible"])
+            per_unit.append({"unit": rev, "forms_recorded": len(forms), "listed": len(listed),
+                             "found": len(found), **verdict})
     return {"units": len(revs), "unlisted_copies": unlisted, "missing_from_search": missing,
-            "places_searched": {"database_tables": len(db), "postgresql_files": len(pg_files),
-                                "instance_files": len(other), "archives": len(archives)},
+            "listed_but_inaccessible": inaccessible, **totals,
+            "places_searched": {"database_tables": len(db),
+                                "postgresql_files": {k: len(v) for k, v in sorted(pg_by_class.items())},
+                                "instance_files": len(other), "archive_files": len(archives),
+                                "cache_entries": len(entries)},
             "failures": [u for u in per_unit if u["unlisted"] or u["missing"]][:20],
             "sample": per_unit[:3]}
 
 
-def compare(found: list[dict], listed: list[dict], forms: dict[str, bytes], current_ref: str) -> dict:
-    """Every place found is a listed copy; every listed copy is found.
+def compare(found: list[dict], listed: list[dict], forms: dict[str, dict], current: str | None) -> dict:
+    """Copy by copy, both ways (step 11). ``forms`` is the probe's own record of every form wrapped
+    for the unit (``committed``: observed in the inventory row); ``current`` the one the row holds.
 
-    - ``database`` ``canonical.key_inventory``: the current wrapped form (listed ``wrapped``,
-      ``current``); the identifier and forms must appear in no other table.
-    - ``database_files``: PostgreSQL's own files hold the rows' current and superseded versions
-      (dead tuples, the write-ahead log); each form found there must be a listed wrapped form.
-    - ``archive``: a listed archive copy of that name whose wrapper's form was found in it.
-    - ``cache``: the listed cache copy.
-    Anything else (another table, an instance file, an unlisted archive) is an unlisted copy.
+    The listing against the record:
+    - each committed form is listed exactly once as a ``wrapped`` copy under its wrapper, and every
+      listed ``wrapped`` copy is a recorded committed form; the ``current`` one is the row's;
+    - a form never committed (an aborted rotation's) may lie only in PostgreSQL's files, and only
+      under a listed ``candidate``.
+    Each place found (a form counts by its bytes, its header or its body after the format byte):
+    - ``database`` ``canonical.key_inventory``: the current form and nothing else; any other table
+      holds nothing;
+    - ``database_files``: only relation files (``heap``) and the write-ahead log (``wal``), and only
+      listed forms (committed, or aborted under a listed candidate);
+    - ``archive``: a listed archive copy on that target holding exactly the form of the wrapper its
+      listing names;
+    - ``cache``: the listed cache copy;
+    - anything else (an instance file, an unlisted archive) is unlisted.
+    Every listed copy is found: the current form; every form whose wrapper can still unwrap it
+    (``recoverable`` not ``False``), in at least one place; every listed archive copy, unless it is
+    ``provider_held`` (it may exist at the provider, which the search cannot reach: reported
+    ``inaccessible``); the cache copy; an archive in staging, which a search with no writer
+    running never expects.
     """
-    listed_forms = {x["identity"] for x in listed if x["kind"] == "wrapped"}
-    listed_archives = {x["name"]: x["wrapper"] for x in listed if x["kind"] == "archive"}
-    listed_cache = any(x["kind"] == "cache" for x in listed)
-    current = [x for x in listed if x["kind"] == "wrapped" and x["current"]]
-    unlisted, seen_archives, seen_current, seen_cache = [], set(), False, False
+    unlisted, missing, inaccessible = [], [], []
+    committed = {fid: f for fid, f in forms.items() if f["committed"]}
+    aborted = {fid: f for fid, f in forms.items() if not f["committed"]}
+    by_wrapper: dict[str, list[str]] = {}
+    for fid, f in committed.items():
+        by_wrapper.setdefault(f["wrapper"], []).append(fid)
+    wrapped = [x for x in listed if x["kind"] == "wrapped"]
+    listed_wrappers = [x["identity"] for x in wrapped]
+    for w, fids in sorted(by_wrapper.items()):
+        if listed_wrappers.count(w) != 1 or len(fids) != 1:
+            unlisted.append({"listing": "committed form not listed once", "wrapper": w})
+    for x in wrapped:
+        if x["identity"] not in by_wrapper:
+            missing.append({"listing": "listed form the KMS never wrapped", "wrapper": x["identity"]})
+    cur = [x for x in wrapped if x["current"]]
+    if current is None or len(cur) != 1 or cur[0]["identity"] != forms[current]["wrapper"]:
+        missing.append({"listing": "current form"})
+    candidates = {x["identity"]: x for x in listed if x["kind"] == "candidate"}
+    allowed_files = set(committed) | {fid for fid, f in aborted.items() if f["wrapper"] in candidates}
+    archives = {(x["target_id"], x["name"]): x for x in listed if x["kind"] == "archive"}
+    seen: set[str] = set()
+    seen_archives: set[tuple] = set()
+    seen_current = seen_cache = False
     for f in found:
-        forms_hit = {h.split(":", 1)[1] for h in f["hits"] if h.startswith("form:")}
+        fids = {h.split(":", 1)[1] for h in f["hits"] if h.split(":", 1)[0] in ("form", "header", "body")}
         if f["place"] == "database":
-            if f["where"] == "canonical.key_inventory" and forms_hit <= {current_ref}:
-                seen_current = current_ref in forms_hit
+            if f["where"] == "canonical.key_inventory" and current is not None and fids == {current}:
+                seen_current = True
+                seen |= fids
             else:
                 unlisted.append(f)
         elif f["place"] == "database_files":
-            if not forms_hit <= listed_forms:
+            if f["where"] in ("heap", "wal") and fids <= allowed_files:
+                seen |= fids
+            else:
                 unlisted.append(f)
         elif f["place"] == "archive":
-            wrapper = listed_archives.get(f["where"])
-            if wrapper is None or wrapper not in forms_hit:
-                unlisted.append(f)
+            x = archives.get((f.get("target_id"), f["where"]))
+            want = set(by_wrapper.get(x["wrapper"], [])) if x is not None else set()
+            if x is not None and want and fids == want:
+                seen_archives.add((f["target_id"], f["where"]))
+                seen |= fids
             else:
-                seen_archives.add(f["where"])
+                unlisted.append(f)
         elif f["place"] == "cache":
-            seen_cache = listed_cache
-            if not listed_cache:
+            if any(x["kind"] == "cache" for x in listed):
+                seen_cache = True
+            else:
                 unlisted.append(f)
         else:
             unlisted.append(f)
-    missing = []
-    if not (current and seen_current):
-        missing.append("current wrapped form")
-    missing += [f"archive {n}" for n in sorted(set(listed_archives) - seen_archives)]
-    if listed_cache and not seen_cache:
-        missing.append("cache")
-    if set(forms) - listed_forms:
-        missing.append("a wrapped form the probe recorded is not listed")
-    return {"unlisted": unlisted, "missing": missing}
+    if not seen_current:
+        missing.append({"copy": "current form in canonical.key_inventory"})
+    for x in wrapped:
+        fids = set(by_wrapper.get(x["identity"], []))
+        if x["recoverable"] is not False and fids and not fids & seen:
+            missing.append({"copy": "recoverable form", "wrapper": x["identity"]})
+    for key, x in sorted(archives.items()):
+        if key in seen_archives:
+            continue
+        if x["state"] == "provider_held":
+            inaccessible.append({"copy": "archive", "target_id": key[0], "name": key[1], "state": x["state"]})
+        else:
+            missing.append({"copy": "archive", "target_id": key[0], "name": key[1], "state": x["state"]})
+    for ref, x in sorted(candidates.items()):
+        fids = {fid for fid, f in aborted.items() if f["wrapper"] == ref}
+        if x["recoverable"] is not False and fids and not fids & seen:
+            missing.append({"copy": "candidate form", "wrapper": ref})
+    if any(x["kind"] == "cache" for x in listed) and not seen_cache:
+        missing.append({"copy": "cache"})
+    missing += [{"copy": "staging", "archive_id": x["archive_id"]} for x in listed if x["kind"] == "staging"]
+    return {"unlisted": unlisted, "missing": missing, "inaccessible": inaccessible}
 
 
 # ------------------------------------------------------------------ the run
@@ -459,12 +680,10 @@ def body(args, result: dict, work: str, res: dict) -> int:
     log("starting the throwaway instance")
     env = start_instance(work, res)
     scope = env["scope"]
-    forms: dict[str, dict[str, bytes]] = {}
+    loc, rem = env["local_target"], env["remote_target"]
 
     log(f"capturing {args.events} test units")
     revs = capture(env, args.events, "before")
-    for rev, k in unit_keys(env, revs).items():
-        forms[rev] = {k[3]: k[2]}
     first = q(env, "SELECT scope_key_ref FROM canonical.scope WHERE scope_id = %s", (scope,))[0][0]
 
     log("wrap and unwrap")
@@ -476,73 +695,75 @@ def body(args, result: dict, work: str, res: dict) -> int:
     a1 = archive_once(env)
 
     log("rotating the scope key")
-    r = keys.rotate_scope_key(env["committer"], scope)
+    r = rotate(env, revs)
     after = capture(env, args.after, "after")
-    ks = unit_keys(env, revs + after)
-    for rev in revs + after:
-        forms.setdefault(rev, {})[ks[rev][3]] = ks[rev][2]
-    o = open_all(env, revs + after)
+    units = revs + after
+    ks = unit_keys(env, units)
+    o = open_all(env, units)
     vs = {v["scope_key_ref"]: v for v in versions(env)}
     result["rotation"] = {"rewrapped": r["rewrapped"], "version": r["version"], "opened": o,
                           "old": vs[first]["state"], "new": vs[r["live"]]["state"]}
-    checks["rotate"] = (r["retired"] == first and all(ks[x][3] == r["live"] for x in revs + after)
-                        and all(ks[x][2] != forms[x][first] for x in revs)
-                        and o["opened"] == len(revs + after) and vs[first]["state"] == "retired"
+    checks["rotate"] = (r["retired"] == first and all(ks[x][3] == r["live"] for x in units)
+                        and all(len(env["observed"][x]) == 2 for x in revs)
+                        and o["opened"] == len(units) and vs[first]["state"] == "retired"
                         and vs[r["live"]]["state"] == "live")
 
-    log("destroying the retired version")
+    log("destruction while archive copies may exist")
     d1 = keys.destroy_scope_key(env["committer"], first)
-    a2 = archive_once(env)                                # replaces A1 on the single-copy target
+    a2 = archive_once(env)                  # replaces A1: the local copy leaves, the remote one is held
     d2 = keys.destroy_scope_key(env["committer"], first)
-    old_form = forms[revs[0]][first]
-    k0 = ks[revs[0]]
-    try:
-        env["kms"].unwrap(first, old_form, crypto.wrap_context(env["tenant"], k0[0], k0[1], revs[0]))
-        old_unwraps = True
-    except crypto.ScopeKeyAbsent:
-        old_unwraps = False
-    o = open_all(env, revs + after)
-    scratch = "scratch_" + new_id()[:8]
-    env["cluster"].create_database(scratch)
-    vdir = os.path.join(work, "validate-a2")
-    tr = archive.test_restore(archive.validate(os.path.join(env["target_dir"], a2), env["kit"], vdir,
-                                               pg_bin=env["pg_bin"]),
-                              scratch_conninfo=env["cluster"].conninfo(scratch), pg_bin=env["pg_bin"])
-    shutil.rmtree(vdir, ignore_errors=True)
-    with psycopg.connect(env["cluster"].conninfo("postgres"), autocommit=True) as c:
-        c.execute(f'DROP DATABASE "{scratch}" WITH (FORCE)')     # the probe's own copy, not a store
-    result["destruction"] = {"first_attempt": {"state": d1["state"], "deferred": d1.get("deferred")},
-                             "after_a1_replaced": {"state": d2["state"], "kms_removed": d2.get("kms_removed")},
-                             "old_form_unwraps": old_unwraps, "opened": o,
-                             "a2_scope_keys_missing": tr["scope_keys_missing"]}
-    checks["destroy"] = (d1.get("deferred") == ["archive_copies"] and d2["state"] == "destroyed"
-                         and d2.get("kms_removed") is True and not env["kms"].has_scope_key(first)
-                         and not old_unwraps and o["opened"] == len(revs + after)
-                         and tr["scope_keys_missing"] == [])
+    result["destruction_deferred"] = {
+        "with_both_a1_copies": {"deferred": d1.get("deferred"), "holders": copy_states(env, d1.get("archive_copies", []))},
+        "after_a2": {"deferred": d2.get("deferred"), "holders": copy_states(env, d2.get("archive_copies", []))}}
+    checks["destruction_deferred_while_a_copy_may_exist"] = (
+        d1.get("deferred") == ["archive_copies"]
+        and sorted(t for t, _ in copy_states(env, d1["archive_copies"])) == ["local", "remote"]
+        and d2.get("deferred") == ["archive_copies"]
+        and copy_states(env, d2["archive_copies"]) == [("remote", "provider_held")]
+        and env["kms"].has_scope_key(first))
+
+    log("an aborted rotation")
+    ab = aborted_rotation(env, units)
+    result["aborted_rotation"] = ab
+    checks["aborted_rotation_leaves_no_usable_candidate"] = (
+        ab["stopped_after_every_row_rewritten"] and ab["forms_wrapped_under_the_candidate"] == ab["rows"] >= len(units)
+        and ab["candidate"] == ["abandoned"] and not ab["candidate_in_kms"] and ab["keys_and_scope_unchanged"]
+        and ab["opened"]["opened"] == len(units))
+
+    log("destroying a version cut into no archive")
+    f = destroy_unarchived(env, units)
+    result["destruction"] = f
+    a3 = archive_once(env)
+    tr = test_restore_local(env, work, a3[loc])
+    result["a3_test_restore"] = tr
+    checks["destroy"] = (f["state"] == "destroyed" and f["deferred"] is None and f["kms_removed"] is False
+                         and f["present_after_commit"] and f["completed"] and f["absent_after"]
+                         and not f["old_form_unwraps"] and f["opened"]["opened"] == len(units))
+    checks["archive_after_rotations_restores_every_key"] = tr["ok"] and tr["scope_keys_missing"] == []
 
     log("the KMS down")
-    down = kms_down(env, revs + after)
+    down = kms_down(env, units)
     result["kms_down"] = down
     checks["unwrap_denied_when_down"] = down["unwraps"]["denied_payload_unavailable_kms"] == down["unwraps"]["attempted"]
     checks["barriers_enforced_when_down"] = (down["cached_served_before_barrier"] and down["cached_refused_after_barrier"]
                                              and down["barrier"]["epoch_advanced"] and down["barrier"]["older_right_fenced"]
                                              and down["barrier"]["send_refused"] == "release_revoked")
     checks["rotation_refused_when_down"] = down["rotation_refused"] and down["rotation_changed_nothing"]
-    checks["reads_resume"] = down["reads_resume"]["opened"] == len(revs + after)
-    f = destroy_with_kms_failing(env)
-    ks = unit_keys(env, revs + after)
-    for rev in revs + after:
-        forms[rev][ks[rev][3]] = ks[rev][2]
-    result["destruction_kms_failing"] = {k: v for k, v in f.items() if k != "rotation"}
-    checks["destruction_completes"] = (f["state"] == "destroyed" and f["kms_removed"] is False
-                                       and f["present_after_commit"] and f["completed"] and f["absent_after"])
+    checks["reads_resume"] = down["reads_resume"]["opened"] == len(units)
+
+    log("a last rotation")
+    rotate(env, units)
 
     log("searching every store, backup and cache")
-    s = search(env, work, revs + after, forms)
+    s = search(env, work, units)
     result["inventory"] = s
     checks["every_copy_found_is_listed"] = s["unlisted_copies"] == 0
     checks["none_missing_from_the_search"] = s["missing_from_search"] == 0
-    result["archives"] = {"written": 3, "on_target_at_search": len(os.listdir(env["target_dir"]))}
+    checks["search_reached_each_kind_of_copy"] = (s["expired_cache_copies_found"] == 1
+                                                  and s["places_searched"]["archive_files"] == 2
+                                                  and s["places_searched"]["cache_entries"] == 2)
+    result["archives"] = {"runs": 3, "names": {"a1": len(a1), "a2": len(a2), "a3": len(a3)},
+                          "files_at_search": {env["targets"][t][0]: len(os.listdir(d)) for t, (_, d) in env["targets"].items()}}
     result["versions"] = [{k: v for k, v in x.items() if k != "scope_key_ref"} for x in versions(env)]
     result["checks"] = checks
     result.setdefault("reasons", []).extend(k for k, v in checks.items() if not v)

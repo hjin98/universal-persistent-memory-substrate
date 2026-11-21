@@ -736,14 +736,14 @@ MUTANTS += [
     ("c7_not_rewrapped", "I-62 rewrap", "upms/keys.py",
      [('            conn.execute("UPDATE canonical.key_inventory SET wrapped_key = %s, scope_key_ref = %s, copies = %s"\n'
        '                         " WHERE key_id = %s AND key_version = %s AND tenant_id = %s",\n'
-       '                         (rewrapped, new_ref, Jsonb(history), key_id, version, tenant))\n', "")],
+       '                         (form, candidate, Jsonb(history), key_id, kv, tenant))\n', "")],
      ["test_rotation_rewraps_every_key_version_and_every_payload_still_opens"]),
     ("c7_capture_not_rewrapped", "I-62 capture", "upms/capture.py",
      [("        if current != scope_key_ref:\n", "        if False:\n")],
      ["test_a_capture_wrapped_before_a_rotation_commits_under_the_new_version"]),
     ("c7_scope_not_moved", "I-62 scope", "upms/keys.py",
      [('        conn.execute("UPDATE canonical.scope SET scope_key_ref = %s WHERE scope_id = %s AND tenant_id = %s",\n'
-       '                     (new_ref, scope_id, tenant))\n', "")],
+       '                     (candidate, scope_id, tenant))\n', "")],
      ["test_rotation_rewraps_every_key_version_and_every_payload_still_opens"]),
     ("c7_live_destroyed", "I-63 live", "upms/keys.py",
      [('        if state == "live":\n            reasons.append("live")\n', ""),
@@ -782,6 +782,32 @@ MUTANTS += [
      [('            history = []\n            for entry in copies:', '            history = []\n            for entry in []:')],
      ["test_rotation_rewraps_every_key_version_and_every_payload_still_opens",
       "test_copies_list_every_wrapped_form_the_cache_and_each_archive"]),
+    # Repairs of Astra's first review of increment 7 (F-I7P-01 to F-I7P-03).
+    ("c7_candidate_kept", "I-67 abandonment; F-I7P-01", "upms/keys.py",
+     [("    return _remove(committer.kms, ref)\n", "    return False\n")],
+     ["test_an_aborted_rotation_leaves_no_usable_candidate_and_lists_it"]),
+    ("c7_pending_not_completed", "I-67 completion; F-I7P-01", "upms/keys.py",
+     [("    for ref in pending:\n", "    for ref in []:\n")],
+     ["test_a_candidate_left_pending_is_listed_refused_and_completed"]),
+    ("c7_candidates_not_listed", "I-67 inventory; F-I7P-01", "upms/keys.py",
+     [('        if sid != scope or vstate not in ("pending", "abandoned"):\n', "        if True:\n")],
+     ["test_an_aborted_rotation_leaves_no_usable_candidate_and_lists_it",
+      "test_a_candidate_left_pending_is_listed_refused_and_completed"]),
+    ("c7_staging_ignored", "I-68 destruction; F-I7P-02", "upms/keys.py",
+     [('        if staged:\n            reasons.append("archive_staging")\n', "")],
+     ["test_an_archive_between_its_build_and_its_publication_holds_the_version",
+      "test_staging_a_crashed_writer_left_holds_until_the_next_run_clears_it"]),
+    ("c7_staging_not_recorded", "I-68 writer; F-I7P-02", "upms/backup.py",
+     [('        self._staging("INSERT INTO upms_meta.archive_staging (archive_id, tenant_id) VALUES (%s, %s)",\n'
+       '                      (archive_id, self.tenant_id))\n', "")],
+     ["test_an_archive_between_its_build_and_its_publication_holds_the_version"]),
+    ("c7_staging_not_cleared", "I-68 crashed writer; F-I7P-02", "upms/backup.py",
+     [('        self._staging("DELETE FROM upms_meta.archive_staging WHERE tenant_id = %s", (self.tenant_id,))\n', "")],
+     ["test_staging_a_crashed_writer_left_holds_until_the_next_run_clears_it"]),
+    ("c7_cache_expired_hidden", "I-65 cache; F-I7P-03", "upms/crypto.py",
+     [("            return hit[1].unwrapped_at if hit else None\n",
+       "            return hit[1].unwrapped_at if hit and self.clock() - hit[1].unwrapped_at < KEY_CACHE_SECONDS else None\n")],
+     ["test_an_expired_cached_copy_is_listed_until_removed"]),
 ]
 
 def main(out: str) -> int:

@@ -53,27 +53,31 @@ class Probe(unittest.TestCase):
         r, code = self.go()
         self.assertEqual((code, r["outcome"], r["reasons"]), (0, "pass", []))
         self.assertTrue(all(r["checks"].values()))
-        self.assertEqual(len(r["checks"]), 10)
+        self.assertEqual(len(r["checks"]), 13)
         s = r["inventory"]
         self.assertEqual(s["units"], 11)
-        self.assertGreater(s["places_searched"]["postgresql_files"], 0)
-        self.assertEqual(s["places_searched"]["archives"], 1)
-        # Not vacuous: every unit has its current form, its PostgreSQL files and the archive found.
+        self.assertEqual(s["places_searched"]["archive_files"], 2)          # A3 on each target
+        self.assertGreater(s["places_searched"]["postgresql_files"]["wal"], 0)
+        # Not vacuous: every unit's aborted form is found, under its listed candidate; an expired
+        # cached copy is found and listed; provider-held copies are reported, not silently passed.
+        self.assertEqual(s["aborted_forms_found"], 11)
+        self.assertEqual(s["expired_cache_copies_found"], 1)
+        self.assertGreater(s["listed_but_inaccessible"], 0)
         for u in s["sample"]:
-            self.assertGreaterEqual(u["found"], 3)
-        self.assertEqual(r["destruction"]["first_attempt"]["deferred"], ["archive_copies"])
+            self.assertGreaterEqual(u["found"], 4)
+        self.assertEqual(r["destruction_deferred"]["after_a2"]["holders"], [["remote", "provider_held"]])
         self.assertEqual(r["cleanup"], {"cluster_stopped": True, "committer_closed": True, "work": "removed"})
         self.assertFalse(os.path.lexists(self.work))
 
     def test_a_copy_outside_the_inventory_fails_the_probe(self):
         real = p8.search
 
-        def planted(env, work, revs, forms):
+        def planted(env, work, revs):
             # A wrapped form left in a stray file of the instance: a copy the inventory does not list.
             current = p8.unit_keys(env, [revs[0]])[revs[0]][2]
             with open(os.path.join(env["instance_dir"], "stray.bin"), "wb") as f:
                 f.write(current)
-            return real(env, work, revs, forms)
+            return real(env, work, revs)
 
         with patched(p8, "search", planted):
             r, code = self.go()
@@ -92,6 +96,42 @@ class Probe(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("every_copy_found_is_listed", r["reasons"])
 
+    def test_an_unlisted_candidate_fails_the_probe(self):
+        real = p8.keys.inventory_copies
+
+        def without_candidates(*a, **kw):
+            return [x for x in real(*a, **kw) if x["kind"] != "candidate"]
+
+        with patched(p8.keys, "inventory_copies", without_candidates):
+            r, code = self.go()
+        self.assertEqual(code, 1)
+        self.assertIn("every_copy_found_is_listed", r["reasons"])
+
+    def test_an_expired_cache_copy_left_out_of_the_inventory_fails_the_probe(self):
+        def unexpired_only(cache, key_id, version):        # increment 7's first held(), F-I7P-03
+            hit = cache._entries.get((key_id, version))
+            if hit and cache.clock() - hit[1].unwrapped_at < p8.crypto.KEY_CACHE_SECONDS:
+                return hit[1].unwrapped_at
+            return None
+
+        with patched(p8.crypto.KeyCache, "held", unexpired_only):
+            r, code = self.go()
+        self.assertEqual(code, 1)
+        self.assertIn("every_copy_found_is_listed", r["reasons"])
+
+    def test_a_remote_holder_ignored_fails_the_probe(self):
+        real = p8.keys._archive_copies_holding
+
+        def local_only(conn, tenant, created, retired):
+            ids = real(conn, tenant, created, retired)
+            return [b for b in ids if conn.execute("SELECT state FROM canonical.backup_inventory WHERE backup_id = %s",
+                                                   (b,)).fetchone()[0] != "provider_held"]
+
+        with patched(p8.keys, "_archive_copies_holding", local_only):
+            r, code = self.go()
+        self.assertEqual(code, 1)
+        self.assertIn("destruction_deferred_while_a_copy_may_exist", r["reasons"])
+
     def test_a_listed_copy_not_found_fails_the_probe(self):
         real = p8.archive_places
 
@@ -104,32 +144,89 @@ class Probe(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("none_missing_from_the_search", r["reasons"])
 
-    def test_compare_classifies_each_place(self):
-        listed = [{"kind": "wrapped", "identity": "a", "since": 1, "until": 5, "current": False},
-                  {"kind": "wrapped", "identity": "b", "since": 5, "until": None, "current": True},
-                  {"kind": "archive", "name": "x", "wrapper": "a"},
-                  {"kind": "cache", "identity": "upmsd"}]
-        forms = {"a": b"A", "b": b"B"}
-        ok = [{"place": "database", "where": "canonical.key_inventory", "hits": ["form:b", "key_id"]},
-              {"place": "database_files", "where": "pg", "hits": ["form:a", "form:b"]},
-              {"place": "archive", "where": "x", "hits": ["form:a"]},
-              {"place": "cache", "where": "upmsd", "hits": ["unwrapped"]}]
-        self.assertEqual(p8.compare(ok, listed, forms, "b"), {"unlisted": [], "missing": []})
-        # The old form in the live table, a stray table, an archive under the wrong wrapper, an
-        # unlisted archive and an instance file are each unlisted.
-        for bad in ({"place": "database", "where": "canonical.key_inventory", "hits": ["form:a"]},
-                    {"place": "database", "where": "canonical.result_record", "hits": ["key_id"]},
-                    {"place": "archive", "where": "x", "hits": ["form:b"]},
-                    {"place": "archive", "where": "y", "hits": ["form:a"]},
-                    {"place": "instance_file", "where": "objects", "hits": ["header:a"]}):
-            self.assertTrue(p8.compare(ok + [bad], listed, forms, "b")["unlisted"], bad)
-        # A listed archive, the cache or the current form not found is missing.
-        for drop in range(len(ok)):
-            if ok[drop]["place"] == "database_files":
-                continue
-            self.assertTrue(p8.compare(ok[:drop] + ok[drop + 1:], listed, forms, "b")["missing"], drop)
-        # A form the probe recorded but the inventory does not list is missing.
-        self.assertTrue(p8.compare(ok, listed, {**forms, "c": b"C"}, "b")["missing"])
+
+class Compare(unittest.TestCase):
+    """``compare`` on hand-made places (F-I7P-04's four counterexamples among them)."""
+
+    def setUp(self):
+        self.forms = {"a": {"wrapper": "A", "bytes": b"a", "committed": True},     # superseded, A retired
+                      "b": {"wrapper": "B", "bytes": b"b", "committed": True},     # current, B live
+                      "x": {"wrapper": "X", "bytes": b"x", "committed": False}}    # aborted under candidate X
+        self.listed = [{"kind": "wrapped", "identity": "A", "current": False, "recoverable": True},
+                       {"kind": "wrapped", "identity": "B", "current": True, "recoverable": True},
+                       {"kind": "candidate", "identity": "X", "state": "abandoned", "recoverable": False},
+                       {"kind": "archive", "target_id": "t", "name": "n1", "wrapper": "A", "state": "current"},
+                       {"kind": "archive", "target_id": "r", "name": "n0", "wrapper": "A", "state": "provider_held"},
+                       {"kind": "cache", "identity": "upmsd"}]
+        self.found = [{"place": "database", "where": "canonical.key_inventory", "hits": ["form:b", "header:b", "key_id"]},
+                      {"place": "database_files", "where": "heap", "hits": ["form:a", "form:b", "form:x", "key_id"]},
+                      {"place": "database_files", "where": "wal", "hits": ["form:a", "header:x"]},
+                      {"place": "archive", "target_id": "t", "where": "n1", "hits": ["form:a", "key_id"]},
+                      {"place": "cache", "where": "upmsd", "hits": ["unwrapped"]}]
+
+    def cmp(self, found=None, listed=None, forms=None):
+        return p8.compare(self.found if found is None else found, self.listed if listed is None else listed,
+                          self.forms if forms is None else forms, "b")
+
+    def test_the_fixture_passes_and_reports_the_provider_held_copy(self):
+        v = self.cmp()
+        self.assertEqual((v["unlisted"], v["missing"]), ([], []))
+        self.assertEqual([x["name"] for x in v["inaccessible"]], ["n0"])
+
+    def test_a_recoverable_historical_form_found_nowhere_is_missing(self):
+        found = [f for f in self.found if f["place"] not in ("database_files", "archive")]
+        listed = [x for x in self.listed if x["kind"] != "archive"]
+        self.assertTrue(self.cmp(found, listed)["missing"])
+        # Not required once its wrapper can no longer unwrap it.
+        gone = [dict(x, recoverable=False) if x.get("identity") == "A" else x for x in listed]
+        self.assertEqual(self.cmp(found, gone)["missing"], [])
+
+    def test_an_invented_history_entry_is_missing(self):
+        listed = self.listed + [{"kind": "wrapped", "identity": "C", "current": False, "recoverable": False}]
+        self.assertTrue(self.cmp(listed=listed)["missing"])
+
+    def test_a_recorded_form_not_listed_is_unlisted(self):
+        listed = [x for x in self.listed if x.get("identity") != "A"]
+        self.assertTrue(self.cmp(listed=listed)["unlisted"])
+
+    def test_header_hits_are_assessed(self):
+        for bad in ({"place": "database", "where": "canonical.result_record", "hits": ["header:a"]},
+                    {"place": "database", "where": "canonical.key_inventory", "hits": ["form:b", "header:a"]},
+                    {"place": "instance_file", "where": "objects", "hits": ["header:b"]},
+                    {"place": "archive", "target_id": "t", "where": "n1", "hits": ["form:a", "header:b"]}):
+            found = [f for f in self.found if not (f["place"] == bad["place"] and f["where"] == bad["where"])]
+            self.assertTrue(self.cmp(found + [bad])["unlisted"], bad)
+
+    def test_an_extra_form_inside_a_listed_archive_is_unlisted(self):
+        found = [f for f in self.found if f["place"] != "archive"]
+        found.append({"place": "archive", "target_id": "t", "where": "n1", "hits": ["form:a", "form:b"]})
+        self.assertTrue(self.cmp(found)["unlisted"])
+
+    def test_an_aborted_form_needs_its_listed_candidate_and_postgresql_files(self):
+        listed = [x for x in self.listed if x["kind"] != "candidate"]
+        self.assertTrue(self.cmp(listed=listed)["unlisted"])
+        found = self.found + [{"place": "database", "where": "canonical.key_inventory", "hits": ["form:x"]}]
+        self.assertTrue(self.cmp(found)["unlisted"])
+
+    def test_postgresql_files_outside_relations_and_the_log_are_unlisted(self):
+        found = self.found + [{"place": "database_files", "where": "pg_stat", "hits": ["form:b"]}]
+        self.assertTrue(self.cmp(found)["unlisted"])
+
+    def test_each_listed_copy_not_found_is_missing(self):
+        for drop in ("database", "archive", "cache"):
+            found = [f for f in self.found if f["place"] != drop]
+            self.assertTrue(self.cmp(found)["missing"], drop)
+        # A current listed archive not found is missing, not inaccessible.
+        listed = [dict(x, state="current") if x.get("name") == "n0" else x for x in self.listed]
+        self.assertTrue(self.cmp(listed=listed)["missing"])
+        # An archive in staging at search time is missing.
+        self.assertTrue(self.cmp(listed=self.listed + [{"kind": "staging", "archive_id": "s", "cut": None}])["missing"])
+
+    def test_an_unlisted_archive_or_cache_is_unlisted(self):
+        found = self.found + [{"place": "archive", "target_id": "t", "where": "n9", "hits": ["form:a"]}]
+        self.assertTrue(self.cmp(found)["unlisted"])
+        listed = [x for x in self.listed if x["kind"] != "cache"]
+        self.assertTrue(self.cmp(listed=listed)["unlisted"])
 
 
 if __name__ == "__main__":
