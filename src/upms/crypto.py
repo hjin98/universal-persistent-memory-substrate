@@ -59,12 +59,17 @@ class Kms(Protocol):
     qualifying: bool
 
     def create_scope_key(self) -> str: ...
+    def destroy_scope_key(self, scope_key_ref: str) -> bool: ...
     def wrap(self, scope_key_ref: str, data_key: bytes, context: bytes) -> bytes: ...
     def unwrap(self, scope_key_ref: str, wrapped: bytes, context: bytes) -> bytes: ...
 
 
 class KmsUnavailable(Exception):
     """The KMS cannot unwrap now; reads of affected payloads report payload_unavailable{kms}."""
+
+
+class ScopeKeyAbsent(KeyError):
+    """The KMS holds no scope key of this reference: never created here, or destroyed (§15)."""
 
 
 class LocalKeyStore:
@@ -92,13 +97,8 @@ class LocalKeyStore:
             keys = self._load()
             ref = new_id()
             keys[ref] = secrets.token_bytes(KEY_BYTES).hex()
-            tmp = self._path + ".tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump(keys, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self._path)
+            # Durable, directory included, before any canonical commit cites it (a rotation, I-62).
+            self._write(keys)
             return ref
 
     # Named instance secrets (D4 0.48 §15: the archive signing key is held under the KMS).
@@ -164,10 +164,34 @@ class LocalKeyStore:
                 keys[ref] = v
             self._write(keys)
 
+    def has_scope_key(self, ref: str) -> bool:
+        if not self.available:
+            raise KmsUnavailable(ref)
+        return ref in self._load()
+
+    def destroy_scope_key(self, ref: str) -> bool:
+        """Remove one scope key version from the store, durably (§15). Named secrets are not scope
+        keys and are refused. Returns whether the key was present; removing an absent key is a
+        no-op, so a destruction interrupted after its canonical commit completes on retry (I-64)."""
+        if "/" in ref:
+            raise ValueError("a named secret is not a scope key")
+        if not self.available:
+            raise KmsUnavailable(ref)
+        with self._lock:
+            keys = self._load()
+            if ref not in keys:
+                return False
+            del keys[ref]
+            self._write(keys)
+            return True
+
     def _scope_key(self, ref: str) -> bytes:
         if not self.available:
             raise KmsUnavailable(ref)
-        return bytes.fromhex(self._load()[ref])
+        keys = self._load()
+        if ref not in keys:
+            raise ScopeKeyAbsent(ref)
+        return bytes.fromhex(keys[ref])
 
     def wrap(self, scope_key_ref: str, data_key: bytes, context: bytes) -> bytes:
         nonce = secrets.token_bytes(NONCE_BYTES)
@@ -235,6 +259,16 @@ class KeyCache:
     def get(self, key_id: str, version: int, subject_ref: str,
             unwrap: Callable[[], bytes]) -> bytes:
         return self.get_with_time(key_id, version, subject_ref, unwrap)[0]
+
+    def held(self, key_id: str, version: int) -> float | None:
+        """Test-build introspection (§15): the unwrap time of the cached copy of this key version,
+        if one is cached and unexpired; never key material."""
+        now = self.clock()
+        with self._lock:
+            hit = self._entries.get((key_id, version))
+            if hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:
+                return hit[1].unwrapped_at
+            return None
 
     def drop_subject(self, subject_ref: str) -> None:
         with self._lock:

@@ -68,7 +68,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg.types.range import Range
 
-from . import archive, authz, backup, credentials as creds, crypto, recovery_log as rl
+from . import archive, authz, backup, credentials as creds, crypto, keys as scope_keys, recovery_log as rl
 from .capture import parse_payload_ref
 from .committer import CommitResult, Committer, Txn, derive_request_key, request_ref
 from .db import migrate
@@ -151,6 +151,11 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
                            capture_output=True, text=True)
         if p.returncode != 0:
             raise UpmsError("archive_failed", reason="verification_failed", part=part)
+    if max(ver for ver, _ in m["schema"]) < scope_keys.FIRST_SCHEMA:
+        # An archive of an earlier schema has no scope-key versions: each scope's key is its
+        # version 1, as migration 5 records it (readings I-41, I-61).
+        with psycopg.connect(admin_conninfo, autocommit=True) as c:
+            scope_keys.backfill_versions(c)
     keys = v.keys()
     os.makedirs(os.path.dirname(places.keys), mode=0o700)
     kms = crypto.LocalKeyStore(places.keys)

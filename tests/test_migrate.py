@@ -17,7 +17,8 @@ SPEC_TABLES = {
     "restore_record", "backup_inventory", "session_group_history", "backup_config",
     "unresolved_copy",
 }
-SUPPORT_TABLES = {"principal", "session", "result_record"}
+SUPPORT_TABLES = {"principal", "session", "result_record",
+                  "scope_key_version"}   # scope-key versions (I-61), a physical detail §5.2 does not list
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
 

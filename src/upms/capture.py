@@ -322,10 +322,18 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                     raise UpmsError("declaration_referent_unreadable")
             elif d.get("kind") not in ("index_term", "none"):
                 raise UpmsError("capture_rejected", reason="declaration_kind")
+        # The key was wrapped before this transaction; a rotation committed since then moved the
+        # scope to a new version, so the key is wrapped again under the scope's current one, which
+        # this fenced transaction reads (reading I-62).
+        current = committer.scope_key_ref(txn.conn, scope)
+        wrapper, wrapped_now = scope_key_ref, wrapped
+        if current != scope_key_ref:
+            wrapper = current
+            wrapped_now = committer.kms.wrap(current, key, crypto.wrap_context(committer.tenant_id, key_id, 1, rev))
         txn.insert("key_inventory", {
             "key_id": key_id, "key_version": 1, "key_kind": "unit_data", "subject_ref": rev,
-            "wrapped_key": wrapped, "scope_key_ref": scope_key_ref,
-            "copies": [{"wrapper": "kms", "identity": scope_key_ref}], "state": "live"})
+            "wrapped_key": wrapped_now, "scope_key_ref": wrapper,
+            "copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})
         txn._unit_keys[rev] = (key, committer.key_cache.clock())
         txn.insert("record", {"revision_id": rev, "logical_id": new_id(), "kind": "event",
                               "home_scope": scope, "owner": principal, "schema_version": 1,

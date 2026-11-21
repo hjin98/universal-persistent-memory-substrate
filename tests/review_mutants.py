@@ -731,6 +731,59 @@ MUTANTS += [
      ["test_owner_commands_refuse_a_failing_target_store_and_change_nothing"]),
 ]
 
+# Increment 7: scope-key rotation and destruction (D4 0.51 §15, R11; readings I-61 to I-66).
+MUTANTS += [
+    ("c7_not_rewrapped", "I-62 rewrap", "upms/keys.py",
+     [('            conn.execute("UPDATE canonical.key_inventory SET wrapped_key = %s, scope_key_ref = %s, copies = %s"\n'
+       '                         " WHERE key_id = %s AND key_version = %s AND tenant_id = %s",\n'
+       '                         (rewrapped, new_ref, Jsonb(history), key_id, version, tenant))\n', "")],
+     ["test_rotation_rewraps_every_key_version_and_every_payload_still_opens"]),
+    ("c7_capture_not_rewrapped", "I-62 capture", "upms/capture.py",
+     [("        if current != scope_key_ref:\n", "        if False:\n")],
+     ["test_a_capture_wrapped_before_a_rotation_commits_under_the_new_version"]),
+    ("c7_scope_not_moved", "I-62 scope", "upms/keys.py",
+     [('        conn.execute("UPDATE canonical.scope SET scope_key_ref = %s WHERE scope_id = %s AND tenant_id = %s",\n'
+       '                     (new_ref, scope_id, tenant))\n', "")],
+     ["test_rotation_rewraps_every_key_version_and_every_payload_still_opens"]),
+    ("c7_live_destroyed", "I-63 live", "upms/keys.py",
+     [('        if state == "live":\n            reasons.append("live")\n', ""),
+      ('        if current and "live" not in reasons:\n            reasons.append("live")\n', "")],
+     ["test_destruction_waits_for_every_holder_then_removes_the_key"]),
+    ("c7_citations_ignored", "I-63 citations", "upms/keys.py",
+     [('        if cited:\n            reasons.append("protects_key_versions")\n', "")],
+     ["test_destruction_is_deferred_while_a_key_version_is_wrapped_under_it"]),
+    ("c7_pin_ignored", "I-63 pin; §14.5 step 2", "upms/keys.py",
+     [('        if archive.pinned(conn, tenant):\n            reasons.append("archive_pin")\n', "")],
+     ["test_destruction_is_deferred_while_an_archive_build_pins_the_keys",
+      "test_a_real_pin_defers_destruction_during_a_build"]),
+    ("c7_archives_ignored", "I-63 archive copies; R11", "upms/keys.py",
+     [('        if held:\n            reasons.append("archive_copies")\n', '        if False:\n            reasons.append("archive_copies")\n')],
+     ["test_destruction_waits_for_every_holder_then_removes_the_key"]),
+    ("c7_interval_unbounded", "I-63 interval", "upms/keys.py",
+     [(" AND (%s::bigint IS NULL OR lower(covered_positions) < %s)", " AND (%s::bigint IS NULL OR %s IS NOT NULL)")],
+     ["test_destruction_waits_for_every_holder_then_removes_the_key"]),
+    ("c7_kms_kept", "I-64 removal", "upms/keys.py",
+     [('        out["kms_removed"] = _remove(committer.kms, scope_key_ref)\n', '        out["kms_removed"] = True\n')],
+     ["test_destruction_waits_for_every_holder_then_removes_the_key"]),
+    ("c7_removal_not_completed", "I-64 completion", "upms/keys.py",
+     [("        if committer.kms.has_scope_key(ref):\n", "        if False:\n")],
+     ["test_an_interrupted_removal_completes_later"]),
+    ("c7_named_secret_destroyable", "I-64 named secrets", "upms/crypto.py",
+     [('        if "/" in ref:\n            raise ValueError("a named secret is not a scope key")\n', "")],
+     ["test_destroying_a_named_secret_is_refused"]),
+    ("c7_no_version_one", "I-61 bootstrap", "upms/bootstrap.py",
+     [('        ins("scope_key_version", {"scope_key_ref": scope_key_ref, "scope_id": scope_id, "version": 1,\n'
+       '                                  "state": "live"})\n', "")],
+     ["test_every_scope_has_its_version_one"]),
+    ("c7_copies_without_archives", "I-65 archive copies", "upms/keys.py",
+     [('        out.append({"kind": "archive", "backup_id": r[0],', '        continue\n        out.append({"kind": "archive", "backup_id": r[0],')],
+     ["test_copies_list_every_wrapped_form_the_cache_and_each_archive"]),
+    ("c7_history_lost", "I-62 copies history; I-65", "upms/keys.py",
+     [('            history = []\n            for entry in copies:', '            history = []\n            for entry in []:')],
+     ["test_rotation_rewraps_every_key_version_and_every_payload_still_opens",
+      "test_copies_list_every_wrapped_form_the_cache_and_each_archive"]),
+]
+
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")
     control_ok, control_count, control_failing, control_tail = run_suite(src)

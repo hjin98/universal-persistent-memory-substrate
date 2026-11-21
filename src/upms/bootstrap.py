@@ -60,6 +60,9 @@ def init_tenant(committer: Committer, *, server_key: bytes, owner_credential: by
                               "credential_hmac": credential_hmac(server_key, service_credentials[name])})
         ins("scope", {"scope_id": scope_id, "scope_type": "personal", "owner": owner_id,
                       "config_revision": 1, "scope_key_ref": scope_key_ref})
+        # The scope key's version 1 (§15; reading I-61).
+        ins("scope_key_version", {"scope_key_ref": scope_key_ref, "scope_id": scope_id, "version": 1,
+                                  "state": "live"})
         ins("permission_revision", {"scope_id": scope_id, "revision_no": 1, "entries": Jsonb(
             [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "----"}])})
         ins("scope_config", {"scope_id": scope_id, "revision_no": 1,
