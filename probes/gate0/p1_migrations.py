@@ -103,9 +103,19 @@ CATALOG_QUERIES = (
     ("functions", "SELECT n.nspname, p.proname, md5(pg_get_functiondef(p.oid)), coalesce(p.proacl::text, '')"
                   " FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
                   " WHERE {ns} AND p.prokind IN ('f', 'p') ORDER BY 1, 2, 3"),
-    ("triggers", "SELECT n.nspname, c.relname, t.tgname, pg_get_triggerdef(t.oid)"
+    ("column_privileges", "SELECT n.nspname, c.relname, a.attname, a.attacl::text"
+                          " FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid"
+                          " JOIN pg_namespace n ON n.oid = c.relnamespace"
+                          " WHERE {ns} AND a.attacl IS NOT NULL AND NOT a.attisdropped ORDER BY 1, 2, 3"),
+    ("triggers", "SELECT n.nspname, c.relname, t.tgname, pg_get_triggerdef(t.oid), t.tgenabled"
                  " FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid"
                  " JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {ns} AND NOT t.tgisinternal ORDER BY 1, 2, 3"),
+    # Internal (constraint enforcement) triggers are named by object identifiers, so they are
+    # counted by table, function and enabled state instead of by name.
+    ("internal_triggers", "SELECT n.nspname, c.relname, p.proname, t.tgenabled, count(*)"
+                          " FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid"
+                          " JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_proc p ON p.oid = t.tgfoid"
+                          " WHERE {ns} AND t.tgisinternal GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4"),
     ("schemas", "SELECT n.nspname, pg_get_userbyid(n.nspowner), coalesce(n.nspacl::text, '')"
                 " FROM pg_namespace n WHERE {ns} ORDER BY 1"),
     ("default_privileges", "SELECT coalesce(n.nspname, ''), d.defaclobjtype, d.defaclacl::text"
@@ -117,7 +127,8 @@ SYSTEM_NS = "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'"
 
 
 def catalog(db):
-    """A digest of the database's catalog and of each table's row count, with the parts."""
+    """A digest of a selected projection of the database's catalog (CATALOG_QUERIES) and of
+    each table's row count. Equal digests mean equal projections, not equal databases."""
     parts = {}
     with psycopg.connect(dsn(db)) as c:
         for name, q in CATALOG_QUERIES:
@@ -231,11 +242,14 @@ def main():
         create_db(db)
         delay = rng.uniform(0.0, max(0.05, out["migration"]["seconds"]))
         child = subprocess.Popen([sys.executable, "-I", "-c", MIGRATE_CHILD, SRC, dsn(db)],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         time.sleep(delay)
         kill9()
-        child.wait()
-        out_round = {"round": i, "kill_after_s": round(delay, 3), "child_rc": child.returncode}
+        _o, err = child.communicate()
+        # The exception's type only (its message could name local paths).
+        last = err.strip().splitlines()[-1] if err.strip() else ""
+        out_round = {"round": i, "kill_after_s": round(delay, 3), "child_rc": child.returncode,
+                     "child_error": last.split(":", 1)[0] if last else ""}
         start()
         ver, schemas = state(db)
         applied, unfinished = recorded_versions(db)
@@ -337,15 +351,27 @@ def main():
     }
     out["versions_reached_by_kills"] = sorted({r["after_restart"]["version"]
                                                for r in out["interrupted_migration"]})
-    # A child that exited 0 finished migrating before the kill: that round tests restart, not interruption.
-    out["kills_before_migration_finished"] = sum(1 for r in out["interrupted_migration"] if r["child_rc"] != 0)
+    # Exit status alone does not show where a kill landed (F-G0P1-03). A round recovered below
+    # the code's version shows that the kill came before the last migration committed.
+    out["migration_children_nonzero_exit"] = sum(1 for r in out["interrupted_migration"] if r["child_rc"] != 0)
+    out["rounds_recovered_below_code_version"] = sum(
+        1 for r in out["interrupted_migration"] if r["after_restart"]["version"] < migrate.CODE_VERSION)
     out["limits"] = {
         "kills": "postmaster SIGKILL only: no power loss, operating-system crash or storage fault",
         "kill_points": "kill times are drawn at random over the clean migration's duration; which versions"
                        " they reach is recorded, not required, so a kill inside a given migration may not occur",
-        "catalog": "the catalog comparison covers relations, columns, constraints, indexes, functions,"
-                   " triggers, schemas, default privileges, extensions and row counts; not roles, which are"
-                   " cluster-wide, nor statistics or physical layout",
+        "catalog": "equality is of a selected catalog projection and table row counts (relations with"
+                   " their privileges, columns, column privileges, constraints, indexes, functions with their"
+                   " privileges, named triggers with their enabled state, internal triggers counted by table,"
+                   " function and enabled state, schemas, default privileges, extensions), not of the databases:"
+                   " roles (cluster-wide), effective privileges through role membership, sequence and identity"
+                   " state, row contents, statistics and physical layout are not compared. The references are"
+                   " built by the same migrator under test",
+        "interruption": "a nonzero child exit does not show that a kill landed inside a migration transaction"
+                        " (it may land after the last commit, or the child may fail before migrating; only the"
+                        " exception's type is kept). rounds_recovered_below_code_version counts the rounds that"
+                        " show the kill came before the last migration committed; zero such rounds is a"
+                        " coverage gap, not a pass of interruption",
         "allocation": "no allocated volume or quota is exercised (profile 3.4: upmsd's own disk admission)",
         "schema": "empty databases only: no migration of a populated earlier-version database",
         "oracle": "the catalog digest's power to tell states apart is checked only on the reference"
