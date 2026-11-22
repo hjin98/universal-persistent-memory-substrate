@@ -100,6 +100,29 @@ SCHEMAS = ("canonical", "upms_meta", "serving", "upms_migration")
 REMOTE = "p8remote"
 
 
+# What a run of this probe does not establish, saved with every result (F-I7S-02, F-I7S-03).
+LIMITS = {
+    "remote_target": "rclone's local backend in the work directory, a stand-in for Google Drive: nothing leaves"
+                     " the machine, and no provider's retention, trash or versions are exercised",
+    "provider_held": "replaced remote copies are listed but cannot be searched (the provider may keep them);"
+                     " none_missing_from_the_search excludes them, counted in listed_but_inaccessible, so it is"
+                     " not an unqualified profile 0.60 section 6 completeness verdict",
+    "search_method": "exact substring search for each recorded form's bytes, header and body after the format"
+                     " byte, and the unit's key_id; not a write-ahead-log or page decoder",
+    "snapshot": "a checkpoint precedes the search; PostgreSQL's files are not a frozen physical snapshot, and"
+                " representations overwritten before the search are not shown to have existed",
+    "file_classes": "PostgreSQL files are classed by pathname syntax only (relation file, log segment), not by"
+                    " catalog membership, page structure or log provenance; files so named in the fresh"
+                    " cluster are assumed to be PostgreSQL's",
+    "concurrency": "races between a rotation's activation, its abandonment and complete_destructions are argued"
+                   " from source, not executed",
+    "staging": "the run exercises the writer's ordinary staging lifecycle, not crashed, relocated or"
+               " uninspectable staging (tested in tests/test_keys.py, not here)",
+    "destruction": "F-I7-02: no exit from provider_held is implemented, so a version represented in a remote"
+                   " archive stays deferred; only a version cut into no archive is destroyed here",
+}
+
+
 def log(msg: str) -> None:
     s1.log(msg)
 
@@ -855,7 +878,7 @@ def main(argv=None) -> int:
     result: dict = {"probe": PROBE, "profile": "0.60", "level": "library (increment 7)",
                     "kms": "LocalKeyStore (profile option c; not a qualifying KMS)",
                     "started_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                    "parameters": {"events": args.events, "after": args.after}}
+                    "parameters": {"events": args.events, "after": args.after}, "limits": LIMITS}
     try:
         code = run(args, result)
     except BaseException as e:

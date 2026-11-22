@@ -120,6 +120,18 @@ _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _REASON = re.compile(r"^[a-z_]{1,40}$")
 
 
+def _staging_state(path: str) -> os.stat_result | None:
+    """A managed staging path's state: its ``lstat`` while it remains, ``None`` only once the file
+    system confirms it absent. Any other failure to inspect it (a permission or I/O error) is not
+    absence, so it refuses (F-I7S-01): the staging record that holds the path is then kept."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise UpmsError("archive_failed", reason="incomplete", detail="staging_not_cleared") from None
+
+
 def _now() -> _dt.datetime:
     return _dt.datetime.now(_dt.timezone.utc)
 
@@ -1264,7 +1276,8 @@ class Writer:
     def _clear_staging(self) -> None:
         """Remove what a crashed build left in staging (encrypted keys, dumps, ciphertext payloads),
         then the staging records of the tenant's earlier runs (reading I-68). Only one writer runs
-        per tenant (the run lock), so every such record is a crashed run's.
+        per tenant (the run lock), so every such record is a crashed run's. A directory counts as
+        gone only when the file system confirms it absent; a failure to inspect it refuses.
 
         Each record names its own directory, and is deleted only once that directory is gone, so a
         run under another staging root still removes, or keeps holding, an earlier run's staging
@@ -1278,19 +1291,20 @@ class Writer:
             p = os.path.join(self.staging_root, n)
             if os.path.isdir(p) and archive._ARCHIVE_ID.fullmatch(n):
                 shutil.rmtree(p, ignore_errors=True)
-                if os.path.lexists(p):
+                if _staging_state(p) is not None:
                     refuse()
         data = os.path.realpath(self.admission.data_dir)
         with psycopg.connect(self.ops.committer.conninfo, autocommit=True) as c:
             rows = c.execute("SELECT archive_id, staging_dir FROM upms_meta.archive_staging"
                              " WHERE tenant_id = %s", (self.tenant_id,)).fetchall()
         for aid, path in rows:
-            if os.path.lexists(path):
-                if (os.path.basename(path) != aid or os.path.islink(path)
+            st = _staging_state(path)              # refuses unless present or confirmed absent
+            if st is not None:
+                if (os.path.basename(path) != aid or stat.S_ISLNK(st.st_mode)
                         or os.path.commonpath([os.path.realpath(path), data]) != data):
                     refuse()
                 shutil.rmtree(path, ignore_errors=True)
-                if os.path.lexists(path):
+                if _staging_state(path) is not None:
                     refuse()
             self._staging("DELETE FROM upms_meta.archive_staging WHERE archive_id = %s", (aid,))
 
@@ -1452,7 +1466,13 @@ class Writer:
         try:
             return self._build_and_publish(cfg, checked, archive_id, created, name)
         finally:
-            if not os.path.lexists(staged):
+            # Deleted only once the staging is confirmed gone; a failure to inspect it keeps the
+            # record, for the next run to clear (F-I7S-01).
+            try:
+                gone = _staging_state(staged) is None
+            except UpmsError:
+                gone = False
+            if gone:
                 self._staging("DELETE FROM upms_meta.archive_staging WHERE archive_id = %s", (archive_id,))
 
     def _build_and_publish(self, cfg: dict, checked: list, archive_id: str, created, name: str) -> list[Outcome]:

@@ -59,6 +59,9 @@ class Probe(unittest.TestCase):
         self.assertEqual(s["places_searched"]["archive_files"], 2)          # A3 on each target
         self.assertGreater(s["places_searched"]["postgresql_files"]["wal"], 0)
         self.assertGreater(s["expected_archive_holders"], 0)
+        # The limits travel with the result (F-I7S-02).
+        self.assertEqual(set(r["limits"]), {"remote_target", "provider_held", "search_method", "snapshot",
+                                            "file_classes", "concurrency", "staging", "destruction"})
         # Not vacuous: every unit's aborted form is found, under its listed candidate; an expired
         # cached copy is found and listed; provider-held copies are reported, not silently passed.
         self.assertEqual(s["aborted_forms_found"], 11)

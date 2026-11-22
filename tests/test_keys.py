@@ -354,6 +354,56 @@ class ScopeKeys(RestoreCase):
         self.assertEqual(self.sql("SELECT count(*) FROM upms_meta.archive_staging"), [(0,)])
         self.assertEqual(keys.destroy_scope_key(self.committer, mid)["state"], "destroyed")
 
+    def test_staging_that_cannot_be_inspected_is_kept_and_refuses(self):
+        # F-I7S-01: a permission error is not absence.
+        self.note("staging out of reach")
+        keys.rotate_scope_key(self.committer, self.scope())
+        self.retire_archives()
+        mid = keys.rotate_scope_key(self.committer, self.scope())["live"]
+        keys.rotate_scope_key(self.committer, self.scope())
+        locked = os.path.join(self.tmp, "staging-locked")
+        os.makedirs(locked, 0o700, exist_ok=True)
+        left = self.crashed_staging(locked)
+        os.chmod(locked, 0)
+        try:
+            with self.assertRaises(UpmsError) as e:
+                self.writer().run()
+            self.assertEqual(e.exception.fields.get("detail"), "staging_not_cleared")
+            self.assertEqual(self.sql("SELECT staging_dir FROM upms_meta.archive_staging"), [(left,)])
+            self.assertEqual(keys.destroy_scope_key(self.committer, mid)["deferred"], ["archive_staging"])
+        finally:
+            os.chmod(locked, 0o700)
+        self.assertTrue(os.path.lexists(left))
+        self.retire_archives()                                  # access restored: cleared, then destroyed
+        self.assertFalse(os.path.lexists(left))
+        self.assertEqual(keys.destroy_scope_key(self.committer, mid)["state"], "destroyed")
+
+    def test_a_writer_that_cannot_inspect_its_own_staging_keeps_its_record(self):
+        # F-I7S-01, the writer's own final check.
+        from upms import backup
+        self.note("final check")
+        real_publish, real_state = backup.Writer.publish, backup._staging_state
+        published = []
+
+        def publish(writer, *a):
+            published.append(True)
+            return real_publish(writer, *a)
+
+        def state(path):
+            if published:
+                raise UpmsError("archive_failed", reason="incomplete", detail="staging_not_cleared")
+            return real_state(path)
+
+        with mock.patch.object(backup.Writer, "publish", publish), \
+                mock.patch.object(backup, "_staging_state", state):
+            out = self.writer().run()
+        self.assertEqual([o.state for o in out], ["current"])
+        rows = self.sql("SELECT staging_dir FROM upms_meta.archive_staging")
+        self.assertEqual(len(rows), 1)                  # kept, though its directory is in fact gone
+        self.assertFalse(os.path.lexists(rows[0][0]))
+        self.retire_archives()                          # the next run confirms it gone and clears it
+        self.assertEqual(self.sql("SELECT count(*) FROM upms_meta.archive_staging"), [(0,)])
+
     def test_an_interrupted_removal_completes_later(self):
         self.note()
         r = keys.rotate_scope_key(self.committer, self.scope())
