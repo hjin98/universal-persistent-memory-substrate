@@ -88,6 +88,17 @@ class LocalKeyStore:
             with os.fdopen(fd, "w") as f:
                 json.dump({}, f)
 
+    @classmethod
+    def create_new(cls, path: str) -> "LocalKeyStore":
+        """A new store, claimed exclusively: ``FileExistsError`` if one exists, so a bootstrap
+        never opens, let alone rewrites, an existing instance's keys (F-I8AR-01)."""
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        return cls(path, create=False)
+
     def _load(self) -> dict:
         with open(self._path) as f:
             return json.load(f)

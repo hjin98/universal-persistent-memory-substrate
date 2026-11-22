@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 import psycopg
 
 from . import capture, config, credentials, crypto, sessions
-from .committer import CommitResult, Committer, derive_request_key
+from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -401,14 +401,28 @@ def bootstrap(cfg: config.Config, *, quota_bytes: int, core_conninfo: str | None
     F-I8A-03): create the key store with the recovery-log key, the tenant with its
     credentials (the server key in the key store, each secret in a file of mode 0600), and
     commit the configuration file as revision 1, attributed to the owner through ``cli``.
-    The database exists and its schema is migrated, by the bootstrap superuser (§5.4)."""
+    The database exists and its schema is migrated, by the bootstrap superuser (§5.4).
+
+    New instances only, refused before anything existing can change (F-I8AR-01): the log key
+    is held in memory until the committer is taken (a live ``upmsd`` holds it), the database
+    is seen to hold no principal, and the key store is claimed by exclusive creation (so of
+    two concurrent attempts one is refused). A refusal writes nothing. A bootstrap that fails
+    after its claim is not resumed: the operator removes that new instance and runs init again."""
     import secrets
-    kms = crypto.LocalKeyStore(cfg.key_store)
     log_key = secrets.token_bytes(32)
-    kms.put_secret(LOG_KEY_SECRET, log_key)
-    committer = Committer(core_conninfo or cfg.core_conninfo(), cfg.tenant, kms, derive_request_key(log_key))
-    committer.acquire()
+    conninfo = core_conninfo or cfg.core_conninfo()
+    committer = Committer(conninfo, cfg.tenant, None, derive_request_key(log_key))
+    committer.acquire()                           # refused while a live upmsd holds the instance
     try:
+        with psycopg.connect(conninfo, autocommit=True) as c:
+            if c.execute("SELECT EXISTS (SELECT 1 FROM canonical.principal)").fetchone()[0]:
+                raise UpmsError("plan_invalid", reason="already_provisioned")
+        try:
+            kms = crypto.LocalKeyStore.create_new(cfg.key_store)
+        except FileExistsError:
+            raise UpmsError("plan_invalid", reason="already_provisioned") from None
+        kms.put_secret(LOG_KEY_SECRET, log_key)
+        committer.kms = kms
         ids = credentials.provision(committer, kms, credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir),
                                     quota_bytes=quota_bytes)
         r = config.apply(committer, cfg, owner=ids["owner"], transmitter=ids["services"]["cli"],
@@ -431,12 +445,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"upmsd: invalid configuration: {e}", file=sys.stderr)
         return 2
     started_pg = False
-    if not pg_running(cfg):
-        pg_start(cfg)
-        started_pg = True
-    try:                                          # a cluster this run started stops on every exit
+    try:
+        # A cluster this run starts, or tried to start, is asked to stop on every exit: a start
+        # that failed or timed out included, since pg_ctl may leave the server starting
+        # (F-I8AR-02). The stop itself can fail; then the operator inspects the cluster.
+        if not pg_running(cfg):
+            started_pg = True
+            pg_start(cfg)
         if args.bootstrap:
-            bootstrap(cfg, quota_bytes=args.quota_bytes)
+            try:
+                bootstrap(cfg, quota_bytes=args.quota_bytes)
+            except UpmsError as e:
+                print(f"upmsd: bootstrap refused: {e.code} {e.fields}", file=sys.stderr)
+                return 3
+            except CommitterBusy:
+                print("upmsd: bootstrap refused: the instance is live", file=sys.stderr)
+                return 3
             print("upmsd: bootstrapped", flush=True)
             return 0
         inst = Instance(cfg)

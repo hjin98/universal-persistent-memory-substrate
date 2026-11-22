@@ -90,8 +90,8 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
         for role in (user, *GRANTED_ROLES):
             f.write(f"upms {user} {role}\n")
     from .daemon import pg_start, pg_stop
-    pg_start(cfg)
-    try:
+    try:                                          # a start that failed or timed out is stopped too (F-I8AR-02)
+        pg_start(cfg)
         with psycopg.connect(cfg.super_conninfo(user, "postgres"), autocommit=True) as c:
             c.execute(f'CREATE DATABASE "{cfg.database}"')
         migrate.migrate(cfg.super_conninfo(user))
@@ -115,7 +115,7 @@ def _bootstrap(path: str, quota_bytes: int) -> None:
                         "--quota-bytes", str(quota_bytes)], env=env, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, cwd=os.path.dirname(path))
     if r.returncode != 0 or r.stdout.strip() != b"upmsd: bootstrapped":
-        raise RuntimeError("upmsd's bootstrap failed")
+        raise RuntimeError("upmsd's bootstrap failed: " + r.stderr.decode("utf-8", "replace").strip()[-500:])
 
 
 # ------------------------------------------------------------------ commands through upmsd

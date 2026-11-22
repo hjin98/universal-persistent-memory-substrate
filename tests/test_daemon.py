@@ -24,6 +24,7 @@ import psycopg
 
 from upms import config, credentials, crypto, daemon, protocol, tokens
 from upms.client import Client
+from upms.committer import CommitterBusy
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.restore import LOG_KEY_SECRET
@@ -391,6 +392,107 @@ class Bootstrap(DbCase):
                     self.assertEqual(oct(os.stat(os.path.join(d, f)).st_mode & 0o777), "0o600")
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+class BootstrapRefusal(DbCase):
+    """A bootstrap is refused before it changes anything existing (F-I8AR-01): over a partial
+    instance, a stopped provisioned one and a live one, the key store and credentials keep their
+    bytes, and a request committed before still replays after restart."""
+
+    def snapshot(self, cfg) -> dict:
+        files = [cfg.key_store] + [os.path.join(d, f) for d in (cfg.owner_dir, cfg.service_dir)
+                                   for f in sorted(os.listdir(d))]
+        out = {}
+        for f in files:
+            with open(f, "rb") as h:
+                out[f] = h.read()
+        return out
+
+    def serve(self, cfg):
+        inst = daemon.Instance(cfg, core_conninfo=self.core_dsn)
+        inst.start()
+        d = daemon.Daemon(inst)
+        d.recheck_configuration()
+        secret = {p: credentials.read_credential(inst.places.path(p)) for p in inst.places.places()}
+        conn = daemon.Connection(d, daemon.Peer(os.getpid(), os.geteuid(), os.getegid()))
+        conn.hello({"op": "hello", "owner_credential": secret["owner"].hex(),
+                    "transmitter_credential": secret["cli"].hex()})
+        return inst, conn
+
+    def test_a_refused_bootstrap_changes_nothing_and_requests_still_replay(self):
+        root = tempfile.mkdtemp(prefix="ubr")
+        try:
+            for d in ("data", "data/keys", "owner", "services"):
+                os.mkdir(os.path.join(root, d), 0o700)
+            cfg = make_config(root, "tenant-" + new_id()[:8])
+            boot = lambda: daemon.bootstrap(cfg, quota_bytes=1 << 30, core_conninfo=self.core_dsn)  # noqa: E731
+
+            # A partial instance: a key store exists, the database holds no principal.
+            with open(cfg.key_store, "w") as f:
+                f.write('{"leftover/secret": "00"}')
+            with self.assertRaises(UpmsError) as e:
+                boot()
+            self.assertEqual((e.exception.code, e.exception.fields), ("plan_invalid", {"reason": "already_provisioned"}))
+            with open(cfg.key_store) as f:
+                self.assertEqual(f.read(), '{"leftover/secret": "00"}')
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.principal"), [(0,)])
+            os.remove(cfg.key_store)
+
+            boot()                                        # a new instance
+            inst, conn = self.serve(cfg)
+            rid = new_id()
+            first = conn.handle({"id": 1, "op": "capture_direct", "args": {"request_id": rid, "text": "kept"}})
+            rev = first["result"]["result"]["revision_id"]
+            before = self.snapshot(cfg)
+
+            # Live: the committer is held.
+            with self.assertRaises(CommitterBusy):
+                boot()
+            self.assertEqual(self.snapshot(cfg), before)
+            inst.close()
+
+            # Stopped and provisioned.
+            with self.assertRaises(UpmsError) as e:
+                boot()
+            self.assertEqual(e.exception.fields, {"reason": "already_provisioned"})
+            self.assertEqual(self.snapshot(cfg), before)
+
+            # Provisioned, its key store missing (moved aside): the database alone refuses it,
+            # before a new store or any credential file is written.
+            aside = cfg.key_store + ".aside"
+            os.rename(cfg.key_store, aside)
+            with self.assertRaises(UpmsError) as e:
+                boot()
+            self.assertEqual(e.exception.fields, {"reason": "already_provisioned"})
+            self.assertFalse(os.path.exists(cfg.key_store))
+            os.rename(aside, cfg.key_store)
+            self.assertEqual(self.snapshot(cfg), before)
+
+            inst, conn = self.serve(cfg)                  # restart: the request replays
+            try:
+                again = conn.handle({"id": 2, "op": "capture_direct", "args": {"request_id": rid, "text": "kept"}})
+                self.assertEqual((again["result"]["replayed"], again["result"]["result"]["revision_id"]), (True, rev))
+            finally:
+                inst.close()
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), [(1,)])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class FailedStart(unittest.TestCase):
+    """A cluster upmsd tried to start is asked to stop when the start fails (F-I8AR-02)."""
+
+    def test_a_failed_start_is_followed_by_a_stop(self):
+        import subprocess
+        from unittest import mock
+        stops = []
+        with mock.patch.object(daemon.config, "load", return_value=object()), \
+                mock.patch.object(daemon, "pg_running", return_value=False), \
+                mock.patch.object(daemon, "pg_start", side_effect=subprocess.CalledProcessError(1, "pg_ctl")), \
+                mock.patch.object(daemon, "pg_stop", side_effect=stops.append):
+            with self.assertRaises(subprocess.CalledProcessError):
+                daemon.main(["--config", "/nonexistent/config.toml"])
+        self.assertEqual(len(stops), 1)
 
 
 class Tokens(unittest.TestCase):

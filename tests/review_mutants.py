@@ -885,6 +885,18 @@ MUTANTS += [
     ("c8a_schema_type_unchecked", "F-I8A-06 the schema version is an integer", "upms/config.py",
      [('    if type(doc.get("schema")) is not int or doc["schema"] != SCHEMA:', '    if doc.get("schema") != SCHEMA:')],
      ["test_every_invalid_file_is_refused_with_the_field_named"]),
+    ("c8a_bootstrap_opens_existing_store", "F-I8AR-01 claim the key store exclusively", "upms/daemon.py",
+     [("            kms = crypto.LocalKeyStore.create_new(cfg.key_store)\n",
+       "            kms = crypto.LocalKeyStore(cfg.key_store)\n")],
+     ["test_a_refused_bootstrap_changes_nothing_and_requests_still_replay"]),
+    ("c8a_bootstrap_principal_unchecked", "F-I8AR-01 refuse a provisioned database", "upms/daemon.py",
+     [('            if c.execute("SELECT EXISTS (SELECT 1 FROM canonical.principal)").fetchone()[0]:\n',
+       '            if False:\n')],
+     ["test_a_refused_bootstrap_changes_nothing_and_requests_still_replay"]),
+    ("c8a_failed_start_not_stopped", "F-I8AR-02 a failed start is stopped too", "upms/daemon.py",
+     [("            started_pg = True\n            pg_start(cfg)\n",
+       "            pg_start(cfg)\n            started_pg = True\n")],
+     ["test_a_failed_start_is_followed_by_a_stop"]),
 ]
 
 def main(out: str) -> int:
