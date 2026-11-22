@@ -1,4 +1,4 @@
-"""Gate 0 probe P-1, migration step (profile 0.42 §6, P-1 row).
+"""Gate 0 probe P-1, migration step (profile 0.60 §6, P-1 row; written for profile 0.42).
 
 The first P-1 run (results/p1.json) showed acknowledged commits survive
 postmaster kills on a synthetic table, and could not run D4 schema migrations,
@@ -7,9 +7,15 @@ which did not exist. This probe runs the implementation's own schema
 
 1. **Migrate** an empty database; record the time and the resulting version.
 2. **Interrupted migration**: in fresh databases, SIGKILL the postmaster at a
-   random moment while the migration runs; after restart the database is at
-   version 0 with no UPMS schema, or at version 1 complete; migrating again
-   reaches version 1.
+   random moment while the migrations run. Each DDL migration commits with its
+   record row in one transaction, so after restart the database must be at
+   some version k from 0 to the code's version, with exactly versions 1..k
+   recorded as applied under their current digests, and its catalog must equal
+   that of a reference database migrated to exactly k (relations, columns,
+   constraints, indexes, functions, triggers, privileges and row counts; at
+   k = 0 either an empty database or one holding only the migration record).
+   Migrating again must reach the code's version with the catalog of a clean
+   migration. Which versions the kills reach is recorded, not required.
 3. **Acknowledged commits**: a writer commits synthetic notes through the
    committer and records each acknowledged request (after ``commit`` returns)
    with its result identity, result and commit position in an fsync'ed side
@@ -23,13 +29,14 @@ only on a Unix-domain socket (SOCKET_DIR must be short: 107-byte limit).
 
 Usage: python -I p1_migrations.py PG_BIN_DIR WORK_DIR SOCKET_DIR REPO_SRC [ROUNDS]
 """
-import getpass, json, os, random, signal, subprocess, sys, time
+import getpass, hashlib, json, os, random, signal, subprocess, sys, time
 
 BIN, WORK, SOCK, SRC = sys.argv[1:5]
 ROUNDS = int(sys.argv[5]) if len(sys.argv) > 5 else 5
 sys.path.insert(0, SRC)
 
 import psycopg  # noqa: E402
+import psycopg.sql  # noqa: E402
 
 from upms import bootstrap, crypto  # noqa: E402
 from upms.db import migrate  # noqa: E402
@@ -78,6 +85,60 @@ def state(db):
         has_schema = c.execute("SELECT count(*) FROM pg_namespace WHERE nspname IN"
                                " ('canonical', 'serving', 'upms_meta')").fetchone()[0]
     return ver, has_schema
+
+
+# The catalog of every non-system schema, as text, without object identifiers.
+CATALOG_QUERIES = (
+    ("relations", "SELECT n.nspname, c.relname, c.relkind, coalesce(c.relacl::text, '')"
+                  " FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+                  " WHERE {ns} ORDER BY 1, 2"),
+    ("columns", "SELECT table_schema, table_name, column_name, data_type, is_nullable,"
+                " coalesce(column_default, '') FROM information_schema.columns"
+                " WHERE table_schema IN (SELECT nspname FROM pg_namespace n WHERE {ns}) ORDER BY 1, 2, 3"),
+    ("constraints", "SELECT n.nspname, t.relname, co.conname, pg_get_constraintdef(co.oid)"
+                    " FROM pg_constraint co JOIN pg_class t ON t.oid = co.conrelid"
+                    " JOIN pg_namespace n ON n.oid = t.relnamespace WHERE {ns} ORDER BY 1, 2, 3"),
+    ("indexes", "SELECT schemaname, tablename, indexname, indexdef FROM pg_indexes"
+                " WHERE schemaname IN (SELECT nspname FROM pg_namespace n WHERE {ns}) ORDER BY 1, 2, 3"),
+    ("functions", "SELECT n.nspname, p.proname, md5(pg_get_functiondef(p.oid)), coalesce(p.proacl::text, '')"
+                  " FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
+                  " WHERE {ns} AND p.prokind IN ('f', 'p') ORDER BY 1, 2, 3"),
+    ("triggers", "SELECT n.nspname, c.relname, t.tgname, pg_get_triggerdef(t.oid)"
+                 " FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid"
+                 " JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {ns} AND NOT t.tgisinternal ORDER BY 1, 2, 3"),
+    ("schemas", "SELECT n.nspname, pg_get_userbyid(n.nspowner), coalesce(n.nspacl::text, '')"
+                " FROM pg_namespace n WHERE {ns} ORDER BY 1"),
+    ("default_privileges", "SELECT coalesce(n.nspname, ''), d.defaclobjtype, d.defaclacl::text"
+                           " FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace"
+                           " ORDER BY 1, 2, 3"),
+    ("extensions", "SELECT extname, extversion FROM pg_extension ORDER BY 1"),
+)
+SYSTEM_NS = "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'"
+
+
+def catalog(db):
+    """A digest of the database's catalog and of each table's row count, with the parts."""
+    parts = {}
+    with psycopg.connect(dsn(db)) as c:
+        for name, q in CATALOG_QUERIES:
+            parts[name] = [list(map(str, r)) for r in c.execute(q.format(ns=SYSTEM_NS)).fetchall()]
+        tables = [r for r in parts["relations"] if r[2] in ("r", "p")]
+        parts["row_counts"] = [[sch, rel, str(c.execute(
+            psycopg.sql.SQL("SELECT count(*) FROM {}.{}").format(
+                psycopg.sql.Identifier(sch), psycopg.sql.Identifier(rel))).fetchone()[0])]
+            for sch, rel, _k, _a in tables]
+    blob = json.dumps(parts, sort_keys=True).encode()
+    return hashlib.sha256(blob).hexdigest()
+
+
+def recorded_versions(db):
+    """The versions recorded as applied, after checking every recorded digest is current."""
+    with psycopg.connect(dsn(db)) as c:
+        migrate.current_version(c)       # raises schema_unsupported on an unknown or changed step
+        if not c.execute("SELECT to_regclass('upms_migration.record') IS NOT NULL").fetchone()[0]:
+            return [], []
+        rows = c.execute("SELECT version, state FROM upms_migration.record ORDER BY version").fetchall()
+    return [v for v, s in rows if s == "applied"], [v for v, s in rows if s != "applied"]
 
 
 MIGRATE_CHILD = """
@@ -129,7 +190,7 @@ def main():
     out["versions"]["postgres"] = run("postgres", "-V").stdout.strip()
     out["versions"]["psycopg"] = psycopg.__version__
     out["versions"]["code_schema_version"] = migrate.CODE_VERSION
-    out["versions"]["migration_digest"] = migrate.MIGRATIONS[0].digest()
+    out["versions"]["migration_digests"] = {m.version: m.digest() for m in migrate.MIGRATIONS}
     t = time.monotonic()
     run("initdb", "-D", DATA, "--data-checksums", "-A", "peer", "-E", "UTF8", "--locale=C", "-U", USER)
     out["initdb_s"] = round(time.monotonic() - t, 2)
@@ -147,6 +208,22 @@ def main():
                         "seconds": round(time.monotonic() - t, 2),
                         "rerun_applied": migrate.migrate(dsn("upms")).applied}
 
+    # Reference catalogs: an empty database, the migration record alone, and
+    # each version k migrated from empty with exactly the first k migrations.
+    create_db("ref_empty")
+    refs = {0: {catalog("ref_empty")}}
+    for k in range(0, migrate.CODE_VERSION + 1):
+        create_db(f"ref{k}")
+        migrate.migrate(dsn(f"ref{k}"), migrate.MIGRATIONS[:k])
+        refs.setdefault(k, set()).add(catalog(f"ref{k}"))
+    clean = catalog("upms")
+    out["migration"]["clean_equals_reference"] = refs[migrate.CODE_VERSION] == {clean}
+    # The comparison can tell the states apart: two forms at 0, one per version after.
+    all_refs = [d for k in sorted(refs) for d in sorted(refs[k])]
+    out["migration"]["reference_catalogs"] = {k: len(refs[k]) for k in sorted(refs)}
+    out["migration"]["reference_catalogs_distinct"] = (len(set(all_refs)) == len(all_refs)
+                                                      == migrate.CODE_VERSION + 2)
+
     # 2. interrupted migrations
     rng = random.Random(20261108)
     for i in range(ROUNDS):
@@ -161,9 +238,14 @@ def main():
         out_round = {"round": i, "kill_after_s": round(delay, 3), "child_rc": child.returncode}
         start()
         ver, schemas = state(db)
-        out_round["after_restart"] = {"version": ver, "upms_schemas": schemas}
-        out_round["consistent"] = (ver == 0 and schemas == 0) or (ver == 1 and schemas == 3)
+        applied, unfinished = recorded_versions(db)
+        out_round["after_restart"] = {"version": ver, "upms_schemas": schemas,
+                                      "applied": applied, "unfinished": unfinished}
+        out_round["consistent"] = (0 <= ver <= migrate.CODE_VERSION and not unfinished
+                                   and applied == list(range(1, ver + 1))
+                                   and catalog(db) in refs[ver])
         out_round["remigrated_version"] = migrate.migrate(dsn(db)).version
+        out_round["remigrated_equals_clean"] = catalog(db) == clean
         out["interrupted_migration"].append(out_round)
 
     # 3. acknowledged commits survive postmaster kills
@@ -239,7 +321,11 @@ def main():
                                       for r in out["crash_rounds"]),
         "checksums_ok": chk.returncode == 0,
         "migrations_apply": out["migration"]["version"] == migrate.CODE_VERSION,
-        "interrupted_migrations_consistent": all(r["consistent"] and r["remigrated_version"] == 1
+        "clean_migration_equals_reference": out["migration"]["clean_equals_reference"],
+        "reference_catalogs_distinct": out["migration"]["reference_catalogs_distinct"],
+        "interrupted_migrations_consistent": all(r["consistent"]
+                                                 and r["remigrated_version"] == migrate.CODE_VERSION
+                                                 and r["remigrated_equals_clean"]
                                                  for r in out["interrupted_migration"]),
         "no_acknowledged_commit_lost": all(r["missing_after_recovery"] == 0 and r["acked_event_missing"] == 0
                                            for r in out["crash_rounds"]),
@@ -248,6 +334,22 @@ def main():
             and r["result_differs_from_acknowledged"] == 0 for r in out["crash_rounds"]),
         "positions_increase_in_ack_order": all(r["positions_increase_in_ack_order"]
                                                for r in out["crash_rounds"]),
+    }
+    out["versions_reached_by_kills"] = sorted({r["after_restart"]["version"]
+                                               for r in out["interrupted_migration"]})
+    # A child that exited 0 finished migrating before the kill: that round tests restart, not interruption.
+    out["kills_before_migration_finished"] = sum(1 for r in out["interrupted_migration"] if r["child_rc"] != 0)
+    out["limits"] = {
+        "kills": "postmaster SIGKILL only: no power loss, operating-system crash or storage fault",
+        "kill_points": "kill times are drawn at random over the clean migration's duration; which versions"
+                       " they reach is recorded, not required, so a kill inside a given migration may not occur",
+        "catalog": "the catalog comparison covers relations, columns, constraints, indexes, functions,"
+                   " triggers, schemas, default privileges, extensions and row counts; not roles, which are"
+                   " cluster-wide, nor statistics or physical layout",
+        "allocation": "no allocated volume or quota is exercised (profile 3.4: upmsd's own disk admission)",
+        "schema": "empty databases only: no migration of a populated earlier-version database",
+        "oracle": "the catalog digest's power to tell states apart is checked only on the reference"
+                  " databases (reference_catalogs_distinct), not by an injected partial migration",
     }
     json.dump(out, sys.stdout, indent=1)
     print()
