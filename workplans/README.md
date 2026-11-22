@@ -509,5 +509,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate1a_Core_Implementation_Workplan_Candidate_4.md` | Proposed workplan | **Current candidate**: increments 8 to 20 (walking skeleton; serving plane; retrieval; capture; lifecycle; purge and key destruction; replica contract under F-MODE; command line and remaining restore; calibration; adoption; freeze; qualification), closure at 16, 18 and 20; owner decisions in §6 |
 | `UPMS_Review_Request_Gate1a_Core_Implementation_Workplan_Candidate_4.md` | Review request (to Astra) | Candidate 4 |
 | `UPMS_Gate1a_Core_Implementation_Workplan_Candidate_4_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for candidate 4 as a plan fit to put to the owner and begin increment 8 under (option A's replica work included; option B not pre-approved) |
+| `UPMS_Owner_Decisions_Gate1a_Core_Workplan_2026-11-22.md` | Owner decision record | D-183: workplan candidate 4 approved as the cycle plan, increment 8 may begin; D-184: option (A), the replica contract built and tested against F-MODE `replica`, deployment archive-only, no physical-secondary qualification |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
