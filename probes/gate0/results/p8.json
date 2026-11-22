@@ -1,0 +1,292 @@
+{
+  "a3_test_restore": {
+    "ok": true,
+    "scope_keys_missing": []
+  },
+  "aborted_rotation": {
+    "candidate": [
+      "abandoned"
+    ],
+    "candidate_in_kms": false,
+    "forms_wrapped_under_the_candidate": 455,
+    "keys_and_scope_unchanged": true,
+    "opened": {
+      "checked": 220,
+      "failed": 0,
+      "opened": 220
+    },
+    "rows": 455,
+    "stopped_after_every_row_rewritten": true
+  },
+  "archives": {
+    "files_at_search": {
+      "local": 1,
+      "remote": 1
+    },
+    "names": {
+      "a1": 2,
+      "a2": 2,
+      "a3": 2
+    },
+    "runs": 3
+  },
+  "checks": {
+    "aborted_rotation_leaves_no_usable_candidate": true,
+    "archive_after_rotations_restores_every_key": true,
+    "barriers_enforced_when_down": true,
+    "destroy": true,
+    "destruction_deferred_while_a_copy_may_exist": true,
+    "every_copy_found_is_listed": true,
+    "none_missing_from_the_search": true,
+    "reads_resume": true,
+    "rotate": true,
+    "rotation_refused_when_down": true,
+    "search_reached_each_kind_of_copy": true,
+    "unwrap_denied_when_down": true,
+    "wrap_unwrap": true
+  },
+  "cleanup": {
+    "cluster_stopped": true,
+    "committer_closed": true,
+    "work": "removed"
+  },
+  "destruction": {
+    "absent_after": true,
+    "completed": true,
+    "deferred": null,
+    "kms_removed": false,
+    "old_form_unwraps": false,
+    "opened": {
+      "checked": 220,
+      "failed": 0,
+      "opened": 220
+    },
+    "present_after_commit": true,
+    "state": "destroyed"
+  },
+  "destruction_deferred": {
+    "after_a2": {
+      "deferred": [
+        "archive_copies"
+      ],
+      "holders": [
+        [
+          "remote",
+          "provider_held"
+        ]
+      ]
+    },
+    "with_both_a1_copies": {
+      "deferred": [
+        "archive_copies"
+      ],
+      "holders": [
+        [
+          "remote",
+          "provider_held"
+        ],
+        [
+          "local",
+          "replaced"
+        ]
+      ]
+    }
+  },
+  "finished_utc": "2026-11-22T03:23:19+00:00",
+  "inventory": {
+    "aborted_forms_found": 220,
+    "expected_archive_holders": 860,
+    "expired_cache_copies_found": 1,
+    "failures": [],
+    "listed_but_inaccessible": 420,
+    "missing_from_search": 0,
+    "places_searched": {
+      "archive_files": 2,
+      "cache_entries": 2,
+      "database_tables": 42,
+      "instance_files": 232,
+      "postgresql_files": {
+        "heap": 1390,
+        "other": 86,
+        "wal": 2
+      }
+    },
+    "sample": [
+      {
+        "forms_recorded": 6,
+        "found": 6,
+        "inaccessible": [
+          {
+            "copy": "archive",
+            "name": "upms-p8-ww5vtydq-20261122T032058Z-b8f2ed65.upmsarc",
+            "state": "provider_held",
+            "target_id": "lxtm2ingffa5ochxtt44rzbzbe"
+          },
+          {
+            "copy": "archive",
+            "name": "upms-p8-ww5vtydq-20261122T032108Z-a7f748b7.upmsarc",
+            "state": "provider_held",
+            "target_id": "lxtm2ingffa5ochxtt44rzbzbe"
+          }
+        ],
+        "listed": 11,
+        "missing": [],
+        "unit": "sr3ieow6h6nehkjjgeestldefe",
+        "unlisted": []
+      },
+      {
+        "forms_recorded": 6,
+        "found": 5,
+        "inaccessible": [
+          {
+            "copy": "archive",
+            "name": "upms-p8-ww5vtydq-20261122T032058Z-b8f2ed65.upmsarc",
+            "state": "provider_held",
+            "target_id": "lxtm2ingffa5ochxtt44rzbzbe"
+          },
+          {
+            "copy": "archive",
+            "name": "upms-p8-ww5vtydq-20261122T032108Z-a7f748b7.upmsarc",
+            "state": "provider_held",
+            "target_id": "lxtm2ingffa5ochxtt44rzbzbe"
+          }
+        ],
+        "listed": 10,
+        "missing": [],
+        "unit": "qrf5htav6j67ccoqxmcyz4ylsq",
+        "unlisted": []
+      },
+      {
+        "forms_recorded": 6,
+        "found": 5,
+        "inaccessible": [
+          {
+            "copy": "archive",
+            "name": "upms-p8-ww5vtydq-20261122T032058Z-b8f2ed65.upmsarc",
+            "state": "provider_held",
+            "target_id": "lxtm2ingffa5ochxtt44rzbzbe"
+          },
+          {
+            "copy": "archive",
+            "name": "upms-p8-ww5vtydq-20261122T032108Z-a7f748b7.upmsarc",
+            "state": "provider_held",
+            "target_id": "lxtm2ingffa5ochxtt44rzbzbe"
+          }
+        ],
+        "listed": 10,
+        "missing": [],
+        "unit": "2sr3ilsklbohvctwzmsgq6qxhe",
+        "unlisted": []
+      }
+    ],
+    "units": 220,
+    "unlisted_copies": 0
+  },
+  "kms": "LocalKeyStore (profile option c; not a qualifying KMS)",
+  "kms_down": {
+    "barrier": {
+      "epoch_advanced": true,
+      "older_right_fenced": true,
+      "send_refused": "release_revoked"
+    },
+    "cached_refused_after_barrier": true,
+    "cached_served_before_barrier": true,
+    "reads_resume": {
+      "checked": 220,
+      "failed": 0,
+      "opened": 220
+    },
+    "rotation_changed_nothing": true,
+    "rotation_refused": true,
+    "unwraps": {
+      "attempted": 220,
+      "denied_payload_unavailable_kms": 220
+    }
+  },
+  "level": "library (increment 7)",
+  "limits": {
+    "concurrency": "races between a rotation's activation, its abandonment and complete_destructions are argued from source, not executed",
+    "destruction": "F-I7-02: no exit from provider_held is implemented, so a version represented in a remote archive stays deferred; only a version cut into no archive is destroyed here",
+    "file_classes": "PostgreSQL files are classed by pathname syntax only (relation file, log segment), not by catalog membership, page structure or log provenance; files so named in the fresh cluster are assumed to be PostgreSQL's",
+    "provider_held": "replaced remote copies are listed but cannot be searched (the provider may keep them); none_missing_from_the_search excludes them, counted in listed_but_inaccessible, so it is not an unqualified profile 0.60 section 6 completeness verdict",
+    "remote_target": "rclone's local backend in the work directory, a stand-in for Google Drive: nothing leaves the machine, and no provider's retention, trash or versions are exercised",
+    "search_method": "exact substring search for each recorded form's bytes, header and body after the format byte, and the unit's key_id; not a write-ahead-log or page decoder",
+    "snapshot": "a checkpoint precedes the search; PostgreSQL's files are not a frozen physical snapshot, and representations overwritten before the search are not shown to have existed",
+    "staging": "the run exercises the writer's ordinary staging lifecycle, not crashed, relocated or uninspectable staging (tested in tests/test_keys.py, not here)"
+  },
+  "outcome": "pass",
+  "parameters": {
+    "after": 20,
+    "events": 200
+  },
+  "probe": "P-8",
+  "profile": "0.60",
+  "reasons": [],
+  "rotation": {
+    "new": "live",
+    "old": "retired",
+    "opened": {
+      "checked": 220,
+      "failed": 0,
+      "opened": 220
+    },
+    "rewrapped": 407,
+    "version": 2
+  },
+  "started_utc": "2026-11-22T03:20:34+00:00",
+  "versions": [
+    {
+      "created_position": 1,
+      "destroyed_position": null,
+      "retired_position": 410,
+      "scope_id": "cfoxa3mc63epnoqf5kazkdqbqa",
+      "state": "retired",
+      "version": 1
+    },
+    {
+      "created_position": 409,
+      "destroyed_position": null,
+      "retired_position": 464,
+      "scope_id": "cfoxa3mc63epnoqf5kazkdqbqa",
+      "state": "retired",
+      "version": 2
+    },
+    {
+      "created_position": 461,
+      "destroyed_position": 462,
+      "retired_position": null,
+      "scope_id": "cfoxa3mc63epnoqf5kazkdqbqa",
+      "state": "abandoned",
+      "version": 3
+    },
+    {
+      "created_position": 463,
+      "destroyed_position": 467,
+      "retired_position": 466,
+      "scope_id": "cfoxa3mc63epnoqf5kazkdqbqa",
+      "state": "destroyed",
+      "version": 4
+    },
+    {
+      "created_position": 465,
+      "destroyed_position": null,
+      "retired_position": 479,
+      "scope_id": "cfoxa3mc63epnoqf5kazkdqbqa",
+      "state": "retired",
+      "version": 5
+    },
+    {
+      "created_position": 478,
+      "destroyed_position": null,
+      "retired_position": null,
+      "scope_id": "cfoxa3mc63epnoqf5kazkdqbqa",
+      "state": "live",
+      "version": 6
+    }
+  ],
+  "wrap_unwrap": {
+    "checked": 200,
+    "failed": 0,
+    "opened": 200
+  }
+}
