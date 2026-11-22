@@ -4,7 +4,7 @@ UPMS is a model-independent memory service for continuing project work by people
 
 ## Status
 
-The architecture, the Slice 1a-core specification and its evidence specification are accepted (see [`AGENTS.md`](AGENTS.md)); Gate 0 is not yet passed. Implementation of Slice 1a-core has begun in [`src/upms`](src/upms/README.md) and is not accepted. See [`workplans/README.md`](workplans/README.md) for the documents and their lineage.
+The architecture, the Slice 1a-core specification and its evidence specification are accepted (see [`AGENTS.md`](AGENTS.md)); Gate 0 was passed on 22 November 2026 (owner decision D-182, [`workplans/active/UPMS_Owner_Decision_Gate0_Passed_2026-11-22.md`](workplans/active/UPMS_Owner_Decision_Gate0_Passed_2026-11-22.md)). Implementation of Slice 1a-core has begun in [`src/upms`](src/upms/README.md) and is not accepted. See [`workplans/README.md`](workplans/README.md) for the documents and their lineage.
 
 ## Method
 
