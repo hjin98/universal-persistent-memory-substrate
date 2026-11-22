@@ -1,0 +1,364 @@
+{
+ "versions": {
+  "postgres": "postgres (PostgreSQL) 16.15",
+  "psycopg": "3.3.8",
+  "code_schema_version": 5,
+  "migration_digests": {
+   "1": "ab6b2c941cdccc28bd9a576c779f592d201dc767570e2c2a371c806eef5acf03",
+   "2": "8676c23adf23bdb3fcb6f5b7020b1e97fcd25aedae58bc4fa3be2022832b8d0c",
+   "3": "87bc314d6fc4ab2469ec143c30d8848778d2fb6c8a2489a461901b7b56de2693",
+   "4": "d67bc5a04c7d7a8601462625348e86e7b984a70794bbcfd80e1c1a2a9553fe17",
+   "5": "0e26b7f9a2acafbab326e0ed9ed3685a8aa4699a5416690282a8a7e37d753407"
+  }
+ },
+ "migration": {
+  "applied": [
+   1,
+   2,
+   3,
+   4,
+   5
+  ],
+  "version": 5,
+  "seconds": 0.92,
+  "rerun_applied": [],
+  "clean_equals_reference": true,
+  "reference_catalogs": {
+   "0": 2,
+   "1": 1,
+   "2": 1,
+   "3": 1,
+   "4": 1,
+   "5": 1
+  },
+  "reference_catalogs_distinct": true
+ },
+ "interrupted_migration": [
+  {
+   "round": 0,
+   "kill_after_s": 0.908,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 1,
+    "upms_schemas": 3,
+    "applied": [
+     1
+    ],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 1,
+   "kill_after_s": 0.415,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 3,
+    "upms_schemas": 3,
+    "applied": [
+     1,
+     2,
+     3
+    ],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 2,
+   "kill_after_s": 0.205,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0,
+    "applied": [],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 3,
+   "kill_after_s": 0.274,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0,
+    "applied": [],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 4,
+   "kill_after_s": 0.51,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 4,
+    "upms_schemas": 3,
+    "applied": [
+     1,
+     2,
+     3,
+     4
+    ],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 5,
+   "kill_after_s": 0.505,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0,
+    "applied": [],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 6,
+   "kill_after_s": 0.616,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0,
+    "applied": [],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 7,
+   "kill_after_s": 0.391,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0,
+    "applied": [],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 8,
+   "kill_after_s": 0.786,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 1,
+    "upms_schemas": 3,
+    "applied": [
+     1
+    ],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  },
+  {
+   "round": 9,
+   "kill_after_s": 0.644,
+   "child_rc": 1,
+   "child_error": "psycopg.OperationalError",
+   "after_restart": {
+    "version": 0,
+    "upms_schemas": 0,
+    "applied": [],
+    "unfinished": []
+   },
+   "consistent": true,
+   "remigrated_version": 5,
+   "remigrated_equals_clean": true
+  }
+ ],
+ "crash_rounds": [
+  {
+   "round": 0,
+   "acknowledged_total": 79,
+   "acknowledged_this_round": 79,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 1,
+   "acknowledged_total": 189,
+   "acknowledged_this_round": 110,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 2,
+   "acknowledged_total": 331,
+   "acknowledged_this_round": 142,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 3,
+   "acknowledged_total": 489,
+   "acknowledged_this_round": 158,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 4,
+   "acknowledged_total": 660,
+   "acknowledged_this_round": 171,
+   "writer_exit": "writer_exit server_gone OperationalError",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 5,
+   "acknowledged_total": 755,
+   "acknowledged_this_round": 95,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 6,
+   "acknowledged_total": 869,
+   "acknowledged_this_round": 114,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 7,
+   "acknowledged_total": 1009,
+   "acknowledged_this_round": 140,
+   "writer_exit": "writer_exit server_gone OperationalError",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 8,
+   "acknowledged_total": 1183,
+   "acknowledged_this_round": 174,
+   "writer_exit": "writer_exit server_gone AdminShutdown",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  },
+  {
+   "round": 9,
+   "acknowledged_total": 1308,
+   "acknowledged_this_round": 125,
+   "writer_exit": "writer_exit server_gone OperationalError",
+   "missing_after_recovery": 0,
+   "result_ref_differs": 0,
+   "position_differs": 0,
+   "result_differs_from_acknowledged": 0,
+   "acked_event_missing": 0,
+   "positions_increase_in_ack_order": true
+  }
+ ],
+ "initdb_s": 1.14,
+ "start_s": 0.11,
+ "settings": {
+  "data_checksums": "on",
+  "wal_level": "replica",
+  "synchronous_commit": "on",
+  "fsync": "on",
+  "listen_addresses": ""
+ },
+ "checksums": {
+  "rc": 0,
+  "output": "Checksum operation completed\nFiles scanned:   10341\nBlocks scanned:  24480\nBad checksums:  0\nData checksum version: 1"
+ },
+ "verdict": {
+  "all_crash_rounds_valid": true,
+  "checksums_ok": true,
+  "migrations_apply": true,
+  "clean_migration_equals_reference": true,
+  "reference_catalogs_distinct": true,
+  "interrupted_migrations_consistent": true,
+  "no_acknowledged_commit_lost": true,
+  "recovered_results_equal_acknowledged": true,
+  "positions_increase_in_ack_order": true
+ },
+ "versions_reached_by_kills": [
+  0,
+  1,
+  3,
+  4
+ ],
+ "migration_children_nonzero_exit": 10,
+ "rounds_recovered_below_code_version": 10,
+ "limits": {
+  "kills": "postmaster SIGKILL only: no power loss, operating-system crash or storage fault",
+  "kill_points": "kill times are drawn at random over the clean migration's duration; which versions they reach is recorded, not required, so a kill inside a given migration may not occur",
+  "catalog": "equality is of a selected catalog projection and table row counts (relations with their privileges, columns, column privileges, constraints, indexes, functions with their privileges, named triggers with their enabled state, internal triggers counted by table, function and enabled state, schemas, default privileges, extensions), not of the databases: roles (cluster-wide), effective privileges through role membership, sequence and identity state, row contents, statistics and physical layout are not compared. The references are built by the same migrator under test",
+  "interruption": "a nonzero child exit does not show that a kill landed inside a migration transaction (it may land after the last commit, or the child may fail before migrating; only the exception's type is kept). rounds_recovered_below_code_version counts the rounds that show the kill came before the last migration committed; zero such rounds is a coverage gap, not a pass of interruption",
+  "allocation": "no allocated volume or quota is exercised (profile 3.4: upmsd's own disk admission)",
+  "schema": "empty databases only: no migration of a populated earlier-version database",
+  "oracle": "the catalog digest's power to tell states apart is checked only on the reference databases (reference_catalogs_distinct), not by an injected partial migration"
+ }
+}
