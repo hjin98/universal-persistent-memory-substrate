@@ -1,0 +1,423 @@
+"""``upmsd``: the memory core's process and its socket (D4 0.51 §3.1, §3.2, §4.2, §4.3; reading I-71).
+
+``upmsd`` holds the single committer, authorization, the KMS client and the recovery-log
+writer, and serves one Unix-domain socket. ``upms`` and ``upms-mcp`` hold no database
+credential: they reach the memory only through this socket.
+
+**The socket** (§3.2) is created with mode 0600 in a directory of mode 0700 that this user
+owns. ``upmsd`` reads the peer's credentials (``SO_PEERCRED``) at accept and refuses a peer
+with another user ID before reading anything from it.
+
+**Authentication** (§4.2). The first frame is ``hello``, carrying the owner's credential and
+the transmitter's (the ``cli`` or ``mcp`` service principal's). Both are authenticated
+through the start-up gate (``credentials.Authenticator``, I-57); the owner's must be the
+tenant's human user and the transmitter's a ``cli`` or ``mcp`` service principal. Any failure
+is ``unauthenticated`` and nothing else, and the connection closes.
+
+**Operations of this increment** (increment 8a):
+
+- ``ping``;
+- ``session_open`` (§4.3), only through ``mcp``, once per connection, under the configured
+  session binding (profile §3.2: conservative, D-177);
+- ``capture_direct`` (§8.1), only through ``cli``: the owner's direct entry, with no session;
+- ``config_apply`` (§17), only through ``cli``: the owner's direct entry of the configuration
+  file ``upmsd`` was started with.
+
+While the file's digest is not the newest configuration revision (``pending``), ``upmsd``
+serves ``ping`` and ``config_apply`` only; every other operation gets
+``forbidden{reason: configuration_unapplied}`` (reading I-70).
+
+Every refusal is a D4 §18 code with content-free fields. An unexpected exception closes the
+connection and is logged by its type only, never its message.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+
+import psycopg
+
+from . import capture, config, credentials, crypto, sessions
+from .committer import CommitResult, Committer, derive_request_key
+from .db import migrate
+from .errors import UpmsError
+from .ids import is_id, new_id
+from .objectstore import ObjectStore
+from .protocol import ProtocolError, read_frame, request_id, write_frame
+from .restore import LOG_KEY_SECRET
+
+TRANSMITTERS = ("cli", "mcp")
+MAX_TEXT_FIELD = 256          # integration names, builds, session keys
+
+
+def _log(event: str, **fields: object) -> None:
+    """A content-free line on standard error: an event name and identities or classes only."""
+    parts = " ".join(f"{k}={v}" for k, v in fields.items())
+    print(f"upmsd: {event} {parts}".rstrip(), file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ the instance
+
+class Instance:
+    """What ``upmsd`` holds for one configured instance. ``core_conninfo`` and ``kms`` default to
+    the configuration's; tests pass a TCP connection and their own key store."""
+
+    def __init__(self, cfg: config.Config, *, core_conninfo: str | None = None, kms=None) -> None:
+        self.cfg = cfg
+        self.core_conninfo = core_conninfo or cfg.core_conninfo()
+        self.kms = kms if kms is not None else crypto.LocalKeyStore(cfg.key_store, create=False)
+        log_key = self.kms.get_secret(LOG_KEY_SECRET)
+        if log_key is None:
+            raise UpmsError("unauthenticated")          # an instance without its log key is not ours
+        self.committer = Committer(self.core_conninfo, cfg.tenant, self.kms, derive_request_key(log_key))
+        self.places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
+        self.authenticator = credentials.Authenticator(self.core_conninfo, self.kms)
+        self.store = ObjectStore(cfg.objects)
+
+    def start(self) -> None:
+        with psycopg.connect(self.core_conninfo, autocommit=True) as c:
+            migrate.require_current(c)                   # §5.4: upmsd only checks the version
+        self.committer.acquire()
+        self.authenticator.start(self.places)
+
+    def configuration_applied(self) -> bool:
+        with psycopg.connect(self.core_conninfo, autocommit=True) as c:
+            row = config.latest_revision(c, self.cfg.tenant)
+        return row is not None and row[1] == self.cfg.digest
+
+    def close(self) -> None:
+        self.committer.close()
+
+
+# ------------------------------------------------------------------ peers
+
+@dataclass(frozen=True)
+class Peer:
+    pid: int
+    uid: int
+    gid: int
+
+
+def peer_credentials(sock: socket.socket) -> Peer:
+    raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    pid, uid, gid = struct.unpack("3i", raw)
+    return Peer(pid, uid, gid)
+
+
+# ------------------------------------------------------------------ one connection
+
+@dataclass
+class Connection:
+    """One authenticated connection's state and its request handling."""
+
+    daemon: "Daemon"
+    peer: Peer
+    connection_id: str = field(default_factory=new_id)
+    owner: str | None = None
+    transmitter: str | None = None
+    transmitter_name: str | None = None
+    session_id: str | None = None
+
+    # -------------------------------------------------- hello
+    def hello(self, frame: dict) -> dict:
+        """Authenticate both credentials, or ``unauthenticated`` and nothing else."""
+        inst = self.daemon.instance
+        try:
+            if frame.get("op") != "hello" or set(frame) != {"op", "owner_credential", "transmitter_credential"}:
+                raise ValueError
+            owner_secret = bytes.fromhex(frame["owner_credential"])
+            transmitter_secret = bytes.fromhex(frame["transmitter_credential"])
+        except (ValueError, TypeError):
+            raise UpmsError("unauthenticated") from None
+        owner = inst.authenticator.authenticate(owner_secret)
+        transmitter = inst.authenticator.authenticate(transmitter_secret)
+        with psycopg.connect(inst.core_conninfo, autocommit=True) as c:
+            kinds = dict(c.execute(
+                "SELECT principal_id, coalesce(service_name, principal_kind) FROM canonical.principal"
+                " WHERE tenant_id = %s AND principal_id = ANY(%s)",
+                (inst.cfg.tenant, [owner, transmitter])).fetchall())
+        if kinds.get(owner) != "human" or kinds.get(transmitter) not in TRANSMITTERS:
+            raise UpmsError("unauthenticated")
+        self.owner, self.transmitter, self.transmitter_name = owner, transmitter, kinds[transmitter]
+        return {"principal": owner, "transmitter": self.transmitter_name,
+                "connection_id": self.connection_id}
+
+    # -------------------------------------------------- requests
+    def handle(self, frame: dict) -> dict:
+        """One request frame's answer. ``ProtocolError`` closes the connection."""
+        rid = request_id(frame)
+        op, args = frame.get("op"), frame.get("args", {})
+        try:
+            if not isinstance(op, str) or not isinstance(args, dict) or set(frame) - {"id", "op", "args"}:
+                raise UpmsError("plan_invalid", reason="frame")
+            handler = OPERATIONS.get(op)
+            if handler is None:
+                raise UpmsError("unsupported_in_slice", operation="unknown")
+            allowed, fn = handler
+            if self.transmitter_name not in allowed:
+                raise UpmsError("forbidden", reason="transmitter")
+            if op not in ("ping", "config_apply") and not self.daemon.configured():
+                raise UpmsError("forbidden", reason="configuration_unapplied")
+            return {"id": rid, "result": fn(self, args)}
+        except UpmsError as e:
+            return {"id": rid, **e.to_dict()}
+
+    # -------------------------------------------------- operations
+    def op_ping(self, args: dict) -> dict:
+        return {"configured": self.daemon.configured()}
+
+    def op_session_open(self, args: dict) -> dict:
+        if self.session_id is not None:
+            raise UpmsError("plan_invalid", reason="session_already_open")
+        integ = args.get("integration")
+        if (not isinstance(integ, dict) or set(integ) != {"name", "build"}
+                or not all(_short(integ[k]) for k in ("name", "build"))):
+            raise UpmsError("plan_invalid", reason="integration")
+        key, fork = args.get("session_key"), args.get("forked_from_key")
+        if (key is not None and not _short(key)) or (fork is not None and not _short(fork)):
+            raise UpmsError("plan_invalid", reason="session_key")
+        r = sessions.session_open(self.daemon.instance.committer, owner=self.owner, transmitter=self.transmitter,
+                                  request_id=_request(args), integration_name=integ["name"],
+                                  integration_build=integ["build"], binding=self.daemon.instance.cfg.binding,
+                                  session_key=key, forked_from_key=fork)
+        out = _commit_result(r)
+        if r.outcome == "committed" and "session_id" in r.result:
+            self.session_id = r.result["session_id"]
+        return out
+
+    def op_capture_direct(self, args: dict) -> dict:
+        inst = self.daemon.instance
+        text = args.get("text")
+        if not isinstance(text, str):
+            raise UpmsError("capture_rejected", reason="text")
+        modes = args.get("input_modes")
+        runs = None
+        if modes is not None:
+            if not isinstance(modes, list) or not all(
+                    isinstance(m, list) and len(m) == 3 and isinstance(m[0], int) and isinstance(m[1], int)
+                    and isinstance(m[2], str) for m in modes):
+                raise UpmsError("capture_rejected", reason="input_mode_marks")
+            runs = [capture.ClassRun(a, b, c) for a, b, c in modes]
+        scope = args.get("scope")
+        if scope is None:
+            with psycopg.connect(inst.core_conninfo, autocommit=True) as c:
+                scope = inst.committer.result_scope_for(c, self.owner, None)
+        if not is_id(scope):
+            raise UpmsError("not_found_or_unauthorized")
+        decl = args.get("declarations")
+        if decl is not None and not (isinstance(decl, list) and all(isinstance(d, dict) for d in decl)):
+            raise UpmsError("capture_rejected", reason="declaration_kind")
+        msg = args.get("source_message_id")
+        if msg is not None and not _short(msg):
+            raise UpmsError("capture_rejected", reason="source_message_id")
+        tz = args.get("time_zone")
+        if tz is not None and not _short(tz):
+            raise UpmsError("capture_rejected", reason="time_zone")
+        r = capture.capture_direct(inst.committer, inst.store, principal=self.owner, request_id=_request(args),
+                                   scope=scope, text=text.encode("utf-8"), input_modes=runs,
+                                   source_message_id=msg, declarations=decl, time_zone=tz)
+        return _commit_result(r)
+
+    def op_config_apply(self, args: dict) -> dict:
+        inst = self.daemon.instance
+        r = config.apply(inst.committer, inst.cfg, owner=self.owner, transmitter=self.transmitter,
+                         request_id=_request(args))
+        self.daemon.recheck_configuration()
+        return _commit_result(r)
+
+
+def _short(v: object) -> bool:
+    return isinstance(v, str) and 0 < len(v) <= MAX_TEXT_FIELD
+
+
+def _request(args: dict) -> str:
+    rid = args.get("request_id")
+    if not is_id(rid):
+        raise UpmsError("plan_invalid", reason="request_id")
+    return rid
+
+
+def _commit_result(r: CommitResult) -> dict:
+    return {"outcome": r.outcome, "result": r.result, "replayed": r.replayed, "position": r.position}
+
+
+OPERATIONS = {
+    "ping": (TRANSMITTERS, Connection.op_ping),
+    "session_open": (("mcp",), Connection.op_session_open),
+    "capture_direct": (("cli",), Connection.op_capture_direct),
+    "config_apply": (("cli",), Connection.op_config_apply),
+}
+
+
+# ------------------------------------------------------------------ the server
+
+class Daemon:
+    def __init__(self, instance: Instance, *, owner_uid: int | None = None) -> None:
+        self.instance = instance
+        self.owner_uid = os.geteuid() if owner_uid is None else owner_uid
+        self._configured = False
+        self._lock = threading.Lock()
+        self._listener: socket.socket | None = None
+        self._stop = threading.Event()
+
+    def configured(self) -> bool:
+        return self._configured
+
+    def recheck_configuration(self) -> None:
+        with self._lock:
+            self._configured = self.instance.configuration_applied()
+
+    # -------------------------------------------------- the socket
+    def bind(self) -> None:
+        path = self.instance.cfg.socket
+        d = os.path.dirname(path)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != self.owner_uid or stat.S_IMODE(st.st_mode) != 0o700:
+            raise RuntimeError("the socket's directory must be this user's, mode 0700")
+        try:
+            if stat.S_ISSOCK(os.lstat(path).st_mode):
+                os.unlink(path)                                   # a stale socket of an earlier run
+            else:
+                raise RuntimeError("the socket path exists and is not a socket")
+        except FileNotFoundError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            s.bind(path)
+        finally:
+            os.umask(old)
+        os.chmod(path, 0o600)
+        s.listen(16)
+        self._listener = s
+
+    def serve_forever(self) -> None:
+        assert self._listener is not None
+        self.recheck_configuration()
+        _log("serving", configured=self._configured)
+        while not self._stop.is_set():
+            try:
+                sock, _ = self._listener.accept()
+            except OSError:
+                if self._stop.is_set():
+                    break
+                raise
+            threading.Thread(target=self._serve_socket, args=(sock,), daemon=True).start()
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        if self._listener is not None:
+            try:
+                self._listener.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._listener.close()
+            try:
+                os.unlink(self.instance.cfg.socket)
+            except FileNotFoundError:
+                pass
+
+    def _serve_socket(self, sock: socket.socket) -> None:
+        with sock:
+            try:
+                peer = peer_credentials(sock)
+            except OSError:
+                return
+            if peer.uid != self.owner_uid:
+                _log("refused_peer", uid=peer.uid)                # refused before any read (§3.2)
+                return
+            rfile, wfile = sock.makefile("rb"), sock.makefile("wb")
+            try:
+                self.serve(Connection(self, peer), rfile, wfile)
+            finally:
+                rfile.close()
+                wfile.close()
+
+    def serve(self, conn: Connection, rfile, wfile) -> None:
+        """One connection: ``hello``, then requests until the peer closes."""
+        try:
+            first = read_frame(rfile)
+            if first is None:
+                return
+            try:
+                write_frame(wfile, {"result": conn.hello(first)})
+            except UpmsError:
+                write_frame(wfile, {"error": "unauthenticated"})
+                return
+            while True:
+                frame = read_frame(rfile)
+                if frame is None:
+                    return
+                write_frame(wfile, conn.handle(frame))
+        except ProtocolError:
+            _log("protocol_error", connection=conn.connection_id)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:  # noqa: BLE001: content-free, then close
+            _log("internal_error", connection=conn.connection_id, kind=type(e).__name__)
+
+
+# ------------------------------------------------------------------ PostgreSQL
+
+def pg_running(cfg: config.Config) -> bool:
+    r = subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "status"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+def pg_start(cfg: config.Config) -> None:
+    """Start the instance's cluster on its socket only (no TCP listener; profile §3.1)."""
+    opts = (f"-c listen_addresses='' -c unix_socket_directories={cfg.pg_socket_dir} -c wal_level=replica"
+            " -c synchronous_commit=on -c fsync=on")
+    subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-l",
+                    os.path.join(cfg.data_dir, "pg.log"), "-o", opts, "start"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def pg_stop(cfg: config.Config) -> None:
+    subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-m", "fast", "stop"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="upmsd")
+    ap.add_argument("--config", required=True)
+    args = ap.parse_args(argv)
+    try:
+        cfg = config.load(args.config)
+    except (OSError, config.ConfigError) as e:
+        print(f"upmsd: invalid configuration: {e}", file=sys.stderr)
+        return 2
+    started_pg = False
+    if not pg_running(cfg):
+        pg_start(cfg)
+        started_pg = True
+    inst = Instance(cfg)
+    inst.start()
+    d = Daemon(inst)
+    d.bind()
+    import signal
+
+    def stop(signum, frame):
+        d.shutdown()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        d.serve_forever()
+    finally:
+        inst.close()
+        if started_pg:
+            pg_stop(cfg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

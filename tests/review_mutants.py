@@ -821,6 +821,50 @@ MUTANTS += [
      ["test_an_expired_cached_copy_is_listed_until_removed"]),
 ]
 
+# Increment 8a: upmsd, its socket protocol, configuration and tokens (readings I-69 to I-72).
+MUTANTS += [
+    ("c8a_peer_uid_ignored", "I-71 peer credentials; §3.2", "upms/daemon.py",
+     [("            if peer.uid != self.owner_uid:\n", "            if False:\n")],
+     ["test_another_user_is_refused_before_anything_is_read"]),
+    ("c8a_owner_kind_unchecked", "I-71 hello: the owner is the human user", "upms/daemon.py",
+     [('if kinds.get(owner) != "human" or', 'if kinds.get(owner) is None or')],
+     ["test_every_wrong_pairing_is_unauthenticated_and_nothing_else"]),
+    ("c8a_transmitter_kind_unchecked", "I-71 hello: the transmitter is cli or mcp", "upms/daemon.py",
+     [("kinds.get(transmitter) not in TRANSMITTERS:", "kinds.get(transmitter) is None:")],
+     ["test_every_wrong_pairing_is_unauthenticated_and_nothing_else"]),
+    ("c8a_transmitter_gate_open", "I-71 each operation through its transmitter", "upms/daemon.py",
+     [("            if self.transmitter_name not in allowed:\n", "            if False:\n")],
+     ["test_each_operation_is_served_only_through_its_transmitter"]),
+    ("c8a_pending_served", "I-70 serve only under the newest revision", "upms/daemon.py",
+     [('            if op not in ("ping", "config_apply") and not self.daemon.configured():\n',
+       "            if False:\n")],
+     ["test_only_ping_and_config_apply_are_served_until_the_file_is_applied"]),
+    ("c8a_applied_ignores_digest", "I-70 the newest revision's digest", "upms/daemon.py",
+     [("        return row is not None and row[1] == self.cfg.digest\n", "        return row is not None\n")],
+     ["test_a_file_other_than_the_newest_revision_is_pending"]),
+    ("c8a_failed_hello_continues", "I-71 a failed hello closes the connection", "upms/daemon.py",
+     [('                write_frame(wfile, {"error": "unauthenticated"})\n                return\n',
+       '                write_frame(wfile, {"error": "unauthenticated"})\n')],
+     ["test_a_failed_hello_writes_only_unauthenticated_and_closes"]),
+    ("c8a_session_reopened", "I-71 one session per connection", "upms/daemon.py",
+     [("        if self.session_id is not None:\n", "        if False:\n")],
+     ["test_a_session_opens_once_per_connection_in_the_conservative_group"]),
+    ("c8a_token_principal_unchecked", "I-69 a token's principal", "upms/tokens.py",
+     [('data.get("t") != tenant or data.get("p") != principal', 'data.get("t") != tenant')],
+     ["test_every_refusal_is_the_same_content_free_code"]),
+    ("c8a_token_age_unchecked", "I-69 24 h", "upms/tokens.py",
+     [("    if at - issued > TOKEN_SECONDS or issued - at > CLOCK_TOLERANCE_SECONDS:\n",
+       "    if issued - at > CLOCK_TOLERANCE_SECONDS:\n")],
+     ["test_every_refusal_is_the_same_content_free_code"]),
+    ("c8a_token_kind_unbound", "I-69 the token's kind", "upms/tokens.py",
+     [("        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, kind))\n",
+       '        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, "snapshot"))\n')],
+     ["test_every_refusal_is_the_same_content_free_code"]),
+    ("c8a_config_unknown_accepted", "I-70 an invalid file stops the start", "upms/config.py",
+     [("    if unknown:\n", "    if False:\n")],
+     ["test_every_invalid_file_is_refused_with_the_field_named"]),
+]
+
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")
     control_ok, control_count, control_failing, control_tail = run_suite(src)

@@ -1,0 +1,192 @@
+"""``upms``: the owner's direct-entry front end (D4 0.51 §20; increment 8a's commands).
+
+Commands of this increment:
+
+- ``upms init``: provision a new instance (below);
+- ``upms add [TEXT] [--file F]``: direct entry (§8.1). Every form is class R in this increment:
+  a command-line argument, a file and standard input cannot show whether the text was typed, and
+  an unknown input mode is R (§8.1). Class A needs a prompt that tells typing from pasting, which
+  is not built (reading I-72);
+- ``upms config apply``: commit the configuration file as the next revision (§17);
+- ``upms ping``.
+
+Every command but ``init`` reaches the memory only through ``upmsd``'s socket.
+
+**``upms init``** (§4.2, §3.2, §5.4; reading I-72):
+
+1. Create the data directory, the owner's configuration directory and the runtime directory,
+   each new and of mode 0700.
+2. Initialize a PostgreSQL 16 cluster with data checksums, local connections only, and peer
+   authentication mapping this operating-system user to the bootstrap superuser and to the
+   service roles (``upms_core``, ``upms_worker``, ``upms_backup``): no database password
+   exists. It listens on the runtime directory's socket only.
+3. Create the database and apply the schema migrations as the bootstrap superuser.
+4. Create the key store, the recovery-log key in it, and the tenant with its credentials
+   (``credentials.provision``): the server key in the key store, each secret in a file of mode
+   0600.
+5. Write the configuration file (mode 0600) and commit it as configuration revision 1,
+   attributed to the owner through ``cli``.
+6. Stop the cluster. ``upmsd --config <file>`` starts it again.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import secrets
+import subprocess
+import sys
+
+import psycopg
+
+from . import config, credentials, crypto
+from .client import Client
+from .committer import Committer, derive_request_key
+from .db import migrate
+from .errors import UpmsError
+from .ids import new_id
+from .restore import LOG_KEY_SECRET
+
+DEFAULT_QUOTA = 64 << 30            # D-127: 64 GiB for the data directory
+GRANTED_ROLES = ("upms_core", "upms_worker", "upms_backup")
+
+
+def _new_dir(path: str) -> None:
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    os.mkdir(path, 0o700)            # refuses an existing directory: init never reuses one
+
+
+def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, database: str = "upms",
+         quota_bytes: int = DEFAULT_QUOTA, binding: str = "conservative") -> str:
+    """Provision a new instance; returns the configuration file's path."""
+    data_dir, config_dir, runtime_dir = (os.path.abspath(p) for p in (data_dir, config_dir, runtime_dir))
+    for p in (data_dir, config_dir, runtime_dir):
+        _new_dir(p)
+    for sub in ("keys", "objects", "log", "credentials"):
+        os.mkdir(os.path.join(data_dir, sub), 0o700)
+    pg_sock = os.path.join(runtime_dir, "pg")
+    os.mkdir(pg_sock, 0o700)
+    tenant = "t" + new_id()[:16]
+    raw = config.render(tenant=tenant, data_dir=data_dir, socket=os.path.join(runtime_dir, "upmsd.sock"),
+                        pg_socket_dir=pg_sock, pg_bin=os.path.abspath(pg_bin), database=database,
+                        owner_dir=config_dir, service_dir=os.path.join(data_dir, "credentials"),
+                        binding=binding)
+    cfg = config.parse(raw)
+    user = getpass.getuser()
+
+    def pg(*args: str) -> None:
+        subprocess.run([os.path.join(cfg.pg_bin, args[0]), *args[1:]], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    pg("initdb", "-D", cfg.pg_data, "--data-checksums", "-A", "peer", "-E", "UTF8", "--locale=C", "-U", user)
+    with open(os.path.join(cfg.pg_data, "pg_hba.conf"), "w") as f:
+        f.write("# upms init: local connections only, by peer identity (D4 §3.2)\n"
+                "local all all peer map=upms\n")
+    with open(os.path.join(cfg.pg_data, "pg_ident.conf"), "w") as f:
+        f.write("# upms init: this operating-system user, as the bootstrap superuser or a service role\n")
+        for role in (user, *GRANTED_ROLES):
+            f.write(f"upms {user} {role}\n")
+    from .daemon import pg_start, pg_stop
+    pg_start(cfg)
+    try:
+        with psycopg.connect(f"host={cfg.pg_socket_dir} dbname=postgres user={user}", autocommit=True) as c:
+            c.execute(f'CREATE DATABASE "{cfg.database}"')
+        migrate.migrate(cfg.super_conninfo(user))
+        kms = crypto.LocalKeyStore(cfg.key_store)
+        log_key = secrets.token_bytes(32)
+        kms.put_secret(LOG_KEY_SECRET, log_key)
+        committer = Committer(cfg.core_conninfo(), tenant, kms, derive_request_key(log_key))
+        committer.acquire()
+        try:
+            places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
+            ids = credentials.provision(committer, kms, places, quota_bytes=quota_bytes)
+            path = os.path.join(config_dir, "config.toml")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            r = config.apply(committer, cfg, owner=ids["owner"], transmitter=ids["services"]["cli"],
+                             request_id=new_id())
+            if r.outcome != "committed":
+                raise RuntimeError("the configuration revision did not commit")
+        finally:
+            committer.close()
+    finally:
+        pg_stop(cfg)
+    return path
+
+
+# ------------------------------------------------------------------ commands through upmsd
+
+def _client(cfg: config.Config) -> Client:
+    return Client.from_places(cfg.socket, credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir),
+                              "cli").connect()
+
+
+def _default_config() -> str:
+    return os.environ.get("UPMS_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "upms",
+                                                         "config.toml")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="upms")
+    ap.add_argument("--config", default=None, help="the instance's configuration file")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init")
+    p.add_argument("--data-dir", required=True)
+    p.add_argument("--config-dir", required=True)
+    p.add_argument("--runtime-dir", required=True)
+    p.add_argument("--pg-bin", required=True)
+    p = sub.add_parser("add")
+    p.add_argument("text", nargs="?")
+    p.add_argument("--file")
+    p = sub.add_parser("config")
+    p.add_argument("action", choices=["apply"])
+    sub.add_parser("ping")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "init":
+        path = init(data_dir=a.data_dir, config_dir=a.config_dir, runtime_dir=a.runtime_dir, pg_bin=a.pg_bin)
+        print(f"initialized; configuration: {path}")
+        print(f"start the memory core with: upmsd --config {path}")
+        return 0
+    try:
+        cfg = config.load(a.config or _default_config())
+    except (OSError, config.ConfigError) as e:
+        print(f"upms: invalid configuration: {e}", file=sys.stderr)
+        return 2
+    try:
+        with _client(cfg) as cl:
+            if a.cmd == "ping":
+                print(cl.call("ping"))
+            elif a.cmd == "config":
+                r = cl.call("config_apply", request_id=new_id())
+                print(f"configuration revision {r['result'].get('revision_no')}")
+            elif a.cmd == "add":
+                if a.file is not None and a.text is not None:
+                    print("upms: give text or --file, not both", file=sys.stderr)
+                    return 2
+                if a.text is not None:
+                    text, modes = a.text, None              # R: typed or pasted, unknown (§8.1)
+                elif a.file is not None:
+                    with open(a.file, encoding="utf-8") as f:
+                        text, modes = f.read(), None        # R: file input (§8.1)
+                else:
+                    text, modes = sys.stdin.read(), None    # R: input mode unknown
+                r = cl.call("capture_direct", request_id=new_id(), text=text, input_modes=modes)
+                if r["outcome"] != "committed" or "error" in r["result"]:
+                    print(f"upms: refused: {r['result'].get('error')}", file=sys.stderr)
+                    return 1
+                print(r["result"]["revision_id"])
+    except UpmsError as e:
+        print(f"upms: {e.code}", file=sys.stderr)
+        return 1
+    except (OSError, ConnectionError) as e:
+        print(f"upms: cannot reach upmsd: {type(e).__name__}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,179 @@
+"""The instance configuration file (D4 0.51 §17; reading I-70).
+
+One TOML file, validated against a versioned schema when ``upmsd`` starts; an invalid file
+stops the start. The file holds locations and settings, never a secret: the credentials
+live in their own files (§4.2) and the target credentials in rclone's (§14.5).
+
+Schema version 1::
+
+    schema = 1
+    tenant = "…"                      # the tenant this instance serves
+    data_dir = "/abs/…"               # mode 0700: keys, objects, the local log, staging
+    socket = "/abs/…/upmsd.sock"      # upmsd's socket; its directory is mode 0700
+    pg_socket_dir = "/abs/…"          # PostgreSQL listens only here (no TCP listener)
+    database = "upms"
+    pg_bin = "/abs/…"                 # PostgreSQL 16's binaries (the pinned environment's bin)
+    owner_dir = "/abs/…"              # the owner's credential (§4.2)
+    service_dir = "/abs/…"            # the service principals' credentials
+
+    [sessions]
+    binding = "conservative"          # profile 0.60 §3.2 (D-177)
+
+Every effective configuration is stored as an instance configuration revision, attributed
+and committed (``canonical.instance_config``). ``upmsd`` serves only when the file's digest
+is the newest revision's; a changed file is applied by the owner's direct entry
+(``upms config apply``), so every change, widening or narrowing, is attributed to the owner
+(reading I-70).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import tomllib
+from dataclasses import dataclass
+
+from . import sessions
+
+SCHEMA = 1
+SOCKET_PATH_MAX = 107               # sun_path, including its terminating byte
+_TOP = {"schema", "tenant", "data_dir", "socket", "pg_socket_dir", "database", "pg_bin", "owner_dir",
+        "service_dir", "sessions"}
+_PATHS = ("data_dir", "socket", "pg_socket_dir", "pg_bin", "owner_dir", "service_dir")
+
+
+class ConfigError(ValueError):
+    """The configuration file is invalid; the start stops (§17)."""
+
+
+@dataclass(frozen=True)
+class Config:
+    tenant: str
+    data_dir: str
+    socket: str
+    pg_socket_dir: str
+    database: str
+    pg_bin: str
+    owner_dir: str
+    service_dir: str
+    binding: str
+    digest: str                      # SHA-256 of the file's bytes
+
+    def settings(self) -> dict:
+        """What a configuration revision records: every setting, and no secret."""
+        return {"schema": SCHEMA, "tenant": self.tenant, "data_dir": self.data_dir, "socket": self.socket,
+                "pg_socket_dir": self.pg_socket_dir, "database": self.database, "pg_bin": self.pg_bin,
+                "owner_dir": self.owner_dir, "service_dir": self.service_dir,
+                "sessions": {"binding": self.binding}}
+
+    # Locations under the data directory (delegated layout, D4 §23).
+    @property
+    def key_store(self) -> str:
+        return os.path.join(self.data_dir, "keys", "kms.json")
+
+    @property
+    def objects(self) -> str:
+        return os.path.join(self.data_dir, "objects")
+
+    @property
+    def local_log(self) -> str:
+        return os.path.join(self.data_dir, "log", "local.log")
+
+    @property
+    def pg_data(self) -> str:
+        return os.path.join(self.data_dir, "pg")
+
+    def core_conninfo(self) -> str:
+        return f"host={self.pg_socket_dir} dbname={self.database} user=upms_core"
+
+    def super_conninfo(self, superuser: str) -> str:
+        return f"host={self.pg_socket_dir} dbname={self.database} user={superuser}"
+
+
+def parse(raw: bytes) -> Config:
+    """Validate ``raw`` against schema version 1, or raise ``ConfigError`` naming the field."""
+    try:
+        doc = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise ConfigError(f"not a TOML file: {type(e).__name__}") from None
+    unknown = set(doc) - _TOP
+    if unknown:
+        raise ConfigError(f"unknown setting: {sorted(unknown)[0]}")
+    if doc.get("schema") != SCHEMA:
+        raise ConfigError(f"schema must be {SCHEMA}")
+    for key in ("tenant", "database", *_PATHS):
+        if not isinstance(doc.get(key), str) or not doc[key]:
+            raise ConfigError(f"{key} must be a non-empty string")
+    for key in _PATHS:
+        if not os.path.isabs(doc[key]) or os.path.normpath(doc[key]) != doc[key]:
+            raise ConfigError(f"{key} must be an absolute, normalized path")
+    if len(os.fsencode(doc["socket"])) >= SOCKET_PATH_MAX:
+        raise ConfigError("socket path is too long for a Unix-domain socket")
+    if len(os.fsencode(os.path.join(doc["pg_socket_dir"], ".s.PGSQL.5432"))) >= SOCKET_PATH_MAX:
+        raise ConfigError("pg_socket_dir is too long for PostgreSQL's socket")
+    if not doc["database"].replace("_", "").isalnum():
+        raise ConfigError("database must be a plain identifier")
+    s = doc.get("sessions")
+    if not isinstance(s, dict) or set(s) != {"binding"} or s["binding"] not in sessions.BINDINGS:
+        raise ConfigError(f"sessions.binding must be one of {', '.join(sessions.BINDINGS)}")
+    return Config(doc["tenant"], doc["data_dir"], doc["socket"], doc["pg_socket_dir"], doc["database"],
+                  doc["pg_bin"], doc["owner_dir"], doc["service_dir"], s["binding"], hashlib.sha256(raw).hexdigest())
+
+
+def load(path: str) -> Config:
+    with open(path, "rb") as f:
+        return parse(f.read())
+
+
+def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bin: str, owner_dir: str,
+           service_dir: str, database: str = "upms", binding: str = "conservative") -> bytes:
+    """The file ``upms init`` writes. Values are quoted as TOML basic strings."""
+    def q(v: str) -> str:
+        if any(ch in v for ch in '"\\\n\r'):
+            raise ConfigError("a path may not hold quotes, backslashes or line breaks")
+        return f'"{v}"'
+    text = (f"schema = {SCHEMA}\ntenant = {q(tenant)}\ndata_dir = {q(data_dir)}\nsocket = {q(socket)}\n"
+            f"pg_socket_dir = {q(pg_socket_dir)}\ndatabase = {q(database)}\npg_bin = {q(pg_bin)}\nowner_dir = {q(owner_dir)}\n"
+            f"service_dir = {q(service_dir)}\n\n[sessions]\nbinding = {q(binding)}\n")
+    raw = text.encode("utf-8")
+    parse(raw)
+    return raw
+
+
+# ------------------------------------------------------------------ revisions
+
+def latest_revision(conn, tenant: str):
+    """``(revision_no, digest)`` of the tenant's newest configuration revision, or None."""
+    return conn.execute("SELECT revision_no, digest FROM canonical.instance_config WHERE tenant_id = %s"
+                        " ORDER BY revision_no DESC LIMIT 1", (tenant,)).fetchone()
+
+
+def apply(committer, cfg: Config, *, owner: str, transmitter: str, request_id: str):
+    """Commit ``cfg`` as the next configuration revision, by the owner's direct entry."""
+    from .errors import UpmsError
+
+    def authorize(txn) -> None:
+        row = txn.conn.execute(
+            "SELECT (SELECT principal_kind FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s),"
+            "       (SELECT service_name FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s)",
+            (owner, txn.tenant_id, transmitter, txn.tenant_id)).fetchone()
+        if row[0] != "human" or row[1] != "cli":       # the owner's direct entry only
+            raise UpmsError("forbidden")
+        if cfg.tenant != txn.tenant_id:
+            raise UpmsError("forbidden")
+
+    def apply_(txn) -> dict:
+        prior = latest_revision(txn.conn, txn.tenant_id)
+        if prior is not None and prior[1] == cfg.digest:
+            return {"revision_no": prior[0], "unchanged": True}
+        no = 1 if prior is None else prior[0] + 1
+        txn.insert("instance_config", {"revision_no": no, "schema_version": SCHEMA, "digest": cfg.digest,
+                                       "settings": cfg.settings(), "applied_by": owner,
+                                       "transmitter": transmitter})
+        return {"revision_no": no, "unchanged": False}
+
+    import psycopg
+    with psycopg.connect(committer.conninfo, autocommit=True) as c:
+        scope = committer.result_scope_for(c, owner, None)
+    return committer.commit(principal=owner, request_id=request_id, operation="config_apply",
+                            logical_args={"digest": cfg.digest}, result_scope=scope,
+                            authorize=authorize, apply=apply_)
