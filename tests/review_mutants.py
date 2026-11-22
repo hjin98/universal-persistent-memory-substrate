@@ -863,6 +863,28 @@ MUTANTS += [
     ("c8a_config_unknown_accepted", "I-70 an invalid file stops the start", "upms/config.py",
      [("    if unknown:\n", "    if False:\n")],
      ["test_every_invalid_file_is_refused_with_the_field_named"]),
+    # Repairs of Astra's review of increment 8a (F-I8A-01 to F-I8A-06).
+    ("c8a_path_alphabet_open", "F-I8A-01 no path carries PostgreSQL options", "upms/config.py",
+     [("        if not _PATH_CHARS.fullmatch(doc[key]):\n", "        if False:\n")],
+     ["test_every_invalid_file_is_refused_with_the_field_named"]),
+    ("c8a_apply_digest_unchecked", "F-I8A-02 apply only the file the owner supplied", "upms/daemon.py",
+     [("        if digest != inst.cfg.digest:\n", "        if False:\n")],
+     ["test_applying_a_file_other_than_the_loaded_one_is_refused"]),
+    ("c8a_bootstrap_without_revision", "F-I8A-03 the core process commits revision 1", "upms/daemon.py",
+     [("        r = config.apply(committer, cfg, owner=ids[\"owner\"], transmitter=ids[\"services\"][\"cli\"],\n"
+       "                         request_id=new_id())\n        if r.outcome != \"committed\":\n",
+       "        if False:\n")],
+     ["test_bootstrap_provisions_the_tenant_and_commits_revision_1"]),
+    ("c8a_receipt_position", "F-I8A-04 no commit position in a receipt", "upms/daemon.py",
+     [('    return {"outcome": r.outcome, "result": r.result, "replayed": r.replayed}\n',
+       '    return {"outcome": r.outcome, "result": r.result, "replayed": r.replayed, "position": r.position}\n')],
+     ["test_no_receipt_carries_a_commit_position"]),
+    ("c8a_frame_too_small", "F-I8A-05 the worst escaped inline text fits", "upms/protocol.py",
+     [("MAX_FRAME = 8 << 20\n", "MAX_FRAME = 4 << 20\n")],
+     ["test_the_worst_escaped_inline_text_fits_a_frame"]),
+    ("c8a_schema_type_unchecked", "F-I8A-06 the schema version is an integer", "upms/config.py",
+     [('    if type(doc.get("schema")) is not int or doc["schema"] != SCHEMA:', '    if doc.get("schema") != SCHEMA:')],
+     ["test_every_invalid_file_is_refused_with_the_field_named"]),
 ]
 
 def main(out: str) -> int:

@@ -226,7 +226,14 @@ class Connection:
         return _commit_result(r)
 
     def op_config_apply(self, args: dict) -> dict:
+        """Apply the file ``upmsd`` loaded, and only if it is the file the owner supplied: a
+        changed file needs a restart with it first (F-I8A-02)."""
         inst = self.daemon.instance
+        digest = args.get("digest")
+        if not (isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)):
+            raise UpmsError("plan_invalid", reason="digest")
+        if digest != inst.cfg.digest:
+            raise UpmsError("forbidden", reason="configuration_restart_required")
         r = config.apply(inst.committer, inst.cfg, owner=self.owner, transmitter=self.transmitter,
                          request_id=_request(args))
         self.daemon.recheck_configuration()
@@ -245,7 +252,9 @@ def _request(args: dict) -> str:
 
 
 def _commit_result(r: CommitResult) -> dict:
-    return {"outcome": r.outcome, "result": r.result, "replayed": r.replayed, "position": r.position}
+    """A receipt: the outcome and the result's identities. The commit position is a consistency
+    value and leaves ``upmsd`` only as an opaque token (§5.1; F-I8A-04)."""
+    return {"outcome": r.outcome, "result": r.result, "replayed": r.replayed}
 
 
 OPERATIONS = {
@@ -387,9 +396,34 @@ def pg_stop(cfg: config.Config) -> None:
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def bootstrap(cfg: config.Config, *, quota_bytes: int, core_conninfo: str | None = None) -> None:
+    """``upms init``'s canonical and key-store work, done in the core process (§3.1, §3.2;
+    F-I8A-03): create the key store with the recovery-log key, the tenant with its
+    credentials (the server key in the key store, each secret in a file of mode 0600), and
+    commit the configuration file as revision 1, attributed to the owner through ``cli``.
+    The database exists and its schema is migrated, by the bootstrap superuser (§5.4)."""
+    import secrets
+    kms = crypto.LocalKeyStore(cfg.key_store)
+    log_key = secrets.token_bytes(32)
+    kms.put_secret(LOG_KEY_SECRET, log_key)
+    committer = Committer(core_conninfo or cfg.core_conninfo(), cfg.tenant, kms, derive_request_key(log_key))
+    committer.acquire()
+    try:
+        ids = credentials.provision(committer, kms, credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir),
+                                    quota_bytes=quota_bytes)
+        r = config.apply(committer, cfg, owner=ids["owner"], transmitter=ids["services"]["cli"],
+                         request_id=new_id())
+        if r.outcome != "committed":
+            raise RuntimeError("the configuration revision did not commit")
+    finally:
+        committer.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="upmsd")
     ap.add_argument("--config", required=True)
+    ap.add_argument("--bootstrap", action="store_true", help="provision a new instance, then exit (upms init)")
+    ap.add_argument("--quota-bytes", type=int, default=64 << 30)
     args = ap.parse_args(argv)
     try:
         cfg = config.load(args.config)
@@ -400,20 +434,26 @@ def main(argv: list[str] | None = None) -> int:
     if not pg_running(cfg):
         pg_start(cfg)
         started_pg = True
-    inst = Instance(cfg)
-    inst.start()
-    d = Daemon(inst)
-    d.bind()
-    import signal
+    try:                                          # a cluster this run started stops on every exit
+        if args.bootstrap:
+            bootstrap(cfg, quota_bytes=args.quota_bytes)
+            print("upmsd: bootstrapped", flush=True)
+            return 0
+        inst = Instance(cfg)
+        try:
+            inst.start()
+            d = Daemon(inst)
+            d.bind()
+            import signal
 
-    def stop(signum, frame):
-        d.shutdown()
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    try:
-        d.serve_forever()
+            def stop(signum, frame):
+                d.shutdown()
+            signal.signal(signal.SIGTERM, stop)
+            signal.signal(signal.SIGINT, stop)
+            d.serve_forever()
+        finally:
+            inst.close()
     finally:
-        inst.close()
         if started_pg:
             pg_stop(cfg)
     return 0

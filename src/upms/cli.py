@@ -6,11 +6,17 @@ Commands of this increment:
 - ``upms add [TEXT] [--file F]``: direct entry (§8.1). Every form is class R in this increment:
   a command-line argument, a file and standard input cannot show whether the text was typed, and
   an unknown input mode is R (§8.1). Class A needs a prompt that tells typing from pasting, which
-  is not built (reading I-72);
-- ``upms config apply``: commit the configuration file as the next revision (§17);
+  is not built (reading I-72). ``--file`` submits the file's text inline, under the inline limit
+  of 1 MiB; §8.2's declared-file path (up to 10 MiB) is the command line's increment 16
+  (F-I8A-05);
+- ``upms config apply``: commit the configuration file as the next revision (§17), naming the
+  digest of the file read here; ``upmsd`` refuses it unless that is the file it loaded
+  (``forbidden{reason: configuration_restart_required}``, F-I8A-02);
 - ``upms ping``.
 
-Every command but ``init`` reaches the memory only through ``upmsd``'s socket.
+Every command but ``init`` reaches the memory only through ``upmsd``'s socket, and ``init`` holds no
+key store and writes no canonical table: its canonical and key-store work is done by ``upmsd``'s
+bootstrap mode, the core process (§3.1, §3.2; F-I8A-03).
 
 **``upms init``** (§4.2, §3.2, §5.4; reading I-72):
 
@@ -20,12 +26,12 @@ Every command but ``init`` reaches the memory only through ``upmsd``'s socket.
    authentication mapping this operating-system user to the bootstrap superuser and to the
    service roles (``upms_core``, ``upms_worker``, ``upms_backup``): no database password
    exists. It listens on the runtime directory's socket only.
-3. Create the database and apply the schema migrations as the bootstrap superuser.
-4. Create the key store, the recovery-log key in it, and the tenant with its credentials
-   (``credentials.provision``): the server key in the key store, each secret in a file of mode
-   0600.
-5. Write the configuration file (mode 0600) and commit it as configuration revision 1,
-   attributed to the owner through ``cli``.
+3. Create the database and apply the schema migrations as the bootstrap superuser (§5.4).
+4. Write the configuration file (mode 0600).
+5. Run ``upmsd --config <file> --bootstrap``, which creates the key store with the recovery-log key,
+   the tenant with its credentials (the server key in the key store, each secret in a file of mode
+   0600) and commits the file as configuration revision 1, attributed to the owner through
+   ``cli``; then exits.
 6. Stop the cluster. ``upmsd --config <file>`` starts it again.
 """
 from __future__ import annotations
@@ -33,19 +39,16 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
-import secrets
 import subprocess
 import sys
 
 import psycopg
 
-from . import config, credentials, crypto
+from . import config, credentials
 from .client import Client
-from .committer import Committer, derive_request_key
 from .db import migrate
 from .errors import UpmsError
 from .ids import new_id
-from .restore import LOG_KEY_SECRET
 
 DEFAULT_QUOTA = 64 << 30            # D-127: 64 GiB for the data directory
 GRANTED_ROLES = ("upms_core", "upms_worker", "upms_backup")
@@ -89,32 +92,30 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
     from .daemon import pg_start, pg_stop
     pg_start(cfg)
     try:
-        with psycopg.connect(f"host={cfg.pg_socket_dir} dbname=postgres user={user}", autocommit=True) as c:
+        with psycopg.connect(cfg.super_conninfo(user, "postgres"), autocommit=True) as c:
             c.execute(f'CREATE DATABASE "{cfg.database}"')
         migrate.migrate(cfg.super_conninfo(user))
-        kms = crypto.LocalKeyStore(cfg.key_store)
-        log_key = secrets.token_bytes(32)
-        kms.put_secret(LOG_KEY_SECRET, log_key)
-        committer = Committer(cfg.core_conninfo(), tenant, kms, derive_request_key(log_key))
-        committer.acquire()
-        try:
-            places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
-            ids = credentials.provision(committer, kms, places, quota_bytes=quota_bytes)
-            path = os.path.join(config_dir, "config.toml")
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-            r = config.apply(committer, cfg, owner=ids["owner"], transmitter=ids["services"]["cli"],
-                             request_id=new_id())
-            if r.outcome != "committed":
-                raise RuntimeError("the configuration revision did not commit")
-        finally:
-            committer.close()
+        path = os.path.join(config_dir, "config.toml")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        _bootstrap(path, quota_bytes)
     finally:
         pg_stop(cfg)
     return path
+
+
+def _bootstrap(path: str, quota_bytes: int) -> None:
+    """Run the core process's bootstrap mode on the new instance (F-I8A-03)."""
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (package_root, os.environ.get("PYTHONPATH")) if p)}
+    r = subprocess.run([sys.executable, "-P", "-m", "upms.daemon", "--config", path, "--bootstrap",
+                        "--quota-bytes", str(quota_bytes)], env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, cwd=os.path.dirname(path))
+    if r.returncode != 0 or r.stdout.strip() != b"upmsd: bootstrapped":
+        raise RuntimeError("upmsd's bootstrap failed")
 
 
 # ------------------------------------------------------------------ commands through upmsd
@@ -161,8 +162,12 @@ def main(argv: list[str] | None = None) -> int:
             if a.cmd == "ping":
                 print(cl.call("ping"))
             elif a.cmd == "config":
-                r = cl.call("config_apply", request_id=new_id())
-                print(f"configuration revision {r['result'].get('revision_no')}")
+                r = cl.call("config_apply", request_id=new_id(), digest=cfg.digest)
+                if r["outcome"] != "committed" or "error" in r["result"]:
+                    print(f"upms: refused: {r['result'].get('error')}", file=sys.stderr)
+                    return 1
+                state = "unchanged" if r["result"].get("unchanged") else "applied"
+                print(f"configuration revision {r['result'].get('revision_no')} {state}; digest {cfg.digest}")
             elif a.cmd == "add":
                 if a.file is not None and a.text is not None:
                     print("upms: give text or --file, not both", file=sys.stderr)
@@ -180,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
                 print(r["result"]["revision_id"])
     except UpmsError as e:
-        print(f"upms: {e.code}", file=sys.stderr)
+        print(f"upms: {e.code}" + "".join(f" {k}={v}" for k, v in e.fields.items()), file=sys.stderr)
         return 1
     except (OSError, ConnectionError) as e:
         print(f"upms: cannot reach upmsd: {type(e).__name__}", file=sys.stderr)

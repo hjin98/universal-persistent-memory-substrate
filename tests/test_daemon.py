@@ -148,7 +148,8 @@ class Operations(DaemonCase):
         self.assertEqual(self.call(cli, "session_open", request_id=new_id(),
                                    integration={"name": "codex", "build": "t"})["error"], "forbidden")
         self.assertEqual(self.call(mcp, "capture_direct", request_id=new_id(), text="x")["error"], "forbidden")
-        self.assertEqual(self.call(mcp, "config_apply", request_id=new_id())["error"], "forbidden")
+        self.assertEqual(self.call(mcp, "config_apply", request_id=new_id(), digest=self.cfg.digest)["error"],
+                         "forbidden")
         self.assertEqual(self.call(cli, "ping")["result"], {"configured": True})
 
     def test_an_unknown_operation_and_a_bad_frame_are_typed_refusals(self):
@@ -189,6 +190,16 @@ class Operations(DaemonCase):
         self.assertEqual(self.call(c, "session_open", request_id=new_id(),
                                    integration={"name": "codex", "build": "0.166.0"})["error"], "plan_invalid")
 
+    def test_no_receipt_carries_a_commit_position(self):
+        """F-I8A-04: a consistency position leaves upmsd only as an opaque token (§5.1)."""
+        cli, mcp = self.connection("cli"), self.connection("mcp")
+        receipts = [self.call(cli, "capture_direct", request_id=new_id(), text="no position here"),
+                    self.call(cli, "config_apply", request_id=new_id(), digest=self.cfg.digest),
+                    self.call(mcp, "session_open", request_id=new_id(), integration={"name": "codex", "build": "t"})]
+        for r in receipts:
+            self.assertEqual(set(r["result"]), {"outcome", "result", "replayed"})
+            self.assertNotIn("position", json.dumps(r))
+
     def test_malformed_arguments_are_refused_before_any_commit(self):
         c = self.connection("mcp")
         for args in ({"integration": {"name": "codex", "build": "t"}},          # no request id
@@ -214,19 +225,31 @@ class PendingConfiguration(DaemonCase):
         self.assertEqual(self.call(c, "ping")["result"], {"configured": False})
         r = self.call(c, "capture_direct", request_id=new_id(), text="x")
         self.assertEqual((r["error"], r.get("reason")), ("forbidden", "configuration_unapplied"))
-        a = self.call(c, "config_apply", request_id=new_id())["result"]
+        a = self.call(c, "config_apply", request_id=new_id(), digest=self.cfg.digest)["result"]
         self.assertEqual((a["outcome"], a["result"]["revision_no"]), ("committed", 1))
         self.assertTrue(self.d.configured())
         self.assertEqual(self.call(c, "capture_direct", request_id=new_id(), text="x")["result"]["outcome"],
                          "committed")
-        again = self.call(c, "config_apply", request_id=new_id())["result"]["result"]
+        again = self.call(c, "config_apply", request_id=new_id(), digest=self.cfg.digest)["result"]["result"]
         self.assertEqual(again, {"revision_no": 1, "unchanged": True})
         row = self.sql("SELECT applied_by, transmitter, digest, settings ->> 'tenant' FROM canonical.instance_config"
                        " WHERE tenant_id = %s", (self.tenant,))
         self.assertEqual(row, [(self.ids["owner"], self.ids["services"]["cli"], self.cfg.digest, self.tenant)])
 
+    def test_applying_a_file_other_than_the_loaded_one_is_refused(self):
+        """F-I8A-02: the owner's file must be the one upmsd loaded; a changed file needs a restart."""
+        other = make_config(self.root, self.tenant, binding="per_session")
+        c = self.connection()
+        r = self.call(c, "config_apply", request_id=new_id(), digest=other.digest)
+        self.assertEqual((r["error"], r.get("reason")), ("forbidden", "configuration_restart_required"))
+        self.assertEqual(self.call(c, "config_apply", request_id=new_id(), digest="x")["error"], "plan_invalid")
+        self.assertEqual(self.call(c, "config_apply", request_id=new_id())["error"], "plan_invalid")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.instance_config WHERE tenant_id = %s",
+                                  (self.tenant,)), [(0,)])
+        self.assertFalse(self.d.configured())
+
     def test_a_file_other_than_the_newest_revision_is_pending(self):
-        self.call(self.connection(), "config_apply", request_id=new_id())
+        self.call(self.connection(), "config_apply", request_id=new_id(), digest=self.cfg.digest)
         self.assertTrue(self.inst.configuration_applied())
         applied = self.inst.cfg
         try:
@@ -297,14 +320,77 @@ class Configuration(unittest.TestCase):
             "binding": good.replace(b'"conservative"', b'"everyone"'),
             "long socket": good.replace(b'"/a/s/u.sock"', ('"/' + "s" * 120 + '"').encode()),
             "missing": good.replace(b'database = "upms"\n', b""),
+            "schema true": good.replace(b"schema = 1", b"schema = true"),
+            "schema float": good.replace(b"schema = 1", b"schema = 1.0"),
+            # F-I8A-01: no path can carry PostgreSQL options or connection keywords.
+            "option in a path": good.replace(b'"/a/p"', b'"/a/p -c listen_addresses=127.0.0.1"'),
+            "space in a path": good.replace(b'"/a/d"', b'"/a/my data"'),
+            "keyword in a path": good.replace(b'"/a/p"', b'"/a/p\tport=5"'),
+            "quote in a path": good.replace(b'"/a/p"', b"\"/a/p'x\""),
         }
         for name, raw in bad.items():
             with self.subTest(name), self.assertRaises(config.ConfigError):
                 config.parse(raw)
 
+    def test_connection_strings_keep_the_path_as_one_value(self):
+        from psycopg.conninfo import conninfo_to_dict
+        cfg = config.parse(self.raw(pg_socket_dir="/a/p+q@r"))
+        self.assertEqual(conninfo_to_dict(cfg.core_conninfo()), {"host": "/a/p+q@r", "dbname": "upms",
+                                                                 "user": "upms_core"})
+        self.assertEqual(conninfo_to_dict(cfg.super_conninfo("u", "postgres"))["dbname"], "postgres")
+
     def test_a_path_that_would_break_the_file_is_refused(self):
         with self.assertRaises(config.ConfigError):
             self.raw(data_dir='/a/"d')
+
+
+class Frames(unittest.TestCase):
+    """F-I8A-05: the transport carries any inline capture within §8.2's 1 MiB limit."""
+
+    def test_the_worst_escaped_inline_text_fits_a_frame(self):
+        text = "\x01" * (1 << 20)                 # valid UTF-8; JSON writes each byte as six
+        w = io.BytesIO()
+        protocol.write_frame(w, {"id": 1, "op": "capture_direct", "args": {"request_id": new_id(), "text": text}})
+        self.assertGreater(len(w.getvalue()), 6 << 20)
+        self.assertEqual(protocol.read_frame(io.BytesIO(w.getvalue()))["args"]["text"], text)
+
+
+class Structure(unittest.TestCase):
+    """F-I8A-03: ``upms`` holds no key store and writes no canonical table (§3.1, §3.2)."""
+
+    def test_the_front_end_has_no_key_store_or_committer(self):
+        import inspect
+        from upms import cli
+        src = inspect.getsource(cli)
+        for name in ("LocalKeyStore", "Committer", "credentials.provision", "config.apply", "put_secret"):
+            self.assertNotIn(name, src)
+        self.assertNotIn("crypto", vars(cli))
+        self.assertIn("--bootstrap", src)
+
+
+class Bootstrap(DbCase):
+    """``upmsd --bootstrap``: the core process does init's canonical and key-store work (F-I8A-03)."""
+
+    def test_bootstrap_provisions_the_tenant_and_commits_revision_1(self):
+        root = tempfile.mkdtemp(prefix="ubs")
+        try:
+            for d in ("data", "data/keys", "owner", "services"):
+                os.mkdir(os.path.join(root, d), 0o700)
+            cfg = make_config(root, "tenant-" + new_id()[:8])
+            daemon.bootstrap(cfg, quota_bytes=1 << 30, core_conninfo=self.core_dsn)
+            kms = crypto.LocalKeyStore(cfg.key_store, create=False)
+            self.assertIsNotNone(kms.get_secret(LOG_KEY_SECRET))
+            self.assertIsNotNone(kms.get_secret(credentials.SERVER_KEY_SECRET))
+            rows = self.sql("SELECT c.revision_no, c.digest, o.principal_kind, t.service_name"
+                            " FROM canonical.instance_config c JOIN canonical.principal o ON o.principal_id = c.applied_by"
+                            " JOIN canonical.principal t ON t.principal_id = c.transmitter WHERE c.tenant_id = %s",
+                            (cfg.tenant,))
+            self.assertEqual(rows, [(1, cfg.digest, "human", "cli")])
+            for d in (cfg.owner_dir, cfg.service_dir):
+                for f in os.listdir(d):
+                    self.assertEqual(oct(os.stat(os.path.join(d, f)).st_mode & 0o777), "0o600")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 class Tokens(unittest.TestCase):
@@ -443,6 +529,23 @@ class InitCase(unittest.TestCase):
                 # No TCP listener (profile §3.1).
                 with psycopg.connect(f"host={cfg.pg_socket_dir} dbname=upms user=upms_core") as c:
                     self.assertEqual(c.execute("SHOW listen_addresses").fetchone(), ("",))
+                # config apply names the file read; an edited file is refused until a restart (F-I8A-02).
+                same = subprocess.run([*entry("cli"), "--config", path, "config", "apply"], env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(same.returncode, 0, same.stderr)
+                self.assertIn("revision 1 unchanged", same.stdout)
+                edited = os.path.join(root, "c", "edited.toml")
+                with open(path, "rb") as f:
+                    raw = f.read().replace(b'binding = "conservative"', b'binding = "per_session"')
+                with open(edited, "wb") as f:
+                    f.write(raw)
+                os.chmod(edited, 0o600)
+                other = subprocess.run([*entry("cli"), "--config", edited, "config", "apply"], env=env,
+                                       capture_output=True, text=True, timeout=60)
+                self.assertEqual(other.returncode, 1)
+                self.assertIn("configuration_restart_required", other.stderr)
+                with psycopg.connect(f"host={cfg.pg_socket_dir} dbname=upms user=upms_core") as c:
+                    self.assertEqual(c.execute("SELECT count(*) FROM canonical.instance_config").fetchone(), (1,))
             finally:
                 proc.terminate()
                 proc.wait(30)

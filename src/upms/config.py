@@ -21,16 +21,26 @@ Schema version 1::
 
 Every effective configuration is stored as an instance configuration revision, attributed
 and committed (``canonical.instance_config``). ``upmsd`` serves only when the file's digest
-is the newest revision's; a changed file is applied by the owner's direct entry
-(``upms config apply``), so every change, widening or narrowing, is attributed to the owner
-(reading I-70).
+is the newest revision's; a changed file is applied by restarting ``upmsd`` with it and the
+owner's direct entry (``upms config apply``), which names the digest of the file the owner
+supplied and is refused unless it is the file ``upmsd`` loaded (F-I8A-02). Schema version 1
+holds locations and the session binding only, none of which narrows what may be exposed, so
+none needs a recovery-log entry; a later schema that adds an exposure-narrowing setting must
+log its narrowing as §17 requires (reading I-70).
+
+**Paths** are absolute, normalized and drawn from a restricted alphabet (letters, digits and
+``. _ - + @ /``), so no path can carry PostgreSQL options or connection keywords (F-I8A-01);
+connection strings are built with libpq's own quoting.
 """
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import tomllib
 from dataclasses import dataclass
+
+from psycopg.conninfo import make_conninfo
 
 from . import sessions
 
@@ -39,6 +49,7 @@ SOCKET_PATH_MAX = 107               # sun_path, including its terminating byte
 _TOP = {"schema", "tenant", "data_dir", "socket", "pg_socket_dir", "database", "pg_bin", "owner_dir",
         "service_dir", "sessions"}
 _PATHS = ("data_dir", "socket", "pg_socket_dir", "pg_bin", "owner_dir", "service_dir")
+_PATH_CHARS = re.compile(r"/[A-Za-z0-9._+@/-]*")
 
 
 class ConfigError(ValueError):
@@ -83,10 +94,10 @@ class Config:
         return os.path.join(self.data_dir, "pg")
 
     def core_conninfo(self) -> str:
-        return f"host={self.pg_socket_dir} dbname={self.database} user=upms_core"
+        return make_conninfo(host=self.pg_socket_dir, dbname=self.database, user="upms_core")
 
-    def super_conninfo(self, superuser: str) -> str:
-        return f"host={self.pg_socket_dir} dbname={self.database} user={superuser}"
+    def super_conninfo(self, superuser: str, database: str | None = None) -> str:
+        return make_conninfo(host=self.pg_socket_dir, dbname=database or self.database, user=superuser)
 
 
 def parse(raw: bytes) -> Config:
@@ -98,7 +109,7 @@ def parse(raw: bytes) -> Config:
     unknown = set(doc) - _TOP
     if unknown:
         raise ConfigError(f"unknown setting: {sorted(unknown)[0]}")
-    if doc.get("schema") != SCHEMA:
+    if type(doc.get("schema")) is not int or doc["schema"] != SCHEMA:      # not true, not 1.0 (F-I8A-06)
         raise ConfigError(f"schema must be {SCHEMA}")
     for key in ("tenant", "database", *_PATHS):
         if not isinstance(doc.get(key), str) or not doc[key]:
@@ -106,6 +117,8 @@ def parse(raw: bytes) -> Config:
     for key in _PATHS:
         if not os.path.isabs(doc[key]) or os.path.normpath(doc[key]) != doc[key]:
             raise ConfigError(f"{key} must be an absolute, normalized path")
+        if not _PATH_CHARS.fullmatch(doc[key]):
+            raise ConfigError(f"{key} may hold only letters, digits and . _ - + @ /")
     if len(os.fsencode(doc["socket"])) >= SOCKET_PATH_MAX:
         raise ConfigError("socket path is too long for a Unix-domain socket")
     if len(os.fsencode(os.path.join(doc["pg_socket_dir"], ".s.PGSQL.5432"))) >= SOCKET_PATH_MAX:

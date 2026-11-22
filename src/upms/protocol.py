@@ -20,7 +20,9 @@ from __future__ import annotations
 import json
 from typing import BinaryIO
 
-MAX_FRAME = 4 << 20          # an inline capture is at most 1 MiB of text (§8.2), JSON-escaped
+# An inline capture is at most 1 MiB of text (§8.2); JSON escapes a control character as six
+# bytes, so its frame is at most 6 MiB plus the request's other fields (F-I8A-05).
+MAX_FRAME = 8 << 20
 MAX_ID = 1 << 53
 
 
