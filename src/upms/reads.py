@@ -1,4 +1,5 @@
-"""Read operations for agent sessions: ``expand`` (D4 0.51 §10.8, §10.9, §10.10; reading I-80).
+"""Read operations for agent sessions: ``expand`` (D4 0.51 §10.5, §10.8, §10.9, §10.10;
+readings I-80 and I-82).
 
 ``expand{revision, span?, neighbors?, detail?, max_content?, task_ref?, continuation?}`` returns
 an event revision's original text under current eligibility:
@@ -11,9 +12,25 @@ an event revision's original text under current eligibility:
 - ``detail: index``, which ``expand`` does not serve, is answered at ``excerpt``, the smallest
   layer it serves, and the envelope states the layer served (§10.8's layer rule).
 
-The content part is a text rendering: the data notice, a citation of the revision with its byte
-range, spans, source classes and attribution, the text, and the limitations a recall-class
-result carries in text (execution status, skipped parts, capture gaps, the scope note; §10.5).
+**Eligibility** is the complete authorization owner's (``authz.require``): rights on the
+target, then restore containment (§14.6), so a reader of a contained scope gets
+``scope_contained`` and anyone else ``not_found_or_unauthorized`` (F-I8B-01). It is checked,
+with the row, its spans and the position seen, in one read-only snapshot: once before the
+release right is taken, again after it (§13.2), and the release commit checks it a third time.
+
+**The content part** is two texts, both counted in ``C_ref`` (§10.10 sizes "JSON and text
+rendering"; reading I-82):
+
+1. the operation's JSON, a ``MemoryResult`` (core §10.3 with D4 §10.5's additions) with every
+   field present, ``null`` or empty where ``expand`` has nothing to report. It carries no memory
+   text: identities, byte ranges, classes, attribution and coverage. Its ``items[]`` has one
+   item whose ``source_classes`` are the record's canonical classes (F-I8B-02), with the classes
+   observed on the returned spans beside them as ``span_classes``;
+2. the text rendering: the data notice, a citation of the revision with its byte range, spans,
+   the record's source classes, the spans' observed classes and attribution, the text, and the
+   limitations a recall-class result carries in text (execution status, skipped parts, capture
+   gaps, the scope note; §10.5).
+
 A result cut to its bound reports what it returned of the whole and a continuation: an opaque
 token (``tokens`` kind ``continuation``, 1 h) bound to the principal, the session and the
 position in the text, revalidated against current eligibility on use (§10.9, TOKEN-1).
@@ -22,12 +39,14 @@ it (``source integrity verified``).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import psycopg
 
 from . import authz, crypto, tokens
 from .capture import parse_payload_ref
 from .committer import Committer
-from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, Delivery, NothingFits, Outbound
+from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, Delivery, NothingFits, Outbound, render
 from .errors import UpmsError
 from .ids import is_id
 from .objectstore import ObjectStore, ObjectUnavailable
@@ -38,6 +57,8 @@ MAX_NEIGHBORS = 16
 CAPTURE_GAP = "turns not saved through UPMS tools are not captured"
 SCOPE_NOTE = "results cover only records you may read"
 ARGUMENTS = {"revision", "span", "chunk", "neighbors", "detail", "max_content", "task_ref", "continuation"}
+# MemoryResult dimensions this increment does not evaluate for expand: stated, never guessed (I-82).
+NOT_EVALUATED = ["index", "embedding", "structure", "screening", "traversal", "objections", "projections"]
 
 
 def served_layer(requested: str | None, served: tuple[str, ...] = SERVED, default: str = "excerpt") -> str:
@@ -51,13 +72,30 @@ def served_layer(requested: str | None, served: tuple[str, ...] = SERVED, defaul
     return max(smaller, key=LAYERS.index) if smaller else min(served, key=LAYERS.index)
 
 
-def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object):
-    """The readable event revision's row and spans, or the indistinguishable refusal (§7.2)."""
-    if not is_id(revision) or "r" not in authz.rights_on(conn, caller, revision):
+@dataclass(frozen=True)
+class Target:
+    """A readable event revision as one snapshot saw it."""
+
+    scope: str
+    channel: str
+    witness: str
+    payload_ref: str
+    key: tuple | None                  # (key_id, version, wrapped, scope_key_ref) of its live unit key
+    record_classes: list[str]
+    archive_state: str
+    spans: list[tuple]                 # (span_no, byte_start, byte_end, source_class)
+    position: int                      # the tenant's last commit position the snapshot saw
+
+
+def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object) -> Target:
+    """The readable event revision, or §7.2's indistinguishable refusal, or ``scope_contained``
+    for a reader of a contained scope (§14.6). ``conn`` should be a snapshot (``read_snapshot``)."""
+    if not is_id(revision):
         raise UpmsError("not_found_or_unauthorized")
+    authz.require(conn, caller, revision, "r")
     row = conn.execute(
         "SELECT r.home_scope, e.channel, e.witness_principal, e.payload_ref, k.key_id, k.key_version,"
-        "       k.wrapped_key, k.scope_key_ref"
+        "       k.wrapped_key, k.scope_key_ref, r.source_classes, r.archive_state"
         " FROM canonical.record r JOIN canonical.event e USING (revision_id)"
         " LEFT JOIN canonical.key_inventory k ON k.key_kind = 'unit_data' AND k.state = 'live'"
         "  AND k.subject_ref = r.revision_id AND k.tenant_id = r.tenant_id"
@@ -67,15 +105,31 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
     spans = conn.execute("SELECT span_no, byte_start, byte_end, source_class FROM canonical.span"
                          " WHERE revision_id = %s AND tenant_id = %s ORDER BY span_no",
                          (revision, tenant)).fetchall()
-    return row, spans
+    position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
+                            (tenant,)).fetchone()[0]
+    key = None if row[4] is None else (row[4], row[5], bytes(row[6]), row[7])
+    return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position)
 
 
-def _text(committer: Committer, store: ObjectStore, row) -> bytes:
-    _, _, _, payload_ref, key_id, version, wrapped, scope_key_ref = row
-    if key_id is None:
+def read_snapshot(conninfo: str) -> psycopg.Connection:
+    """A read-only REPEATABLE READ connection: every statement of one check sees one snapshot."""
+    conn = psycopg.connect(conninfo)
+    conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    conn.read_only = True
+    return conn
+
+
+def _eligible(committer: Committer, caller: authz.Caller, revision: object) -> Target:
+    with read_snapshot(committer.conninfo) as c:
+        return target(c, caller, committer.tenant_id, revision)
+
+
+def _text(committer: Committer, store: ObjectStore, t: Target) -> bytes:
+    if t.key is None:
         raise UpmsError("payload_unavailable", reason="key")
-    unit, digest, _ = parse_payload_ref(payload_ref)
-    key = committer.unwrap(key_id, version, unit, bytes(wrapped), scope_key_ref)
+    key_id, version, wrapped, scope_key_ref = t.key
+    unit, digest, _ = parse_payload_ref(t.payload_ref)
+    key = committer.unwrap(key_id, version, unit, wrapped, scope_key_ref)
     try:
         sealed = store.get(unit, digest)
     except ObjectUnavailable:
@@ -101,6 +155,54 @@ def check_args(args: dict) -> None:
     t = args.get("task_ref")
     if t is not None and not (isinstance(t, str) and 0 < len(t) <= 128):
         raise UpmsError("plan_invalid", reason="task_ref")
+    if args.get("continuation") is None and args.get("revision") is None:
+        raise UpmsError("plan_invalid", reason="revision")
+
+
+def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, detail: str, a: int, end: int,
+                  lo: int, hi: int, chosen: list[tuple], span_classes: list[str], status: str,
+                  continuation: str | None) -> dict:
+    """``expand``'s ``MemoryResult`` (core §10.3, D4 §10.5): every field present, ``null`` or
+    empty where ``expand`` has nothing to report; no memory text (reading I-82)."""
+    item = {
+        "revision_ref": revision,
+        "selected_span": {"bytes": [a, end], "of": [lo, hi],
+                          "spans": [chosen[0][0], chosen[-1][0]] if chosen else None},
+        "source_refs": [], "judgment_refs": [], "statement_refs": [], "flag_refs": [],
+        "source_classes": t.record_classes, "span_classes": span_classes,
+        "attribution": {"channel": t.channel, "witness": t.witness},
+        "modality": None, "act_state": None,            # an event carries no modality (core §5.1)
+        "conditions": None, "synthesis": None, "standing_ref": None,
+        "applicable_objection_refs": [], "review_obligation_refs": [], "freshness": None,
+        "qualifications": [], "restriction_tags": [], "correction_or_deletion_status": None,
+        "archive_state": t.archive_state, "via": "original",
+        "exact_facts": {"source_integrity": "verified", "eligible_at": snapshot, "population_member": True,
+                        "route_matches": []},
+        "interpretation_facts": [], "assessments": [],
+    }
+    return {
+        "operation": "expand", "query_id": None, "intent": None, "plan_ref": None,
+        "effective_scope": [t.scope], "time_constraints": None,
+        "snapshot_position": snapshot, "index_watermarks": None, "projection_versions": None,
+        "barrier_epoch": None, "vocabulary_version": None, "lineage_exclusions_applied": [],
+        "release_record_ref": release_id, "detail": detail,
+        "groups": {"exact": [revision], "similarity_only": []},
+        "items": [item],
+        "coverage": {
+            "execution": {"total": {"status": "exact", "returned": 1, "total": 1},
+                          "text": {"status": status, "returned_bytes": end - a, "total_bytes": hi - lo}},
+            "capture": {"known_gaps": [CAPTURE_GAP]},
+            "availability": {"unavailable": 0},
+            "processing": {"unprocessed": {"revision": revision,
+                                           "spans": [chosen[0][0], chosen[-1][0]] if chosen else None},
+                           "not_evaluated": NOT_EVALUATED},
+            "answer_support": {"assessed": 0, "unassessed": 1},
+            "archive_included": t.archive_state != "active", "timeout": False,
+            "scope_note": SCOPE_NOTE,
+        },
+        "authorized_conflict_or_pending_correction_refs": [],
+        "continuation_token": continuation,
+    }
 
 
 def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller: authz.Caller,
@@ -122,14 +224,13 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
     else:
         revision, span = args.get("revision"), args.get("span")
         neighbors, detail = args.get("neighbors", 1), served_layer(args.get("detail"))
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
-        scope = target(c, caller, tenant, revision)[0][0]
+    scope = _eligible(committer, caller, revision).scope
 
-    def build(bound: int) -> Content:
+    def build(bound: int, release_id: str) -> Content:
         # The eligibility check runs here, after the release right was taken (§13.2).
-        with psycopg.connect(committer.conninfo, autocommit=True) as c:
-            row, spans = target(c, caller, tenant, revision)
-        text = _text(committer, store, row)
+        t = _eligible(committer, caller, revision)
+        text = _text(committer, store, t)
+        spans = t.spans
         if detail == "full" or not spans:
             lo, hi, chosen = 0, len(text), spans
         else:
@@ -140,43 +241,60 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             lo, hi = chosen[0][1], chosen[-1][2]
         a = max(lo, min(start, hi))
         body = text[a:hi].decode("utf-8")
+        snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
+                                scopes=[t.scope], position=t.position)
 
-        def render(n: int, cut: bool) -> str:
+        def continuation(end: int) -> str:
+            return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
+                                scopes=[], position=0, bind=caller.session_id,
+                                extra={"r": revision, "s": span, "n": neighbors, "d": detail, "f": end})
+
+        def parts(n: int, cut: bool) -> tuple[str, str, str | None]:
             part = body[:n]
             end = a + len(part.encode("utf-8"))
-            classes = sorted({s[3] for s in chosen if s[1] < max(end, a + 1) and s[2] > a} or {"unknown"})
+            observed = sorted({s[3] for s in chosen if s[1] < max(end, a + 1) and s[2] > a} or {"unknown"})
+            cont = continuation(end) if cut else None
+            result = render(memory_result(t=t, revision=revision, snapshot=snapshot, release_id=release_id,
+                                          detail=detail, a=a, end=end, lo=lo, hi=hi, chosen=chosen,
+                                          span_classes=observed, status="cut" if cut else "complete",
+                                          continuation=cont))
             head = (f"[record {revision} bytes {a}-{end} of {lo}-{hi}"
                     + (f" (spans {chosen[0][0]}-{chosen[-1][0]})" if chosen else "")
-                    + f"; source class {','.join(classes)}; {row[1]} by {row[2]}; status active;"
-                    f" source integrity verified]")
+                    + f"; source classes {','.join(t.record_classes)}; span classes {','.join(observed)};"
+                    f" {t.channel} by {t.witness}; status {t.archive_state}; source integrity verified]")
             tail = (f"[execution: exact; {'cut: continue with next_calls' if cut else 'skipped: none'};"
                     f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
-            return f"{DATA_NOTICE}\n{head}\n{part}\n{tail}"
+            return result, f"{DATA_NOTICE}\n{head}\n{part}\n{tail}", cont
 
-        whole = render(len(body), False)
+        def size(p: tuple[str, str, str | None]) -> int:
+            return delivery.sizer.count(p[0]) + delivery.sizer.count(p[1])
+
+        whole = parts(len(body), False)
         counts = {"items": 1, "returned_bytes": hi - a, "total_bytes": hi - lo}
-        if delivery.sizer.count(whole) <= bound:
-            return Content(whole, [revision], "complete", detail, counts)
-        lo_n, hi_n = 0, len(body)                         # the longest prefix that fits
+        if size(whole) <= bound:
+            return Content(whole[1], [revision], "complete", detail, counts, result=whole[0])
+        # The longest prefix that fits. The parts returned are the very ones whose size was
+        # checked: a fresh token's characters, and so its count, differ from another's.
+        lo_n, hi_n, best = 0, len(body), None
         while lo_n < hi_n:
             mid = (lo_n + hi_n + 1) // 2
-            if delivery.sizer.count(render(mid, True)) <= bound:
-                lo_n = mid
+            p = parts(mid, True)
+            if size(p) <= bound:
+                lo_n, best = mid, p
             else:
                 hi_n = mid - 1
-        if lo_n == 0:
-            need = min(delivery.sizer.count(whole), CLASS_LIMITS["recall"])
+        if lo_n == 0 or best is None:
+            need = min(size(whole), CLASS_LIMITS["recall"])
             raise NothingFits([{"tool": "upms_expand",
                                 "args": {"revision": revision, "detail": detail, "max_content": need},
                                 "estimated_content_ref": need}],
                               {**counts, "returned_bytes": 0})
+        result, rendering, cont = best
         end = a + len(body[:lo_n].encode("utf-8"))
-        cont = tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
-                            scopes=[], position=0, bind=caller.session_id,
-                            extra={"r": revision, "s": span, "n": neighbors, "d": detail, "f": end})
         rest = min(delivery.sizer.count(text[end:hi].decode("utf-8")), CLASS_LIMITS["recall"])
-        return Content(render(lo_n, True), [revision], "cut", detail, {**counts, "returned_bytes": end - a},
-                       [{"tool": "upms_expand", "args": {"continuation": cont}, "estimated_content_ref": rest}])
+        return Content(rendering, [revision], "cut", detail, {**counts, "returned_bytes": end - a},
+                       [{"tool": "upms_expand", "args": {"continuation": cont}, "estimated_content_ref": rest}],
+                       result=result)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="expand",
                          class_limit=CLASS_LIMITS["recall"], max_content=max_content, task_ref=task_ref,

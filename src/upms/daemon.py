@@ -25,14 +25,17 @@ is ``unauthenticated`` and nothing else, and the connection closes.
 - ``save_note`` (§8.1, §8.4) and ``expand`` (§10.8), only through ``mcp`` and only in the
   connection's session. Each answer is an agent-facing result (``delivery``): the rendered
   envelope, the content if any, and for content the release right; every refusal of these
-  operations is itself a size-accounted envelope, except ``release_unavailable``;
+  operations is itself a size-accounted envelope, except ``release_unavailable`` and
+  ``release_revoked``;
 - ``begin_send`` and ``end_send`` (§13.2), only through ``mcp``, for a right this connection
   was handed.
 
 **The send owner's process** (§13.2; reading I-81). At accept ``upmsd`` takes a process handle
 on the peer (``SO_PEERPIDFD``, else ``pidfd_open`` on the peer's process ID). When a connection
 closes, its rights still ``sending`` become ``uncertain``, and ``aborted`` once the handle
-shows the process has exited; rights handed over but never begun are cancelled.
+shows the process has exited; rights handed over but never begun are cancelled. Only a handle
+bound to the peer (``SO_PEERPIDFD``) can show that; with the fallback or no handle, the rights
+stay ``uncertain``.
 
 While the file's digest is not the newest configuration revision (``pending``), ``upmsd``
 serves ``ping`` and ``config_apply`` only; every other operation gets
@@ -137,19 +140,25 @@ SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)       # Linux 6.5 and later
 
 
 class ProcessHandle:
-    """A handle on the peer's process, taken at accept: ``wait`` returns once it has exited."""
+    """A handle on the peer's process, taken at accept: ``wait`` returns once it has exited.
 
-    def __init__(self, fd: int) -> None:
+    ``bound`` is true only for ``SO_PEERPIDFD``, which the kernel binds to the process that
+    connected. The fallback, ``pidfd_open`` on the process ID ``SO_PEERCRED`` reported, may
+    name another process if that ID was reused in between, so its exit is not taken as the
+    peer's: a right it would settle stays ``uncertain`` (reading I-81)."""
+
+    def __init__(self, fd: int, bound: bool) -> None:
         self.fd = fd
+        self.bound = bound
 
     @classmethod
     def of(cls, sock: socket.socket, pid: int) -> "ProcessHandle | None":
         try:
-            return cls(sock.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD))
+            return cls(sock.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD), True)
         except OSError:
             pass
         try:
-            return cls(os.pidfd_open(pid))
+            return cls(os.pidfd_open(pid), False)
         except (OSError, AttributeError):
             return None
 
@@ -331,14 +340,13 @@ class Connection:
         inst, caller = self.daemon.instance, self._caller()
         task_ref = args.get("task_ref")
         try:
-            if set(args) - {"request_id", "text", "marks", "declarations", "task_ref", "scope"}:
+            if set(args) - {"request_id", "text", "parts", "marks", "declarations", "task_ref", "scope"}:
                 raise UpmsError("plan_invalid", reason="argument")
             if task_ref is not None and not (isinstance(task_ref, str) and 0 < len(task_ref) <= 128):
                 raise UpmsError("plan_invalid", reason="task_ref")
-            text = args.get("text")
+            text, marks = note_text(args)
             if not isinstance(text, str):
                 raise UpmsError("capture_rejected", reason="text")
-            marks = args.get("marks", [])
             if not isinstance(marks, list) or not all(
                     isinstance(m, list) and len(m) == 3 and type(m[0]) is int and type(m[1]) is int
                     and isinstance(m[2], str) for m in marks):
@@ -418,9 +426,13 @@ class Connection:
             except Exception as e:  # noqa: BLE001: content-free; the right stays blocking
                 _log("right_unsettled", connection=self.connection_id, kind=type(e).__name__)
         self.rights.clear()
-        if uncertain and self.process is not None:
+        if uncertain and self.process is not None and self.process.bound:
             threading.Thread(target=self._abort_on_exit, args=(uncertain,), daemon=True).start()
-        elif self.process is not None:
+            return
+        if uncertain:
+            # No handle bound to the peer: no exit can be observed, so the rights stay uncertain.
+            _log("right_uncertain_unobservable", connection=self.connection_id, rights=len(uncertain))
+        if self.process is not None:
             self.process.close()
 
     def _abort_on_exit(self, rights: list[str]) -> None:
@@ -432,6 +444,33 @@ class Connection:
             _log("right_unsettled", connection=self.connection_id, kind=type(e).__name__)
         finally:
             self.process.close()
+
+
+_ORIGIN = {"own": "M", "relayed": "R", "external": "X"}
+
+
+def note_text(args: dict) -> tuple[object, object]:
+    """A note's text and byte marks: ``text`` (with ``marks``, default none), or ``parts``, each
+    ``{text, origin}`` with origin ``own``, ``relayed`` or ``external``, joined with a mark for
+    each part not in the agent's own words (``upms_save_note``'s form, §19)."""
+    if ("text" in args) == ("parts" in args) or ("parts" in args and "marks" in args):
+        raise UpmsError("plan_invalid", reason="text_or_parts")
+    if "text" in args:
+        return args["text"], args.get("marks", [])
+    parts = args["parts"]
+    if not isinstance(parts, list) or not parts:
+        raise UpmsError("plan_invalid", reason="parts")
+    text, marks, at = [], [], 0
+    for p in parts:
+        if not isinstance(p, dict) or not isinstance(p.get("text"), str) or p.get("origin") not in _ORIGIN \
+                or set(p) - {"text", "origin"}:
+            raise UpmsError("plan_invalid", reason="parts")
+        n = len(p["text"].encode("utf-8"))
+        if _ORIGIN[p["origin"]] != "M" and n:
+            marks.append([at, at + n, _ORIGIN[p["origin"]]])
+        text.append(p["text"])
+        at += n
+    return "".join(text), marks
 
 
 def _short(v: object) -> bool:

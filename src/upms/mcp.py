@@ -12,14 +12,30 @@ here rather than through the MCP SDK (D4 §22's initial default), because the se
 bracket the very write that crosses the boundary: the SDK writes a result after the handler
 returns, where ``begin_send`` and ``end_send`` cannot reach.
 
-**A tool result** is the two parts ``upmsd`` rendered, as the result's text items in order:
-the control envelope, then, if the result carries memory, the content. ``upms-mcp`` adds no
-text of its own to them. For a content-bearing result it asks ``upmsd`` to ``begin_send`` the
+**A tool result** is the parts ``upmsd`` rendered, as the result's text items in order: the
+control envelope, then, if the result carries memory, the content's two texts, the operation's
+JSON and the text rendering (§10.5, §19; reading I-82). ``upms-mcp`` adds no text of its own
+to them. For a content-bearing result it asks ``upmsd`` to ``begin_send`` the
 result's release right, writes the result within 1 s (or exits), then ``end_send``. A right
 fenced before ``begin_send`` gets ``release_revoked`` and nothing else is written; a result
 ``upmsd`` could not record gets ``release_unavailable`` and nothing else (§13.1, §13.2).
 ``upms-mcp`` exits at once when it loses its connection to ``upmsd``, so a right left
 ``uncertain`` ends ``aborted`` when ``upmsd`` observes the exit.
+
+**Refusals** (reading I-78). ``upms-mcp`` validates nothing about a UPMS operation's arguments:
+a ``tools/call`` of one of its tools, after ``initialize``, goes to ``upmsd`` with its arguments
+as given (an argument value that is not a JSON object is sent as an argument ``upmsd`` refuses),
+and every refusal ``upmsd`` makes of it is an envelope with its own size-only entry. The only
+answers without an entry are:
+
+- ``release_unavailable``, when no entry could be recorded, and ``release_revoked``, the send
+  control of §13.2;
+- JSON-RPC errors outside any UPMS operation: a message that is not JSON-RPC, an unknown method,
+  an unknown tool name, a ``tools/call`` before ``initialize``, and an ``initialize`` whose
+  ``session_open`` failed (there is no session yet to account to);
+- a refusal ``upmsd`` makes before any operation runs: ``forbidden{configuration_unapplied}``
+  while the configuration file is not the newest revision, when ``upmsd`` serves no agent
+  operation at all (reading I-70), and ``forbidden{session_required}``.
 """
 from __future__ import annotations
 
@@ -90,37 +106,20 @@ PROCEDURE = (
     + _DATA)
 
 TOOL_OPERATIONS = {"upms_save_note": "save_note", "upms_expand": "expand"}
-_ORIGIN = {"own": "M", "relayed": "R", "external": "X"}
 
 
 class Invalid(Exception):
-    """Arguments ``upms-mcp`` cannot pass to ``upmsd`` (JSON-RPC invalid params)."""
+    """A JSON-RPC request outside any UPMS operation (invalid params), never a UPMS refusal."""
 
 
-def note_args(arguments: dict) -> dict:
-    """``upms_save_note``'s arguments as ``save_note``'s: the parts joined, with byte marks."""
-    args = {k: arguments[k] for k in ("declarations", "task_ref") if k in arguments}
-    args["request_id"] = arguments.get("request_id") or new_id()
-    if ("text" in arguments) == ("parts" in arguments):
-        raise Invalid("give text or parts")
-    if "text" in arguments:
-        if not isinstance(arguments["text"], str):
-            raise Invalid("text")
-        args["text"], args["marks"] = arguments["text"], []
-        return args
-    parts = arguments["parts"]
-    if not isinstance(parts, list) or not parts:
-        raise Invalid("parts")
-    text, marks, at = [], [], 0
-    for p in parts:
-        if not isinstance(p, dict) or not isinstance(p.get("text"), str) or p.get("origin") not in _ORIGIN:
-            raise Invalid("parts")
-        n = len(p["text"].encode("utf-8"))
-        if _ORIGIN[p["origin"]] != "M" and n:
-            marks.append([at, at + n, _ORIGIN[p["origin"]]])
-        text.append(p["text"])
-        at += n
-    args["text"], args["marks"] = "".join(text), marks
+def tool_args(name: str, arguments: object) -> dict:
+    """A tool call's arguments as ``upmsd`` receives them: as given, with a fresh ``request_id``
+    for a note that names none (a retry reuses the one it gave)."""
+    if not isinstance(arguments, dict):
+        return {"arguments_not_object": True}      # upmsd refuses it, with an entry
+    args = dict(arguments)
+    if name == "upms_save_note" and "request_id" not in args:
+        args["request_id"] = new_id()
     return args
 
 
@@ -204,13 +203,15 @@ class Server:
 
     # -------------------------------------------------- tool calls: the send owner
     def tool_call(self, rid: object, params: dict) -> None:
-        name, arguments = params.get("name"), params.get("arguments") or {}
+        name = params.get("name") if isinstance(params, dict) else None
+        arguments = params.get("arguments") if isinstance(params, dict) else None
+        arguments = {} if arguments is None else arguments      # MCP: arguments may be absent
         try:
-            if name not in TOOL_OPERATIONS or not isinstance(arguments, dict):
+            if name not in TOOL_OPERATIONS:
                 raise Invalid("unknown tool")
             if self.session_id is None:
                 raise Invalid("not initialized")
-            args = note_args(arguments) if name == "upms_save_note" else dict(arguments)
+            args = tool_args(name, arguments)
         except Invalid as e:
             self._write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": str(e)}})
             return
@@ -220,7 +221,7 @@ class Server:
             # release_unavailable: the result could not be recorded, so nothing else is written.
             self._result(rid, [_error_text(e.code)], True)
             return
-        parts = [out["envelope"]] + ([out["content"]] if out.get("content") is not None else [])
+        parts = [out["envelope"]] + [p for p in (out.get("result"), out.get("content")) if p is not None]
         is_error = json.loads(out["envelope"]).get("error") is not None
         right = out.get("right_id")
         if right is None:

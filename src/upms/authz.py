@@ -203,6 +203,14 @@ def require(conn: psycopg.Connection, caller: Caller, revision_id: str, right: s
         raise UpmsError("forbidden")
 
 
+def readable(conn: psycopg.Connection, caller: Caller, revision_id: str) -> bool:
+    """Whether ``require(..., "r")`` would serve the caller: read right, then containment. For a
+    filter that must not reveal why an item was withheld (a release's final check, §13.2)."""
+    if "r" not in rights_on(conn, caller, revision_id):
+        return False
+    return containment(conn, caller, _target(conn, revision_id)[0]) is None
+
+
 def require_scope(conn: psycopg.Connection, caller: Caller, scope_id: str, right: str) -> None:
     """For operations on a scope rather than a record (writing into it, configuring it).
 

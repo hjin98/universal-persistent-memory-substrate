@@ -423,7 +423,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                                                                     source.session_id, txn.position))
         for d in declarations or []:
             if d.get("kind") == "referent":
-                if "r" not in authz.rights_on(txn.conn, caller, str(d.get("referent_ref"))):
+                # Readable as a read would serve it: rights, then containment (§14.6).
+                if not authz.readable(txn.conn, caller, str(d.get("referent_ref"))):
                     raise UpmsError("declaration_referent_unreadable")
             elif d.get("kind") not in ("index_term", "none"):
                 raise UpmsError("capture_rejected", reason="declaration_kind")

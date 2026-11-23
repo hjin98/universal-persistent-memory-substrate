@@ -2,11 +2,13 @@
 (D4 0.51 §10.5, §10.10, §13.1, §13.2; readings I-77 to I-79).
 
 Every result ``upmsd`` returns to an agent session has two parts, which ``upms-mcp`` writes
-as the two text items of its MCP tool result, exactly as ``upmsd`` rendered them:
+as the text items of its MCP tool result, envelope first, exactly as ``upmsd`` rendered them:
 
-- the **content**, the memory text (a text rendering that cites every item), of size
-  ``C_ref``, at most the smallest of the class's per-response limit, the call's
-  ``max_content`` and what remains of the task's returned-content allowance;
+- the **content**, two texts: the operation's JSON (for ``expand``, a ``MemoryResult``) and the
+  text rendering that cites every item (§10.5, §19). Both are counted in ``C_ref`` (§10.10:
+  sizes of the "JSON and text rendering"; reading I-82), which is at most the smallest of the
+  class's per-response limit, the call's ``max_content`` and what remains of the task's
+  returned-content allowance;
 - the **control envelope**, compact JSON carrying no memory text, of size ``E_ref`` at most
   256 reference tokens; it states its own size, so its ``envelope_ref`` is the fixed point of
   counting the envelope that carries it (reading I-77).
@@ -105,27 +107,31 @@ class NothingFits(Exception):
 class Content:
     """An assembled content part under its bound."""
 
-    text: str
+    text: str                        # the text rendering
     items: list[str]
     status: str                      # "complete" or "cut"
     detail: str | None
     counts: dict
     next_calls: list[dict] = field(default_factory=list)
+    result: str | None = None        # the operation's JSON, rendered (§10.5)
 
 
 @dataclass(frozen=True)
 class Outbound:
-    """What ``upmsd`` hands to the send owner: the two rendered parts and, for content, the
-    release right the send owner must begin."""
+    """What ``upmsd`` hands to the send owner: the envelope, the content's two texts (the
+    operation's JSON and the rendering) and, for content, the release right the send owner must
+    begin."""
 
     envelope: str
     content: str | None
     right_id: str | None
     release_id: str
     sizes: release.Sizes
+    result: str | None = None
 
     def frame(self) -> dict:
-        return {"envelope": self.envelope, "content": self.content, "right_id": self.right_id}
+        return {"envelope": self.envelope, "result": self.result, "content": self.content,
+                "right_id": self.right_id}
 
 
 def render(fields: dict) -> str:
@@ -189,17 +195,18 @@ class Delivery:
                 "bounds": {"class_limit": class_limit, "requested_limit": max_content,
                            "task_remaining": remaining},
                 "counts": counts, "next_calls": next_calls, "release_record_ref": release_id,
+                "content_parts": ["memory_result", "rendering"] if c_ref else [],
                 "result": result, "error": error}
 
     # -------------------------------------------------- content-bearing results
     def read(self, *, caller: authz.Caller, connection_id: str, process_id: str, operation: str,
              class_limit: int, max_content: int | None, task_ref: str | None, scopes: list[str],
-             home_scope: str, build: Callable[[int], Content]) -> Outbound:
+             home_scope: str, build: Callable[[int, str], Content]) -> Outbound:
         """Assemble, bound, record and hand over one content-bearing result (§10.10, §13.1).
 
-        ``build(bound)`` assembles the content under the bound after the right is held, or
-        raises ``NothingFits``; any ``UpmsError`` it raises is the caller's to turn into a
-        refusal."""
+        ``build(bound, release_id)`` assembles the content under the bound after the right is
+        held, naming the release record it will be recorded under, or raises ``NothingFits``; any
+        ``UpmsError`` it raises is the caller's to turn into a refusal."""
         allowance = self.allowance(caller, task_ref)
         for _ in range(MAX_REASSEMBLY):
             remaining = self.remaining(caller, allowance)
@@ -211,8 +218,9 @@ class Delivery:
                                           next_calls=calls, home_scope=home_scope, task_ref=task_ref)
             held = release.hold(self.committer, scopes=scopes, connection_id=connection_id,
                                 process_id=process_id)
+            release_id = new_id()
             try:
-                content = build(bound)
+                content = build(bound, release_id)
             except NothingFits as nf:
                 release.cancel(self.committer, held.right_id)
                 return self.envelope_only(caller=caller, operation=operation, class_limit=class_limit,
@@ -221,8 +229,7 @@ class Delivery:
             except BaseException:
                 release.cancel(self.committer, held.right_id)
                 raise
-            release_id = new_id()
-            c_ref = self.sizer.count(content.text)
+            c_ref = self.sizer.count(content.text) + (self.sizer.count(content.result) if content.result else 0)
             text, e_ref = self.envelope(self._fields(
                 operation=operation, status=content.status, detail=content.detail, c_ref=c_ref,
                 class_limit=class_limit, max_content=max_content, remaining=remaining,
@@ -244,7 +251,7 @@ class Delivery:
                     raise UpmsError(e.code) from None
                 raise
             self.failpoints.hit("release.after_commit_before_send")
-            return Outbound(text, content.text, held.right_id, release_id, sizes)
+            return Outbound(text, content.text, held.right_id, release_id, sizes, content.result)
         raise UpmsError("release_unavailable")
 
     # -------------------------------------------------- results without memory content

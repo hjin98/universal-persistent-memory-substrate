@@ -69,6 +69,11 @@ class SessionCase(DaemonCase):
             self.ok(conn, "end_send", right_id=out["right_id"])
         return out
 
+    @staticmethod
+    def c_ref(out: dict) -> int:
+        """A content-bearing result's size: its JSON and its rendering (§10.10; reading I-82)."""
+        return SIZER.count(out["result"]) + SIZER.count(out["content"])
+
     def release_row(self, release_id: str):
         return self.sql("SELECT entry_kind, c_ref, e_ref, size_unit, task_key, released_revisions, session_id"
                         " FROM canonical.release WHERE release_id = %s", (release_id,))[0]
@@ -197,13 +202,45 @@ class Expand(SessionCase):
                 self.assertTrue(out["content"].startswith(delivery.DATA_NOTICE))
                 self.assertIn(self.TEXT, out["content"])
                 self.assertNotIn("PostgreSQL", out["envelope"])     # the envelope holds no memory text
+                self.assertNotIn("PostgreSQL", out["result"])       # nor does the operation's JSON
+                self.assertEqual(json.loads(out["result"])["detail"], served)
                 row = self.release_row(env["release_record_ref"])
-                self.assertEqual(row[0:4], ("content", SIZER.count(out["content"]), SIZER.count(out["envelope"]),
+                self.assertEqual(row[0:4], ("content", self.c_ref(out), SIZER.count(out["envelope"]),
                                             SIZER.identity))
                 self.assertEqual(row[5], [rev])
                 self.assertEqual(env["sizes"], {"content_ref": row[1], "envelope_ref": row[2]})
                 self.assertLessEqual(row[2], delivery.ENVELOPE_LIMIT)
                 self.assertEqual(env["bounds"]["class_limit"], delivery.CLASS_LIMITS["recall"])
+
+    def test_the_operation_json_is_a_memory_result_with_every_field(self):
+        """F-I8B-03, §10.5, §19, reading I-82: core §10.3's fields and D4's additions, no memory text."""
+        rev = self.direct(self.TEXT)
+        out = self.expand(revision=rev)
+        env, result = self.envelope(out), json.loads(out["result"])
+        for k in ("query_id", "intent", "effective_scope", "time_constraints", "snapshot_position",
+                  "index_watermarks", "projection_versions", "barrier_epoch", "vocabulary_version",
+                  "lineage_exclusions_applied", "release_record_ref", "items", "coverage",
+                  "authorized_conflict_or_pending_correction_refs", "continuation_token", "plan_ref", "groups"):
+            self.assertIn(k, result)
+        self.assertEqual(result["release_record_ref"], env["release_record_ref"])
+        self.assertEqual(env["content_parts"], ["memory_result", "rendering"])
+        item = result["items"][0]
+        for k in ("revision_ref", "selected_span", "source_refs", "judgment_refs", "statement_refs", "flag_refs",
+                  "source_classes", "attribution", "modality", "act_state", "conditions", "synthesis",
+                  "standing_ref", "applicable_objection_refs", "review_obligation_refs", "freshness",
+                  "qualifications", "restriction_tags", "correction_or_deletion_status", "archive_state",
+                  "exact_facts", "via", "assessments"):
+            self.assertIn(k, item)
+        self.assertEqual(item["revision_ref"], rev)
+        self.assertEqual((item["assessments"], item["via"], item["modality"]), ([], "original", None))
+        self.assertEqual(item["exact_facts"]["source_integrity"], "verified")
+        self.assertEqual(result["coverage"]["answer_support"], {"assessed": 0, "unassessed": 1})
+        self.assertEqual(result["coverage"]["execution"]["total"]["status"], "exact")
+        self.assertEqual(result["coverage"]["scope_note"], "results cover only records you may read")
+        snap = tokens.verify(self.inst.server_key, result["snapshot_position"], kind="snapshot",
+                             tenant=self.tenant, principal=self.ids["owner"])
+        self.assertEqual(list(snap.scopes), result["effective_scope"])
+        self.assertNotIn("PostgreSQL", out["result"])
 
     def test_absent_and_unreadable_targets_are_refused_alike(self):
         """S-4: equal apart from the response's identity (its release record) and size."""
@@ -219,19 +256,27 @@ class Expand(SessionCase):
 
     def test_a_cut_result_continues_to_the_end(self):
         """§10.10: cut with a continuation, never silent truncation; CM-2: sent each time."""
-        text = " ".join(f"word{i}" for i in range(400))
+        text = " ".join(f"word{i}" for i in range(1500))
         rev = self.direct(text)
-        got, args, rounds = [], {"revision": rev, "detail": "full", "max_content": 250}, 0
+        got, args, rounds = [], {"revision": rev, "detail": "full", "max_content": 1200}, 0
         while True:
             out = self.expand(**args)
             env = self.envelope(out)
             body = out["content"].split("\n")[2]
             got.append(body)
-            self.assertLessEqual(SIZER.count(out["content"]), 250)
+            self.assertLessEqual(self.c_ref(out), 1200)
+            result = json.loads(out["result"])
             if env["status"] == "complete":
+                self.assertIsNone(result["continuation_token"])
                 break
             self.assertEqual(env["status"], "cut")
-            args = dict(env["next_calls"][0]["args"], max_content=250)
+            cont = result["continuation_token"]          # also in next_calls, unless the envelope dropped it
+            self.assertTrue(cont)
+            if env["next_calls"]:
+                self.assertEqual(env["next_calls"][0]["args"]["continuation"], cont)
+            else:
+                self.assertEqual(env["next_calls_omitted"], 1)
+            args = {"continuation": cont, "max_content": 1200}
             rounds += 1
             self.assertLess(rounds, 50)
         self.assertGreater(rounds, 1)
@@ -239,9 +284,10 @@ class Expand(SessionCase):
 
     def test_a_continuation_is_bound_to_its_session_and_expires(self):
         """TOKEN-1's continuation branches."""
-        rev = self.direct(" ".join(f"w{i}" for i in range(600)))
-        env = self.envelope(self.expand(revision=rev, detail="full", max_content=250))
-        cont = env["next_calls"][0]["args"]["continuation"]
+        rev = self.direct(" ".join(f"w{i}" for i in range(1500)))
+        first = self.expand(revision=rev, detail="full", max_content=1000)
+        self.assertEqual(self.envelope(first)["status"], "cut")
+        cont = json.loads(first["result"])["continuation_token"]
         other = self.session()
         refused = self.envelope(self.ok(other, "expand", continuation=cont))
         self.assertEqual(refused["error"], {"error": "position_unsatisfied", "reason": "token"})
@@ -252,7 +298,7 @@ class Expand(SessionCase):
             with self.subTest(**{k: str(v) for k, v in kw.items()}), self.assertRaises(UpmsError):
                 tokens.verify(self.inst.server_key, cont, kind="continuation", tenant=self.tenant,
                               principal=self.ids["owner"], **{"bind": self.mcp.session_id, **kw})
-        ok = self.envelope(self.ok(self.mcp, "expand", continuation=cont, max_content=250))
+        ok = self.envelope(self.ok(self.mcp, "expand", continuation=cont, max_content=1000))
         self.assertIn(ok["status"], ("cut", "complete"))
         self.assertNotIn(rev, cont)
 
@@ -269,7 +315,7 @@ class Expand(SessionCase):
 
     def test_the_task_allowance_bounds_what_one_task_releases(self):
         """CM-1: never more than the allowance, concurrent calls included; other tasks apart."""
-        self.inst.delivery.initial_allowance = 400
+        self.inst.delivery.initial_allowance = 3000            # room for three of these results
         rev = self.direct(self.TEXT)
         outs, lock = [], threading.Lock()
 
@@ -286,7 +332,7 @@ class Expand(SessionCase):
             t.join(60)
         spent = self.sql("SELECT coalesce(sum(c_ref), 0) FROM canonical.release WHERE session_id = %s"
                          " AND task_key = 'task:t-a'", (self.mcp.session_id,))[0][0]
-        self.assertLessEqual(spent, 400)
+        self.assertLessEqual(spent, 3000)
         limited = [json.loads(o["result"]["envelope"]) for o in outs if "result" in o]
         self.assertTrue(any(e["status"] == "budget_limited" for e in limited))
         zero = [e for e in limited if e["status"] == "budget_limited"]
@@ -366,6 +412,8 @@ class SendOwner(SessionCase):
 
     def test_a_closed_connection_leaves_sending_uncertain_until_the_process_exits(self):
         class Handle:
+            bound = True                    # as SO_PEERPIDFD's
+
             def __init__(self):
                 self.exited = threading.Event()
 
@@ -387,6 +435,97 @@ class SendOwner(SessionCase):
                 break
             time.sleep(0.05)
         self.assertEqual(self.state(sending["right_id"]), "aborted")
+
+    def test_an_exit_seen_through_an_unbound_handle_does_not_abort(self):
+        """Reading I-81: a pidfd_open handle may name another process, so its exit settles nothing."""
+        class Handle:
+            bound = False
+
+            def wait(self, timeout=None):
+                return True                 # "exited" at once
+
+            def close(self):
+                pass
+        conn = self.session()
+        conn.process = Handle()
+        sending = self.content(conn)
+        self.ok(conn, "begin_send", right_id=sending["right_id"])
+        conn.closed()
+        time.sleep(0.5)
+        self.assertEqual(self.state(sending["right_id"]), "uncertain")
+
+
+class Containment(SessionCase):
+    """F-I8B-01, §14.6: expand serves a contained scope to no session, and a session opened before
+    the scope's review stays excluded after it. The containment is written directly: the restore
+    that would set it is ``test_restore``'s."""
+
+    def contain(self, scope: str) -> str:
+        rid = new_id()
+        self.sql("INSERT INTO canonical.restore_record (restore_id, tenant_id, commit_position, committed_at,"
+                 " fault_class, log_position_applied, proof, unproven_interval, acknowledged_at)"
+                 " VALUES (%s, %s, 0, now(), 'process_failure', 0, 'unproven_acknowledged',"
+                 " tstzrange(now() - interval '1 hour', now()), now())", (rid, self.tenant))
+        self.sql("UPDATE canonical.scope SET containment = %s WHERE scope_id = %s", (rid, scope))
+        return rid
+
+    def review(self, scope: str, rid: str) -> None:
+        """The review's effect: containment cleared, a scope revision naming the restore."""
+        self.sql("UPDATE canonical.scope SET containment = NULL WHERE scope_id = %s", (scope,))
+        self.sql("WITH p AS (UPDATE upms_meta.tenant SET last_position = last_position + 1 WHERE tenant_id = %s"
+                 " RETURNING last_position)"
+                 " INSERT INTO canonical.scope_config (scope_id, revision_no, tenant_id, commit_position,"
+                 " committed_at, eligible_processors, narrative_language, quota_bytes, default_session_grant,"
+                 " restore_ref)"
+                 " SELECT scope_id, revision_no + 1, tenant_id, (SELECT last_position FROM p), now(),"
+                 " eligible_processors, narrative_language, quota_bytes, default_session_grant, %s"
+                 " FROM canonical.scope_config WHERE scope_id = %s ORDER BY revision_no DESC LIMIT 1",
+                 (self.tenant, rid, scope))
+
+    def refused(self, conn, rev) -> str:
+        env = self.envelope(self.ok(conn, "expand", revision=rev))
+        self.assertEqual(self.release_row(env["release_record_ref"])[:2], ("size_only", 0))
+        return env["error"]["error"]
+
+    def test_expand_is_refused_while_contained_and_to_sessions_opened_before_the_review(self):
+        rev = self.direct("contained text")
+        scope = self.sql("SELECT home_scope FROM canonical.record WHERE revision_id = %s", (rev,))[0][0]
+        rid = self.contain(scope)
+        self.assertEqual(self.refused(self.mcp, rev), "scope_contained")
+        self.assertEqual(self.refused(self.session(), rev), "scope_contained")   # opened during it
+        self.assertEqual(self.refused(self.mcp, new_id()), "not_found_or_unauthorized")
+        self.review(scope, rid)
+        self.assertEqual(self.refused(self.mcp, rev), "scope_contained")         # opened before the review
+        after = self.session()
+        out = self.expand(after, revision=rev)
+        self.assertIn("contained text", out["content"])
+        released = self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind = 'content'"
+                            " AND released_revisions @> jsonb_build_array(%s::text)", (rev,))[0][0]
+        self.assertEqual(released, 1)                                            # only the later session's
+
+    def test_containment_that_begins_after_the_check_is_caught_at_the_release_commit(self):
+        """The release commit's final eligibility check is the complete one (§13.2)."""
+        rev = self.direct("contained between check and commit")
+        scope = self.sql("SELECT home_scope FROM canonical.record WHERE revision_id = %s", (rev,))[0][0]
+        fp = delivery.Failpoints({"release.before_commit": "hold"})
+        self.inst.delivery.failpoints = fp
+        box = []
+        t = threading.Thread(target=lambda: box.append(self.call(self.mcp, "expand", revision=rev)))
+        t.start()
+        for _ in range(200):
+            if fp.fired:
+                break
+            time.sleep(0.02)
+        self.assertEqual(fp.fired, ["release.before_commit"])
+        self.contain(scope)
+        fp.release("release.before_commit")
+        t.join(30)
+        env = json.loads(box[0]["result"]["envelope"])
+        self.assertEqual(env["error"], {"error": "scope_contained", "restore_id": env["error"]["restore_id"]})
+        self.assertIsNone(box[0]["result"]["content"])
+        released = self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind = 'content'"
+                            " AND released_revisions @> jsonb_build_array(%s::text)", (rev,))[0][0]
+        self.assertEqual(released, 0)
 
 
 class FakeClient:
@@ -463,13 +602,37 @@ class McpServer(SessionCase):
         got = self.rpc(s, out, "tools/call", {"name": "upms_expand",
                                               "arguments": {"revision": rev, "detail": "full"}})["result"]
         texts = [c["text"] for c in got["content"]]
-        self.assertEqual(len(texts), 2)
-        self.assertIn("We agreed. Quote: go. Tool: ok.", texts[1])
+        self.assertEqual(len(texts), 3)                  # the envelope, the JSON, the rendering
+        self.assertIn("We agreed. Quote: go. Tool: ok.", texts[2])
+        self.assertNotIn("We agreed", texts[1])
         rid = json.loads(texts[0])["release_record_ref"]
-        self.assertEqual(self.release_row(rid)[1:3], (SIZER.count(texts[1]), SIZER.count(texts[0])))
+        self.assertEqual(json.loads(texts[1])["release_record_ref"], rid)
+        self.assertEqual(self.release_row(rid)[1:3], (SIZER.count(texts[1]) + SIZER.count(texts[2]),
+                                                      SIZER.count(texts[0])))
         self.assertEqual(client.calls[-3:], ["expand", "begin_send", "end_send"])
         right = self.sql("SELECT state FROM canonical.release_right WHERE release_id = %s", (rid,))
         self.assertEqual(right, [("sent",)])
+
+    def test_an_expansion_carries_the_record_classes_as_well_as_its_spans(self):
+        """F-I8B-02, core §7.1, §7.2: save_note -> expand -> MCP keeps a class the note inherited
+        from an earlier release to its group, apart from the classes observed on its spans."""
+        s, out, _ = self.server()
+        self.rpc(s, out, "initialize", {"clientInfo": {"name": "codex", "version": "t"}})
+
+        def call(name, args):
+            got = self.rpc(s, out, "tools/call", {"name": name, "arguments": args})["result"]
+            return [c["text"] for c in got["content"]]
+        first = json.loads(call("upms_save_note", {"parts": [{"text": "From a page.", "origin": "external"}],
+                                                  "declarations": [{"kind": "none"}]})[0])["result"]
+        call("upms_expand", {"revision": first["revision_id"], "detail": "full"})   # X released to the group
+        second = json.loads(call("upms_save_note", {"text": "My own words.",
+                                                   "declarations": [{"kind": "none"}]})[0])["result"]
+        classes = second["source_classes"]              # the group's earlier releases, this class's tests'
+        self.assertIn("X", classes)
+        texts = call("upms_expand", {"revision": second["revision_id"], "detail": "full"})
+        item = json.loads(texts[1])["items"][0]
+        self.assertEqual((item["source_classes"], item["span_classes"]), (classes, ["M"]))
+        self.assertIn(f"source classes {','.join(classes)}; span classes M;", texts[2])
 
     def test_a_failed_record_or_a_fenced_right_writes_its_code_and_nothing_else(self):
         """I-2 (a) and the in-process half of (b): only release_unavailable, only release_revoked."""
@@ -513,15 +676,36 @@ class McpServer(SessionCase):
             s.initialize({})
         self.assertEqual(exits, [3, 2])
 
-    def test_invalid_arguments_are_json_rpc_errors(self):
-        s, out, _ = self.server()
+    def test_a_tool_s_refusals_are_accounted_envelopes(self):
+        """F-I8B-04, reading I-78: every refusal of a recognized tool after initialize is upmsd's
+        envelope with its own size-only entry; only messages outside any UPMS operation are
+        JSON-RPC errors."""
+        s, out, client = self.server()
+        self.assertEqual(self.rpc(s, out, "tools/call", {"name": "upms_save_note", "arguments": {
+            "text": "a", "declarations": [{"kind": "none"}]}})["error"]["code"], -32602)   # before initialize
         self.rpc(s, out, "initialize", {})
-        for args in ({"declarations": [{"kind": "none"}]},
-                     {"text": "a", "parts": [], "declarations": [{"kind": "none"}]},
-                     {"parts": [{"text": "a", "origin": "typed"}], "declarations": [{"kind": "none"}]}):
-            with self.subTest(args=args):
-                r = self.rpc(s, out, "tools/call", {"name": "upms_save_note", "arguments": args})
-                self.assertEqual(r["error"]["code"], -32602)
+        cases = [("upms_save_note", {"declarations": [{"kind": "none"}]}, "plan_invalid"),
+                 ("upms_save_note", {"text": "a", "parts": [], "declarations": [{"kind": "none"}]}, "plan_invalid"),
+                 ("upms_save_note", {"parts": [{"text": "a", "origin": "typed"}],
+                                     "declarations": [{"kind": "none"}]}, "plan_invalid"),
+                 ("upms_save_note", {"text": 7, "declarations": [{"kind": "none"}]}, "capture_rejected"),
+                 ("upms_save_note", {"text": "a"}, "declarations_required"),
+                 ("upms_save_note", ["not", "an", "object"], "plan_invalid"),
+                 ("upms_expand", {}, "plan_invalid"),
+                 ("upms_expand", {"revision": new_id(), "detail": "all"}, "plan_invalid"),
+                 ("upms_expand", "not an object", "plan_invalid")]
+        before = self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind = 'size_only'")[0][0]
+        for name, args, code in cases:
+            with self.subTest(name=name, args=args):
+                r = self.rpc(s, out, "tools/call", {"name": name, "arguments": args})
+                self.assertNotIn("error", r)
+                self.assertTrue(r["result"]["isError"])
+                self.assertEqual(len(r["result"]["content"]), 1)
+                env = json.loads(r["result"]["content"][0]["text"])
+                self.assertEqual((env["status"], env["error"]["error"]), ("refused", code))
+                self.assertEqual(self.release_row(env["release_record_ref"])[:2], ("size_only", 0))
+        after = self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind = 'size_only'")[0][0]
+        self.assertEqual(after - before, len(cases))
         self.assertEqual(self.rpc(s, out, "tools/call", {"name": "upms_reserve_context"})["error"]["code"], -32602)
         self.assertEqual(self.rpc(s, out, "resources/list")["error"]["code"], -32601)
 

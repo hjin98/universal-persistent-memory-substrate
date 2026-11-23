@@ -213,7 +213,8 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
     same_tenant = {r[0] for r in txn.conn.execute(
         "SELECT revision_id FROM canonical.record WHERE tenant_id = %s AND revision_id = ANY(%s)",
         (txn.tenant_id, items))}
-    released = [i for i in items if i in same_tenant and "r" in authz.rights_on(txn.conn, caller, i)]
+    # The final eligibility check is the complete one: rights, then containment (§14.6; F-I8B-01).
+    released = [i for i in items if i in same_tenant and authz.readable(txn.conn, caller, i)]
     if require_all and len(released) != len(items):
         raise Reassemble()
     item_scopes = {r[0] for r in txn.conn.execute(
