@@ -77,7 +77,7 @@ class Line:
             result["sources_omitted"] = omitted
         if detail == "index":
             metadata = ("kind", "status", "completion", "overdue", "conflicts", "conflicts_omitted",
-                        "unknown_conflicts_omitted", "possible_duplicate_key", "possible_duplicate_key_omitted",
+                        "unknown_conflicts_omitted", "possible_duplicate_key", "more_possible_duplicates",
                         "headings", "availability")
             result.update({name: self.fields[name] for name in metadata if name in self.fields})
             if "decision" in self.fields:
@@ -142,14 +142,14 @@ class Projection:
             self.source_meta[revision] = Source(revision, tuple(sorted(classes)), tuple(sorted(tags)))
         return self.source_meta[revision]
 
-    def line(self, title, scope, fields, refs, *, identity=None):
+    def line(self, title, scope, fields, refs, *, identity=None, bounded=True):
         """Build a complete line, or mark it omitted if its dependencies exceed the bound."""
         handle = self.token(title, [scope, identity if identity is not None else refs[0]])
         seen, sources = set(), []
         for ref in refs:
             self.conn.check()
             if ref not in seen:
-                if len(sources) == LINE_DEPENDENCY_LIMIT:
+                if bounded and len(sources) == LINE_DEPENDENCY_LIMIT:
                     return None
                 seen.add(ref)
                 sources.append(self.source(ref))
@@ -309,9 +309,13 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             or maximum is not None and (type(maximum) is not int or maximum < 0)):
         raise UpmsError("plan_invalid", reason="argument")
     detail = reads.served_layer(requested, reads.LAYERS if revision is not None else ("index", "excerpt"))
-    budget_next_calls = None
-    if revision is not None and detail != "index":
-        budget_next_calls = [{"tool": "upms_expand", "args": {"revision": revision, "detail": "index"}}]
+    index_calls = None
+    if revision is not None:
+        next_args = {"revision": revision, "detail": "index"}
+        if task_ref is not None:
+            next_args["task_ref"] = task_ref
+        index_calls = [{"tool": "upms_expand", "args": next_args}]
+    budget_next_calls = index_calls if detail != "index" else None
     with reads.read_snapshot(committer.conninfo) as conn:
         if revision is not None:
             authz.require(conn, caller, revision, "r")
@@ -384,7 +388,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             scan.check()
         except (ScanExpired, psycopg.errors.QueryCanceled):
             if revision is not None:
-                raise UpmsError("position_unsatisfied", reason="projection_budget") from None
+                raise NothingFits(index_calls) from None
             result = partial_page(lines, known_total, position, as_of, level, operation, selection,
                                   opaque, release_id, bound, delivery.sizer)
         if epochs is not None:
@@ -420,7 +424,7 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
             lines.extend(state.checkpoints(rows, detail))
     for rev, fields, refs, scope in coordination.projection_rows(
             state.conn, state.committer, scopes, position, state.clock, state.usable, revision, check=state.conn.check):
-        lines.append(state.line("Coordination", scope, {**fields, "revision_id": rev}, refs))
+        lines.append(state.line("Coordination", scope, {**fields, "revision_id": rev}, refs, bounded=not targeted))
     if targeted:
         return None, None
     if not task_continuation:
@@ -576,14 +580,15 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         raise NothingFits(calls, counts)
     end, (result, text, token, counts) = fit
     returned = selected[start:end]
-    refs = {}
+    seen, refs = set(), []
     for line in returned:
         for source in line.sources:
             if check is not None:
                 check()
-            if source.record_backed:
-                refs[source.revision] = None
-    return Content(text, list(refs), "cut" if token or partial else "complete", detail, counts, result=result,
+            if source.record_backed and source.revision not in seen:
+                seen.add(source.revision)
+                refs.append(source.revision)
+    return Content(text, refs, "cut" if token or partial else "complete", detail, counts, result=result,
                    hub_lines=[line.handle for line in returned] if operation != "expand" else [])
 
 
@@ -601,6 +606,7 @@ def _line_text(line, check=None):
     related = {k: line[k] for k in ("author", "source_classes", "overdue", "due", "completion", "availability",
                                      "conflicts", "conflicts_omitted", "unknown_conflicts_omitted",
                                      "possible_duplicate_key",
-                                     "possible_duplicate_key_omitted", "sources_omitted", "value_truncated",
+                                     "sources_omitted", "value_truncated",
                                      "excerpt_omitted") if line.get(k)}
-    return state + (" " + _render(related, check) if related else "")
+    more = " More possible duplicates may exist." if line.get("more_possible_duplicates") else ""
+    return state + (" " + _render(related, check) if related else "") + more

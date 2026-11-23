@@ -355,6 +355,34 @@ class QualifiedFallback(CoordinationCase):
         self.assertTrue(data["stale"] and data["partial"])
         self.assertEqual(data["enumerated"], 0)
 
+    def test_R4_expired_targeted_expand_returns_only_a_budget_hint(self):
+        first = self.create(kind="ownership_claim")
+        label = self.line(first["revision_id"])["key"]["labels"]["en"]
+        for _ in range(2):
+            self.create(key=label, kind="ownership_claim", choice={"reuse": first["key_id"]})
+        revision, task = first["revision_id"], "deadline-task"
+        point = [0.0]
+        original = coordination.Relationships.conflict
+
+        def conflict_then_expire(relation, *args, **kwargs):
+            original(relation, *args, **kwargs)
+            point[0] = overview.SCAN_SECONDS + 0.01
+
+        for detail in ("full", "index"):
+            with self.subTest(detail=detail), \
+                    mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])), \
+                    mock.patch.object(coordination.Relationships, "conflict", conflict_then_expire):
+                point[0] = 0.0
+                out = self.send(self.mcp, "expand", revision=revision, detail=detail, task_ref=task)
+                env = self.envelope(out)
+                self.assertEqual(env["status"], "budget_limited")
+                self.assertIsNone(out["result"])
+                self.assertIsNone(out["content"])
+                self.assertIsNone(out["right_id"])
+                self.assertEqual(env["next_calls"], [
+                    {"tool": "upms_expand", "args": {"revision": revision, "detail": "index", "task_ref": task}}])
+                self.assertEqual(self.release_row(env["release_record_ref"])[5], [])
+
 
 class MissingCoordinationRelationships(CoordinationCase):
     def test_R3_hub_excerpt_is_capped_and_expand_serves_whole_value(self):
@@ -389,6 +417,37 @@ class MissingCoordinationRelationships(CoordinationCase):
                               env["next_calls"])
         line = self.line(revision, detail="index")
         self.assertEqual(line["sources"][0]["revision_id"], revision)
+
+    def test_R4_expand_budget_hint_executes_under_the_named_allowance(self):
+        revision = self.create(self.connection("cli"), value="distinct word " * 5000)["revision_id"]
+        task = "named-locator"
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        named = self.inst.delivery.allowance(caller, task)
+        left = 10_000
+        for task_key, amount in (("default", 0), (named.task_key, left)):
+            self.sql("INSERT INTO canonical.task_allowance (tenant_id, session_id, task_key, commit_position,"
+                     " committed_at, content_ref_tokens) VALUES (%s, %s, %s, 1, now(), %s)",
+                     (self.tenant, self.mcp.session_id, task_key, amount))
+        for maximum in ({}, {"max_content": 0}):
+            with self.subTest(maximum=maximum):
+                out = self.send(self.mcp, "expand", revision=revision, detail="full", task_ref=task, **maximum)
+                env = self.envelope(out)
+                self.assertEqual(env["status"], "budget_limited")
+                self.assertEqual(env["bounds"]["task_remaining"], left)
+                call, = env["next_calls"]
+                self.assertEqual(call["tool"], "upms_expand")
+                retry = self.send(self.mcp, call["tool"].removeprefix("upms_"), **call["args"])
+                retry_env = self.envelope(retry)
+                self.assertEqual(retry_env["status"], "complete")
+                self.assertEqual(retry_env["detail"], "index")
+                line, = json.loads(retry["result"])["lines"]
+                self.assertEqual(line["sources"][0]["revision_id"], revision)
+                row = self.release_row(retry_env["release_record_ref"])
+                self.assertEqual(row[4], named.task_key)
+                self.assertGreater(row[1], 0)
+                left -= row[1]
+                with reads.read_snapshot(self.core_dsn) as conn:
+                    self.assertEqual(release.allowance_remaining(conn, self.tenant, self.mcp.session_id, named), left)
 
     def test_R3_ninth_claim_supports_expansion_and_inherits_into_a_note(self):
         writer = self.connection("cli")
@@ -481,6 +540,47 @@ class OverflowIntegration(CoordinationCase):
             through += body["returned"]
         self.assertEqual(through, body["total"])
         self.assertEqual(body["remaining"], 0)
+
+
+class CoordinationPopulation(CoordinationCase):
+    def test_R4_shared_word_leaves_33_records_in_hub_and_expand(self):
+        direct = self.connection("cli")
+        records = {}
+        for _ in range(33):
+            # Offer lookup uses a fresh term. The stored registry labels share a word.
+            result = self.create(direct, kind="blocker", key=new_id(),
+                                 choice={"new": {"label": "release " + new_id(), "language": "en"}})
+            records[result["revision_id"]] = result["key_id"]
+
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: 0.0)):
+            seen, token = set(), None
+            for _ in range(len(records) + 1):
+                args = {"continuation_token": token} if token else {}
+                out = self.send(direct, "get_overview", level="L1", detail="index", **args)
+                page = json.loads(out["result"])
+                self.assertFalse(page["partial"])
+                self.assertNotIn("omitted", page)
+                for line in page["lines"]:
+                    if line["title"] == "Coordination":
+                        seen.add(line["sources"][0]["revision_id"])
+                        self.assertTrue(line["more_possible_duplicates"])
+                        self.assertEqual(len(line["possible_duplicate_key"]), 8)
+                        self.assertNotIn("possible_duplicate_key_omitted", line)
+                token = page["continuation_token"]
+                if seen == records.keys() or token is None:
+                    break
+            self.assertEqual(seen, records.keys())
+
+            for revision, key in records.items():
+                out = self.send(self.mcp, "expand", revision=revision, detail="full")
+                line, = json.loads(out["result"])["lines"]
+                self.assertEqual(line["revision_id"], revision)
+                self.assertTrue(line["more_possible_duplicates"])
+                self.assertNotIn("possible_duplicate_key_omitted", line)
+                peers = line["possible_duplicate_key"]
+                self.assertEqual(len(peers), 8)
+                expected_sources = {revision, key} | set(peers) | {records[peer] for peer in peers}
+                self.assertEqual(set(self.release_row(self.envelope(out)["release_record_ref"])[5]), expected_sources)
 
 
 class LineLogic(unittest.TestCase):
@@ -685,37 +785,99 @@ class LineLogic(unittest.TestCase):
         self.assertLessEqual(max(map(len, pieces)), 4 * overview.FINGERPRINT_CHARS)
 
     def test_R3_counted_relationships_keep_the_ninth_peers_sources(self):
-        for kind in ("ownership_claim", "commitment", "duplicate"):
+        for kind in ("ownership_claim", "commitment"):
             with self.subTest(kind=kind):
                 rows = []
+                key = coordination.Key("key", "key", "scope", None, "label", {"en": "label"})
                 for i in range(10):
-                    key_id = f"key-{i}" if kind == "duplicate" else "key"
-                    key = coordination.Key(key_id, key_id, "scope", None, f"label {i}", {"en": "label"})
                     value = None if kind == "commitment" and i == 9 else str(i)
-                    fields = {"kind": "blocker" if kind == "duplicate" else kind, "status": "open",
-                              "author": "author"}
+                    fields = {"kind": kind, "status": "open", "author": "author"}
                     rows.append(coordination.ProjectedRecord(
-                        str(i), fields, [str(i), key_id], key_id, key_id, key, "scope", value))
+                        str(i), fields, [str(i), key.key_id], key.key_id, key.revision, key, "scope", value))
                 target = rows[0]
                 relations = coordination._relationships(rows, lambda: None)
                 relations[target.revision].project(target.content, target.sources)
-                ninth_sources = {"9", "key-9"} if kind == "duplicate" else {"9"}
-                state = self._projection_with_sources(ninth_sources)
+                state = self._projection_with_sources({"9"})
                 line = state.line("Coordination", target.scope, target.content, target.sources)
                 page = self._dependency_page([line])
                 shown = json.loads(page.result)["lines"][0]
-                if kind == "duplicate":
-                    self.assertEqual(shown["possible_duplicate_key_omitted"], 1)
-                    self.assertNotIn("9", shown["possible_duplicate_key"])
-                else:
-                    self.assertEqual(shown["conflicts_omitted"], 1)
-                    self.assertNotIn("9", {item["revision_id"] for item in shown["conflicts"]})
-                    if kind == "commitment":
-                        self.assertEqual(shown["unknown_conflicts_omitted"], 1)
-                self.assertTrue(ninth_sources.issubset(page.items))
-                self.assertTrue(ninth_sources.isdisjoint(item["revision_id"] for item in shown["sources"]))
+                self.assertEqual(shown["conflicts_omitted"], 1)
+                self.assertNotIn("9", {item["revision_id"] for item in shown["conflicts"]})
+                if kind == "commitment":
+                    self.assertEqual(shown["unknown_conflicts_omitted"], 1)
+                self.assertIn("9", page.items)
+                self.assertNotIn("9", {item["revision_id"] for item in shown["sources"]})
                 self.assertEqual(shown["source_classes"], ["R", "X"])
                 self.assertEqual(shown["tags"], ["peer-tag"])
+
+    def test_R4_duplicate_overflow_has_no_count_or_dependencies(self):
+        rows = []
+        for i in range(33):
+            key_id = f"key-{i}"
+            key = coordination.Key(key_id, key_id, "scope", None, key_id, {"en": f"release {i}"})
+            fields = {"kind": "blocker", "status": "open", "author": "author"}
+            rows.append(coordination.ProjectedRecord(
+                str(i), fields, [str(i), key_id], key_id, key_id, key, "scope", str(i)))
+        state = self._projection_with_sources({"32", "key-32"})
+        relations = coordination._relationships(rows, state.conn.check)
+        for row in rows:
+            with self.subTest(revision=row.revision):
+                relations[row.revision].project(row.content, row.sources)
+                line = state.line("Coordination", row.scope, row.content, row.sources)
+                page = self._dependency_page([line], detail="excerpt")
+                data = json.loads(page.result)
+                self.assertEqual(data["returned"], 1)
+                shown, = data["lines"]
+                self.assertTrue(shown["more_possible_duplicates"])
+                self.assertNotIn("possible_duplicate_key_omitted", shown)
+                peers = shown["possible_duplicate_key"]
+                self.assertEqual(len(peers), 8)
+                self.assertEqual(set(page.items), {row.revision, row.key_revision, *peers,
+                                                   *(f"key-{peer}" for peer in peers)})
+                self.assertIn("More possible duplicates may exist.", page.text)
+                if row.revision != "32":
+                    self.assertEqual(shown["source_classes"], ["R"])
+                    self.assertEqual(shown["tags"], [])
+
+    def test_R4_expand_keeps_every_dependency_above_the_hub_limit(self):
+        records = [str(i) for i in range(70)]
+        canonical_rows = [
+            (rev, "key", "ownership_claim", None, "author", None, b"sealed", None, None, None, None, None,
+             None, "scope", "open", None, None) for rev in records]
+        state = self._projection_with_sources({records[-1]})
+        state.usable = lambda _: True
+
+        def execute(sql, args):
+            if "FROM canonical.coordination c LEFT JOIN" in sql:
+                return canonical_rows
+            if "FROM canonical.key_registry_entry" in sql:
+                return SimpleNamespace(fetchone=lambda: ("key", None, b"sealed"))
+            if "FROM canonical.coordination_action a JOIN" in sql:
+                return []
+            self.fail("unexpected projection query")
+
+        def open_fields(conn, committer, revision, purpose, sealed):
+            if purpose == "registry":
+                return {"identifier": "key", "labels": {"en": "release"}}
+            return {"value": "whole value"}
+
+        state.conn.execute = execute
+        lines = []
+        with mock.patch.object(coordination, "_open", side_effect=open_fields):
+            overview.assemble(state, ["scope"], 100, 0, "full", None, "expand", "scope", records[0], lines)
+        page = overview.pack(lines, None, None, 100, False, 0, None, "full", "L0", "expand",
+                             "selection", lambda kind, *_: kind, "release", 4000, refsize.StandInTokens())
+        data = json.loads(page.result)
+        self.assertEqual(data["returned"], 1)
+        self.assertNotIn("omitted", data)
+        line, = data["lines"]
+        self.assertEqual(line["revision_id"], records[0])
+        self.assertEqual(line["value"], "whole value")
+        self.assertEqual(len(line["conflicts"]), 8)
+        self.assertEqual(line["conflicts_omitted"], 61)
+        self.assertEqual(line["source_classes"], ["R", "X"])
+        self.assertEqual(line["tags"], ["peer-tag"])
+        self.assertEqual(set(page.items), {*records, "key"})
 
     def test_R3_overbound_coordination_line_is_omitted_as_a_unit(self):
         relation = coordination.Relationships()
@@ -778,6 +940,6 @@ class LineLogic(unittest.TestCase):
                                     else overview.Source(ref, ("R",), ()))
         return state
 
-    def _dependency_page(self, lines):
-        return overview.pack(lines, None, None, 30, False, 0, None, "index", "L1", "get_overview",
+    def _dependency_page(self, lines, *, detail="index"):
+        return overview.pack(lines, None, None, 30, False, 0, None, detail, "L1", "get_overview",
                              "selection", lambda kind, *_: kind, "release", 3000, refsize.StandInTokens())

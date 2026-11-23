@@ -649,17 +649,18 @@ class ProjectedRecord:
 
 @dataclass
 class Relationships:
+    bounded: bool = True
     conflicts: list[dict] = field(default_factory=list)
     duplicates: list[str] = field(default_factory=list)
     dependencies: dict[str, None] = field(default_factory=dict)
     conflicts_omitted: int = 0
     unknown_conflicts_omitted: int = 0
-    duplicates_omitted: int = 0
+    more_possible_duplicates: bool = False
 
     def _support(self, refs):
-        # One beyond the limit is enough to reject the line downstream.
+        # A hub needs only one more dependency to determine whole-line omission.
         for ref in refs:
-            if len(self.dependencies) > LINE_DEPENDENCY_LIMIT:
+            if self.bounded and len(self.dependencies) > LINE_DEPENDENCY_LIMIT:
                 break
             self.dependencies[ref] = None
 
@@ -675,22 +676,25 @@ class Relationships:
             self.unknown_conflicts_omitted += int(unknown)
 
     def duplicate(self, peer, registry):
-        self._support((peer, registry))
         if len(self.duplicates) < LINE_RELATION_LIMIT:
+            self._support((peer, registry))
             self.duplicates.append(peer)
         else:
-            self.duplicates_omitted += 1
+            self.more_possible_duplicates = True
 
-    def project(self, content, sources):
+    def project(self, content, sources, *, check=None):
         content["conflicts"] = self.conflicts
-        sources.extend(self.dependencies)
+        for ref in self.dependencies:
+            if check is not None:
+                check()
+            sources.append(ref)
         content["possible_duplicate_key"] = self.duplicates
         if self.conflicts_omitted:
             content["conflicts_omitted"] = self.conflicts_omitted
         if self.unknown_conflicts_omitted:
             content["unknown_conflicts_omitted"] = self.unknown_conflicts_omitted
-        if self.duplicates_omitted:
-            content["possible_duplicate_key_omitted"] = self.duplicates_omitted
+        if self.more_possible_duplicates:
+            content["more_possible_duplicates"] = True
 
 
 def projection_rows(conn, committer, scopes, position, when, eligible, revision=None, *, check):
@@ -771,7 +775,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             content["decision"] = decision_fields
         records.append(ProjectedRecord(rev, content, sources, key_id, key_rev, key, scope, value))
 
-    relations = _relationships(records, check)
+    relations = _relationships(records, check, revision)
 
     for act, target, status, owner, session in conn.execute(
             "SELECT a.revision_id, a.target_ref, a.requested_status, r.owner, a.session_id"
@@ -798,18 +802,28 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         check()
         if revision is not None and row.revision != revision:
             continue
-        relations[row.revision].project(row.content, row.sources)
+        relations[row.revision].project(row.content, row.sources, check=check)
         yield row.revision, row.content, row.sources, row.scope
 
 
-def _relationships(records, check):
+def _relationships(records, check, revision=None):
     open_rows, relations = [], {}
+    target = None
     for row in records:
         check()
-        relations[row.revision] = Relationships()
+        if revision is None or row.revision == revision:
+            relations[row.revision] = Relationships(bounded=revision is None)
         if row.content["status"] == "open":
             open_rows.append(row)
-    for first, second in combinations(open_rows, 2):
+            if row.revision == revision:
+                target = row
+    if revision is None:
+        pairs = combinations(open_rows, 2)
+    elif target is not None:
+        pairs = ((target, peer) for peer in open_rows if peer.revision != revision)
+    else:
+        return relations
+    for first, second in pairs:
         check()
         kind = first.content["kind"]
         if kind != second.content["kind"]:
@@ -817,17 +831,20 @@ def _relationships(records, check):
         same = first.key_id == second.key_id
         ownership = kind == "ownership_claim"
         unknown = not ownership and (first.value is None or second.value is None)
+        first_rel, second_rel = relations[first.revision], relations.get(second.revision)
         if same and (ownership or unknown or first.value != second.value):
-            relations[first.revision].conflict(second.revision, second.content["author"], "same_key",
-                                               (second.revision, second.key_revision), unknown=unknown)
-            relations[second.revision].conflict(first.revision, first.content["author"], "same_key",
-                                                (first.revision, first.key_revision), unknown=unknown)
+            first_rel.conflict(second.revision, second.content["author"], "same_key",
+                               (second.revision, second.key_revision), unknown=unknown)
+            if second_rel is not None:
+                second_rel.conflict(first.revision, first.content["author"], "same_key",
+                                    (first.revision, first.key_revision), unknown=unknown)
         key, other_key = first.key, second.key
         if not same and key is not None and other_key is not None:
             if key.system is None and other_key.system is None and any(
                     similar(a, b, check=check) for a in key.labels.values() for b in other_key.labels.values()):
-                relations[first.revision].duplicate(second.revision, other_key.revision)
-                relations[second.revision].duplicate(first.revision, key.revision)
+                first_rel.duplicate(second.revision, other_key.revision)
+                if second_rel is not None:
+                    second_rel.duplicate(first.revision, key.revision)
     return relations
 
 
