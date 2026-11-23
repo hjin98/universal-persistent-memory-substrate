@@ -396,6 +396,12 @@ def pg_stop(cfg: config.Config) -> None:
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _bootstrap_lock_key(tenant_id: str) -> int:
+    # A bootstrap's own advisory lock (class 0x5549 = "UI"), apart from the committer's (0x5550).
+    import zlib
+    return (0x5549 << 32) | zlib.crc32(tenant_id.encode("utf-8"))
+
+
 def bootstrap(cfg: config.Config, *, quota_bytes: int, core_conninfo: str | None = None) -> None:
     """``upms init``'s canonical and key-store work, done in the core process (§3.1, §3.2;
     F-I8A-03): create the key store with the recovery-log key, the tenant with its
@@ -403,34 +409,48 @@ def bootstrap(cfg: config.Config, *, quota_bytes: int, core_conninfo: str | None
     commit the configuration file as revision 1, attributed to the owner through ``cli``.
     The database exists and its schema is migrated, by the bootstrap superuser (§5.4).
 
-    New instances only, refused before anything existing can change (F-I8AR-01): the log key
-    is held in memory until the committer is taken (a live ``upmsd`` holds it), the database
-    is seen to hold no principal, and the key store is claimed by exclusive creation (so of
-    two concurrent attempts one is refused). A refusal writes nothing. A bootstrap that fails
-    after its claim is not resumed: the operator removes that new instance and runs init again."""
+    New instances only. Admission changes nothing persistent and never takes over a holder
+    (F-I8AR-01, F-I8AS-01). Holding the bootstrap lock, which serializes bootstraps (a second
+    is refused, not queued), it refuses:
+    - a live instance: one whose committer lock is held, its lease expired or not, found by
+      a try-lock released at once, never by the committer's takeover;
+    - a database holding any principal;
+    - an existing key store, claimed by exclusive creation.
+    Only an admitted bootstrap writes the log key and enters the committer's ordinary
+    acquisition, provisioning and revision 1. A refusal takes and releases advisory locks
+    and writes nothing. A bootstrap that fails after its claim is not resumed: the operator
+    removes that new instance and runs init again."""
     import secrets
-    log_key = secrets.token_bytes(32)
+    from .committer import _lock_key
     conninfo = core_conninfo or cfg.core_conninfo()
-    committer = Committer(conninfo, cfg.tenant, None, derive_request_key(log_key))
-    committer.acquire()                           # refused while a live upmsd holds the instance
-    try:
-        with psycopg.connect(conninfo, autocommit=True) as c:
-            if c.execute("SELECT EXISTS (SELECT 1 FROM canonical.principal)").fetchone()[0]:
-                raise UpmsError("plan_invalid", reason="already_provisioned")
+    with psycopg.connect(conninfo, autocommit=True) as gate:
+        if not gate.execute("SELECT pg_try_advisory_lock(%s)", (_bootstrap_lock_key(cfg.tenant),)).fetchone()[0]:
+            raise CommitterBusy(cfg.tenant)          # another bootstrap is running
+        held = not gate.execute("SELECT pg_try_advisory_lock(%s)", (_lock_key(cfg.tenant),)).fetchone()[0]
+        if not held:
+            gate.execute("SELECT pg_advisory_unlock(%s)", (_lock_key(cfg.tenant),))
+        else:
+            raise CommitterBusy(cfg.tenant)          # a live upmsd holds the instance
+        if gate.execute("SELECT EXISTS (SELECT 1 FROM canonical.principal)").fetchone()[0]:
+            raise UpmsError("plan_invalid", reason="already_provisioned")
         try:
             kms = crypto.LocalKeyStore.create_new(cfg.key_store)
         except FileExistsError:
             raise UpmsError("plan_invalid", reason="already_provisioned") from None
+        log_key = secrets.token_bytes(32)
         kms.put_secret(LOG_KEY_SECRET, log_key)
-        committer.kms = kms
-        ids = credentials.provision(committer, kms, credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir),
-                                    quota_bytes=quota_bytes)
-        r = config.apply(committer, cfg, owner=ids["owner"], transmitter=ids["services"]["cli"],
-                         request_id=new_id())
-        if r.outcome != "committed":
-            raise RuntimeError("the configuration revision did not commit")
-    finally:
-        committer.close()
+        committer = Committer(conninfo, cfg.tenant, kms, derive_request_key(log_key))
+        committer.acquire()
+        try:
+            ids = credentials.provision(committer, kms,
+                                        credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir),
+                                        quota_bytes=quota_bytes)
+            r = config.apply(committer, cfg, owner=ids["owner"], transmitter=ids["services"]["cli"],
+                             request_id=new_id())
+            if r.outcome != "committed":
+                raise RuntimeError("the configuration revision did not commit")
+        finally:
+            committer.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -459,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"upmsd: bootstrap refused: {e.code} {e.fields}", file=sys.stderr)
                 return 3
             except CommitterBusy:
-                print("upmsd: bootstrap refused: the instance is live", file=sys.stderr)
+                print("upmsd: bootstrap refused: the instance is live or being bootstrapped", file=sys.stderr)
                 return 3
             print("upmsd: bootstrapped", flush=True)
             return 0

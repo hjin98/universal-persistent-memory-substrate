@@ -871,9 +871,9 @@ MUTANTS += [
      [("        if digest != inst.cfg.digest:\n", "        if False:\n")],
      ["test_applying_a_file_other_than_the_loaded_one_is_refused"]),
     ("c8a_bootstrap_without_revision", "F-I8A-03 the core process commits revision 1", "upms/daemon.py",
-     [("        r = config.apply(committer, cfg, owner=ids[\"owner\"], transmitter=ids[\"services\"][\"cli\"],\n"
-       "                         request_id=new_id())\n        if r.outcome != \"committed\":\n",
-       "        if False:\n")],
+     [("            r = config.apply(committer, cfg, owner=ids[\"owner\"], transmitter=ids[\"services\"][\"cli\"],\n"
+       "                             request_id=new_id())\n            if r.outcome != \"committed\":\n",
+       "            if False:\n")],
      ["test_bootstrap_provisions_the_tenant_and_commits_revision_1"]),
     ("c8a_receipt_position", "F-I8A-04 no commit position in a receipt", "upms/daemon.py",
      [('    return {"outcome": r.outcome, "result": r.result, "replayed": r.replayed}\n',
@@ -890,13 +890,22 @@ MUTANTS += [
        "            kms = crypto.LocalKeyStore(cfg.key_store)\n")],
      ["test_a_refused_bootstrap_changes_nothing_and_requests_still_replay"]),
     ("c8a_bootstrap_principal_unchecked", "F-I8AR-01 refuse a provisioned database", "upms/daemon.py",
-     [('            if c.execute("SELECT EXISTS (SELECT 1 FROM canonical.principal)").fetchone()[0]:\n',
-       '            if False:\n')],
+     [('        if gate.execute("SELECT EXISTS (SELECT 1 FROM canonical.principal)").fetchone()[0]:\n',
+       '        if False:\n')],
      ["test_a_refused_bootstrap_changes_nothing_and_requests_still_replay"]),
     ("c8a_failed_start_not_stopped", "F-I8AR-02 a failed start is stopped too", "upms/daemon.py",
      [("            started_pg = True\n            pg_start(cfg)\n",
        "            pg_start(cfg)\n            started_pg = True\n")],
      ["test_a_failed_start_is_followed_by_a_stop"]),
+    ("c8a_bootstrap_takes_over", "F-I8AS-01 admission never takes over a holder", "upms/daemon.py",
+     [('        held = not gate.execute("SELECT pg_try_advisory_lock(%s)", (_lock_key(cfg.tenant),)).fetchone()[0]\n',
+       '        c0 = Committer(conninfo, cfg.tenant, None, bytes(32)); c0.acquire(); c0.close()\n'
+       '        held = not gate.execute("SELECT pg_try_advisory_lock(%s)", (_lock_key(cfg.tenant),)).fetchone()[0]\n')],
+     ["test_a_refused_bootstrap_changes_nothing_and_requests_still_replay"]),
+    ("c8a_bootstrap_lock_unchecked", "F-I8AS-01 bootstraps are serialized", "upms/daemon.py",
+     [('        if not gate.execute("SELECT pg_try_advisory_lock(%s)", (_bootstrap_lock_key(cfg.tenant),)).fetchone()[0]:\n',
+       '        if False:\n')],
+     ["test_a_refused_bootstrap_changes_nothing_and_requests_still_replay"]),
 ]
 
 def main(out: str) -> int:

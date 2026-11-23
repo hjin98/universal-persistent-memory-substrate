@@ -395,9 +395,11 @@ class Bootstrap(DbCase):
 
 
 class BootstrapRefusal(DbCase):
-    """A bootstrap is refused before it changes anything existing (F-I8AR-01): over a partial
-    instance, a stopped provisioned one and a live one, the key store and credentials keep their
-    bytes, and a request committed before still replays after restart."""
+    """A bootstrap is refused before it changes anything existing (F-I8AR-01, F-I8AS-01): with
+    another bootstrap running, over a partial instance, a live one idle past its lease, a stopped
+    provisioned one and one whose key store is missing, the key store and credentials keep their
+    bytes; the live daemon keeps its generation and writes again without a restart; and a request
+    committed before still replays after restart."""
 
     def snapshot(self, cfg) -> dict:
         files = [cfg.key_store] + [os.path.join(d, f) for d in (cfg.owner_dir, cfg.service_dir)
@@ -427,6 +429,14 @@ class BootstrapRefusal(DbCase):
             cfg = make_config(root, "tenant-" + new_id()[:8])
             boot = lambda: daemon.bootstrap(cfg, quota_bytes=1 << 30, core_conninfo=self.core_dsn)  # noqa: E731
 
+            # Another bootstrap running: its lock is held, so this one is refused, not queued.
+            with psycopg.connect(self.core_dsn, autocommit=True) as other:
+                other.execute("SELECT pg_advisory_lock(%s)", (daemon._bootstrap_lock_key(cfg.tenant),))
+                with self.assertRaises(CommitterBusy):
+                    boot()
+            self.assertFalse(os.path.exists(cfg.key_store))
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.principal"), [(0,)])
+
             # A partial instance: a key store exists, the database holds no principal.
             with open(cfg.key_store, "w") as f:
                 f.write('{"leftover/secret": "00"}')
@@ -445,10 +455,18 @@ class BootstrapRefusal(DbCase):
             rev = first["result"]["result"]["revision_id"]
             before = self.snapshot(cfg)
 
-            # Live: the committer is held.
+            # Live, idle past its lease (F-I8AS-01): refused without a takeover. The daemon keeps
+            # its generation and lock and writes again without a restart.
+            self.sql("UPDATE upms_meta.committer SET lease_expiry = clock_timestamp() - interval '1 minute'"
+                     " WHERE tenant_id = %s", (cfg.tenant,))
+            generation = self.sql("SELECT generation FROM upms_meta.committer WHERE tenant_id = %s", (cfg.tenant,))
             with self.assertRaises(CommitterBusy):
                 boot()
             self.assertEqual(self.snapshot(cfg), before)
+            self.assertEqual(self.sql("SELECT generation FROM upms_meta.committer WHERE tenant_id = %s",
+                                      (cfg.tenant,)), generation)
+            later = conn.handle({"id": 3, "op": "capture_direct", "args": {"request_id": new_id(), "text": "later"}})
+            self.assertEqual(later["result"]["outcome"], "committed")
             inst.close()
 
             # Stopped and provisioned.
@@ -474,7 +492,7 @@ class BootstrapRefusal(DbCase):
                 self.assertEqual((again["result"]["replayed"], again["result"]["result"]["revision_id"]), (True, rev))
             finally:
                 inst.close()
-            self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), [(1,)])
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), [(2,)])
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
