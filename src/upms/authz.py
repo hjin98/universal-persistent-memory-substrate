@@ -126,7 +126,7 @@ def _grant_letters(grant: dict) -> set[str]:
     letters = set()                     # only a literal True grants (F-R6A-04)
     if grant.get("read") is True:
         letters.add("r")
-    if grant.get("write_own") is True or grant.get("write_others") is True:
+    if grant.get("write_own") is True:
         letters.add("w")
     if grant.get("curate") is True:
         letters.add("c")
@@ -135,7 +135,9 @@ def _grant_letters(grant: dict) -> set[str]:
 
 def _record_grant(grant: dict, own: bool) -> set[str]:
     rights = _grant_letters(grant)
-    if grant.get("write_own" if own else "write_others") is not True:
+    if grant.get("write_own" if own else "write_others") is True:
+        rights.add("w")
+    else:
         rights.discard("w")
     return rights
 
@@ -311,10 +313,11 @@ def explain(conn, caller: Caller, home_scope: str, revision: str | None, detail:
     if selected:
         result["session_grant"] = {"source": selected["source"], "revision_no": selected["revision_no"]}
     if detail == "full":
+        result.pop("right_reasons")  # the full entries carry the decision inputs
         result["permission"] = {"revision_no": permission_revision, "owner_read": owner_read,
                                 "entries": [{**e, "matched": e.get("who") in matching} for e in entries]}
         result["session_grant"] = selected
         if revision is not None:
-            result.update(revision_id=revision, own_session_record=own, tags_satisfied=tags_allow(caller, tags),
+            result.update(own_session_record=own, tags_satisfied=tags_allow(caller, tags),
                           archive_state=archive)
     return result, scope

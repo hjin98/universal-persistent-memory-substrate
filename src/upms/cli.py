@@ -150,8 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("add")
     p.add_argument("text", nargs="?")
     p.add_argument("--file")
-    p = sub.add_parser("save-checkpoint", help="enter a structured checkpoint directly from standard input")
-    p.add_argument("--typed", action="store_true", help="declare that the checkpoint text was typed")
+    sub.add_parser("save-checkpoint", help="enter a structured checkpoint directly from standard input")
     p = sub.add_parser("set-session-grant")
     p.add_argument("session_id")
     p.add_argument("--expected-revision", type=int, required=True, help="0 selects the configured default")
@@ -193,8 +192,7 @@ def main(argv: list[str] | None = None) -> int:
                 except (ValueError, UnicodeError):
                     print("upms: invalid checkpoint input", file=sys.stderr)
                     return 2
-                r = cl.call("save_checkpoint", request_id=new_id(), input_mode="typed" if a.typed else "unknown",
-                            **fields)
+                r = cl.call("save_checkpoint", request_id=new_id(), **fields)
                 envelope = json.loads(r["envelope"])
                 if envelope["error"] is not None:
                     print(f"upms: refused: {envelope['error']['error']}", file=sys.stderr)
@@ -209,8 +207,12 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
                 print(r["result"]["revision_no"])
             elif a.cmd == "explain-access":
-                print(json.dumps(cl.call("explain_access", target=a.target, detail=a.detail,
-                                         session_id=a.session), sort_keys=True))
+                reply = cl.call("explain_access", target=a.target, detail=a.detail, session_id=a.session)
+                envelope = json.loads(reply["envelope"])
+                if envelope["error"] is not None:
+                    print(f"upms: {envelope['error']['error']}", file=sys.stderr)
+                    return 1
+                print(json.dumps(envelope["result"], sort_keys=True))
             elif a.cmd == "config":
                 r = cl.call("config_apply", request_id=new_id(), digest=cfg.digest)
                 if r["outcome"] != "committed" or "error" in r["result"]:

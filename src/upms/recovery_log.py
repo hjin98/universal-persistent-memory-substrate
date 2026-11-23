@@ -215,6 +215,27 @@ class FileLogCopy:
     an earlier attempt's durability may have failed after its bytes were written.
     """
 
+    @classmethod
+    def open_local(cls, path: str) -> "FileLogCopy":
+        """Open the configured instance log, preserving a pre-unification restore log."""
+        directory = os.path.dirname(os.path.abspath(path))
+        parent = os.path.dirname(directory)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        _fsync_path(parent)        # make the log directory's entry durable, including on retry
+        legacy = os.path.join(parent, "recovery.log")
+        if os.path.exists(legacy):
+            try:
+                os.link(legacy, path)
+            except FileExistsError:
+                if not os.path.samefile(legacy, path):
+                    raise LogError("both local log layouts exist; reconcile before opening") from None
+            local = cls(path)
+            local.sync()
+            os.unlink(legacy)
+            _fsync_path(parent)
+            return local
+        return cls(path)
+
     def __init__(self, path: str) -> None:
         self.path = path
         self._lock = threading.Lock()

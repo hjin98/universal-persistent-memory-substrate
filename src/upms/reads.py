@@ -40,11 +40,12 @@ it (``source integrity verified``).
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 import psycopg
 
-from . import authz, crypto, tokens
+from . import authz, checkpoint, crypto, tokens
 from .capture import parse_payload_ref
 from .committer import Committer
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, Delivery, NothingFits, Outbound, render
@@ -92,6 +93,7 @@ class Target:
     spans: list[tuple]                 # (span_no, byte_start, byte_end, source_class, language)
     position: int                      # the tenant's last commit position the snapshot saw
     processing: list[tuple]            # (kind, program_version, outcome) of readable processing over it
+    session_id: str | None = None
 
 
 def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object) -> Target:
@@ -102,7 +104,7 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
     authz.require(conn, caller, revision, "r")
     row = conn.execute(
         "SELECT r.home_scope, e.channel, e.witness_principal, e.payload_ref, k.key_id, k.key_version,"
-        "       k.wrapped_key, k.scope_key_ref, r.source_classes, r.archive_state"
+        "       k.wrapped_key, k.scope_key_ref, r.source_classes, r.archive_state, e.session_id"
         " FROM canonical.record r JOIN canonical.event e USING (revision_id)"
         " LEFT JOIN canonical.key_inventory k ON k.key_kind = 'unit_data' AND k.state = 'live'"
         "  AND k.subject_ref = r.revision_id AND k.tenant_id = r.tenant_id"
@@ -120,7 +122,7 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
         " WHERE p.tenant_id = %s AND m.input_revisions @> jsonb_build_array(jsonb_build_object('revision_id', %s::text))"
         " ORDER BY p.commit_position", (tenant, revision)).fetchall() if authz.readable(conn, caller, pid)]
     key = None if row[4] is None else (row[4], row[5], bytes(row[6]), row[7])
-    return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing)
+    return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing, row[10])
 
 
 def read_snapshot(conninfo: str) -> psycopg.Connection:
@@ -247,31 +249,46 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
     check_args(args)
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
     start = 0
+    page = {}
     if args.get("continuation") is not None:
         # The session is bound as associated data, so another session's token does not open.
         tok = tokens.verify(server_key, args["continuation"], kind="continuation", tenant=tenant,
                             principal=caller.principal, bind=caller.session_id)
         page = tok.extra or {}
-        if type(page.get("f")) is not int or page.get("d") not in SERVED:
+        if type(page.get("f")) is not int or page.get("d") not in LAYERS:
             raise UpmsError("position_unsatisfied", reason="token")
         revision, span = page.get("r"), page.get("s")
         neighbors, detail, start = page.get("n", 1), page["d"], page["f"]
     else:
         revision, span = args.get("revision"), args.get("span")
-        neighbors, detail = args.get("neighbors", 1), served_layer(args.get("detail"))
+        neighbors, detail = args.get("neighbors", 1), args.get("detail")
     selected = _eligible(committer, caller, revision)
-    if selected.channel == "task_checkpoint":
-        # The canonical JSON includes an internal numeric watermark (§12.2).
-        # Generic byte-for-byte expansion cannot expose it as a client watermark (§5.1).
-        raise UpmsError("unsupported_in_slice", operation="checkpoint_expand")
+    structured = selected.channel == "task_checkpoint"
+    detail = served_layer(detail, LAYERS if structured else SERVED)
     scope = selected.scope
 
     def build(bound: int, release_id: str) -> Content:
         # The eligibility check runs here, after the release right was taken (§13.2).
-        t = _eligible(committer, caller, revision)
-        text = _text(committer, store, t)
+        document, watermark, fingerprint, author = None, None, None, None
+        with read_snapshot(committer.conninfo) as conn:
+            t = target(conn, caller, tenant, revision)
+            text = _text(committer, store, t)
+            if structured:
+                author, document = checkpoint.attributed(conn, caller, text, witness=t.witness, session=t.session_id)
+                position = document.pop("watermark_position")
+                watermark = tokens.issue(server_key, kind="watermark", tenant=tenant, principal=caller.principal,
+                                         scopes=[t.scope], position=position)
+                rendering_fields = {**document, "confirmed_work": [
+                    {**work, "status": f"claimed by {work['claimed_by']}"} if "claimed_by" in work else work
+                    for work in document["confirmed_work"]]}
+                text = render(rendering_fields).encode("utf-8")
+                fingerprint = hashlib.sha256(text).hexdigest()
+                if page and page.get("checkpoint") != fingerprint:
+                    raise UpmsError("position_unsatisfied", reason="checkpoint_projection_changed")
         spans = t.spans
-        if detail == "full" or not spans:
+        if structured:
+            lo, hi, chosen = 0, len(text), []
+        elif detail == "full" or not spans:
             lo, hi, chosen = 0, len(text), spans
         else:
             i = 0 if span is None else span
@@ -285,9 +302,12 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                                 scopes=[t.scope], position=t.position)
 
         def continuation(end: int) -> str:
+            extra = {"r": revision, "s": span, "n": neighbors, "d": detail, "f": end}
+            if structured:
+                extra["checkpoint"] = fingerprint
             return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
                                 scopes=[], position=0, bind=caller.session_id,
-                                extra={"r": revision, "s": span, "n": neighbors, "d": detail, "f": end})
+                                extra=extra)
 
         def parts(n: int, cut: bool) -> tuple[str, str, str | None]:
             part = body[:n]
@@ -298,16 +318,28 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                     + (f" (spans {chosen[0][0]}-{chosen[-1][0]})" if chosen else "")
                     + f"; source classes {','.join(t.record_classes)}; span classes {','.join(observed)};"
                     f" {t.channel} by {t.witness}; status {t.archive_state}; source integrity verified]")
+            if structured:
+                head = (f"[checkpoint {revision} by {author}; projected UTF-8 bytes {a}-{end} of {hi};"
+                        f" source classes {','.join(t.record_classes)}; source integrity verified]")
             tail = (f"[execution: exact; {'cut: continue with next_calls' if cut else 'skipped: none'};"
                     f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
             rendering = f"{DATA_NOTICE}\n{head}\n{part}\n{tail}"
-            result = render(memory_result(t=t, revision=revision, snapshot=snapshot, release_id=release_id,
+            result = memory_result(t=t, revision=revision, snapshot=snapshot, release_id=release_id,
                                           detail=detail, a=a, end=end, lo=lo, hi=hi, chosen=chosen,
                                           span_classes=observed, status="cut" if cut else "complete",
                                           continuation=cont, requested=max_content,
                                           selected=delivery.sizer.count(rendering),
-                                          tokenizer=delivery.sizer.identity))
-            return result, rendering, cont
+                                          tokenizer=delivery.sizer.identity)
+            if structured:
+                item = result["items"][0]
+                item["selected_span"] = None
+                item["attribution"]["author"] = author
+                item["checkpoint_page"] = {"bytes": [a, end], "total_bytes": hi}
+                item["watermark"] = watermark
+                item["exact_facts"]["route_matches"][0]["representation"] = "checkpoint_projection"
+                if a == 0 and not cut:
+                    item["checkpoint"] = document
+            return render(result), rendering, cont
 
         def size(p: tuple[str, str, str | None]) -> int:
             return delivery.sizer.count(p[0]) + delivery.sizer.count(p[1])
@@ -318,7 +350,7 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             return Content(whole[1], [revision], "complete", detail, counts, result=whole[0])
         # The longest prefix that fits. The parts returned are the very ones whose size was
         # checked: a fresh token's characters, and so its count, differ from another's.
-        lo_n, hi_n, best = 0, len(body), None
+        lo_n, hi_n, best = 0, len(body) - int(structured and a == 0), None
         while lo_n < hi_n:
             mid = (lo_n + hi_n + 1) // 2
             p = parts(mid, True)

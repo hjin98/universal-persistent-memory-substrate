@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 from datetime import datetime
@@ -240,7 +241,7 @@ def recover_publishes(committer: Committer, store: ObjectStore) -> dict[str, str
                 if error.code != "payload_unavailable":
                     raise
                 repair[revision] = ref
-    store.expire_staged()
+    expire_uncommitted(committer, store)
     return repair
 
 
@@ -324,19 +325,16 @@ def add_rendering(committer: Committer, store: ObjectStore, *, principal: str, s
 
 
 def save_checkpoint(committer: Committer, store: ObjectStore, *, principal: str, session_id: str | None,
-                    request_id: str, scope: str, fields: dict, marks: list[ClassRun],
-                    declarations: list[dict] | None, input_mode: str = "unknown",
+                    request_id: str, scope: str, arguments: dict,
                     hook: Callable[[str], None] | None = None) -> CommitResult:
     agent = session_id is not None
     transmitter = "mcp" if agent else "cli"
-    cls = "M" if agent else "A" if input_mode == "typed" else "R"
+    cls = "M" if agent else "R"
     source = Source("save_checkpoint", "task_checkpoint", transmitter, authz.Caller(principal, session_id),
                     ("M", "R", "X") if agent else (cls,), cls, agent)
-    text = checkpoint.prefix(fields)
-    runs = _note_runs(text, marks) if agent else [ClassRun(0, len(text), cls)]
-    return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
-                    input_modes=runs, source_namespace=f"upms-{transmitter}", source_message_id=None,
-                    declarations=declarations, time_zone=None, checkpoint_task=fields["task_ref"], hook=hook)
+    return _capture(committer, store, source, request_id=request_id, scope=scope, text=b"",
+                    input_modes=None, source_namespace=f"upms-{transmitter}", source_message_id=None,
+                    declarations=None, time_zone=None, checkpoint_args=arguments, hook=hook)
 
 
 def parse_frame(frame: object) -> dict:
@@ -421,7 +419,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
              text: bytes, input_modes: list[ClassRun] | None, source_namespace: str,
              source_message_id: str | None, declarations: list[dict] | None,
              time_zone: str | None, edit: rendering.Edit | None = None,
-             checkpoint_task: str | None = None, frame: dict | None = None,
+             checkpoint_args: dict | None = None, frame: dict | None = None,
              hook: Callable[[str], None] | None = None) -> CommitResult:
     caller = source.caller
     principal = caller.principal
@@ -436,6 +434,14 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         logical.update(edit.logical())
     if frame is not None:
         logical.update(frame=frame, turn_role=source.turn_role)
+    binding = None
+    checkpoint_task = None
+    if checkpoint_args is not None:
+        # Include malformed wire values in the comparison. The committer persists only the
+        # keyed binding and the eventual content-free refusal, never the submitted values.
+        wire = json.dumps(checkpoint_args, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        logical["checkpoint_args_sha256"] = hashlib.sha256(wire.encode("ascii")).hexdigest()
+        binding = committer.binding(principal, request_id, source.operation, logical)
     try:
         equality_input = text if frame is None else canonical.dumps(logical)
     except UnicodeEncodeError:
@@ -451,8 +457,12 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
 
     with psycopg.connect(committer.conninfo, autocommit=True) as c:
         result_scope = committer.result_scope_for(c, principal, scope)
+        prior = binding is not None and committer.stored(c, binding) is not None
 
     def commit(apply) -> CommitResult:
+        if binding is not None:
+            return committer.commit_bound(binding=binding, operation=source.operation,
+                                          result_scope=result_scope, authorize=authorize, apply=apply)
         return committer.commit(principal=principal, request_id=request_id,
                                 operation=source.operation, logical_args=logical,
                                 result_scope=result_scope, authorize=authorize, apply=apply)
@@ -475,8 +485,25 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             return {"revision_id": prior[0], "existing": True}
         raise UpmsError("capture_rejected", reason="ingestion_identity_conflict")
 
+    if prior:
+        return finish(commit(_never_new))
+
     copied_classes = set()
     try:
+        if checkpoint_args is not None:
+            allowed = checkpoint.FIELDS | {"declarations", "scope"}
+            if source.declarations_required:
+                allowed.add("marks")
+            if set(checkpoint_args) - allowed:
+                raise UpmsError("plan_invalid", reason="argument")
+            if not is_id(checkpoint_args.get("scope", scope)):
+                raise UpmsError("not_found_or_unauthorized")
+            declarations = parse_declarations(checkpoint_args)
+            fields = {k: checkpoint_args[k] for k in checkpoint.FIELDS if k in checkpoint_args}
+            text = checkpoint.prefix(fields)
+            checkpoint_task = fields["task_ref"]
+            if source.declarations_required:
+                input_modes = _note_runs(text, parse_marks(checkpoint_args.get("marks", [])))
         if source.declarations_required:
             _declarations_given(declarations)            # §8.4, before anything is stored
         if checkpoint_task is not None or frame is not None:
@@ -641,7 +668,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             "observed_precision": "exact", "payload_ref": payload_ref, "payload_bytes": len(payload),
             "content_hmac": equality, "session_id": source.session_id,
             "declarations_state": ("present" if declarations else
-                                   "missing" if source.turn_role is not None else "not_required")}
+                                   "missing" if source.turn_role == "agent" else "not_required")}
         if checkpoint_task is not None:
             event["checkpoint_task_key"] = checkpoint.task_key(committer, scope, checkpoint_task)
         txn.insert("event", event)
@@ -757,6 +784,26 @@ def _capture_metadata(declarations: list[dict] | None, frame: dict | None) -> No
             raise UpmsError("capture_rejected", reason="declaration_kind")
     # Metadata is memory too, subject to the same deterministic screening.
     _never_store(canonical.dumps([declarations, frame]).decode("utf-8"))
+
+
+def parse_marks(value: object) -> list[ClassRun]:
+    if not isinstance(value, list) or not all(
+            isinstance(m, list) and len(m) == 3 and type(m[0]) is int and type(m[1]) is int
+            and isinstance(m[2], str) for m in value):
+        raise UpmsError("capture_rejected", reason="input_mode_marks")
+    return [ClassRun(*m) for m in value]
+
+
+def parse_declarations(args: dict) -> list[dict] | None:
+    value = args.get("declarations")
+    if value is not None and not (isinstance(value, list) and all(
+            isinstance(d, dict) and all(isinstance(v, str) for v in d.values()) for d in value)):
+        raise UpmsError("capture_rejected", reason="declaration_kind")
+    try:
+        canonical.dumps(value)
+    except UnicodeEncodeError:
+        raise UpmsError("capture_rejected", reason="invalid_utf8") from None
+    return value
 
 
 def _never_new(txn: Txn) -> dict:

@@ -1292,7 +1292,8 @@ MUTANTS += [
        'if not authz.readable(conn, caller, self.revision):')],
      ["test_T163_X23_insertion_only_link_basis_and_declarations"]),
     ("c10a_rendering_declarations_optional", "D4 §8.4: agent rendering requires declarations", "upms/capture.py",
-     [("if source.declarations_required:", "if source.declarations_required and edit is None:")],
+     [("        if source.declarations_required:\n            _declarations_given(declarations)",
+       "        if source.declarations_required and edit is None:\n            _declarations_given(declarations)")],
      ["test_T163_X23_insertion_only_link_basis_and_declarations"]),
     ("c10a_rendering_referent_unchecked", "D4 §8.4: declaration referent readable at commit", "upms/capture.py",
      [('if not is_id(d.get("referent_ref")) or not authz.readable(txn.conn, caller, d["referent_ref"]):',
@@ -1544,7 +1545,8 @@ MUTANTS += [
      [('"upms_save_checkpoint": "save_checkpoint",', '')],
      ["test_checkpoint_MCP_ack_accounted_no_echo_and_retry"]),
     ("c12_checkpoint_declarations_optional", "X1 DECL-M: checkpoint declarations guard", "upms/capture.py",
-     [('if source.declarations_required:', 'if source.declarations_required and checkpoint_task is None:')],
+     [('        if source.declarations_required:\n            _declarations_given(declarations)',
+       '        if source.declarations_required and checkpoint_task is None:\n            _declarations_given(declarations)')],
      ["test_X1_DECL_M_checkpoint_required_explicit_empty_and_equal_refusals"]),
     ("c12_checkpoint_absence_disclosed", "X1 DECL-M: indistinguishable refusal for absent and unreadable refs",
      "upms/capture.py",
@@ -1561,7 +1563,7 @@ MUTANTS += [
      ["test_checkpoint_position_latest_claims_and_encryption"]),
     ("c12_checkpoint_claim_unlabelled", "§12.2: label unreferenced work by author", "upms/checkpoint.py",
      [('            work["claimed_by"] = author', '            pass')],
-     ["test_checkpoint_position_latest_claims_and_encryption", "test_checkpoint_direct_A_and_no_exposure"]),
+     ["test_checkpoint_position_latest_claims_and_encryption", "test_checkpoint_direct_R_and_no_exposure"]),
     ("c12_checkpoint_plaintext", "§8.2: encrypt the checkpoint payload", "upms/capture.py",
      [('sealed = crypto.seal(key, committer.tenant_id, rev, "payload", payload)',
        'sealed = payload if checkpoint_task is not None else '
@@ -1586,9 +1588,9 @@ MUTANTS += [
        '    if operation == "save_checkpoint":\n        return {}\n\n'
        '    def fn(txn: Txn) -> dict:\n        txn._committer.require_local')],
      ["test_checkpoint_MCP_ack_accounted_no_echo_and_retry"]),
-    ("c12_typed_checkpoint_relayed", "§8.1: typed direct checkpoint spans are A", "upms/capture.py",
-     [('cls = "M" if agent else "A" if input_mode == "typed" else "R"', 'cls = "M" if agent else "R"')],
-     ["test_checkpoint_direct_A_and_no_exposure"]),
+    ("c12_checkpoint_unobserved_A", "I-72: direct checkpoints without observed input mode are R", "upms/capture.py",
+     [('cls = "M" if agent else "R"', 'cls = "M" if agent else "A"')],
+     ["test_checkpoint_direct_R_and_no_exposure", "test_CLI_set_and_explain_grant_and_save_checkpoint"]),
     ("c12_checkpoint_exposure_dropped", "§13.3: checkpoint ancestry", "upms/capture.py",
      [('            release.exposure_edge(txn, rev, source.session_id)',
        '            if checkpoint_task is None:\n'
@@ -1626,7 +1628,7 @@ MUTANTS += [
      [('cls, False, role)', 'cls, role == "agent", role)')],
      ["test_T150_captured_turn_frames_declarations_and_defects"]),
     ("c12_turn_missing_state_lost", "T150: omission is recorded on the event", "upms/capture.py",
-     [('"missing" if source.turn_role is not None else "not_required"', '"not_required"')],
+     [('"missing" if source.turn_role == "agent" else "not_required"', '"not_required"')],
      ["test_T150_captured_turn_frames_declarations_and_defects"]),
     ("c12_turn_defects_not_counted", "§20: status reports integration defects", "upms/daemon.py",
      [(" AND channel = 'captured_turn' AND declarations_state = 'missing'",
@@ -1730,6 +1732,87 @@ MUTANTS += [
      [('selected["source"] if selected and r in base and r not in granted',
        '"permission_revision" if selected and r in base and r not in granted')],
      ["test_GRANT1_V21_default_own_only_and_explain_names_grant"]),
+]
+
+
+# Increment 12, round one.
+MUTANTS += [
+    ("c12_refused_checkpoint_binding_lost", "F-I12-A01: first refusals retain their request identity",
+     "upms/capture.py",
+     [("        if refusal.code not in TERMINAL:\n            raise",
+       "        if checkpoint_args is not None or refusal.code not in TERMINAL:\n            raise")],
+     ["test_checkpoint_refused_first_request_keeps_its_identity"]),
+    ("c12_checkpoint_retry_validated_before_binding", "F-I12-A01: successful identity wins over a changed refusal",
+     "upms/capture.py",
+     [("    if prior:\n        return finish(commit(_never_new))",
+       "    if prior:\n        pass"),
+      ("        if refusal.code not in TERMINAL:\n            raise",
+       "        if prior or refusal.code not in TERMINAL:\n            raise")],
+     ["test_checkpoint_success_conflicts_with_differently_refused_retry"]),
+    ("c12_startup_expires_referenced_stage", "F-I12-A02: preserve committed stage after recovery conflict", "upms/capture.py",
+     [("    expire_uncommitted(committer, store)\n    return repair", "    store.expire_staged()\n    return repair")],
+     ["test_C2_startup_preserves_good_expired_stage_beside_conflicting_object"]),
+    ("c12_explain_direct_bypasses_release", "F-I12-A03: direct explain delivery waits for accounting", "upms/daemon.py",
+     [('            return inst.delivery.acknowledge(\n                caller=recipient, operation="explain_access"',
+       '            if not agent:\n'
+       '                return {"envelope": delivery.render({"result": result, "error": None})}\n'
+       '            return inst.delivery.acknowledge(\n                caller=recipient, operation="explain_access"')],
+     ["test_direct_explain_release_failure_emits_no_evaluation"]),
+    ("c12_turn_role_blind_missing", "F-I12C-01: missing declarations are an agent-turn state", "upms/capture.py",
+     [('"missing" if source.turn_role == "agent" else "not_required"',
+       '"missing" if source.turn_role is not None else "not_required"')],
+     ["test_T150_captured_turn_frames_declarations_and_defects"]),
+    ("c12_user_turn_declarations_allowed", "F-I12C-01: no user or tool declaration attachment", "upms/daemon.py",
+     [('if args.get("role") in ("user", "tool") and "declarations" in args:',
+       'if False:')],
+     ["test_T150_user_and_tool_declarations_are_malformed"]),
+    ("c12_checkpoint_expand_refused", "F-I12-A05: checkpoint is served at every detail layer", "upms/reads.py",
+     [('    structured = selected.channel == "task_checkpoint"',
+       '    if selected.channel == "task_checkpoint":\n'
+       '        raise UpmsError("unsupported_in_slice", operation="checkpoint_expand")\n'
+       '    structured = False')],
+     ["test_checkpoint_expand_all_layers_attribution_and_opaque_watermark"]),
+    ("c12_checkpoint_public_raw_watermark", "F-I12-A05: only the opaque watermark reaches the client", "upms/reads.py",
+     [('position = document.pop("watermark_position")', 'position = document["watermark_position"]')],
+     ["test_checkpoint_expand_all_layers_attribution_and_opaque_watermark"]),
+    ("c12_checkpoint_claim_accepts_unreadable_refs", "F-I12C-04: all references must be readable for the reader",
+     "upms/checkpoint.py",
+     [("if not refs or not all(is_id(ref) and authz.readable(conn, caller, ref) for ref in refs):",
+       "if not refs:")],
+     ["test_checkpoint_expand_all_layers_attribution_and_opaque_watermark"]),
+    ("c12_restore_opens_different_log", "F-I12C-03: restore replays the daemon's log", "upms/restore.py",
+     [('local = rl.FileLogCopy.open_local(cfg.local_log if cfg else places.log)',
+       'local = rl.FileLogCopy(os.path.join(data_dir, "other.log")) if cfg else rl.FileLogCopy.open_local(places.log)')],
+     ["test_GRANT1_replay_recreates_a_decided_grant"]),
+    ("c12_local_log_parent_unsynced", "F-I12C-05: synchronize the parent of the new log directory",
+     "upms/recovery_log.py",
+     [("        _fsync_path(parent)        # make the log directory's entry durable, including on retry",
+       "        pass")],
+     ["test_local_log_fsyncs_parent_before_open_and_preserves_legacy_bytes"]),
+    ("c12_explain_credits_target_release", "F-I12C-06: explaining permissions releases no revision", "upms/daemon.py",
+     [('            return inst.delivery.acknowledge(\n                caller=recipient, operation="explain_access"',
+       '            if agent and target is not None:\n'
+       '                return inst.delivery.read(\n'
+       '                    caller=recipient, connection_id=self.connection_id, process_id=str(self.peer.pid),\n'
+       '                    operation="explain_access", class_limit=delivery.CLASS_LIMITS["recall"],\n'
+       '                    max_content=maximum, task_ref=task, scopes=[self._home_scope()],\n'
+       '                    home_scope=self._home_scope(), build=lambda bound, rid: delivery.Content(\n'
+       '                        "Access evaluation", [target], "complete", detail, {})).frame()\n'
+       '            return inst.delivery.acknowledge(\n                caller=recipient, operation="explain_access"')],
+     ["test_explain_access_size_only_and_recipient_distinct_from_inspected_session"]),
+    ("c12_inspected_session_is_recipient", "F-I12-A03: distinguish the caller from the inspected session",
+     "upms/daemon.py",
+     [('caller=recipient, operation="explain_access", home_scope=self._home_scope(),\n                task_ref=task, max_content=maximum, detail=detail, result=result',
+       'caller=inspected, operation="explain_access", home_scope=self._home_scope(),\n                task_ref=task, max_content=maximum, detail=detail, result=result')],
+     ["test_explain_access_size_only_and_recipient_distinct_from_inspected_session"]),
+    ("c12_scope_write_others_allows_add", "F-I12C-10: only write_own grants scope additions", "upms/authz.py",
+     [('if grant.get("write_own") is True:',
+       'if grant.get("write_own") is True or grant.get("write_others") is True:')],
+     ["test_GRANT1_scope_add_requires_write_own"]),
+    ("c12_grant_transmitter_handler_unchecked", "F-I12C-10: log handler independently requires the CLI",
+     "upms/logged.py",
+     [("AND p.principal_kind = 'service' AND p.service_name = 'cli'", "AND p.principal_kind = 'service'")],
+     ["test_GRANT1_handler_rejects_mcp_despite_daemon_route"]),
 ]
 
 

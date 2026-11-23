@@ -54,6 +54,10 @@ _PATHS = ("data_dir", "socket", "pg_socket_dir", "pg_bin", "owner_dir", "service
 _PATH_CHARS = re.compile(r"/[A-Za-z0-9._+@/-]*")
 
 
+def local_log_path(data_dir: str) -> str:
+    return os.path.join(data_dir, "log", "local.log")
+
+
 class ConfigError(ValueError):
     """The configuration file is invalid; the start stops (§17)."""
 
@@ -93,7 +97,7 @@ class Config:
 
     @property
     def local_log(self) -> str:
-        return os.path.join(self.data_dir, "log", "local.log")
+        return local_log_path(self.data_dir)
 
     @property
     def pg_data(self) -> str:

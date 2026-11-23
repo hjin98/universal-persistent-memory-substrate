@@ -68,10 +68,11 @@ class DaemonCase(DbCase):
         super().setUpClass()
         cls.root = tempfile.mkdtemp(prefix="upd")
         os.mkdir(os.path.join(cls.root, "data"), 0o700)
-        cls.kms = crypto.LocalKeyStore(os.path.join(cls.root, "data", "kms.json"))
-        cls.kms.put_secret(LOG_KEY_SECRET, os.urandom(32))
         cls.tenant = "tenant-" + new_id()[:8]
         cls.cfg = make_config(cls.root, cls.tenant)
+        os.mkdir(os.path.dirname(cls.cfg.key_store), 0o700)
+        cls.kms = crypto.LocalKeyStore(cls.cfg.key_store)
+        cls.kms.put_secret(LOG_KEY_SECRET, os.urandom(32))
         cls.inst = daemon.Instance(cls.cfg, core_conninfo=cls.core_dsn, kms=cls.kms, sizer=cls.sizer)
         cls.inst.committer.acquire()
         cls.ids = credentials.provision(cls.inst.committer, cls.kms, cls.inst.places, quota_bytes=1 << 30)

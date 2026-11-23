@@ -160,11 +160,15 @@ class LoggedOperations:
 
     # ---------------------------------------------------------------- the operation
 
-    def run(self, *, principal: str, request_id: str, operation: str, args: dict) -> CommitResult:
+    def run(self, *, principal: str, request_id: str, operation: str, args: dict,
+            transmitter: str | None = None) -> CommitResult:
         handler = self.handlers[operation]
         binding = self.committer.binding(principal, request_id, operation, args)   # validates request_id
         with self._lock:
             conn = self.committer._connection()
+            if operation == SessionGrant.kind:
+                handler.require_transmitter(conn, principal, transmitter)
+                args = {**args, "transmitter": transmitter}
             # The request's durable identity comes first (F-I3-01): a pending entry under this
             # reference with other arguments is a conflict, and a stored result is replayed or
             # conflicts, before validation could store a refusal under the reference.
@@ -565,8 +569,9 @@ class SessionGrant:
     def validate(self, args: dict) -> dict:
         from .bootstrap import DEFAULT_SESSION_GRANT
 
-        if (set(args) != {"scope_id", "session_id", "expected_revision", "grant"}
+        if (set(args) != {"scope_id", "session_id", "expected_revision", "grant", "transmitter"}
                 or not is_id(args.get("scope_id")) or not is_id(args.get("session_id"))
+                or not is_id(args.get("transmitter"))
                 or type(args.get("expected_revision")) is not int or args["expected_revision"] < 0):
             raise UpmsError("plan_invalid", reason="session_grant_arguments")
         grant = args["grant"]
@@ -575,8 +580,19 @@ class SessionGrant:
             raise UpmsError("plan_invalid", reason="session_grant_rights")
         return args
 
+    def require_transmitter(self, conn, principal: str, transmitter: str | None) -> None:
+        if conn.execute(
+                "SELECT 1 FROM canonical.principal p JOIN canonical.principal h USING (tenant_id)"
+                " WHERE h.principal_id = %s AND p.principal_id = %s"
+                " AND p.principal_kind = 'service' AND p.service_name = 'cli'",
+                (principal, transmitter)).fetchone() is None:
+            raise UpmsError("forbidden", reason="transmitter")
+
     def authorize(self, conn, principal: str, state: dict) -> None:
         scope, session = state["scope_id"], state["session_id"]
+        # Older authenticated log entries were admitted by the daemon's transmitter gate.
+        if "transmitter" in state:
+            self.require_transmitter(conn, principal, state["transmitter"])
         if conn.execute(
                 "SELECT 1 FROM canonical.scope c JOIN canonical.session s ON s.tenant_id = c.tenant_id"
                 " WHERE c.scope_id = %s AND s.session_id = %s AND c.owner = %s AND s.principal_id = c.owner"
@@ -597,7 +613,8 @@ class SessionGrant:
         if current != state["expected_revision"]:
             raise UpmsError("revision_conflict", current_revision=str(current))
         return Prepared(replayable_state={"scope_id": state["scope_id"], "session_id": state["session_id"],
-                                          "revision_no": current + 1, "grant": state["grant"]},
+                                          "revision_no": current + 1, "grant": state["grant"],
+                                          "transmitter": state["transmitter"]},
                         allocated_ids=[], needed_refs=[state["session_id"], state["scope_id"]],
                         preconditions={"current_revision": current}, result_scope=state["scope_id"])
 

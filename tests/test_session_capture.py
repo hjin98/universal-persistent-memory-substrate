@@ -14,6 +14,7 @@ from unittest import mock
 import psycopg
 
 from upms import authz, bootstrap, capture, checkpoint, cli, config, crypto, daemon, delivery, mcp, reads
+from upms import recovery_log, release, restore, tokens
 from upms.client import Client
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -106,9 +107,8 @@ class CaptureCase(skeleton.SessionCase):
     def explain(self, target=None, conn=None, detail="full"):
         conn = conn or self.mcp
         out = self.ok(conn, "explain_access", target=target, detail=detail)
-        self.ok(conn, "begin_send", right_id=out["right_id"])
-        self.ok(conn, "end_send", right_id=out["right_id"])
-        return json.loads(out["result"])
+        self.assertIsNone(out["right_id"])
+        return self.envelope(out)["result"]
 
     def revise(self, session=None, current=0, conn=None, **changes):
         grant = {**bootstrap.DEFAULT_SESSION_GRANT, **changes}
@@ -132,6 +132,8 @@ class Checkpoints(CaptureCase):
 
     def test_checkpoint_position_latest_claims_and_encryption(self):
         v = fields()
+        evidence = self.direct("a readable source for confirmed work")
+        v["confirmed_work"][1]["evidence_refs"] = [evidence]
         first = self.checkpoint(v, declarations=NONE)["result"]["revision_id"]
         v.update(objective="new objective to protect", task_state="closed")
         self.checkpoint(fields(), declarations=NONE)              # a different task
@@ -146,7 +148,7 @@ class Checkpoints(CaptureCase):
         self.assertEqual(payload["watermark_position"], pos)
         self.assertEqual(payload["confirmed_work"], [
             {"text": "reported progress", "evidence_refs": [], "claimed_by": "session:" + self.mcp.session_id},
-            {"text": "referenced progress", "evidence_refs": ["r1"]}])
+            {"text": "referenced progress", "evidence_refs": [evidence]}])
         for key in checkpoint.FIELDS - {"confirmed_work"}:
             self.assertEqual(payload[key], v[key])
         self.assertEqual(state, "present")
@@ -158,21 +160,99 @@ class Checkpoints(CaptureCase):
                          (second,))
         self.assertEqual([a for a, _ in spans], [0] + [b for _, b in spans[:-1]])
         self.assertEqual(spans[-1][1], payload_bytes)
-        self.assertEqual(self.envelope(self.expand(revision=second, detail="full"))["error"]["error"],
-                         "unsupported_in_slice")
 
-    def test_checkpoint_direct_A_and_no_exposure(self):
+    def test_checkpoint_direct_R_and_no_exposure(self):
         v = fields()
-        env = self.checkpoint(v, conn=self.connection("cli"), input_mode="typed")
+        conn = self.connection("cli")
+        self.assertEqual(self.checkpoint(v, conn=conn, input_mode="typed")["error"]["error"], "plan_invalid")
+        env = self.checkpoint(v, conn=conn)
         rev = env["result"]["revision_id"]
-        self.assertEqual(env["result"]["source_classes"], ["A"])
+        self.assertEqual(env["result"]["source_classes"], ["R"])
         self.assertEqual(self.sql("SELECT DISTINCT source_class FROM canonical.span WHERE revision_id = %s", (rev,)),
-                         [("A",)])
+                         [("R",)])
         self.assertEqual(self.sql("SELECT edge_kind FROM canonical.ancestry_edge WHERE child_revision = %s", (rev,)), [])
         self.assertEqual(self.latest(v["task_ref"])["payload"]["confirmed_work"][0]["claimed_by"], self.ids["owner"])
         self.assertEqual(self.release_row(env["release_record_ref"])[:2], ("size_only", 0))
-        unknown = self.checkpoint(conn=self.connection("cli"))
-        self.assertEqual(unknown["result"]["source_classes"], ["R"])
+
+    def test_checkpoint_refused_first_request_keeps_its_identity(self):
+        original = fields()
+        good = {**original, "objective": "legal replacement"}
+        for changed, first_error in (({"objective": "-----BEGIN PRIVATE KEY-----"}, "never_store_match"),
+                                     ({"confirmed_work": 1.5}, "capture_rejected")):
+            rid = new_id()
+            bad = {**original, **changed}
+            args = {"request_id": rid, "declarations": NONE}
+            first = self.checkpoint(bad, **args)
+            self.assertEqual(first["error"]["error"], first_error)
+            n = self.sql("SELECT count(*) FROM canonical.idempotency WHERE operation = 'save_checkpoint'"
+                         " AND outcome = 'void'")[0][0]
+            self.assertEqual(self.checkpoint(bad, **args)["error"], first["error"])
+            self.assertEqual(self.checkpoint(good, **args)["error"], {"error": "idempotency_conflict"})
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency WHERE operation = 'save_checkpoint'"
+                                      " AND outcome = 'void'"), [(n,)])
+            self.assertIsNone(self.latest(original["task_ref"]))
+
+    def test_checkpoint_success_conflicts_with_differently_refused_retry(self):
+        v = fields()
+        args = {"request_id": new_id(), "declarations": NONE}
+        rev = self.checkpoint(v, **args)["result"]["revision_id"]
+        retry = self.checkpoint({**v, "objective": "-----BEGIN PRIVATE KEY-----"}, **args)
+        self.assertEqual(retry["error"], {"error": "idempotency_conflict"})
+        self.assertEqual(self.checkpoint(v, **args)["result"]["revision_id"], rev)
+        self.assertEqual(self.latest(v["task_ref"])["revision_id"], rev)
+
+    def test_checkpoint_expand_all_layers_attribution_and_opaque_watermark(self):
+        readable = self.direct("readable evidence")
+        hidden = self.direct("hidden evidence")
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['opaque'] WHERE revision_id = %s", (hidden,))
+        v = fields()
+        v["confirmed_work"] = [
+            {"text": "first", "evidence_refs": []},
+            {"text": "second", "evidence_refs": [readable]},
+            {"text": "third", "evidence_refs": [readable, hidden]},
+            {"text": "fourth", "evidence_refs": [new_id()]},
+            {"text": "fifth", "evidence_refs": ["not a revision"]}]
+        rev = self.checkpoint(v, declarations=NONE)["result"]["revision_id"]
+        author = "session:" + self.mcp.session_id
+        pos = self.sql("SELECT commit_position FROM canonical.event WHERE revision_id = %s", (rev,))[0][0]
+        for detail in ("index", "excerpt", "full"):
+            got = self.expand(revision=rev, detail=detail)
+            env = self.envelope(got)
+            self.assertEqual((env["status"], env["detail"]), ("complete", detail))
+            result = json.loads(got["result"])["items"][0]
+            doc = result["checkpoint"]
+            self.assertEqual({k: doc[k] for k in checkpoint.FIELDS - {"confirmed_work"}},
+                             {k: v[k] for k in checkpoint.FIELDS - {"confirmed_work"}})
+            self.assertEqual(result["attribution"]["author"], author)
+            self.assertIn(f"claimed by {author}", got["content"])
+            self.assertEqual([w.get("claimed_by") for w in doc["confirmed_work"]],
+                             [author, None, author, author, author])
+            self.assertNotIn("watermark_position", got["result"] + got["content"])
+            token = tokens.verify(self.inst.server_key, result["watermark"], kind="watermark",
+                                  tenant=self.tenant, principal=self.ids["owner"])
+            self.assertEqual((token.position, token.scopes), (pos, (self.ids["scope"],)))
+            self.assertEqual(self.release_row(env["release_record_ref"])[5], [rev])
+
+    def test_checkpoint_expand_continues_the_projected_document(self):
+        v = {**fields(), "objective": "résumé " * 1800}
+        rev = self.checkpoint(v, declarations=NONE)["result"]["revision_id"]
+        args = {"revision": rev, "detail": "index"}
+        pieces = []
+        for _ in range(20):
+            out = self.expand(**args, max_content=1900)
+            env = self.envelope(out)
+            self.assertIn(env["status"], ("cut", "complete"))
+            self.assertLessEqual(env["sizes"]["content_ref"], 1900)
+            body = out["content"].split("\n", 2)[2].rsplit("\n", 1)[0]
+            self.assertNotIn("watermark_position", body)
+            pieces.append(body)
+            if env["status"] == "complete":
+                break
+            args = {"continuation": json.loads(out["result"])["continuation_token"]}
+            self.assertTrue(args["continuation"])
+        self.assertEqual(env["status"], "complete")
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual(json.loads("".join(pieces))["objective"], v["objective"])
 
     def test_checkpoint_MCP_ack_accounted_no_echo_and_retry(self):
         v = fields()
@@ -229,7 +309,7 @@ class Turns(CaptureCase):
 
     def test_T64_sum_note_checkpoint_rendering_and_turn_keep_release_union(self):
         relayed = self.direct("a readable original")
-        external = self.turn("tool", declarations=NONE)["revision_id"]
+        external = self.turn("tool")["revision_id"]
         self.expand(revision=relayed, detail="full")
         self.expand(revision=external, detail="full")
         note = self.note(text="own words")["result"]
@@ -257,7 +337,10 @@ class Turns(CaptureCase):
         self.assertEqual(user["source_classes"], ["R"])
         self.assertEqual(tool["source_classes"], ["X"])
         self.assertEqual(missing["source_classes"], ["M"])
-        self.assertEqual(self.ok(cli_conn, "status")["integration_defects"]["missing_declarations"], before + 3)
+        self.assertEqual(self.ok(cli_conn, "status")["integration_defects"]["missing_declarations"], before + 1)
+        for observed in (user, tool):
+            self.assertEqual(self.sql("SELECT declarations_state FROM canonical.event WHERE revision_id = %s",
+                                      (observed["revision_id"],)), [("not_required",)])
         prior = user["revision_id"]
         declared = self.turn(
             "agent", declarations=[{"kind": "referent", "mention": "my stated reference", "referent_ref": prior}],
@@ -279,7 +362,18 @@ class Turns(CaptureCase):
         decl = self.sql("SELECT referent_ref, sealed FROM canonical.declaration WHERE revision_id = %s", (rev,))[0]
         self.assertEqual(decl[0], prior)
         self.assertEqual(self.open_field(rev, "declaration:0", decl[1])["mention"], "my stated reference")
-        self.assertEqual(self.ok(cli_conn, "status")["integration_defects"]["missing_declarations"], before + 3)
+        self.assertEqual(self.ok(cli_conn, "status")["integration_defects"]["missing_declarations"], before + 1)
+
+    def test_T150_user_and_tool_declarations_are_malformed(self):
+        before = self.sql("SELECT count(*) FROM canonical.event")
+        conn = self.connection("capture")
+        for role in ("user", "tool"):
+            for declarations in (NONE, [], None):
+                response = self.call(conn, "capture_turn", role=role, text="turn",
+                                     request_id=new_id(), session_id=self.mcp.session_id, declarations=declarations)
+                self.assertEqual({k: v for k, v in response.items() if k != "id"},
+                                 {"error": "capture_rejected", "reason": "declaration_speaker"})
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), before)
 
     def test_capture_turn_refuses_missing_or_unreadable_referent_and_wrong_transmitter(self):
         private = self.direct("private object")
@@ -348,6 +442,20 @@ class Recovery(CaptureCase):
         self.assertEqual(self.envelope(response)["error"]["error"], "payload_unavailable")
         self.assertIsNone(response["content"])
 
+    def test_C2_startup_preserves_good_expired_stage_beside_conflicting_object(self):
+        revision = self.direct("the only valid ciphertext must survive")
+        ref = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (revision,))[0][0]
+        unit, digest, run = capture.parse_payload_ref(ref)
+        self.inst.store.clock = lambda: 1000
+        staged = self.inst.store.stage(run, unit, self.inst.store.get(unit, digest))
+        target = Path(self.inst.store._committed_path(unit))
+        target.write_bytes(b"conflicting object")
+        type(self).restart(lambda: staged.expiry + 1)
+        self.assertEqual(self.inst.store.find_staged(run, unit, digest), staged)
+        self.assertEqual(target.read_bytes(), b"conflicting object")
+        status = self.ok(self.connection("cli"), "status")
+        self.assertIn({"revision_id": revision, "state": "payload_unavailable"}, status["payload_repairs"])
+
 
 class Grants(CaptureCase):
     def test_GRANT1_V21_default_own_only_and_explain_names_grant(self):
@@ -360,9 +468,37 @@ class Grants(CaptureCase):
             self.assertEqual(info["reason"], "default_session_grant")
         denied = self.explain(direct, detail="index")
         self.assertEqual(denied["right_reasons"]["w"], "default_session_grant")
-        owner_view = self.ok(self.connection("cli"), "explain_access", target=direct,
-                             session_id=self.mcp.session_id, detail="full")
+        owner_view = self.envelope(self.ok(self.connection("cli"), "explain_access", target=direct,
+                                            session_id=self.mcp.session_id, detail="full"))["result"]
         self.assertEqual(owner_view["session_grant"]["grant"], bootstrap.DEFAULT_SESSION_GRANT)
+
+    def test_explain_access_size_only_and_recipient_distinct_from_inspected_session(self):
+        target = self.direct("target whose payload stays private to this operation")
+        for recipient in (self.mcp, self.connection("cli")):
+            kwargs = {} if recipient is self.mcp else {"session_id": self.mcp.session_id}
+            frame = self.ok(recipient, "explain_access", target=target, detail="full", **kwargs)
+            env = self.envelope(frame)
+            row = self.release_row(env["release_record_ref"])
+            self.assertEqual((row[0], row[1], row[2], row[5], row[6]),
+                             ("size_only", 0, self.sizer.count(frame["envelope"]), [], recipient.session_id))
+            self.assertEqual(env["result"]["session_grant"]["grant"], bootstrap.DEFAULT_SESSION_GRANT)
+            self.assertIsNone(frame["right_id"])
+            self.assertIsNone(frame["content"])
+
+    def test_direct_explain_release_failure_emits_no_evaluation(self):
+        client = skeleton.FakeClient(self, self.connection("cli"))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        before = self.sql("SELECT count(*) FROM canonical.release WHERE operation = 'explain_access'")
+        with (mock.patch.object(cli.config, "load", return_value=self.cfg),
+              mock.patch.object(cli, "_client", return_value=contextlib.nullcontext(client)),
+              mock.patch.object(cli, "disable_dumps"), contextlib.redirect_stdout(stdout),
+              contextlib.redirect_stderr(stderr),
+              mock.patch.object(release, "_release_row", side_effect=psycopg.OperationalError("synthetic failure"))):
+            code = cli.main(["--config", "test-config", "explain-access", "--session", self.mcp.session_id])
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue().strip(), "upms: release_unavailable")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.release WHERE operation = 'explain_access'"), before)
 
     def test_GRANT1_append_replay_and_session_isolation(self):
         direct = self.direct("explain this record")
@@ -408,10 +544,29 @@ class Grants(CaptureCase):
         entry = next(e.body for e in self.inst.logged.log.entries() if e.body["kind"] == "session_grant" and
                      e.body["replayable_state"]["session_id"] == sid)
         self.sql("DELETE FROM canonical.session_grant WHERE session_id = %s", (sid,))
-        handler = self.inst.logged.handlers["session_grant"]
-        for _ in range(2):
-            self.inst.committer.internal(lambda txn: handler.apply_decided(txn, entry))
-        self.assertEqual(self.explain(ref)["rights"], "rw")
+        self.inst.close()
+        committer, _, log, ops = restore.instance(self.core_dsn, self.cfg.data_dir, self.tenant, cfg=self.cfg)
+        try:
+            self.assertEqual(restore.Places(self.cfg.data_dir).log, self.cfg.local_log)
+            self.assertEqual(log.local.path, self.cfg.local_log)
+            self.assertIn(entry, [e.body for e in log.entries()])
+            for _ in range(2):
+                restore.replay(ops, new_id(), log.head)
+            self.assertEqual(self.sql("SELECT revision_no FROM canonical.session_grant WHERE session_id = %s",
+                                      (sid,)), [(1,)])
+        finally:
+            committer.close()
+            type(self).restart()
+        resumed = self.connection("cli")
+        frame = self.ok(resumed, "explain_access", target=ref, session_id=sid)
+        self.assertEqual(self.envelope(frame)["result"]["rights"], "rw")
+
+    def test_GRANT1_scope_add_requires_write_own(self):
+        target = self.direct("existing other record")
+        self.assertEqual(self.revise(write_own=False, write_others=True)["result"]["outcome"], "committed")
+        self.assertEqual(self.explain(target)["rights"], "rw")
+        self.assertEqual(self.explain()["rights"], "r")
+        self.assertEqual(self.checkpoint(declarations=NONE)["error"], {"error": "forbidden"})
 
     def test_GRANT1_post_review_grant_renews_session_access(self):
         direct = self.direct("text withheld during restore review")
@@ -430,11 +585,19 @@ class Grants(CaptureCase):
         for expected in (0, 500):
             self.assertEqual(self.revise(current=expected, manage=True)["result"]["result"],
                              {"error": "forbidden", "reason": "session_manage"})
-        self.assertEqual(self.revise(conn=self.mcp)["error"], "forbidden")
+        with mock.patch.object(self.inst.logged, "run", wraps=self.inst.logged.run) as run:
+            self.assertEqual(self.revise(conn=self.mcp)["error"], "forbidden")
+            run.assert_not_called()
         self.assertNotIn("set_session_grant", mcp.TOOL_OPERATIONS.values())
         self.assertEqual(self.explain()["reason"], "default_session_grant")
         self.assertEqual(self.sql("SELECT revision_no FROM canonical.session_grant WHERE session_id = %s",
                                   (self.mcp.session_id,)), [])
+
+    def test_GRANT1_handler_rejects_mcp_despite_daemon_route(self):
+        allowed, fn = daemon.OPERATIONS["set_session_grant"]
+        with mock.patch.dict(daemon.OPERATIONS, {"set_session_grant": ((*allowed, "mcp"), fn)}):
+            refusal = self.revise(conn=self.mcp)
+        self.assertEqual((refusal["error"], refusal["reason"]), ("forbidden", "transmitter"))
 
     def test_GRANT1_V18_authorization_precedes_stale_grant_revision(self):
         scope = self.ids["scope"]
@@ -461,14 +624,32 @@ class Grants(CaptureCase):
             self.assertEqual(cli.main(common + ["set-session-grant", self.mcp.session_id,
                                                "--expected-revision", "0", "--allow", "read", "write_others"]), 0)
             self.assertEqual(cli.main(common + ["explain-access", "--session", self.mcp.session_id]), 0)
-            self.assertEqual(cli.main(common + ["save-checkpoint", "--typed"]), 0)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                cli.main(common + ["save-checkpoint", "--typed"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(cli.main(common + ["save-checkpoint"]), 0)
         number, explained, revision = stdout.getvalue().splitlines()
         self.assertEqual(number, "1")
         self.assertEqual(json.loads(explained)["session_grant"]["source"], "session_grant")
         self.assertEqual(self.latest(v["task_ref"])["revision_id"], revision)
+        self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s",
+                                  (revision,)), [(["R"],)])
 
 
 class Offline(unittest.TestCase):
+    def test_local_log_fsyncs_parent_before_open_and_preserves_legacy_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = config.local_log_path(tmp)
+            legacy = recovery_log.FileLogCopy(os.path.join(tmp, "recovery.log"))
+            log = recovery_log.RecoveryLog(b"k" * 32, legacy, None)
+            log.append({"kind": "commit", "decides": 1, "time": "synthetic"})
+            raw = legacy.raw()
+            with mock.patch.object(recovery_log, "_fsync_path", wraps=recovery_log._fsync_path) as sync:
+                local = recovery_log.FileLogCopy.open_local(path)
+            self.assertEqual(sync.call_args_list[0].args, (tmp,))
+            self.assertEqual(local.raw(), raw)
+            self.assertEqual(local.path, restore.Places(tmp).log)
+
     def test_adapter_principal_is_optional_and_validated(self):
         args = dict(tenant="pilot", data_dir="/data", socket="/run/upms.sock", pg_socket_dir="/run/pg",
                     pg_bin="/bin", owner_dir="/owner", service_dir="/services")

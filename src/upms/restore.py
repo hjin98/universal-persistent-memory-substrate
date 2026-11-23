@@ -71,6 +71,7 @@ from psycopg.types.range import Range
 from . import archive, authz, backup, credentials as creds, crypto, keys as scope_keys, recovery_log as rl
 from .capture import parse_payload_ref
 from .committer import CommitResult, Committer, Txn, derive_request_key, request_ref
+from .config import Config, local_log_path
 from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -109,7 +110,7 @@ class Places:
 
     @property
     def log(self) -> str:
-        return os.path.join(self.data_dir, "recovery.log")
+        return local_log_path(self.data_dir)
 
 
 # ==================================================================== step 1: load
@@ -284,7 +285,7 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
     restore_id = new_id()
     _load(v, admin_conninfo, places, pg_bin, restore_id, credentials, hook)
     hook("restore.after_load")
-    local = rl.FileLogCopy(places.log)
+    local = rl.FileLogCopy.open_local(places.log)
     local.replace_from(1, proof.frames)
     now = _now()
     interval = None if proof.proven else Range(_dt.datetime.fromisoformat(m["cut_at"]), now, "[)")
@@ -328,15 +329,23 @@ def acknowledge_unproven(restore_id: str, *, core_conninfo: str, data_dir: str,
 
 # ==================================================================== steps 3 and 4
 
-def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bool = False):
+def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bool = False,
+             cfg: Config | None = None):
     """The restored instance's committer, key store, log and log-first operations."""
     places = Places(data_dir)
-    kms = crypto.LocalKeyStore(places.keys, create=False)      # an existing instance's store only
+    if cfg is not None and (cfg.data_dir != data_dir or cfg.tenant != tenant_id):
+        raise ValueError("configuration does not name this instance")
+    kms = crypto.LocalKeyStore(cfg.key_store if cfg else places.keys, create=False)
     log_key = kms.get_secret(LOG_KEY_SECRET)
     committer = Committer(core_conninfo, tenant_id, kms, derive_request_key(log_key), restoring=restoring)
     committer.acquire()
-    log = rl.RecoveryLog(log_key, rl.FileLogCopy(places.log), None)
-    ops = LoggedOperations(committer, log, handlers(tenant_id))
+    try:
+        local = rl.FileLogCopy.open_local(cfg.local_log if cfg else places.log)
+        log = rl.RecoveryLog(log_key, local, None)
+        ops = LoggedOperations(committer, log, handlers(tenant_id))
+    except BaseException:
+        committer.close()
+        raise
     return committer, kms, log, ops
 
 

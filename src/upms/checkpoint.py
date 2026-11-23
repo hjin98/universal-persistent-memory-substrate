@@ -7,6 +7,7 @@ import json
 
 from . import canonical
 from .errors import UpmsError
+from .ids import is_id
 
 TEXT_LISTS = ("open_questions", "blockers", "next_steps")
 REF_LISTS = ("decision_refs", "obligation_refs", "artifact_refs")
@@ -65,6 +66,19 @@ def task_key(committer, scope: str, task: str) -> bytes:
     return hmac.digest(committer.content_key(), canonical.dumps(["checkpoint", scope, task]), hashlib.sha256)
 
 
+def attributed(conn, caller, text: bytes, *, witness: str, session: str | None) -> tuple[str, dict]:
+    """Qualify the author's work statements under the reader's current eligibility."""
+    from . import authz
+
+    payload = json.loads(text)
+    author = witness if session is None else f"session:{session}"
+    for work in payload["confirmed_work"]:
+        refs = work["evidence_refs"]
+        if not refs or not all(is_id(ref) and authz.readable(conn, caller, ref) for ref in refs):
+            work["claimed_by"] = author
+    return author, payload
+
+
 def latest(conn, committer, store, *, caller, scope: str, task_ref: str) -> dict | None:
     """Read the latest checkpoint at this snapshot under the ordinary read evaluation."""
     from . import authz, reads
@@ -79,9 +93,5 @@ def latest(conn, committer, store, *, caller, scope: str, task_ref: str) -> dict
         return None
     revision, witness, session = row
     target = reads.target(conn, caller, committer.tenant_id, revision)
-    payload = json.loads(reads._text(committer, store, target))
-    author = witness if session is None else f"session:{session}"
-    for work in payload["confirmed_work"]:
-        if not work["evidence_refs"]:
-            work["claimed_by"] = author
+    _, payload = attributed(conn, caller, reads._text(committer, store, target), witness=witness, session=session)
     return {"revision_id": revision, "payload": payload}

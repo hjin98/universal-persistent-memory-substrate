@@ -66,7 +66,7 @@ from dataclasses import dataclass, field
 
 import psycopg
 
-from . import authz, capture, checkpoint, config, credentials, crypto, delivery, reads, refsize, release, sessions
+from . import authz, capture, config, credentials, crypto, delivery, reads, refsize, release, sessions
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError
@@ -133,8 +133,7 @@ class Instance:
             migrate.require_current(c)                   # §5.4: upmsd only checks the version
         self.committer.acquire()
         self.authenticator.start(self.places)
-        os.makedirs(os.path.dirname(self.cfg.local_log), mode=0o700, exist_ok=True)
-        local = FileLogCopy(self.cfg.local_log)
+        local = FileLogCopy.open_local(self.cfg.local_log)
         reconcile(self._log_key, local, None)
         self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, None),
                                        handlers(self.cfg.tenant))
@@ -296,8 +295,10 @@ class Connection:
             tenant = inst.committer.tenant_id
             result = restore_status(conn, tenant, inst.logged)
             result["integration_defects"] = {"missing_declarations": conn.execute(
-                "SELECT count(*) FROM canonical.event WHERE tenant_id = %s AND witness_principal = %s"
-                " AND channel = 'captured_turn' AND declarations_state = 'missing'",
+                "SELECT count(*) FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
+                " WHERE e.tenant_id = %s AND e.witness_principal = %s"
+                " AND channel = 'captured_turn' AND declarations_state = 'missing'"
+                " AND 'M' = ANY(r.source_classes)",
                 (tenant, self.owner)).fetchone()[0]}
             revisions = conn.execute(
                 "SELECT revision_id FROM canonical.event WHERE tenant_id = %s AND witness_principal = %s"
@@ -376,11 +377,13 @@ class Connection:
             raise UpmsError("not_found_or_unauthorized")
         if message_id is not None and (not _short(message_id) or "\x00" in message_id):
             raise UpmsError("capture_rejected", reason="source_message_id")
+        if args.get("role") in ("user", "tool") and "declarations" in args:
+            raise UpmsError("capture_rejected", reason="declaration_speaker")
         r = capture.capture_turn(
             inst.committer, inst.store, principal=self.owner, session_id=session_id, transmitter=self.transmitter,
             role=args.get("role"), request_id=_request(args), scope=self._home_scope(),
-            text=_text_bytes(args.get("text")), marks=_marks(args.get("marks", [])),
-            declarations=_declarations(args), frame=args.get("frame", {}), source_message_id=message_id,
+            text=_text_bytes(args.get("text")), marks=capture.parse_marks(args.get("marks", [])),
+            declarations=capture.parse_declarations(args), frame=args.get("frame", {}), source_message_id=message_id,
             hook=inst.failpoints.hit)
         return _commit_result(r)
 
@@ -389,7 +392,8 @@ class Connection:
         rid = _request(args)
         state = {k: v for k, v in args.items() if k != "request_id"}
         state.setdefault("scope_id", self._home_scope())
-        r = inst.logged.run(principal=self.owner, request_id=rid, operation="session_grant", args=state)
+        r = inst.logged.run(principal=self.owner, request_id=rid, operation="session_grant",
+                            args=state, transmitter=self.transmitter)
         cutoff = r.result.get("barrier_cutoff")
         if cutoff is not None:
             release.wait_for_senders(inst.committer, cutoff)
@@ -449,25 +453,18 @@ class Connection:
             raise UpmsError("release_unavailable")
         bound = None
         try:
-            allowed = checkpoint.FIELDS | {"request_id", "scope", "declarations", "max_content"}
-            if set(args) - (allowed | ({"marks"} if agent else {"input_mode"})):
-                raise UpmsError("plan_invalid", reason="argument")
             bound = _content_bound(args)
-            scope = args.get("scope") or self._home_scope()
+            scope = args.get("scope")
             if not is_id(scope):
-                raise UpmsError("not_found_or_unauthorized")
-            marks = _marks(args.get("marks", []))
-            input_mode = args.get("input_mode", "unknown")
-            if input_mode not in ("typed", "unknown"):
-                raise UpmsError("capture_rejected", reason="input_mode_marks")
-            declarations = _declarations(args)
+                scope = self._home_scope()
+            arguments = {k: v for k, v in args.items() if k not in ("request_id", "max_content")}
             r = capture.save_checkpoint(
                 inst.committer, inst.store, principal=caller.principal, session_id=caller.session_id,
-                request_id=_request(args), scope=scope, fields={k: args[k] for k in checkpoint.FIELDS if k in args},
-                marks=marks, declarations=declarations, input_mode=input_mode, hook=inst.failpoints.hit)
+                request_id=_request(args), scope=scope, arguments=arguments, hook=inst.failpoints.hit)
         except UpmsError as e:
             return self._refusal(caller, "save_checkpoint", e, None, bound)
         # The authored task reference belongs to the payload. The receipt carries no content.
+        declarations = args.get("declarations")
         return self._capture_ack(caller, "save_checkpoint", r, declarations, None, bound)
 
     def _save_agent_text(self, args: dict, operation: str) -> dict:
@@ -528,16 +525,19 @@ class Connection:
     def op_explain_access(self, args: dict) -> dict:
         inst = self.daemon.instance
         agent = self.transmitter_name == "mcp"
-        caller = self._caller() if agent else authz.Caller(self.owner, args.get("session_id"))
-        home = self._home_scope()
+        recipient = self._caller() if agent else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
         target, task = args.get("target"), args.get("task_ref")
+        maximum = None
         try:
             allowed = {"target", "detail", "task_ref", "max_content"}
             if not agent:
                 allowed.add("session_id")
             if set(args) - allowed:
                 raise UpmsError("plan_invalid", reason="argument")
-            if caller.session_id is not None and not is_id(caller.session_id):
+            inspected = recipient if agent else authz.Caller(self.owner, args.get("session_id"))
+            if inspected.session_id is not None and not is_id(inspected.session_id):
                 raise UpmsError("not_found_or_unauthorized")
             if target is not None and not is_id(target):
                 raise UpmsError("not_found_or_unauthorized")
@@ -549,31 +549,18 @@ class Connection:
             detail = reads.served_layer(requested, ("index", "full"), "index")
             maximum = _content_bound(args)
             with reads.read_snapshot(inst.core_conninfo) as conn:
-                result, scope = authz.explain(conn, caller, home, target, detail)
-            if not agent:
-                return result
-
-            def build(bound, _release_id):
-                with reads.read_snapshot(inst.core_conninfo) as conn:
-                    explained, _ = authz.explain(conn, caller, home, target, detail)
-                rendering = f"{reads.DATA_NOTICE}\nRights: {explained['rights']}. Grant or permission: {explained['reason']}."
-                rendered = delivery.render(explained)
-                if inst.sizer.count(rendering) + inst.sizer.count(rendered) > bound:
-                    raise delivery.NothingFits([])
-                return delivery.Content(rendering, [] if target is None else [target],
-                                        "complete", detail, {"items": 1}, result=rendered)
-
-            out = inst.delivery.read(caller=caller, connection_id=self.connection_id,
-                                     process_id=str(self.peer.pid), operation="explain_access",
-                                     class_limit=delivery.CLASS_LIMITS["recall"], max_content=maximum,
-                                     task_ref=task, scopes=[scope], home_scope=home, build=build)
+                result, _ = authz.explain(conn, inspected, self._home_scope(), target, detail)
+            return inst.delivery.acknowledge(
+                caller=recipient, operation="explain_access", home_scope=self._home_scope(),
+                task_ref=task, max_content=maximum, detail=detail, result=result).frame()
+        except delivery.EnvelopeTooLarge:
+            return inst.delivery.envelope_only(
+                caller=recipient, operation="explain_access", home_scope=self._home_scope(),
+                class_limit=0, max_content=maximum, remaining=None, counts={},
+                next_calls=[{"tool": "upms_explain_access", "args": {"target": target, "detail": "index"}}],
+                task_ref=task).frame()
         except UpmsError as e:
-            if not agent:
-                raise
-            return self._refusal(caller, "explain_access", e, task)
-        if out.right_id is not None:
-            self.rights.add(out.right_id)
-        return out.frame()
+            return self._refusal(recipient, "explain_access", e, task, maximum)
 
     def op_expand(self, args: dict) -> dict:
         inst, caller = self.daemon.instance, self._caller()
@@ -721,26 +708,6 @@ def _text_bytes(value: object) -> bytes:
         return value.encode("utf-8")
     except UnicodeEncodeError:
         raise UpmsError("capture_rejected", reason="invalid_utf8") from None
-
-
-def _marks(value: object) -> list[capture.ClassRun]:
-    if not isinstance(value, list) or not all(
-            isinstance(m, list) and len(m) == 3 and type(m[0]) is int and type(m[1]) is int
-            and isinstance(m[2], str) for m in value):
-        raise UpmsError("capture_rejected", reason="input_mode_marks")
-    return [capture.ClassRun(*m) for m in value]
-
-
-def _declarations(args: dict) -> list[dict] | None:
-    value = args.get("declarations")
-    if value is not None and not (isinstance(value, list) and all(
-            isinstance(d, dict) and all(isinstance(v, str) for v in d.values()) for d in value)):
-        raise UpmsError("capture_rejected", reason="declaration_kind")
-    for declaration in value or []:
-        for key, text in declaration.items():
-            _text_bytes(key)
-            _text_bytes(text)
-    return value
 
 
 def _content_bound(args):

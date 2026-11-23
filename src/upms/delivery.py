@@ -104,6 +104,10 @@ class NothingFits(Exception):
         self.counts = counts or {}
 
 
+class EnvelopeTooLarge(RuntimeError):
+    """A metadata result does not fit in one control envelope."""
+
+
 @dataclass
 class Content:
     """An assembled content part under its bound."""
@@ -173,7 +177,7 @@ class Delivery:
             if e <= ENVELOPE_LIMIT:
                 return text, e
             if not calls:
-                raise RuntimeError("an envelope without next calls exceeds its bound")
+                raise EnvelopeTooLarge("an envelope without next calls exceeds its bound")
             calls = calls[:-1]
             dropped += 1
 
@@ -267,12 +271,12 @@ class Delivery:
 
     def acknowledge(self, *, caller: authz.Caller, operation: str, home_scope: str, task_ref: str | None,
                     result: dict | None = None, error: dict | None = None,
-                    max_content: int | None = None) -> Outbound:
+                    max_content: int | None = None, detail: str | None = None) -> Outbound:
         """A write's acknowledgement (identities, status and counts, never the submitted
         content) or a refusal: an envelope with ``C_ref`` 0 (§10.10)."""
         remaining = self.remaining(caller, self.allowance(caller, task_ref))
         return self._size_only(caller=caller, operation=operation, home_scope=home_scope, task_ref=task_ref,
-                               fields=dict(status="refused" if error else "complete", detail=None,
+                               fields=dict(status="refused" if error else "complete", detail=detail,
                                            class_limit=CLASS_LIMITS["write"], max_content=max_content,
                                            remaining=remaining, counts={}, next_calls=[], result=result,
                                            error=error))
@@ -280,7 +284,11 @@ class Delivery:
     def _size_only(self, *, caller: authz.Caller, operation: str, home_scope: str, task_ref: str | None,
                    fields: dict) -> Outbound:
         release_id = new_id()
-        text, e_ref = self.envelope(self._fields(operation=operation, c_ref=0, release_id=release_id, **fields))
+        envelope = self._fields(operation=operation, c_ref=0, release_id=release_id, **fields)
+        if caller.session_id is None and operation == "explain_access":
+            text, e_ref = self._fixed(envelope)        # §10.10's envelope cap is agent-facing
+        else:
+            text, e_ref = self.envelope(envelope)
         try:
             self.failpoints.hit("account.hold_commit")
             self.failpoints.hit("account.before_commit")
