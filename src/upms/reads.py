@@ -44,6 +44,7 @@ import hashlib
 from dataclasses import dataclass
 
 import psycopg
+from cryptography.exceptions import InvalidTag
 
 from . import authz, checkpoint, crypto, tokens
 from .capture import parse_payload_ref
@@ -149,12 +150,17 @@ def readable_scopes(conn, tenant, caller):
     return scopes
 
 
-def fit_page(sizer, bound, start, total, page):
+def fit_page(sizer, bound, start, total, page, *, check=None):
     """Fit a contiguous page and preserve the exact rendering measured for release."""
     if not 0 <= start <= total:
         raise UpmsError("position_unsatisfied", reason="token")
     def fits(parts):
-        return sizer.count(parts[0]) + sizer.count(parts[1]) <= bound
+        if check is not None:
+            check()
+        json_size = sizer.count(parts[0])
+        if check is not None:
+            check()
+        return json_size + sizer.count(parts[1]) <= bound
 
     if start == total:
         parts = page(total)
@@ -184,7 +190,10 @@ def _text(committer: Committer, store: ObjectStore, t: Target) -> bytes:
         raise UpmsError("payload_unavailable", reason="key")
     key_id, version, wrapped, scope_key_ref = t.key
     unit, digest, _ = parse_payload_ref(t.payload_ref)
-    key = committer.unwrap(key_id, version, unit, wrapped, scope_key_ref)
+    try:
+        key = committer.unwrap(key_id, version, unit, wrapped, scope_key_ref)
+    except (crypto.ScopeKeyAbsent, InvalidTag, ValueError):
+        raise UpmsError("payload_unavailable", reason="key") from None
     try:
         sealed = store.get(unit, digest)
     except ObjectUnavailable:
@@ -287,7 +296,6 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
            connection_id: str, process_id: str, args: dict, home_scope: str) -> Outbound:
     committer = delivery.committer
     tenant = committer.tenant_id
-    check_args(args)
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
     start = 0
     page = {}

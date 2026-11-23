@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import unittest
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest import mock
 
-from upms import authz, delivery, overview, reads, refsize, release, tokens
+from upms import authz, coordination, delivery, overview, reads, refsize, release, tokens
 from upms.ids import is_id, new_id
 
 from .test_coordination import CoordinationCase
@@ -114,21 +115,33 @@ class OverviewCases(CoordinationCase):
 
     def test_checkpoint_task_ref_is_not_in_release_keys_and_legacy_spend_counts(self):
         task = "protected-" + new_id()
-        self.checkpoint(fields(task), declarations=NONE)
-        self.sql(
-            "INSERT INTO canonical.task_allowance (tenant_id, session_id, task_key, commit_position,"
-            " committed_at, content_ref_tokens) VALUES (%s, %s, %s, 1, now(), 999)",
-            (self.tenant, self.mcp.session_id, "task:" + task))
-        before, body = self.read("get_context", task_ref=task, detail="index")
+        revision = self.checkpoint(fields(task), declarations=NONE)["result"]["revision_id"]
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        committer = self.inst.committer
+        budget = self.inst.delivery.allowance(caller, task)
+        legacy = release.Allowance("task:" + task, 999)
+
+        def charge(allowance, amount):
+            held = release.hold(committer, scopes=[self.ids["scope"]], connection_id=new_id(), process_id="fixture")
+            release.commit(committer, held, caller=caller, operation="expand", items=[revision],
+                           allowance=allowance, sizes=release.Sizes(amount, 1, self.inst.sizer.identity))
+
+        # Grant 999 under the historical spelling and commit nonzero content against it.
+        charge(legacy, 137)
+        before, _ = self.read("get_context", task_ref=task, detail="index")
         env = self.envelope(before)
         stored = self.release_row(env["release_record_ref"])
         self.assertNotIn(task, stored[4])
-        self.assertEqual(env["bounds"]["task_remaining"], 999)
-        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
-        budget = self.inst.delivery.allowance(caller, task)
+        self.assertEqual(env["bounds"]["task_remaining"], 862)
+        left = 862 - self.c_ref(before)
+        self.assertGreater(left, 0)
         with reads.read_snapshot(self.core_dsn) as conn:
-            self.assertEqual(release.allowance_remaining(conn, self.tenant, self.mcp.session_id, budget),
-                             999 - self.c_ref(before))
+            self.assertEqual(release.allowance_remaining(conn, self.tenant, self.mcp.session_id, budget), left)
+        charge(budget, left)
+        spent = self.send(self.mcp, "get_context", task_ref=task, detail="index")
+        self.assertEqual(self.envelope(spent)["status"], "budget_limited")
+        self.assertEqual(self.envelope(spent)["bounds"]["task_remaining"], 0)
+        self.assertIsNone(spent["content"])
 
     def test_F_I12C_R1_checkpoint_is_not_a_rendering_source(self):
         rev = self.checkpoint(fields(), declarations=NONE)["result"]["revision_id"]
@@ -168,6 +181,149 @@ class OverviewCases(CoordinationCase):
             self.assertEqual(paired["tags"], [tag])
             self.assertIn(own["revision_id"], [c["revision_id"] for c in paired["conflicts"]])
             self.assertNotIn(own["revision_id"], json.dumps(self.line(peer["revision_id"])))
+
+
+class ReviewRepairs(CoordinationCase):
+    def test_F01_hidden_and_absent_expand_requests_take_the_same_route(self):
+        hidden = self.create()["revision_id"]
+        untagged = self.create()["revision_id"]
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (hidden,))
+        no_read = self.session()
+        grant = self.revise(session=no_read.session_id, read=False, write_own=True)
+        self.assertEqual(grant["result"]["outcome"], "committed")
+        with mock.patch.object(overview, "get", wraps=overview.get) as coordination_route:
+            for conn, arguments, expected in (
+                (self.mcp, {"span": 0, "neighbors": 1}, {"error": "not_found_or_unauthorized"}),
+                (self.mcp, {"chunk": "slice"}, {"error": "plan_invalid", "reason": "chunk_unavailable"}),
+                (self.mcp, {"max_content": 0}, {"error": "not_found_or_unauthorized"}),
+                (no_read, {}, {"error": "not_found_or_unauthorized"}),
+            ):
+                blocked = untagged if conn is no_read else hidden
+                for revision in (blocked, new_id()):
+                    out = self.send(conn, "expand", revision=revision, **arguments)
+                    self.assertEqual(self.envelope(out)["error"], expected)
+                    self.assertIsNone(out["right_id"])
+            task = new_id()
+            budget = self.inst.delivery.allowance(authz.Caller(self.ids["owner"], self.mcp.session_id), task)
+            self.sql("INSERT INTO canonical.task_allowance (tenant_id, session_id, task_key, commit_position,"
+                     " committed_at, content_ref_tokens) VALUES (%s, %s, %s, 1, now(), 0)",
+                     (self.tenant, self.mcp.session_id, budget.task_key))
+            for revision in (hidden, new_id()):
+                out = self.send(self.mcp, "expand", revision=revision, task_ref=task)
+                self.assertEqual(self.envelope(out)["error"], {"error": "not_found_or_unauthorized"})
+                self.assertIsNone(out["right_id"])
+            coordination_route.assert_not_called()
+
+    def test_F01_pre_delivery_recheck_when_routing_snapshot_was_readable(self):
+        revision = self.create()["revision_id"]
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (revision,))
+        # Model an earlier routing snapshot that still showed read eligibility.
+        with mock.patch.object(authz, "readable", return_value=True), \
+                mock.patch.object(self.inst.delivery, "read", wraps=self.inst.delivery.read) as deliver:
+            out = self.send(self.mcp, "expand", revision=revision, max_content=0)
+        self.assertEqual(self.envelope(out)["error"], {"error": "not_found_or_unauthorized"})
+        deliver.assert_not_called()
+
+    def test_A02_archived_coordination_and_registry_stay_explicitly_readable(self):
+        item = self.create()
+        refs = [item["revision_id"], item["key_id"]]
+        def hub():
+            out = self.send(self.mcp, "get_overview", level="L1")
+            return json.loads(out["result"])["lines"]
+        self.assertIn(refs[0], {line.get("revision_id") for line in hub()})
+        self.sql("UPDATE canonical.record SET archive_state = 'archived' WHERE revision_id = ANY(%s)", (refs,))
+        self.assertNotIn(refs[0], {line.get("revision_id") for line in hub()})
+        self.assertEqual(self.line(refs[0])["key"]["key_id"], refs[1])
+
+    def test_F02_L1_and_context_show_identical_key_coverage(self):
+        item = self.create()
+        for operation, args in (("get_overview", {"level": "L1"}),
+                                ("get_context", {"task_ref": new_id()})):
+            out = self.send(self.mcp, operation, **args)
+            document = json.loads(out["result"])
+            self.assertIn(item["revision_id"], {line.get("revision_id") for line in document["lines"]})
+            self.assertEqual(document["coverage"], overview.COVERAGE)
+            self.assertIn(overview.COVERAGE, out["content"])
+
+    def test_F07_uses_latest_readable_checkpoint_in_context_and_hub(self):
+        task = new_id()
+        old = self.checkpoint(fields(task), declarations=NONE)["result"]["revision_id"]
+        newer = {**fields(task), "task_state": "closed"}
+        hidden = self.checkpoint(newer, declarations=NONE)["result"]["revision_id"]
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (hidden,))
+        after = self.direct("a change after both checkpoints")
+        out = self.send(self.mcp, "get_context", task_ref=task)
+        document = json.loads(out["result"])
+        self.assertEqual(document["lines"][0]["revision_id"], old)
+        self.assertIn(after, [s["revision_id"] for line in document["lines"] for s in line["sources"]])
+        cut = tokens.verify(self.inst.server_key, document["checkpoint_watermark"], kind="watermark",
+                            tenant=self.tenant, principal=self.ids["owner"])
+        self.assertEqual(self.sql("SELECT commit_position FROM canonical.event WHERE revision_id = %s", (old,)),
+                         [(cut.position,)])
+        hub = json.loads(self.send(self.mcp, "get_overview", level="L1")["result"])
+        self.assertIn(old, {line.get("revision_id") for line in hub["lines"]})
+        self.assertNotIn(hidden, json.dumps(document) + json.dumps(hub))
+
+    def test_F09_as_of_is_the_utc_time_of_the_watermark_position(self):
+        self.direct("record a known position")
+        out = self.send(self.mcp, "get_overview")
+        body = json.loads(out["result"])
+        cut = tokens.verify(self.inst.server_key, body["watermark"], kind="watermark",
+                            tenant=self.tenant, principal=self.ids["owner"])
+        release_id = self.envelope(out)["release_record_ref"]
+        position, stamp = self.sql(
+            "SELECT commit_position, committed_at FROM canonical.release_right WHERE release_id = %s",
+            (release_id,))[0]
+        self.assertEqual(cut.position, position)
+        self.assertEqual(body["as_of"], stamp.astimezone(timezone.utc).isoformat())
+
+
+class DeadlineFallback(CoordinationCase):
+    def test_A03_relationship_expiration_releases_only_a_partial_locator(self):
+        revision = self.checkpoint(fields(), declarations=NONE)["result"]["revision_id"]
+        label = new_id()
+        for suffix in ("first", "second", "third"):
+            self.create(key=f"{label} {suffix}")
+        point = [0.0]
+        comparisons = []
+
+        def compare(left, right, *, check):
+            comparisons.append((left, right))
+            point[0] = overview.SCAN_SECONDS + 0.01
+            return True
+
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])), \
+                mock.patch.object(coordination, "similar", side_effect=compare):
+            out = self.send(self.mcp, "get_overview", level="L1")
+        result = json.loads(out["result"])
+        self.assertEqual(len(comparisons), 1)
+        self.assertTrue(result["stale"] and result["partial"])
+        self.assertIsNone(result["consistency_token"])
+        self.assertIsNone(result["total"])
+        self.assertEqual(result["enumerated"], 1)
+        self.assertEqual(result["returned"], 1)
+        self.assertEqual(result["lines"][0]["sources"][0]["revision_id"], revision)
+
+
+class UnavailablePayloads(CoordinationCase):
+    def test_F03_missing_payloads_are_locators_in_a_usable_hub(self):
+        note = self.note(text="unavailable event text")["result"]["revision_id"]
+        self.assertTrue(self.inst.store.remove(note))
+        checkpoint = self.checkpoint(fields(), declarations=NONE)["result"]["revision_id"]
+        self.assertTrue(self.inst.store.remove(checkpoint))
+        item = self.create()["revision_id"]
+        self.sql("UPDATE canonical.key_inventory SET state = 'retired'"
+                 " WHERE subject_ref = %s AND key_kind = 'unit_data'", (item,))
+        good = self.note(text="a readable event")["result"]["revision_id"]
+        out = self.send(self.mcp, "get_overview", level="L1")
+        self.assertIsNone(self.envelope(out)["error"])
+        lines = json.loads(out["result"])["lines"]
+        by_source = {line["sources"][0]["revision_id"]: line for line in lines if line["title"] != "Change"}
+        for revision in (note, checkpoint, item):
+            self.assertEqual(by_source[revision]["availability"], "payload_unavailable")
+            self.assertTrue({"excerpt", "checkpoint", "value"}.isdisjoint(by_source[revision]))
+        self.assertIn(good, by_source)
+        self.assertIn("payload_unavailable", out["content"])
 
 
 class OverflowIntegration(CoordinationCase):
@@ -228,3 +384,88 @@ class LineLogic(unittest.TestCase):
         self.assertEqual(result["continuation_token"], "continuation")
         self.assertIsNone(result["consistency_token"])
         self.assertLessEqual(sizer.count(page.result) + sizer.count(page.text), 500)
+
+    def test_A03_relationship_deadline_stops_inside_pair_enumeration(self):
+        point = [0.0]
+        records = [(str(i), {"kind": "blocker", "value": "entry", "status": "open", "author": "author"},
+                    [], coordination.Key(str(i), str(i), "scope", None, "shared", {"en": "shared"}), "scope")
+                   for i in range(50)]
+        comparisons = []
+
+        def compare(left, right, *, check):
+            comparisons.append((left, right))
+            if len(comparisons) == 3:
+                point[0] = overview.SCAN_SECONDS + 0.01
+            return True
+
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])), \
+                mock.patch.object(coordination, "similar", side_effect=compare):
+            scan = overview.Scan(None, overview.SCAN_SECONDS)
+            with self.assertRaises(overview.ScanExpired):
+                coordination._relationships(records, scan.check)
+        self.assertEqual(len(comparisons), 3)
+
+    def test_A03_deadline_stops_during_serialization(self):
+        point = [0.0]
+        count = [0]
+        original = json.JSONEncoder
+
+        class Encoder(original):
+            def iterencode(self, value, *args, **kwargs):
+                for part in super().iterencode(value, *args, **kwargs):
+                    count[0] += 1
+                    if count[0] == 40:
+                        point[0] = overview.SCAN_SECONDS + 0.01
+                    yield part
+
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])), \
+                mock.patch.object(overview.json, "JSONEncoder", Encoder):
+            scan = overview.Scan(None, overview.SCAN_SECONDS)
+            with self.assertRaises(overview.ScanExpired):
+                overview._render(list(range(2000)), scan.check)
+        self.assertLessEqual(count[0], 65)
+
+    def test_A03_page_fitting_stops_between_token_counts_and_returns_known_partial_count(self):
+        point = [0.0]
+        sizer = refsize.StandInTokens()
+        count = []
+
+        def expire(value):
+            count.append(value)
+            point[0] = overview.SCAN_SECONDS + 0.01
+            return sizer.count(value)
+
+        lines = [overview.Line(str(i), "Coordination", "scope", {"value": "content"},
+                               (overview.Source(str(i), ("A",), ()),)) for i in range(12)]
+        opaque = lambda kind, *_: kind
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])):
+            scan = overview.Scan(None, overview.SCAN_SECONDS)
+            with self.assertRaises(overview.ScanExpired):
+                overview.pack(lines, 0, None, 200, False, 0, None, "excerpt", "L0", "get_overview",
+                              "selection", opaque, "release", 1500, SimpleNamespace(count=expire),
+                              check=scan.check)
+        self.assertEqual(len(count), 1)
+        fallback = overview.partial_page(lines, len(lines), 200, None, "L0", "get_overview",
+                                         "selection", opaque, "release", 1500, sizer)
+        result = json.loads(fallback.result)
+        self.assertTrue(result["partial"] and result["stale"])
+        self.assertIsNone(result["consistency_token"])
+        self.assertEqual(result["total"], len(lines))
+        self.assertEqual(result["remaining"], len(lines) - result["returned"])
+        self.assertGreater(result["returned"], 0)
+        self.assertLessEqual(result["returned"], 8)
+
+    def test_A04_long_decision_purpose_is_absent_from_compact_index(self):
+        sentinel = "purpose sentinel " * 200
+        decision = {"status": "reported", "labels": ["cites an interpretation"],
+                    "purpose": sentinel, "display": f"decided by author for {sentinel}"}
+        lines = [overview.Line("decision-handle", "Coordination", "scope",
+                               {"kind": "decision", "decision": decision}, (overview.Source("r", ("A",), ()),))]
+        self.assertNotIn("purpose", lines[0].public("index", False)["decision"])
+        result = overview.pack(lines, 0, None, 100, False, 0, None, "index", "L0", "get_overview",
+                               "selection", lambda kind, *_: kind, "release", 500, refsize.StandInTokens())
+        row = json.loads(result.result)["lines"][0]
+        self.assertEqual(row["handle"], "decision-handle")
+        self.assertEqual(row["decision"], {"status": "reported", "labels": ["cites an interpretation"]})
+        self.assertNotIn("purpose sentinel", result.result + result.text)
+        self.assertIn("cites an interpretation", result.text)

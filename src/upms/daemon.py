@@ -639,15 +639,16 @@ class Connection:
     def op_expand(self, args: dict) -> dict:
         inst, caller = self.daemon.instance, self._caller()
         try:
+            reads.check_args(args)
             revision = args.get("revision")
             is_coordination = False
-            if is_id(revision):
+            if args.get("continuation") is None and is_id(revision):
                 with reads.read_snapshot(inst.core_conninfo) as conn:
-                    is_coordination = conn.execute(
+                    is_coordination = authz.readable(conn, caller, revision) and conn.execute(
                         "SELECT 1 FROM canonical.coordination WHERE tenant_id = %s AND revision_id = %s",
                         (inst.cfg.tenant, revision)).fetchone() is not None
             if is_coordination:
-                fields = {k: v for k, v in args.items() if k != "revision"}
+                fields = {k: args[k] for k in ("detail", "task_ref", "max_content") if k in args}
                 out = overview.get(inst.delivery, inst.store, inst.server_key, caller=caller,
                                    connection_id=self.connection_id, process_id=str(self.peer.pid), args=fields,
                                    home_scope=self._home_scope(), operation="expand", revision=revision)

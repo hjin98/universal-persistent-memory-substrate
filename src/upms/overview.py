@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -55,16 +56,23 @@ class Line:
     fields: dict
     sources: tuple[Source, ...]
 
-    def public(self, detail, stale):
-        result = {"handle": self.handle, "title": self.title, "scope": self.scope,
-                  "sources": [{"revision_id": s.revision, "classes": list(s.classes)} for s in self.sources],
-                  "tags": sorted({tag for source in self.sources for tag in source.tags}),
-                  "source_classes": sorted({cls for source in self.sources for cls in source.classes}),
-                  "stale": stale, "partial": stale}
+    def public(self, detail, stale, *, check=None):
+        sources, tags, classes = [], set(), set()
+        for source in self.sources:
+            if check is not None:
+                check()
+            sources.append({"revision_id": source.revision, "classes": list(source.classes)})
+            tags.update(source.tags)
+            classes.update(source.classes)
+        result = {"handle": self.handle, "title": self.title, "scope": self.scope, "sources": sources,
+                  "tags": sorted(tags), "source_classes": sorted(classes), "stale": stale, "partial": stale}
         if detail == "index":
-            metadata = ("kind", "status", "decision", "completion", "overdue", "conflicts",
-                        "possible_duplicate_key", "headings")
+            metadata = ("kind", "status", "completion", "overdue", "conflicts", "possible_duplicate_key",
+                        "headings", "availability")
             result.update({name: self.fields[name] for name in metadata if name in self.fields})
+            if "decision" in self.fields:
+                decision = self.fields["decision"]
+                result["decision"] = {"status": decision["status"], "labels": decision["labels"]}
         else:
             result.update(self.fields)
         return result
@@ -99,10 +107,10 @@ class Scan:
 
 
 class Projection:
-    def __init__(self, conn, committer, store, caller, scopes, clock):
+    def __init__(self, conn, committer, store, caller, scopes, clock, *, proactive):
         self.conn, self.committer, self.store = conn, committer, store
         self.tenant, self.scopes, self.clock = committer.tenant_id, scopes, clock
-        self.caller = replace(caller, route="proactive")
+        self.caller = replace(caller, route="proactive") if proactive else caller
         self.checked = {}
         self.source_meta = {}
 
@@ -110,6 +118,7 @@ class Projection:
         return hmac.digest(self.committer.content_key(), canonical.dumps(["hub", namespace, value]), "sha256")[:16].hex()
 
     def usable(self, revision):
+        self.conn.check()
         if revision not in self.checked:
             self.checked[revision] = (authz.readable(self.conn, self.caller, revision)
                                       and not rendering.inactive(self.conn, self.tenant, [revision]))
@@ -125,7 +134,12 @@ class Projection:
 
     def line(self, title, scope, fields, refs, *, identity=None):
         handle = self.token(title, [scope, identity if identity is not None else refs[0]])
-        return Line(handle, title, scope, fields, tuple(self.source(ref) for ref in dict.fromkeys(refs)))
+        sources = {}
+        for ref in refs:
+            self.conn.check()
+            if ref not in sources:
+                sources[ref] = self.source(ref)
+        return Line(handle, title, scope, fields, tuple(sources.values()))
 
     def cut(self, snapshot):
         projected, cut = self.conn.execute(
@@ -140,10 +154,18 @@ class Projection:
         return cut if stale else snapshot, projected, cut, stale
 
     def checkpoints(self, rows, detail, *, include_closed=False):
-        for rev, scope, _, _, _ in rows:
-            if not self.usable(rev):
+        for rev, scope, witness, session, _ in rows:
+            self.conn.check()
+            try:
+                _, doc, refs = checkpoint.project(self.conn, self.committer, self.store, self.caller, rev,
+                                                  check=self.conn.check)
+            except UpmsError as error:
+                if error.code != "payload_unavailable":
+                    raise
+                fields = {"kind": "task_checkpoint", "availability": "payload_unavailable",
+                          "author": coordination.attribution(witness, session), "revision_id": rev}
+                yield self.line("Task checkpoint", scope, fields, [rev])
                 continue
-            _, doc, refs = checkpoint.project(self.conn, self.committer, self.store, self.caller, rev)
             state = doc["task_state"]
             if state == "open" or include_closed:
                 fields = {"kind": "task_checkpoint", "status": state, "author": doc["author"],
@@ -168,6 +190,7 @@ class Projection:
                 " AND (%s::text IS NULL OR session_id = %s)"
                 " ORDER BY commit_position DESC, session_id, revision_no",
                 (self.tenant, self.scopes, position, self.caller.session_id, self.caller.session_id)):
+            self.conn.check()
             identity = self.token("grant", [scope, session, version])
             line = self.line("Control", scope, {"kind": "session_grant", "revision_id": identity,
                                                  "time": _utc(observed)}, [], identity=identity)
@@ -184,11 +207,16 @@ class Projection:
                 (self.tenant, self.scopes, position, self.clock - timedelta(days=7))):
             if not self.usable(rev):
                 continue
-            excerpt = None
+            fields = event_fields(channel, observed, coordination.attribution(witness, session), classes)
             if detail != "index" and set(classes) <= {"A", "M"}:
                 target = reads.target(self.conn, self.caller, self.tenant, rev)
-                excerpt = reads._text(self.committer, self.store, target)[:240].decode("utf-8", errors="ignore")
-            fields = event_fields(channel, observed, coordination.attribution(witness, session), classes, excerpt)
+                try:
+                    fields["excerpt"] = reads._text(self.committer, self.store, target)[:240].decode(
+                        "utf-8", errors="ignore")
+                except UpmsError as error:
+                    if error.code != "payload_unavailable":
+                        raise
+                    fields["availability"] = "payload_unavailable"
             yield self.line("Recent event", scope, fields, [rev])
 
     def overlay(self, projected, position, checkpoint_cut):
@@ -201,6 +229,7 @@ class Projection:
                 " AND h.outbox_position = o.outbox_position))"
                 " ORDER BY o.commit_position DESC, o.outbox_position",
                 (self.tenant, position, projected, PROJECTION_VERSION)):
+            self.conn.check()
             if checkpoint_cut is not None and commit <= checkpoint_cut:
                 break
             rows = list(self.conn.execute(
@@ -209,7 +238,8 @@ class Projection:
                 " AND (revision_id = ANY(%s) OR kind = 'control') ORDER BY revision_id",
                 (self.tenant, commit, self.scopes, [r for r in refs if is_id(r)])))
             visible = [(rev, scope) for rev, scope in rows if self.usable(rev)]
-            if not visible and kind == "session_grant_revised" and len(refs) == 2 and refs[1] in self.scopes                     and self.caller.session_id in (None, refs[0]):
+            if (not visible and kind == "session_grant_revised" and len(refs) == 2 and refs[1] in self.scopes
+                    and self.caller.session_id in (None, refs[0])):
                 visible = [(None, refs[1])]
             for rev, scope in visible:
                 key = commit, scope
@@ -219,6 +249,7 @@ class Projection:
                     entry[2].add(rev)
         older, lines = 0, []
         for (commit, scope), (observed, kinds, refs) in changes.items():
+            self.conn.check()
             if checkpoint_cut is None and observed < self.clock - timedelta(days=7):
                 older += 1
                 continue
@@ -256,7 +287,11 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
         raise UpmsError("plan_invalid", reason="argument")
     detail = reads.served_layer(requested, ("index", "excerpt"))
     with reads.read_snapshot(committer.conninfo) as conn:
-        if scope is not None:
+        if revision is not None:
+            authz.require(conn, caller, revision, "r")
+            scopes = [conn.execute("SELECT home_scope FROM canonical.record WHERE revision_id = %s",
+                                   (revision,)).fetchone()[0]]
+        elif scope is not None:
             if not is_id(scope):
                 raise UpmsError("not_found_or_unauthorized")
             authz.require_scope(conn, caller, scope, "r")
@@ -284,45 +319,50 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
     def build(bound, release_id):
         deadline = time.monotonic() + SCAN_SECONDS
         when = datetime.now(timezone.utc)
-        position, mark, stale = 0, 0, True
+        position, as_of, epochs, known_total = 0, None, None, None
         lines = []
         try:
             with reads.read_snapshot(committer.conninfo) as conn:
                 scan = Scan(conn, deadline)
-                state = Projection(scan, committer, store, caller, scopes, when)
-                for s in scopes:
-                    authz.require_scope(scan, caller, s, "r")
-                snapshot = scan.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
-                                        (tenant,)).fetchone()[0]
+                state = Projection(scan, committer, store, caller, scopes, when, proactive=revision is None)
+                if revision is None:
+                    for s in scopes:
+                        authz.require_scope(scan, caller, s, "r")
+                else:
+                    authz.require(scan, caller, revision, "r")
+                snapshot, snapshot_time = scan.execute(
+                    "SELECT last_position, last_committed_at FROM upms_meta.tenant WHERE tenant_id = %s",
+                    (tenant,)).fetchone()
                 epochs = scan.execute(
                     "SELECT scope_id, evidence_epoch, barrier_epoch FROM canonical.epoch WHERE tenant_id = %s"
                     " AND scope_id = ANY(%s) ORDER BY scope_id", (tenant, scopes)).fetchall()
                 if revision is None:
-                    position, projected, mark, stale = state.cut(snapshot)
+                    position, projected, _, stale = state.cut(snapshot)
                 else:
                     position, projected, stale = snapshot, 0, False
-                    authz.require(scan, caller, revision, "r")
+                if stale:
+                    stamp = scan.execute(
+                        "SELECT committed_at FROM canonical.outbox WHERE tenant_id = %s AND commit_position = %s"
+                        " ORDER BY outbox_position LIMIT 1", (tenant, position)).fetchone()
+                    as_of = stamp[0] if stamp else None
+                else:
+                    as_of = snapshot_time
                 earlier, cp_cut = assemble(state, scopes, position, projected, detail, task_ref,
                                            operation, home_scope, revision, lines)
+                known_total = len(lines)
                 if revision is not None and not lines:
                     raise UpmsError("not_found_or_unauthorized")
             result = pack(lines, earlier, cp_cut, position, stale, start, expected, detail,
-                          level, operation, selection, opaque, release_id, bound, delivery.sizer)
+                          level, operation, selection, opaque, release_id, bound, delivery.sizer,
+                          as_of=as_of, check=scan.check)
             scan.check()
         except (ScanExpired, psycopg.errors.QueryCanceled):
-            # Once the deadline has elapsed, a scoped cut may not be identifiable.
-            # Return only the stale marker and the last known projected watermark.
             if revision is not None:
                 raise UpmsError("position_unsatisfied", reason="projection_budget") from None
-            fallback = lines[:8]
-            try:
-                result = pack(fallback, None, None, mark, True, 0, None, "index", level, operation, selection,
-                              opaque, release_id, bound, delivery.sizer)
-            except NothingFits:
-                result = pack([], None, None, mark, True, 0, None, "index", level, operation, selection,
-                              opaque, release_id, bound, delivery.sizer)
-            return result
-        result.validate = lambda txn: _accounting_check(txn, scopes, epochs)
+            result = partial_page(lines, known_total, position, as_of, level, operation, selection,
+                                  opaque, release_id, bound, delivery.sizer)
+        if epochs is not None:
+            result.validate = lambda txn: _accounting_check(txn, scopes, epochs)
         return result
 
     class_limit = LEVEL_LIMITS[level] if revision is None else CLASS_LIMITS["recall"]
@@ -335,85 +375,155 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
     targeted = revision is not None
     if not targeted:
         task_hash = checkpoint.task_key(state.committer, home_scope, task_ref) if task_ref is not None else None
-        rows = list(checkpoint.latest_rows(state.conn, state.tenant, scopes, position))
-        own = ([row for row in checkpoint.latest_rows(state.conn, state.tenant, scopes, position, task_hash)]
-               if task_hash is not None else rows)
-        own = [row for row in own if row[2] == state.caller.principal and state.usable(row[0])]
-        latest = max(own, key=lambda row: row[4], default=None)
+        task_continuation = operation == "get_context" and task_ref is not None
+        rows = list(checkpoint.latest_rows(state.conn, state.tenant, scopes, position, state.usable,
+                                           task_hash if task_continuation else None, check=state.conn.check))
+        candidates = rows
+        if task_hash is not None and not task_continuation:
+            candidates = checkpoint.latest_rows(state.conn, state.tenant, scopes, position, state.usable,
+                                                task_hash, check=state.conn.check)
+        latest = None
+        for row in candidates:
+            state.conn.check()
+            if row[2] == state.caller.principal and (latest is None or row[4] > latest[4]):
+                latest = row
         cp_cut = latest[4] if latest is not None else None
         if operation == "get_context" and task_ref is not None:
             lines.extend(state.checkpoints([latest] if latest else [], detail, include_closed=True))
         else:
             lines.extend(state.checkpoints(rows, detail))
     for rev, fields, refs, scope in coordination.projection_rows(
-            state.conn, state.committer, scopes, position, state.clock, state.usable, revision):
+            state.conn, state.committer, scopes, position, state.clock, state.usable, revision, check=state.conn.check):
         lines.append(state.line("Coordination", scope, {**fields, "revision_id": rev}, refs))
     if targeted:
         return None, None
+    if not task_continuation:
+        lines.extend(state.controls(position))
+        lines.extend(state.events(position, detail))
     overlay, earlier = state.overlay(projected, position, cp_cut)
-    if operation == "get_context" and task_ref is not None:
+    if task_continuation:
         # Continuation always leads with the checkpoint and its changes.
         place = 1 if latest else 0
         lines[place:place] = overlay
     else:
-        lines.extend(state.controls(position))
-        lines.extend(state.events(position, detail))
         lines.extend(overlay)
     return earlier, cp_cut
 
 
+def partial_page(lines, known_total, position, as_of, level, operation, selection, opaque, release_id, bound, sizer):
+    # Fallback work is limited to small locators. Unchecked relationships and
+    # long excerpts cannot make fallback serialization overrun as well.
+    locators = []
+    for line in lines[:8]:
+        if len(line.sources) <= 8 and all(len(source.tags) <= 8 for source in line.sources):
+            fields = {k: line.fields[k] for k in ("kind", "status", "availability") if k in line.fields}
+            if sum(len(tag) for source in line.sources for tag in source.tags) <= 256:
+                locators.append(replace(line, fields=fields))
+    options = {"as_of": as_of, "partial_total": known_total, "enumerated": len(lines)}
+    for candidates in (locators, []):
+        try:
+            return pack(candidates, None, None, position, True, 0, None, "index", level, operation,
+                        selection, opaque, release_id, bound, sizer, **options)
+        except NothingFits:
+            if not candidates:
+                raise
+
+
+def _render(value, check):
+    if check is None:
+        return render(value)
+    encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    parts = []
+    for i, part in enumerate(encoder.iterencode(value)):
+        if i % 32 == 0:
+            check()
+        parts.append(part)
+    check()
+    return "".join(parts)
+
+
 def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level, operation, selection, opaque,
-         release_id, bound, sizer):
-    public = [line.public(detail, stale) for line in lines]
-    fingerprint = hashlib.sha256(canonical.dumps(public)).hexdigest()
+         release_id, bound, sizer, *, as_of=None, check=None, partial_total=None, enumerated=None):
+    public = []
+    digest = hashlib.sha256()
+    has_coordination = False
+    for line in lines:
+        if check is not None:
+            check()
+        item = line.public(detail, stale, check=check)
+        public.append(item)
+        if enumerated is None:
+            digest.update(_render(item, check).encode("utf-8"))
+            digest.update(b"\0")
+        has_coordination |= line.title == "Coordination"
+    fingerprint = digest.hexdigest()
     if expected is not None and expected != fingerprint:
         raise UpmsError("position_unsatisfied", reason="hub_projection_changed")
     total = len(lines)
+    known_total = total if enumerated is None else partial_total
     watermark = opaque("watermark", position)
     consistent = None if stale else opaque("snapshot", position)
     checkpoint_watermark = None if cp_cut is None else opaque("watermark", cp_cut)
-    coverage = COVERAGE if level == "L0" and operation != "expand" else None
+    coverage = COVERAGE if operation != "expand" and (level == "L0" or has_coordination) else None
 
     def page(end):
-        token = None if end == total or stale and earlier is None else opaque("continuation", position,
+        if check is not None:
+            check()
+        token = None if end == total or enumerated is not None else opaque("continuation", position,
                                                  {"s": selection, "f": fingerprint, "n": end})
-        counts = {"returned": end - start, "total": total if earlier is not None or not stale else None,
-                  "remaining": total - end if earlier is not None or not stale else None}
+        counts = {"returned": end - start, "total": known_total,
+                  "remaining": known_total - end if known_total is not None else None}
+        if enumerated is not None:
+            counts["enumerated"] = enumerated
         content = {"level": level, "projection_version": PROJECTION_VERSION, "lines": public[start:end],
                    "continuation_token": token, "coverage": coverage, "watermark": watermark,
-                   "consistency_token": consistent, "checkpoint_watermark": checkpoint_watermark,
+                   "as_of": _utc(as_of), "consistency_token": consistent, "checkpoint_watermark": checkpoint_watermark,
                    "stale": stale, "partial": stale, "earlier_changes": earlier,
                    "release_record_ref": release_id, **counts}
         if operation == "get_context":
             content["retrieval"] = "not_evaluated"
-        text = "\n".join([DATA_NOTICE, *(part for part in (coverage, "Overview stale and partial." if stale else None)
-                                         if part),
-                          *(f"{line['title']} [{line['handle']}] " + _line_text(line) for line in public[start:end])])
-        return render(content), text, token, counts
+        text = [DATA_NOTICE]
+        if coverage:
+            text.append(coverage)
+        if stale:
+            text.append("Overview stale and partial.")
+        for i in range(start, end):
+            if check is not None:
+                check()
+            line = public[i]
+            text.append(f"{line['title']} [{line['handle']}] " + _line_text(line, check))
+        return _render(content, check), "\n".join(text), token, counts
 
-    fit = reads.fit_page(sizer, bound, start, total, page)
+    fit = reads.fit_page(sizer, bound, start, total, page, check=check)
     if fit is None:
         # Smaller-layer requests restart enumeration; their pagination identity
         # differs because they project a different set of fields.
         raise NothingFits([{"tool": "upms_" + operation, "args": {"detail": "index"}}] if detail != "index" else [],
-                          {"returned": 0, "remaining": total - start})
+                          {"returned": 0, "remaining": known_total - start if known_total is not None else None})
     end, (result, text, token, counts) = fit
     returned = lines[start:end]
-    refs = list(dict.fromkeys(s.revision for line in returned for s in line.sources if s.record_backed))
-    return Content(text, refs, "cut" if token or stale else "complete", detail, counts, result=result,
+    refs = {}
+    for line in returned:
+        for source in line.sources:
+            if check is not None:
+                check()
+            if source.record_backed:
+                refs[source.revision] = None
+    return Content(text, list(refs), "cut" if token or stale else "complete", detail, counts, result=result,
                    hub_lines=[line.handle for line in returned] if operation != "expand" else [])
 
 
-def _line_text(line):
+def _line_text(line, check=None):
     if "decision" in line:
         decision = line["decision"]
-        state = " · ".join([decision["status"], decision["display"], *decision["labels"]])
+        state = " · ".join([decision["status"], *([decision["display"]] if "display" in decision else []),
+                            *decision["labels"]])
         if "value" in line:
             state += " " + line["value"]
     elif "checkpoint" in line:
-        state = render(line["checkpoint"])
+        state = _render(line["checkpoint"], check)
     else:
         state = line.get("value", line.get("excerpt", line.get("completion", line.get("status", line.get("kind", "")))))
-    related = {k: line[k] for k in ("author", "source_classes", "overdue", "due", "completion",
+    related = {k: line[k] for k in ("author", "source_classes", "overdue", "due", "completion", "availability",
                                      "conflicts", "possible_duplicate_key") if line.get(k)}
-    return state + (" " + render(related) if related else "")
+    return state + (" " + _render(related, check) if related else "")

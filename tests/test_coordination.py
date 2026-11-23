@@ -6,7 +6,7 @@ import json
 import unittest
 from unittest import mock
 
-from upms import authz, cli, coordination, delivery, mcp, refsize
+from upms import authz, cli, coordination, delivery, mcp, reads, refsize
 from upms.ids import new_id
 
 from .test_session_capture import CaptureCase, NONE
@@ -76,6 +76,15 @@ class KeysAndConflicts(CoordinationCase):
         self.assertEqual(shown, {"key_id": system["key_id"], **syskey, "labels": {"zh-hans": "接口"}})
         sealed = self.sql("SELECT sealed FROM canonical.key_registry_entry WHERE key_id = %s", (system["key_id"],))[0][0]
         self.assertNotIn("接口".encode(), bytes(sealed))
+
+    def test_O2_system_of_record_keys_do_not_get_duplicate_cues(self):
+        common = "tracker-" + new_id()
+        args = {"system": common, "identifier": "#41"}
+        first = self.create(key=args, choice={"new": {"label": "tracker item", "language": "en"}})
+        second = self.create(key={**args, "identifier": "#42"},
+                             choice={"new": {"label": "tracker item", "language": "en"}})
+        for row in (first, second):
+            self.assertEqual(self.line(row["revision_id"])["possible_duplicate_key"], [])
 
     def test_T55_V38_same_key_conflict_duplicate_cue_and_overdue(self):
         label = "runtime " + new_id()
@@ -185,11 +194,23 @@ class DecisionIntegrity(CoordinationCase):
             self.assertEqual(env["error"], {"error": code, **({"reason": reason} if reason else {})})
             self.assertIsNone(env["result"])
 
+    def test_DEC0_prohibited_requests_commit_no_coordination_row(self):
+        self.expand(revision=self.direct("memory view for admission fixture"))
+        before = self.sql("SELECT count(*) FROM canonical.coordination")
+        for fields in ({"decision_kind": "finalization"}, {"decision_kind": "override"},
+                       {"decision_kind": "resolution"}, {"status": "validated"},
+                       {"status": "recorded", "decision_kind": "external"}):
+            with self.subTest(fields=fields):
+                self.record_decision(self.decision(**fields))
+                self.assertEqual(self.sql("SELECT count(*) FROM canonical.coordination"), before)
+
     def test_DEC1_command_line_and_session_exposure_reported_outcome(self):
         conn = self.connection("cli")
         for ref in (None, new_id()):
             result = self.record_decision(self.decision(status="recorded", exposure_ref=ref), conn)
             self.assertEqual(result["error"], {"error": "exposure_required"})
+        source = self.direct("a real view for recorded-decision exposure")
+        self.expand(revision=source)
         direct_view = self.send(conn, "get_overview")
         good = self.envelope(direct_view)["release_record_ref"]
         original, = self.sql("SELECT commit_position FROM canonical.release WHERE release_id = %s", (good,))[0]
@@ -199,15 +220,27 @@ class DecisionIntegrity(CoordinationCase):
             self.assertEqual(result["error"], {"error": "exposure_required"})
         finally:
             self.sql("UPDATE canonical.release SET commit_position = %s WHERE release_id = %s", (original, good))
+        original_snapshot = reads.read_snapshot
+
+        def non_utc(conninfo):
+            snapshot = original_snapshot(conninfo)
+            snapshot.execute("SET LOCAL TIME ZONE 'America/Chicago'")
+            return snapshot
+
         for end in (conn, self.mcp):
             result = self.record_decision(self.decision(status="recorded", exposure_ref=good), end)
             self.assertIsNone(result["error"])
             rev = result["result"]["revision_id"]
-            line = self.line(rev)
-            d = line["decision"]
+            with mock.patch.object(reads, "read_snapshot", side_effect=non_utc):
+                out = self.send(self.mcp, "expand", revision=rev)
+            self.assertIsNone(self.envelope(out)["error"])
+            d = json.loads(out["result"])["lines"][0]["decision"]
             self.assertEqual(d["status"], "recorded")
             self.assertEqual(d["labels"], ["evidential routes: none recorded in Slice 1"])
-            self.assertIn("effective", d["display"])
+            self.assertEqual(d["effective_interval"], ["2025-01-01T00:00:00+00:00", None])
+            clause = "effective [2025-01-01T00:00:00+00:00, open)"
+            self.assertIn(clause, d["display"])
+            self.assertIn(clause, out["content"])
             self.assertNotIn("in force", d["display"])
             if end == self.mcp:
                 exposure, edge = self.sql(
@@ -237,6 +270,23 @@ class DecisionIntegrity(CoordinationCase):
         later = self.record_decision(self.decision([basis]))
         self.assertIsNone(later["error"])
         self.assertIn("cites a withdrawn record", self.line(later["result"]["revision_id"])["decision"]["labels"])
+
+
+class ExposureViews(CoordinationCase):
+    def test_DEC1_empty_key_offer_does_not_count_as_a_view(self):
+        # Fresh fixture. Session registration and the offers are its only prior releases.
+        for conn in (self.connection("cli"), self.mcp):
+            decision = {"status": "recorded", "decision_kind": "inquiry", "decider": self.ids["owner"],
+                        "authority_basis_ref": new_id(), "purpose": "review the proposal",
+                        "effective_interval": [None, None], "basis_records": []}
+            args, offer = self.offer(conn, kind="decision", key=new_id(), decision=decision)
+            self.assertEqual(offer["similar_open_records"], [])
+            if conn is not self.mcp:
+                release_id, = self.sql("SELECT release_id FROM canonical.release WHERE key_offer_ref = %s",
+                                       (offer["offer_id"],))[0]
+                decision["exposure_ref"] = release_id
+            env = self.write(args, offer, {"new": {"label": args["key"], "language": "en"}}, conn)
+            self.assertEqual(env["error"], {"error": "exposure_required"})
 
 
 class AgentWrites(CoordinationCase):
@@ -328,6 +378,12 @@ class LexicalAndTransport(unittest.TestCase):
         for key in ("record_coordination", "close_coordination", "get_context", "get_overview"):
             self.assertEqual(mcp.TOOL_OPERATIONS["upms_" + key], key)
         self.assertIn("request_id", mcp.tool_args("upms_record_coordination", {}))
+        schemas = {item["name"]: item["inputSchema"] for item in mcp.TOOLS}
+        schema = schemas["upms_record_coordination"]
+        self.assertEqual(schema["properties"]["declarations"].get("minItems"), 1)
+        self.assertEqual(schema["properties"]["declarations"]["items"]["required"], ["kind"])
+        self.assertEqual(schema["anyOf"], [{"required": ["kind", "key", "value", "declarations"]},
+                                          {"required": ["continuation_token"]}])
 
     def test_CLI_releases_overview_before_printing_and_finishes_send(self):
         client = mock.MagicMock()

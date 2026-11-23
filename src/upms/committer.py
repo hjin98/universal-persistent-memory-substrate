@@ -338,8 +338,8 @@ class Committer:
             "UPDATE upms_meta.committer SET lease_expiry = clock_timestamp() + make_interval(secs => %s)"
             " WHERE tenant_id = %s", (self.lease_seconds, self.tenant_id))
         return conn.execute(
-            "UPDATE upms_meta.tenant SET last_position = last_position + 1 WHERE tenant_id = %s"
-            " RETURNING last_position, clock_timestamp()", (self.tenant_id,)).fetchone()
+            "UPDATE upms_meta.tenant SET last_position = last_position + 1, last_committed_at = clock_timestamp()"
+            " WHERE tenant_id = %s RETURNING last_position, last_committed_at", (self.tenant_id,)).fetchone()
 
     def _store_result(self, txn: Txn, *, principal: str, ref: bytes, operation: str,
                       digest: bytes, outcome: str, result: dict, result_scope: str,

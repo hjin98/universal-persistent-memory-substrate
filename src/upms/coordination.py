@@ -8,6 +8,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from itertools import combinations
 
 from cryptography.exceptions import InvalidTag
 from psycopg.types.range import TimestamptzRange
@@ -30,12 +31,14 @@ def normalized(label):
     return " ".join(unicodedata.normalize("NFKC", label).casefold().split())
 
 
-def edit_distance(left, right):
+def edit_distance(left, right, *, check=None):
     """Levenshtein distance, with an early exit outside the supported bound."""
     if abs(len(left) - len(right)) > 2:
         return 3
     previous = range(len(right) + 1)
     for i, char in enumerate(left, 1):
+        if check is not None:
+            check()
         row = [i]
         for j, other in enumerate(right, 1):
             row.append(min(row[-1] + 1, previous[j] + 1, previous[j - 1] + (char != other)))
@@ -45,21 +48,21 @@ def edit_distance(left, right):
     return previous[-1]
 
 
-def similarity_criterion(left, right):
+def similarity_criterion(left, right, *, check=None):
     a, b = normalized(left), normalized(right)
     if not a or not b:
         return None
     if a == b:
         return "normalized_equality"
-    if edit_distance(a, b) <= 2:
+    if edit_distance(a, b, check=check) <= 2:
         return "edit_distance"
     if set(re.findall(r"[^\W_]+", a)) & set(re.findall(r"[^\W_]+", b)):
         return "shared_tokens"
     return None
 
 
-def similar(left, right):
-    return similarity_criterion(left, right) is not None
+def similar(left, right, *, check=None):
+    return similarity_criterion(left, right, check=check) is not None
 
 
 def _invalid(reason):
@@ -111,10 +114,10 @@ def _open(conn, committer, revision, purpose, sealed):
         (committer.tenant_id, revision)).fetchone()
     if row is None:
         raise UpmsError("payload_unavailable", reason="key")
-    key = committer.unwrap(row[0], row[1], revision, bytes(row[2]), row[3])
     try:
+        key = committer.unwrap(row[0], row[1], revision, bytes(row[2]), row[3])
         return json.loads(crypto.open_sealed(key, committer.tenant_id, revision, purpose, bytes(sealed)))
-    except (ValueError, InvalidTag):
+    except (crypto.ScopeKeyAbsent, ValueError, InvalidTag):
         raise UpmsError("payload_unavailable", reason="integrity") from None
 
 
@@ -291,13 +294,18 @@ def _decision(txn, caller, args):
             {"purpose": _string(decision.get("purpose"), "purpose", 4096), "interpretation_basis": interpretation})
 
 
+# A content-bearing receipt can still carry no memory. Count only actual views.
+_VIEW_ITEMS = (" AND (released_revisions <> '[]'::jsonb"
+               " OR released_hub_lines <> '[]'::jsonb)")
+
+
 def _decision_exposure(txn, caller, status, supplied):
     if caller.session_id is not None:
         group = sessions.group_of(txn.conn, caller.session_id, txn.position, txn.tenant_id)
         refs = release.releases_covered(txn.conn, group, txn.position - 1, txn.tenant_id)
         content = txn.conn.execute(
             "SELECT 1 FROM canonical.release WHERE tenant_id = %s AND release_id = ANY(%s)"
-            " AND entry_kind = 'content' LIMIT 1", (txn.tenant_id, refs)).fetchone()
+            " AND entry_kind = 'content'" + _VIEW_ITEMS + " LIMIT 1", (txn.tenant_id, refs)).fetchone()
         if content is not None:
             return f"releases:{group}@{txn.position}"
     elif supplied is not None:
@@ -306,7 +314,7 @@ def _decision_exposure(txn, caller, status, supplied):
             matches = txn.conn.execute(
                 "SELECT release_id FROM canonical.release WHERE tenant_id = %s AND principal = %s"
                 " AND session_id IS NULL AND commit_position < %s AND entry_kind = 'content'"
-                " AND release_id = ANY(%s)", (txn.tenant_id, caller.principal, txn.position, refs))
+                " AND release_id = ANY(%s)" + _VIEW_ITEMS, (txn.tenant_id, caller.principal, txn.position, refs))
             if {row[0] for row in matches} == set(refs):
                 return json.dumps(refs, separators=(",", ":"))
     if status == "recorded" or supplied is not None and caller.session_id is None:
@@ -622,7 +630,7 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
                          max_content=max_content, task_ref=task_ref, scopes=scopes, home_scope=scope, build=build)
 
 
-def projection_rows(conn, committer, scopes, position, when, eligible, revision=None):
+def projection_rows(conn, committer, scopes, position, when, eligible, revision=None, *, check):
     """Attributed record, conflict and duplicate-key fields with their supporting revisions."""
     records = []
     for row in conn.execute(
@@ -637,6 +645,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             " AND (a.revision_id IS NULL OR c.revision_id = %s)"
             " ORDER BY c.commit_position DESC, c.revision_id",
             (position, committer.tenant_id, scopes, position, revision)):
+        check()
         rev, key_id, kind, due, principal, session, sealed, *decision = row
         d_kind, d_status, decider, authority, interval, basis, scope, status, action, receipt = decision
         key_row = conn.execute(
@@ -645,16 +654,24 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         if key_row is None or not all(eligible(ref) for ref in (rev, key_row[0], action) if ref is not None):
             continue
         key_rev, system, key_sealed = key_row
-        doc = _open(conn, committer, rev, "coordination", sealed)
-        key_doc = _open(conn, committer, key_rev, "registry", key_sealed)
-        key = Key(key_id, key_rev, scope, system, key_doc["identifier"], key_doc["labels"])
         author = attribution(principal, session)
-        content = {"kind": kind, "key": key.public(), "value": doc["value"], "author": author, "status": status,
+        content = {"kind": kind, "author": author, "status": status,
                    "recorded": True, "due": _utc(due),
                    "overdue": kind == "commitment" and status == "open" and due is not None and due < when}
         sources = [rev, key_rev]
         if action is not None:
             sources.append(action)
+        try:
+            doc = _open(conn, committer, rev, "coordination", sealed)
+            key_doc = _open(conn, committer, key_rev, "registry", key_sealed)
+        except UpmsError as error:
+            if error.code != "payload_unavailable" or revision == rev:
+                raise
+            content["availability"] = "payload_unavailable"
+            records.append((rev, content, sources, None, scope))
+            continue
+        key = Key(key_id, key_rev, scope, system, key_doc["identifier"], key_doc["labels"])
+        content.update(key=key.public(), value=doc["value"])
         if kind == "commitment" and status == "fulfilled":
             if receipt is None:
                 content["completion"] = f"claimed fulfilled by {author}"
@@ -666,29 +683,17 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
                 content["completion"] = "fulfilled; receipt private"
         if d_status is not None:
             bounds = [_utc(x) for x in (interval.lower, interval.upper)]
+            lower, upper = (bound if bound is not None else "open" for bound in bounds)
+            effective = f"{interval.bounds[0]}{lower}, {upper}{interval.bounds[1]}"
             shown, labels = _decision_labels(conn, committer.tenant_id, basis, doc, d_kind, eligible)
             sources.extend(shown)
             content["decision"] = {
                 "status": d_status, "kind": d_kind, "decider": decider, "authority_basis_ref": authority,
                 "purpose": doc["purpose"], "effective_interval": bounds, "labels": labels,
-                "display": f"decided by {decider} under {authority} for {doc['purpose']}, effective {interval}"}
+                "display": f"decided by {decider} under {authority} for {doc['purpose']}, effective {effective}"}
         records.append((rev, content, sources, key, scope))
 
-    open_rows = [row for row in records if row[1]["status"] == "open"]
-    relations = {row[0]: ([], []) for row in records}
-    for i, (rev, content, _, key, scope) in enumerate(open_rows):
-        for other_rev, other, _, other_key, _ in open_rows[i + 1:]:
-            if content["kind"] != other["kind"]:
-                continue
-            same = key.key_id == other_key.key_id
-            if same and (content["kind"] == "ownership_claim" or content["value"] != other["value"]):
-                relations[rev][0].append({"revision_id": other_rev, "author": other["author"],
-                                          "reason": "same_key", "sources": [other_rev, other_key.revision]})
-                relations[other_rev][0].append({"revision_id": rev, "author": content["author"],
-                                                "reason": "same_key", "sources": [rev, key.revision]})
-            if not same and any(similar(a, b) for a in key.terms() for b in other_key.terms()):
-                relations[rev][1].append((other_rev, other_key.revision))
-                relations[other_rev][1].append((rev, key.revision))
+    relations = _relationships(records, check)
 
     for act, target, status, owner, session in conn.execute(
             "SELECT a.revision_id, a.target_ref, a.requested_status, r.owner, a.session_id"
@@ -696,6 +701,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             " WHERE a.tenant_id = %s AND NOT a.applied AND a.commit_position <= %s"
             " AND r.home_scope = ANY(%s) ORDER BY a.commit_position, a.revision_id",
             (committer.tenant_id, position, scopes)):
+        check()
         if not eligible(act) or not eligible(target):
             continue
         if target in relations:
@@ -712,16 +718,45 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
                                               "reason": "unauthorized_" + status, "sources": [target, key_ref]})
 
     for rev, content, sources, _key, scope in records:
+        check()
         if revision is not None and rev != revision:
             continue
         conflicts, duplicates = relations[rev]
         for conflict in conflicts:
+            check()
             sources.extend(conflict.pop("sources"))
         for other, registry in duplicates:
+            check()
             sources.extend((other, registry))
         content["conflicts"] = conflicts
         content["possible_duplicate_key"] = [other for other, _ in duplicates]
-        yield rev, content, list(dict.fromkeys(sources)), scope
+        yield rev, content, sources, scope
+
+
+def _relationships(records, check):
+    open_rows, relations = [], {}
+    for row in records:
+        check()
+        relations[row[0]] = ([], [])
+        if row[1]["status"] == "open" and row[3] is not None:
+            open_rows.append(row)
+    for first, second in combinations(open_rows, 2):
+        check()
+        rev, content, _, key, _ = first
+        other_rev, other, _, other_key, _ = second
+        if content["kind"] != other["kind"]:
+            continue
+        same = key.key_id == other_key.key_id
+        if same and (content["kind"] == "ownership_claim" or content["value"] != other["value"]):
+            relations[rev][0].append({"revision_id": other_rev, "author": other["author"],
+                                      "reason": "same_key", "sources": [other_rev, other_key.revision]})
+            relations[other_rev][0].append({"revision_id": rev, "author": content["author"],
+                                            "reason": "same_key", "sources": [rev, key.revision]})
+        if not same and key.system is None and other_key.system is None and any(
+                similar(a, b, check=check) for a in key.labels.values() for b in other_key.labels.values()):
+            relations[rev][1].append((other_rev, other_key.revision))
+            relations[other_rev][1].append((rev, key.revision))
+    return relations
 
 
 def _decision_labels(conn, tenant, basis, document, kind, eligible):
