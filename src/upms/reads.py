@@ -80,7 +80,7 @@ def served_layer(requested: str | None, served: tuple[str, ...] = SERVED, defaul
 
 @dataclass(frozen=True)
 class Target:
-    """A readable payload revision as one snapshot saw it."""
+    """A readable event revision as one snapshot saw it."""
 
     scope: str
     channel: str
@@ -89,35 +89,29 @@ class Target:
     key: tuple | None                  # (key_id, version, wrapped, scope_key_ref) of its live unit key
     record_classes: list[str]
     archive_state: str
-    spans: list[tuple]                 # (span_no, byte_start, byte_end, effective source classes, language)
+    spans: list[tuple]                 # (span_no, byte_start, byte_end, source_class, language)
     position: int                      # the tenant's last commit position the snapshot saw
     processing: list[tuple]            # (kind, program_version, outcome) of readable processing over it
-    rendering_source: tuple[str, int] | None = None
 
 
 def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object) -> Target:
-    """The readable payload revision, or §7.2's indistinguishable refusal, or ``scope_contained``
+    """The readable event revision, or §7.2's indistinguishable refusal, or ``scope_contained``
     for a reader of a contained scope (§14.6). ``conn`` should be a snapshot (``read_snapshot``)."""
     if not is_id(revision):
         raise UpmsError("not_found_or_unauthorized")
     authz.require(conn, caller, revision, "r")
     row = conn.execute(
         "SELECT r.home_scope, e.channel, e.witness_principal, e.payload_ref, k.key_id, k.key_version,"
-        "       k.wrapped_key, k.scope_key_ref, r.source_classes, r.archive_state, ren.of_revision, ren.of_span"
+        "       k.wrapped_key, k.scope_key_ref, r.source_classes, r.archive_state"
         " FROM canonical.record r JOIN canonical.event e USING (revision_id)"
-        " LEFT JOIN canonical.rendering ren ON (ren.tenant_id, ren.revision_id) = (r.tenant_id, r.revision_id)"
         " LEFT JOIN canonical.key_inventory k ON k.key_kind = 'unit_data' AND k.state = 'live'"
         "  AND k.subject_ref = r.revision_id AND k.tenant_id = r.tenant_id"
-        " WHERE r.revision_id = %s AND r.tenant_id = %s AND r.kind IN ('event', 'rendering')",
-        (revision, tenant)).fetchone()
+        " WHERE r.revision_id = %s AND r.tenant_id = %s AND r.kind = 'event'", (revision, tenant)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
-    rendering_source = (row[10], row[11]) if row[10] is not None else None
-    classes = sorted(row[8])
-    spans = [(no, start, end, classes if rendering_source else [source_class], language)
-             for no, start, end, source_class, language in conn.execute(
-                 "SELECT span_no, byte_start, byte_end, source_class, language FROM canonical.span"
-                 " WHERE revision_id = %s AND tenant_id = %s ORDER BY span_no", (revision, tenant))]
+    spans = conn.execute("SELECT span_no, byte_start, byte_end, source_class, language FROM canonical.span"
+                         " WHERE revision_id = %s AND tenant_id = %s ORDER BY span_no",
+                         (revision, tenant)).fetchall()
     position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                             (tenant,)).fetchone()[0]
     processing = [(k, v, o) for pid, k, v, o in conn.execute(
@@ -126,7 +120,7 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
         " WHERE p.tenant_id = %s AND m.input_revisions @> jsonb_build_array(jsonb_build_object('revision_id', %s::text))"
         " ORDER BY p.commit_position", (tenant, revision)).fetchall() if authz.readable(conn, caller, pid)]
     key = None if row[4] is None else (row[4], row[5], bytes(row[6]), row[7])
-    return Target(row[0], row[1], row[2], row[3], key, classes, row[9], spans, position, processing, rendering_source)
+    return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing)
 
 
 def read_snapshot(conninfo: str) -> psycopg.Connection:
@@ -207,10 +201,6 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
                                            "match": "matched", "versions": None}]},
         "via": "original", "interpretation": None, "assessments": [],
     }
-    if t.rendering_source is not None:
-        item.update(source_refs=[t.rendering_source[0]], modality="interpretation", act_state="unconfirmed",
-                    via="rendering_insertion")
-        item["exact_facts"]["route_matches"][0]["representation"] = "rendering"
     und = [s[0] for s in chosen if s[4] == "und"]
     return {
         "operation": "expand", "query_id": None, "intent": None, "consequence_class": "recall",
@@ -297,17 +287,12 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         def parts(n: int, cut: bool) -> tuple[str, str, str | None]:
             part = body[:n]
             end = a + len(part.encode("utf-8"))
-            observed = sorted({cls for s in chosen if s[1] < max(end, a + 1) and s[2] > a for cls in s[3]}
-                              or {"unknown"})
+            observed = sorted({s[3] for s in chosen if s[1] < max(end, a + 1) and s[2] > a} or {"unknown"})
             cont = continuation(end) if cut else None
             head = (f"[record {revision} bytes {a}-{end} of {lo}-{hi}"
                     + (f" (spans {chosen[0][0]}-{chosen[-1][0]})" if chosen else "")
                     + f"; source classes {','.join(t.record_classes)}; span classes {','.join(observed)};"
-                    f" {t.channel} by {t.witness}; status {t.archive_state}; source integrity verified")
-            if t.rendering_source is not None:
-                source, source_span = t.rendering_source
-                head += f"; interpretation, unconfirmed; original record {source} span {source_span}"
-            head += "]"
+                    f" {t.channel} by {t.witness}; status {t.archive_state}; source integrity verified]")
             tail = (f"[execution: exact; {'cut: continue with next_calls' if cut else 'skipped: none'};"
                     f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
             rendering = f"{DATA_NOTICE}\n{head}\n{part}\n{tail}"

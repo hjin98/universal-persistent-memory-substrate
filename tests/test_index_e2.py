@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import psycopg
 
-from upms import analyzer, cli, crypto, e2, eq, index, index_reference, lexical, mcp, reads, rendering
+from upms import analyzer, authz, cli, crypto, e2, eq, index, index_reference, lexical, mcp, reads, rendering
 from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -390,12 +390,32 @@ class RenderingSourceClasses(Integration):
         self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s",
                                   (revision,)), [(["M", "R"],)])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind <> 'size_only'"), [(0,)])
-        expanded = self.expand(revision=revision)
-        item, = json.loads(expanded["result"])["items"]
-        self.assertEqual(item["span_classes"], list(span.source_classes))
-        self.assertEqual(item["revision_ref"], revision)
-        self.assertEqual(item["exact_facts"]["route_matches"][0]["representation"], "rendering")
-        self.assertIn("span classes M,R;", expanded["content"])
+
+class RenderingExpansion(Integration):
+    def test_T163_expand_refuses_readable_rendering_like_unreadable_revision(self):
+        source = self.put("He fixed it yesterday.")
+        revision = self.add_render(source)["result"]["revision_id"]
+        unreadable = self.put("Private text.")
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s",
+                 (unreadable,))
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        with reads.read_snapshot(self.core_dsn) as conn:
+            self.assertTrue(authz.readable(conn, caller, revision))
+            self.assertFalse(authz.readable(conn, caller, unreadable))
+
+        envelopes = []
+        for ref in (revision, unreadable):
+            response = self.ok(self.mcp, "expand", revision=ref, detail="full")
+            self.assertIsNone(response["result"])
+            self.assertIsNone(response["content"])
+            self.assertIsNone(response["right_id"])
+            envelope = self.envelope(response)
+            # Accounting gives each refusal its own release identity and envelope size.
+            envelope.pop("release_record_ref")
+            envelope.pop("sizes")
+            envelopes.append(envelope)
+        self.assertEqual(envelopes[0], envelopes[1])
+        self.assertEqual(envelopes[0]["error"], {"error": "not_found_or_unauthorized"})
 
 class RenderingCoordinates(Integration):
     def test_T163_nonzero_source_span_and_route_coordinates(self):
