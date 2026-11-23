@@ -1177,7 +1177,7 @@ MUTANTS += [('c9_paths_borrow_other_streams',
  ('c9_worker_lease_read_unbounded',
   'D4 §15: the worker installs a lease-bounded SQL timeout',
   'upms/worker.py',
-  [('            with lexical.statement_deadline(conn, index_lease.deadline, self.clock):', '            if True:')],
+  [('        with lexical.statement_deadline(conn, index_lease.deadline, self.clock):', '        if True:')],
   ['test_S1_watchdog_exits_a_worker_with_a_stalled_store_read']),
  ('c9_evaluation_key_read_unbounded',
   "D4 §15: canonical key reads use the active lease's SQL timeout",
@@ -1252,6 +1252,17 @@ MUTANTS += [('c9_paths_borrow_other_streams',
   'upms/README.md',
   [('\n| I-83 |', '\n\n| I-83 |')],
   ['test_increment_9_readings_are_one_table_after_I82'])]
+
+# Increment 9 round-three repairs.
+MUTANTS += [
+    ("c9_exception_keeps_worker_leases", "S-1: release failed key-bearing frames before cleanup", "upms/worker.py",
+     [("        if error is not None:\n            _release_failure_frames(error)\n", "")],
+     ["test_S1_failed_worker_releases_leases_before_blocked_cleanup"]),
+    ("c9_disjunction_requires_all_atoms", "T60: a representable disjunct can establish a match", "upms/lexical.py",
+     [("partial = isinstance(part, Or) and not strict", "partial = False")],
+     ["test_T60_disjunction_matches_a_representable_branch"]),
+]
+
 
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")

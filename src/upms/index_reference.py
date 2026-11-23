@@ -138,20 +138,25 @@ def _paths(text, tag):
     return paths
 
 
-def _predicate(tree, language, script, complemented=False):
+def _predicate(tree, language, script, complemented=False, *, strict=False):
     """Return an independent NNF evaluator on a span's rule and tokens."""
     if isinstance(tree, lexical.Not):
-        return _predicate(tree.operand, language, script, not complemented)
+        return _predicate(tree.operand, language, script, not complemented, strict=True)
     if isinstance(tree, (lexical.And, lexical.Or)):
-        children = [_predicate(p, language, script, complemented) for p in tree.operands]
+        permits_partial = isinstance(tree, lexical.Or) and not strict
+        children = [_predicate(p, language, script, complemented, strict=not permits_partial)
+                    for p in tree.operands]
         reduce = all if isinstance(tree, lexical.And) != complemented else any
 
         def combine(mode, tokens):
             values = [child(mode, tokens) for child in children]
-            if any(value is None for value in values):
+            known = [value for value in values if value is not None]
+            incomplete = len(known) != len(values)
+            if incomplete and not permits_partial:
                 return None
-            true = reduce(ok for ok, _ in values)
-            return true, set().union(*(hits for ok, hits in values if ok)) if true else set()
+            if reduce(ok for ok, _ in known):
+                return True, set().union(*(hits for ok, hits in known if ok))
+            return None if incomplete else (False, set())
 
         return combine
     if not isinstance(tree, (lexical.Term, lexical.Phrase)):

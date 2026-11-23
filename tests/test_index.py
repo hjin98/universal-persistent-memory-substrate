@@ -13,7 +13,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -202,6 +202,134 @@ with patch.object(lexical, "spans", side_effect=load_spans):
             finally:
                 if proc.poll() is None:
                     proc.kill()
+
+    def test_S1_failed_worker_releases_leases_before_blocked_cleanup(self):
+        child = """
+import sys
+import time
+import weakref
+from contextlib import nullcontext
+from unittest.mock import patch
+from upms import lexical, worker
+from upms.errors import UpmsError
+from upms.objectstore import ObjectUnavailable
+
+held = []
+
+class CheckedWorker(worker.Worker):
+    def _lease(self, unit=None):
+        lease = super()._lease(unit)
+        held.append(weakref.ref(lease))
+        return lease
+
+class Store:
+    def get(self, unit, digest):
+        assert len(held) == 2 and all(ref() is not None for ref in held)
+        raise ObjectUnavailable(unit, "missing")
+
+class Client:
+    def call(self, operation, **args):
+        if operation == "index_begin":
+            return dict(identity="segment", scope="scope", first=1, last=1, key_version=1, version="1")
+        if operation == "index_key":
+            life = 0.4 if "unit" in args else 3
+            return {"key": bytes(32).hex(), "deadline": time.monotonic() + life}
+        assert operation == "index_abort"
+        assert all(ref() is None for ref in held)
+
+class Connection:
+    def transaction(self, *, force_rollback):
+        assert force_rollback
+        return nullcontext()
+
+    def execute(self, sql, params=()):
+        if sql.startswith("SELECT pg_try_advisory_lock"):
+            return self
+        if "set_config('statement_timeout'" in sql:
+            return
+        if sql.startswith("SET statement_timeout"):
+            self.cleanup_timeout = sql
+            return
+        assert sql.startswith("DELETE FROM serving.e1_body")
+        assert self.cleanup_timeout == "SET statement_timeout = '5s'"
+        assert sys.exception().code == "payload_unavailable"
+        assert all(ref() is None for ref in held), "cleanup still holds a lease from the failure"
+        print("cleanup entered", flush=True)
+        assert sys.stdin.readline() == "release\\n"
+
+    def fetchone(self):
+        return (True,)
+
+span = lexical.Span("revision", 0, 1, "revision:digest:run", 0, 1, "en", "Latn")
+with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection())), \
+        patch.object(lexical, "spans", return_value=[span]):
+    try:
+        CheckedWorker("tenant", None, Store(), Client(), watchdog_grace=0.1).build("scope", "rebuild")
+    except UpmsError as exc:
+        assert exc.to_dict() == {"error": "payload_unavailable", "reason": "payload_integrity"}
+    else:
+        raise AssertionError("typed refusal lost")
+"""
+        with subprocess.Popen([sys.executable, "-B", "-c", child], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                entered = proc.stdout.readline()
+                self.assertEqual(entered, b"cleanup entered\n", proc.stderr.read().decode() if not entered else None)
+                # The simulated lock wait outlasts the unit lease plus its 0.1 s grace.
+                time.sleep(0.6)
+                self.assertIsNone(proc.poll())
+                _, errors = proc.communicate(b"release\n", timeout=2)
+                self.assertEqual(proc.returncode, 0, errors.decode())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_T60_disjunction_matches_a_representable_branch(self):
+        raw = "서울에서 만나요".encode()
+        span = lexical.Span("fixture", 0, 1, "", 0, len(raw), "ko", "Hang")
+        segment = index.Segment("segment", "scope", 1, 1, 1, analyzer.VERSION)
+        key = bytes(32)
+        builder = index.Builder(segment)
+        builder.add(span, lexical.analyze_span(span, raw), key)
+        postings, summary, stats = builder.seal("tenant", key)
+        segment = replace(segment, summary_ref=index.digest(summary), stats_ref=index.digest(stats))
+
+        class Connection:
+            def execute(self, sql, _params):
+                if sql.startswith("SELECT summary"):
+                    self.row = summary, stats
+                elif sql.startswith("SELECT postings"):
+                    self.row = (postings,)
+                else:
+                    raise AssertionError(sql)
+                return self
+
+            def fetchone(self):
+                return self.row
+
+        snap = index.Snapshot.__new__(index.Snapshot)
+        snap.conn, snap.tenant, snap.scope, snap.position = Connection(), "tenant", "scope", 1
+        snap.contained, snap.spans, snap.segments = False, (span,), [segment]
+        snap.ready = (1, index.key_check(key, "tenant", "scope", 1))
+        short, hit, miss = Term("서울"), Term("만나요"), Term("반가워")
+        cases = (
+            (Or((short, hit)), {span.ref: ((13, 22),)}, False),
+            (Or((short, miss)), {}, True),
+            (Or((miss, miss)), {}, False),
+            (And((Or((short, hit)), hit)), {}, True),
+            (Not(And((short, miss))), {}, True),
+        )
+        with patch.object(lexical, "statement_deadline", return_value=nullcontext()):
+            for predicate, expected, incomplete in cases:
+                with self.subTest(predicate=predicate):
+                    out = snap.evaluate(snap.compile(predicate, "und"), read=lambda *_: raw,
+                                        index_key=lambda *_: lexical.Lease(key, 60), clock=lambda: 0)
+                    self.assertEqual(out.matches, expected)
+                    self.assertEqual(out.unevaluated_spans,
+                                     {span.ref: "atom_not_representable"} if incomplete else {})
+                    self.assertEqual(out.absence, not expected and not incomplete)
+                    self.assertEqual(index_reference.match(predicate, "und", (span,), lambda _: raw), expected)
 
     def test_increment_9_readings_are_one_table_after_I82(self):
         text = Path(index.__file__).with_name("README.md").read_text()

@@ -211,11 +211,23 @@ def _keyed(node, terms):
     return lexical.Formula(node.conjunction, tuple(_keyed(p, terms) for p in node.operands))
 
 
-def _applicable_rules(node) -> frozenset[str]:
+def _applicable_rules(node, *, partial=False) -> frozenset[str]:
     if isinstance(node, lexical.Atom):
         return node.applicable_rules
+    if partial and node.partial_disjunction:
+        return frozenset().union(*(_applicable_rules(child, partial=True) for child in node.operands))
     first, *others = (_applicable_rules(child) for child in node.operands)
     return first.intersection(*others)
+
+
+def _span_exact(node, entries, rule) -> lexical.Ranges | None:
+    if isinstance(node, lexical.Formula) and node.partial_disjunction:
+        hits = [_span_exact(child, entries, rule) for child in node.operands]
+        matched = [hit for hit in hits if hit is not None]
+        return tuple(sorted({interval for hit in matched for interval in hit})) if matched else None
+    if rule in _applicable_rules(node):
+        return _exact(node, entries)
+    return None
 
 
 def pruned_matches(segments, spans, matches) -> bool:
@@ -281,6 +293,7 @@ class Snapshot:
             return self._unavailable(out, "unsupported_plan_version")
 
         applicable = _applicable_rules(plan.root)
+        evaluable = _applicable_rules(plan.root, partial=True)
         out.unevaluated_spans = {s.ref: "atom_not_representable" for s in self.spans
                                  if analyzer.rule(s.language, s.script) not in applicable}
         active_lease = None
@@ -305,7 +318,7 @@ class Snapshot:
         # decrypted postings are retained between evaluations.
         checked = {}
 
-        def confirm(span):
+        def confirm(span, rule):
             if span.ref not in checked:
                 lease = verify_key()
                 entries = defaultdict(lambda: defaultdict(list))
@@ -314,11 +327,12 @@ class Snapshot:
                 for t in lexical.analyze_span(span, payload):
                     entries[t.stream][t.position].append(
                         (t.text, t.advance, span.start + t.start, span.start + t.end))
-                answer = _exact(plan.root, entries)
+                answer = _span_exact(plan.root, entries, rule)
                 lease.use(clock)
                 checked[span.ref] = answer
             hit = checked[span.ref]
             if hit is not None:
+                out.unevaluated_spans.pop(span.ref, None)
                 out.matches[span.ref] = hit or ((span.start, span.end),)
                 if span.language.lower() != plan.language.lower():
                     out.cross_language.add(span.ref)
@@ -326,10 +340,11 @@ class Snapshot:
         def scan(rows, reason=None):
             failed = False
             for span in rows:
-                if span.ref in out.unevaluated_spans:
+                rule = analyzer.rule(span.language, span.script)
+                if rule not in evaluable:
                     continue
                 try:
-                    confirm(span)
+                    confirm(span, rule)
                 except (UpmsError, UnicodeError):
                     failed = True
             return Part("unevaluated" if failed else "evaluated", len(rows),

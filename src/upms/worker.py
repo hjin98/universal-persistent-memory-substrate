@@ -10,6 +10,7 @@ import hashlib
 import os
 import sys
 import time
+import traceback
 from itertools import groupby
 from threading import Condition, Thread
 
@@ -37,7 +38,9 @@ class _LeaseWatchdog:
         self._thread.start()
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, exc_type, error, tb):
+        if error is not None:
+            _release_failure_frames(error)
         with self._condition:
             self._closed = True
             self._condition.notify()
@@ -59,6 +62,22 @@ class _LeaseWatchdog:
                     os._exit(124)
                     return
                 self._condition.wait(remaining)
+
+
+def _release_failure_frames(error: BaseException) -> None:
+    """Release unwound key-bearing frames, including suppressed exception contexts."""
+    pending = [error]
+    seen = set()
+    while pending:
+        failure = pending.pop()
+        if id(failure) in seen:
+            continue
+        seen.add(id(failure))
+        traceback.clear_frames(failure.__traceback__)
+        failure.__traceback__ = None
+        pending.extend(cause for cause in (failure.__cause__, failure.__context__) if cause is not None)
+        if isinstance(failure, BaseExceptionGroup):
+            pending.extend(failure.exceptions)
 
 
 class Worker:
@@ -97,47 +116,54 @@ class Worker:
             except UpmsError:
                 # A typed refusal means publication did not commit.
                 if seg is not None:
+                    # This connection is closed on exit from build.
+                    c.execute("SET statement_timeout = '5s'")
                     c.execute("DELETE FROM serving.e1_body WHERE tenant_id = %s AND segment_id = %s",
                               (self.tenant, seg.identity))
                 self.client.call("index_abort")
                 raise
 
     def _stage(self, conn, segment):
-        builder = index.Builder(segment)
         with _LeaseWatchdog(self.clock, self.watchdog_grace) as watchdog:
-            index_lease = self._lease()
-            watchdog.hold(index_lease)
-            with lexical.statement_deadline(conn, index_lease.deadline, self.clock):
-                rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
-            for unit, group in groupby(rows, key=lambda span: span.revision):
-                spans = list(group)
-                unit_lease = self._lease(unit)
-                watchdog.hold(index_lease, unit_lease)
-                text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
-                for span in spans:
-                    tokens = lexical.analyze_span(span, text)
-                    unit_lease.use(self.clock)
-                    if self.clock() >= index_lease.deadline:
-                        del index_lease
-                        watchdog.hold(unit_lease)
-                        index_lease = self._lease()
-                        watchdog.hold(index_lease, unit_lease)
-                    builder.add(span, tokens, index_lease.use(self.clock))
-                    index_lease.use(self.clock)
-                    unit_lease.use(self.clock)
-                    del tokens
-                del text, unit_lease
-                watchdog.hold(index_lease)
-            if self.clock() >= index_lease.deadline:
-                del index_lease
-                watchdog.hold()
-                index_lease = self._lease()
-                watchdog.hold(index_lease)
-            parts = builder.seal(self.tenant, index_lease.use(self.clock))
-            index_lease.use(self.clock)
-            del index_lease
+            parts = self._seal(conn, segment, watchdog)
         conn.execute("INSERT INTO serving.e1_body (segment_id, tenant_id, scope_id, postings, summary, statistics)"
                      " VALUES (%s,%s,%s,%s,%s,%s)", (segment.identity, self.tenant, segment.scope, *parts))
+
+    def _seal(self, conn, segment, watchdog):
+        # Unwind this frame before the watchdog clears any failure tracebacks.
+        builder = index.Builder(segment)
+        index_lease = self._lease()
+        watchdog.hold(index_lease)
+        with lexical.statement_deadline(conn, index_lease.deadline, self.clock):
+            rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
+        for unit, group in groupby(rows, key=lambda span: span.revision):
+            spans = list(group)
+            unit_lease = self._lease(unit)
+            watchdog.hold(index_lease, unit_lease)
+            text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
+            for span in spans:
+                tokens = lexical.analyze_span(span, text)
+                unit_lease.use(self.clock)
+                if self.clock() >= index_lease.deadline:
+                    del index_lease
+                    watchdog.hold(unit_lease)
+                    index_lease = self._lease()
+                    watchdog.hold(index_lease, unit_lease)
+                builder.add(span, tokens, index_lease.use(self.clock))
+                index_lease.use(self.clock)
+                unit_lease.use(self.clock)
+                del tokens
+            del text, unit_lease
+            watchdog.hold(index_lease)
+        if self.clock() >= index_lease.deadline:
+            del index_lease
+            watchdog.hold()
+            index_lease = self._lease()
+            watchdog.hold(index_lease)
+        parts = builder.seal(self.tenant, index_lease.use(self.clock))
+        index_lease.use(self.clock)
+        del index_lease
+        return parts
 
 
 def main(argv: list[str] | None = None) -> int:

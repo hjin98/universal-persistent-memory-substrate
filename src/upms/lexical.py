@@ -64,6 +64,7 @@ class Atom:
 class Formula:
     conjunction: bool
     operands: tuple[Formula | Atom, ...]
+    partial_disjunction: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,14 +92,16 @@ def _paths(tokens, required):
 
 def compile_plan(predicate: Predicate, language: str, script: str | None = None) -> Plan:
     """Compile stream-specific alternatives and lower Boolean formulas to NNF."""
-    def compile_(part, negated=False):
+    def compile_(part, negated=False, strict=False):
         if isinstance(part, Not):
-            return compile_(part.operand, not negated)
+            return compile_(part.operand, not negated, strict=True)
         if isinstance(part, (And, Or)):
             if not part.operands:
                 raise UpmsError("plan_invalid", reason="empty_boolean")
+            partial = isinstance(part, Or) and not strict
             return Formula(isinstance(part, And) != negated,
-                           tuple(compile_(p, negated) for p in part.operands))
+                           tuple(compile_(p, negated, strict=not partial) for p in part.operands),
+                           partial_disjunction=partial)
         if not isinstance(part, (Term, Phrase)):
             raise UpmsError("plan_invalid", reason="lexical_predicate")
         required = set(analyzer.lexical_offsets(part.text))
