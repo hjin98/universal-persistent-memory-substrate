@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 from upms import capture, daemon, delivery, mcp, refsize, release, tokens
 from upms.errors import UpmsError
@@ -213,30 +214,43 @@ class Expand(SessionCase):
                 self.assertEqual(env["bounds"]["class_limit"], delivery.CLASS_LIMITS["recall"])
 
     def test_the_operation_json_is_a_memory_result_with_every_field(self):
-        """F-I8B-03, §10.5, §19, reading I-82: core §10.3's fields and D4's additions, no memory text."""
+        """F-I8B-03, D4 §10.5, reading I-82: every field of core §10.3 and of R4, written out here
+        from those texts rather than from the serializer; counts name unit and status; no memory text."""
         rev = self.direct(self.TEXT)
-        out = self.expand(revision=rev)
+        out = self.expand(revision=rev, max_content=20000)
         env, result = self.envelope(out), json.loads(out["result"])
-        for k in ("query_id", "intent", "effective_scope", "time_constraints", "snapshot_position",
-                  "index_watermarks", "projection_versions", "barrier_epoch", "vocabulary_version",
-                  "lineage_exclusions_applied", "release_record_ref", "items", "coverage",
-                  "authorized_conflict_or_pending_correction_refs", "continuation_token", "plan_ref", "groups"):
-            self.assertIn(k, result)
+        missing = [k for k in MEMORY_RESULT_TOP if k not in result]
+        self.assertEqual(missing, [])
+        self.assertEqual(sorted(result["groups"]), ["exact", "similarity_only"])
+        self.assertEqual(sorted(k for k in BUDGET_FIELDS if k not in result["budget"]), [])
+        item = result["items"][0]
+        self.assertEqual([k for k in ITEM_FIELDS if k not in item], [])
+        self.assertEqual([k for k in EXACT_FACTS if k not in item["exact_facts"]], [])
+        cov = result["coverage"]
+        for dim, members in COVERAGE_R4.items():
+            with self.subTest(dimension=dim):
+                self.assertIn(dim, cov)
+                self.assertEqual([m for m in members if m not in cov[dim]], [])
+        for dim in ("execution", "availability", "interpretation"):
+            for k, v in cov[dim].items():
+                if isinstance(v, dict) and "value" in v:
+                    self.assertEqual(set(v), {"value", "unit", "status"}, (dim, k))
+        self.assertEqual(result["consequence_class"], "recall")
         self.assertEqual(result["release_record_ref"], env["release_record_ref"])
         self.assertEqual(env["content_parts"], ["memory_result", "rendering"])
-        item = result["items"][0]
-        for k in ("revision_ref", "selected_span", "source_refs", "judgment_refs", "statement_refs", "flag_refs",
-                  "source_classes", "attribution", "modality", "act_state", "conditions", "synthesis",
-                  "standing_ref", "applicable_objection_refs", "review_obligation_refs", "freshness",
-                  "qualifications", "restriction_tags", "correction_or_deletion_status", "archive_state",
-                  "exact_facts", "via", "assessments"):
-            self.assertIn(k, item)
         self.assertEqual(item["revision_ref"], rev)
         self.assertEqual((item["assessments"], item["via"], item["modality"]), ([], "original", None))
         self.assertEqual(item["exact_facts"]["source_integrity"], "verified")
-        self.assertEqual(result["coverage"]["answer_support"], {"assessed": 0, "unassessed": 1})
-        self.assertEqual(result["coverage"]["execution"]["total"]["status"], "exact")
-        self.assertEqual(result["coverage"]["scope_note"], "results cover only records you may read")
+        self.assertEqual(cov["answer_support"], {"assessed": 0, "unassessed": 1})
+        self.assertEqual(cov["execution"]["total"]["status"], "exact")
+        self.assertEqual(cov["scope_note"], "results cover only records you may read")
+        self.assertEqual(cov["objection_coverage"]["statement"], "objections you cannot read may apply")
+        self.assertEqual(cov["impact_pending"], {"status": "not_evaluated"})
+        self.assertEqual(result["budget"]["requested_tokens"]["value"], 20000)
+        self.assertEqual(result["budget"]["selected_tokens"]["value"], SIZER.count(out["content"]))
+        self.assertEqual(result["budget"]["omissions"], [])
+        for p in cov["processing"]["by_version"]:
+            self.assertEqual(set(p), {"kind", "version", "outcome"})
         snap = tokens.verify(self.inst.server_key, result["snapshot_position"], kind="snapshot",
                              tenant=self.tenant, principal=self.ids["owner"])
         self.assertEqual(list(snap.scopes), result["effective_scope"])
@@ -258,13 +272,13 @@ class Expand(SessionCase):
         """§10.10: cut with a continuation, never silent truncation; CM-2: sent each time."""
         text = " ".join(f"word{i}" for i in range(1500))
         rev = self.direct(text)
-        got, args, rounds = [], {"revision": rev, "detail": "full", "max_content": 1200}, 0
+        got, args, rounds = [], {"revision": rev, "detail": "full", "max_content": 2000}, 0
         while True:
             out = self.expand(**args)
             env = self.envelope(out)
             body = out["content"].split("\n")[2]
             got.append(body)
-            self.assertLessEqual(self.c_ref(out), 1200)
+            self.assertLessEqual(self.c_ref(out), 2000)
             result = json.loads(out["result"])
             if env["status"] == "complete":
                 self.assertIsNone(result["continuation_token"])
@@ -276,7 +290,7 @@ class Expand(SessionCase):
                 self.assertEqual(env["next_calls"][0]["args"]["continuation"], cont)
             else:
                 self.assertEqual(env["next_calls_omitted"], 1)
-            args = {"continuation": cont, "max_content": 1200}
+            args = {"continuation": cont, "max_content": 2000}
             rounds += 1
             self.assertLess(rounds, 50)
         self.assertGreater(rounds, 1)
@@ -285,7 +299,7 @@ class Expand(SessionCase):
     def test_a_continuation_is_bound_to_its_session_and_expires(self):
         """TOKEN-1's continuation branches."""
         rev = self.direct(" ".join(f"w{i}" for i in range(1500)))
-        first = self.expand(revision=rev, detail="full", max_content=1000)
+        first = self.expand(revision=rev, detail="full", max_content=2000)
         self.assertEqual(self.envelope(first)["status"], "cut")
         cont = json.loads(first["result"])["continuation_token"]
         other = self.session()
@@ -298,7 +312,7 @@ class Expand(SessionCase):
             with self.subTest(**{k: str(v) for k, v in kw.items()}), self.assertRaises(UpmsError):
                 tokens.verify(self.inst.server_key, cont, kind="continuation", tenant=self.tenant,
                               principal=self.ids["owner"], **{"bind": self.mcp.session_id, **kw})
-        ok = self.envelope(self.ok(self.mcp, "expand", continuation=cont, max_content=1000))
+        ok = self.envelope(self.ok(self.mcp, "expand", continuation=cont, max_content=2000))
         self.assertIn(ok["status"], ("cut", "complete"))
         self.assertNotIn(rev, cont)
 
@@ -528,13 +542,36 @@ class Containment(SessionCase):
         self.assertEqual(released, 0)
 
 
+# The response contract as its texts state it, written out independently of reads.py:
+# core 6.29 §10.3 (MemoryResult) and annex 6.28 R4 (MemoryResult +=, coverage :=).
+MEMORY_RESULT_TOP = ["query_id", "intent", "effective_scope", "time_constraints", "snapshot_position",
+                     "index_watermarks", "projection_versions", "barrier_epoch", "vocabulary_version",
+                     "lineage_exclusions_applied", "release_record_ref", "items", "coverage",
+                     "authorized_conflict_or_pending_correction_refs", "budget", "continuation_token",
+                     "plan_ref", "consequence_class", "groups"]
+BUDGET_FIELDS = ["requested_tokens", "selected_tokens", "omissions"]
+ITEM_FIELDS = ["revision_ref", "selected_span", "source_refs", "judgment_refs", "statement_refs", "flag_refs",
+               "source_classes", "attribution", "modality", "act_state", "conditions", "synthesis",
+               "standing_ref", "applicable_objection_refs", "review_obligation_refs", "freshness",
+               "qualifications", "restriction_tags", "correction_or_deletion_status", "archive_state",
+               "exact_facts", "via", "interpretation", "assessments"]
+EXACT_FACTS = ["source_integrity", "eligible_at", "population_member", "route_matches"]
+COVERAGE_R4 = {"capture": ["capture_extent", "known_gaps"],
+               "execution": ["evaluated", "skipped", "reason", "total", "returned", "continuation"],
+               "processing": ["by_version", "unprocessed"],
+               "availability": ["unavailable_bytes", "deletion_markers", "private_source_endpoints"],
+               "interpretation": ["interpretation_only_matches", "ambiguous_sources"],
+               "answer_support": ["assessed", "unassessed"],
+               "archive_included": [], "impact_pending": [], "objection_coverage": [], "scope_note": []}
+
+
 class FakeClient:
     """``upms-mcp``'s client, calling a ``Connection`` in process."""
 
     def __init__(self, case: SessionCase, conn: daemon.Connection) -> None:
         self.case, self.conn, self.calls = case, conn, []
 
-    def call(self, op: str, **args) -> dict:
+    def call(self, op: str, /, **args) -> dict:
         self.calls.append(op)
         r = self.conn.handle({"id": 1, "op": op, "args": args})
         if "error" in r:
@@ -656,6 +693,65 @@ class McpServer(SessionCase):
         self.assertEqual(got["content"], [{"type": "text", "text": '{"error":"release_revoked"}'}])
         self.assertNotIn("never shown", out.getvalue().decode())
 
+    def lines(self, out) -> list[dict]:
+        return [json.loads(l) for l in out.getvalue().decode().splitlines() if l.strip()]
+
+    def test_a_send_control_failure_is_release_unavailable_before_the_write_and_silent_after(self):
+        """F-I8BR-01: a fenced begin_send writes release_unavailable and nothing else; a failed
+        end_send after the result is written adds no second response, and the right stays sending."""
+        s, out, client = self.server()
+        self.rpc(s, out, "initialize", {})
+        rev = self.direct("never shown either")
+        real = client.call
+        log = io.StringIO()
+
+        def fails_at(step):
+            def call(op, /, **args):
+                if op == step:
+                    raise UpmsError("fenced")
+                return real(op, **args)
+            return call
+        for step in ("begin_send", "end_send"):
+            with self.subTest(step=step):
+                client.call = fails_at(step)
+                out.seek(0)
+                out.truncate()
+                with mock.patch("sys.stderr", log):
+                    s.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                              "params": {"name": "upms_expand", "arguments": {"revision": rev}}})
+                answers = self.lines(out)
+                self.assertEqual(len(answers), 1)                      # one terminal response
+                self.assertEqual(answers[0]["id"], 9)
+                if step == "begin_send":
+                    self.assertEqual(answers[0]["result"]["content"],
+                                     [{"type": "text", "text": '{"error":"release_unavailable"}'}])
+                    self.assertNotIn("never shown", out.getvalue().decode())
+                    self.assertIn("begin_send_failed code=fenced", log.getvalue())
+                else:
+                    self.assertFalse(answers[0]["result"]["isError"])
+                    self.assertEqual(len(answers[0]["result"]["content"]), 3)
+                    rid = json.loads(answers[0]["result"]["content"][0]["text"])["release_record_ref"]
+                    state = self.sql("SELECT state FROM canonical.release_right WHERE release_id = %s", (rid,))
+                    self.assertEqual(state, [("sending",)])            # possibly sent, never undone
+                    self.assertIn("end_send_failed", log.getvalue())
+        client.call = real
+
+    def test_an_operation_failure_outside_the_stated_codes_is_release_unavailable(self):
+        """F-I8BR-01, reading I-78: only the stated codes reach the agent bare."""
+        s, out, client = self.server()
+        self.rpc(s, out, "initialize", {})
+        real = client.call
+
+        def call(op, /, **args):
+            if op == "expand":
+                raise UpmsError("fenced")
+            return real(op, **args)
+        client.call = call
+        with mock.patch("sys.stderr", io.StringIO()):
+            got = self.rpc(s, out, "tools/call", {"name": "upms_expand", "arguments": {"revision": new_id()}})
+        self.assertEqual(got["result"]["content"], [{"type": "text", "text": '{"error":"release_unavailable"}'}])
+        self.assertEqual(mcp._bare("forbidden", mcp.OPERATION_CODES, "t"), "forbidden")
+
     def test_a_stalled_write_exits_and_a_lost_connection_exits(self):
         """§13.2: a send owner's write is bounded (1 s); it exits on losing upmsd."""
         exits = []
@@ -693,7 +789,9 @@ class McpServer(SessionCase):
                  ("upms_save_note", ["not", "an", "object"], "plan_invalid"),
                  ("upms_expand", {}, "plan_invalid"),
                  ("upms_expand", {"revision": new_id(), "detail": "all"}, "plan_invalid"),
-                 ("upms_expand", "not an object", "plan_invalid")]
+                 ("upms_expand", "not an object", "plan_invalid"),
+                 ("upms_expand", {"op": "anything"}, "plan_invalid"),               # F-I8BR-02
+                 ("upms_save_note", {"self": 1, "text": "a", "declarations": [{"kind": "none"}]}, "plan_invalid")]
         before = self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind = 'size_only'")[0][0]
         for name, args, code in cases:
             with self.subTest(name=name, args=args):

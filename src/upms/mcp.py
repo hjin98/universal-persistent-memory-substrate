@@ -17,7 +17,8 @@ control envelope, then, if the result carries memory, the content's two texts, t
 JSON and the text rendering (§10.5, §19; reading I-82). ``upms-mcp`` adds no text of its own
 to them. For a content-bearing result it asks ``upmsd`` to ``begin_send`` the
 result's release right, writes the result within 1 s (or exits), then ``end_send``. A right
-fenced before ``begin_send`` gets ``release_revoked`` and nothing else is written; a result
+fenced before ``begin_send`` gets ``release_revoked`` and nothing else is written (any other
+failure there, ``release_unavailable``); a result
 ``upmsd`` could not record gets ``release_unavailable`` and nothing else (§13.1, §13.2).
 ``upms-mcp`` exits at once when it loses its connection to ``upmsd``, so a right left
 ``uncertain`` ends ``aborted`` when ``upmsd`` observes the exit.
@@ -36,6 +37,12 @@ answers without an entry are:
 - a refusal ``upmsd`` makes before any operation runs: ``forbidden{configuration_unapplied}``
   while the configuration file is not the newest revision, when ``upmsd`` serves no agent
   operation at all (reading I-70), and ``forbidden{session_required}``.
+
+``upms-mcp`` holds that set at its boundary (F-I8BR-01): an operation answered with any other
+code, and a ``begin_send`` answered with anything but ``release_revoked`` (``fenced`` after a
+committer takeover, say), are written as ``release_unavailable`` alone, the real code logged. A
+failed ``end_send`` after the result is written is logged and answered with nothing more: one
+request, one response. The right stays ``sending``, counted as possibly sent.
 """
 from __future__ import annotations
 
@@ -121,6 +128,28 @@ def tool_args(name: str, arguments: object) -> dict:
     if name == "upms_save_note" and "request_id" not in args:
         args["request_id"] = new_id()
     return args
+
+
+# The codes an operation's call may answer bare (reading I-78): the release failure, and
+# upmsd's refusals before any operation runs (forbidden: configuration_unapplied, session_required).
+OPERATION_CODES = ("release_unavailable", "release_revoked", "forbidden")
+
+
+def _log(line: str) -> None:
+    try:
+        sys.stderr.write(f"upms-mcp: {line}\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _bare(code: str, allowed: tuple[str, ...], step: str) -> str:
+    """The code written to the agent: ``code`` if I-78 states it for this step, else
+    ``release_unavailable``, with the real code logged."""
+    if code in allowed:
+        return code
+    _log(f"{step}_failed code={code} answered=release_unavailable")
+    return "release_unavailable"
 
 
 def _error_text(code: str) -> str:
@@ -218,8 +247,9 @@ class Server:
         try:
             out = self._call(TOOL_OPERATIONS[name], **args)
         except UpmsError as e:
-            # release_unavailable: the result could not be recorded, so nothing else is written.
-            self._result(rid, [_error_text(e.code)], True)
+            # Only I-78's stated codes reach the agent bare; any other failure to obtain an
+            # accounted result is the release failure, its code kept in the log (F-I8BR-01).
+            self._result(rid, [_error_text(_bare(e.code, OPERATION_CODES, "operation"))], True)
             return
         parts = [out["envelope"]] + [p for p in (out.get("result"), out.get("content")) if p is not None]
         is_error = json.loads(out["envelope"]).get("error") is not None
@@ -230,17 +260,27 @@ class Server:
         try:
             self._call("begin_send", right_id=right)
         except UpmsError as e:
-            self._result(rid, [_error_text(e.code)], True)        # release_revoked and nothing else
+            # release_revoked, or release_unavailable for any other failure (fenced, say), and
+            # nothing else is written (§13.1, §13.2; F-I8BR-01).
+            self._result(rid, [_error_text(_bare(e.code, ("release_revoked",), "begin_send"))], True)
             return
         self._result(rid, parts, is_error)
-        self._call("end_send", right_id=right)
+        try:
+            self._call("end_send", right_id=right)
+        except UpmsError as e:
+            # The result is written: a second answer to this request would be another terminal
+            # response. The right stays ``sending`` in the record, counted as possibly sent,
+            # and the failure goes to the log only (F-I8BR-01).
+            _log(f"end_send_failed right={right} code={e.code}")
 
     def _result(self, rid: object, texts: list[str], is_error: bool) -> None:
         self._write({"jsonrpc": "2.0", "id": rid,
                      "result": {"content": [{"type": "text", "text": t} for t in texts], "isError": is_error}})
 
     # -------------------------------------------------- upmsd and stdout
-    def _call(self, op: str, **args) -> dict:
+    def _call(self, op: str, /, **args) -> dict:
+        # ``op`` is positional-only, so a tool argument named ``op`` or ``self`` is carried to
+        # upmsd as data and refused there (F-I8BR-02).
         try:
             return self.client.call(op, **args)
         except UpmsError:

@@ -21,8 +21,9 @@ release right is taken, again after it (§13.2), and the release commit checks i
 **The content part** is two texts, both counted in ``C_ref`` (§10.10 sizes "JSON and text
 rendering"; reading I-82):
 
-1. the operation's JSON, a ``MemoryResult`` (core §10.3 with D4 §10.5's additions) with every
-   field present, ``null`` or empty where ``expand`` has nothing to report. It carries no memory
+1. the operation's JSON, a ``MemoryResult`` with every field of core §10.3 and of annex R4's
+   additions and coverage dimensions (D4 §10.5), ``null``, empty or ``not_evaluated`` where
+   ``expand`` has nothing to report or this increment evaluates nothing. It carries no memory
    text: identities, byte ranges, classes, attribution and coverage. Its ``items[]`` has one
    item whose ``source_classes`` are the record's canonical classes (F-I8B-02), with the classes
    observed on the returned spans beside them as ``span_classes``;
@@ -58,7 +59,12 @@ CAPTURE_GAP = "turns not saved through UPMS tools are not captured"
 SCOPE_NOTE = "results cover only records you may read"
 ARGUMENTS = {"revision", "span", "chunk", "neighbors", "detail", "max_content", "task_ref", "continuation"}
 # MemoryResult dimensions this increment does not evaluate for expand: stated, never guessed (I-82).
-NOT_EVALUATED = ["index", "embedding", "structure", "screening", "traversal", "objections", "projections"]
+NOT_EVALUATED = ["index", "embedding", "structure", "screening", "traversal", "impact", "objections",
+                 "projections"]
+# D1 F-7a's statement. Objection homes are not evaluated here, so it is always shown (I-82).
+OBJECTION_STATEMENT = "objections you cannot read may apply"
+CAPTURE_ROUTES = ["upms_tools", "direct_entry"]      # the MCP-only profile's capture routes
+TOKEN_UNIT = "reference_tokens"
 
 
 def served_layer(requested: str | None, served: tuple[str, ...] = SERVED, default: str = "excerpt") -> str:
@@ -83,8 +89,9 @@ class Target:
     key: tuple | None                  # (key_id, version, wrapped, scope_key_ref) of its live unit key
     record_classes: list[str]
     archive_state: str
-    spans: list[tuple]                 # (span_no, byte_start, byte_end, source_class)
+    spans: list[tuple]                 # (span_no, byte_start, byte_end, source_class, language)
     position: int                      # the tenant's last commit position the snapshot saw
+    processing: list[tuple]            # (kind, program_version, outcome) of readable processing over it
 
 
 def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object) -> Target:
@@ -102,13 +109,18 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
         " WHERE r.revision_id = %s AND r.tenant_id = %s", (revision, tenant)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
-    spans = conn.execute("SELECT span_no, byte_start, byte_end, source_class FROM canonical.span"
+    spans = conn.execute("SELECT span_no, byte_start, byte_end, source_class, language FROM canonical.span"
                          " WHERE revision_id = %s AND tenant_id = %s ORDER BY span_no",
                          (revision, tenant)).fetchall()
     position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                             (tenant,)).fetchone()[0]
+    processing = [(k, v, o) for pid, k, v, o in conn.execute(
+        "SELECT p.revision_id, p.processing_kind, p.program_version, p.outcome FROM canonical.processing p"
+        " JOIN canonical.input_manifest m ON m.manifest_id = p.input_manifest_ref"
+        " WHERE p.tenant_id = %s AND m.input_revisions @> jsonb_build_array(jsonb_build_object('revision_id', %s::text))"
+        " ORDER BY p.commit_position", (tenant, revision)).fetchall() if authz.readable(conn, caller, pid)]
     key = None if row[4] is None else (row[4], row[5], bytes(row[6]), row[7])
-    return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position)
+    return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing)
 
 
 def read_snapshot(conninfo: str) -> psycopg.Connection:
@@ -159,15 +171,22 @@ def check_args(args: dict) -> None:
         raise UpmsError("plan_invalid", reason="revision")
 
 
+def _n(value: int, unit: str, status: str = "exact") -> dict:
+    """A count with its unit and status (R4: "every count names its unit and its status")."""
+    return {"value": value, "unit": unit, "status": status}
+
+
 def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, detail: str, a: int, end: int,
                   lo: int, hi: int, chosen: list[tuple], span_classes: list[str], status: str,
-                  continuation: str | None) -> dict:
-    """``expand``'s ``MemoryResult`` (core §10.3, D4 §10.5): every field present, ``null`` or
-    empty where ``expand`` has nothing to report; no memory text (reading I-82)."""
+                  continuation: str | None, requested: int | None, selected: int) -> dict:
+    """``expand``'s ``MemoryResult``: core §10.3's fields and R4's, each present (D4 §10.5), with
+    ``null``, an empty list or ``{"status": "not_evaluated"}`` where ``expand`` has nothing to
+    report or this increment evaluates nothing; no memory text (reading I-82). ``selected`` is
+    the rendering's size ("tokens in MemoryResult refer to the selected rendering", §10.4)."""
+    ends = [chosen[0][0], chosen[-1][0]] if chosen else None
     item = {
         "revision_ref": revision,
-        "selected_span": {"bytes": [a, end], "of": [lo, hi],
-                          "spans": [chosen[0][0], chosen[-1][0]] if chosen else None},
+        "selected_span": {"bytes": [a, end], "of": [lo, hi], "spans": ends},
         "source_refs": [], "judgment_refs": [], "statement_refs": [], "flag_refs": [],
         "source_classes": t.record_classes, "span_classes": span_classes,
         "attribution": {"channel": t.channel, "witness": t.witness},
@@ -175,32 +194,46 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
         "conditions": None, "synthesis": None, "standing_ref": None,
         "applicable_objection_refs": [], "review_obligation_refs": [], "freshness": None,
         "qualifications": [], "restriction_tags": [], "correction_or_deletion_status": None,
-        "archive_state": t.archive_state, "via": "original",
+        "archive_state": t.archive_state,
         "exact_facts": {"source_integrity": "verified", "eligible_at": snapshot, "population_member": True,
-                        "route_matches": []},
-        "interpretation_facts": [], "assessments": [],
+                        "route_matches": [{"route": "identifier", "representation": "original",
+                                           "match": "matched", "versions": None}]},
+        "via": "original", "interpretation": None, "assessments": [],
     }
+    und = [s[0] for s in chosen if s[4] == "und"]
     return {
-        "operation": "expand", "query_id": None, "intent": None, "plan_ref": None,
-        "effective_scope": [t.scope], "time_constraints": None,
+        "operation": "expand", "query_id": None, "intent": None, "consequence_class": "recall",
+        "plan_ref": None, "effective_scope": [t.scope], "time_constraints": None,
         "snapshot_position": snapshot, "index_watermarks": None, "projection_versions": None,
         "barrier_epoch": None, "vocabulary_version": None, "lineage_exclusions_applied": [],
         "release_record_ref": release_id, "detail": detail,
+        # Each item appears once, in ``items``; a group names its items by ``revision_ref``.
         "groups": {"exact": [revision], "similarity_only": []},
         "items": [item],
         "coverage": {
-            "execution": {"total": {"status": "exact", "returned": 1, "total": 1},
-                          "text": {"status": status, "returned_bytes": end - a, "total_bytes": hi - lo}},
-            "capture": {"known_gaps": [CAPTURE_GAP]},
-            "availability": {"unavailable": 0},
-            "processing": {"unprocessed": {"revision": revision,
-                                           "spans": [chosen[0][0], chosen[-1][0]] if chosen else None},
+            "capture": {"capture_extent": {"routes": CAPTURE_ROUTES}, "known_gaps": [CAPTURE_GAP]},
+            "execution": {"evaluated": _n(1, "record"), "skipped": _n(0, "record"), "reason": None,
+                          "total": _n(1, "record"), "returned": _n(1, "record"),
+                          "continuation": continuation is not None,      # the token: continuation_token
+                          "text": {"status": status, "returned": _n(end - a, "byte"), "total": _n(hi - lo, "byte")},
+                          "timeout": False},
+            "processing": {"by_version": [{"kind": k, "version": v, "outcome": o} for k, v, o in t.processing],
+                           "unprocessed": {"revision": revision, "spans": ends, "for": ["index", "embedding"],
+                                           "language_und_spans": und},
                            "not_evaluated": NOT_EVALUATED},
+            "availability": {"unavailable_bytes": _n(0, "byte"), "deletion_markers": _n(0, "record"),
+                             "private_source_endpoints": _n(0, "record")},
+            "interpretation": {"interpretation_only_matches": _n(0, "item"), "ambiguous_sources": _n(0, "item")},
             "answer_support": {"assessed": 0, "unassessed": 1},
-            "archive_included": t.archive_state != "active", "timeout": False,
+            "archive_included": t.archive_state != "active",
+            "impact_pending": {"status": "not_evaluated"},
+            "objection_coverage": {"statement": OBJECTION_STATEMENT, "basis": "objection homes not evaluated"},
             "scope_note": SCOPE_NOTE,
         },
         "authorized_conflict_or_pending_correction_refs": [],
+        "budget": {"requested_tokens": None if requested is None else _n(requested, TOKEN_UNIT),
+                   "selected_tokens": _n(selected, TOKEN_UNIT),
+                   "omissions": [{"bytes": [end, hi], "reason": "bound"}] if end < hi else []},
         "continuation_token": continuation,
     }
 
@@ -254,17 +287,19 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             end = a + len(part.encode("utf-8"))
             observed = sorted({s[3] for s in chosen if s[1] < max(end, a + 1) and s[2] > a} or {"unknown"})
             cont = continuation(end) if cut else None
-            result = render(memory_result(t=t, revision=revision, snapshot=snapshot, release_id=release_id,
-                                          detail=detail, a=a, end=end, lo=lo, hi=hi, chosen=chosen,
-                                          span_classes=observed, status="cut" if cut else "complete",
-                                          continuation=cont))
             head = (f"[record {revision} bytes {a}-{end} of {lo}-{hi}"
                     + (f" (spans {chosen[0][0]}-{chosen[-1][0]})" if chosen else "")
                     + f"; source classes {','.join(t.record_classes)}; span classes {','.join(observed)};"
                     f" {t.channel} by {t.witness}; status {t.archive_state}; source integrity verified]")
             tail = (f"[execution: exact; {'cut: continue with next_calls' if cut else 'skipped: none'};"
                     f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
-            return result, f"{DATA_NOTICE}\n{head}\n{part}\n{tail}", cont
+            rendering = f"{DATA_NOTICE}\n{head}\n{part}\n{tail}"
+            result = render(memory_result(t=t, revision=revision, snapshot=snapshot, release_id=release_id,
+                                          detail=detail, a=a, end=end, lo=lo, hi=hi, chosen=chosen,
+                                          span_classes=observed, status="cut" if cut else "complete",
+                                          continuation=cont, requested=max_content,
+                                          selected=delivery.sizer.count(rendering)))
+            return result, rendering, cont
 
         def size(p: tuple[str, str, str | None]) -> int:
             return delivery.sizer.count(p[0]) + delivery.sizer.count(p[1])

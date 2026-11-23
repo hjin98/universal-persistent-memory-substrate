@@ -50,7 +50,8 @@ class Client:
         self.hello = answer["result"]
         return self
 
-    def call(self, op: str, **args) -> dict:
+    def call(self, op: str, /, **args) -> dict:
+        """``op`` is positional-only: an argument of that name, or ``self``, is data (F-I8BR-02)."""
         rid, self._next = self._next, self._next + 1
         write_frame(self._w, {"id": rid, "op": op, "args": args})
         answer = read_frame(self._r)

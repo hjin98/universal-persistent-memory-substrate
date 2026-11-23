@@ -1,0 +1,99 @@
+{
+  "started": "2026-11-23T09:14:44Z",
+  "model": "gpt-6.2-sol",
+  "codex": "codex-cli 0.166.0",
+  "sizer": "stand-in/regex-v1",
+  "i1": {
+    "runs": {
+      "a": {
+        "returncode": 0,
+        "thread": "01a207af-bc36-7963-a65e-eacf98849799",
+        "tools": [
+          "upms_save_note",
+          "upms_expand"
+        ],
+        "final": "jpp7wwju2i56jmhzkpb54wnzka"
+      },
+      "a_resumed": {
+        "returncode": 0,
+        "thread": "01a207af-bc36-7963-a65e-eacf98849799",
+        "tools": [
+          "upms_save_note"
+        ],
+        "final": "xoy44aogvbppivuyt3aeknx6a4"
+      },
+      "b": {
+        "returncode": 0,
+        "thread": "01a207b0-13fc-75b3-8c2e-a94fa8bcac27",
+        "tools": [
+          "upms_save_note"
+        ],
+        "final": "zmgymohzu2ukyqbr3aiwf6evli"
+      }
+    },
+    "sessions": [
+      {
+        "session": "24rtojhejlzjqr4m4cebfvtdwa",
+        "integration": [
+          "codex-mcp-client",
+          "0.166.0"
+        ],
+        "group": "all-sessions-of:uwzrd4x26kosh5w7tfiyvko2pu"
+      },
+      {
+        "session": "23t6h3jj567na4r7ejqfpqd7am",
+        "integration": [
+          "codex-mcp-client",
+          "0.166.0"
+        ],
+        "group": "all-sessions-of:uwzrd4x26kosh5w7tfiyvko2pu"
+      },
+      {
+        "session": "huaxxoe2lzb32ghtilnf32prrq",
+        "integration": [
+          "codex-mcp-client",
+          "0.166.0"
+        ],
+        "group": "all-sessions-of:uwzrd4x26kosh5w7tfiyvko2pu"
+      }
+    ],
+    "notes": [
+      {
+        "revision": "jpp7wwju2i56jmhzkpb54wnzka",
+        "session": "24rtojhejlzjqr4m4cebfvtdwa",
+        "edge": "releases:all-sessions-of:uwzrd4x26kosh5w7tfiyvko2pu@5"
+      },
+      {
+        "revision": "xoy44aogvbppivuyt3aeknx6a4",
+        "session": "23t6h3jj567na4r7ejqfpqd7am",
+        "edge": "releases:all-sessions-of:uwzrd4x26kosh5w7tfiyvko2pu@13"
+      },
+      {
+        "revision": "zmgymohzu2ukyqbr3aiwf6evli",
+        "session": "huaxxoe2lzb32ghtilnf32prrq",
+        "edge": "releases:all-sessions-of:uwzrd4x26kosh5w7tfiyvko2pu@17"
+      }
+    ],
+    "releases": {
+      "size_only": 3,
+      "content": 1
+    },
+    "pass": true
+  },
+  "i2a": {
+    "returncode": 0,
+    "expand_calls": 1,
+    "tool_results": [
+      [
+        "{\"error\":\"release_unavailable\"}"
+      ]
+    ],
+    "final": "{\"error\":\"release_unavailable\"}",
+    "note_text_in_codex_events": false,
+    "content_releases_before": 1,
+    "content_releases_after": 1,
+    "failpoint_fired": true,
+    "pass": true
+  },
+  "finished": "2026-11-23T09:15:26Z"
+}
