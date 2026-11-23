@@ -1,0 +1,325 @@
+"""Exact lookup over recorded structural values (D2 §4, D4 §§9.1–9.6)."""
+from __future__ import annotations
+
+import hmac
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from cryptography.exceptions import InvalidTag
+
+from . import authz, canonical, eq, index, lexical, rendering
+from .errors import UpmsError
+
+READING = "E2 covers only values recorded by the named version; absence says nothing about missed identifiers."
+
+
+def term_hash(key, kind, value, version=eq.VERSION):
+    return hmac.digest(key, b"upms/E2/identifier\0" + canonical.dumps([version, kind, value]), "sha256").hex()
+
+
+def _declaration(tenant, revision, number, kind, referent, sealed, key):
+    if kind == "referent":
+        return "referent", referent
+    if kind == "index_term":
+        return "declared", rendering.open_field(key, tenant, revision, f"declaration:{number}", sealed)["term"]
+    return None, None
+
+
+def fields(conn, tenant, revision):
+    tags, = conn.execute("SELECT restriction_tags FROM canonical.record WHERE tenant_id = %s AND revision_id = %s",
+                         (tenant, revision)).fetchone()
+    declarations = list(conn.execute(
+        "SELECT declaration_no, declaration_kind, referent_ref, sealed FROM canonical.declaration"
+        " WHERE tenant_id = %s AND revision_id = %s ORDER BY declaration_no", (tenant, revision)))
+    return tags, declarations
+
+
+def sources(tenant, spans, raw, key, metadata):
+    """Yield a value and its typed canonical locator. Called under the job's leases."""
+    first = spans[0]
+    revision = first.revision
+    tags, declarations = metadata["tags"], metadata["declarations"]
+    inserted = None
+    if first.original_revision is not None:
+        sealed = bytes.fromhex(metadata["rendering"])
+        edit = rendering.open_field(key, tenant, revision, "rendering", sealed)
+        inserted = tuple(rendering.insertion_ranges(edit["edits"]))
+    for span in spans:
+        for tag in tags:
+            yield "tag", tag, span.ref, ()
+        for hit in eq.extract(raw[span.start:span.end], span.ref, span.start):
+            if inserted is None or rendering.intersects(hit.byte_range, inserted):
+                yield hit.kind, hit.value, hit.span, hit.byte_range
+    # Declarations are revision fields with no byte offsets. Cite the first span.
+    for no, kind, referent, sealed in declarations:
+        domain, value = _declaration(tenant, revision, no, kind, referent, bytes.fromhex(sealed), key)
+        if isinstance(value, str) and value:
+            yield domain, value, first.ref, (no,)
+
+
+class Builder:
+    def __init__(self, segment):
+        self.segment = segment
+        self.postings = defaultdict(list)
+        self.span_count = 0
+
+    def add(self, kind, value, span, locator, key):
+        digest = term_hash(key, kind, value, self.segment.version)
+        self.postings[digest].append([*span, *locator])
+
+    def seal(self, tenant, key):
+        values = (self.postings, sorted(self.postings),
+                  {"spans": self.span_count, "identifiers": sum(map(len, self.postings.values()))})
+        return tuple(index.encode(tenant, self.segment, part, key, value)
+                     for part, value in zip((index.POSTINGS, index.SUMMARY, index.STATISTICS), values, strict=True))
+
+
+@dataclass
+class Lookup:
+    routes: dict[tuple[str, int], list[dict]] = field(default_factory=dict)
+    evaluated: set[tuple[str, int]] = field(default_factory=set)
+    parts: dict[str, index.Part] = field(default_factory=dict)
+    unavailable: str | None = None
+
+
+def _canonical_match(snapshot, span, atom, locator, jobs):
+    conn, tenant = snapshot.conn, snapshot.tenant
+    lease = jobs.unit_key(conn, span.revision)
+    with lexical.statement_deadline(conn, lease.deadline, jobs.clock):
+        payload = lexical.payload(jobs.store, tenant, span.payload_ref, lease, jobs.clock)
+        lo, hi = span.start, span.end
+        if atom.kind == "tag":
+            row = conn.execute("SELECT restriction_tags FROM canonical.record WHERE tenant_id = %s AND revision_id = %s",
+                               (tenant, span.revision)).fetchone()
+            value = atom.value if not locator and atom.value in row[0] else None
+            matched = None
+        elif atom.kind in ("declared", "referent"):
+            if len(locator) != 1:
+                raise ValueError("declaration locator")
+            row = conn.execute(
+                "SELECT declaration_kind, referent_ref, sealed FROM canonical.declaration"
+                " WHERE tenant_id = %s AND revision_id = %s AND declaration_no = %s",
+                (tenant, span.revision, locator[0])).fetchone()
+            if row is None:
+                raise ValueError("missing declaration")
+            kind, value = _declaration(tenant, span.revision, locator[0], *row, lease.use(jobs.clock))
+            if kind != atom.kind:
+                value = None
+            if kind == "referent" and snapshot.caller is not None and not authz.readable(conn, snapshot.caller, value):
+                value = None
+            matched = None
+        else:
+            if len(locator) != 2 or not lo <= locator[0] < locator[1] <= hi:
+                raise ValueError("extraction locator")
+            matched = tuple(locator)
+            value = payload[matched[0]:matched[1]].decode()
+        if value != atom.value:
+            return None
+        text = payload[lo:hi].decode()
+        lease.use(jobs.clock)
+    extra = {}
+    if span.original_revision is not None:
+        inserted, original, source = jobs.render_input(conn, span)
+        extra = {"rendered_text": text, "insertion_ranges": inserted,
+                 "modality": "interpretation", "act_state": "unconfirmed"}
+        text, lo, hi = original, source.start, source.end
+    return {"via": "declaration" if atom.kind in ("declared", "referent", "tag") else "extraction",
+            "representation": span.representation, "revision": span.revision, "span": span.citation,
+            "byte_range": (lo, hi), "match_range": matched, "text": text, "value": value,
+            "kind": atom.kind, "extractor_version": eq.VERSION, "assessments": [], **extra}
+
+
+def lookup(snapshot, atom, jobs, *, catalog=None):
+    """Use only published records. Unprocessed inputs remain unknown, including under NOT."""
+    tenant, scope, conn = snapshot.tenant, snapshot.scope, snapshot.conn
+    segments, ready = catalog if catalog is not None else _catalog(snapshot)
+    result = Lookup()
+    if ready is None or not segments:
+        result.unavailable = "e2_unbuilt"
+        return result
+    try:
+        current = _checked_key(jobs, conn, tenant, scope, ready)
+    except UpmsError:
+        result.unavailable = "index_key"
+        return result
+    lowest = min(s.last for s in segments)
+    delta = {s.ref for s in snapshot.spans if s.position > lowest}
+    for segment in segments:
+        spans = {s.ref: s for s in snapshot.spans if segment.first <= s.position <= segment.last}
+        status, reason = "evaluated", None
+        try:
+            if segment.version != eq.VERSION:
+                raise UpmsError("payload_unavailable", reason="extractor_version")
+            if jobs.clock() >= current.deadline:
+                current = _checked_key(jobs, conn, tenant, scope, ready)
+            lease = current if segment.key_version == ready[0] else jobs.index_key(conn, scope, segment.key_version)
+            bindings = (tenant, scope, segment.identity)
+            with lexical.statement_deadline(conn, min(lease.deadline, current.deadline), jobs.clock):
+                row = conn.execute(
+                    "SELECT b.postings, b.summary, b.statistics, r.restriction_tags FROM serving.e2_body b"
+                    " JOIN canonical.record r ON (r.tenant_id, r.revision_id) = (b.tenant_id, b.segment_id)"
+                    " WHERE b.tenant_id = %s AND b.scope_id = %s AND b.segment_id = %s", bindings).fetchone()
+            if row is None:
+                raise UpmsError("payload_unavailable", reason="body_missing")
+            postings, summary, stats, tags = row
+            if snapshot.caller is not None and not authz.tags_allow(snapshot.caller, tags):
+                raise UpmsError("payload_unavailable", reason="output_ineligible")
+            key = lease.use(jobs.clock)
+            if summary is None or stats is None or (index.digest(summary), index.digest(stats)) != (
+                    segment.summary_ref, segment.stats_ref):
+                raise ValueError("E2 metadata integrity")
+            index.decode(tenant, segment, index.SUMMARY, key, summary)
+            index.decode(tenant, segment, index.STATISTICS, key, stats)
+            locators = index.decode(tenant, segment, index.POSTINGS, key, postings)
+            selected = locators.get(term_hash(key, atom.kind, atom.value), ())
+            del key, locators
+            lease.use(jobs.clock)
+            eligible = set(spans)
+            pending = {}
+            for revision, number, *locator in selected:
+                ref = (revision, number)
+                if ref not in eligible:
+                    continue
+                try:
+                    hit = _canonical_match(snapshot, spans[ref], atom, locator, jobs)
+                except (UpmsError, ValueError, InvalidTag, KeyError, TypeError):
+                    eligible.discard(ref)
+                    pending.pop(ref, None)
+                    status, reason = "unevaluated", "canonical_or_key_unavailable"
+                else:
+                    if hit:
+                        pending.setdefault(ref, []).append(hit)
+            lease.use(jobs.clock)
+            current.use(jobs.clock)
+            result.evaluated.update(eligible)
+            result.routes.update(pending)
+        except UpmsError as exc:
+            status, reason = "unevaluated", exc.fields.get("reason", "index_key")
+        except InvalidTag:
+            status, reason = "unevaluated", "segment_key_or_integrity"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            status, reason = "unevaluated", "segment_integrity"
+        result.parts[segment.identity] = index.Part(status, len(spans), reason)
+    pending = delta - result.evaluated
+    result.parts["delta"] = index.Part("unevaluated" if pending else "evaluated", len(delta),
+                                       "rule_extraction_pending_or_unavailable" if pending else None)
+    return result
+
+
+def _checked_key(jobs, conn, tenant, scope, ready):
+    version, check = ready
+    lease = jobs.index_key(conn, scope, version)
+    if not hmac.compare_digest(index.key_check(lease.use(jobs.clock), tenant, scope, version, "E2"), check):
+        raise UpmsError("payload_unavailable", reason="index_key")
+    return lease
+
+
+def _catalog(snapshot):
+    ready = snapshot.conn.execute("SELECT key_version, key_check FROM serving.e2_ready"
+                                  " WHERE tenant_id = %s AND scope_id = %s",
+                                  (snapshot.tenant, snapshot.scope)).fetchone()
+    return index.published(snapshot.conn, snapshot.tenant, snapshot.scope, "E2"), ready
+
+
+@dataclass(frozen=True)
+class Formula:
+    op: str
+    children: tuple
+
+
+@dataclass(frozen=True)
+class ExactPlan:
+    root: Formula | eq.Structural | lexical.Plan
+
+
+@dataclass
+class ExactExecution:
+    position: int
+    matches: dict[tuple[str, int], list[dict]]
+    unevaluated_spans: set[tuple[str, int]]
+    e1: list[index.Execution]
+    e2: dict[eq.Structural, Lookup]
+    reading: str = READING
+    assessments: list = field(default_factory=list)
+
+    @property
+    def absence(self):
+        return (not self.matches and not self.unevaluated_spans
+                and all(route.unavailable is None and all(p.status == "evaluated" for p in route.parts.values())
+                        for route in self.e2.values())
+                and all(route.unavailable is None and not route.pruning_disabled
+                        and (route.rendering is None or route.rendering.unavailable is None) for route in self.e1))
+
+    @property
+    def answer_support(self):
+        return {"assessed": 0, "unassessed": len(self.matches)}
+
+
+def contains_structural(node):
+    if isinstance(node, eq.Structural):
+        return True
+    if isinstance(node, lexical.Not):
+        return contains_structural(node.operand)
+    if isinstance(node, (lexical.And, lexical.Or)):
+        return any(contains_structural(p) for p in node.operands)
+    return False
+
+
+def compile_plan(predicate, language, script):
+    def compile_(node):
+        if not contains_structural(node):
+            return lexical.compile_plan(node, language, script)
+        if isinstance(node, eq.Structural):
+            if not isinstance(node.kind, str) or node.kind not in eq.KINDS or not isinstance(node.value, str) \
+                    or not node.value or len(node.value) > (1 << 20):
+                raise UpmsError("plan_invalid", reason="structural_atom")
+            return node
+        if isinstance(node, lexical.Not):
+            return Formula("not", (compile_(node.operand),))
+        return Formula("and" if isinstance(node, lexical.And) else "or",
+                       tuple(compile_(child) for child in node.operands))
+    return ExactPlan(compile_(predicate))
+
+
+def evaluate(snapshot, plan, jobs):
+    """Combine only predicates on the same span, retaining the successful route facts."""
+    catalog = _catalog(snapshot)
+    queries = {}
+    lexicals = []
+    population = {span.ref: span for span in snapshot.spans}
+
+    def collect(node):
+        if isinstance(node, eq.Structural):
+            if node not in queries:
+                queries[node] = lookup(snapshot, node, jobs, catalog=catalog)
+            route = queries[node]
+            return ({ref: route.routes.get(ref) for ref in route.evaluated}, route.routes)
+        if isinstance(node, lexical.Plan):
+            route = jobs.evaluate(snapshot, node)
+            lexicals.append(route)
+            return ({ref: ref in route.satisfied for ref in route.evaluated}, route.route_matches)
+        children = [collect(child) for child in node.children]
+        values, facts = {}, {}
+        for ref in population:
+            states = [bool(v[ref]) if ref in v else None for v, _ in children]
+            if node.op == "not":
+                if states[0] is not None:
+                    values[ref] = not states[0]
+                continue
+            if node.op == "and":
+                state = False if False in states else None if None in states else True
+            else:
+                state = True if True in states else None if None in states else False
+            if state is not None:
+                values[ref] = state
+            if state:
+                matches = [fact for (_, child), yes in zip(children, states, strict=True) if yes
+                           for fact in child.get(ref, [])]
+                if matches:
+                    facts[ref] = matches
+        return values, facts
+
+    states, facts = collect(plan.root)
+    return ExactExecution(snapshot.position, {ref: facts.get(ref, []) for ref, yes in states.items()
+                          if yes and (ref in facts or population[ref].original_revision is None)},
+                          set(population) - states.keys(), lexicals, queries)

@@ -13,6 +13,7 @@ import regex
 
 VERSION = "1"
 ORIGINAL = "original"
+RENDERING = "rendering"
 
 _GRAPHEME = regex.compile(r"\X")
 _WORD_BOUNDARY = regex.compile(r"\b", regex.WORD)

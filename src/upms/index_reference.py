@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unicodedata as uc
+from datetime import date
 from functools import lru_cache
 from importlib.resources import files
 
@@ -177,14 +178,166 @@ def _predicate(tree, language, script, complemented=False, *, strict=False):
     return atom
 
 
-def match(predicate, language, spans, read, *, script=None):
+def match(predicate, language, spans, read, *, script=None, edits=lambda span: ()):
     """Compile the raw predicate independently and scan the pinned canonical population."""
     query = _predicate(predicate, language, script)
+    by_ref = {s.ref: s for s in spans}
     matches = {}
     for span in spans:
         tokens = tuple(_canonical_tokens(span, read(span)))
         answer = query(_mode(span.language, span.script), tokens)
         if answer is not None and answer[0]:
-            matches[span.ref] = (tuple(sorted((a + span.start, b + span.start) for a, b in answer[1]))
-                                 or ((span.start, span.end),))
+            ranges = tuple(sorted((a + span.start, b + span.start) for a, b in answer[1]))
+            if span.original_revision is not None:
+                ranges = _added_hits(ranges, _insertion_mask(edits(span)), query, by_ref.get(span.citation), read)
+                if not ranges:
+                    continue
+            matches[span.ref] = ranges or ((span.start, span.end),)
+    return matches
+
+
+def _insertion_mask(edits):
+    """Rebuild a per-byte origin mask from the edit script."""
+    mask = bytearray()
+    cursor = 0
+    for edit in edits:
+        at = edit["insert_at"]
+        mask.extend(bytes(at - cursor))
+        mask.extend(bytes([1]) * len(edit["text"].encode()))
+        cursor = at
+    return mask
+
+
+def _added_hits(ranges, mask, query, original, read):
+    copied = set()
+    if original is not None:
+        result = query(_mode(original.language, original.script), tuple(_canonical_tokens(original, read(original))))
+        if result is not None and result[0]:
+            copied = result[1]
+    return tuple((a, b) for a, b in ranges
+                 if any(mask[a:b]) and (a - sum(mask[:a]), b - sum(mask[:b])) not in copied)
+
+
+def _dates(value):
+    """Validate the calendar, week, or ordinal date in the oracle's candidate."""
+    compact = value.replace("-", "")
+    try:
+        if "W" in compact:
+            date.fromisocalendar(int(compact[:4]), int(compact[5:7]), int(compact[7:] or "1"))
+        elif len(compact) == 7:
+            year = int(compact[:4])
+            limit = (date(year, 12, 31) - date(year, 1, 1)).days + 1
+            return 1 <= int(compact[4:]) <= limit
+        else:
+            date(int(compact[:4]), int(compact[4:6]), int(compact[6:]))
+    except ValueError:
+        return False
+    return True
+
+
+def _identifiers(raw):
+    """Scan canonical input with independent recognition and byte accounting."""
+    text = raw.decode()
+    occupied = []
+
+    def position(start, value):
+        return len(text[:start].encode()), len(text[:start].encode()) + len(value.encode())
+
+    for candidate in regex.finditer(r"""(?i)(?<!\w)[a-z][a-z\d+.-]*://[^\s<>"`]+""", text):
+        value = candidate[0].rstrip(".,;:!?'\"")
+        while value and value[-1] in ")]}" and value.count(value[-1]) > value.count(dict(zip(")]}", "([{"))[value[-1]]):
+            value = value[:-1].rstrip(".,;:!?'\"")
+        if value.partition("://")[2].strip("/"):
+            occupied.append((candidate.start(), candidate.start() + len(value)))
+            yield "url", value, position(candidate.start(), value)
+
+    factors = []
+    for unit in ("m s g A K mol cd rad sr Hz N Pa J W C V F Ω S Wb T H °C lm lx Bq Gy Sv kat L l".split()):
+        factors.append(regex.escape(unit))
+    units = "|".join(sorted(factors, key=len, reverse=True))
+    prefixes = "Q R Y Z E P T G M k h da d c m µ μ u n p f a z y r q".split()
+    factor = r"(?:%s)?(?:%s)(?:\^-?\d+|[²³⁰¹⁴-⁹]+)?" % ("|".join(prefixes), units)
+    patterns = {
+        "issue": r"(?<![\w#])(?:[a-zA-Z]+-|#)[0-9]+(?!\w)",
+        "code": r"(?<!`)`((?:[^\W\d]\w*)(?:(?:\.|::)[^\W\d]\w*)*)`(?!`)",
+        "date": r"(?<![\w-])\d{4}(?:-?W\d\d(?:-?[1-7])?|-?\d{3}|-?\d\d-?\d\d)(?![\d-])",
+        "quantity": (r"(?<![\w.])[-+−]?(?:[0-9]*\.[0-9]+|[0-9]+)(?:[eE][-+]?[0-9]+)?"
+                     r"[ \t\N{NO-BREAK SPACE}]*" + factor + r"(?:[·*/]" + factor + r")*(?![\w·*/^])"),
+        "path": r"(?<![\w/\\])(?:[a-zA-Z]:[\\/]|\\\\|~?/|[\w.%~@+-]+[\\/])"
+                r"[\w.%~@+-]+(?:[\\/][\w.%~@+-]+)*(?:[\\/](?!\w))?",
+    }
+    for kind, pattern in patterns.items():
+        for hit in regex.finditer(pattern, text):
+            group = 1 if kind == "code" else 0
+            start, end = hit.span(group)
+            value = hit[group].rstrip(".") if kind == "path" else hit[group]
+            if any(start < hi and lo < end for lo, hi in occupied) or not value:
+                continue
+            if kind != "date" or (value.isascii() and _dates(value)):
+                yield kind, value, position(start, value)
+
+
+def exact(predicate, language, spans, read, *, edits=lambda span: (), fields=lambda span: (),
+          recorded=None, script=None):
+    """Canonical exact-route oracle with independent lexical and structural matching.
+
+    `fields` yields (kind, value) for the authorized declarations and tags of this
+    span. `recorded` can limit E2 to spans with completed extraction.
+    """
+    if isinstance(predicate, str):
+        kind, _, value = predicate.partition(":")
+        predicate = lexical.Structural(kind, value)
+
+    def evaluate(tree, span, raw, mask):
+        if isinstance(tree, lexical.Structural):
+            if recorded is not None and span.ref not in recorded:
+                return None, set()
+            facts = {(kind, value, None) for kind, value in fields(span)
+                     if (kind, value) == (tree.kind, tree.value)}
+            for kind, value, (a, b) in _identifiers(raw[span.start:span.end]):
+                a, b = a + span.start, b + span.start
+                if (kind, value) == (tree.kind, tree.value) and (mask is None or any(mask[a:b])):
+                    facts.add((kind, value, (a, b)))
+            return bool(facts), facts
+        if isinstance(tree, lexical.Not) and has_structure(tree):
+            value, _ = evaluate(tree.operand, span, raw, mask)
+            return (None if value is None else not value), set()
+        if isinstance(tree, (lexical.And, lexical.Or)) and has_structure(tree):
+            children = [evaluate(child, span, raw, mask) for child in tree.operands]
+            if isinstance(tree, lexical.And):
+                if any(value is False for value, _ in children):
+                    return False, set()
+                known = all(value is True for value, _ in children)
+            else:
+                known = any(value is True for value, _ in children)
+                if not known and all(value is False for value, _ in children):
+                    return False, set()
+            return (True, set().union(*(f for yes, f in children if yes))) if known else (None, set())
+        query = _predicate(tree, language, script)
+        answer = query(_mode(span.language, span.script), tuple(_canonical_tokens(span, raw)))
+        if answer is None:
+            return None, set()
+        truth, ranges = answer
+        offsets = tuple((a + span.start, b + span.start) for a, b in ranges)
+        if mask is not None:
+            offsets = _added_hits(offsets, mask, query, by_ref.get(span.citation), read)
+        facts = {("lexical", None, bounds) for bounds in offsets}
+        if truth and not ranges and mask is None:
+            facts.add(("lexical", None, (span.start, span.end)))
+        return truth, facts
+
+    def has_structure(tree):
+        if isinstance(tree, lexical.Structural):
+            return True
+        if isinstance(tree, lexical.Not):
+            return has_structure(tree.operand)
+        return isinstance(tree, (lexical.And, lexical.Or)) and any(map(has_structure, tree.operands))
+
+    matches = {}
+    by_ref = {s.ref: s for s in spans}
+    for span in spans:
+        mask = _insertion_mask(edits(span)) if span.original_revision is not None else None
+        value, facts = evaluate(predicate, span, read(span), mask)
+        if value and (facts or mask is None):
+            matches[span.ref] = facts
     return matches

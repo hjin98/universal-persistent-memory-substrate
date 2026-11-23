@@ -10,6 +10,7 @@ from cryptography.exceptions import InvalidTag
 from psycopg.errors import QueryCanceled
 
 from . import analyzer, crypto
+from .eq import Structural
 from .capture import parse_payload_ref
 from .errors import UpmsError
 from .objectstore import ObjectUnavailable
@@ -40,7 +41,7 @@ class Not:
     operand: Predicate
 
 
-Predicate = Term | Phrase | And | Or | Not
+Predicate = Term | Phrase | Structural | And | Or | Not
 
 
 @dataclass(frozen=True)
@@ -131,20 +132,35 @@ class Span:
     script: str | None
     confidence: float | None = None
     committed_at: datetime | None = None
+    original_revision: str | None = None
+    original_span: int | None = None
 
     @property
     def ref(self) -> tuple[str, int]:
         return self.revision, self.number
+
+    @property
+    def representation(self) -> str:
+        return analyzer.RENDERING if self.original_revision is not None else analyzer.ORIGINAL
+
+    @property
+    def citation(self) -> tuple[str, int]:
+        return (self.original_revision, self.original_span) if self.original_revision is not None else self.ref
 
 
 SURVIVING = """
  FROM canonical.span s
  JOIN canonical.record r USING (revision_id, tenant_id)
  JOIN canonical.event e USING (revision_id, tenant_id)
+ LEFT JOIN canonical.rendering ren USING (revision_id, tenant_id)
  WHERE s.tenant_id = %s AND r.home_scope = %s AND s.commit_position BETWEEN %s AND %s
  AND NOT EXISTS (
    SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = s.tenant_id
    AND t.logical_or_revision_id IN (s.revision_id, r.logical_id))
+ AND (ren.revision_id IS NULL OR NOT EXISTS (
+   SELECT 1 FROM serving.rendering_retired retired
+   WHERE retired.tenant_id = s.tenant_id AND retired.revision_id = s.revision_id
+ ))
 """
 
 
@@ -153,6 +169,9 @@ def spans(conn, tenant: str, scope: str, first: int, last: int, *, confidence=Fa
               " s.byte_end, s.language, s.script")
     if confidence:
         fields += ", s.language_confidence::float, s.committed_at"
+    else:
+        fields += ", NULL, NULL"
+    fields += ", ren.of_revision, ren.of_span"
     return [Span(*row) for row in conn.execute(
         "SELECT " + fields + SURVIVING + " ORDER BY s.commit_position, s.revision_id, s.span_no",
         (tenant, scope, first, last))]

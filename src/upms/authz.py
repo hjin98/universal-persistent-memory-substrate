@@ -121,19 +121,20 @@ def _grant_letters(grant: dict) -> set[str]:
 def _target(conn: psycopg.Connection, revision_id: str):
     return conn.execute(
         "SELECT r.home_scope, r.owner, r.restriction_tags, r.archive_state, e.session_id,"
-        "       r.tenant_id,"
+        "       r.tenant_id, r.kind,"
         "       EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.logical_or_revision_id IN"
         "               (r.revision_id, r.logical_id))"
         " FROM canonical.record r LEFT JOIN canonical.event e ON e.revision_id = r.revision_id"
         " WHERE r.revision_id = %s", (revision_id,)).fetchone()
 
 
-def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str) -> set[str]:
+def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str,
+              *, ancestors: frozenset[str] = frozenset()) -> set[str]:
     """The caller's effective rights on one record revision (§7.1)."""
     t = _target(conn, revision_id)
-    if t is None:
+    if t is None or revision_id in ancestors:
         return set()
-    scope, owner, tags, archive_state, writer_session, tenant, tombstoned = t
+    scope, owner, tags, archive_state, writer_session, tenant, kind, tombstoned = t
     same_tenant = conn.execute("SELECT 1 FROM canonical.principal WHERE principal_id = %s AND tenant_id = %s",
                                (caller.principal, tenant)).fetchone()
     if same_tenant is None:
@@ -153,11 +154,30 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str) -> set
             rights.discard("w")
     if tombstoned:
         return set()
-    if any(TAG_SEMANTICS.get(tag) is None or not TAG_SEMANTICS[tag](caller) for tag in tags):
+    if not tags_allow(caller, tags):
         return set()
     if caller.route == "proactive" and archive_state != "active":
         return set()
+    if kind == "rendering" and "r" in rights and _rendering_blocked(conn, caller, tenant, revision_id, ancestors):
+        return set()
     return rights
+
+
+def tags_allow(caller, tags):
+    return all(tag in TAG_SEMANTICS and TAG_SEMANTICS[tag](caller) for tag in tags)
+
+
+def _rendering_blocked(conn, caller, tenant, revision, ancestors):
+    from .rendering import inactive
+
+    row = conn.execute("SELECT of_revision, edit_link_refs FROM canonical.rendering"
+                       " WHERE tenant_id = %s AND revision_id = %s", (tenant, revision)).fetchone()
+    if row is None:
+        return True
+    dependencies = set([row[0], *row[1]])
+    return (bool(inactive(conn, tenant, dependencies | {revision}))
+            or any(not readable(conn, caller, ref, ancestors=ancestors | {revision})
+                   for ref in dependencies))
 
 
 def containment(conn: psycopg.Connection, caller: Caller, scope_id: str) -> str | None:
@@ -203,10 +223,11 @@ def require(conn: psycopg.Connection, caller: Caller, revision_id: str, right: s
         raise UpmsError("forbidden")
 
 
-def readable(conn: psycopg.Connection, caller: Caller, revision_id: str) -> bool:
+def readable(conn: psycopg.Connection, caller: Caller, revision_id: str,
+             *, ancestors: frozenset[str] = frozenset()) -> bool:
     """Whether ``require(..., "r")`` would serve the caller: read right, then containment. For a
     filter that must not reveal why an item was withheld (a release's final check, §13.2)."""
-    if "r" not in rights_on(conn, caller, revision_id):
+    if "r" not in rights_on(conn, caller, revision_id, ancestors=ancestors):
         return False
     return containment(conn, caller, _target(conn, revision_id)[0]) is None
 

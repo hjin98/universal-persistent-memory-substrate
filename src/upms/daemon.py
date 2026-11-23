@@ -64,7 +64,7 @@ from .committer import CommitResult, Committer, CommitterBusy, derive_request_ke
 from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
-from .index_jobs import AGE_TRIGGER, MODES, SPAN_TRIGGER, IndexJobs, Job
+from .index_jobs import AGE_TRIGGER, MODES, SPAN_TRIGGER, VERSIONS, IndexJobs, Job
 from .objectstore import ObjectStore
 from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, request_id, write_frame
@@ -358,14 +358,30 @@ class Connection:
             error=e.to_dict()).frame()
 
     def op_save_note(self, args: dict) -> dict:
+        return self._save_agent_text(args, "save_note")
+
+    def op_add_rendering(self, args: dict) -> dict:
+        return self._save_agent_text(args, "add_rendering")
+
+    def _save_agent_text(self, args: dict, operation: str) -> dict:
+        from . import rendering
+
         inst, caller = self.daemon.instance, self._caller()
         task_ref = args.get("task_ref")
+        adding_rendering = operation == "add_rendering"
+        content_args = ({"of_revision", "of_span", "edits", "context_drawn_on"} if adding_rendering
+                        else {"text", "parts"})
         try:
-            if set(args) - {"request_id", "text", "parts", "marks", "declarations", "task_ref", "scope"}:
+            if set(args) - (content_args | {"request_id", "marks", "declarations", "task_ref", "scope"}):
                 raise UpmsError("plan_invalid", reason="argument")
             if task_ref is not None and not (isinstance(task_ref, str) and 0 < len(task_ref) <= 128):
                 raise UpmsError("plan_invalid", reason="task_ref")
-            text, marks = note_text(args)
+            if adding_rendering:
+                edit = rendering.parse(args.get("of_revision"), args.get("of_span"), args.get("edits"),
+                                       args.get("context_drawn_on", []))
+                text, marks = "", args.get("marks", [])
+            else:
+                text, marks = note_text(args)
             if not isinstance(text, str):
                 raise UpmsError("capture_rejected", reason="text")
             if not isinstance(marks, list) or not all(
@@ -378,20 +394,21 @@ class Connection:
             scope = args.get("scope") or self._home_scope()
             if not is_id(scope):
                 raise UpmsError("not_found_or_unauthorized")
-            r = capture.save_note(inst.committer, inst.store, principal=self.owner, session_id=self.session_id,
-                                  request_id=_request(args), scope=scope, text=text.encode("utf-8"),
-                                  marks=[capture.ClassRun(a, b, c) for a, b, c in marks],
-                                  declarations=decl)
+            write = capture.add_rendering if adding_rendering else capture.save_note
+            content = {"edit": edit} if adding_rendering else {"text": text.encode("utf-8")}
+            r = write(inst.committer, inst.store, principal=self.owner, session_id=self.session_id,
+                      request_id=_request(args), scope=scope, **content,
+                      marks=[capture.ClassRun(a, b, c) for a, b, c in marks], declarations=decl)
         except UpmsError as e:
-            return self._refusal(caller, "save_note", e, task_ref)
+            return self._refusal(caller, operation, e, task_ref)
         if r.outcome != "committed" or "error" in r.result:
-            return self._refusal(caller, "save_note", UpmsError(r.result["error"], **{
+            return self._refusal(caller, operation, UpmsError(r.result["error"], **{
                 k: v for k, v in r.result.items() if k != "error"}), task_ref)
         # Writes echo nothing: identities, status and counts (§10.10).
         ack = {"revision_id": r.result["revision_id"], "spans": r.result.get("spans"),
                "source_classes": r.result.get("source_classes"), "declarations": len(decl or []),
                "replayed": r.replayed}
-        return inst.delivery.acknowledge(caller=caller, operation="save_note", home_scope=self._home_scope(),
+        return inst.delivery.acknowledge(caller=caller, operation=operation, home_scope=self._home_scope(),
                                          task_ref=task_ref, result=ack).frame()
 
     def op_expand(self, args: dict) -> dict:
@@ -411,15 +428,19 @@ class Connection:
         if (set(args) - {"spans", "seconds"} or type(spans) is not int or not 1 <= spans <= SPAN_TRIGGER
                 or type(seconds) not in (int, float) or not 0 < seconds <= AGE_TRIGGER):
             raise UpmsError("plan_invalid", reason="index_trigger")
-        return {"work": self.daemon.instance.index_jobs.schedule(span_trigger=spans, age_trigger=seconds)}
+        jobs = self.daemon.instance.index_jobs
+        return {"work": [job for tier in VERSIONS
+                         for job in jobs.schedule(span_trigger=spans, age_trigger=seconds, tier=tier)]}
 
     def op_index_begin(self, args: dict) -> dict:
         scope, mode = args.get("scope"), args.get("mode")
-        if set(args) != {"scope", "mode"} or not is_id(scope) or mode not in MODES:
+        tier = args.get("tier", "E1")
+        if (set(args) - {"scope", "mode", "tier"} or not is_id(scope) or mode not in MODES
+                or tier not in tuple(VERSIONS)):
             raise UpmsError("plan_invalid", reason="index_job")
         if self.index_job is not None:
             raise UpmsError("revision_conflict", reason="index_job_active")
-        self.index_job = self.daemon.instance.index_jobs.begin(scope, mode)
+        self.index_job = self.daemon.instance.index_jobs.begin(scope, mode, tier)
         return self.index_job.descriptor()
 
     def op_index_key(self, args: dict) -> dict:
@@ -429,6 +450,15 @@ class Connection:
         jobs = self.daemon.instance.index_jobs
         lease = jobs.lease(job, unit)
         return {"key": lease.use(jobs.clock).hex(), "deadline": lease.deadline}
+
+    def op_index_fields(self, args: dict) -> dict:
+        job, unit = self.index_job, args.get("unit")
+        if job is None or set(args) - {"unit", "offset"} or not is_id(unit):
+            raise UpmsError("forbidden", reason="index_attempt")
+        offset = args.get("offset", 0)
+        if type(offset) is not int or offset < 0:
+            raise UpmsError("plan_invalid", reason="index_fields_offset")
+        return self.daemon.instance.index_jobs.input_fields(job, unit, offset)
 
     def op_index_publish(self, args: dict) -> dict:
         if args or self.index_job is None:
@@ -445,15 +475,16 @@ class Connection:
 
     def op_rebuild(self, args: dict) -> dict:
         rid = args.get("request_id")
-        if args.get("tier") != "E1" or not is_id(rid) or set(args) - {"tier", "request_id", "status"}:
+        tier = args.get("tier")
+        if tier not in tuple(VERSIONS) or not is_id(rid) or set(args) - {"tier", "request_id", "status"}:
             raise UpmsError("plan_invalid", reason="rebuild")
         if type(args.get("status", False)) is not bool:
             raise UpmsError("plan_invalid", reason="rebuild")
         jobs = self.daemon.instance.index_jobs
         scope = self._home_scope()
         if not args.get("status", False):
-            jobs.queue(scope, rid)
-        return {"state": jobs.request_status(scope, rid)}
+            jobs.queue(scope, rid, tier)
+        return {"state": jobs.request_status(scope, rid, tier)}
 
     def _own_right(self, args: dict) -> str:
         right = args.get("right_id")
@@ -565,6 +596,7 @@ OPERATIONS = {
     "index_schedule": (("indexer",), Connection.op_index_schedule),
     "index_begin": (("indexer",), Connection.op_index_begin),
     "index_key": (("indexer",), Connection.op_index_key),
+    "index_fields": (("indexer",), Connection.op_index_fields),
     "index_publish": (("indexer",), Connection.op_index_publish),
     "index_abort": (("indexer",), Connection.op_index_abort),
     "rebuild": (("cli",), Connection.op_rebuild),
@@ -572,6 +604,7 @@ OPERATIONS = {
     "capture_direct": (("cli",), Connection.op_capture_direct),
     "config_apply": (("cli",), Connection.op_config_apply),
     "save_note": (("mcp",), Connection.op_save_note),
+    "add_rendering": (("mcp",), Connection.op_add_rendering),
     "expand": (("mcp",), Connection.op_expand),
     "begin_send": (("mcp",), Connection.op_begin_send),
     "end_send": (("mcp",), Connection.op_end_send),

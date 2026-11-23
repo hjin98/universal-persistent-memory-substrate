@@ -106,7 +106,7 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
         " FROM canonical.record r JOIN canonical.event e USING (revision_id)"
         " LEFT JOIN canonical.key_inventory k ON k.key_kind = 'unit_data' AND k.state = 'live'"
         "  AND k.subject_ref = r.revision_id AND k.tenant_id = r.tenant_id"
-        " WHERE r.revision_id = %s AND r.tenant_id = %s", (revision, tenant)).fetchone()
+        " WHERE r.revision_id = %s AND r.tenant_id = %s AND r.kind = 'event'", (revision, tenant)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
     spans = conn.execute("SELECT span_no, byte_start, byte_end, source_class, language FROM canonical.span"

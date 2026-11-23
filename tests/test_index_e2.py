@@ -1,0 +1,490 @@
+"""Increment 10a evidence branches over synthetic sources (evidence 1.53)."""
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from contextlib import nullcontext, redirect_stdout
+from dataclasses import replace
+from unittest.mock import Mock, patch
+
+import psycopg
+
+from upms import analyzer, cli, crypto, e2, eq, index, index_reference, lexical, mcp, reads, rendering
+from upms.errors import UpmsError
+from upms.ids import new_id
+from upms.index_jobs import APPEND, REBUILD
+from upms.lexical import And, Not, Or, Phrase, Structural, Term
+
+from .test_index import LocalIndexer, ServingCase
+from .test_skeleton import FakeClient, SessionCase
+
+
+class Offline(unittest.TestCase):
+    def test_S1_E2_rebuild_cli_preserves_tier_and_request_id(self):
+        client = Mock()
+        client.call.side_effect = [{"state": "pending"}, {"state": "published"}]
+        out = io.StringIO()
+        with patch.object(cli, "disable_dumps"), patch.object(cli.config, "load"), \
+                patch.object(cli, "_client", return_value=nullcontext(client)), \
+                patch.object(cli.time, "sleep"), redirect_stdout(out):
+            self.assertEqual(cli.main(["--config", "fixture", "rebuild", "--tier", "E2"]), 0)
+        first, second = client.call.call_args_list
+        self.assertEqual(first.args, ("rebuild",))
+        self.assertEqual(first.kwargs["tier"], "E2")
+        self.assertEqual(second.kwargs, {**first.kwargs, "status": True})
+        self.assertEqual(out.getvalue(), "E2 rebuild published\n")
+
+    def test_T142_version_one_extractor_and_independent_oracle(self):
+        raw = ("界 src/core.py, /tmp/input, C:\\work\\data.txt; https://example.test/a?q=2, "
+               "PR #123 and ABC-42; 2024-02-29 2024-W09-4 2024-060; 12.5 km, 2 m/s, "
+               "`math.run`. Invalid date 2023-02-29, #123abc, `not code`.").encode()
+        expected = {
+            "path": {"src/core.py", "/tmp/input", "C:\\work\\data.txt", "m/s"},
+            "url": {"https://example.test/a?q=2"},
+            "issue": {"#123", "ABC-42"},
+            "date": {"2024-02-29", "2024-W09-4", "2024-060"},
+            "quantity": {"12.5 km", "2 m/s"},
+            "code": {"math.run"},
+        }
+        hits = eq.extract(raw, ("example", 2), 17)
+        for kind, values in expected.items():
+            with self.subTest(kind=kind):
+                self.assertEqual({x.value for x in hits if x.kind == kind}, values)
+        self.assertEqual({x.kind for x in hits}, expected.keys())
+        for hit in hits:
+            lo, hi = hit.byte_range
+            self.assertEqual(raw[lo - 17:hi - 17].decode(), hit.value)
+            self.assertEqual((hit.version, hit.span), ("1", ("example", 2)))
+        with patch.object(eq, "extract", side_effect=AssertionError("shared extractor")):
+            oracle = set(index_reference._identifiers(raw))
+        self.assertEqual(oracle, {(h.kind, h.value, (h.byte_range[0] - 17, h.byte_range[1] - 17)) for h in hits})
+
+    def test_T163_utf8_insertion_preserves_original_bytes(self):
+        ref = new_id()
+        original = "éclair ".encode()
+        edits = [{"insert_at": 2, "text": "正", "link_ref": ref, "basis": "source"},
+                 {"insert_at": 2, "text": "!", "link_ref": ref, "basis": "source"}]
+        parsed = rendering.parse(ref, 0, edits, [])
+        self.assertEqual(rendering.apply(original, parsed.edits), "é正!clair ".encode())
+        self.assertEqual(tuple(rendering.insertion_ranges(parsed.edits)), ((2, 5), (5, 6)))
+        with self.assertRaises(UpmsError) as error:
+            rendering.apply(original, [{**edits[0], "insert_at": 1}])
+        self.assertEqual(error.exception.fields["reason"], "rendering_offset")
+
+    def test_T142_offline_segment_and_reference_agree(self):
+        tenant, scope, key = "tenant", "scope", b"K" * 32
+        edit = [{"insert_at": 2, "text": " [Bob Lee #777]", "link_ref": "original", "basis": "source"},
+                {"insert_at": 7, "text": " ", "link_ref": "original", "basis": "source"}]
+        raw = {"original": b"He did not merge PR #123."}
+        raw["rendered"] = rendering.apply(raw["original"], edit)
+        spans = (
+            lexical.Span("original", 0, 1, "original:digest:run", 0, len(raw["original"]), "en", "Latn"),
+            lexical.Span("rendered", 0, 2, "rendered:digest:run", 0, len(raw["rendered"]), "en", "Latn",
+                         original_revision="original", original_span=0),
+        )
+        segment = index.Segment("s1", scope, 1, 2, 1, "1")
+        structural_segment = replace(segment, identity="s2", tier="E2")
+        first, second = index.Builder(segment), e2.Builder(structural_segment)
+        for span in spans:
+            first.add(span, lexical.analyze_span(span, raw[span.revision]), key)
+            for match in eq.extract(raw[span.revision], span.ref):
+                if span.original_revision is None or rendering.intersects(match.byte_range,
+                                                                            rendering.insertion_ranges(edit)):
+                    second.add(match.kind, match.value, span.ref, match.byte_range, key)
+            second.span_count += 1
+        p1, d1, n1 = first.seal(tenant, key)
+        p2, d2, n2 = second.seal(tenant, key)
+        segment = replace(segment, summary_ref=index.digest(d1), stats_ref=index.digest(n1))
+        structural_segment = replace(structural_segment, summary_ref=index.digest(d2), stats_ref=index.digest(n2))
+        e2_catalog = ([structural_segment], (1, index.key_check(key, tenant, scope, 1, "E2")))
+
+        class Result:
+            def __init__(self, value):
+                self.value = value
+
+            def fetchone(self):
+                return self.value
+
+        class Connection:
+            def execute(self, sql, _params):
+                if sql.startswith("SELECT summary, statistics"):
+                    return Result((d1, n1))
+                if sql.startswith("SELECT postings"):
+                    return Result((p1,))
+                if sql.startswith("SELECT b.postings"):
+                    return Result((p2, d2, n2, []))
+                raise AssertionError(sql)
+
+        class Store:
+            def get(self, revision, digest):
+                return crypto.seal(key, tenant, revision, "payload", raw[revision])
+
+        class Jobs:
+            store = Store()
+
+            def clock(self):
+                return 0
+
+            def unit_key(self, *_):
+                return lexical.Lease(key, 60)
+
+            index_key = unit_key
+
+            def read(self, conn, span):
+                return raw[span.revision]
+
+            def render_input(self, conn, span):
+                return tuple(rendering.insertion_ranges(edit)), raw["original"].decode(), spans[0]
+
+            def evaluate(self, snapshot, plan):
+                return snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
+                                         render_input=self.render_input)
+
+        snapshot = index.Snapshot.__new__(index.Snapshot)
+        snapshot.conn, snapshot.tenant, snapshot.scope, snapshot.position = Connection(), tenant, scope, 2
+        snapshot.contained, snapshot.spans, snapshot.segments, snapshot.caller = False, spans, [segment], None
+        snapshot.ready = (1, index.key_check(key, tenant, scope, 1))
+        jobs = Jobs()
+        examples = (
+            (And((Phrase("not merge"), Structural("issue", "#123"))), {spans[0].ref}),
+            (Or((Phrase("Bob Lee"), Structural("issue", "#123"))), {s.ref for s in spans}),
+            (And((Term("merge"), Structural("issue", "#777"))), {spans[1].ref}),
+            (Not(Structural("issue", "#123")), set()),
+            (Structural("issue", "#unseen"), set()),
+        )
+        with patch.object(lexical, "statement_deadline", return_value=nullcontext()), \
+                patch.object(e2, "_catalog", return_value=e2_catalog):
+            for predicate, expected in examples:
+                with self.subTest(predicate=predicate):
+                    outcome = e2.evaluate(snapshot, snapshot.compile(predicate, "en"), jobs)
+                    oracle = index_reference.exact(predicate, "en", spans, lambda s: raw[s.revision],
+                                                   edits=lambda s: edit)
+                    self.assertEqual(set(outcome.matches), expected)
+                    self.assertEqual(set(outcome.matches), set(oracle))
+                    for ref, facts in outcome.matches.items():
+                        observed = set()
+                        for fact in facts:
+                            if "kind" in fact:
+                                observed.add((fact["kind"], fact["value"], fact["match_range"]))
+                            else:
+                                observed.update(("lexical", None, bounds) for bounds in fact["match_ranges"])
+                        self.assertEqual(observed, oracle[ref])
+            lexical_hit = jobs.evaluate(snapshot, snapshot.compile(Phrase("Bob Lee"), "en"))
+            self.assertEqual(set(lexical_hit.matches), {spans[1].ref})
+            self.assertEqual(lexical_hit.route_matches[spans[1].ref][0]["span"], spans[0].ref)
+            copied = jobs.evaluate(snapshot, snapshot.compile(Phrase("did not merge"), "en"))
+            self.assertEqual(set(copied.matches), {spans[0].ref})
+            self.assertEqual(copied.matches, index_reference.match(
+                Phrase("did not merge"), "en", spans, lambda s: raw[s.revision], edits=lambda s: edit))
+
+
+class Integration(SessionCase, ServingCase):
+    def add_render(self, source, **overrides):
+        args = {"request_id": new_id(), "of_revision": source, "of_span": 0,
+                "edits": [{"insert_at": 2, "text": " [Bob Lee, #654]", "link_ref": source, "basis": "The author confirms"}],
+                "declarations": [{"kind": "none"}], **overrides}
+        return self.envelope(self.ok(self.mcp, "add_rendering", **args))
+
+    def structural(self, atom, snap=None):
+        snap = snap or self.snap()
+        return self.jobs.evaluate(snap, snap.compile(atom, "und"))
+
+class RenderingValidation(Integration):
+    def test_T163_X23_insertion_only_link_basis_and_declarations(self):
+        source = self.put("He fixed it yesterday.")
+        base = {"insert_at": 2, "text": " [Bob Lee]", "link_ref": source, "basis": "He is Bob"}
+        bad_edits = [dict(base, delete_bytes=2), dict(base, replace_end=2),
+                     {k: v for k, v in base.items() if k != "link_ref"},
+                     {k: v for k, v in base.items() if k != "basis"}]
+        for edit in bad_edits:
+            with self.subTest(edit=edit):
+                out = self.add_render(source, edits=[edit])
+                self.assertEqual(out["error"], {"error": "capture_rejected", "reason": "rendering_edit"})
+        out = self.add_render(source, declarations=None)
+        self.assertEqual(out["error"], {"error": "declarations_required"})
+        other = self.put("Private text")
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (other,))
+        out = self.add_render(source, declarations=[{"kind": "referent", "referent_ref": other, "mention": "name"}])
+        self.assertEqual(out["error"], {"error": "declaration_referent_unreadable"})
+        self.assertEqual(self.add_render(other)["error"], {"error": "not_found_or_unauthorized"})
+        self.assertEqual(self.add_render(source, edits=[dict(base, link_ref=other)])["error"],
+                         {"error": "not_found_or_unauthorized"})
+
+class RenderingCapture(Integration):
+    def test_T163_MCP_accounted_capture_classes_lineage_and_encryption(self):
+        source = self.put("He fixed it yesterday.")
+        out = io.BytesIO()
+        client = FakeClient(self, self.mcp)
+        server = mcp.Server(client, out)
+        # Bind the already-open session to this in-memory transmitter.
+        server.session_id = self.mcp.session_id
+        self.expand(revision=source)
+        arguments = {"of_revision": source, "of_span": 0,
+                     "edits": [{"insert_at": 2, "text": " [Bob Lee]", "link_ref": source, "basis": "Attribution"}],
+                     "marks": [[3, 4, "R"], [4, 5, "X"]],
+                     "declarations": [{"kind": "index_term", "term": "project fox"}]}
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "upms_add_rendering", "arguments": arguments}})
+        response = json.loads(out.getvalue())["result"]
+        self.assertFalse(response["isError"])
+        self.assertEqual(len(response["content"]), 1)
+        env = json.loads(response["content"][0]["text"])
+        self.assertEqual(env["result"]["source_classes"], ["A", "M", "R", "X"])
+        self.assertNotIn("Bob Lee", out.getvalue().decode())
+        self.assertNotIn("project fox", out.getvalue().decode())
+        self.assertEqual(self.release_row(env["release_record_ref"])[:3],
+                         ("size_only", 0, env["sizes"]["envelope_ref"]))
+        rev = env["result"]["revision_id"]
+        self.assertEqual(self.sql("SELECT kind FROM canonical.record WHERE revision_id = %s", (rev,)), [("rendering",)])
+        self.assertEqual(set(self.sql("SELECT edge_kind FROM canonical.ancestry_edge WHERE child_revision = %s",
+                                      (rev,))), {("renders",), ("exposed_to_session_releases",)})
+        protected, reference = self.sql(
+            "SELECT r.sealed, e.payload_ref FROM canonical.rendering r JOIN canonical.event e USING (revision_id)"
+            " WHERE r.revision_id = %s", (rev,))[0]
+        self.assertNotIn(b"Bob Lee", bytes(protected))
+        unit, digest, _ = reference.split(":")
+        self.assertNotIn(b"Bob Lee", self.inst.store.get(unit, digest))
+
+class RenderingIndex(Integration):
+    def test_T163_rendering_representation_citation_and_reference(self):
+        source = self.put("He fixed it yesterday.")
+        rev = self.add_render(source)["result"]["revision_id"]
+        segment = self.build()
+        self.build(tier="E2")
+        snap = self.snap()
+        key = self.jobs.index_key(snap.conn, self.scope, segment.key_version).use(self.jobs.clock)
+        rows = index.body(snap.conn, self.tenant, segment)
+        dictionary = index.decode(self.tenant, segment, index.SUMMARY, key, rows[1])
+        self.assertIn(analyzer.keyed_term(key, "bob", representation="rendering").hex(), dictionary)
+        self.assertNotIn(analyzer.keyed_term(key, "bob").hex(), dictionary)
+        result = self.jobs.evaluate(snap, snap.compile(Phrase("Bob Lee"), "und"))
+        self.assertEqual(set(result.matches), {(rev, 0)})
+        route, = result.route_matches[rev, 0]
+        self.assertEqual((route["representation"], route["via"], route["span"], route["text"]),
+                         ("rendering", "rendering_insertion", (source, 0), "He fixed it yesterday."))
+        self.assertEqual((route["modality"], route["act_state"], route["assessments"]),
+                         ("interpretation", "unconfirmed", []))
+        copied = self.jobs.evaluate(snap, snap.compile(Phrase("fixed it"), "und"))
+        self.assertEqual(set(copied.matches), {(source, 0)})
+        self.assertEqual(self.jobs.verify_against_reference(snap, Phrase("Bob Lee"), "und").outcome, "agreement")
+        declared = self.structural(Structural("issue", "#654"), snap)
+        self.assertEqual(declared.matches[rev, 0][0]["span"], (source, 0))
+
+class StructuralStorage(Integration):
+    def test_T142_exact_E2_provenance_values_and_reference(self):
+        source = self.put("Do not merge PR #123 until Sam approves.")
+        note = self.note(text="Deployment note.", declarations=[
+            {"kind": "index_term", "term": "typed exact phrase"},
+            {"kind": "referent", "referent_ref": source, "mention": "the PR"},
+        ])["result"]["revision_id"]
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (source,))
+        self.build()
+        seg = self.build(tier="E2")
+        snap = self.snap()
+        outcomes = [
+            (And((Structural("issue", "#123"), Phrase("do not merge"))), source, "extraction", "#123"),
+            (Structural("declared", "typed exact phrase"), note, "declaration", "typed exact phrase"),
+            (Structural("referent", source), note, "declaration", source),
+            (Structural("tag", "embargo"), source, "declaration", "embargo"),
+        ]
+        for predicate, revision, via, value in outcomes:
+            with self.subTest(predicate=predicate):
+                result = self.structural(predicate, snap)
+                self.assertEqual(set(result.matches), {(revision, 0)})
+                route, = [fact for fact in result.matches[revision, 0] if fact["via"] == via]
+                self.assertEqual((route["span"], route["value"], route["assessments"]), ((revision, 0), value, []))
+                self.assertEqual(result.answer_support, {"assessed": 0, "unassessed": 1})
+                self.assertEqual(self.jobs.verify_against_reference(snap, predicate, "und").outcome, "agreement")
+                if via == "extraction":
+                    self.assertEqual(route["text"], "Do not merge PR #123 until Sam approves.")
+                    self.assertEqual(route["match_range"], (16, 20))
+        missing = self.structural("declared:TYPED EXACT PHRASE", snap)
+        self.assertTrue(missing.absence)
+        self.assertEqual(missing.reading,
+                         "E2 covers only values recorded by the named version; absence says nothing about missed identifiers.")
+        bodies = self.sql("SELECT postings, summary, statistics FROM serving.e2_body WHERE segment_id = %s",
+                          (seg.identity,))[0]
+        lease = self.jobs.index_key(snap.conn, self.scope, seg.key_version)
+        body = index.decode(self.tenant, seg, index.POSTINGS, lease.use(self.jobs.clock), bodies[0])
+        self.assertEqual(set(body), {e2.term_hash(lease.use(self.jobs.clock), kind, value) for kind, value in
+                                    [("issue", "#123"), ("declared", "typed exact phrase"),
+                                     ("referent", source), ("tag", "embargo")]})
+        self.assertTrue(all(len(k) == 64 and int(k, 16) for k in body))
+        self.assertEqual(body[e2.term_hash(lease.use(self.jobs.clock), "issue", "#123")], [[source, 0, 16, 20]])
+        for blob in bodies:
+            for value in ("#123", "typed exact phrase", "the PR", "embargo", source):
+                self.assertNotIn(value.encode(), bytes(blob))
+        # A validly sealed posting for the wrong canonical bytes supplies no exact fact.
+        bad_key = e2.term_hash(lease.use(self.jobs.clock), "issue", "#123")
+        body[bad_key] = [[source, 0, 0, 4]]
+        damaged = index.encode(self.tenant, seg, index.POSTINGS, lease.use(self.jobs.clock), body)
+        self.sql("UPDATE serving.e2_body SET postings = %s WHERE segment_id = %s", (damaged, seg.identity))
+        self.assertEqual(self.structural("issue:#123").matches, {})
+
+class StructuralAvailability(Integration):
+    def test_T142_missing_wrong_key_and_pending_extraction_are_unavailable(self):
+        first = self.put("Review #701.")
+        self.build(tier="E2")
+        pending = self.put("Review #702.")
+        out = self.structural(Not(Structural("issue", "#702")))
+        self.assertIn((first, 0), out.matches)
+        self.assertIn((pending, 0), out.unevaluated_spans)
+        self.assertNotIn((pending, 0), out.matches)
+        with patch.object(self.jobs, "index_key", return_value=lexical.Lease(b"!" * 32, 10**12)):
+            wrong = self.structural(Structural("issue", "#701"))
+        self.sql("DELETE FROM canonical.key_inventory WHERE key_kind = 'scope_index' AND subject_ref = %s",
+                 (self.scope,))
+        missing = self.structural(Structural("issue", "#701"))
+        for failed in (wrong, missing):
+            route, = failed.e2.values()
+            self.assertEqual(route.unavailable, "index_key")
+            self.assertEqual(failed.matches, {})
+            self.assertFalse(failed.absence)
+
+class ExtractionManifest(Integration):
+    def test_F1_man_job_manifest_precedes_input_and_propagates_classes_tags(self):
+        source = self.put("Review #811.")
+        other = self.note(text="Review #812.")["result"]["revision_id"]
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (source,))
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['local-only'] WHERE revision_id = %s", (other,))
+        worker = self.builder()
+        first_input = worker._lease
+        seen = []
+
+        def check(unit=None):
+            if unit is not None:
+                row, = self.sql(
+                    "SELECT p.outcome, m.input_revisions, m.versions, r.source_classes, r.restriction_tags"
+                    " FROM canonical.processing p JOIN canonical.input_manifest m ON m.manifest_id = p.input_manifest_ref"
+                    " JOIN canonical.record r ON r.revision_id = p.revision_id"
+                    " WHERE p.revision_id = %s", (worker.client.connection.index_job.segment.identity,))
+                self.assertEqual((row[0], row[2]["extractor"]), ("uncertain", "1"))
+                inputs = {i["revision_id"]: (i["source_classes"], i["restriction_tags"]) for i in row[1]}
+                self.assertEqual(inputs[source], (["A"], ["embargo"]))
+                self.assertEqual(inputs[other], (["M"], ["local-only"]))
+                self.assertEqual(row[3:], (["A", "M"], ["embargo", "local-only"]))
+                seen.append(unit)
+            return first_input(unit)
+
+        with patch.object(worker, "_lease", side_effect=check):
+            seg = worker.build(self.scope, REBUILD, tier="E2")
+        self.assertIn(source, seen)
+        self.assertIn(other, seen)
+        self.assertEqual(self.sql(
+            "SELECT r.source_classes, r.restriction_tags FROM canonical.processing p"
+            " JOIN canonical.record r USING (revision_id) WHERE p.output_ref = %s AND p.outcome = 'completed'",
+            (seg.identity,)), [(["A", "M"], ["embargo", "local-only"])])
+
+class StructuralPublication(Integration):
+    def test_T144_X27_E2_atomic_rebuild_and_pinned_snapshot(self):
+        first = self.put("Review #901.")
+        old = self.build(tier="E2")
+        second = self.put("Review #902.")
+        prior = self.snap()
+        rid = new_id()
+        cli = self.connection("cli")
+        self.assertEqual(self.ok(cli, "rebuild", tier="E2", request_id=rid), {"state": "pending"})
+        self.assertEqual(self.jobs.schedule(tier="E2"), [{"scope": self.scope, "mode": REBUILD, "tier": "E2"}])
+        pred = Or((Structural("issue", "#901"), Structural("issue", "#902")))
+
+        def staged(seg):
+            self.assertNotEqual(seg.identity, old.identity)
+            self.assertEqual([s.identity for s in index.published(prior.conn, self.tenant, self.scope, "E2")],
+                             [old.identity])
+            with reads.read_snapshot(self.core_dsn) as conn:
+                snap = index.Snapshot(conn, self.tenant, self.scope)
+                self.assertEqual([s.identity for s in index.published(conn, self.tenant, self.scope, "E2")],
+                                 [old.identity])
+                self.assertEqual(set(self.structural(pred, snap).matches), {(first, 0)})
+            self.assertEqual(self.ok(cli, "rebuild", tier="E2", request_id=rid, status=True), {"state": "pending"})
+
+        def interrupt(seg):
+            staged(seg)
+            raise OSError("test interruption")
+
+        with self.assertRaises(OSError):
+            self.build(tier="E2", before_publish=interrupt)
+        self.assertEqual(set(self.structural(pred).matches), {(first, 0)})
+        replacement = self.build(tier="E2", before_publish=staged)
+        self.assertEqual(set(self.structural(pred).matches), {(first, 0), (second, 0)})
+        self.assertEqual(set(self.structural(pred, prior).matches), {(first, 0)})
+        self.assertEqual(self.ok(cli, "rebuild", tier="E2", request_id=rid, status=True), {"state": "published"})
+        self.assertEqual(self.sql("SELECT segment_id FROM serving.e2_body"), [(replacement.identity,)])
+        third = self.put("Review #903.")
+        self.build(APPEND, tier="E2")
+        self.assertEqual(set(self.structural(Structural("issue", "#903")).matches), {(third, 0)})
+
+class RenderingBarriers(Integration):
+    def test_CH3_rendering_dependency_rejection_after_each_barrier(self):
+        source = self.put("He fixed it yesterday.")
+        variants = [self.put("He fixed it yesterday.") for _ in range(3)]
+        sources = [source, *variants]
+        renders = [self.add_render(src)["result"]["revision_id"] for src in sources]
+        self.build()
+        self.build(tier="E2")
+        predicate = Or((Phrase("Bob Lee"), Structural("issue", "#654")))
+        initial = self.snap()
+        self.assertTrue({(r, 0) for r in renders} <= self.structural(predicate, initial).matches.keys())
+        for kind, target, result in zip(("correction", "delete", "redaction", "delete"),
+                                        (renders[0], renders[1], sources[2], sources[3]), renders, strict=True):
+            with self.subTest(kind=kind, rendering_target=target in renders):
+                def barrier(txn):
+                    if kind == "delete":
+                        txn.insert("tombstone", {"logical_or_revision_id": target, "unit_kind": "record",
+                                                 "deleted_at": txn.committed_at, "request_id": new_id()})
+                    else:
+                        control = new_id()
+                        txn.insert("record", {"revision_id": control, "logical_id": control, "kind": "control",
+                                              "home_scope": self.scope, "owner": self.ids["owner"],
+                                              "schema_version": 1, "source_classes": ["A"]})
+                        txn.insert("control", {"revision_id": control, "control_kind": kind, "target_refs": [target],
+                                               "state": "applied"})
+                    txn.advance_epoch(self.scope, barrier=True)
+
+                self.inst.committer.internal(barrier)
+                self.assertNotIn((result, 0), self.structural(predicate).matches)
+                self.assertNotIn((result, 0), {span.ref for span in self.snap().spans})
+        e1 = self.build()
+        e2_seg = self.build(tier="E2")
+        snap = self.snap()
+        lease = self.jobs.index_key(snap.conn, self.scope, e1.key_version)
+        posting = index.decode(self.tenant, e1, index.POSTINGS, lease.use(self.jobs.clock),
+                               index.body(snap.conn, self.tenant, e1)[0])
+        self.assertFalse({revision for rows in posting.values() for revision, *_ in rows} & set(renders))
+        protected, = self.sql("SELECT postings FROM serving.e2_body WHERE segment_id = %s",
+                              (e2_seg.identity,))[0]
+        posting = index.decode(self.tenant, e2_seg, index.POSTINGS, lease.use(self.jobs.clock), protected)
+        self.assertFalse({revision for rows in posting.values() for revision, *_ in rows} & set(renders))
+
+class WorkerBoundary(Integration):
+    def test_S1_worker_fields_bound_to_E2_job_and_SQL_grants(self):
+        rev = self.put("Review #987.")
+        before = LocalIndexer(self)
+        with self.assertRaises(UpmsError) as refused:
+            before.call("index_fields", unit=rev)
+        self.assertEqual(refused.exception.code, "forbidden")
+        before.call("index_begin", scope=self.scope, mode=REBUILD, tier="E2")
+        with patch("upms.index_jobs.FIELD_PAGE_BYTES", 20):
+            field_bytes = bytearray()
+            offset = 0
+            while offset is not None:
+                page = before.call("index_fields", unit=rev, offset=offset)
+                self.assertLessEqual(len(page["chunk"]), 40)
+                field_bytes.extend(bytes.fromhex(page["chunk"]))
+                offset = page["next_offset"]
+        self.assertEqual(json.loads(field_bytes), {"tags": [], "declarations": [], "rendering": None})
+        with self.assertRaises(UpmsError) as refused:
+            before.call("index_fields", unit=new_id())
+        self.assertEqual(refused.exception.code, "forbidden")
+        with psycopg.connect(self.worker_dsn, autocommit=True) as conn:
+            self.assertIsNotNone(conn.execute("SELECT of_revision, of_span FROM canonical.rendering LIMIT 0"))
+            self.assertIsNotNone(conn.execute("SELECT revision_id FROM serving.rendering_retired LIMIT 0"))
+            for sql in ("SELECT sealed FROM canonical.rendering LIMIT 0",
+                        "SELECT restriction_tags FROM canonical.record LIMIT 0",
+                        "SELECT sealed FROM canonical.declaration LIMIT 0",
+                        "UPDATE serving.e2_ready SET key_version = 1",
+                        "UPDATE canonical.segment SET state = 'retired' WHERE false"):
+                with self.subTest(sql=sql), self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    conn.execute(sql)
+        self.assertEqual(self.call(self.connection("cli"), "index_fields", unit=rev)["error"], "forbidden")

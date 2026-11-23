@@ -5,14 +5,14 @@ import hashlib
 import hmac
 import json
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Callable
 
 import psycopg
 from cryptography.exceptions import InvalidTag
 
-from . import analyzer, canonical, crypto, lexical
+from . import analyzer, authz, canonical, crypto, lexical, rendering
 from .errors import UpmsError
 
 FORMAT = 1
@@ -31,30 +31,31 @@ class Segment:
     version: str
     summary_ref: str | None = None
     stats_ref: str | None = None
+    tier: str = "E1"
 
     def associated_data(self, part: str) -> str:
-        return f"e1/{self.scope}/{self.first}/{self.last}/{self.key_version}/{self.version}/{part}"
+        return f"{self.tier.lower()}/{self.scope}/{self.first}/{self.last}/{self.key_version}/{self.version}/{part}"
 
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def key_check(key: bytes, tenant: str, scope: str, version: int) -> bytes:
-    return hmac.digest(key, b"upms/E1/key-check\0" + canonical.dumps([tenant, scope, version]), "sha256")
+def key_check(key: bytes, tenant: str, scope: str, version: int, tier: str = "E1") -> bytes:
+    return hmac.digest(key, f"upms/{tier}/key-check\0".encode() + canonical.dumps([tenant, scope, version]), "sha256")
 
 
-def _content_key(key: bytes) -> bytes:
-    return hmac.digest(key, b"upms/E1/segment-encryption\0", "sha256")
+def _content_key(key: bytes, tier: str) -> bytes:
+    return hmac.digest(key, f"upms/{tier}/segment-encryption\0".encode(), "sha256")
 
 
 def encode(tenant: str, segment: Segment, kind: str, key: bytes, value: object) -> bytes:
-    return crypto.seal(_content_key(key), tenant, segment.identity, segment.associated_data(kind),
+    return crypto.seal(_content_key(key, segment.tier), tenant, segment.identity, segment.associated_data(kind),
                        canonical.dumps({"format": FORMAT, "value": value}))
 
 
 def decode(tenant: str, segment: Segment, kind: str, key: bytes, sealed: bytes):
-    raw = crypto.open_sealed(_content_key(key), tenant, segment.identity, segment.associated_data(kind), sealed)
+    raw = crypto.open_sealed(_content_key(key, segment.tier), tenant, segment.identity, segment.associated_data(kind), sealed)
     body = json.loads(raw)
     if not isinstance(body, dict) or type(body.get("format")) is not int or body["format"] != FORMAT or "value" not in body:
         raise ValueError("unknown E1 format")
@@ -77,7 +78,8 @@ class Builder:
     def add(self, span: lexical.Span, tokens: tuple[analyzer.Token, ...], key: bytes) -> None:
         self.span_count += 1
         for token in tokens:
-            term = analyzer.keyed_term(key, token.text, version=self.segment.version).hex()
+            term = analyzer.keyed_term(key, token.text, version=self.segment.version,
+                                       representation=span.representation).hex()
             lanes = self.postings[term].setdefault(span.ref, {})
             posting = lanes.get(token.stream)
             if posting is None:
@@ -101,12 +103,12 @@ class Builder:
         )
 
 
-def published(conn, tenant: str, scope: str) -> list[Segment]:
+def published(conn, tenant: str, scope: str, tier="E1") -> list[Segment]:
     return [Segment(*row) for row in conn.execute(
         "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
-        " analyzer_version, summary_ref, stats_ref FROM canonical.segment"
-        " WHERE tenant_id = %s AND scope_id = %s AND tier = 'E1' AND state = 'published'"
-        " ORDER BY first_position, covered_watermark, segment_id", (tenant, scope))]
+        " coalesce(analyzer_version, extractor_version), summary_ref, stats_ref, tier FROM canonical.segment"
+        " WHERE tenant_id = %s AND scope_id = %s AND tier = %s AND state = 'published'"
+        " ORDER BY first_position, covered_watermark, segment_id", (tenant, scope, tier))]
 
 
 def body(conn, tenant: str, segment: Segment):
@@ -141,12 +143,17 @@ class Execution:
     unevaluated_spans: dict[tuple[str, int], str] = field(default_factory=dict)
     delta_age_seconds: float = 0.0
     cadence_target_missed: bool = False
+    route_matches: dict[tuple[str, int], list[dict]] = field(default_factory=dict)
+    rendering: Execution | None = None
+    evaluated: set[tuple[str, int]] = field(default_factory=set)
+    satisfied: set[tuple[str, int]] = field(default_factory=set)
 
     @property
     def absence(self) -> bool:
         return (not self.matches and self.unavailable is None and not self.pruning_disabled
                 and not self.unevaluated_spans and self.delta.status == "evaluated"
-                and self.gaps is None and all(p.status in ("evaluated", "pruned") for p in self.segments.values()))
+                and self.gaps is None and all(p.status in ("evaluated", "pruned") for p in self.segments.values())
+                and (self.rendering is None or self.rendering.absence))
 
 
 def _possible(node, atom_possible) -> bool:
@@ -230,6 +237,14 @@ def _span_exact(node, entries, rule) -> lexical.Ranges | None:
     return None
 
 
+def _canonical_entries(tokens, start):
+    entries = defaultdict(lambda: defaultdict(list))
+    for token in tokens:
+        entries[token.stream][token.position].append(
+            (token.text, token.advance, start + token.start, start + token.end))
+    return entries
+
+
 def pruned_matches(segments, spans, matches) -> bool:
     """A verified match in any pruned segment refutes its covering-summary premise."""
     if not matches:
@@ -244,7 +259,8 @@ class Snapshot:
     `scope` is mandatory. The caller can further restrict the span references to its
     authorized population. Payload/key loss after the cut becomes unevaluated coverage.
     """
-    def __init__(self, conn, tenant: str, scope: str, population: set[tuple[str, int]] | None = None):
+    def __init__(self, conn, tenant: str, scope: str, population: set[tuple[str, int]] | None = None,
+                 *, caller: authz.Caller | None = None):
         if (conn.isolation_level != psycopg.IsolationLevel.REPEATABLE_READ
                 or not conn.read_only or conn.autocommit):
             raise ValueError("E1 needs a read-only repeatable-read transaction")
@@ -257,44 +273,83 @@ class Snapshot:
             raise UpmsError("not_found_or_unauthorized")
         self.position = position[0]
         self.contained = scope_row[0] is not None
+        self.caller = caller
         self.ready = conn.execute(
             "SELECT key_version, key_check FROM serving.e1_ready WHERE tenant_id = %s AND scope_id = %s",
             (tenant, scope)).fetchone()
         self.segments = published(conn, tenant, scope)
-        self.spans = tuple(s for s in lexical.spans(conn, tenant, scope, 1, self.position, confidence=True)
-                           if population is None or s.ref in population)
+        spans = lexical.spans(conn, tenant, scope, 1, self.position, confidence=True)
+        self.spans = tuple(s for s in spans if (population is None or s.ref in population)
+                           and (caller is None or authz.readable(conn, caller, s.revision)))
+        rendering_refs = {s.revision for s in self.spans if s.original_revision is not None}
+        if rendering_refs:
+            self.spans = tuple(s for s in self.spans if s.original_revision is None
+                               or self._rendering_eligible(s, population))
+
+    def _rendering_eligible(self, span, population):
+        refs, = self.conn.execute("SELECT edit_link_refs FROM canonical.rendering"
+                                  " WHERE tenant_id = %s AND revision_id = %s",
+                                  (self.tenant, span.revision)).fetchone()
+        if rendering.inactive(self.conn, self.tenant, {span.revision, span.original_revision, *refs}):
+            return False
+        return (population is None or span.citation in population
+                or self.caller is not None)
 
     def compile(self, predicate, language, script=None) -> lexical.Plan:
         """Containment uses an und query, independently of the stored span tags."""
-        return lexical.compile_plan(predicate, "und" if self.contained else language, script)
+        from . import e2
+
+        language = "und" if self.contained else language
+        if isinstance(predicate, str):
+            predicate = lexical.Structural.parse(predicate)
+        if e2.contains_structural(predicate):
+            return e2.compile_plan(predicate, language, script)
+        return lexical.compile_plan(predicate, language, script)
 
     def evaluate(self, plan: lexical.Plan, *, index_key: Callable, read: Callable, clock: Callable,
-                 prune: bool = True, now: Callable = lambda: datetime.now(timezone.utc)) -> Execution:
+                 prune: bool = True, now: Callable = lambda: datetime.now(timezone.utc),
+                 render_input: Callable | None = None) -> Execution:
+        options = dict(index_key=index_key, read=read, clock=clock, prune=prune, now=now, render_input=render_input)
+        original = tuple(s for s in self.spans if s.representation == analyzer.ORIGINAL)
+        rendered = tuple(s for s in self.spans if s.representation == analyzer.RENDERING)
+        if plan.representation == analyzer.RENDERING:
+            return self._evaluate(plan, rendered, **options)
+        out = self._evaluate(plan, original, **options)
+        if rendered:
+            route = self._evaluate(replace(plan, representation=analyzer.RENDERING), rendered, **options)
+            out.rendering = route
+            out.matches.update(route.matches)
+            out.route_matches.update(route.route_matches)
+            out.evaluated.update(route.evaluated)
+            out.satisfied.update(route.satisfied)
+        return out
+
+    def _evaluate(self, plan, spans, *, index_key, read, clock, prune, now, render_input):
         out = Execution(self.position, pruning_disabled=not prune)
         lowest = min((s.last for s in self.segments), default=0)
-        delta = [s for s in self.spans if s.position > lowest]
+        delta = [s for s in spans if s.position > lowest]
         unpublished_times = [span.committed_at for span in delta if span.committed_at is not None
                              and not any(seg.first <= span.position <= seg.last for seg in self.segments)]
         if unpublished_times:
             out.delta_age_seconds = max(0.0, (now() - min(unpublished_times)).total_seconds())
         out.cadence_target_missed = (len(delta) > DELTA_SPAN_TARGET or out.delta_age_seconds > DELTA_AGE_TARGET)
-        if self.spans:
-            out.und_share = sum(s.language.lower() == "und" for s in self.spans) / len(self.spans)
-            confidence = [s.confidence for s in self.spans if s.confidence is not None]
+        if spans:
+            out.und_share = sum(s.language.lower() == "und" for s in spans) / len(spans)
+            confidence = [s.confidence for s in spans if s.confidence is not None]
             if confidence:
                 out.confidence_range = (min(confidence), max(confidence))
-        out.degraded = {s.ref: "degraded: n-gram only" for s in self.spans
+        out.degraded = {s.ref: "degraded: n-gram only" for s in spans
                         if analyzer.rule(s.language, s.script) == "fallback"}
         if self.ready is None or not self.segments:
-            return self._unavailable(out, "e1_unbuilt")
+            return self._unavailable(out, spans, "e1_unbuilt")
         if self.contained and plan.language.lower() != "und":
             raise UpmsError("plan_invalid", reason="contained_query_language")
-        if plan.version != analyzer.VERSION or plan.representation != analyzer.ORIGINAL:
-            return self._unavailable(out, "unsupported_plan_version")
+        if plan.version != analyzer.VERSION or plan.representation not in (analyzer.ORIGINAL, analyzer.RENDERING):
+            return self._unavailable(out, spans, "unsupported_plan_version")
 
         applicable = _applicable_rules(plan.root)
         evaluable = _applicable_rules(plan.root, partial=True)
-        out.unevaluated_spans = {s.ref: "atom_not_representable" for s in self.spans
+        out.unevaluated_spans = {s.ref: "atom_not_representable" for s in spans
                                  if analyzer.rule(s.language, s.script) not in applicable}
         active_lease = None
 
@@ -312,7 +367,7 @@ class Snapshot:
         try:
             verify_key()
         except UpmsError:
-            return self._unavailable(out, "index_key")
+            return self._unavailable(out, spans, "index_key")
 
         # Cache results, including evaluated nonmatches, only within this execution. No text or
         # decrypted postings are retained between evaluations.
@@ -321,19 +376,54 @@ class Snapshot:
         def confirm(span, rule):
             if span.ref not in checked:
                 lease = verify_key()
-                entries = defaultdict(lambda: defaultdict(list))
                 with lexical.statement_deadline(self.conn, lease.deadline, clock):
                     payload = read(self.conn, span)
-                for t in lexical.analyze_span(span, payload):
-                    entries[t.stream][t.position].append(
-                        (t.text, t.advance, span.start + t.start, span.start + t.end))
-                answer = _span_exact(plan.root, entries, rule)
+                answer = _span_exact(plan.root, _canonical_entries(lexical.analyze_span(span, payload), span.start),
+                                     rule)
+                satisfied = answer is not None
+                route_match = None
+                if answer and span.representation == analyzer.RENDERING:
+                    if render_input is None:
+                        raise UpmsError("payload_unavailable", reason="rendering_input")
+                    with lexical.statement_deadline(self.conn, lease.deadline, clock):
+                        insertions, original, source = render_input(self.conn, span)
+                    touched = [hit for hit in answer if rendering.intersects(hit, insertions)]
+                    if touched:
+                        # An inserted space or punctuation can leave the canonical phrase match intact.
+                        tokens = analyzer.analyze(original, source.language, source.script)
+                        source_rule = analyzer.rule(source.language, source.script)
+                        copied = _span_exact(plan.root, _canonical_entries(tokens, source.start), source_rule) or ()
+                        answer = tuple(hit for hit in touched if rendering.project(hit, insertions, source.start)
+                                       not in copied) or None
+                    else:
+                        answer = None
+                    if answer:
+                        route_match = {
+                            "via": "rendering_insertion", "representation": analyzer.RENDERING,
+                            "revision": span.revision, "span": span.citation, "byte_range": (source.start, source.end),
+                            "text": original, "rendered_text": payload[span.start:span.end].decode(),
+                            "insertion_ranges": insertions, "match_ranges": answer,
+                            "modality": "interpretation", "act_state": "unconfirmed", "assessments": [],
+                        }
+                elif answer == () and span.representation == analyzer.RENDERING:
+                    answer = None
                 lease.use(clock)
+                if satisfied:
+                    out.satisfied.add(span.ref)
+                if satisfied or span.ref not in out.unevaluated_spans:
+                    out.evaluated.add(span.ref)
+                if route_match is not None:
+                    out.route_matches[span.ref] = [route_match]
                 checked[span.ref] = answer
             hit = checked[span.ref]
             if hit is not None:
                 out.unevaluated_spans.pop(span.ref, None)
                 out.matches[span.ref] = hit or ((span.start, span.end),)
+                if span.representation == analyzer.ORIGINAL:
+                    out.route_matches[span.ref] = [{
+                        "via": "original", "representation": analyzer.ORIGINAL, "revision": span.revision,
+                        "span": span.ref, "match_ranges": out.matches[span.ref], "assessments": [],
+                    }]
                 if span.language.lower() != plan.language.lower():
                     out.cross_language.add(span.ref)
 
@@ -393,6 +483,7 @@ class Snapshot:
                     out.pruning_incident = out.pruning_disabled = True
                     prune = False
                     return rows, "false_negative_prune"
+                out.evaluated.update(s.ref for s in rows if s.ref not in out.unevaluated_spans)
                 return Part("pruned", len(rows), "dictionary")
             try:
                 with lexical.statement_deadline(self.conn, deadline, clock):
@@ -410,6 +501,8 @@ class Snapshot:
                     lease.use(clock)
                     if _possible(keyed, lambda paths: bool(_occurrences(paths, documents.get(s.ref, {})))):
                         candidates.append(s)
+                    elif s.ref not in out.unevaluated_spans:
+                        out.evaluated.add(s.ref)
                 lease.use(clock)
             except UpmsError:
                 return Part("unevaluated", len(rows), "index_key")
@@ -436,7 +529,7 @@ class Snapshot:
         assigned = set()
         previously_pruned = {}
         for segment in self.segments:
-            rows = [s for s in self.spans if segment.first <= s.position <= segment.last]
+            rows = [s for s in spans if segment.first <= s.position <= segment.last]
             assigned.update(s.ref for s in rows)
             part = evaluate_segment(segment, rows)
             if part.status == "pruned":
@@ -447,15 +540,15 @@ class Snapshot:
                 out.segments[identity] = with_coverage(scan(rows, "pruning_disabled"), rows)
         else:
             out.pruned_segments.update(previously_pruned)
-        missing = [s for s in self.spans if s.position <= lowest and s.ref not in assigned]
+        missing = [s for s in spans if s.position <= lowest and s.ref not in assigned]
         if missing:
             out.gaps = Part("unevaluated", len(missing), "uncovered_range")
         return out
 
-    def _unavailable(self, out: Execution, reason: str) -> Execution:
+    def _unavailable(self, out: Execution, spans, reason: str) -> Execution:
         out.unavailable = reason
-        out.segments = {s.identity: Part("unevaluated", sum(s.first <= p.position <= s.last for p in self.spans),
+        out.segments = {s.identity: Part("unevaluated", sum(s.first <= p.position <= s.last for p in spans),
                                          reason) for s in self.segments}
         low = min((s.last for s in self.segments), default=0)
-        out.delta = Part("unevaluated", sum(s.position > low for s in self.spans), reason)
+        out.delta = Part("unevaluated", sum(s.position > low for s in spans), reason)
         return out

@@ -8,14 +8,16 @@ from dataclasses import dataclass
 import psycopg
 from cryptography.exceptions import InvalidTag
 
-from . import analyzer, crypto, index, lexical
+from . import analyzer, authz, canonical, crypto, e2, eq, index, lexical, rendering
 from .errors import UpmsError
 from .ids import new_id
 
 APPEND, MERGE, REBUILD = "append", "merge", "rebuild"
 MODES = (APPEND, MERGE, REBUILD)
+VERSIONS = {"E1": analyzer.VERSION, "E2": eq.VERSION}
 SPAN_TRIGGER = 8_000
 AGE_TRIGGER = 45.0
+FIELD_PAGE_BYTES = 1 << 20
 
 
 @dataclass
@@ -33,26 +35,32 @@ class Job:
     requests: tuple[str, ...]
 
     def descriptor(self) -> dict:
-        return {"identity": self.segment.identity, "scope": self.segment.scope,
-                "first": self.segment.first, "last": self.segment.last, "key_version": self.segment.key_version,
-                "version": self.segment.version}
+        s = self.segment
+        return {"identity": s.identity, "scope": s.scope, "first": s.first, "last": s.last,
+                "key_version": s.key_version, "version": s.version,
+                **({"tier": "E2"} if s.tier == "E2" else {})}
 
 
 @dataclass(frozen=True)
 class Verification:
     outcome: str
-    execution: index.Execution
-    expected: dict[tuple[str, int], lexical.Ranges]
+    execution: index.Execution | e2.ExactExecution
+    expected: dict
 
 
-def _ready(conn, tenant, scope):
-    return conn.execute("SELECT key_version FROM serving.e1_ready WHERE tenant_id = %s AND scope_id = %s",
+def table(tier, part):
+    prefix = {"E1": "e1", "E2": "e2"}[tier]
+    return f"serving.{prefix}_{part}"
+
+
+def _ready(conn, tenant, scope, tier):
+    return conn.execute(f"SELECT key_version FROM {table(tier, 'ready')} WHERE tenant_id = %s AND scope_id = %s",
                         (tenant, scope)).fetchone()
 
 
-def _pending(conn, tenant, scope):
+def _pending(conn, tenant, scope, tier):
     return tuple(row[0] for row in conn.execute(
-        "SELECT request_id FROM serving.e1_rebuild WHERE tenant_id = %s AND scope_id = %s"
+        f"SELECT request_id FROM {table(tier, 'rebuild')} WHERE tenant_id = %s AND scope_id = %s"
         " AND completed_at IS NULL ORDER BY requested_at, request_id", (tenant, scope)))
 
 
@@ -86,18 +94,53 @@ class IndexJobs:
         return self._lease(_key_row(conn, self.tenant, "scope_index", scope, version), scope)
 
     def read(self, conn, span) -> bytes:
-        lease = self._lease(_key_row(conn, self.tenant, "unit_data", span.revision), span.revision)
+        lease = self.unit_key(conn, span.revision)
         return lexical.payload(self.store, self.tenant, span.payload_ref, lease, self.clock)
 
-    def evaluate(self, snapshot: index.Snapshot, plan: lexical.Plan) -> index.Execution:
+    def unit_key(self, conn, revision):
+        return self._lease(_key_row(conn, self.tenant, "unit_data", revision), revision)
+
+    def read_edits(self, conn, span):
+        lease = self._lease(_key_row(conn, self.tenant, "unit_data", span.revision), span.revision)
+        with lexical.statement_deadline(conn, lease.deadline, self.clock):
+            row = conn.execute(
+                "SELECT sealed FROM canonical.rendering WHERE tenant_id = %s AND revision_id = %s",
+                (self.tenant, span.revision)).fetchone()
+        if row is None:
+            raise UpmsError("payload_unavailable", reason="rendering_input")
+        try:
+            edits = rendering.open_field(lease.use(self.clock), self.tenant,
+                                         span.revision, "rendering", row[0])["edits"]
+            lease.use(self.clock)
+            return edits
+        except (InvalidTag, ValueError, TypeError, KeyError):
+            raise UpmsError("payload_unavailable", reason="rendering_integrity") from None
+
+    def render_input(self, conn, span):
+        insertions = tuple(rendering.insertion_ranges(self.read_edits(conn, span)))
+        row = conn.execute(
+            "SELECT s.commit_position, e.payload_ref, s.byte_start, s.byte_end, s.language, s.script"
+            " FROM canonical.span s JOIN canonical.event e USING (tenant_id, revision_id)"
+            " WHERE s.tenant_id = %s AND (s.revision_id, s.span_no) = (%s, %s)",
+            (self.tenant, *span.citation)).fetchone()
+        if row is None:
+            raise UpmsError("payload_unavailable", reason="rendering_input")
+        original = lexical.Span(*span.citation, *row)
+        payload = self.read(conn, original)
+        return insertions, payload[original.start:original.end].decode(), original
+
+    def evaluate(self, snapshot: index.Snapshot, plan: lexical.Plan | e2.ExactPlan
+                 ) -> index.Execution | e2.ExactExecution:
         """Internal entry point for retrieval once it has fixed its eligible population."""
         if snapshot.tenant != self.tenant:
             raise UpmsError("not_found_or_unauthorized")
+        if isinstance(plan, e2.ExactPlan):
+            return e2.evaluate(snapshot, plan, self)
         with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
             stopped = c.execute("SELECT 1 FROM canonical.e1_pruning_incident WHERE tenant_id = %s",
                                 (self.tenant,)).fetchone() is not None
         execution = snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
-                                      prune=not stopped)
+                                      prune=not stopped, render_input=self.render_input)
         self._record_prune_conflict(execution, snapshot, execution.matches)
         return execution
 
@@ -106,8 +149,30 @@ class IndexJobs:
         from . import index_reference
 
         execution = self.evaluate(snapshot, snapshot.compile(predicate, language, script))
-        expected = index_reference.match(predicate, "und" if snapshot.contained else language,
-                                         snapshot.spans, lambda span: self.read(snapshot.conn, span), script=script)
+        language = "und" if snapshot.contained else language
+
+        def read(span):
+            return self.read(snapshot.conn, span)
+
+        def edits(span):
+            return self.read_edits(snapshot.conn, span)
+
+        if isinstance(execution, e2.ExactExecution):
+            first_spans = {s.revision: s.number for s in reversed(snapshot.spans)}
+            expected = index_reference.exact(
+                predicate, language, snapshot.spans, read, edits=edits, script=script,
+                fields=lambda s: self._reference_fields(snapshot, s, s.number == first_spans[s.revision]),
+            )
+            actual = {}
+            for ref, facts in execution.matches.items():
+                actual[ref] = set()
+                for fact in facts:
+                    if "kind" in fact:
+                        actual[ref].add((fact["kind"], fact["value"], fact["match_range"]))
+                    else:
+                        actual[ref].update(("lexical", None, hit) for hit in fact["match_ranges"])
+            return Verification("agreement" if actual == expected else "mismatch", execution, expected)
+        expected = index_reference.match(predicate, language, snapshot.spans, read, script=script, edits=edits)
         if execution.pruning_incident:
             return Verification("pruning_omission", execution, expected)
         disagreed = {ref for ref, ranges in expected.items() if execution.matches.get(ref) != ranges}
@@ -115,9 +180,35 @@ class IndexJobs:
             return Verification("pruning_omission", execution, expected)
         return Verification("agreement" if execution.matches == expected else "mismatch", execution, expected)
 
+    def _reference_fields(self, snapshot, span, first):
+        conn = snapshot.conn
+        tags, = conn.execute("SELECT restriction_tags FROM canonical.record"
+                             " WHERE tenant_id = %s AND revision_id = %s", (self.tenant, span.revision)).fetchone()
+        yield from (("tag", tag) for tag in tags)
+        if not first:
+            return
+        lease = self.unit_key(conn, span.revision)
+        with lexical.statement_deadline(conn, lease.deadline, self.clock):
+            for no, kind, ref, sealed in conn.execute(
+                    "SELECT declaration_no, declaration_kind, referent_ref, sealed FROM canonical.declaration"
+                    " WHERE tenant_id = %s AND revision_id = %s", (self.tenant, span.revision)):
+                if kind == "index_term":
+                    value = rendering.open_field(lease.use(self.clock), self.tenant, span.revision,
+                                                 f"declaration:{no}", sealed)["term"]
+                    if isinstance(value, str) and value:
+                        yield "declared", value
+                elif kind == "referent" and (snapshot.caller is None or authz.readable(conn, snapshot.caller, ref)):
+                    yield "referent", ref
+            lease.use(self.clock)
+
     def _record_prune_conflict(self, execution, snapshot, known_matches) -> bool:
-        pruned = (segment for segment in snapshot.segments if segment.identity in execution.pruned_segments)
-        if not execution.pruning_incident and not index.pruned_matches(pruned, snapshot.spans, known_matches):
+        routes = [(execution, analyzer.ORIGINAL)]
+        if execution.rendering is not None:
+            routes.append((execution.rendering, analyzer.RENDERING))
+        if not any(route.pruning_incident or index.pruned_matches(
+                (segment for segment in snapshot.segments if segment.identity in route.pruned_segments),
+                (span for span in snapshot.spans if span.representation == representation), known_matches)
+                   for route, representation in routes):
             return False
         self.stop_pruning()
         execution.pruning_incident = execution.pruning_disabled = True
@@ -152,16 +243,16 @@ class IndexJobs:
                                      "copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})
         return version
 
-    def schedule(self, *, span_trigger=SPAN_TRIGGER, age_trigger=AGE_TRIGGER) -> list[dict]:
+    def schedule(self, *, span_trigger=SPAN_TRIGGER, age_trigger=AGE_TRIGGER, tier="E1") -> list[dict]:
         """Catch up on each poll. Compact overlapping low-watermark delta before its bound."""
         work = []
         with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
             for scope, in c.execute("SELECT scope_id FROM canonical.scope WHERE tenant_id = %s", (self.tenant,)):
-                segments = index.published(c, self.tenant, scope)
-                ready = _ready(c, self.tenant, scope)
+                segments = index.published(c, self.tenant, scope, tier)
+                ready = _ready(c, self.tenant, scope, tier)
                 live = _key_row(c, self.tenant, "scope_index", scope)
                 if (ready is None or not segments or live is None or ready[0] != live[1]
-                        or _pending(c, self.tenant, scope) or any(s.version != analyzer.VERSION for s in segments)):
+                        or _pending(c, self.tenant, scope, tier) or any(s.version != VERSIONS[tier] for s in segments)):
                     mode = REBUILD
                 else:
                     low = min(s.last for s in segments)
@@ -176,24 +267,24 @@ class IndexJobs:
                         mode = APPEND
                     else:
                         continue
-                work.append({"scope": scope, "mode": mode})
+                work.append({"scope": scope, "mode": mode, **({"tier": tier} if tier == "E2" else {})})
         return work
 
-    def queue(self, scope, request_id) -> None:
+    def queue(self, scope, request_id, tier="E1") -> None:
         with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
             self.committer.require_local(c, scope=scope)
-            c.execute("INSERT INTO serving.e1_rebuild (request_id, tenant_id, scope_id) VALUES (%s,%s,%s)"
+            c.execute(f"INSERT INTO {table(tier, 'rebuild')} (request_id, tenant_id, scope_id) VALUES (%s,%s,%s)"
                       " ON CONFLICT DO NOTHING", (request_id, self.tenant, scope))
 
-    def request_status(self, scope, request_id) -> str:
+    def request_status(self, scope, request_id, tier="E1") -> str:
         with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
-            row = c.execute("SELECT completed_at FROM serving.e1_rebuild WHERE request_id = %s"
+            row = c.execute(f"SELECT completed_at FROM {table(tier, 'rebuild')} WHERE request_id = %s"
                             " AND tenant_id = %s AND scope_id = %s", (request_id, self.tenant, scope)).fetchone()
         if row is None:
             raise UpmsError("not_found_or_unauthorized")
         return "published" if row[0] is not None else "pending"
 
-    def begin(self, scope, mode) -> Job:
+    def begin(self, scope, mode, tier="E1") -> Job:
         def bind(txn):
             c = txn.conn
             self.committer.require_local(c, scope=scope)
@@ -202,11 +293,12 @@ class IndexJobs:
                 "SELECT s.owner, e.barrier_epoch FROM canonical.scope s JOIN canonical.epoch e"
                 " USING (scope_id, tenant_id) WHERE tenant_id = %s AND scope_id = %s",
                 (self.tenant, scope)).fetchone()
-            prior = index.published(c, self.tenant, scope)
-            ready = _ready(c, self.tenant, scope)
+            prior = index.published(c, self.tenant, scope, tier)
+            ready = _ready(c, self.tenant, scope, tier)
+            program = VERSIONS[tier]
             version = self._ensure_key(txn, scope)
             if mode == APPEND and (not ready or not prior or ready[0] != version
-                                   or any(s.version != analyzer.VERSION for s in prior)):
+                                   or any(s.version != program for s in prior)):
                 raise UpmsError("revision_conflict", reason="e1_requires_rebuild")
             first = max(s.last for s in prior) + 1 if mode == APPEND else 1
             last = txn.position - 1
@@ -223,12 +315,12 @@ class IndexJobs:
                 "manifest_id": manifest, "processor_identity": "indexer",
                 "input_revisions": [{"revision_id": rev, "source_classes": cls, "restriction_tags": tags}
                                     for rev, cls, tags, _ in inputs],
-                "versions": {"analyzer": analyzer.VERSION, "index_key": version},
+                "versions": {("analyzer" if tier == "E1" else "extractor"): program, "index_key": version},
                 "snapshot_position": last, "input_coverage": {"spans": sum(r[3] for r in inputs)}})
-            job = Job(index.Segment(identity, scope, first, last, version, analyzer.VERSION),
+            job = Job(index.Segment(identity, scope, first, last, version, program, tier=tier),
                       tuple(s.identity for s in prior), manifest, owner, classes, tags,
                       frozenset(row[0] for row in inputs), barrier, mode, txn.committed_at,
-                      _pending(c, self.tenant, scope) if mode == REBUILD else ())
+                      _pending(c, self.tenant, scope, tier) if mode == REBUILD else ())
             self._record(txn, job, identity, "uncertain")
             return job
 
@@ -239,8 +331,10 @@ class IndexJobs:
                               "home_scope": job.segment.scope, "owner": job.owner, "schema_version": 1,
                               "source_classes": job.classes, "restriction_tags": job.tags})
         txn.insert("processing", {
-            "revision_id": identity, "processing_kind": "e1_segment", "invoker": "indexer",
-            "input_manifest_ref": job.manifest, "program_version": analyzer.VERSION,
+            "revision_id": identity,
+            "processing_kind": "e1_segment" if job.segment.tier == "E1" else "e2_rule_extraction",
+            "invoker": "indexer",
+            "input_manifest_ref": job.manifest, "program_version": job.segment.version,
             "configuration_ref": job.mode, "outcome": outcome, "started_at": job.started_at,
             **({"output_ref": job.segment.identity, "completed_at": txn.committed_at}
                if outcome == "completed" else {})})
@@ -265,13 +359,36 @@ class IndexJobs:
                 self._check_barrier(c, job)
             return lease
 
+    def input_fields(self, job: Job, unit: str, offset: int) -> dict:
+        if job.segment.tier != "E2" or unit not in job.units:
+            raise UpmsError("forbidden", reason="index_attempt")
+        # The connection can obtain these fields only after begin committed its manifest.
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+            with c.transaction():
+                c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                self._check_barrier(c, job)
+                tags, declarations = e2.fields(c, self.tenant, unit)
+                sealed = c.execute("SELECT sealed FROM canonical.rendering WHERE tenant_id = %s AND revision_id = %s",
+                                   (self.tenant, unit)).fetchone()
+        encoded = canonical.dumps({
+            "tags": tags,
+            "declarations": [[no, kind, ref, bytes(body).hex()] for no, kind, ref, body in declarations],
+            "rendering": bytes(sealed[0]).hex() if sealed is not None else None,
+        })
+        end = offset + FIELD_PAGE_BYTES
+        if offset >= len(encoded):
+            raise UpmsError("plan_invalid", reason="index_fields_offset")
+        return {"chunk": encoded[offset:end].hex(), "next_offset": end if end < len(encoded) else None}
+
     def publish(self, job: Job) -> None:
         seg = job.segment
+        tier = seg.tier
+        body, ready, rebuild = (table(tier, part) for part in ("body", "ready", "rebuild"))
 
         def publish_(txn):
             c = txn.conn
             self._check_barrier(c, job)
-            prior = index.published(c, self.tenant, seg.scope)
+            prior = index.published(c, self.tenant, seg.scope, tier)
             live = _key_row(c, self.tenant, "scope_index", seg.scope)
             if tuple(s.identity for s in prior) != job.prior:
                 raise UpmsError("revision_conflict", reason="e1_publication")
@@ -280,31 +397,32 @@ class IndexJobs:
             # Hold staging until the publication transaction has committed.
             refs = c.execute(
                 "SELECT encode(sha256(summary), 'hex'), encode(sha256(statistics), 'hex')"
-                " FROM serving.e1_body WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s FOR SHARE",
+                f" FROM {body} WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s FOR SHARE",
                 (self.tenant, seg.scope, seg.identity)).fetchone()
             if refs is None or None in refs:
                 raise UpmsError("revision_conflict", reason="e1_staging")
             lease = self.index_key(c, seg.scope, seg.key_version)
-            check = index.key_check(lease.use(self.clock), self.tenant, seg.scope, seg.key_version)
+            check = index.key_check(lease.use(self.clock), self.tenant, seg.scope, seg.key_version, tier)
             del lease
             if job.mode != APPEND and prior:
                 c.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s"
                           " AND segment_id = ANY(%s)", (self.tenant, list(job.prior)))
             txn.insert("segment", {"segment_id": seg.identity, "scope_id": seg.scope,
-                                   "first_position": seg.first, "covered_watermark": seg.last, "tier": "E1",
-                                   "index_key_version": seg.key_version, "analyzer_version": seg.version,
+                                   "first_position": seg.first, "covered_watermark": seg.last, "tier": tier,
+                                   "index_key_version": seg.key_version,
+                                   ("analyzer_version" if tier == "E1" else "extractor_version"): seg.version,
                                    "state": "published", "summary_ref": refs[0], "stats_ref": refs[1]})
-            c.execute("DELETE FROM serving.e1_body b WHERE b.tenant_id = %s AND b.scope_id = %s"
+            c.execute(f"DELETE FROM {body} b WHERE b.tenant_id = %s AND b.scope_id = %s"
                       " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.segment_id = b.segment_id"
                       " AND s.tenant_id = b.tenant_id AND s.scope_id = b.scope_id AND s.state = 'published')",
                       (self.tenant, seg.scope))
-            c.execute("INSERT INTO serving.e1_ready (tenant_id, scope_id, key_version, key_check)"
+            c.execute(f"INSERT INTO {ready} (tenant_id, scope_id, key_version, key_check)"
                       " VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET"
                       " key_version = excluded.key_version, key_check = excluded.key_check",
                       (self.tenant, seg.scope, seg.key_version, check))
             self._record(txn, job, new_id(), "completed")
             if job.requests:
-                c.execute("UPDATE serving.e1_rebuild SET completed_at = %s WHERE tenant_id = %s AND scope_id = %s"
+                c.execute(f"UPDATE {rebuild} SET completed_at = %s WHERE tenant_id = %s AND scope_id = %s"
                           " AND request_id = ANY(%s)",
                           (txn.committed_at, self.tenant, seg.scope, list(job.requests)))
 

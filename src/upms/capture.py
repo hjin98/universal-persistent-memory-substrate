@@ -68,10 +68,10 @@ import psycopg
 from psycopg.types.json import Jsonb
 from dataclasses import dataclass
 
-from . import authz, canonical, crypto, lang
+from . import authz, canonical, crypto, lang, rendering
 from .committer import TERMINAL, CommitResult, Committer, Txn
 from .errors import UpmsError
-from .ids import new_id
+from .ids import is_id, new_id
 from .objectstore import ObjectStore, ObjectUnavailable
 
 MAX_INLINE_BYTES = 1 << 20
@@ -255,6 +255,16 @@ def save_note(committer: Committer, store: ObjectStore, *, principal: str, sessi
                     declarations=declarations, time_zone=None)
 
 
+def add_rendering(committer: Committer, store: ObjectStore, *, principal: str, session_id: str,
+                  request_id: str, scope: str, edit: rendering.Edit, marks: list[ClassRun],
+                  declarations: list[dict] | None) -> CommitResult:
+    source = Source("add_rendering", "author_rendering", "mcp", authz.Caller(principal, session_id),
+                    ("M", "R", "X"), "M", True)
+    return _capture(committer, store, source, request_id=request_id, scope=scope, text=b"",
+                    input_modes=marks, source_namespace="upms-mcp", source_message_id=None,
+                    declarations=declarations, time_zone=None, edit=edit)
+
+
 def _note_runs(text: bytes, marks: list[ClassRun]) -> list[ClassRun]:
     """The agent's R and X marks, in order and disjoint, with M filling the rest."""
     runs, pos = [], 0
@@ -292,7 +302,7 @@ def released_classes(conn, tenant: str, session_id: str, position: int) -> set[s
 def _capture(committer: Committer, store: ObjectStore, source: Source, *, request_id: str, scope: str,
              text: bytes, input_modes: list[ClassRun] | None, source_namespace: str,
              source_message_id: str | None, declarations: list[dict] | None,
-             time_zone: str | None) -> CommitResult:
+             time_zone: str | None, edit: rendering.Edit | None = None) -> CommitResult:
     caller = source.caller
     principal = caller.principal
     logical = {"scope": scope, "payload_sha256": hashlib.sha256(text).hexdigest(),
@@ -302,6 +312,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                "declarations": declarations or [], "time_zone": time_zone}
     if source.session_id is not None:
         logical["session"] = source.session_id
+    if edit is not None:
+        logical.update(edit.logical())
     equality = content_hmac(committer, source_namespace, source_message_id, text) \
         if source_message_id is not None else None
 
@@ -338,6 +350,20 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
     try:
         if source.declarations_required:
             _declarations_given(declarations)            # §8.4, before anything is stored
+        if edit is not None:
+            from . import reads
+
+            committer.check_open(scope)
+            with reads.read_snapshot(committer.conninfo) as c:
+                _authorize(c, caller, scope, committer.tenant_id)
+                _session_is_callers(c, caller, committer.tenant_id)
+                a, b = edit.authorize(c, committer.tenant_id, caller)
+                original = reads._text(committer, store, reads.target(c, caller, committer.tenant_id,
+                                                                    edit.revision))
+                text = rendering.apply(original[a:b], edit.edits)
+            input_modes = _note_runs(text, input_modes or [])
+            for insertion in edit.edits:
+                _never_store(insertion["basis"])
         decoded = _limits(text)                          # §8.2 steps 1-2, before anything is stored
         _never_store(decoded)
         runs = _class_runs(text, input_modes, source)
@@ -375,6 +401,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         # §5.2: the manifest is committed before the processor receives input (F-I3-13), and
         # eligibility is read and bound in this same fenced transaction (F-I6-05).
         _authorize(txn.conn, caller, scope, txn.tenant_id)   # bound again under the fence (F-I7-02)
+        if edit is not None:
+            edit.authorize(txn.conn, txn.tenant_id, caller)
         ok, config_revision = _language_processor_eligible(txn.conn, scope)
         if not ok:
             return False
@@ -406,6 +434,14 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         # span is tagged und, reported as degraded (core §7.4, §5.9; reading I-15; F-I5-06).
         spans = [(r.byte_start, r.byte_end, r.source_class,
                   lang.TaggedSpan(r.byte_start, r.byte_end, "und", "Zyyy", None)) for r in runs]
+    if edit is not None:
+        # A rendering represents one original span. Keep its positions continuous
+        # across insertions and source-class marks.
+        tags = {(t.language, t.script) for _, _, _, t in spans}
+        language, script = next(iter(tags)) if len(tags) == 1 else ("und", "Zyyy")
+        confidence = [t.confidence for _, _, _, t in spans if t.confidence is not None]
+        spans = [(0, len(text), "M", lang.TaggedSpan(0, len(text), language, script,
+                 min(confidence) if confidence and len(tags) == 1 else None))]
     key = os.urandom(crypto.KEY_BYTES)
     wrapped = committer.kms.wrap(scope_key_ref, key, crypto.wrap_context(committer.tenant_id, key_id, 1, rev))
     sealed = crypto.seal(key, committer.tenant_id, rev, "payload", text)
@@ -416,6 +452,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         dup = duplicate(txn)
         if dup is not None:
             return dup
+        if edit is not None:
+            edit.authorize(txn.conn, txn.tenant_id, caller)
         _quota(txn.conn, scope, len(text))
         record_classes = classes
         if source.session_id is not None:
@@ -424,7 +462,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         for d in declarations or []:
             if d.get("kind") == "referent":
                 # Readable as a read would serve it: rights, then containment (§14.6).
-                if not authz.readable(txn.conn, caller, str(d.get("referent_ref"))):
+                if not is_id(d.get("referent_ref")) or not authz.readable(txn.conn, caller, d["referent_ref"]):
                     raise UpmsError("declaration_referent_unreadable")
             elif d.get("kind") not in ("index_term", "none"):
                 raise UpmsError("capture_rejected", reason="declaration_kind")
@@ -441,7 +479,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             "wrapped_key": wrapped_now, "scope_key_ref": wrapper,
             "copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})
         txn._unit_keys[rev] = (key, committer.key_cache.clock())
-        txn.insert("record", {"revision_id": rev, "logical_id": new_id(), "kind": "event",
+        txn.insert("record", {"revision_id": rev, "logical_id": new_id(),
+                              "kind": "rendering" if edit is not None else "event",
                               "home_scope": scope, "owner": principal, "schema_version": 1,
                               "source_classes": record_classes})
         txn.insert("event", {
@@ -456,6 +495,14 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                                 "source_class": cls, "language": t.language, "script": t.script,
                                 "language_confidence": None if t.confidence is None
                                 else round(t.confidence, 3)})
+        if edit is not None:
+            txn.insert("rendering", {"revision_id": rev, "of_revision": edit.revision, "of_span": edit.span,
+                                     "edit_link_refs": edit.links(),
+                                     "sealed": txn.seal(rev, scope, "rendering",
+                                                        {"edits": edit.edits, "context_drawn_on": edit.context,
+                                                         "marks": logical["input_modes"]})})
+            txn.insert("ancestry_edge", {"child_revision": rev, "parent_ref": edit.revision,
+                                         "edge_kind": "renders"})
         # The frame holds only what the path authenticates (§8.4): the session and the speaker
         # it implies, the time and the scope; nothing is inferred from the content (FRAME-1).
         speaker = principal if source.session_id is None else f"session:{source.session_id}"
