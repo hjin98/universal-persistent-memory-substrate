@@ -1,7 +1,23 @@
-"""Capture by direct entry: ``capture_direct`` (D4 0.38 §8.1, §8.2, §8.4).
+"""Capture: the owner's direct entry (``capture_direct``) and an agent session's note
+(``save_note``) (D4 0.51 §8.1, §8.2, §8.4, §13.3; reading I-76).
 
-The owner's direct entry through ``upms``: source class A for typed spans and R
-for pasted or file input; no session, so no release ancestry (T63).
+**Direct entry** through ``upms``: source class A for typed spans and R for pasted or file
+input; no session, so no release ancestry (T63).
+
+**An agent session's note** through ``upms-mcp`` (``save_note``): every span is M unless the
+agent marks it as relayed (R: quoting the user or a pasted document) or external (X: a web
+page, tool output or undeclared connector field); marks can only add classes, so no call
+yields A or C (T64). The record carries **M plus the union of the source classes of every
+revision released to the session's context-sharing group up to the write's position**, read
+in the write's own transaction (§8.1). Declarations are required (``declarations_required``;
+exactly one entry of kind ``none`` is the explicit empty declaration, reading R-3). The
+context frame comes from authenticated metadata only: the session, the time and the scope;
+every other field is ``unknown`` (§8.4, FRAME-1). The write carries one exposure edge,
+``exposed_to_session_releases`` (§13.3). A note goes to a scope its session's owner owns,
+the owner's personal scope by default, under the session grant.
+
+Both share the pipeline below; only the classes, the frame, the event's channel and the
+exposure edge differ.
 
 Pipeline (§8.2):
 
@@ -115,12 +131,12 @@ def _never_store(text: str) -> None:
             raise UpmsError("never_store_match", category=category)
 
 
-def _class_runs(text: bytes, runs: list[ClassRun] | None) -> list[ClassRun]:
+def _class_runs(text: bytes, runs: list[ClassRun] | None, source: "Source") -> list[ClassRun]:
     if runs is None:
-        return [ClassRun(0, len(text), "R")]          # unknown input mode is R (§8.1)
+        return [ClassRun(0, len(text), source.default_class)]   # direct entry: unknown mode is R (§8.1)
     pos = 0
     for r in runs:
-        if r.source_class not in ("A", "R") or r.byte_start != pos or r.byte_end <= r.byte_start:
+        if r.source_class not in source.marks or r.byte_start != pos or r.byte_end <= r.byte_start:
             raise UpmsError("capture_rejected", reason="input_mode_marks")
         pos = r.byte_end
     if pos != len(text):
@@ -191,6 +207,23 @@ def ensure_published(committer: Committer, store: ObjectStore, revision_id: str)
     store.make_durable(unit, digest)
 
 
+@dataclass(frozen=True)
+class Source:
+    """What distinguishes one capture path from another."""
+
+    operation: str                  # the request's operation name (§6.2)
+    channel: str                    # event.channel
+    transmitter: str                # event.transmitter_identity
+    caller: authz.Caller            # the writer: the owner, with the session for an agent note
+    marks: tuple[str, ...]          # the classes a run may carry
+    default_class: str              # the class of the whole text when no run is given
+    declarations_required: bool
+
+    @property
+    def session_id(self) -> str | None:
+        return self.caller.session_id
+
+
 def _ingested(conn, tenant: str, namespace: str, message_id: str | None):
     if message_id is None:
         return None
@@ -204,25 +237,86 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                    scope: str, text: bytes, input_modes: list[ClassRun] | None = None,
                    source_namespace: str = "upms-cli", source_message_id: str | None = None,
                    declarations: list[dict] | None = None, time_zone: str | None = None) -> CommitResult:
-    caller = authz.Caller(principal)
+    source = Source("capture_direct", "direct_entry", "cli", authz.Caller(principal), ("A", "R"), "R", False)
+    return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
+                    input_modes=input_modes, source_namespace=source_namespace,
+                    source_message_id=source_message_id, declarations=declarations, time_zone=time_zone)
+
+
+def save_note(committer: Committer, store: ObjectStore, *, principal: str, session_id: str,
+              request_id: str, scope: str, text: bytes, marks: list[ClassRun] | None,
+              declarations: list[dict] | None) -> CommitResult:
+    """An agent session's note (§8.1): ``marks`` are the R and X runs; the rest is M."""
+    runs = None if marks is None else _note_runs(text, marks)
+    source = Source("save_note", "agent_note", "mcp", authz.Caller(principal, session_id), ("M", "R", "X"),
+                    "M", True)
+    return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
+                    input_modes=runs, source_namespace="upms-mcp", source_message_id=None,
+                    declarations=declarations, time_zone=None)
+
+
+def _note_runs(text: bytes, marks: list[ClassRun]) -> list[ClassRun]:
+    """The agent's R and X marks, in order and disjoint, with M filling the rest."""
+    runs, pos = [], 0
+    for m in sorted(marks, key=lambda r: r.byte_start):
+        if m.source_class not in ("R", "X") or m.byte_start < pos or m.byte_end <= m.byte_start \
+                or m.byte_end > len(text):
+            raise UpmsError("capture_rejected", reason="input_mode_marks")
+        if m.byte_start > pos:
+            runs.append(ClassRun(pos, m.byte_start, "M"))
+        runs.append(m)
+        pos = m.byte_end
+    if pos < len(text):
+        runs.append(ClassRun(pos, len(text), "M"))
+    return runs
+
+
+def released_classes(conn, tenant: str, session_id: str, position: int) -> set[str]:
+    """The source classes of every revision released to the session's context-sharing group up
+    to ``position`` (§8.1): what UPMS knows the session had."""
+    from . import release, sessions
+    group = sessions.group_of(conn, session_id, position, tenant)
+    if group is None:
+        raise UpmsError("not_found_or_unauthorized")
+    covered = release.releases_covered(conn, group, position, tenant)
+    if not covered:
+        return set()
+    rows = conn.execute(
+        "SELECT DISTINCT unnest(r.source_classes) FROM canonical.record r"
+        " WHERE r.tenant_id = %s AND r.revision_id IN (SELECT jsonb_array_elements_text(l.released_revisions)"
+        "  FROM canonical.release l WHERE l.tenant_id = %s AND l.release_id = ANY(%s))",
+        (tenant, tenant, covered)).fetchall()
+    return {r[0] for r in rows}
+
+
+def _capture(committer: Committer, store: ObjectStore, source: Source, *, request_id: str, scope: str,
+             text: bytes, input_modes: list[ClassRun] | None, source_namespace: str,
+             source_message_id: str | None, declarations: list[dict] | None,
+             time_zone: str | None) -> CommitResult:
+    caller = source.caller
+    principal = caller.principal
     logical = {"scope": scope, "payload_sha256": hashlib.sha256(text).hexdigest(),
                "input_modes": None if input_modes is None
                else [[r.byte_start, r.byte_end, r.source_class] for r in input_modes],
                "source_namespace": source_namespace, "source_message_id": source_message_id,
                "declarations": declarations or [], "time_zone": time_zone}
+    if source.session_id is not None:
+        logical["session"] = source.session_id
     equality = content_hmac(committer, source_namespace, source_message_id, text) \
         if source_message_id is not None else None
 
     def authorize(txn: Txn) -> None:
         committer.check_open(scope)
         _authorize(txn.conn, caller, scope, txn.tenant_id)
+        if source.session_id is not None:
+            _session_is_callers(txn.conn, caller, txn.tenant_id)
 
     with psycopg.connect(committer.conninfo, autocommit=True) as c:
         result_scope = committer.result_scope_for(c, principal, scope)
 
     def commit(apply) -> CommitResult:
         return committer.commit(principal=principal, request_id=request_id,
-                                operation="capture_direct", logical_args=logical,
+                                operation=source.operation, logical_args=logical,
                                 result_scope=result_scope, authorize=authorize, apply=apply)
 
     def finish(result: CommitResult) -> CommitResult:
@@ -242,14 +336,18 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
         raise UpmsError("capture_rejected", reason="ingestion_identity_conflict")
 
     try:
+        if source.declarations_required:
+            _declarations_given(declarations)            # §8.4, before anything is stored
         decoded = _limits(text)                          # §8.2 steps 1-2, before anything is stored
         _never_store(decoded)
-        runs = _class_runs(text, input_modes)
+        runs = _class_runs(text, input_modes, source)
         if not all(_on_boundary(text, r.byte_start) and _on_boundary(text, r.byte_end) for r in runs):
             raise UpmsError("capture_rejected", reason="input_mode_marks")
         committer.check_open(scope)                      # contained at start-up (F-I6-04)
         with psycopg.connect(committer.conninfo, autocommit=True) as c:
             _authorize(c, caller, scope, committer.tenant_id)
+            if source.session_id is not None:
+                _session_is_callers(c, caller, committer.tenant_id)
             if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:
                 # Resolved inside the commit, before quota (equal bytes: the same event).
                 return finish(commit(lambda txn: duplicate(txn) or _never_new(txn)))
@@ -265,6 +363,9 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
 
     rev, run_id, key_id = new_id(), new_id(), new_id()
     classes = sorted({r.source_class for r in runs})
+    if source.session_id is not None:
+        classes = sorted(set(classes) | {"M"})           # model-derived (§8.1); the release union
+                                                         # is added in the commit, below
     # UPMS processing outputs carry M plus their inputs' classes (D4 §9.2; F-I5-07); the
     # event keeps its observed classes.
     processing_classes = sorted(set(classes) | {"M"})
@@ -316,6 +417,10 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
         if dup is not None:
             return dup
         _quota(txn.conn, scope, len(text))
+        record_classes = classes
+        if source.session_id is not None:
+            record_classes = sorted(set(classes) | released_classes(txn.conn, txn.tenant_id,
+                                                                    source.session_id, txn.position))
         for d in declarations or []:
             if d.get("kind") == "referent":
                 if "r" not in authz.rights_on(txn.conn, caller, str(d.get("referent_ref"))):
@@ -337,25 +442,32 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
         txn._unit_keys[rev] = (key, committer.key_cache.clock())
         txn.insert("record", {"revision_id": rev, "logical_id": new_id(), "kind": "event",
                               "home_scope": scope, "owner": principal, "schema_version": 1,
-                              "source_classes": classes})
+                              "source_classes": record_classes})
         txn.insert("event", {
-            "revision_id": rev, "channel": "direct_entry", "witness_principal": principal,
-            "transmitter_identity": "cli", "source_namespace": source_namespace,
+            "revision_id": rev, "channel": source.channel, "witness_principal": principal,
+            "transmitter_identity": source.transmitter, "source_namespace": source_namespace,
             "source_message_id": source_message_id, "observed_at": txn.committed_at,
             "observed_precision": "exact", "payload_ref": payload_ref, "payload_bytes": len(text),
-            "content_hmac": equality,
+            "content_hmac": equality, "session_id": source.session_id,
             "declarations_state": "present" if declarations else "not_required"})
         for no, (a, b, cls, t) in enumerate(spans):
             txn.insert("span", {"revision_id": rev, "span_no": no, "byte_start": a, "byte_end": b,
                                 "source_class": cls, "language": t.language, "script": t.script,
                                 "language_confidence": None if t.confidence is None
                                 else round(t.confidence, 3)})
+        # The frame holds only what the path authenticates (§8.4): the session and the speaker
+        # it implies, the time and the scope; nothing is inferred from the content (FRAME-1).
+        speaker = principal if source.session_id is None else f"session:{source.session_id}"
         txn.insert("context_frame", {
-            "revision_id": rev, "session_unknown": False, "frame_time": txn.committed_at,
-            "time_zone": time_zone, "frame_scope": scope, "preceding_turn_refs": Jsonb("unknown"),
+            "revision_id": rev, "session_id": source.session_id, "session_unknown": False,
+            "frame_time": txn.committed_at, "time_zone": time_zone, "frame_scope": scope,
+            "preceding_turn_refs": Jsonb("unknown"),
             "sealed": txn.seal(rev, scope, "context_frame", {
-                "speaker": principal, "addressees": "unknown", "task_ref": "unknown",
+                "speaker": speaker, "addressees": "unknown", "task_ref": "unknown",
                 "project_ref": "unknown", "files_in_use": "unknown"})})
+        if source.session_id is not None:
+            from . import release
+            release.exposure_edge(txn, rev, source.session_id)     # §13.3
         for no, d in enumerate(declarations or []):
             txn.insert("declaration", {
                 "revision_id": rev, "declaration_no": no, "declaration_kind": d["kind"],
@@ -369,7 +481,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                                          (scope,)).fetchone()[0]
             # Under containment, language processing is deferred (§14.6, §8.3); otherwise the
             # scope's configuration does not bind the identifier (I-15).
-            return {"revision_id": rev, "spans": len(spans),
+            return {"revision_id": rev, "spans": len(spans), "source_classes": record_classes,
                     "language_tags": "deferred_contained" if contained else "processor_ineligible"}
         output = new_id()
         txn.insert("record", {"revision_id": output, "logical_id": output, "kind": "processing",
@@ -382,7 +494,7 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
             "started_at": txn.committed_at, "completed_at": txn.committed_at})
         txn.advance_epoch(scope)
         txn.outbox("event_committed", [rev])
-        return {"revision_id": rev, "spans": len(spans)}
+        return {"revision_id": rev, "spans": len(spans), "source_classes": record_classes}
 
     return finish(commit(apply))
 
@@ -397,6 +509,23 @@ def _authorize(conn, caller: authz.Caller, scope: str, tenant: str) -> None:
     if row is None or row[0] != caller.principal:
         raise UpmsError("not_found_or_unauthorized")
     authz.require_scope(conn, caller, scope, "w")
+
+
+def _session_is_callers(conn, caller: authz.Caller, tenant: str) -> None:
+    """An agent note's session is the writer's own, in this tenant, and not ended."""
+    if conn.execute("SELECT 1 FROM canonical.session WHERE session_id = %s AND principal_id = %s"
+                    " AND tenant_id = %s AND ended_by_restore IS NULL",
+                    (caller.session_id, caller.principal, tenant)).fetchone() is None:
+        raise UpmsError("not_found_or_unauthorized")
+
+
+def _declarations_given(declarations: list[dict] | None) -> None:
+    """§8.4: required from an agent session; exactly one ``none`` entry is the explicit empty
+    declaration, and ``none`` beside another entry is not a declaration (reading R-3)."""
+    if not declarations:
+        raise UpmsError("declarations_required")
+    if any(d.get("kind") == "none" for d in declarations) and len(declarations) != 1:
+        raise UpmsError("capture_rejected", reason="declaration_kind")
 
 
 def _never_new(txn: Txn) -> dict:

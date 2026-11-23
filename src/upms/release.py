@@ -25,9 +25,17 @@ reading I-3): the failure is about the acknowledgement fence, not the commit.
 ``exposed_to_session_releases`` naming the session's context-sharing group and
 the write's commit position; direct entry carries none.
 
-Not here yet: the result's ``C_ref`` and ``E_ref`` and size-only accounting
-entries (§13.1, §10.10), which need two release columns the schema adds after
-the current review; and the ``revoked`` control on a fenced release's record.
+**Accounting** (§13.1, §10.10; schema version 7). A release record carries the result's
+``C_ref`` and ``E_ref`` in the reference tokens its ``size_unit`` names, and the session task
+whose returned-content allowance it draws down. The draw-down is checked in the release's own
+transaction under the task's lock (a transaction-scoped advisory lock), so the committed content of one task
+never exceeds its allowance; a release that would overdraw it is refused with ``Overdrawn``
+and reassembled by its caller under the new remainder. A response without memory content
+commits a **size-only entry** (``account``): no item, ``C_ref`` 0, its ``E_ref``.
+
+**Revocation** (§13.2). A barrier that fences a right whose release record has committed adds
+an attributed ``release_revocation`` control naming that release.
+
 These transitions are internal ``upmsd`` transactions, fenced like every
 canonical write, but not client requests, so they carry no idempotency row.
 """
@@ -81,6 +89,59 @@ def _move(conn: psycopg.Connection, tenant: str, right_id: str, frm: tuple[str, 
 
 
 @dataclass(frozen=True)
+class Sizes:
+    """A result's two parts in reference tokens, and the unit they are counted in (§10.10)."""
+
+    c_ref: int
+    e_ref: int
+    unit: str
+
+
+@dataclass(frozen=True)
+class Allowance:
+    """The session task a release draws from, and the allowance a new task starts with."""
+
+    task_key: str
+    initial: int
+
+
+class Overdrawn(Exception):
+    """The release would take the task past its allowance; ``remaining`` is what is left."""
+
+    def __init__(self, remaining: int) -> None:
+        self.remaining = remaining
+
+
+class Reassemble(Exception):
+    """An item failed its read at the release commit; the response must be assembled again."""
+
+
+def allowance_remaining(conn: psycopg.Connection, tenant: str, session_id: str, allowance: Allowance,
+                        txn: Txn | None = None) -> int:
+    """What is left of the task's returned-content allowance: its grant less every committed
+    release's ``C_ref`` for the task. Inside a release's transaction (``txn``) the task's row is
+    created if new and locked, so concurrent releases of one task draw down one after another
+    (§10.10)."""
+    if txn is not None:
+        # The task's lock for the rest of the transaction; the row stays append-only, so the lock
+        # is advisory rather than a row lock, which would need UPDATE on the table.
+        txn.conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                         (f"upms/task_allowance|{tenant}|{session_id}|{allowance.task_key}",))
+        txn.conn.execute(
+            "INSERT INTO canonical.task_allowance (tenant_id, session_id, task_key, commit_position,"
+            " committed_at, content_ref_tokens) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (tenant, session_id, allowance.task_key, txn.position, txn.committed_at, allowance.initial))
+    row = conn.execute("SELECT content_ref_tokens FROM canonical.task_allowance WHERE tenant_id = %s"
+                       " AND session_id = %s AND task_key = %s",
+                       (tenant, session_id, allowance.task_key)).fetchone()
+    granted = allowance.initial if row is None else row[0]
+    spent = conn.execute("SELECT coalesce(sum(c_ref), 0) FROM canonical.release WHERE tenant_id = %s"
+                         " AND session_id = %s AND task_key = %s",
+                         (tenant, session_id, allowance.task_key)).fetchone()[0]
+    return max(0, granted - int(spent))
+
+
+@dataclass(frozen=True)
 class Held:
     right_id: str
     epochs: dict[str, int]
@@ -108,7 +169,9 @@ def hold(committer: Committer, *, scopes: list[str], connection_id: str, process
 
 
 def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation: str,
-           items: list[str], plan_ref: str | None = None) -> dict:
+           items: list[str], plan_ref: str | None = None, release_id: str | None = None,
+           sizes: Sizes | None = None, allowance: Allowance | None = None,
+           require_all: bool = False) -> dict:
     """Commit the release record for ``items`` (record revisions) under ``held`` (§13.1, §13.2).
 
     Each item must still be readable by the caller at this commit; an item that
@@ -117,9 +180,15 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
     right records the current epochs. A right that is no longer ``held`` (for
     example fenced) cannot commit: ``release_revoked``. If the release record
     cannot commit, the caller gets ``release_unavailable`` and nothing else.
+
+    An agent-facing result passes its pre-allocated ``release_id`` (its envelope names it),
+    its ``sizes`` and its task ``allowance``, and ``require_all``: an item failing its read then
+    raises ``Reassemble`` instead of being removed, since the response already carries it, and
+    a release that would overdraw the allowance raises ``Overdrawn``.
     """
     try:
-        return _internal(committer, lambda txn: _commit(txn, held, caller, operation, items, plan_ref))
+        return _internal(committer, lambda txn: _commit(txn, held, caller, operation, items, plan_ref,
+                                                        release_id, sizes, allowance, require_all))
     except UpmsError:
         raise
     except psycopg.Error:
@@ -127,7 +196,8 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
 
 
 def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: list[str],
-            plan_ref: str | None) -> dict:
+            plan_ref: str | None, release_id: str | None, sizes: Sizes | None,
+            allowance: Allowance | None, require_all: bool) -> dict:
     state, scopes, recorded, _ = _state(txn.conn, txn.tenant_id, held.right_id)
     if state != "held":
         raise UpmsError("release_revoked")
@@ -144,6 +214,8 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
         "SELECT revision_id FROM canonical.record WHERE tenant_id = %s AND revision_id = ANY(%s)",
         (txn.tenant_id, items))}
     released = [i for i in items if i in same_tenant and "r" in authz.rights_on(txn.conn, caller, i)]
+    if require_all and len(released) != len(items):
+        raise Reassemble()
     item_scopes = {r[0] for r in txn.conn.execute(
         "SELECT DISTINCT home_scope FROM canonical.record WHERE revision_id = ANY(%s)", (released,))}
     if not item_scopes <= set(scopes):
@@ -153,18 +225,53 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
         # The epochs moved since the check: the read above is the revalidation (§13.2).
         txn.conn.execute("UPDATE canonical.release_right SET barrier_epochs_at_check = %s"
                          " WHERE right_id = %s", (Jsonb(current), held.right_id))
-    release_id = new_id()
-    scope_of_record = sorted(scopes)[0]
-    txn.insert("record", {"revision_id": release_id, "logical_id": release_id, "kind": "release",
-                          "home_scope": scope_of_record, "owner": caller.principal, "schema_version": 1,
-                          "source_classes": ["M"] if caller.session_id else ["A"]})
-    txn.insert("release", {"release_id": release_id, "principal": caller.principal,
-                           "session_id": caller.session_id, "operation": operation,
-                           "plan_ref": plan_ref, "released_revisions": released})
+    if allowance is not None:
+        if caller.session_id is None or sizes is None:
+            raise ValueError("a task allowance belongs to a session's sized release")
+        left = allowance_remaining(txn.conn, txn.tenant_id, caller.session_id, allowance, txn)
+        if sizes.c_ref > left:
+            raise Overdrawn(left)
+    release_id = release_id or new_id()
+    _release_row(txn, release_id, sorted(scopes)[0], caller, operation, "content", released, plan_ref,
+                 sizes, allowance)
     txn.conn.execute("UPDATE canonical.release_right SET state = 'committed', release_id = %s"
                      " WHERE right_id = %s", (release_id, held.right_id))
     return {"release_id": release_id, "released": released,
             "withheld": [i for i in items if i not in released], "position": txn.position}
+
+
+def _release_row(txn: Txn, release_id: str, home_scope: str, caller: authz.Caller, operation: str,
+                 kind: str, released: list[str], plan_ref: str | None, sizes: Sizes | None,
+                 allowance: Allowance | None) -> None:
+    txn.insert("record", {"revision_id": release_id, "logical_id": release_id, "kind": "release",
+                          "home_scope": home_scope, "owner": caller.principal, "schema_version": 1,
+                          "source_classes": ["M"] if caller.session_id else ["A"]})
+    row = {"release_id": release_id, "principal": caller.principal, "session_id": caller.session_id,
+           "operation": operation, "plan_ref": plan_ref, "released_revisions": released,
+           "entry_kind": kind}
+    if sizes is not None:
+        row.update(c_ref=sizes.c_ref, e_ref=sizes.e_ref, size_unit=sizes.unit)
+    if allowance is not None:
+        row["task_key"] = allowance.task_key
+    txn.insert("release", row)
+
+
+def account(committer: Committer, *, caller: authz.Caller, operation: str, home_scope: str,
+            release_id: str, e_ref: int, unit: str, allowance: Allowance | None = None) -> dict:
+    """A size-only accounting entry for a result without memory content (§13.1): no item,
+    ``C_ref`` 0 and the envelope's ``E_ref``. If it cannot commit, the caller gets
+    ``release_unavailable`` and nothing else."""
+    def fn(txn: Txn) -> dict:
+        txn._committer.require_local(txn.conn, principal=caller.principal, session=caller.session_id)
+        _release_row(txn, release_id, home_scope, caller, operation, "size_only", [], None,
+                     Sizes(0, e_ref, unit), allowance if caller.session_id is not None else None)
+        return {"release_id": release_id, "position": txn.position}
+    try:
+        return _internal(committer, fn)
+    except UpmsError:
+        raise
+    except psycopg.Error:
+        raise UpmsError("release_unavailable") from None
 
 
 def begin_send(committer: Committer, right_id: str) -> None:
@@ -207,23 +314,39 @@ class Fence:
     cutoff: dict[str, int]
 
 
-def fence(txn: Txn, scopes: list[str]) -> Fence:
+def fence(txn: Txn, scopes: list[str], by: str | None = None) -> Fence:
     """In a barrier's committing transaction: advance the scopes' barrier epochs and fence every
-    ``held`` or ``committed`` right over them recorded at an older epoch (§13.2)."""
+    ``held`` or ``committed`` right over them recorded at an older epoch (§13.2). ``by`` is the
+    principal the barrier is attributed to; each fenced right whose release record has
+    committed gets a ``release_revocation`` control by it."""
     for s in scopes:
         txn.advance_epoch(s, evidence=False, barrier=True)   # applied when the transaction finishes
     current = _epochs(txn.conn, txn.tenant_id, scopes)
     cutoff = {s: e + 1 for s, e in current.items()}           # the epoch this barrier establishes
     fenced = []
-    for right, rscopes, recorded in txn.conn.execute(
-            "SELECT right_id, release_scope_set, barrier_epochs_at_check FROM canonical.release_right"
+    for right, rscopes, recorded, release_id in txn.conn.execute(
+            "SELECT right_id, release_scope_set, barrier_epochs_at_check, release_id"
+            " FROM canonical.release_right"
             " WHERE tenant_id = %s AND state IN ('held', 'committed') FOR UPDATE",
             (txn.tenant_id,)).fetchall():
         if any(s in rscopes and recorded.get(s, -1) < cutoff[s] for s in cutoff):
             txn.conn.execute("UPDATE canonical.release_right SET state = 'fenced' WHERE right_id = %s",
                              (right,))
             fenced.append(right)
+            if release_id is not None and by is not None:
+                _revoke(txn, release_id, by)
     return Fence(fenced, cutoff)
+
+
+def _revoke(txn: Txn, release_id: str, by: str) -> None:
+    """The attributed ``revoked`` control on a fenced release's record (§13.2)."""
+    home = txn.conn.execute("SELECT home_scope FROM canonical.record WHERE revision_id = %s AND tenant_id = %s",
+                            (release_id, txn.tenant_id)).fetchone()[0]
+    control = new_id()
+    txn.insert("record", {"revision_id": control, "logical_id": control, "kind": "control",
+                          "home_scope": home, "owner": by, "schema_version": 1, "source_classes": ["A"]})
+    txn.insert("control", {"revision_id": control, "control_kind": "release_revocation",
+                           "target_refs": [release_id], "state": "revoked", "reason_class": "barrier"})
 
 
 def wait_for_senders(committer: Committer, cutoff: dict[str, int],

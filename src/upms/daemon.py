@@ -14,14 +14,25 @@ through the start-up gate (``credentials.Authenticator``, I-57); the owner's mus
 tenant's human user and the transmitter's a ``cli`` or ``mcp`` service principal. Any failure
 is ``unauthenticated`` and nothing else, and the connection closes.
 
-**Operations of this increment** (increment 8a):
+**Operations** (increments 8a and 8b):
 
 - ``ping``;
 - ``session_open`` (§4.3), only through ``mcp``, once per connection, under the configured
   session binding (profile §3.2: conservative, D-177);
 - ``capture_direct`` (§8.1), only through ``cli``: the owner's direct entry, with no session;
 - ``config_apply`` (§17), only through ``cli``: the owner's direct entry of the configuration
-  file ``upmsd`` was started with.
+  file ``upmsd`` was started with;
+- ``save_note`` (§8.1, §8.4) and ``expand`` (§10.8), only through ``mcp`` and only in the
+  connection's session. Each answer is an agent-facing result (``delivery``): the rendered
+  envelope, the content if any, and for content the release right; every refusal of these
+  operations is itself a size-accounted envelope, except ``release_unavailable``;
+- ``begin_send`` and ``end_send`` (§13.2), only through ``mcp``, for a right this connection
+  was handed.
+
+**The send owner's process** (§13.2; reading I-81). At accept ``upmsd`` takes a process handle
+on the peer (``SO_PEERPIDFD``, else ``pidfd_open`` on the peer's process ID). When a connection
+closes, its rights still ``sending`` become ``uncertain``, and ``aborted`` once the handle
+shows the process has exited; rights handed over but never begun are cancelled.
 
 While the file's digest is not the newest configuration revision (``pending``), ``upmsd``
 serves ``ping`` and ``config_apply`` only; every other operation gets
@@ -34,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import select
 import socket
 import stat
 import struct
@@ -44,7 +56,7 @@ from dataclasses import dataclass, field
 
 import psycopg
 
-from . import capture, config, credentials, crypto, sessions
+from . import authz, capture, config, credentials, crypto, delivery, reads, refsize, release, sessions
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError
@@ -69,7 +81,8 @@ class Instance:
     """What ``upmsd`` holds for one configured instance. ``core_conninfo`` and ``kms`` default to
     the configuration's; tests pass a TCP connection and their own key store."""
 
-    def __init__(self, cfg: config.Config, *, core_conninfo: str | None = None, kms=None) -> None:
+    def __init__(self, cfg: config.Config, *, core_conninfo: str | None = None, kms=None, sizer=None,
+                 failpoints: delivery.Failpoints | None = None) -> None:
         self.cfg = cfg
         self.core_conninfo = core_conninfo or cfg.core_conninfo()
         self.kms = kms if kms is not None else crypto.LocalKeyStore(cfg.key_store, create=False)
@@ -80,6 +93,21 @@ class Instance:
         self.places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
         self.authenticator = credentials.Authenticator(self.core_conninfo, self.kms)
         self.store = ObjectStore(cfg.objects)
+        # Reference tokens from the pinned encoding file; without it no agent-facing result can be
+        # sized, so none is released (reading I-74).
+        if sizer is None:
+            try:
+                sizer = refsize.ReferenceTokens(refsize.default_path(cfg.data_dir))
+            except refsize.TokenizerUnavailable:
+                _log("tokenizer_unavailable")
+        self.sizer = sizer
+        self.delivery = delivery.Delivery(self.committer, sizer, failpoints) if sizer is not None else None
+
+    @property
+    def server_key(self) -> bytes:
+        """The server key tokens are bound to (§5.1); read when used, so a provisioning after
+        construction is seen."""
+        return credentials.server_key(self.kms)
 
     def start(self) -> None:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
@@ -105,6 +133,38 @@ class Peer:
     gid: int
 
 
+SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)       # Linux 6.5 and later
+
+
+class ProcessHandle:
+    """A handle on the peer's process, taken at accept: ``wait`` returns once it has exited."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+    @classmethod
+    def of(cls, sock: socket.socket, pid: int) -> "ProcessHandle | None":
+        try:
+            return cls(sock.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD))
+        except OSError:
+            pass
+        try:
+            return cls(os.pidfd_open(pid))
+        except (OSError, AttributeError):
+            return None
+
+    def wait(self, timeout: float | None = None) -> bool:
+        p = select.poll()
+        p.register(self.fd, select.POLLIN)
+        return bool(p.poll(None if timeout is None else int(timeout * 1000)))
+
+    def close(self) -> None:
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
 def peer_credentials(sock: socket.socket) -> Peer:
     raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     pid, uid, gid = struct.unpack("3i", raw)
@@ -124,6 +184,9 @@ class Connection:
     transmitter: str | None = None
     transmitter_name: str | None = None
     session_id: str | None = None
+    process: ProcessHandle | None = None
+    rights: set = field(default_factory=set)
+    _home: str | None = None
 
     # -------------------------------------------------- hello
     def hello(self, frame: dict) -> dict:
@@ -240,6 +303,137 @@ class Connection:
         return _commit_result(r)
 
 
+    # -------------------------------------------------- 8b: agent-facing results
+    def _caller(self) -> authz.Caller:
+        if self.session_id is None:
+            raise UpmsError("forbidden", reason="session_required")
+        if self.daemon.instance.delivery is None:
+            raise UpmsError("release_unavailable")             # nothing can be sized (I-74)
+        return authz.Caller(self.owner, self.session_id)
+
+    def _home_scope(self) -> str:
+        if self._home is None:
+            inst = self.daemon.instance
+            with psycopg.connect(inst.core_conninfo, autocommit=True) as c:
+                self._home = inst.committer.result_scope_for(c, self.owner, None)
+        return self._home
+
+    def _refusal(self, caller: authz.Caller, operation: str, e: UpmsError, task_ref) -> dict:
+        """A refusal to an agent session is an envelope with its own size-only entry (§10.10)."""
+        if e.code in ("release_unavailable", "release_revoked"):
+            raise UpmsError(e.code)
+        return self.daemon.instance.delivery.acknowledge(
+            caller=caller, operation=operation, home_scope=self._home_scope(),
+            task_ref=task_ref if isinstance(task_ref, str) and 0 < len(task_ref) <= 128 else None,
+            error=e.to_dict()).frame()
+
+    def op_save_note(self, args: dict) -> dict:
+        inst, caller = self.daemon.instance, self._caller()
+        task_ref = args.get("task_ref")
+        try:
+            if set(args) - {"request_id", "text", "marks", "declarations", "task_ref", "scope"}:
+                raise UpmsError("plan_invalid", reason="argument")
+            if task_ref is not None and not (isinstance(task_ref, str) and 0 < len(task_ref) <= 128):
+                raise UpmsError("plan_invalid", reason="task_ref")
+            text = args.get("text")
+            if not isinstance(text, str):
+                raise UpmsError("capture_rejected", reason="text")
+            marks = args.get("marks", [])
+            if not isinstance(marks, list) or not all(
+                    isinstance(m, list) and len(m) == 3 and type(m[0]) is int and type(m[1]) is int
+                    and isinstance(m[2], str) for m in marks):
+                raise UpmsError("capture_rejected", reason="input_mode_marks")
+            decl = args.get("declarations")
+            if decl is not None and not (isinstance(decl, list) and all(isinstance(d, dict) for d in decl)):
+                raise UpmsError("capture_rejected", reason="declaration_kind")
+            scope = args.get("scope") or self._home_scope()
+            if not is_id(scope):
+                raise UpmsError("not_found_or_unauthorized")
+            r = capture.save_note(inst.committer, inst.store, principal=self.owner, session_id=self.session_id,
+                                  request_id=_request(args), scope=scope, text=text.encode("utf-8"),
+                                  marks=[capture.ClassRun(a, b, c) for a, b, c in marks],
+                                  declarations=decl)
+        except UpmsError as e:
+            return self._refusal(caller, "save_note", e, task_ref)
+        if r.outcome != "committed" or "error" in r.result:
+            return self._refusal(caller, "save_note", UpmsError(r.result["error"], **{
+                k: v for k, v in r.result.items() if k != "error"}), task_ref)
+        # Writes echo nothing: identities, status and counts (§10.10).
+        ack = {"revision_id": r.result["revision_id"], "spans": r.result.get("spans"),
+               "source_classes": r.result.get("source_classes"), "declarations": len(decl or []),
+               "replayed": r.replayed}
+        return inst.delivery.acknowledge(caller=caller, operation="save_note", home_scope=self._home_scope(),
+                                         task_ref=task_ref, result=ack).frame()
+
+    def op_expand(self, args: dict) -> dict:
+        inst, caller = self.daemon.instance, self._caller()
+        try:
+            out = reads.expand(inst.delivery, inst.store, inst.server_key, caller=caller,
+                               connection_id=self.connection_id, process_id=str(self.peer.pid), args=args,
+                               home_scope=self._home_scope())
+        except UpmsError as e:
+            return self._refusal(caller, "expand", e, args.get("task_ref"))
+        if out.right_id is not None:
+            self.rights.add(out.right_id)
+        return out.frame()
+
+    def _own_right(self, args: dict) -> str:
+        right = args.get("right_id")
+        if right not in self.rights:
+            raise UpmsError("not_found_or_unauthorized")       # only a right this connection was handed
+        return right
+
+    def op_begin_send(self, args: dict) -> dict:
+        right = self._own_right(args)
+        try:
+            release.begin_send(self.daemon.instance.committer, right)
+        except UpmsError as e:
+            self.rights.discard(right)
+            raise UpmsError(e.code) from None
+        return {"state": "sending"}
+
+    def op_end_send(self, args: dict) -> dict:
+        right = self._own_right(args)
+        release.end_send(self.daemon.instance.committer, right)
+        self.rights.discard(right)
+        return {"state": "sent"}
+
+    def closed(self) -> None:
+        """The connection is gone (§13.2): a right still sending is uncertain until the process
+        is seen to exit, then aborted; a right handed over but never begun is cancelled."""
+        committer = self.daemon.instance.committer
+        uncertain = []
+        for right in sorted(self.rights):
+            try:
+                with psycopg.connect(committer.conninfo, autocommit=True) as c:
+                    state = c.execute("SELECT state FROM canonical.release_right WHERE right_id = %s"
+                                      " AND tenant_id = %s", (right, committer.tenant_id)).fetchone()
+                if state is None:
+                    continue
+                if state[0] == "sending":
+                    release.connection_lost(committer, right)
+                    uncertain.append(right)
+                elif state[0] in release.OPEN_STATES:
+                    release.cancel(committer, right)
+            except Exception as e:  # noqa: BLE001: content-free; the right stays blocking
+                _log("right_unsettled", connection=self.connection_id, kind=type(e).__name__)
+        self.rights.clear()
+        if uncertain and self.process is not None:
+            threading.Thread(target=self._abort_on_exit, args=(uncertain,), daemon=True).start()
+        elif self.process is not None:
+            self.process.close()
+
+    def _abort_on_exit(self, rights: list[str]) -> None:
+        try:
+            self.process.wait()
+            for right in rights:
+                release.process_exited(self.daemon.instance.committer, right)
+        except Exception as e:  # noqa: BLE001
+            _log("right_unsettled", connection=self.connection_id, kind=type(e).__name__)
+        finally:
+            self.process.close()
+
+
 def _short(v: object) -> bool:
     return isinstance(v, str) and 0 < len(v) <= MAX_TEXT_FIELD
 
@@ -262,6 +456,10 @@ OPERATIONS = {
     "session_open": (("mcp",), Connection.op_session_open),
     "capture_direct": (("cli",), Connection.op_capture_direct),
     "config_apply": (("cli",), Connection.op_config_apply),
+    "save_note": (("mcp",), Connection.op_save_note),
+    "expand": (("mcp",), Connection.op_expand),
+    "begin_send": (("mcp",), Connection.op_begin_send),
+    "end_send": (("mcp",), Connection.op_end_send),
 }
 
 
@@ -344,8 +542,9 @@ class Daemon:
                 _log("refused_peer", uid=peer.uid)                # refused before any read (§3.2)
                 return
             rfile, wfile = sock.makefile("rb"), sock.makefile("wb")
+            conn = Connection(self, peer, process=ProcessHandle.of(sock, peer.pid))
             try:
-                self.serve(Connection(self, peer), rfile, wfile)
+                self.serve(conn, rfile, wfile)
             finally:
                 rfile.close()
                 wfile.close()
@@ -372,6 +571,9 @@ class Daemon:
             pass
         except Exception as e:  # noqa: BLE001: content-free, then close
             _log("internal_error", connection=conn.connection_id, kind=type(e).__name__)
+        finally:
+            if conn.owner is not None:
+                conn.closed()
 
 
 # ------------------------------------------------------------------ PostgreSQL
@@ -483,7 +685,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             print("upmsd: bootstrapped", flush=True)
             return 0
-        inst = Instance(cfg)
+        fp = delivery.Failpoints.parse(os.environ.get("UPMS_TEST_FAILPOINTS"),
+                                       log=lambda name: _log("failpoint", name=name))
+        if fp.armed:
+            _log("failpoints_armed", names=",".join(sorted(fp.armed)))
+        sizer = None
+        if os.environ.get("UPMS_TEST_SIZER") == "stand-in":
+            sizer = refsize.StandInTokens()
+            _log("sizer", identity=sizer.identity)
+        inst = Instance(cfg, failpoints=fp, sizer=sizer)
         try:
             inst.start()
             d = Daemon(inst)

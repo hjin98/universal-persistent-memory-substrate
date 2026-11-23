@@ -61,6 +61,7 @@ class DaemonCase(DbCase):
     """A provisioned tenant served by an ``Instance`` over the test cluster's connection."""
 
     applied = True
+    sizer = None                 # an agent-facing result needs one (reading I-74)
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -71,7 +72,7 @@ class DaemonCase(DbCase):
         cls.kms.put_secret(LOG_KEY_SECRET, os.urandom(32))
         cls.tenant = "tenant-" + new_id()[:8]
         cls.cfg = make_config(cls.root, cls.tenant)
-        cls.inst = daemon.Instance(cls.cfg, core_conninfo=cls.core_dsn, kms=cls.kms)
+        cls.inst = daemon.Instance(cls.cfg, core_conninfo=cls.core_dsn, kms=cls.kms, sizer=cls.sizer)
         cls.inst.committer.acquire()
         cls.ids = credentials.provision(cls.inst.committer, cls.kms, cls.inst.places, quota_bytes=1 << 30)
         cls.inst.authenticator.start(cls.inst.places)
@@ -272,7 +273,9 @@ class Peers(DaemonCase):
         def __init__(self, uid: int) -> None:
             self.uid, self.read = uid, False
 
-        def getsockopt(self, level, opt, size):
+        def getsockopt(self, level, opt, size=None):
+            if opt != socket.SO_PEERCRED:
+                raise OSError("no process handle on a fake socket")
             return struct.pack("3i", 1234, self.uid, 1234)
 
         def makefile(self, mode):

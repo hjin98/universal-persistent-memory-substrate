@@ -19,7 +19,8 @@ SPEC_TABLES = {
 }
 SUPPORT_TABLES = {"principal", "session", "result_record",
                   "scope_key_version",   # scope-key versions (I-61), a physical detail §5.2 does not list
-                  "instance_config"}     # instance configuration revisions (§17; reading I-70)
+                  "instance_config",     # instance configuration revisions (§17; reading I-70)
+                  "task_allowance"}      # session task allowances (§10.10; reading I-73)
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
 
@@ -44,6 +45,19 @@ class AppliedSchema(DbCase):
             "  SELECT 1 FROM information_schema.columns k WHERE k.table_schema = 'canonical'"
             "   AND k.table_name = c.relname AND k.column_name = 'commit_position')")
         self.assertEqual(rows, [])
+
+    def test_no_migration_narrows_the_control_kinds_an_earlier_one_allowed(self):
+        # A migration that rewrites the CHECK restates the whole list; a kind dropped there
+        # would make an earlier feature's controls uncommittable.
+        import glob, os, re
+        listed = set()
+        for f in glob.glob(os.path.join(os.path.dirname(migrate.__file__), "migrations", "*.sql")):
+            for block in re.findall(r"control_kind IN\s*\(([^)]*)\)", open(f).read()):
+                listed |= set(re.findall(r"'([a-z_]+)'", block))
+        self.assertIn("backup_config", listed)
+        definition = self.sql("SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+                              " WHERE conname = 'control_control_kind_check'")[0][0]
+        self.assertEqual({k for k in listed if f"'{k}'" not in definition}, set())
 
 
 class UnknownVersion(DbCase):

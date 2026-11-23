@@ -1,0 +1,611 @@
+"""Increment 8b, the walking skeleton's session path (D4 0.51 §8.1, §8.4, §10.5, §10.8, §10.9, §10.10,
+§13.1 to §13.3, §19; readings I-74 to I-81). It realizes branches of T64, T64-sum (the note), FRAME-1,
+T63, CM-1, CM-2 (`expand`), CM-3 (`upms_save_note`), CM-5, CM-6 (`expand`), CM-7, CM-8, TOKEN-1,
+RETRY-1 (e), S-4 and I-2 (a) in process; none closes here (workplan candidate 4 §4.1).
+
+Sizes are counted with ``refsize.StandInTokens``: the pinned ``o200k_base`` file is not on this
+machine (reading I-74), so ``Tokenizer`` runs only where it is. Every release record names the
+unit it was sized in."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+
+from upms import capture, daemon, delivery, mcp, refsize, release, tokens
+from upms.errors import UpmsError
+from upms.ids import new_id
+
+from .test_daemon import UNIX, DaemonCase
+
+SIZER = refsize.StandInTokens()
+
+
+class SessionCase(DaemonCase):
+    """A provisioned tenant, an ``mcp`` connection with its session, and the stand-in sizer."""
+
+    sizer = SIZER
+
+    def setUp(self) -> None:
+        self.inst.delivery.failpoints = delivery.Failpoints()
+        self.inst.delivery.initial_allowance = delivery.TASK_CONTENT_ALLOWANCE
+        self.mcp = self.session()
+
+    def session(self) -> daemon.Connection:
+        c = self.connection("mcp")
+        r = self.call(c, "session_open", request_id=new_id(), integration={"name": "codex", "build": "t"})
+        self.assertEqual(r["result"]["outcome"], "committed")
+        return c
+
+    def ok(self, conn: daemon.Connection, op: str, **args) -> dict:
+        r = self.call(conn, op, **args)
+        self.assertIn("result", r, r)
+        return r["result"]
+
+    def envelope(self, out: dict) -> dict:
+        return json.loads(out["envelope"])
+
+    def note(self, conn=None, **args) -> dict:
+        args.setdefault("request_id", new_id())
+        args.setdefault("declarations", [{"kind": "none"}])
+        args.setdefault("marks", [])
+        return self.envelope(self.ok(conn or self.mcp, "save_note", **args))
+
+    def direct(self, text: str) -> str:
+        r = self.call(self.connection("cli"), "capture_direct", request_id=new_id(), text=text)["result"]
+        return r["result"]["revision_id"]
+
+    def expand(self, conn=None, **args) -> dict:
+        out = self.ok(conn or self.mcp, "expand", **args)
+        conn = conn or self.mcp
+        if out.get("right_id"):
+            self.ok(conn, "begin_send", right_id=out["right_id"])
+            self.ok(conn, "end_send", right_id=out["right_id"])
+        return out
+
+    def release_row(self, release_id: str):
+        return self.sql("SELECT entry_kind, c_ref, e_ref, size_unit, task_key, released_revisions, session_id"
+                        " FROM canonical.release WHERE release_id = %s", (release_id,))[0]
+
+
+class Notes(SessionCase):
+    """§8.1, §8.4, §13.3: an agent session's note."""
+
+    def test_marks_give_r_and_x_and_the_rest_is_m(self):
+        """T64: own words M, relayed R, external X; no mark yields A or C."""
+        text = "I think so. The user said: ship it. The page says: v2."
+        a, b = text.index("ship it"), text.index("v2")
+        env = self.note(text=text, marks=[[a, a + 7, "R"], [b, b + 2, "X"]])
+        self.assertEqual(env["status"], "complete")
+        rev = env["result"]["revision_id"]
+        spans = self.sql("SELECT byte_start, byte_end, source_class FROM canonical.span WHERE revision_id = %s"
+                         " ORDER BY span_no", (rev,))
+        classes = {(text.encode()[s:e].decode(), c) for s, e, c in spans}
+        self.assertIn(("ship it", "R"), classes)
+        self.assertIn(("v2", "X"), classes)
+        self.assertEqual({c for _, _, c in spans}, {"M", "R", "X"})
+        row = self.sql("SELECT e.channel, e.transmitter_identity, e.session_id, e.declarations_state,"
+                       " r.source_classes FROM canonical.event e JOIN canonical.record r USING (revision_id)"
+                       " WHERE revision_id = %s", (rev,))[0]
+        self.assertEqual(row, ("agent_note", "mcp", self.mcp.session_id, "present", ["M", "R", "X"]))
+        for cls in ("A", "C", "M"):
+            with self.subTest(mark=cls):
+                env = self.note(text="abc", marks=[[0, 3, cls]])
+                self.assertEqual(env["error"], {"error": "capture_rejected", "reason": "input_mode_marks"})
+
+    def test_the_frame_holds_only_authenticated_metadata(self):
+        """FRAME-1: the session, the time and the scope; nothing inferred from content."""
+        rev = self.note(text="Speaker: Alice. Timezone: UTC+8. Task: T-7.")["result"]["revision_id"]
+        frame = self.sql("SELECT session_id, session_unknown, time_zone, preceding_turn_refs, frame_scope IS NOT NULL"
+                         " FROM canonical.context_frame WHERE revision_id = %s", (rev,))[0]
+        self.assertEqual(frame, (self.mcp.session_id, False, None, "unknown", True))
+
+    def test_declarations_are_required_and_referents_must_be_readable(self):
+        """§8.4: declarations_required; exactly one none; an unreadable referent is refused."""
+        for decl, code in ((None, "declarations_required"), ([], "declarations_required"),
+                           ([{"kind": "none"}, {"kind": "index_term", "term": "x"}], "capture_rejected"),
+                           ([{"kind": "referent", "referent_ref": new_id(), "mention": "it"}],
+                            "declaration_referent_unreadable")):
+            with self.subTest(decl=decl):
+                args = {"request_id": new_id(), "text": "a note", "marks": []}
+                if decl is not None:
+                    args["declarations"] = decl
+                env = self.envelope(self.ok(self.mcp, "save_note", **args))
+                self.assertEqual(env["error"]["error"], code)
+        ref = self.direct("a record to refer to")
+        env = self.note(text="refers", declarations=[{"kind": "referent", "referent_ref": ref, "mention": "it"}])
+        self.assertEqual(env["result"]["declarations"], 1)
+
+    def test_a_note_carries_the_classes_released_to_its_group(self):
+        """§8.1 (T64-sum, the note): M plus the union of everything released to the group so far."""
+        before = self.note(text="before any release")["result"]
+        r = self.direct("pasted by the owner")                 # direct entry with unknown mode: R
+        self.expand(revision=r)
+        other = self.session()                                 # conservative: one group (D-177)
+        after = self.note(other, text="in my own words")["result"]
+        self.assertEqual(before["source_classes"], ["M"])
+        self.assertEqual(after["source_classes"], ["M", "R"])
+
+    def test_the_exposure_edge_covers_exactly_the_releases_before_the_write(self):
+        """§13.3, T63: the edge names the group and the write's position."""
+        r = self.direct("released before")
+        first = self.expand(revision=r)
+        rev = self.note(text="after the release")["result"]["revision_id"]
+        later = self.expand(revision=r)
+        edge = self.sql("SELECT parent_ref FROM canonical.ancestry_edge WHERE child_revision = %s"
+                        " AND edge_kind = 'exposed_to_session_releases'", (rev,))
+        self.assertEqual(len(edge), 1)
+        group, pos = edge[0][0][len("releases:"):].rsplit("@", 1)
+        import psycopg
+        with psycopg.connect(self.core_dsn) as c:
+            covered = release.releases_covered(c, group, int(pos), self.tenant)
+        rid = lambda out: self.envelope(out)["release_record_ref"]
+        self.assertIn(rid(first), covered)
+        self.assertNotIn(rid(later), covered)
+
+    def test_the_acknowledgement_echoes_nothing_and_is_accounted(self):
+        """CM-3: identities, status and counts; C_ref 0; a size-only entry with its E_ref."""
+        text = "the secret plan is to refactor the parser"
+        out = self.ok(self.mcp, "save_note", request_id=new_id(), text=text, marks=[],
+                      declarations=[{"kind": "none"}], task_ref="t1")
+        self.assertIsNone(out["content"])
+        self.assertIsNone(out["right_id"])
+        self.assertNotIn("parser", out["envelope"])
+        env = self.envelope(out)
+        self.assertEqual(set(env["result"]), {"revision_id", "spans", "source_classes", "declarations", "replayed"})
+        row = self.release_row(env["release_record_ref"])
+        self.assertEqual(row[:5], ("size_only", 0, SIZER.count(out["envelope"]), SIZER.identity, "task:t1"))
+        self.assertEqual(env["sizes"], {"content_ref": 0, "envelope_ref": row[2]})
+
+    def test_a_retry_returns_the_same_note_with_a_new_entry(self):
+        rid = new_id()
+        a = self.note(request_id=rid, text="once")
+        b = self.note(request_id=rid, text="once")
+        self.assertEqual(a["result"]["revision_id"], b["result"]["revision_id"])
+        self.assertEqual((a["result"]["replayed"], b["result"]["replayed"]), (False, True))
+        self.assertNotEqual(a["release_record_ref"], b["release_record_ref"])
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.event WHERE session_id = %s AND channel ="
+                                  " 'agent_note' AND revision_id = %s", (self.mcp.session_id,
+                                                                         a["result"]["revision_id"])), [(1,)])
+
+    def test_only_an_mcp_session_writes_notes(self):
+        self.assertEqual(self.call(self.connection("cli"), "save_note", request_id=new_id(), text="x")["error"],
+                         "forbidden")
+        r = self.call(self.connection("mcp"), "save_note", request_id=new_id(), text="x")
+        self.assertEqual((r["error"], r.get("reason")), ("forbidden", "session_required"))
+
+
+class Expand(SessionCase):
+    """§10.8 to §10.10, §13.1: ``expand`` and its accounting."""
+
+    TEXT = "Decision: we keep PostgreSQL 16. " * 3
+
+    def test_layers_and_the_record_of_what_was_released(self):
+        """CM-6 (expand): excerpt by default, index answered at excerpt, full; CM-5's sizes."""
+        rev = self.direct(self.TEXT)
+        for detail, served in ((None, "excerpt"), ("index", "excerpt"), ("excerpt", "excerpt"), ("full", "full")):
+            with self.subTest(detail=detail):
+                out = self.expand(**({"revision": rev} | ({"detail": detail} if detail else {})))
+                env = self.envelope(out)
+                self.assertEqual((env["detail"], env["status"]), (served, "complete"))
+                self.assertTrue(out["content"].startswith(delivery.DATA_NOTICE))
+                self.assertIn(self.TEXT, out["content"])
+                self.assertNotIn("PostgreSQL", out["envelope"])     # the envelope holds no memory text
+                row = self.release_row(env["release_record_ref"])
+                self.assertEqual(row[0:4], ("content", SIZER.count(out["content"]), SIZER.count(out["envelope"]),
+                                            SIZER.identity))
+                self.assertEqual(row[5], [rev])
+                self.assertEqual(env["sizes"], {"content_ref": row[1], "envelope_ref": row[2]})
+                self.assertLessEqual(row[2], delivery.ENVELOPE_LIMIT)
+                self.assertEqual(env["bounds"]["class_limit"], delivery.CLASS_LIMITS["recall"])
+
+    def test_absent_and_unreadable_targets_are_refused_alike(self):
+        """S-4: equal apart from the response's identity (its release record) and size."""
+        other_tenant_style = new_id()
+        a = self.envelope(self.ok(self.mcp, "expand", revision=other_tenant_style))
+        rel = self.sql("SELECT revision_id FROM canonical.record WHERE kind = 'release' LIMIT 1")
+        b = self.envelope(self.ok(self.mcp, "expand", revision=rel[0][0] if rel else new_id()))
+        for e in (a, b):
+            e.pop("release_record_ref")         # the response's identity, and its size with it
+            e.pop("sizes")
+        self.assertEqual(a, b)
+        self.assertEqual(a["error"], {"error": "not_found_or_unauthorized"})
+
+    def test_a_cut_result_continues_to_the_end(self):
+        """§10.10: cut with a continuation, never silent truncation; CM-2: sent each time."""
+        text = " ".join(f"word{i}" for i in range(400))
+        rev = self.direct(text)
+        got, args, rounds = [], {"revision": rev, "detail": "full", "max_content": 250}, 0
+        while True:
+            out = self.expand(**args)
+            env = self.envelope(out)
+            body = out["content"].split("\n")[2]
+            got.append(body)
+            self.assertLessEqual(SIZER.count(out["content"]), 250)
+            if env["status"] == "complete":
+                break
+            self.assertEqual(env["status"], "cut")
+            args = dict(env["next_calls"][0]["args"], max_content=250)
+            rounds += 1
+            self.assertLess(rounds, 50)
+        self.assertGreater(rounds, 1)
+        self.assertEqual("".join(got), text)
+
+    def test_a_continuation_is_bound_to_its_session_and_expires(self):
+        """TOKEN-1's continuation branches."""
+        rev = self.direct(" ".join(f"w{i}" for i in range(600)))
+        env = self.envelope(self.expand(revision=rev, detail="full", max_content=250))
+        cont = env["next_calls"][0]["args"]["continuation"]
+        other = self.session()
+        refused = self.envelope(self.ok(other, "expand", continuation=cont))
+        self.assertEqual(refused["error"], {"error": "position_unsatisfied", "reason": "token"})
+        t = tokens.verify(self.inst.server_key, cont, kind="continuation", tenant=self.tenant,
+                          principal=self.ids["owner"], bind=self.mcp.session_id)
+        self.assertEqual(t.extra["r"], rev)
+        for kw in ({"now": t.issued_at + 3601}, {"bind": other.session_id}, {"bind": None}):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}), self.assertRaises(UpmsError):
+                tokens.verify(self.inst.server_key, cont, kind="continuation", tenant=self.tenant,
+                              principal=self.ids["owner"], **{"bind": self.mcp.session_id, **kw})
+        ok = self.envelope(self.ok(self.mcp, "expand", continuation=cont, max_content=250))
+        self.assertIn(ok["status"], ("cut", "complete"))
+        self.assertNotIn(rev, cont)
+
+    def test_a_bound_smaller_than_any_item_is_the_envelope_alone(self):
+        """CM-1: budget_limited, counts and next_calls, with a size-only entry."""
+        rev = self.direct(self.TEXT)
+        out = self.ok(self.mcp, "expand", revision=rev, max_content=5)
+        env = self.envelope(out)
+        self.assertIsNone(out["content"])
+        self.assertEqual(env["status"], "budget_limited")
+        self.assertEqual(env["next_calls"][0]["tool"], "upms_expand")
+        self.assertEqual(self.release_row(env["release_record_ref"])[:2], ("size_only", 0))
+        self.assertEqual(env["bounds"]["requested_limit"], 5)
+
+    def test_the_task_allowance_bounds_what_one_task_releases(self):
+        """CM-1: never more than the allowance, concurrent calls included; other tasks apart."""
+        self.inst.delivery.initial_allowance = 400
+        rev = self.direct(self.TEXT)
+        outs, lock = [], threading.Lock()
+
+        def one():
+            c = self.session_conn
+            r = self.call(c, "expand", revision=rev, task_ref="t-a")
+            with lock:
+                outs.append(r)
+        self.session_conn = self.mcp
+        threads = [threading.Thread(target=one) for _ in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        spent = self.sql("SELECT coalesce(sum(c_ref), 0) FROM canonical.release WHERE session_id = %s"
+                         " AND task_key = 'task:t-a'", (self.mcp.session_id,))[0][0]
+        self.assertLessEqual(spent, 400)
+        limited = [json.loads(o["result"]["envelope"]) for o in outs if "result" in o]
+        self.assertTrue(any(e["status"] == "budget_limited" for e in limited))
+        zero = [e for e in limited if e["status"] == "budget_limited"]
+        self.assertTrue(all(e["bounds"]["task_remaining"] is not None for e in zero))
+        fresh = self.envelope(self.expand(revision=rev, task_ref="t-b"))
+        self.assertEqual(fresh["status"], "complete")
+
+    def test_a_failed_release_record_sends_nothing(self):
+        """§13.1, T63, I-2 (a) in process: release_unavailable and nothing else; no record."""
+        rev = self.direct(self.TEXT)
+        before = self.sql("SELECT count(*) FROM canonical.release")[0][0]
+        self.inst.delivery.failpoints = delivery.Failpoints({"release.before_commit": "fail"})
+        r = self.call(self.mcp, "expand", revision=rev)
+        self.assertEqual(r, {"id": 7, "error": "release_unavailable"})
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.release")[0][0], before)
+        self.assertEqual(self.inst.delivery.failpoints.fired, ["release.before_commit"])
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.release_right WHERE state IN ('held','committed')"
+                                  " AND send_owner_connection = %s", (self.mcp.connection_id,)), [(0,)])
+
+    def test_a_failed_accounting_entry_leaves_the_write_and_its_retry_returns_it(self):
+        """CM-8 (b), RETRY-1 (e): the note commits; the caller gets release_unavailable only."""
+        rid = new_id()
+        self.inst.delivery.failpoints = delivery.Failpoints({"account.before_commit": "fail"})
+        r = self.call(self.mcp, "save_note", request_id=rid, text="kept", marks=[], declarations=[{"kind": "none"}])
+        self.assertEqual(r, {"id": 7, "error": "release_unavailable"})
+        self.inst.delivery.failpoints = delivery.Failpoints()
+        env = self.note(request_id=rid, text="kept")
+        self.assertTrue(env["result"]["replayed"])
+        self.assertEqual(self.release_row(env["release_record_ref"])[0], "size_only")
+
+    def test_nothing_is_handed_over_until_the_entry_commits(self):
+        """CM-8 (a): held before the size-only entry commits, the answer waits."""
+        fp = delivery.Failpoints({"account.hold_commit": "hold"})
+        self.inst.delivery.failpoints = fp
+        answer = []
+        t = threading.Thread(target=lambda: answer.append(self.call(
+            self.mcp, "save_note", request_id=new_id(), text="held", marks=[], declarations=[{"kind": "none"}])))
+        t.start()
+        time.sleep(0.5)
+        self.assertEqual(answer, [])
+        fp.release("account.hold_commit")
+        t.join(30)
+        self.assertEqual(json.loads(answer[0]["result"]["envelope"])["status"], "complete")
+
+
+class SendOwner(SessionCase):
+    """§13.2: begin_send, end_send, fencing and the send owner's connection and process."""
+
+    def content(self, conn=None) -> dict:
+        rev = self.direct("for the send owner")
+        return self.ok(conn or self.mcp, "expand", revision=rev)
+
+    def state(self, right: str) -> str:
+        return self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s", (right,))[0][0]
+
+    def test_a_right_is_begun_and_ended_by_its_own_connection_only(self):
+        out = self.content()
+        other = self.session()
+        self.assertEqual(self.call(other, "begin_send", right_id=out["right_id"])["error"],
+                         "not_found_or_unauthorized")
+        self.assertEqual(self.state(out["right_id"]), "committed")
+        self.ok(self.mcp, "begin_send", right_id=out["right_id"])
+        self.assertEqual(self.state(out["right_id"]), "sending")
+        self.ok(self.mcp, "end_send", right_id=out["right_id"])
+        self.assertEqual(self.state(out["right_id"]), "sent")
+
+    def test_a_fenced_right_is_revoked_and_its_record_gets_a_control(self):
+        out = self.content()
+        scope = self.sql("SELECT release_scope_set ->> 0 FROM canonical.release_right WHERE right_id = %s",
+                         (out["right_id"],))[0][0]
+        self.inst.committer.internal(lambda txn: release.fence(txn, [scope], by=self.ids["owner"]))
+        self.assertEqual(self.call(self.mcp, "begin_send", right_id=out["right_id"])["error"], "release_revoked")
+        rid = json.loads(out["envelope"])["release_record_ref"]
+        rows = self.sql("SELECT c.control_kind, c.state, r.owner FROM canonical.control c JOIN canonical.record r"
+                        " USING (revision_id) WHERE c.target_refs ? %s", (rid,))
+        self.assertEqual(rows, [("release_revocation", "revoked", self.ids["owner"])])
+
+    def test_a_closed_connection_leaves_sending_uncertain_until_the_process_exits(self):
+        class Handle:
+            def __init__(self):
+                self.exited = threading.Event()
+
+            def wait(self, timeout=None):
+                return self.exited.wait(timeout)
+
+            def close(self):
+                pass
+        conn = self.session()
+        conn.process = Handle()
+        sending, unsent = self.content(conn), self.content(conn)
+        self.ok(conn, "begin_send", right_id=sending["right_id"])
+        conn.closed()
+        self.assertEqual(self.state(sending["right_id"]), "uncertain")
+        self.assertEqual(self.state(unsent["right_id"]), "cancelled")
+        conn.process.exited.set()
+        for _ in range(100):
+            if self.state(sending["right_id"]) == "aborted":
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.state(sending["right_id"]), "aborted")
+
+
+class FakeClient:
+    """``upms-mcp``'s client, calling a ``Connection`` in process."""
+
+    def __init__(self, case: SessionCase, conn: daemon.Connection) -> None:
+        self.case, self.conn, self.calls = case, conn, []
+
+    def call(self, op: str, **args) -> dict:
+        self.calls.append(op)
+        r = self.conn.handle({"id": 1, "op": op, "args": args})
+        if "error" in r:
+            raise UpmsError(r["error"], **{k: v for k, v in r.items() if k not in ("id", "error")})
+        return r["result"]
+
+
+class McpServer(SessionCase):
+    """§19 and the send owner, with ``upms-mcp``'s server over in-memory stdio."""
+
+    def server(self):
+        out = io.BytesIO()
+        client = FakeClient(self, self.connection("mcp"))
+        s = mcp.Server(client, out, exit=self.fail_exit)
+        return s, out, client
+
+    def fail_exit(self, code):
+        raise AssertionError(f"exit {code}")
+
+    def rpc(self, s, out, method, params=None, rid=1):
+        out.seek(0)
+        out.truncate()
+        s.handle({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+        return json.loads(out.getvalue())
+
+    def test_initialize_opens_one_session_and_lists_only_this_increments_tools(self):
+        s, out, client = self.server()
+        init = self.rpc(s, out, "initialize", {"protocolVersion": "2025-06-18",
+                                                "clientInfo": {"name": "codex", "version": "0.166.0"}})
+        self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
+        self.assertNotIn("instructions", init["result"])                    # nothing pushed (§19)
+        self.assertEqual(client.calls, ["session_open"])
+        row = self.sql("SELECT integration_name, integration_build FROM canonical.session WHERE session_id = %s",
+                       (s.session_id,))
+        self.assertEqual(row, [("codex", "0.166.0")])
+        tools = self.rpc(s, out, "tools/list")["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["upms_save_note", "upms_expand"])
+
+    def test_tool_definitions_and_the_procedure_fit_their_budgets(self):
+        """CM-7 (stand-in sizes; the pinned tokenizer's run is ``Tokenizer``)."""
+        defs = json.dumps(mcp.TOOLS, ensure_ascii=False, separators=(",", ":"))
+        self.assertLessEqual(SIZER.count(defs), 2000)
+        self.assertLessEqual(SIZER.count(mcp.PROCEDURE), 1000)
+        for step in ("upms_get_context", "coordination records, decisions and checkpoints", "upms_expand",
+                     "next layer", "Record your decisions and checkpoints"):
+            self.assertIn(step, mcp.PROCEDURE)
+        s, out, _ = self.server()
+        got = self.rpc(s, out, "prompts/get", {"name": "upms_procedure"})["result"]
+        self.assertEqual(got["messages"][0]["content"]["text"], mcp.PROCEDURE)
+        self.assertNotIn("upms_reserve_context", json.dumps(mcp.TOOLS))
+
+    def test_a_note_and_its_expansion_through_the_tools(self):
+        """T64 through MCP: parts become classes; the result's text items are upmsd's parts."""
+        s, out, client = self.server()
+        self.rpc(s, out, "initialize", {"clientInfo": {"name": "codex", "version": "t"}})
+        saved = self.rpc(s, out, "tools/call", {"name": "upms_save_note", "arguments": {
+            "parts": [{"text": "We agreed. ", "origin": "own"}, {"text": "Quote: go.", "origin": "relayed"},
+                      {"text": " Tool: ok.", "origin": "external"}],
+            "declarations": [{"kind": "none"}]}})["result"]
+        self.assertFalse(saved["isError"])
+        self.assertEqual(len(saved["content"]), 1)                     # the envelope alone
+        env = json.loads(saved["content"][0]["text"])
+        self.assertEqual(env["result"]["source_classes"], ["M", "R", "X"])
+        rev = env["result"]["revision_id"]
+        got = self.rpc(s, out, "tools/call", {"name": "upms_expand",
+                                              "arguments": {"revision": rev, "detail": "full"}})["result"]
+        texts = [c["text"] for c in got["content"]]
+        self.assertEqual(len(texts), 2)
+        self.assertIn("We agreed. Quote: go. Tool: ok.", texts[1])
+        rid = json.loads(texts[0])["release_record_ref"]
+        self.assertEqual(self.release_row(rid)[1:3], (SIZER.count(texts[1]), SIZER.count(texts[0])))
+        self.assertEqual(client.calls[-3:], ["expand", "begin_send", "end_send"])
+        right = self.sql("SELECT state FROM canonical.release_right WHERE release_id = %s", (rid,))
+        self.assertEqual(right, [("sent",)])
+
+    def test_a_failed_record_or_a_fenced_right_writes_its_code_and_nothing_else(self):
+        """I-2 (a) and the in-process half of (b): only release_unavailable, only release_revoked."""
+        s, out, client = self.server()
+        self.rpc(s, out, "initialize", {})
+        rev = self.direct("never shown")
+        self.inst.delivery.failpoints = delivery.Failpoints({"release.before_commit": "fail"})
+        got = self.rpc(s, out, "tools/call", {"name": "upms_expand", "arguments": {"revision": rev}})["result"]
+        self.assertEqual(got, {"content": [{"type": "text", "text": '{"error":"release_unavailable"}'}],
+                               "isError": True})
+        self.inst.delivery.failpoints = delivery.Failpoints()
+        scope = self.sql("SELECT home_scope FROM canonical.record WHERE revision_id = %s", (rev,))[0][0]
+        real = client.call
+
+        def fenced(op, **args):
+            if op == "begin_send":
+                self.inst.committer.internal(lambda txn: release.fence(txn, [scope], by=self.ids["owner"]))
+            return real(op, **args)
+        client.call = fenced
+        got = self.rpc(s, out, "tools/call", {"name": "upms_expand", "arguments": {"revision": rev}})["result"]
+        self.assertEqual(got["content"], [{"type": "text", "text": '{"error":"release_revoked"}'}])
+        self.assertNotIn("never shown", out.getvalue().decode())
+
+    def test_a_stalled_write_exits_and_a_lost_connection_exits(self):
+        """§13.2: a send owner's write is bounded (1 s); it exits on losing upmsd."""
+        exits = []
+
+        class Slow(io.BytesIO):
+            def write(self, b):
+                time.sleep(0.5)
+                return super().write(b)
+        s = mcp.Server(FakeClient(self, self.connection("mcp")), Slow(), write_timeout=0.1, exit=exits.append)
+        s._write({"jsonrpc": "2.0", "id": 1, "result": {}})
+        self.assertEqual(exits, [3])
+
+        class Lost:
+            def call(self, op, **args):
+                raise ConnectionError("gone")
+        s = mcp.Server(Lost(), io.BytesIO(), exit=exits.append)
+        with self.assertRaises(SystemExit):
+            s.initialize({})
+        self.assertEqual(exits, [3, 2])
+
+    def test_invalid_arguments_are_json_rpc_errors(self):
+        s, out, _ = self.server()
+        self.rpc(s, out, "initialize", {})
+        for args in ({"declarations": [{"kind": "none"}]},
+                     {"text": "a", "parts": [], "declarations": [{"kind": "none"}]},
+                     {"parts": [{"text": "a", "origin": "typed"}], "declarations": [{"kind": "none"}]}):
+            with self.subTest(args=args):
+                r = self.rpc(s, out, "tools/call", {"name": "upms_save_note", "arguments": args})
+                self.assertEqual(r["error"]["code"], -32602)
+        self.assertEqual(self.rpc(s, out, "tools/call", {"name": "upms_reserve_context"})["error"]["code"], -32602)
+        self.assertEqual(self.rpc(s, out, "resources/list")["error"]["code"], -32601)
+
+
+class Envelopes(unittest.TestCase):
+    """§10.10: the envelope states its own size and stays within 256 reference tokens."""
+
+    def test_the_envelope_size_is_its_own_count_and_long_next_calls_are_trimmed(self):
+        d = delivery.Delivery(None, SIZER)
+        fields = d._fields(operation="expand", status="cut", detail="full", c_ref=10, class_limit=4000,
+                           max_content=None, remaining=100, counts={}, release_id=new_id(),
+                           next_calls=[{"tool": "upms_expand", "args": {"x": new_id()}, "estimated_content_ref": 9}
+                                       for _ in range(40)])
+        text, e = d.envelope(fields)
+        self.assertEqual(SIZER.count(text), e)
+        self.assertEqual(json.loads(text)["sizes"]["envelope_ref"], e)
+        self.assertLessEqual(e, delivery.ENVELOPE_LIMIT)
+        env = json.loads(text)
+        self.assertEqual(len(env["next_calls"]) + env["next_calls_omitted"], 40)
+
+    def test_layer_fallback_follows_the_order(self):
+        from upms import reads
+        self.assertEqual(reads.served_layer("index"), "excerpt")
+        self.assertEqual(reads.served_layer(None), "excerpt")
+        self.assertEqual(reads.served_layer("full"), "full")
+        self.assertEqual(reads.served_layer("excerpt", ("index",), "index"), "index")
+        self.assertEqual(reads.served_layer("full", ("index", "excerpt"), "index"), "excerpt")
+
+
+@unittest.skipUnless(os.path.exists(refsize.default_path(os.environ.get("UPMS_TOKENIZER_DIR", "/nonexistent"))),
+                     "needs the pinned o200k_base file (reading I-74); set UPMS_TOKENIZER_DIR")
+class Tokenizer(unittest.TestCase):
+    """The pinned tokenizer: its pattern is tiktoken's, and the MCP surface fits its budgets (CM-7)."""
+
+    def test_the_pinned_encoding_counts_like_tiktoken(self):
+        import tiktoken
+        t = refsize.ReferenceTokens(refsize.default_path(os.environ["UPMS_TOKENIZER_DIR"]))
+        self.assertEqual(tiktoken.__version__, refsize.TIKTOKEN_VERSION)
+        for text in ("hello world", "我们保留 PostgreSQL 16。", "def f(x):\n    return x  # <|endoftext|>"):
+            self.assertGreater(t.count(text), 0)
+        self.assertLessEqual(t.count(json.dumps(mcp.TOOLS, separators=(",", ":"))), 2000)
+        self.assertLessEqual(t.count(mcp.PROCEDURE), 1000)
+
+
+@unittest.skipUnless(UNIX, "needs Unix-domain sockets; run in the owner's terminal")
+class ProcessExit(SessionCase):
+    """§13.2 over the real socket: a send owner that exits while sending leaves its right aborted,
+    observed through the process handle taken at accept."""
+
+    CHILD = r"""
+import json, socket, sys
+sys.path.insert(0, sys.argv[1])
+from upms.client import Client
+c = Client(sys.argv[2], bytes.fromhex(sys.argv[3]), bytes.fromhex(sys.argv[4])).connect()
+c.call("session_open", request_id=sys.argv[6], integration={"name": "probe", "build": "t"})
+out = c.call("expand", revision=sys.argv[5])
+c.call("begin_send", right_id=out["right_id"])
+print(out["right_id"], flush=True)
+import os; os._exit(0)
+"""
+
+    def test_a_send_owner_that_exits_while_sending_is_aborted(self):
+        import shutil
+        run = os.path.dirname(self.cfg.socket)
+        shutil.rmtree(run, ignore_errors=True)
+        self.d._stop.clear()
+        self.d.bind()
+        t = threading.Thread(target=self.d.serve_forever, daemon=True)
+        t.start()
+        try:
+            rev = self.direct("seen by a process that exits")
+            src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+            r = subprocess.run([sys.executable, "-I", "-c", self.CHILD, src, self.cfg.socket,
+                                self.secret["owner"].hex(), self.secret["mcp"].hex(), rev, new_id()],
+                               capture_output=True, text=True, timeout=60)
+            right = r.stdout.strip()
+            self.assertTrue(right, r.stderr)
+            state = None
+            for _ in range(200):
+                state = self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s", (right,))[0][0]
+                if state == "aborted":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(state, "aborted")
+        finally:
+            self.d.shutdown()
+            t.join(5)
