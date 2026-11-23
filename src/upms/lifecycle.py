@@ -182,7 +182,8 @@ class Barrier:
                 raise _invalid("correction_target")
             replay["mode"], stage = "retraction", None
         elif "replacement" in state and "retraction" not in state:
-            stage = self._replacement(conn, caller, target, kind, state["replacement"])
+            stage, payload_bytes = self._replacement(conn, caller, target, kind, state["replacement"])
+            capture._quota(conn, scope, payload_bytes)
         else:
             raise _invalid("correction_mode")
         ids = [new_id()]
@@ -199,8 +200,9 @@ class Barrier:
             if selected.channel == "task_checkpoint":
                 if not isinstance(value, dict):
                     raise _invalid("checkpoint_fields")
-                checkpoint.prefix(value)
-                return {"checkpoint": value}
+                # The watermark is assigned at commit. Allow for any bigint position.
+                size = len(checkpoint.prefix(value)) + len(checkpoint.suffix(2**63 - 1))
+                return {"checkpoint": value}, size
         if kind == "rendering":
             if not isinstance(value, dict) or set(value) - {"edits", "context_drawn_on"}:
                 raise _invalid("rendering_edit")
@@ -219,10 +221,21 @@ class Barrier:
         else:
             raise _invalid("replacement")
         try:
-            capture._never_store(capture._limits(data["payload"].encode("utf-8")))
+            payload = data["payload"].encode("utf-8")
+            capture._never_store(capture._limits(payload))
         except UnicodeEncodeError:
             raise _invalid("invalid_utf8") from None
-        return data
+        if kind == "coordination":
+            sealed, = conn.execute("SELECT sealed FROM canonical.coordination"
+                                   " WHERE tenant_id = %s AND revision_id = %s", (self.tenant, target)).fetchone()
+            document = self._coordination_document(conn, target, sealed, data["payload"])
+            payload = canonical.dumps(document)
+        return data, len(payload)
+
+    def _coordination_document(self, conn, target, sealed, value):
+        doc = coordination._open(conn, self.committer, target, "coordination", sealed)
+        doc["value"] = value
+        return doc
 
     def stage(self, prepared):
         scope = prepared.result_scope
@@ -313,7 +326,13 @@ class Barrier:
             self._coordination(txn, state, principal, data)
         else:
             self._event(txn, state, principal, key, data)
-        if session is not None:
+        if self.kind == "redaction":
+            for parent, in txn.conn.execute(
+                    "SELECT parent_ref FROM canonical.ancestry_edge WHERE tenant_id = %s AND child_revision = %s"
+                    " AND edge_kind = 'exposed_to_session_releases'", (txn.tenant_id, target)):
+                txn.insert("ancestry_edge", {"child_revision": revision, "parent_ref": parent,
+                                             "edge_kind": "exposed_to_session_releases"})
+        elif session is not None:
             release.exposure_edge(txn, revision, session)
         txn.conn.execute("DELETE FROM upms_meta.lifecycle_stage WHERE tenant_id = %s AND revision_id = %s",
                          (txn.tenant_id, revision))
@@ -322,8 +341,7 @@ class Barrier:
         revision, scope, target = (state[f] for f in ("replacement", "scope_id", "target"))
         session = state.get("actor_session")
         fields = _row(txn, "coordination", target)
-        doc = coordination._open(txn.conn, self.committer, target, "coordination", fields.pop("sealed"))
-        doc["value"] = data["payload"]
+        doc = self._coordination_document(txn.conn, target, fields.pop("sealed"), data["payload"])
         payload_bytes = len(canonical.dumps(doc))
         transmitter = "mcp" if session else "cli"
         txn.insert("coordination", {**fields, "revision_id": revision, "author": principal,

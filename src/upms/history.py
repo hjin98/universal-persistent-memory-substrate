@@ -137,8 +137,13 @@ def _revisions(conn, committer, store, caller, logical, detail):
                 "corrected" if any(k == "correction" for _, k, *_ in controls) else "active"))
         if content.availability is not None:
             item["availability"] = content.availability
-        if detail == "full" and content.text is not None:
-            item["text"] = content.text
+        if detail == "full":
+            if kind in ("rendering", "control"):
+                item["body"] = "not_served_in_slice"
+            if content.text is not None:
+                item["text"] = content.text
+            if content.refs is not None:
+                item["refs"] = content.refs
             if content.decision is not None:
                 item["decision"] = content.decision
                 used.update(content.support)
@@ -171,6 +176,7 @@ class Body:
     availability: str | None = None
     decision: dict | None = None
     support: tuple[str, ...] = ()
+    refs: str | None = None
 
 
 def _comparison(old, new, used):
@@ -215,7 +221,7 @@ def _body(conn, committer, store, caller, rev, kind):
                     document.pop(field, None)
                 for work in document["confirmed_work"]:
                     work.pop("evidence_refs", None)
-                return Body(text=render(document))
+                return Body(text=render(document), refs="see get_evidence")
             return Body(text=raw.decode("utf-8"))
         if kind == "coordination":
             sealed, status, decision_kind, decider, authority, interval, basis = conn.execute(

@@ -329,12 +329,36 @@ class HistoryReview(LifecycleCase):
         self.assertEqual(new["availability"], "payload_unavailable")
         self.assertEqual(old["controls"][0]["changes"]["new_availability"], "payload_unavailable")
 
+    def test_N3_full_history_marks_withheld_bodies_and_checkpoint_refs(self):
+        source = self.own("source for display markers")
+        rendered = self.applied_rendering(source)
+        control = self.applied("suppress", source)["control_id"]
+        for revision in (rendered, control):
+            with self.subTest(kind="rendering" if revision == rendered else "control"):
+                row, = self.revisions(revision, detail="full")
+                self.assertEqual(row["body"], "not_served_in_slice")
+                self.assertNotIn("text", row)
+                self.assertNotIn("availability", row)
+
+        values = {**fields(), "artifact_refs": [source],
+                  "confirmed_work": [{"text": "Referenced work", "evidence_refs": [source]}]}
+        checkpoint = self.checkpoint(values, declarations=NONE)["result"]["revision_id"]
+        row, = self.revisions(checkpoint, detail="full")
+        self.assertEqual(row["refs"], "see get_evidence")
+        document = json.loads(row["text"])
+        self.assertEqual(document["objective"], values["objective"])
+        for field in ("decision_refs", "obligation_refs", "artifact_refs"):
+            self.assertNotIn(field, document)
+        self.assertNotIn("evidence_refs", document["confirmed_work"][0])
+
 
 class QuotaBarrier(LifecycleCase):
-    def test_C01_correction_and_redaction_apply_at_full_scope_quota(self):
+    def test_C01_replacement_refused_unlogged_but_restrictions_apply_at_quota(self):
         redact = self.own("remove this prefix")
         correct = self.own("replace this event")
         coord = self.create(value="replace this commitment")["revision_id"]
+        values = fields()
+        checkpoint = self.checkpoint(values, declarations=NONE)["result"]["revision_id"]
         scope = self.ids["scope"]
         self.sql("UPDATE canonical.scope_config SET quota_bytes = (SELECT sum(payload_bytes) FROM ("
                  " SELECT e.payload_bytes FROM canonical.event e JOIN canonical.record r USING (revision_id)"
@@ -342,12 +366,31 @@ class QuotaBarrier(LifecycleCase):
                  " UNION ALL SELECT payload_bytes FROM canonical.key_registry_entry WHERE scope = %s) used)"
                  " WHERE scope_id = %s", (scope, scope, scope, scope))
         self.assertEqual(self.note(text="new capture at quota")["error"]["error"], "quota_exceeded")
-        for operation, target, args in (
-                ("redact", redact, {"remove_spans": [{"byte_start": 0, "byte_end": 7}]}),
-                ("correct", correct, {"replacement": "corrected event"}),
-                ("correct", coord, {"replacement": "corrected commitment"})):
-            with self.subTest(operation=operation, target_is_coordination=target == coord):
-                self.assertEqual(self.applied(operation, target, **args)["status"], "applied")
+        log = self.inst.logged.log.entries()
+        for kind, target, replacement in (
+                ("event", correct, "corrected event"),
+                ("coordination", coord, "corrected commitment"),
+                ("checkpoint", checkpoint, {**values, "objective": "corrected checkpoint"})):
+            with self.subTest(kind=kind):
+                request_id = new_id()
+                args = {"request_id": request_id, "replacement": replacement}
+                refusal = self.mutate("correct", target, **args)["error"]
+                self.assertEqual(refusal, {"error": "quota_exceeded"})
+                self.assertEqual(self.mutate("correct", target, **args)["error"], refusal)
+                self.assertEqual(self.mutate("correct", target, request_id=request_id, retraction=True)["error"],
+                                 {"error": "idempotency_conflict"})
+        self.assertEqual(self.inst.logged.log.entries(), log)
+        self.assertEqual(self.sql(
+            "SELECT i.outcome, r.error_code, i.log_position FROM canonical.idempotency i"
+            " JOIN canonical.result_record r ON r.result_id = i.result_ref"
+            " WHERE i.tenant_id = %s AND i.operation = 'correction'", (self.tenant,)),
+            [("void", "quota_exceeded", None)] * 3)
+
+        removed = self.applied("redact", redact, remove_spans=[{"byte_start": 0, "byte_end": 7}])
+        self.assertEqual(removed["status"], "applied")
+        withdrawn = self.applied("correct", correct, retraction=True)
+        self.assertEqual(withdrawn["status"], "applied")
+        self.assertEqual(withdrawn["revision_id"], withdrawn["control_id"])
 
 
 class Grants(LifecycleCase):
@@ -424,6 +467,13 @@ class Redaction(LifecycleCase):
             return metadata, self.open_field(ref, "context_frame", sealed)
 
         self.assertEqual(frame(revision), frame(target))
+        original_exposure = self.sql(
+            "SELECT parent_ref FROM canonical.ancestry_edge WHERE child_revision = %s"
+            " AND edge_kind = 'exposed_to_session_releases' ORDER BY parent_ref", (target,))
+        self.assertEqual(len(original_exposure), 1)
+        self.assertEqual(self.sql(
+            "SELECT parent_ref FROM canonical.ancestry_edge WHERE child_revision = %s"
+            " AND edge_kind = 'exposed_to_session_releases' ORDER BY parent_ref", (revision,)), original_exposure)
         self.assertEqual(self.sql("SELECT declarations_state FROM canonical.event WHERE revision_id = %s",
                                   (revision,)), [("present",)])
         self.assertEqual(self.sql("SELECT declaration_no FROM canonical.declaration WHERE revision_id = %s",
