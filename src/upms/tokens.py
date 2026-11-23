@@ -8,8 +8,9 @@ key (§14.7, D-173) invalidates every token issued before it.
 Verification refuses a token:
 - that does not decrypt under this instance's key, or names another tenant;
 - presented by a principal other than the one it was issued to;
-- older than ``TOKEN_SECONDS`` (24 h; a continuation, 1 h, §10.9) or dated in the future beyond
-  the clock tolerance.
+- older than the kind's maximum age (24 h for positions and 1 h for continuations)
+  or dated in the future beyond the clock tolerance. A deletion confirmation
+  remains usable for an idempotent retry and always revalidates new work.
 
 Every refusal is the same ``position_unsatisfied{reason: token}``, which names no field of
 the token (reading I-69). The token's form is ``v1.`` and the URL-safe base64 of a
@@ -35,9 +36,8 @@ TOKEN_SECONDS = 24 * 3600
 CLOCK_TOLERANCE_SECONDS = 300
 _PREFIX = "v1."
 _INFO = b"upms/token/v1"
-_KINDS = ("snapshot", "watermark", "epoch", "continuation")
-# A continuation expires after 1 h (§10.9); every other token after ``TOKEN_SECONDS``.
-LIFETIMES = {"continuation": 3600}
+_KINDS = ("snapshot", "watermark", "epoch", "continuation", "deletion_confirmation")
+LIFETIMES = {"continuation": 3600, "deletion_confirmation": None}
 
 
 def _key(server_key: bytes) -> bytes:
@@ -99,6 +99,7 @@ def verify(server_key: bytes, token: str, *, kind: str, tenant: str, principal: 
             or not isinstance(data.get("x", {}), dict)):
         raise refuse
     issued = data["at_us"] / 1_000_000
-    if at - issued > LIFETIMES.get(kind, TOKEN_SECONDS) or issued - at > CLOCK_TOLERANCE_SECONDS:
+    limit = LIFETIMES.get(kind, TOKEN_SECONDS)
+    if (limit is not None and at - issued > limit) or issued - at > CLOCK_TOLERANCE_SECONDS:
         raise refuse
     return Token(kind, tenant, principal, tuple(data["s"]), data["pos"], issued, data.get("x"))

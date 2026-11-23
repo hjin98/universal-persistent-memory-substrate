@@ -30,7 +30,10 @@ def fields(conn, tenant, revision):
                          (tenant, revision)).fetchone()
     declarations = list(conn.execute(
         "SELECT declaration_no, declaration_kind, referent_ref, sealed FROM canonical.declaration"
-        " WHERE tenant_id = %s AND revision_id = %s ORDER BY declaration_no", (tenant, revision)))
+        " WHERE tenant_id = %s AND revision_id = %s"
+        " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = %s"
+        " AND t.logical_or_revision_id = canonical.declaration.referent_ref)"
+        " ORDER BY declaration_no", (tenant, revision, tenant)))
     return tags, declarations
 
 

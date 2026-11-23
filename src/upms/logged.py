@@ -75,6 +75,7 @@ VOID_REASON = {
     "forbidden": "authorization_changed",
     "not_found_or_unauthorized": "target_absent",
     "preview_changed": "preview_changed",
+    "deletion_too_late": "revision_changed",
     "schema_unsupported": "schema",
     "capture_rejected": "schema",
 }

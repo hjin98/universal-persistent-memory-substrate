@@ -430,7 +430,7 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
             lines.extend(state.checkpoints(rows, detail))
     for rev, fields, refs, scope in coordination.projection_rows(
             state.conn, state.committer, scopes, position, state.clock, state.usable, revision, check=state.conn.check,
-            inspect=state.inspect):
+            inspect=state.inspect, deleted=lambda ref: authz.deleted_link(state.conn, state.caller, ref)):
         lines.append(state.line("Coordination", scope, {**fields, "revision_id": rev}, refs, bounded=not targeted))
     if targeted:
         return None, None

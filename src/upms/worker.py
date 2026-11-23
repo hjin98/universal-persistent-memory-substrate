@@ -6,7 +6,6 @@ credential, uses the worker database role and obtains the job's keys from upmsd.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -21,7 +20,7 @@ from cryptography.exceptions import InvalidTag
 from . import config, credentials, e2, index, lexical
 from .client import IndexClient
 from .errors import UpmsError
-from .index_jobs import AGE_TRIGGER, SPAN_TRIGGER, table
+from .index_jobs import AGE_TRIGGER, SPAN_TRIGGER, table, worker_lock
 from .objectstore import ObjectStore
 from .process import disable_dumps
 
@@ -91,8 +90,7 @@ class Worker:
         self.watchdog_grace = watchdog_grace
 
     def _lock_scope(self, conn, scope, tier="E1") -> bool:
-        lock = int.from_bytes(hashlib.sha256(f"upms/{tier.lower()}/worker/{self.tenant}/{scope}".encode()).digest()[:8],
-                              "big", signed=True)
+        lock = worker_lock(self.tenant, scope, tier)
         return conn.execute("SELECT pg_try_advisory_lock(%s)", (lock,)).fetchone()[0]
 
     def _lease(self, unit=None):

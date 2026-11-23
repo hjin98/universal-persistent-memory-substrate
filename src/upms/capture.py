@@ -197,12 +197,16 @@ def parse_payload_ref(ref: str) -> tuple[str, str, str]:
 
 def ensure_published(committer: Committer, store: ObjectStore, revision_id: str) -> None:
     """Establish that the event's sealed payload is published before acknowledging (F-I3-04)."""
-    with psycopg.connect(committer.conninfo, autocommit=True) as c:
-        row = c.execute("SELECT payload_ref FROM canonical.event WHERE revision_id = %s AND tenant_id = %s",
-                        (revision_id, committer.tenant_id)).fetchone()
-    if row is None:
-        raise UpmsError("payload_unavailable", reason="no_event")
-    _publish_ref(store, row[0])
+    with committer._commit_lock, psycopg.connect(committer.conninfo, autocommit=True) as c:
+        row = c.execute(
+            "SELECT e.payload_ref FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
+            " WHERE e.revision_id = %s AND e.tenant_id = %s"
+            " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
+            " AND t.logical_or_revision_id IN (e.revision_id, r.logical_id))",
+            (revision_id, committer.tenant_id)).fetchone()
+        if row is None:
+            raise UpmsError("payload_unavailable", reason="no_event")
+        _publish_ref(store, row[0])
 
 
 def _publish_ref(store: ObjectStore, ref: str) -> None:
@@ -285,13 +289,23 @@ class Source:
         return self.session_id is not None and self.turn_role not in ("user", "tool")
 
 
-def _ingested(conn, tenant: str, namespace: str, message_id: str | None):
+def ingestion_identity(committer, namespace, message_id, source_revision=None):
+    return hmac.digest(committer.content_key(),
+                       canonical.dumps(["deleted-ingestion-v1", namespace, message_id, source_revision]), "sha256")
+
+
+def _ingested(conn, committer, namespace: str, message_id: str | None):
     if message_id is None:
         return None
+    retired = conn.execute(
+        "SELECT logical_or_revision_id FROM canonical.tombstone WHERE tenant_id = %s AND ingestion_identity = %s",
+        (committer.tenant_id, ingestion_identity(committer, namespace, message_id))).fetchone()
+    if retired is not None:
+        return retired[0], None
     return conn.execute(
         "SELECT revision_id, content_hmac FROM canonical.event WHERE tenant_id = %s"
         " AND source_namespace = %s AND source_message_id = %s AND source_revision IS NULL",
-        (tenant, namespace, message_id)).fetchone()
+        (committer.tenant_id, namespace, message_id)).fetchone()
 
 
 def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, request_id: str,
@@ -481,7 +495,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
 
     def duplicate(txn: Txn) -> dict | None:
         """The ingestion-identity check, run before any quota is charged (F-I3-10)."""
-        prior = _ingested(txn.conn, txn.tenant_id, source_namespace, source_message_id)
+        prior = _ingested(txn.conn, committer, source_namespace, source_message_id)
         if prior is None:
             return None
         if prior[1] is not None and hmac.compare_digest(bytes(prior[1]), equality):
@@ -537,9 +551,11 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             _authorize(c, caller, scope, committer.tenant_id)
             if source.session_id is not None:
                 _session_is_callers(c, caller, committer.tenant_id)
-            if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:
+            if _ingested(c, committer, source_namespace, source_message_id) is not None:
                 # Resolved inside the commit, before quota (equal bytes: the same event).
                 return finish(commit(lambda txn: duplicate(txn) or _never_new(txn)))
+            from .purge import admission
+            admission(c, committer.tenant_id)
             _quota(c, scope, len(minimum_bytes))
             scope_key_ref = committer.scope_key_ref(c, scope)
             eligible, _ = _language_processor_eligible(c, scope)    # preflight only
@@ -625,6 +641,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         payload = text if checkpoint_task is None else text + checkpoint.suffix(txn.position)
         if checkpoint_task is not None:
             _limits(payload)
+        from .purge import admission
+        admission(txn.conn, txn.tenant_id)
         _quota(txn.conn, scope, len(payload))
         record_classes = classes
         if source.model_derived:

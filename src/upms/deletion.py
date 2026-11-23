@@ -1,0 +1,756 @@
+"""Preview, log-first deletion, and projection of the deletion lifecycle."""
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime, timedelta, timezone
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from . import authz, canonical, capture, reads, release, tokens
+from .delivery import CLASS_LIMITS, Content, NothingFits, render
+from .errors import UpmsError
+from .ids import is_id, new_id
+from .logged import Prepared
+
+DELAY = timedelta(hours=1)
+LIVE_TARGET = timedelta(hours=24)
+NOTICE = "records you cannot see may depend on this"
+OUTSIDE = "copies of archives made outside UPMS's targets may still hold it"
+KINDS = ("event", "coordination", "key_registry_entry", "rendering")
+AUTHORED = ("event", "coordination")
+RETAINED = ["tombstone", "opaque ancestry edges", "release and processing records", "receipts"]
+
+
+def _utc(value):
+    return value.astimezone(timezone.utc).isoformat() if value is not None else None
+
+
+def _digest(data):
+    return hashlib.sha256(canonical.dumps(data)).hexdigest()
+
+
+def _absent():
+    return UpmsError("not_found_or_unauthorized")
+
+
+def _caller(principal, session):
+    return authz.Caller(principal, session, "inspection")
+
+
+def _selection(args, home):
+    target = args.get("targets")
+    if isinstance(target, list) and target and all(is_id(ref) for ref in target):
+        return {"revisions": sorted(set(target))}
+    if isinstance(target, dict) and "plan" in target and len(target) == 1:
+        target = target["plan"]
+    if not isinstance(target, dict) or not target or set(target) - {"scope", "tag", "logical_id"}:
+        raise UpmsError("plan_invalid", reason="deletion_targets")
+    scope = target.get("scope", home)
+    if not is_id(scope) or ("logical_id" in target and not is_id(target["logical_id"])):
+        raise _absent()
+    if "tag" in target and (not isinstance(target["tag"], str) or target["tag"] not in authz.TAG_SEMANTICS):
+        raise UpmsError("plan_invalid", reason="deletion_tag")
+    return {**target, "scope": scope}
+
+
+def is_bulk(selection, targets, population):
+    return "revisions" not in selection or len(targets) > 100 or targets == population
+
+
+def _remaining(conn, tenant, scope):
+    return conn.execute(
+        "SELECT r.revision_id, r.kind, r.owner, r.commit_position"
+        " FROM canonical.record r WHERE r.tenant_id = %s AND r.home_scope = %s AND r.kind = ANY(%s)"
+        " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = r.tenant_id"
+        " AND t.logical_or_revision_id IN (r.revision_id, r.logical_id)) ORDER BY r.revision_id",
+        (tenant, scope, list(KINDS))).fetchall()
+
+
+def units(conn, committer, seeds):
+    """Resolve generated rendering dependents to a fixed point, retaining authored copies."""
+    tenant = committer.tenant_id
+    refs = set(seeds)
+    frontier = refs.copy()
+    while frontier:
+        added = {row[0] for row in conn.execute(
+            "SELECT ren.revision_id FROM canonical.rendering ren WHERE ren.tenant_id = %s"
+            " AND (ren.of_revision = ANY(%s) OR ren.edit_link_refs ?| %s"
+            " OR EXISTS (SELECT 1 FROM canonical.ancestry_edge a WHERE a.tenant_id = ren.tenant_id"
+            " AND a.child_revision = ren.revision_id AND a.parent_ref = ANY(%s)))",
+            (tenant, list(frontier), list(frontier), list(frontier)))} - refs
+        refs.update(added)
+        frontier = added
+    out = []
+    for ref, kind, scope, pos, ns, message, revision in conn.execute(
+            "SELECT r.revision_id, r.kind, r.home_scope, r.commit_position,"
+            " e.source_namespace, e.source_message_id, e.source_revision"
+            " FROM canonical.record r LEFT JOIN canonical.event e USING (tenant_id, revision_id)"
+            " WHERE r.tenant_id = %s AND r.revision_id = ANY(%s) ORDER BY r.revision_id",
+            (tenant, sorted(refs))):
+        item = {"ref": ref, "kind": kind, "scope": scope, "created": pos}
+        if message is not None:
+            item["ingestion"] = capture.ingestion_identity(committer, ns, message, revision).hex()
+        out.append(item)
+    return out
+
+
+def _descendants(conn, tenant, refs):
+    # Exposure is a group and cutoff, not an edge to individual releases.
+    return conn.execute(
+        """WITH affected_release AS (
+             SELECT l.commit_position, g.group_id FROM canonical.release l
+             JOIN LATERAL (SELECT group_id FROM canonical.session_group_history h
+               WHERE h.tenant_id = l.tenant_id AND h.session_id = l.session_id
+                 AND h.from_position <= l.commit_position
+               ORDER BY h.from_position DESC LIMIT 1) g ON true
+             WHERE l.tenant_id = %s AND l.released_revisions ?| %s)
+           SELECT r.revision_id, r.home_scope, 'authored_descendant'
+           FROM canonical.record r WHERE r.tenant_id = %s AND r.kind = ANY(%s)
+             AND NOT (r.revision_id = ANY(%s))
+             AND (r.prior_revision = ANY(%s)
+               OR EXISTS (SELECT 1 FROM canonical.ancestry_edge a
+               WHERE a.tenant_id = r.tenant_id AND a.child_revision = r.revision_id
+                 AND (a.parent_ref = ANY(%s) OR (a.edge_kind = 'exposed_to_session_releases'
+                      AND EXISTS (SELECT 1 FROM affected_release l
+                        WHERE split_part(a.parent_ref, '@', 1) = 'releases:' || l.group_id
+                          AND l.commit_position <= split_part(a.parent_ref, '@', 2)::bigint))))
+               OR EXISTS (SELECT 1 FROM canonical.declaration d
+                 WHERE d.tenant_id = r.tenant_id AND d.revision_id = r.revision_id
+                   AND d.referent_ref = ANY(%s))
+               OR EXISTS (SELECT 1 FROM canonical.coordination c
+                 WHERE c.tenant_id = r.tenant_id AND c.revision_id = r.revision_id AND c.key_ref = ANY(%s)))
+           UNION
+           SELECT c.revision_id, c.scope, 'decision_basis'
+             FROM canonical.coordination c
+             WHERE c.tenant_id = %s AND c.basis_records ?| %s
+               AND NOT (c.revision_id = ANY(%s))
+           ORDER BY 1, 3""",
+        (tenant, refs, tenant, list(AUTHORED), refs, refs, refs, refs, refs, tenant, refs, refs)).fetchall()
+
+
+def _admit(conn, tenant, caller, scope):
+    row = conn.execute("SELECT owner FROM canonical.scope WHERE tenant_id = %s AND scope_id = %s",
+                       (tenant, scope)).fetchone()
+    if row is None:
+        raise _absent()
+    authz.require_scope(conn, caller, scope, "r")
+    contained = authz.containment(conn, caller, scope)
+    if contained is not None:
+        raise UpmsError("scope_contained", restore_id=contained)
+
+
+def snapshot(conn, committer, caller, home, selection):
+    """Capture targets, visible effects, and the authorization revisions needed to confirm."""
+    tenant = committer.tenant_id
+    scope = selection.get("scope", home)
+    _admit(conn, tenant, caller, scope)
+    population = _remaining(conn, tenant, scope)
+    metadata = {ref: (kind, owner) for ref, kind, owner, _ in population}
+    if "revisions" in selection:
+        selected = selection["revisions"]
+        if any(ref not in metadata for ref in selected):
+            raise _absent()
+    else:
+        selected = [ref for ref, in conn.execute(
+            "SELECT revision_id FROM canonical.record WHERE tenant_id = %s AND home_scope = %s"
+            " AND revision_id = ANY(%s) AND (%s::text IS NULL OR %s = ANY(restriction_tags))"
+            " AND (%s::text IS NULL OR logical_id = %s) ORDER BY revision_id",
+            (tenant, scope, list(metadata), selection.get("tag"), selection.get("tag"),
+             selection.get("logical_id"), selection.get("logical_id")))]
+        selected = [ref for ref in selected if authz.readable(conn, caller, ref)]
+    if not selected:
+        raise _absent()
+    for ref in selected:
+        authz.require(conn, caller, ref, "w" if metadata[ref][1] == caller.principal else "c")
+    affected = units(conn, committer, selected)
+    effects = _descendants(conn, tenant, [u["ref"] for u in affected])
+    visible = [("target", ref, scope, metadata[ref][0]) for ref in selected]
+    visible.extend(("derived", u["ref"], u["scope"], u["kind"]) for u in affected
+                   if u["ref"] not in selected and authz.readable(conn, caller, u["ref"]))
+    visible.extend((role, ref, s, "input deleted") for ref, s, role in effects
+                   if authz.readable(conn, caller, ref))
+    scopes = sorted({scope, *(u["scope"] for u in affected), *(r[1] for r in effects)})
+    rights = []
+    for s in scopes:
+        permission = authz._scope_evaluation(conn, caller.principal, s)
+        grant = authz.grant_selection(conn, caller.session_id, s, caller.principal) if caller.session_id else None
+        rights.append([s, permission[1] if permission else None, grant])
+    bulk = is_bulk(selection, set(selected), set(metadata))
+    return {"scope": scope, "selection": selection, "targets": selected, "units": affected, "bulk": bulk,
+            "visible": [list(item) for item in visible],
+            "digest": _digest([selected, affected, effects, visible, rights, bulk])}
+
+
+def preview(committer, caller, home, request_id, args):
+    caller = _caller(caller.principal, caller.session_id)
+
+    def apply(txn):
+        selection = _selection(args, home)
+        return {"preview": snapshot(txn.conn, committer, caller, home, selection)}
+
+    return committer.commit(principal=caller.principal, request_id=request_id, operation="delete_preview",
+                            logical_args={**args, "session": caller.session_id}, result_scope=home,
+                            authorize=lambda txn: _admit(txn.conn, txn.tenant_id, caller, home), apply=apply)
+
+
+def _sent(conn, tenant, release_id):
+    return conn.execute("SELECT 1 FROM canonical.release_right WHERE tenant_id = %s AND release_id = %s"
+                        " AND state = 'sent'", (tenant, release_id)).fetchone() is not None
+
+
+def confirmation(conn, server_key, tenant, caller, value):
+    token = tokens.verify(server_key, value, kind="deletion_confirmation", tenant=tenant,
+                          principal=caller.principal, bind=caller.session_id)
+    extra = token.extra or {}
+    if not _sent(conn, tenant, extra.get("release")):
+        raise _absent()
+    return {"preview_id": extra["result"], "bulk": extra["bulk"], "scope_id": token.scopes[0]}
+
+
+def preview_page(delivery, server_key, caller, home, connection_id, process_id, args, operation,
+                 result_id, document, *, changed=False):
+    committer = delivery.committer
+    tenant = committer.tenant_id
+    caller = _caller(caller.principal, caller.session_id)
+    selection = [operation, result_id, args.get("task_ref")]
+    start = 0
+    if args.get("continuation_token") is not None:
+        extra = tokens.verify(server_key, args["continuation_token"], kind="continuation",
+                              tenant=tenant, principal=caller.principal, bind=caller.session_id).extra or {}
+        with reads.read_snapshot(committer.conninfo) as conn:
+            if extra.get("selection") != selection or not _sent(conn, tenant, extra.get("release")):
+                raise _absent()
+        start = extra["offset"]
+    scope = document["scope"]
+    rows = document["visible"]
+    scopes = sorted({scope, *(row[2] for row in rows)})
+    delivery_args = {k: v for k, v in args.items() if k not in ("max_content", "continuation_token")}
+
+    def check(conn):
+        try:
+            current = snapshot(conn, committer, caller, home, document["selection"])
+        except UpmsError as e:
+            if e.code not in ("not_found_or_unauthorized", "forbidden"):
+                raise
+            raise UpmsError("preview_changed") from None
+        if current["digest"] != document["digest"]:
+            raise UpmsError("preview_changed")
+
+    def build(bound, release_id):
+        with reads.read_snapshot(committer.conninfo) as conn:
+            check(conn)
+
+        def page(end):
+            final = end == len(rows)
+            body = {"status": "preview_changed" if changed else "preview", "bulk": document["bulk"],
+                    "items": [{"effect": effect, "revision_id": ref, "kind_or_label": label}
+                              for effect, ref, _, label in rows[start:end]],
+                    "notice": NOTICE, "total": len(rows)}
+            if final:
+                body["confirmation_token"] = tokens.issue(
+                    server_key, kind="deletion_confirmation", tenant=tenant, principal=caller.principal,
+                    scopes=[scope], position=0, bind=caller.session_id,
+                    extra={"result": result_id, "release": release_id, "bulk": document["bulk"]})
+            else:
+                body["continuation_token"] = tokens.issue(
+                    server_key, kind="continuation", tenant=tenant, principal=caller.principal,
+                    scopes=[scope], position=0, bind=caller.session_id,
+                    extra={"selection": selection, "offset": end, "release": release_id})
+            return render(body), NOTICE, body
+
+        fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
+        if fitted is None:
+            raise NothingFits([{"tool": "upms_" + operation,
+                                "args": {**args, "max_content": CLASS_LIMITS["recall"]}}],
+                              {"total": len(rows)})
+        end, (result, text, body) = fitted
+        next_calls = []
+        if end != len(rows):
+            next_calls.append({"tool": "upms_" + operation,
+                               "args": {**delivery_args, "continuation_token": body["continuation_token"]}})
+
+        def validate(txn):
+            check(txn.conn)
+            if end == len(rows):
+                binding = {k: document[k] for k in ("scope", "selection", "digest", "bulk")}
+                binding.update(principal=caller.principal, actor_session=caller.session_id)
+                txn.conn.execute("UPDATE canonical.result_record SET deletion_binding = %s"
+                                 " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL",
+                                 (Jsonb(binding), tenant, result_id))
+
+        return Content(text, sorted({row[1] for row in rows[start:end]}),
+                       "complete" if end == len(rows) else "cut", None,
+                       {"total": len(rows), "returned": end - start}, next_calls, result=result, validate=validate,
+                       error={"error": "preview_changed"} if changed and operation == "delete_confirm" else None)
+
+    return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
+                         operation=operation, class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
+                         max_content=args.get("max_content"), task_ref=args.get("task_ref"),
+                         scopes=scopes, home_scope=home, build=build)
+
+
+def _row(conn, tenant, deletion_id):
+    with conn.cursor(row_factory=dict_row) as cur:
+        row = cur.execute("SELECT * FROM canonical.deletion WHERE tenant_id = %s AND deletion_id = %s",
+                          (tenant, deletion_id)).fetchone()
+    if row is None or row["scope_id"] is None:
+        raise _absent()
+    return row
+
+
+def _status_access(conn, tenant, caller, row, *, cancel=False):
+    if caller.session_id is not None and caller.session_id != row["actor_session"]:
+        raise _absent()
+    if caller.principal != row["principal"]:
+        raise _absent()
+    _admit(conn, tenant, caller, row["scope_id"])
+    if cancel and caller.session_id is not None:
+        grant = authz.session_grant(conn, caller.session_id, row["scope_id"], caller.principal)
+        if not grant or not (grant.get("write_own") or grant.get("write_others") or grant.get("curate")):
+            raise UpmsError("forbidden")
+
+
+def _new_request(txn, state, deletion_id, principal, position, scheduled, execute_at=None):
+    scope = state["scope_id"]
+    txn.insert("record", {"revision_id": deletion_id, "logical_id": deletion_id, "kind": "control",
+                          "home_scope": scope, "owner": principal, "schema_version": 1,
+                          "source_classes": ["M"] if state["actor_session"] else ["A"]})
+    txn.insert("control", {"revision_id": deletion_id, "control_kind": "deletion_request",
+                           "target_refs": state["targets"], "state": "scheduled" if scheduled else "requested",
+                           "actor_session": state["actor_session"]})
+    txn.insert("deletion", {"deletion_id": deletion_id, "request_ref": deletion_id, "principal": principal,
+                            "scope_id": scope, "actor_session": state["actor_session"],
+                            "bulk": scheduled, "execute_at": execute_at, "selection": state["selection"],
+                            "state": "scheduled" if scheduled else "requested", "units": state["units"],
+                            "target_revisions": state["targets"], "target_set_digest": bytes.fromhex(_digest(state["targets"])),
+                            "effect_digest": state["digest"], "retained_exceptions": RETAINED,
+                            "log_position": position})
+
+
+def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
+    scopes = {scope, *(item["scope"] for item in targets)}
+    for item in targets:
+        txn.conn.execute(
+            "INSERT INTO canonical.tombstone (tenant_id, logical_or_revision_id, unit_kind, deleted_at,"
+            " request_id, commit_position, committed_at, ingestion_identity)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+            (txn.tenant_id, item["ref"], item["kind"], at or txn.committed_at, deletion_id,
+             txn.position, txn.committed_at, bytes.fromhex(item["ingestion"]) if "ingestion" in item else None))
+    # The serving catalogue and release eligibility see the same transaction.
+    # Projection bodies are built from current canonical rows at read time.
+    cache = txn._committer.key_cache
+    refs = [u["ref"] for u in targets]
+    affected_segments = txn.conn.execute(
+        """SELECT DISTINCT s.segment_id, s.scope_id FROM canonical.segment s JOIN canonical.record r
+             ON r.tenant_id = s.tenant_id AND r.home_scope = s.scope_id
+             AND r.commit_position BETWEEN s.first_position AND s.covered_watermark
+           WHERE s.tenant_id = %s AND s.state = 'published'
+             AND (r.revision_id = ANY(%s) OR (s.tier = 'E2' AND EXISTS (
+                  SELECT 1 FROM canonical.declaration d WHERE d.tenant_id = r.tenant_id
+                  AND d.revision_id = r.revision_id AND d.referent_ref = ANY(%s))))
+           ORDER BY s.segment_id""", (txn.tenant_id, refs, refs)).fetchall()
+    scopes.update(scope for _, scope in affected_segments)
+    segments = [segment for segment, _ in affected_segments]
+    for ref in {*refs, *scopes, *segments}:
+        cache.drop_subject(ref)
+    cutoff = release.fence(txn, sorted(scopes), actor).cutoff
+    for s in scopes:
+        txn.advance_epoch(s)
+    txn.outbox("deletion_barrier", [deletion_id, *refs])
+    surfaces = [{"surface": name, "state": "pending"} for name in
+                ("payload", "staging", "canonical_fields", "E1", "E2", "caches", "hubs", "keys")]
+    txn.conn.execute(
+        "UPDATE canonical.deletion SET state = 'requested', units = %s, barrier_position = %s,"
+        " barrier_at = %s, barrier_cutoff = %s, log_position = %s, surfaces = %s, rewrite_segments = %s"
+        " WHERE deletion_id = %s",
+        (Jsonb(targets), txn.position, at or txn.committed_at, Jsonb(cutoff), position, Jsonb(surfaces),
+         Jsonb(segments), deletion_id))
+
+
+def redaction_barrier(txn, entry, targets):
+    """The original and derived forms enter deletion in the redaction commit."""
+    state = entry["replayable_state"]
+    principal = entry["request_binding"]["principal"]
+    deletion_id = entry["allocated_ids"][0]
+    if txn.conn.execute("SELECT 1 FROM canonical.deletion WHERE deletion_id = %s", (deletion_id,)).fetchone():
+        return deletion_id
+    scope = state["scope_id"]
+    fields = {"scope_id": scope, "actor_session": state.get("actor_session"), "targets": [state["target"]],
+              "selection": {"revisions": [state["target"]]}, "digest": _digest(targets), "units": targets}
+    txn.insert("deletion", {"deletion_id": deletion_id, "request_ref": deletion_id, "principal": principal,
+                            "scope_id": scope, "actor_session": fields["actor_session"], "bulk": False,
+                            "selection": fields["selection"], "state": "requested", "units": targets,
+                            "target_revisions": fields["targets"],
+                            "target_set_digest": bytes.fromhex(_digest(fields["targets"])),
+                            "effect_digest": fields["digest"], "retained_exceptions": RETAINED})
+    _block(txn, deletion_id, principal, targets, entry["position"], scope=scope)
+    return deletion_id
+
+
+def _fresh(conn, committer, caller, row):
+    try:
+        return snapshot(conn, committer, caller, row["scope_id"], row["selection"])
+    except UpmsError as error:
+        if error.code not in ("not_found_or_unauthorized", "forbidden", "scope_contained"):
+            raise
+        return None
+
+
+class Operation:
+    """Replay uses opaque target identities from the operation, never a rerun of its selector."""
+
+    def __init__(self, kind, committer):
+        self.kind = kind
+        self.committer = committer
+
+    def validate(self, args):
+        return args
+
+    def authorize(self, conn, principal, state):
+        caller = _caller(principal, state.get("actor_session"))
+        if self.kind == "deletion_cancel" and state.get("reason_class") != "preview_changed":
+            row = _row(conn, self.committer.tenant_id, state["deletion_id"])
+            _status_access(conn, self.committer.tenant_id, caller, row, cancel=True)
+
+    def prepare(self, conn, principal, state):
+        tenant = self.committer.tenant_id
+        caller = _caller(principal, state.get("actor_session"))
+        if "preview_id" in state:
+            record = conn.execute("SELECT deletion_binding FROM canonical.result_record"
+                                  " WHERE tenant_id = %s AND result_id = %s",
+                                  (tenant, state["preview_id"])).fetchone()
+            bound = record[0] if record else None
+            if bound is None or bound["principal"] != principal or bound["actor_session"] != caller.session_id:
+                raise _absent()
+            if bound["bulk"] != (self.kind == "deletion_schedule") or bound["scope"] != state["scope_id"]:
+                raise _absent()
+            bound = {**bound, "scope_id": bound["scope"]}
+            fresh = _fresh(conn, self.committer, caller, bound)
+            if fresh is None or fresh["digest"] != bound["digest"]:
+                raise UpmsError("preview_changed", fresh_preview=fresh)
+            deletion_id = new_id()
+            replay = {**bound, "deletion_id": deletion_id, "targets": fresh["targets"], "units": fresh["units"]}
+            if self.kind == "deletion_schedule":
+                now, = conn.execute("SELECT clock_timestamp()").fetchone()
+                replay["execute_at"] = _utc(now + DELAY)
+            ids = [deletion_id]
+        else:
+            deletion_id = state["deletion_id"]
+            row = _row(conn, tenant, deletion_id)
+            replay = {k: row[k] for k in ("scope_id", "selection", "actor_session", "principal", "units")}
+            replay.update(deletion_id=deletion_id, targets=row["target_revisions"], digest=row["effect_digest"],
+                          reason_class=state.get("reason_class"), execute_at=_utc(row["execute_at"]))
+            if self.kind == "deletion_cancel" and state.get("reason_class") != "preview_changed":
+                replay["actor_session"] = caller.session_id
+            ids = []
+        from .recovery_log import MAX_ENTRY_BYTES
+
+        if len(canonical.dumps(replay)) > MAX_ENTRY_BYTES - 4096:
+            raise UpmsError("plan_invalid", reason="deletion_manifest_limit")
+        return Prepared(replay, ids, [], {}, replay["scope_id"])
+
+    def preconditions_hold(self, conn, entry):
+        return True
+
+    def apply_live(self, txn, entry):
+        state = entry["replayable_state"]
+        caller = _caller(state["principal"], state["actor_session"])
+        deletion_id = state["deletion_id"]
+        if self.kind == "deletion_cancel":
+            row = _row(txn.conn, txn.tenant_id, deletion_id)
+            changed = state.get("reason_class") == "preview_changed"
+            if row["state"] == "cancelled":
+                return {"deletion_id": deletion_id, "status": "cancelled"}
+            if row["state"] != "scheduled" or (not changed and txn.committed_at >= row["execute_at"]):
+                raise UpmsError("deletion_too_late")
+            fresh = _fresh(txn.conn, self.committer, caller, row) if changed else None
+            if changed and fresh is not None and fresh["digest"] == state["digest"]:
+                raise UpmsError("revision_conflict")
+            self._cancel(txn, entry, "preview_changed" if changed else "requested")
+            result = {"deletion_id": deletion_id, "status": "cancelled"}
+            if changed:
+                result.update(reason="preview_changed", fresh_preview=fresh)
+            return result
+        if not entry["allocated_ids"]:
+            row = _row(txn.conn, txn.tenant_id, deletion_id)
+            if row["state"] != "scheduled" or txn.committed_at < row["execute_at"]:
+                raise UpmsError("revision_conflict")
+        fresh = _fresh(txn.conn, self.committer, caller, state)
+        if fresh is None or fresh["digest"] != state["digest"]:
+            raise UpmsError("preview_changed", fresh_preview=fresh)
+        self.apply_decided(txn, entry)
+        result = {"deletion_id": deletion_id, "status": "scheduled" if self.kind == "deletion_schedule" else "requested"}
+        if self.kind == "deletion_schedule":
+            result["execute_at"] = state["execute_at"]
+        return result
+
+    def _cancel(self, txn, entry, reason):
+        txn.conn.execute("UPDATE canonical.deletion SET state = 'cancelled', reason_class = %s,"
+                         " fresh_result_ref = %s WHERE tenant_id = %s AND deletion_id = %s AND state = 'scheduled'",
+                         (reason, entry["result_id"] if reason == "preview_changed" else None,
+                          txn.tenant_id, entry["replayable_state"]["deletion_id"]))
+
+    def apply_decided(self, txn, entry):
+        state = entry["replayable_state"]
+        deletion_id, principal = state["deletion_id"], state["principal"]
+        if self.kind == "deletion_cancel":
+            self._cancel(txn, entry, state.get("reason_class") or "requested")
+            return
+        row = txn.conn.execute("SELECT barrier_position, state FROM canonical.deletion WHERE tenant_id = %s"
+                               " AND deletion_id = %s", (txn.tenant_id, deletion_id)).fetchone()
+        if row is None:
+            _new_request(txn, state, deletion_id, principal, entry["position"],
+                         self.kind == "deletion_schedule",
+                         datetime.fromisoformat(state["execute_at"]) if state.get("execute_at") else None)
+        if self.kind == "deletion_barrier" and (row is None or (row[0] is None and row[1] == "scheduled")):
+            _block(txn, deletion_id, principal, state["units"], entry["position"], scope=state["scope_id"])
+
+
+def finish(ops, deletion_id, *, timeout=release.BARRIER_DEADLINE_SECONDS):
+    """A committed restriction is pending until its durable log decision and its whole fence."""
+    committer = ops.committer
+    with reads.read_snapshot(committer.conninfo) as conn:
+        row = _row(conn, committer.tenant_id, deletion_id)
+    if row["barrier_ack_at"] is not None or row["state"] not in ("requested", "purge_failed"):
+        return row["state"]
+    decision = ops.log.resolved().get(row["log_position"])
+    if (decision is None or decision.body["kind"] != "commit"
+            or decision.position in ops.log.pending):
+        raise UpmsError("recovery_log_unavailable", pending=True)
+    release.wait_for_senders(committer, row["barrier_cutoff"], deadline_seconds=timeout)
+    committer.internal(lambda txn: txn.conn.execute(
+        "UPDATE canonical.deletion SET state = CASE WHEN missed_target THEN 'purge_failed' ELSE 'serving_blocked' END,"
+        " barrier_ack_at = %s WHERE tenant_id = %s AND deletion_id = %s AND barrier_ack_at IS NULL"
+        " AND state IN ('requested','purge_failed')", (txn.committed_at, txn.tenant_id, deletion_id)))
+    return "serving_blocked"
+
+
+def seal_pending_receipt(committer, result_id):
+    """Finish the protected result of a barrier committed during a KMS outage."""
+    with reads.read_snapshot(committer.conninfo) as conn:
+        row = conn.execute("SELECT deletion_receipt FROM canonical.result_record"
+                           " WHERE tenant_id = %s AND result_id = %s",
+                           (committer.tenant_id, result_id)).fetchone()
+    if not row or row[0] is None:
+        return
+
+    def seal(txn):
+        row = txn.conn.execute(
+            "SELECT deletion_receipt FROM canonical.result_record WHERE tenant_id = %s AND result_id = %s",
+            (txn.tenant_id, result_id)).fetchone()
+        if row is None or row[0] is None:
+            return
+        receipt = row[0]
+        scope = _row(txn.conn, txn.tenant_id, receipt["deletion_id"])["scope_id"]
+        body = txn.seal(result_id, scope, "result", receipt)
+        txn.conn.execute("UPDATE canonical.result_record SET sealed = %s, deletion_receipt = NULL"
+                         " WHERE tenant_id = %s AND result_id = %s", (body, txn.tenant_id, result_id))
+
+    committer.internal(seal)
+
+
+def _copies(conn, tenant, row):
+    created = min((unit["created"] for unit in row["units"]), default=row["commit_position"])
+    purged = row["purged_position"]
+    attested = {a.get("copy") for a in row["attestations"] if a["kind"] == "attest_copy"}
+    backups = []
+    for identity, kind, target, state, basis, due, may_exist in conn.execute(
+            """SELECT backup_id, kind, target, state, exit_basis, rotation_due, may_exist
+               FROM canonical.backup_inventory WHERE tenant_id = %s
+                 AND ((kind = 'archive' AND lower(covered_positions) >= %s)
+                    OR (kind <> 'archive' AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)))
+                 AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)
+               ORDER BY backup_id""", (tenant, created, created, purged, purged)):
+        basis = "attested" if identity in attested else basis
+        backups.append({"copy": identity, "kind": kind, "target": target, "state": state, "exit_basis": basis,
+                        "rotation_due": _utc(due), "may_exist": may_exist is not False and basis is None})
+    unresolved = [ref for ref, in conn.execute(
+        "SELECT restore_id FROM canonical.unresolved_copy WHERE tenant_id = %s AND state = 'open'"
+        " ORDER BY restore_id", (tenant,))]
+    staging = [ref for ref, in conn.execute(
+        "SELECT archive_id FROM upms_meta.archive_staging WHERE tenant_id = %s"
+        " AND (cut IS NULL OR (cut >= %s AND (%s::bigint IS NULL OR cut < %s))) ORDER BY archive_id",
+        (tenant, created, purged, purged))]
+    return backups, unresolved, staging
+
+
+def copy_state(conn, tenant, row):
+    backups, unresolved, staging = _copies(conn, tenant, row)
+    if unresolved or staging or any(item["may_exist"] for item in backups):
+        return "purged_live"
+    if row["state"] == "purged_live":
+        return "managed_complete"
+    if not any(item["kind"] == "archive" for item in backups) or any(
+            a["kind"] == "attest_no_outside_copies" for a in row["attestations"]):
+        return "complete"
+    return "managed_complete"
+
+
+def _status(conn, tenant, caller, row):
+    backups, unresolved, staging = _copies(conn, tenant, row)
+    refs = [u["ref"] for u in row["units"]]
+    receipts = [{"release_id": ref, "session_id": session, "state": state, "released_at": _utc(at)}
+                for ref, session, state, at in conn.execute(
+                    "SELECT r.release_id, r.session_id, rr.state, r.committed_at FROM canonical.release r"
+                    " JOIN canonical.release_right rr USING (tenant_id, release_id)"
+                    " WHERE r.tenant_id = %s AND r.principal = %s AND r.released_revisions ?| %s"
+                    " AND rr.state IN ('sent', 'sending', 'uncertain', 'aborted')"
+                    " AND (%s::text IS NULL OR r.session_id = %s) ORDER BY r.commit_position, r.release_id",
+                    (tenant, caller.principal, refs, caller.session_id, caller.session_id))]
+    surfaces = [dict(surface) for surface in row["surfaces"]]
+    states = dict(conn.execute(
+        "SELECT state, count(*) FROM canonical.key_inventory WHERE tenant_id = %s AND key_kind = 'unit_data'"
+        " AND subject_ref = ANY(%s) GROUP BY state ORDER BY state", (tenant, refs)).fetchall())
+    for surface in surfaces:
+        if surface["surface"] == "keys":
+            surface["versions"] = states
+            if states and set(states) == {"destroyed"}:
+                surface["state"] = "destroyed"
+    config = conn.execute("SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = %s"
+                          " ORDER BY revision_no DESC LIMIT 1", (tenant,)).fetchone()
+    if config == (True,):
+        surfaces += [{"surface": name, "state": "pending"} for name in ("mirror", "mirror_staging", "standby")]
+    outside = any(b["kind"] == "archive" for b in backups) or unresolved or staging
+    return {"deletion_id": row["deletion_id"], "state": row["state"], "execute_at": _utc(row["execute_at"]),
+            "serving_blocked_at": _utc(row["barrier_ack_at"]),
+            "reason": row["reason_class"], "missed_target": row["missed_target"],
+            "retained_exceptions": row["retained_exceptions"],
+            "outside_notice": OUTSIDE if outside and row["state"] != "complete" else None}, {
+                "surfaces": surfaces, "backups": backups, "archive_staging": staging,
+                "unresolved_copies": unresolved, "releases": receipts, "attestations": row["attestations"]}
+
+
+def status_page(delivery, server_key, caller, home, connection_id, process_id, args):
+    committer = delivery.committer
+    tenant = committer.tenant_id
+    identity = args.get("deletion_id")
+    if not is_id(identity):
+        raise _absent()
+    with reads.read_snapshot(committer.conninfo) as conn:
+        row = _row(conn, tenant, identity)
+        _status_access(conn, tenant, caller, row)
+        scope = row["scope_id"]
+        stored = (committer.open_result(conn, row["fresh_result_ref"])
+                  if row["fresh_result_ref"] and args.get("fresh_preview") is True else {})
+    if stored.get("fresh_preview") is not None:
+        # Retrieve the scheduled cancellation's protected preview explicitly.
+        if args.get("fresh_preview") is True:
+            return preview_page(delivery, server_key, caller, home, connection_id, process_id, args,
+                                "deletion_status", row["fresh_result_ref"], stored["fresh_preview"], changed=True)
+    selection = [identity, args.get("task_ref")]
+    start, fingerprint = 0, None
+    if args.get("continuation_token"):
+        extra = tokens.verify(server_key, args["continuation_token"], kind="continuation", tenant=tenant,
+                              principal=caller.principal, bind=caller.session_id).extra or {}
+        if extra.get("status_selection") != selection:
+            raise _absent()
+        start, fingerprint = extra["offset"], extra["digest"]
+
+    def projection(conn):
+        current = _row(conn, tenant, identity)
+        _status_access(conn, tenant, caller, current)
+        return _status(conn, tenant, caller, current)
+
+    def build(bound, release_id):
+        with reads.read_snapshot(committer.conninfo) as conn:
+            summary, categories = projection(conn)
+        digest = _digest([summary, categories])
+        if fingerprint is not None and fingerprint != digest:
+            raise UpmsError("position_unsatisfied", reason="deletion_status_changed")
+        entries = [(name, item) for name, values in categories.items() for item in values]
+
+        def page(end):
+            body = {**summary, **{name: [] for name in categories}, "continuation_token": None}
+            for name, item in entries[start:end]:
+                body[name].append(item)
+            if end < len(entries):
+                body["continuation_token"] = tokens.issue(
+                    server_key, kind="continuation", tenant=tenant, principal=caller.principal,
+                    scopes=[scope], position=0, bind=caller.session_id,
+                    extra={"status_selection": selection, "offset": end, "digest": digest})
+            return render(body), "Deletion " + summary["state"], body
+
+        fitted = reads.fit_page(delivery.sizer, bound, start, len(entries), page)
+        if fitted is None:
+            raise NothingFits([{"tool": "upms_deletion_status",
+                                "args": {**args, "max_content": CLASS_LIMITS["recall"]}}])
+        end, (result, text, body) = fitted
+        calls = []
+        if body["continuation_token"]:
+            calls.append({"tool": "upms_deletion_status",
+                          "args": {**args, "continuation_token": body["continuation_token"]}})
+        if row["fresh_result_ref"]:
+            calls.append({"tool": "upms_deletion_status", "args": {"deletion_id": identity, "fresh_preview": True}})
+
+        def validate(txn):
+            if _digest(projection(txn.conn)) != digest:
+                raise release.Reassemble()
+
+        return Content(text, [], "cut" if body["continuation_token"] else "complete", None,
+                       {"total": len(entries), "returned": end - start}, calls, result=result, validate=validate)
+
+    return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
+                         operation="deletion_status", class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
+                         max_content=args.get("max_content"), task_ref=args.get("task_ref"),
+                         scopes=[scope], home_scope=home, build=build)
+
+
+def scheduled(conn, tenant):
+    return [{"deletion_id": identity, "execute_at": _utc(at)} for identity, at in conn.execute(
+        "SELECT deletion_id, execute_at FROM canonical.deletion WHERE tenant_id = %s AND state = 'scheduled'"
+        " ORDER BY execute_at, deletion_id", (tenant,))]
+
+
+class Attestation:
+    kind = "attestation"
+
+    def __init__(self, tenant):
+        self.tenant = tenant
+
+    def validate(self, args):
+        if (set(args) - {"kind", "deletion_id", "copy"} or not is_id(args.get("deletion_id"))
+                or args.get("kind") not in ("attest_copy", "attest_no_outside_copies")
+                or (args["kind"] == "attest_copy" and not is_id(args.get("copy")))
+                or (args["kind"] != "attest_copy" and "copy" in args)):
+            raise UpmsError("plan_invalid", reason="attestation")
+        return args
+
+    def authorize(self, conn, principal, state):
+        from .backup import _owner
+
+        row = _row(conn, self.tenant, state["deletion_id"])
+        if _owner(conn, self.tenant) != principal or row["principal"] != principal:
+            raise _absent()
+
+    def prepare(self, conn, principal, state):
+        row = _row(conn, self.tenant, state["deletion_id"])
+        return Prepared(state, [], [], {}, row["scope_id"])
+
+    def preconditions_hold(self, conn, entry):
+        return True
+
+    def apply_live(self, txn, entry):
+        state = entry["replayable_state"]
+        row = _row(txn.conn, self.tenant, state["deletion_id"])
+        if row["state"] not in ("purged_live", "managed_complete", "complete"):
+            raise UpmsError("revision_conflict", reason="deletion_pending")
+        if "copy" in state:
+            copies, _, _ = _copies(txn.conn, self.tenant, row)
+            held = next((c for c in copies if c["copy"] == state["copy"]), None)
+            if held is None:
+                raise _absent()
+            if held["state"] == "provider_held":
+                raise UpmsError("forbidden", reason="provider_held")
+        self.apply_decided(txn, entry)
+        return {"deletion_id": state["deletion_id"], "status": "attested"}
+
+    def apply_decided(self, txn, entry):
+        state = entry["replayable_state"]
+        item = {**state, "principal": entry["request_binding"]["principal"], "time": entry["time"]}
+        row = _row(txn.conn, self.tenant, state["deletion_id"])
+        if item not in row["attestations"]:
+            txn.conn.execute("UPDATE canonical.deletion SET attestations = attestations || %s"
+                             " WHERE tenant_id = %s AND deletion_id = %s",
+                             (Jsonb([item]), self.tenant, state["deletion_id"]))

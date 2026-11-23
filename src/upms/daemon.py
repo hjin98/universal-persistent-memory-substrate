@@ -67,7 +67,7 @@ from dataclasses import dataclass, field
 import psycopg
 
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
-from . import canonical, history, lifecycle, release, sessions
+from . import canonical, deletion, history, keys, lifecycle, purge, release, sessions
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError
@@ -107,6 +107,8 @@ class Instance:
         self.committer = Committer(self.core_conninfo, cfg.tenant, self.kms, derive_request_key(log_key))
         self._log_key = log_key
         self.logged: LoggedOperations | None = None
+        self.purge: purge.Controller | None = None
+        self._server_key: bytes | None = None
         self.places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
         self.authenticator = credentials.Authenticator(self.core_conninfo, self.kms)
         self.store = ObjectStore(cfg.objects)
@@ -126,9 +128,8 @@ class Instance:
 
     @property
     def server_key(self) -> bytes:
-        """The server key tokens are bound to (§5.1); read when used, so a provisioning after
-        construction is seen."""
-        return credentials.server_key(self.kms)
+        """The token key (§5.1), provisioned before this instance starts."""
+        return self._server_key if self._server_key is not None else credentials.server_key(self.kms)
 
     def start(self) -> None:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
@@ -140,7 +141,10 @@ class Instance:
         self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, None),
                                        handlers(self.cfg.tenant, committer=self.committer,
                                                 store=self.store, hook=lambda name: self.failpoints.hit(name)))
+        self._server_key = credentials.server_key(self.kms)
+        keys.complete_destructions(self.committer)
         self.logged.resolve_unresolved()
+        self.purge = purge.Controller(self.logged, self.index_jobs, self.store)
         lifecycle.expire_stages(self.logged)
         self.payload_repairs = capture.recover_publishes(self.committer, self.store)
 
@@ -298,6 +302,8 @@ class Connection:
         with reads.read_snapshot(inst.core_conninfo) as conn:
             tenant = inst.committer.tenant_id
             result = restore_status(conn, tenant, inst.logged)
+            result["purge_debt"] = purge.debt(conn, tenant)
+            result["scheduled_deletions"] = deletion.scheduled(conn, tenant)
             result["integration_defects"] = {"missing_declarations": conn.execute(
                 "SELECT count(*) FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
                 " WHERE e.tenant_id = %s AND e.witness_principal = %s"
@@ -629,6 +635,82 @@ class Connection:
         except UpmsError as error:
             return self._refusal(caller, operation, error, task, bound)
 
+    def op_delete_preview(self, args: dict) -> dict:
+        return self._deletion(args, "delete_preview")
+
+    def op_delete_confirm(self, args: dict) -> dict:
+        return self._deletion(args, "delete_confirm")
+
+    def op_cancel_deletion(self, args: dict) -> dict:
+        return self._deletion(args, "cancel_deletion")
+
+    def op_deletion_status(self, args: dict) -> dict:
+        return self._deletion(args, "deletion_status")
+
+    def op_deletion_attest(self, args: dict) -> dict:
+        return self._deletion(args, "deletion_attest")
+
+    def _deletion(self, args, operation):
+        inst = self.daemon.instance
+        caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
+        task, bound = None, None
+        try:
+            task, bound = _budget_task(args.get("task_ref")), _content_bound(args)
+            home = self._home_scope()
+            page_fields = {"max_content", "task_ref", "continuation_token", "detail"}
+            fields = {k: v for k, v in args.items() if k not in page_fields | {"request_id"}}
+            try:
+                canonical.dumps(fields)
+            except (ValueError, TypeError, UnicodeError):
+                raise UpmsError("plan_invalid", reason="argument") from None
+            if operation == "deletion_status" and set(fields) <= {"deletion_id", "fresh_preview"}:
+                return self._give(deletion.status_page(
+                    inst.delivery, inst.server_key, caller, home, self.connection_id,
+                    str(self.peer.pid), args))
+            request = _request(args)
+            if operation == "delete_preview" and set(fields) == {"targets"}:
+                result = deletion.preview(inst.committer, caller, home, request, fields)
+            elif operation == "delete_confirm" and set(fields) == {"confirmation_token"}:
+                with reads.read_snapshot(inst.core_conninfo) as conn:
+                    selected = deletion.confirmation(conn, inst.server_key, inst.cfg.tenant, caller,
+                                                     fields["confirmation_token"])
+                kind = "deletion_schedule" if selected["bulk"] else "deletion_barrier"
+                result = inst.logged.run(principal=caller.principal, request_id=request, operation=kind,
+                                         args={**selected, **fields, "actor_session": caller.session_id})
+            elif operation == "cancel_deletion" and set(fields) == {"deletion_id"} and is_id(fields["deletion_id"]):
+                result = inst.logged.run(principal=caller.principal, request_id=request,
+                                         operation="deletion_cancel",
+                                         args={**fields, "actor_session": caller.session_id})
+            elif operation == "deletion_attest":
+                result = inst.logged.run(principal=caller.principal, request_id=request,
+                                         operation="attestation", args=fields)
+            else:
+                raise UpmsError("plan_invalid", reason="argument")
+            document = result.result.get("preview") or result.result.get("fresh_preview")
+            if document is not None:
+                return self._give(deletion.preview_page(
+                    inst.delivery, inst.server_key, caller, home, self.connection_id,
+                    str(self.peer.pid), args, operation, result.result_id, document,
+                    changed="fresh_preview" in result.result))
+            receipt = dict(result.result)
+            if "error" in receipt:
+                code = receipt.pop("error")
+                receipt.pop("fresh_preview", None)
+                raise UpmsError(code, **receipt)
+            if operation == "delete_confirm" and receipt.get("status") == "requested":
+                deletion.finish(inst.logged, receipt["deletion_id"])
+                deletion.seal_pending_receipt(inst.committer, result.result_id)
+                receipt["status"] = "serving_blocked"
+            return inst.delivery.acknowledge(
+                caller=caller, operation=operation, home_scope=home, task_ref=task,
+                max_content=bound, result={**receipt, "replayed": result.replayed}).frame()
+        except crypto.KmsUnavailable:
+            return self._refusal(caller, operation, UpmsError("payload_unavailable", reason="kms"), task, bound)
+        except UpmsError as error:
+            return self._refusal(caller, operation, error, task, bound)
+
     def op_get_history(self, args: dict) -> dict:
         return self._inspect(args, "get_history")
 
@@ -957,6 +1039,11 @@ OPERATIONS = {
     "suppress": (TRANSMITTERS, Connection.op_suppress),
     "lift_suppression": (TRANSMITTERS, Connection.op_lift_suppression),
     "redact": (TRANSMITTERS, Connection.op_redact),
+    "delete_preview": (TRANSMITTERS, Connection.op_delete_preview),
+    "delete_confirm": (TRANSMITTERS, Connection.op_delete_confirm),
+    "cancel_deletion": (TRANSMITTERS, Connection.op_cancel_deletion),
+    "deletion_status": (TRANSMITTERS, Connection.op_deletion_status),
+    "deletion_attest": (("cli",), Connection.op_deletion_attest),
     "get_history": (TRANSMITTERS, Connection.op_get_history),
     "get_evidence": (TRANSMITTERS, Connection.op_get_evidence),
     "record_coordination": (TRANSMITTERS, Connection.op_record_coordination),
@@ -1017,6 +1104,8 @@ class Daemon:
         _log("serving", configured=self._configured)
         threading.Thread(target=self._expire_staging, daemon=True).start()
         threading.Thread(target=self._project_hubs, daemon=True).start()
+        if self.instance.purge is not None:
+            threading.Thread(target=self._purge_deletions, daemon=True).start()
         while not self._stop.is_set():
             try:
                 sock, _ = self._listener.accept()
@@ -1025,6 +1114,15 @@ class Daemon:
                     break
                 raise
             threading.Thread(target=self._serve_socket, args=(sock,), daemon=True).start()
+
+    def _purge_deletions(self) -> None:
+        while not self._stop.wait(0.25):
+            try:
+                self.instance.purge.tick()
+            except (UpmsError, OSError, psycopg.Error, crypto.KmsUnavailable) as error:
+                _log("purge_retry", kind=type(error).__name__)
+                if self._stop.wait(1):
+                    return
 
     def _project_hubs(self) -> None:
         from .outbox import Blocked

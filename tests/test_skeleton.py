@@ -618,7 +618,8 @@ class McpServer(SessionCase):
                          "upms_add_rendering", "upms_expand", "upms_explain_access", "upms_record_coordination",
                          "upms_close_coordination", "upms_get_overview", "upms_get_context",
                          "upms_correct", "upms_redact", "upms_suppress", "upms_lift_suppression",
-                         "upms_get_history", "upms_get_evidence"])
+                         "upms_get_history", "upms_get_evidence", "upms_delete_preview", "upms_delete_confirm",
+                         "upms_cancel_deletion", "upms_deletion_status"])
 
     def test_tool_definitions_and_the_procedure_fit_their_budgets(self):
         """CM-7 (stand-in sizes; the pinned tokenizer's run is ``Tokenizer``)."""

@@ -131,9 +131,11 @@ def project(conn, committer, store, caller, revision, *, check):
         visible = []
         for ref in refs:
             check()
-            if is_id(ref) and authz.readable(conn, caller, ref):
+            if is_id(ref) and authz.deleted_link(conn, caller, ref):
+                visible.append("input deleted")
+            elif is_id(ref) and authz.readable(conn, caller, ref):
                 visible.append(ref)
-        sources.extend(visible)
+                sources.append(ref)
         return visible
 
     for field in REF_LISTS:

@@ -370,12 +370,12 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
 
     The pilot has no replica (profile §3.5), so no ``replica`` copy occurs.
     """
-    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state FROM canonical.key_inventory"
+    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position FROM canonical.key_inventory"
                        " WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
                        (tenant_id, key_id, key_version)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
-    created, current_ref, history, state = row
+    created, current_ref, history, state, destroyed = row
     vs = {r[0]: r[1:] for r in conn.execute(
         "SELECT scope_key_ref, scope_id, state, commit_position, destroyed_position"
         " FROM canonical.scope_key_version WHERE tenant_id = %s", (tenant_id,)).fetchall()}
@@ -403,14 +403,79 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
             out.append({"kind": "cache", "identity": "upmsd", "unwrapped_at": at,
                         "expired": cache.clock() >= crypto.KeyCache.expires_at(at)})
     for r in conn.execute("SELECT archive_id, cut FROM upms_meta.archive_staging WHERE tenant_id = %s"
-                          " AND (cut IS NULL OR cut >= %s) ORDER BY archive_id", (tenant_id, created)).fetchall():
+                          " AND (cut IS NULL OR (cut >= %s AND (%s::bigint IS NULL OR cut < %s))) ORDER BY archive_id",
+                          (tenant_id, created, destroyed, destroyed)).fetchall():
         out.append({"kind": "staging", "archive_id": r[0], "cut": r[1]})
     for r in conn.execute(
             "SELECT backup_id, archive_id, target, name, lower(covered_positions), state"
             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive' AND may_exist"
-            " AND lower(covered_positions) >= %s ORDER BY backup_id", (tenant_id, created)).fetchall():
+            " AND lower(covered_positions) >= %s AND (%s::bigint IS NULL OR lower(covered_positions) < %s)"
+            " ORDER BY backup_id", (tenant_id, created, destroyed, destroyed)).fetchall():
         wrapper = next((e["identity"] for e in history if e.get("wrapper") == "kms" and _covers(e, created, r[4])),
                        None)
         out.append({"kind": "archive", "backup_id": r[0], "archive_id": r[1], "target_id": r[2],
                     "name": r[3], "cut": r[4], "state": r[5], "wrapper": wrapper})
     return out
+
+
+def _derived_in_use(conn, tenant, kind, subject, version):
+    if kind == "segment":
+        return conn.execute(
+            "SELECT 1 FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s"
+            " AND state IN ('building','published')", (tenant, subject)).fetchone() is not None
+    if kind == "scope_index":
+        params = (tenant, subject, version)
+        return any(conn.execute(query, params).fetchone() is not None for query in (
+            "SELECT 1 FROM canonical.segment WHERE tenant_id = %s AND scope_id = %s AND index_key_version = %s"
+            " AND state IN ('building','published') LIMIT 1",
+            "SELECT 1 FROM serving.e1_ready WHERE tenant_id = %s AND scope_id = %s AND key_version = %s",
+            "SELECT 1 FROM serving.e2_ready WHERE tenant_id = %s AND scope_id = %s AND key_version = %s",
+            "SELECT 1 FROM canonical.key_registry_entry WHERE tenant_id = %s AND scope = %s"
+            " AND index_key_version = %s AND identifier_hmac IS NOT NULL LIMIT 1",
+        ))
+    # This build projects hubs at read time and stores neither hub bodies nor their keys.
+    return False
+
+
+def _attested_unit_copies(conn, tenant, subject):
+    return {ref for ref, in conn.execute(
+        """SELECT a->>'copy' FROM canonical.deletion d, jsonb_array_elements(d.attestations) a
+           WHERE d.tenant_id = %s AND a->>'kind' = 'attest_copy'
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.units) u WHERE u->>'ref' = %s)""",
+        (tenant, subject))}
+
+
+def destroy_retired(txn):
+    """Clear wrapped forms once their live subjects and known backup copies are gone."""
+    conn, tenant = txn.conn, txn.tenant_id
+    if archive.pinned(conn, tenant) or conn.execute(
+            "SELECT 1 FROM canonical.unresolved_copy WHERE tenant_id = %s AND state = 'open' LIMIT 1",
+            (tenant,)).fetchone():
+        return
+    candidates = conn.execute(
+        "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position, scope_key_ref"
+        " FROM canonical.key_inventory WHERE tenant_id = %s AND state IN ('retired','destroy_pending')"
+        " ORDER BY key_id, key_version", (tenant,)).fetchall()
+    for key, version, kind, subject, created, unused, wrapper in candidates:
+        if kind == "unit_data":
+            if unused is None:
+                continue  # only the unit's completed live cleanup retires its data key
+        elif _derived_in_use(conn, tenant, kind, subject, version):
+            continue
+        attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
+        if _staging_holding(conn, tenant, created, unused) or (
+                set(_archive_copies_holding(conn, tenant, created, unused)) - attested):
+            continue
+        if conn.execute(
+                "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
+                " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
+                " AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)"
+                " AND NOT (backup_id = ANY(%s)) LIMIT 1", (tenant, created, unused, unused, sorted(attested))).fetchone():
+            continue
+        # If the KMS is unavailable, retain the pending state for investigation and retry.
+        txn._committer.kms.has_scope_key(wrapper)
+        txn._committer.key_cache.drop_subject(subject)
+        conn.execute(
+            "UPDATE canonical.key_inventory SET wrapped_key = ''::bytea, state = 'destroyed',"
+            " destroyed_position = %s WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
+            (txn.position, tenant, key, version))

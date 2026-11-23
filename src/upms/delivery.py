@@ -124,6 +124,7 @@ class Content:
     hub_lines: list[str] = field(default_factory=list)
     key_offer_ref: str | None = None
     validate: Callable | None = None
+    error: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -254,7 +255,7 @@ class Delivery:
             text, e_ref = self.envelope(self._fields(
                 operation=operation, status=content.status, detail=content.detail, c_ref=c_ref,
                 class_limit=class_limit, max_content=max_content, remaining=remaining,
-                counts=content.counts, next_calls=content.next_calls, release_id=release_id))
+                counts=content.counts, next_calls=content.next_calls, release_id=release_id, error=content.error))
             sizes = release.Sizes(c_ref, e_ref, self.sizer.identity)
             try:
                 if content.validate is not None:

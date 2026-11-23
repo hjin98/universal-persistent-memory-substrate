@@ -356,6 +356,17 @@ class ObjectStore:
         _check_ids(unit)
         return os.path.exists(self._committed_path(unit))
 
+    def remove_staged(self, units: set[str]) -> None:
+        """Remove every staged name of the purged units, including unexpired copies."""
+        for name in os.listdir(self._staging):
+            match = _STAGED.fullmatch(name)
+            if match and match["unit"] in units:
+                try:
+                    os.unlink(name, dir_fd=self._staging)
+                except FileNotFoundError:
+                    pass
+        os.fsync(self._staging)
+
     def remove(self, unit: str) -> bool:
         """Remove a committed object (purge, §12); returns whether it existed."""
         _check_ids(unit)
@@ -365,6 +376,7 @@ class ObjectStore:
         try:
             os.unlink(unit, dir_fd=shard)
         except FileNotFoundError:
+            os.fsync(shard)
             return False
         else:
             os.fsync(shard)

@@ -1,0 +1,323 @@
+"""Durable deletion work, independent of indexing and segment merging."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+
+import psycopg
+from cryptography.exceptions import InvalidTag
+from psycopg.types.json import Jsonb
+
+from . import archive, crypto, deletion, e2, index, keys, lexical
+from .errors import UpmsError
+from .ids import new_id
+from .index_jobs import table, worker_lock
+from .objectstore import ObjectUnavailable
+
+LIVE_STATES = ("requested", "serving_blocked", "purging", "purge_failed")
+# Leave a full hour for maintenance before the oldest pending barrier's deadline.
+ADMISSION_MARGIN = timedelta(hours=1)
+
+
+def admission(conn, tenant):
+    if conn.execute(
+            "SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = ANY(%s)"
+            " AND barrier_at + %s <= clock_timestamp() LIMIT 1",
+            (tenant, list(LIVE_STATES), deletion.LIVE_TARGET - ADMISSION_MARGIN)).fetchone():
+        raise UpmsError("purge_backpressure")
+
+
+def debt(conn, tenant):
+    bytes_, segments = conn.execute(
+        """WITH pending AS (
+             SELECT d.units, d.rewrite_segments FROM canonical.deletion d
+             WHERE d.tenant_id = %s AND d.state = ANY(%s)),
+           refs AS (SELECT DISTINCT unit->>'ref' ref FROM pending, jsonb_array_elements(units) unit),
+           segments AS (SELECT DISTINCT jsonb_array_elements_text(rewrite_segments) id FROM pending),
+           bodies AS (
+             SELECT segment_id, octet_length(postings)::bigint + coalesce(octet_length(summary), 0)
+                + coalesce(octet_length(statistics), 0) size FROM serving.e1_body WHERE tenant_id = %s
+             UNION ALL
+             SELECT segment_id, octet_length(postings)::bigint + coalesce(octet_length(summary), 0)
+                + coalesce(octet_length(statistics), 0) size FROM serving.e2_body WHERE tenant_id = %s)
+           SELECT coalesce((SELECT sum(payload_bytes) FROM canonical.event e
+                           JOIN refs ON refs.ref = e.revision_id WHERE e.tenant_id = %s), 0) +
+                  coalesce((SELECT sum(size) FROM bodies JOIN segments ON segments.id = bodies.segment_id), 0),
+                  (SELECT count(*) FROM bodies JOIN segments ON segments.id = bodies.segment_id)""",
+        (tenant, list(LIVE_STATES), tenant, tenant, tenant)).fetchone()
+    return {"bytes": int(bytes_), "segments": segments, "mirror_objects": 0}
+
+
+def rewrite_postings(postings, surviving):
+    """Retain the original keyed term and locator format for each surviving entry."""
+    kept = {}
+    for term, entries in postings.items():
+        filtered = [entry for entry in entries if (entry[0], entry[1]) in surviving]
+        if filtered:
+            kept[term] = filtered
+    return kept
+
+
+def _remove_deleted_referents(conn, tenant, segment, key, postings):
+    """Remove only declaration locators to deleted sources, preserving hash collisions."""
+    deleted = conn.execute(
+        "SELECT d.revision_id, d.declaration_no, d.referent_ref"
+        " FROM canonical.declaration d JOIN canonical.record r USING (tenant_id, revision_id)"
+        " WHERE d.tenant_id = %s AND r.home_scope = %s AND r.commit_position BETWEEN %s AND %s"
+        " AND EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = d.tenant_id"
+        " AND t.logical_or_revision_id = d.referent_ref)",
+        (tenant, segment.scope, segment.first, segment.last))
+    for revision, declaration, ref in deleted:
+        term = e2.term_hash(key, "referent", ref, segment.version)
+        entries = postings.get(term, ())
+        if entries:
+            kept = [entry for entry in entries if not (len(entry) == 3 and entry[0] == revision
+                                                       and entry[2] == declaration)]
+            if kept:
+                postings[term] = kept
+            else:
+                del postings[term]
+
+
+def _rewrite(txn, jobs, identity):
+    conn, tenant = txn.conn, txn.tenant_id
+    row = conn.execute(
+        "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
+        " coalesce(analyzer_version, extractor_version), summary_ref, stats_ref, tier"
+        " FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s AND state = 'published'",
+        (tenant, identity)).fetchone()
+    if row is None:
+        return
+    previous = index.Segment(*row)
+    if previous.tier not in ("E1", "E2"):
+        raise UpmsError("payload_unavailable", reason="segment_format")
+    relation = table(previous.tier, "body")
+    old = conn.execute(f"SELECT postings FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
+                       (tenant, identity)).fetchone()
+    if old is None:
+        # Archives omit serving bodies. A fresh build can only select surviving spans.
+        conn.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND segment_id = %s",
+                     (tenant, identity))
+        return
+    lease = jobs.index_key(conn, previous.scope, previous.key_version)
+    with lexical.statement_deadline(conn, lease.deadline, jobs.clock):
+        surviving = {(r.revision, r.number) for r in lexical.spans(
+            conn, tenant, previous.scope, previous.first, previous.last)}
+        key = lease.use(jobs.clock)
+        postings = index.decode(tenant, previous, index.POSTINGS, key, old[0])
+        if not isinstance(postings, dict):
+            raise UpmsError("payload_unavailable", reason="segment_format")
+        try:
+            postings = rewrite_postings(postings, surviving)
+        except (TypeError, IndexError, KeyError):
+            raise UpmsError("payload_unavailable", reason="segment_format") from None
+        if previous.tier == "E2":
+            _remove_deleted_referents(conn, tenant, previous, key, postings)
+        stats = {"spans": len(surviving)}
+        if previous.tier == "E1":
+            stats["document_frequencies"] = {term: len(entries) for term, entries in postings.items()}
+        else:
+            stats["identifiers"] = sum(map(len, postings.values()))
+        replacement = replace(previous, identity=new_id())
+        bodies = [index.encode(tenant, replacement, part, key, value) for part, value in
+                  ((index.POSTINGS, postings), (index.SUMMARY, sorted(postings)), (index.STATISTICS, stats))]
+        lease.use(jobs.clock)
+    conn.execute(f"INSERT INTO {relation} (segment_id, tenant_id, scope_id, postings, summary, statistics)"
+                 " VALUES (%s,%s,%s,%s,%s,%s)", (replacement.identity, tenant, previous.scope, *bodies))
+    conn.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND segment_id = %s",
+                 (tenant, identity))
+    txn.insert("segment", {"segment_id": replacement.identity, "scope_id": previous.scope,
+                           "first_position": previous.first, "covered_watermark": previous.last,
+                           "index_key_version": previous.key_version, "tier": previous.tier, "state": "published",
+                           ("analyzer_version" if previous.tier == "E1" else "extractor_version"): previous.version,
+                           "summary_ref": index.digest(bodies[1]), "stats_ref": index.digest(bodies[2])})
+    conn.execute(f"DELETE FROM {relation} WHERE tenant_id = %s AND segment_id = %s", (tenant, identity))
+    conn.execute("UPDATE canonical.key_inventory SET state = 'retired', unused_position = %s"
+                 " WHERE tenant_id = %s AND key_kind = 'segment' AND subject_ref = %s AND state = 'live'",
+                 (txn.position, tenant, identity))
+
+
+def _clean_fields(txn, refs):
+    conn, tenant = txn.conn, txn.tenant_id
+    results = [result for result, in conn.execute(
+        "UPDATE canonical.result_record SET sealed = NULL, deletion_binding = NULL, related_revisions = '[]'"
+        " WHERE tenant_id = %s AND related_revisions ?| %s RETURNING result_id", (tenant, refs))]
+    # Renderings reference spans, and context frames reference events.
+    for table_name in ("rendering", "declaration", "context_frame", "span", "event", "coordination"):
+        conn.execute(f"DELETE FROM canonical.{table_name} WHERE tenant_id = %s AND revision_id = ANY(%s)",
+                     (tenant, refs))
+    conn.execute("UPDATE canonical.key_registry_entry SET identifier_hmac = NULL, sealed = NULL,"
+                 " system = NULL, payload_bytes = 0 WHERE tenant_id = %s AND revision_id = ANY(%s)",
+                 (tenant, refs))
+    conn.execute("DELETE FROM upms_meta.lifecycle_stage WHERE tenant_id = %s AND revision_id = ANY(%s)",
+                 (tenant, refs))
+    for ref in results:
+        txn._committer.key_cache.drop_subject(ref)
+    conn.execute(
+        "UPDATE canonical.key_inventory SET state = 'destroy_pending', unused_position = %s"
+        " WHERE tenant_id = %s AND key_kind = 'unit_data' AND state IN ('live','retired')"
+        " AND subject_ref = ANY(%s)", (txn.position, tenant, refs + results))
+
+
+def _step(txn, jobs, store, row):
+    conn, tenant = txn.conn, txn.tenant_id
+    identity = row["deletion_id"]
+    if archive.pinned(conn, tenant):
+        return
+    # No cleanup may claim replica completion before the mirror/replay owners exist.
+    config = conn.execute("SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = %s"
+                          " ORDER BY revision_no DESC LIMIT 1", (tenant,)).fetchone()
+    if config == (True,):
+        return
+    scopes = set(row["barrier_cutoff"])
+    for scope in sorted(scopes):
+        for tier in ("E1", "E2"):
+            if not conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
+                                (worker_lock(tenant, scope, tier),)).fetchone()[0]:
+                return
+    if row["rewrite_segments"]:
+        segment, *rest = row["rewrite_segments"]
+        _rewrite(txn, jobs, segment)
+        conn.execute("UPDATE canonical.deletion SET rewrite_segments = %s WHERE tenant_id = %s AND deletion_id = %s",
+                     (Jsonb(rest), tenant, identity))
+        return
+    refs = [item["ref"] for item in row["units"]]
+    wrappers = conn.execute(
+        "SELECT DISTINCT scope_key_ref FROM canonical.key_inventory WHERE tenant_id = %s"
+        " AND key_kind = 'unit_data' AND subject_ref = ANY(%s) AND state <> 'destroyed'", (tenant, refs))
+    for wrapper, in wrappers:
+        txn._committer.kms.has_scope_key(wrapper)
+    # With the worker excluded, every unpublished body in the affected scopes is
+    # either a failed attempt or an obsolete output. Rebuild selects fresh inputs.
+    for tier in ("E1", "E2"):
+        conn.execute(f"DELETE FROM {table(tier, 'body')} b WHERE b.tenant_id = %s AND b.scope_id = ANY(%s)"
+                     " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.tenant_id = b.tenant_id"
+                     " AND s.segment_id = b.segment_id AND s.state = 'published')", (tenant, sorted(scopes)))
+    store.remove_staged(set(refs))
+    for ref in refs:
+        store.remove(ref)
+    _clean_fields(txn, refs)
+    surfaces = [{"surface": s["surface"], "state": "complete", "committed_at": deletion._utc(txn.committed_at)}
+                for s in row["surfaces"] if s["surface"] != "keys"]
+    surfaces += [{"surface": "keys", "state": "destroy_pending"},
+                 {"surface": "logs", "state": "content_free"}]
+    conn.execute("UPDATE canonical.deletion SET state = 'purged_live', purged_position = %s, surfaces = %s"
+                 " WHERE tenant_id = %s AND deletion_id = %s", (txn.position, Jsonb(surfaces), tenant, identity))
+
+
+class Controller:
+    def __init__(self, ops, jobs, store):
+        self.ops, self.committer, self.jobs, self.store = ops, ops.committer, jobs, store
+
+    def tick(self):
+        """Process schedules and at most one catalogued segment per tick."""
+        from .reads import read_snapshot
+
+        tenant = self.committer.tenant_id
+        with read_snapshot(self.committer.conninfo) as conn:
+            due = [ref for ref, in conn.execute(
+                "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s AND state = 'scheduled'"
+                " AND execute_at <= clock_timestamp() ORDER BY execute_at, deletion_id LIMIT 1", (tenant,))]
+            pending = conn.execute(
+                "SELECT deletion_id, state, barrier_ack_at FROM canonical.deletion"
+                " WHERE tenant_id = %s AND state = ANY(%s)"
+                " ORDER BY (state = 'purge_failed'), barrier_at, deletion_id LIMIT 1", (tenant, list(LIVE_STATES))).fetchone()
+        for ref in due:
+            self._execute(ref)
+        if pending is not None:
+            self._live(*pending)
+        with read_snapshot(self.committer.conninfo) as conn:
+            pending_keys = conn.execute(
+                "SELECT 1 FROM canonical.key_inventory WHERE tenant_id = %s"
+                " AND state IN ('retired','destroy_pending') LIMIT 1", (tenant,)).fetchone()
+        if pending_keys:
+            try:
+                self.committer.internal(keys.destroy_retired)
+            except crypto.KmsUnavailable:
+                pass
+        self._completion()
+
+    def _execute(self, identity):
+        from .reads import read_snapshot
+
+        with read_snapshot(self.committer.conninfo) as conn:
+            row = deletion._row(conn, self.committer.tenant_id, identity)
+            caller = deletion._caller(row["principal"], row["actor_session"])
+            fresh = deletion._fresh(conn, self.committer, caller, row)
+        changed = fresh is None or fresh["digest"] != row["effect_digest"]
+        args = {"deletion_id": identity, "actor_session": caller.session_id}
+        if changed:
+            args["reason_class"] = "preview_changed"
+        operation = "deletion_cancel" if changed else "deletion_barrier"
+        result = self.ops.run(principal=caller.principal, request_id=f"{identity}:{operation}:{new_id()}",
+                              operation=operation, args=args)
+        if result.outcome == "void" and result.result.get("error") not in ("preview_changed", "revision_conflict"):
+            raise UpmsError(result.result["error"])
+
+    def _live(self, identity, state, acknowledged):
+        def missed(txn):
+            txn.conn.execute("UPDATE canonical.deletion SET missed_target = true, state = 'purge_failed'"
+                             " WHERE tenant_id = %s AND state = ANY(%s) AND NOT missed_target"
+                             " AND barrier_at + %s < %s",
+                             (txn.tenant_id, list(LIVE_STATES), deletion.LIVE_TARGET, txn.committed_at))
+        self.committer.internal(missed)
+        if acknowledged is None:
+            try:
+                deletion.finish(self.ops, identity, timeout=0)
+            except UpmsError as error:
+                if error.code not in ("barrier_deadline_failed", "recovery_log_unavailable"):
+                    raise
+            return
+        if state == "serving_blocked":
+            self.committer.internal(lambda txn: txn.conn.execute(
+                "UPDATE canonical.deletion SET state = 'purging' WHERE tenant_id = %s AND deletion_id = %s"
+                " AND state = 'serving_blocked'", (txn.tenant_id, identity)))
+            return
+
+        def step(txn):
+            _step(txn, self.jobs, self.store, deletion._row(txn.conn, txn.tenant_id, identity))
+
+        try:
+            self.committer.internal(step)
+        except (crypto.KmsUnavailable, InvalidTag, ObjectUnavailable, OSError, ValueError, UpmsError) as error:
+            if isinstance(error, UpmsError) and error.code != "payload_unavailable":
+                raise
+            reason = ("kms" if isinstance(error, crypto.KmsUnavailable)
+                      or getattr(error, "fields", {}).get("reason") == "kms" else "live_surface")
+            def failed(txn):
+                row = deletion._row(txn.conn, txn.tenant_id, identity)
+                surface = "keys" if reason == "kms" else "payload"
+                if row["rewrite_segments"]:
+                    found = txn.conn.execute("SELECT tier FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s",
+                                             (txn.tenant_id, row["rewrite_segments"][0])).fetchone()
+                    if found:
+                        surface = found[0]
+                evidence = [{**s, "state": "failed", "reason": reason} if s["surface"] == surface else s
+                            for s in row["surfaces"]]
+                txn.conn.execute("UPDATE canonical.deletion SET state = 'purge_failed', reason_class = %s,"
+                                 " surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
+                                 (reason, Jsonb(evidence), txn.tenant_id, identity))
+            self.committer.internal(failed)
+
+    def _completion(self):
+        from .reads import read_snapshot
+
+        tenant = self.committer.tenant_id
+        with read_snapshot(self.committer.conninfo) as conn:
+            ids = [ref for ref, in conn.execute(
+                "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
+                " AND state IN ('purged_live', 'managed_complete') ORDER BY barrier_at, deletion_id", (tenant,))]
+            ready = {}
+            for ref in ids:
+                row = deletion._row(conn, tenant, ref)
+                state = deletion.copy_state(conn, tenant, row)
+                if state != row["state"]:
+                    ready[ref] = state
+        if ready:
+            def publish(txn):
+                for ref in ready:
+                    row = deletion._row(txn.conn, txn.tenant_id, ref)
+                    state = deletion.copy_state(txn.conn, txn.tenant_id, row)
+                    txn.conn.execute("UPDATE canonical.deletion SET state = %s WHERE tenant_id = %s AND deletion_id = %s",
+                                     (state, txn.tenant_id, ref))
+            self.committer.internal(publish)

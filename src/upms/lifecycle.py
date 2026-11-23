@@ -144,6 +144,7 @@ class Barrier:
     def __init__(self, kind, tenant, committer=None, store=None, hook=None):
         self.kind, self.tenant = kind, tenant
         self.committer, self.store, self.hook = committer, store, hook
+        self.ops = None
 
     def validate(self, args):
         redaction = self.kind == "redaction"
@@ -176,6 +177,8 @@ class Barrier:
                 raise _invalid("redaction_ranges")
             raw = reads._text(self.committer, self.store, selected)
             payload, offsets = retain(raw, ranges)
+            from . import deletion
+            replay["purge_units"] = deletion.units(conn, self.committer, [target])
             replay["remove_spans"] = ranges
             stage = {"payload": payload.decode("utf-8"), "offsets": offsets}
         elif state.get("retraction") is True and "replacement" not in state:
@@ -286,8 +289,18 @@ class Barrier:
             self.hook("commit.mid_canonical_transaction")
         control = entry["allocated_ids"][0]
         _control(txn, state, principal, control, self.kind)
+        if self.kind == "redaction":
+            from . import deletion
+            targets = deletion.units(txn.conn, self.committer, [target])
+            if targets != state.get("purge_units", targets):
+                raise UpmsError("revision_conflict", reason="redaction_dependencies")
+            deletion.redaction_barrier(txn, entry, targets)
+            cutoff, = txn.conn.execute("SELECT barrier_cutoff FROM canonical.deletion WHERE deletion_id = %s",
+                                       (control,)).fetchone()
+        else:
+            cutoff = release.fence(txn, [scope], principal).cutoff
         return {"status": "applied", "control_id": control, "revision_id": revision or control,
-                "barrier_cutoff": release.fence(txn, [scope], principal).cutoff}
+                "barrier_cutoff": cutoff}
 
     def apply_decided(self, txn, entry):
         state = entry["replayable_state"]
@@ -296,7 +309,34 @@ class Barrier:
                             (txn.tenant_id, control)).fetchone() is None:
             principal = entry["request_binding"]["principal"]
             _control(txn, state, principal, control, self.kind)
-            release.fence(txn, [state["scope_id"]], principal)
+            if self.kind != "redaction":
+                release.fence(txn, [state["scope_id"]], principal)
+        if self.kind == "redaction":
+            self._restore_deletion(txn, entry)
+
+    def _restore_deletion(self, txn, entry):
+        from . import deletion
+        state = entry["replayable_state"]
+        targets = state.get("purge_units")
+        if targets is None:
+            # Existing redaction entries predate the ingestion identity barrier.
+            targets = deletion.units(txn.conn, txn._committer, [state["target"]])
+            if not targets:
+                targets = [{"ref": state["target"], "scope": state["scope_id"], "kind": "event", "created": 0}]
+        deletion.redaction_barrier(txn, entry, targets)
+
+    def after_commit(self, ops, entry, result):
+        if self.kind != "redaction":
+            return
+        control = entry["allocated_ids"][0]
+        # During upgrade, a previously committed redaction can have no deletion.
+        with psycopg.connect(ops.committer.conninfo, autocommit=True) as conn:
+            missing = conn.execute(
+                "SELECT 1 FROM canonical.control c WHERE c.revision_id = %s AND c.tenant_id = %s"
+                " AND NOT EXISTS (SELECT 1 FROM canonical.deletion d WHERE d.deletion_id = c.revision_id)",
+                (control, ops.committer.tenant_id)).fetchone()
+        if missing:
+            ops.committer.internal(lambda txn: self._restore_deletion(txn, entry))
 
     def _publish(self, txn, state, principal, kind):
         revision, scope, target = (state[f] for f in ("replacement", "scope_id", "target"))
@@ -421,7 +461,11 @@ class Barrier:
                                      (self.tenant, revision)).fetchone()
             if event is not None:
                 capture.ensure_published(self.committer, self.store, revision)
-        release.wait_for_senders(self.committer, cutoff)
+        if self.kind == "redaction" and self.ops is not None:
+            from . import deletion
+            deletion.finish(self.ops, result.result["control_id"])
+        else:
+            release.wait_for_senders(self.committer, cutoff)
 
 
 def _row(txn, table, revision):

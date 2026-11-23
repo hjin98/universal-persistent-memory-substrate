@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
-from . import authz, canonical, coordination, lifecycle, overview, reads, tokens
+from . import authz, canonical, coordination, lifecycle, overview, reads, release, tokens
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
 from .ids import is_id
@@ -50,6 +50,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             support = set()
 
             def visible(ref, refs):
+                if is_id(ref) and authz.deleted_link(conn, caller, ref):
+                    return "input deleted"
                 if not is_id(ref) or not authz.readable(conn, caller, ref):
                     return PRIVATE
                 refs.add(ref)
@@ -235,7 +237,8 @@ def _body(conn, committer, store, caller, rev, kind):
                 return Body(text=doc["value"])
             fields, support = coordination.decision_projection(
                 conn, committer.tenant_id, doc, lambda ref: authz.readable(conn, caller, ref),
-                kind=decision_kind, status=status, decider=decider, authority=authority, interval=interval, basis=basis)
+                kind=decision_kind, status=status, decider=decider, authority=authority, interval=interval, basis=basis,
+                deleted=lambda ref: authz.deleted_link(conn, caller, ref))
             return Body(text=doc["value"], decision=fields, support=tuple(support))
     except UpmsError as error:
         if error.code != "payload_unavailable":
@@ -259,7 +262,7 @@ def _evidence(conn, committer, caller, revision, visible):
             refs = set()
             endpoint = visible(referent, refs) if referent is not None else None
             item = {"kind": "declaration", "declaration_kind": kind, "referent": endpoint}
-            if endpoint != PRIVATE:
+            if endpoint not in (PRIVATE, "input deleted"):
                 try:
                     item.update(coordination._open(conn, committer, revision, f"declaration:{number}", sealed))
                 except UpmsError as error:
@@ -278,7 +281,19 @@ def _evidence(conn, committer, caller, revision, visible):
             " WHERE tenant_id = %s AND prior_revision = %s ORDER BY 3, 1, 2",
             (tenant, revision, tenant, revision, tenant, revision, tenant, revision)):
         refs = set()
-        rows.append(({"kind": kind, "direction": direction, "endpoint": visible(other, refs)}, refs))
+        endpoint = visible(other, refs)
+        if kind == "exposed_to_session_releases" and direction == "parent":
+            group, separator, cutoff = other.removeprefix("releases:").rpartition("@")
+            if separator and cutoff.isdigit():
+                affected = [ref for (ref,) in conn.execute(
+                    "SELECT DISTINCT t.logical_or_revision_id FROM canonical.tombstone t"
+                    " JOIN canonical.release l ON l.tenant_id = t.tenant_id"
+                    " AND l.released_revisions ? t.logical_or_revision_id"
+                    " WHERE t.tenant_id = %s AND l.release_id = ANY(%s)",
+                    (tenant, release.releases_covered(conn, group, int(cutoff), tenant)))]
+                if any(authz.deleted_link(conn, caller, ref) for ref in affected):
+                    endpoint = "input deleted"
+        rows.append(({"kind": kind, "direction": direction, "endpoint": endpoint}, refs))
     for ref, span in conn.execute("SELECT revision_id, of_span FROM canonical.rendering WHERE tenant_id = %s"
                                   " AND of_revision = %s ORDER BY revision_id", (tenant, revision)):
         refs = set()

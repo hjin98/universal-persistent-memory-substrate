@@ -342,7 +342,7 @@ def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bo
     try:
         local = rl.FileLogCopy.open_local(cfg.local_log if cfg else places.log)
         log = rl.RecoveryLog(log_key, local, None)
-        ops = LoggedOperations(committer, log, handlers(tenant_id))
+        ops = LoggedOperations(committer, log, handlers(tenant_id, committer=committer))
     except BaseException:
         committer.close()
         raise
@@ -350,11 +350,14 @@ def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bo
 
 
 def handlers(tenant_id: str, *, committer=None, store=None, hook=None) -> dict:
+    from .deletion import Attestation, Operation
     from .lifecycle import Barrier
 
     return {**backup.handlers(tenant_id), "permission_revision": PermissionRevision(),
+            **{kind: Operation(kind, committer) for kind in
+               ("deletion_barrier", "deletion_schedule", "deletion_cancel")},
             **{kind: Barrier(kind, tenant_id, committer, store, hook) for kind in ("correction", "redaction")},
-            "session_grant": SessionGrant(),
+            "session_grant": SessionGrant(), "attestation": Attestation(tenant_id),
             "restore": RestoreRecord(), "restore_resolution": RestoreResolution(),
             "restore_review": RestoreReview()}
 

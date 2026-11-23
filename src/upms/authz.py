@@ -146,7 +146,7 @@ def _target(conn: psycopg.Connection, revision_id: str):
     return conn.execute(
         "SELECT r.home_scope, r.owner, r.restriction_tags, r.archive_state, coalesce(e.session_id, c.session_id, a.session_id),"
         "       r.tenant_id, r.kind,"
-        "       EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.logical_or_revision_id IN"
+        "       EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = r.tenant_id AND t.logical_or_revision_id IN"
         "               (r.revision_id, r.logical_id))"
         " FROM canonical.record r LEFT JOIN canonical.event e ON e.revision_id = r.revision_id"
         " LEFT JOIN canonical.coordination c ON c.revision_id = r.revision_id"
@@ -176,7 +176,11 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str,
             return set()
         rights &= _record_grant(grant, writer_session == caller.session_id)
     if tombstoned:
-        return set()
+        from . import lifecycle
+        # Redaction history keeps the original revision's metadata. The history
+        # route separately withholds its body below.
+        if caller.route not in ("history", "inspection") or not lifecycle.redacted(conn, tenant, revision_id):
+            return set()
     if not tags_allow(caller, tags):
         return set()
     from . import lifecycle, rendering
@@ -328,3 +332,26 @@ def explain(conn, caller: Caller, home_scope: str, revision: str | None, detail:
             result.update(own_session_record=own, tags_satisfied=tags_allow(caller, tags),
                           archive_state=archive)
     return result, scope
+
+
+
+def deleted_link(conn, caller, revision):
+    """A readable retained endpoint, usable only for an input-deleted marker."""
+    if not isinstance(revision, str):
+        return False
+    target = _target(conn, revision)
+    if target is None or not target[-1]:
+        return False
+    scope, owner, tags, _, _, tenant, _, _ = target
+    if not tags_allow(caller, tags) or containment(conn, caller, scope) is not None:
+        return False
+    if conn.execute("SELECT 1 FROM canonical.principal WHERE tenant_id = %s AND principal_id = %s",
+                    (tenant, caller.principal)).fetchone() is None:
+        return False
+    base = scope_rights(conn, caller.principal, scope)
+    if base is None or ("r" not in base and caller.principal != owner):
+        return False
+    if caller.session_id is not None:
+        grant = session_grant(conn, caller.session_id, scope, caller.principal)
+        return grant is not None and grant.get("read") is True
+    return True

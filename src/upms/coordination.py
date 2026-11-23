@@ -178,7 +178,7 @@ def _new_key(txn, caller, scope, key, choice, *, classes, tags):
     capture._quota(txn.conn, scope, payload_bytes)
     _record(txn, key_id, scope, caller, classes, tags, kind="key_registry_entry")
     txn.insert("key_registry_entry", {
-        "key_id": key_id, "revision_id": key_id, "scope": scope, "system": system, "identifier_hmac": digest,
+        "key_id": key_id, "revision_id": key_id, "scope": scope, "system": system, "identifier_hmac": digest, "index_key_version": version,
         "payload_bytes": payload_bytes, "sealed": txn.seal(key_id, scope, "registry", doc)})
     return Key(key_id, key_id, scope, system, identifier, doc["labels"])
 
@@ -709,7 +709,8 @@ class Relationships:
             content["more_possible_duplicates"] = True
 
 
-def projection_rows(conn, committer, scopes, position, when, eligible, revision=None, *, check, inspect=None):
+def projection_rows(conn, committer, scopes, position, when, eligible, revision=None, *, check, inspect=None,
+                    deleted=None):
     """Attributed record, conflict and duplicate-key fields with their supporting revisions."""
     records = []
     for row in conn.execute(
@@ -730,9 +731,13 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         key_row = conn.execute(
             "SELECT revision_id, system, sealed FROM canonical.key_registry_entry WHERE tenant_id = %s"
             " AND key_id = %s", (committer.tenant_id, key_id)).fetchone()
-        if key_row is None or not all(eligible(ref) for ref in (rev, key_row[0], action) if ref is not None):
+        if key_row is None or not all(eligible(ref) for ref in (rev, action) if ref is not None):
             continue
         key_rev, system, key_sealed = key_row
+        key_visible = eligible(key_rev)
+        key_deleted = not key_visible and deleted is not None and deleted(key_rev)
+        if not key_visible and not key_deleted:
+            continue
         author = attribution(principal, session)
         content = {"kind": kind, "author": author, "status": status,
                    "recorded": True, "due": _utc(due),
@@ -742,7 +747,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
 
             if suppressed(conn, committer.tenant_id, rev):
                 content.update(status="suppressed", coordination_status=status)
-        sources = [rev, key_rev]
+        sources = [rev] if key_deleted else [rev, key_rev]
         if action is not None:
             sources.append(action)
         doc = key_doc = None
@@ -752,16 +757,17 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             if error.code != "payload_unavailable":
                 raise
         try:
-            key_doc = _open(conn, committer, key_rev, "registry", key_sealed)
+            if not key_deleted:
+                key_doc = _open(conn, committer, key_rev, "registry", key_sealed)
         except UpmsError as error:
             if error.code != "payload_unavailable":
                 raise
         key = Key(key_id, key_rev, scope, system, key_doc["identifier"], key_doc["labels"]) if key_doc else None
         value = doc["value"] if doc is not None else None
-        if key is None or value is None:
+        if value is None or (key is None and not key_deleted):
             content["availability"] = "payload_unavailable"
         else:
-            content.update(key=key.public(), value=value)
+            content.update(key="input deleted" if key_deleted else key.public(), value=value)
             if revision is None:
                 excerpt = value[:VALUE_EXCERPT_BYTES].encode("utf-8")[:VALUE_EXCERPT_BYTES].decode(
                     "utf-8", errors="ignore")
@@ -780,10 +786,12 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         if d_status is not None:
             fields, shown = decision_projection(
                 conn, committer.tenant_id, doc, inspect if inspect is not None else eligible,
-                kind=d_kind, status=d_status, decider=decider, authority=authority, interval=interval, basis=basis)
+                kind=d_kind, status=d_status, decider=decider, authority=authority, interval=interval, basis=basis,
+                deleted=deleted)
             sources.extend(shown)
             content["decision"] = fields
-        records.append(ProjectedRecord(rev, content, sources, key_id, key_rev, key, scope, value))
+        records.append(ProjectedRecord(rev, content, sources, rev if key_deleted else key_id,
+                                       rev if key_deleted else key_rev, key, scope, value))
 
     relations = _relationships(records, check, revision)
 
@@ -858,7 +866,8 @@ def _relationships(records, check, revision=None):
     return relations
 
 
-def decision_projection(conn, tenant, doc, eligible, *, kind, status, decider, authority, interval, basis):
+def decision_projection(conn, tenant, doc, eligible, *, kind, status, decider, authority, interval, basis,
+                        deleted=None):
     """Publish the decision fields and the readable support for their qualifications."""
     bounds = [_utc(x) for x in (interval.lower, interval.upper)]
     lower, upper = (bound if bound is not None else "open" for bound in bounds)
@@ -866,6 +875,8 @@ def decision_projection(conn, tenant, doc, eligible, *, kind, status, decider, a
     shown, labels = _decision_labels(conn, tenant, basis, kind, eligible)
     fields = {"status": status, "kind": kind, "decider": decider, "authority_basis_ref": authority,
               "effective_interval": bounds, "labels": labels}
+    if deleted is not None and any(deleted(ref) for ref in basis):
+        labels.append("input deleted")
     if doc is not None:
         fields.update(purpose=doc["purpose"],
                       display=f"decided by {decider} under {authority} for {doc['purpose']}, effective {effective}")

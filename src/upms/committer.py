@@ -306,7 +306,7 @@ class Committer:
         """
         row = conn.execute(
             "SELECT r.sealed, r.outcome, r.error_code, k.key_id, k.key_version, k.wrapped_key,"
-            "       k.scope_key_ref, r.missing_since_restore, r.receipt"
+            "       k.scope_key_ref, r.missing_since_restore, r.receipt, r.deletion_receipt"
             " FROM canonical.result_record r LEFT JOIN canonical.key_inventory k"
             "   ON k.subject_ref = r.result_id AND k.key_kind = 'unit_data' AND k.state = 'live'"
             " WHERE r.result_id = %s", (result_id,)).fetchone()
@@ -317,6 +317,8 @@ class Committer:
             # identities it names) and the restore it is missing since, never a recomputed result.
             return {**row[8], "result_missing_since_restore": row[7]}
         sealed, outcome, error_code = row[0], row[1], row[2]
+        if sealed is None and row[9] is not None:
+            return row[9]
         if sealed is None or row[3] is None:
             receipt = {"outcome": outcome, "result_content_deleted": result_id}
             if error_code is not None:
@@ -345,10 +347,30 @@ class Committer:
                       digest: bytes, outcome: str, result: dict, result_scope: str,
                       result_id: str, log_position: int | None) -> None:
         error_code = result.get("error") if outcome == "void" else None
+        deletion_receipt = None
+        try:
+            sealed = txn.seal(result_id, result_scope, "result", result)
+        except crypto.KmsUnavailable:
+            # The KMS cannot veto a barrier. Retain its payload-free receipt
+            # while the protected result is pending; the caller's retry
+            # seals that result before the daemon acknowledges it.
+            if (operation != "deletion_barrier" or outcome != "committed"
+                    or set(result) != {"deletion_id", "status"}):
+                raise
+            sealed = None
+            deletion_receipt = result
+        preview = result.get("preview") or result.get("fresh_preview")
+        offer = result.get("offer")
+        related = {row[1] for row in preview["visible"]} if isinstance(preview, dict) else set()
+        if isinstance(offer, dict):
+            related.update(offer["similar_open_records"])
+            if "key_id" in offer["key"]:
+                related.add(offer["key"]["key_id"])
         txn.insert("result_record", {
             "result_id": result_id, "operation": operation, "outcome": outcome,
+            "related_revisions": sorted(related),
             "error_code": error_code,
-            "sealed": txn.seal(result_id, result_scope, "result", result)})
+            "deletion_receipt": deletion_receipt, "sealed": sealed})
         txn.insert("idempotency", {
             "principal": principal, "request_ref": ref, "operation": operation,
             "request_digest": digest, "outcome": outcome, "result_ref": result_id,

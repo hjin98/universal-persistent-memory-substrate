@@ -38,6 +38,7 @@ OPERATION_KINDS = frozenset({
     "tombstone", "permission_revision", "scope_config", "restriction_tag", "correction",
     "redaction", "deletion_barrier", "deletion_schedule", "deletion_cancel", "session_grant",
     "restore",
+    "attestation",  # D4 0.51 §14.1: typed, content-free attestations.
     # Optional backup (D4 0.48 §14.1): configuration revisions and archive copies.
     "backup_config", "archive_copy",
     # Restore (D4 0.48 §14.1, §14.4, §14.6): the owner's resolution of an entry restore left

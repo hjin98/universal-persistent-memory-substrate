@@ -572,12 +572,28 @@ class Redaction(LifecycleCase):
 
 
 class BarrierFixture(LifecycleCase):
-    def change(self, operation, target, request=None):
+    def prepare_delete(self, target):
+        direct = self.connection("cli")
+        fields = {"targets": [target], "request_id": new_id()}
+        out = self.send(direct, "delete_preview", **fields)
+        preview = json.loads(out["result"])
+        if preview["bulk"]:
+            self.direct("an unrelated retained record")
+            out = self.send(direct, "delete_preview", **{**fields, "request_id": new_id()})
+            preview = json.loads(out["result"])
+        self.assertFalse(preview["bulk"])
+        return preview["confirmation_token"]
+
+    def change(self, operation, target, request=None, token=None):
+        direct = self.connection("cli")
+        if operation == "delete":
+            return self.envelope(self.send(direct, "delete_confirm", confirmation_token=token,
+                                           request_id=request or new_id()))
         if operation == "correct":
             args = {"replacement": "replacement value"}
         else:
             args = {"remove_spans": [{"byte_start": 0, "byte_end": 6}]}
-        return self.mutate(operation, target, conn=self.connection("cli"),
+        return self.mutate(operation, target, conn=direct,
                            request_id=request or new_id(), **args)
 
     def scripted(self, out):
@@ -597,12 +613,13 @@ class BarrierFixture(LifecycleCase):
 class ReleaseBarrier(BarrierFixture):
     def test_T02a_I2b_X15_unsent_release_revoked_and_bytes_absent(self):
         point = "release.after_commit_before_send"
-        for operation in ("correct", "redact"):
+        for operation in ("correct", "redact", "delete"):
             with self.subTest(operation=operation):
                 output = io.BytesIO()
                 server, client = self.scripted(output)
                 marker = "secret release stimulus"
                 target = self.direct(marker)
+                token = self.prepare_delete(target) if operation == "delete" else None
                 failpoint = delivery.Failpoints({point: "hold"})
                 self.inst.delivery.failpoints = failpoint
                 params = {"name": "upms_expand", "arguments": {"revision": target}}
@@ -617,8 +634,9 @@ class ReleaseBarrier(BarrierFixture):
                             " WHERE r.tenant_id = %s AND r.session_id = %s AND r.released_revisions ? %s",
                             (self.tenant, client.conn.session_id, target))[0]
                         self.assertEqual(state, "committed")
-                        ack = self.change(operation, target)
-                        self.assertEqual((ack["error"], ack["result"]["status"]), (None, "applied"))
+                        ack = self.change(operation, target, token=token)
+                        status = "serving_blocked" if operation == "delete" else "applied"
+                        self.assertEqual((ack["error"], ack["result"]["status"]), (None, status))
                         self.assertEqual(self.state(right), "fenced")
                         self.assertEqual(self.sql(
                             "SELECT c.state, r.owner FROM canonical.control c JOIN canonical.record r USING (revision_id)"
@@ -645,19 +663,20 @@ class ReleaseBarrier(BarrierFixture):
                     raise AssertionError("test did not resume its stream")
                 return super().write(data)
 
-        for operation in ("correct", "redact"):
+        for operation in ("correct", "redact", "delete"):
             with self.subTest(operation=operation):
                 stream = GatedStream()
                 server, _ = self.scripted(stream)
                 marker = "secret while sending"
                 target = self.direct(marker)
+                token = self.prepare_delete(target) if operation == "delete" else None
                 request = new_id()
                 params = {"name": "upms_expand", "arguments": {"revision": target}}
                 with concurrent.futures.ThreadPoolExecutor() as pool:
                     future = pool.submit(server.tool_call, 1, params)
                     try:
                         self.assertTrue(stream.started.wait(5))
-                        result = self.change(operation, target, request)
+                        result = self.change(operation, target, request, token)
                         self.assertEqual(result["error"], {"error": "barrier_deadline_failed"})
                         self.assertEqual(stream.getvalue(), b"")
                     finally:
@@ -665,8 +684,9 @@ class ReleaseBarrier(BarrierFixture):
                     future.result(5)
                 prior = stream.getvalue()
                 self.assertIn(marker.encode(), prior)
-                retry = self.change(operation, target, request)
-                self.assertEqual((retry["error"], retry["result"]["status"]), (None, "applied"))
+                retry = self.change(operation, target, request, token)
+                status = "serving_blocked" if operation == "delete" else "applied"
+                self.assertEqual((retry["error"], retry["result"]["status"]), (None, status))
                 self.assertTrue(retry["result"]["replayed"])
                 self.assertEqual(stream.getvalue(), prior)
 
@@ -767,17 +787,22 @@ os._exit(0)
         return find()[0]
 
     def test_T02c_X15_owner_exit_aborts_after_partial_write(self):
-        for operation in ("correct", "redact"):
+        for operation in ("correct", "redact", "delete"):
             with self.subTest(operation=operation):
                 target = self.direct("secret prior exposure")
+                token = self.prepare_delete(target) if operation == "delete" else None
                 child = self.sender(target, disconnect=False)
                 right, exposure = self.send_right(target, "sending")
                 prefix = self.receive(child, lambda out: len(out) >= 8)
                 self.assertEqual(prefix, delivery.DATA_NOTICE.encode()[:8])
                 with concurrent.futures.ThreadPoolExecutor() as pool:
-                    mutation = pool.submit(self.change, operation, target)
+                    mutation = pool.submit(self.change, operation, target, token=token)
                     try:
-                        self.wait_until(lambda: len(self.revisions(target)) > 1)
+                        if operation == "delete":
+                            self.wait_until(lambda: self.sql("SELECT 1 FROM canonical.tombstone"
+                                                             " WHERE logical_or_revision_id = %s", (target,)))
+                        else:
+                            self.wait_until(lambda: len(self.revisions(target)) > 1)
                         self.assertFalse(mutation.done())
                     finally:
                         child.kill()
@@ -789,14 +814,15 @@ os._exit(0)
                 self.assertEqual(child.stdout.read(), b"")
 
     def test_T02d_X15_control_loss_waits_through_resumed_output_until_exit(self):
-        for operation in ("correct", "redact"):
+        for operation in ("correct", "redact", "delete"):
             with self.subTest(operation=operation):
                 marker = "secret prior exposure only"
                 target = self.direct(marker)
+                token = self.prepare_delete(target) if operation == "delete" else None
                 child = self.sender(target, disconnect=True)
                 right, exposure = self.send_right(target, "uncertain")
                 request = new_id()
-                result = self.change(operation, target, request)
+                result = self.change(operation, target, request, token)
                 self.assertEqual(result["error"], {"error": "barrier_deadline_failed"})
                 self.assertIsNone(child.poll())
                 self.assertEqual(self.state(right), "uncertain")
@@ -810,6 +836,6 @@ os._exit(0)
                 child.wait(5)
                 self.wait_until(lambda: self.state(right) == "aborted")
                 self.assertEqual(child.stdout.read(), b"")
-                self.assertIsNone(self.change(operation, target, request)["error"])
+                self.assertIsNone(self.change(operation, target, request, token)["error"])
                 self.assertEqual(self.release_row(exposure)[5], [target])
                 self.assertEqual(child.stdout.read(), b"")

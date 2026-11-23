@@ -36,6 +36,18 @@ class AppliedSchema(DbCase):
             "SELECT tablename FROM pg_tables WHERE schemaname = 'canonical'")}
         self.assertEqual(tables, SPEC_TABLES | SUPPORT_TABLES)
 
+    def test_deletion_metadata_is_core_private_and_ingestion_has_no_content_hash(self):
+        for column in ("deletion_binding", "deletion_receipt", "related_revisions"):
+            self.assertEqual(self.sql(
+                "SELECT has_column_privilege('upms_worker', 'canonical.result_record', %s, 'SELECT')", (column,)),
+                [(False,)])
+        self.assertEqual(self.sql(
+            "SELECT data_type FROM information_schema.columns WHERE table_schema = 'canonical'"
+            " AND table_name = 'tombstone' AND column_name = 'ingestion_identity'"), [("bytea",)])
+        self.assertEqual(self.sql(
+            "SELECT has_column_privilege('upms_worker', 'canonical.tombstone', 'ingestion_identity', 'SELECT')"),
+            [(False,)])
+
     def test_lifecycle_stage_is_local_and_core_private(self):
         self.assertEqual(self.sql("SELECT to_regclass('upms_meta.lifecycle_stage')::text"),
                          [("upms_meta.lifecycle_stage",)])

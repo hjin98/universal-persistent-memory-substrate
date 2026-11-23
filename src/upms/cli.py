@@ -137,10 +137,10 @@ def _default_config() -> str:
 
 def _print_released(client, reply):
     envelope = json.loads(reply["envelope"])
-    if envelope["error"] is not None:
+    right = reply.get("right_id")
+    if envelope["error"] is not None and right is None:
         print(f"upms: refused: {envelope['error']['error']}", file=sys.stderr)
         return 1
-    right = reply.get("right_id")
     if right is None:
         print(json.dumps(envelope, sort_keys=True))
         return 0
@@ -153,7 +153,32 @@ def _print_released(client, reply):
     finally:
         timer.cancel()
     client.call("end_send", right_id=right)
-    return 0
+    return int(envelope["error"] is not None)
+
+
+def _delete(client, targets):
+    fields = {"targets": targets, "request_id": new_id()}
+    while True:
+        reply = client.call("delete_preview", **fields)
+        if _print_released(client, reply):
+            return 1
+        if reply.get("result") is None:
+            return 1
+        document = json.loads(reply["result"])
+        continuation = document.get("continuation_token")
+        if continuation is None:
+            break
+        fields["continuation_token"] = continuation
+    token = document.get("confirmation_token")
+    if token is None:
+        return 1
+    try:
+        answer = input("Confirm deletion by typing yes: ")
+    except EOFError:
+        return 1
+    if answer != "yes":
+        return 0
+    return _print_released(client, client.call("delete_confirm", confirmation_token=token, request_id=new_id()))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -178,6 +203,23 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("close-coordination", help="close coordination with JSON on stdin")
     for command in ("correct", "suppress", "lift-suppression", "redact"):
         sub.add_parser(command, help="apply a lifecycle operation from JSON on standard input")
+    p = sub.add_parser("delete")
+    p.add_argument("revisions", nargs="*")
+    p.add_argument("--scope")
+    p.add_argument("--tag")
+    p.add_argument("--logical-id")
+    p = sub.add_parser("cancel-deletion")
+    p.add_argument("deletion_id")
+    p = sub.add_parser("deletion-status")
+    p.add_argument("deletion_id")
+    p.add_argument("--fresh-preview", action="store_true")
+    p = sub.add_parser("deletion")
+    acts = p.add_subparsers(dest="action", required=True)
+    for action in ("attest-copy", "attest-no-outside-copies"):
+        attest = acts.add_parser(action)
+        attest.add_argument("deletion_id")
+        if action == "attest-copy":
+            attest.add_argument("copy")
     for command in ("overview", "context", "history"):
         p = sub.add_parser(command)
         if command == "overview":
@@ -247,6 +289,21 @@ def main(argv: list[str] | None = None) -> int:
                     return 2
                 fields.setdefault("request_id", new_id())
                 return _print_released(cl, cl.call(a.cmd.replace("-", "_"), **fields))
+            elif a.cmd == "delete":
+                plan = {name: value for name, value in
+                        (("scope", a.scope), ("tag", a.tag), ("logical_id", a.logical_id)) if value is not None}
+                if bool(a.revisions) == bool(plan):
+                    ap.error("delete needs either revision identities or a plan")
+                return _delete(cl, a.revisions or {"plan": plan})
+            elif a.cmd == "cancel-deletion":
+                return _print_released(cl, cl.call("cancel_deletion", deletion_id=a.deletion_id, request_id=new_id()))
+            elif a.cmd == "deletion-status":
+                return _print_released(cl, cl.call("deletion_status", deletion_id=a.deletion_id,
+                                                    fresh_preview=a.fresh_preview))
+            elif a.cmd == "deletion":
+                fields = {"copy": a.copy} if a.action == "attest-copy" else {}
+                return _print_released(cl, cl.call("deletion_attest", deletion_id=a.deletion_id, request_id=new_id(),
+                                                    kind=a.action.replace("-", "_"), **fields))
             elif a.cmd in ("overview", "context", "history"):
                 fields = {k: getattr(a, k) for k in ("task_ref", "detail", "max_content", "continuation_token")
                           if getattr(a, k) is not None}

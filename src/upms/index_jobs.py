@@ -1,6 +1,7 @@
 """The upmsd side of E1 jobs. The committer owns the catalog and attempt records."""
 from __future__ import annotations
 
+import hashlib
 import os
 from datetime import datetime
 from dataclasses import dataclass
@@ -46,6 +47,11 @@ class Verification:
     outcome: str
     execution: index.Execution | e2.ExactExecution
     expected: dict
+
+
+def worker_lock(tenant, scope, tier):
+    name = f"upms/{tier.lower()}/worker/{tenant}/{scope}"
+    return int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
 
 
 def table(tier, part):
@@ -300,6 +306,10 @@ class IndexJobs:
             c = txn.conn
             self.committer.require_local(c, scope=scope)
             self.committer.check_open(scope)
+            if c.execute("SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = 'purging'"
+                         " AND EXISTS (SELECT 1 FROM jsonb_array_elements(units) u"
+                         " WHERE u->>'scope' = %s) LIMIT 1", (self.tenant, scope)).fetchone():
+                raise UpmsError("revision_conflict", reason="purge_priority")
             owner, barrier = c.execute(
                 "SELECT s.owner, e.barrier_epoch FROM canonical.scope s JOIN canonical.epoch e"
                 " USING (scope_id, tenant_id) WHERE tenant_id = %s AND scope_id = %s",
