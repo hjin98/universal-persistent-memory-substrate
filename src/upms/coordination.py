@@ -240,6 +240,18 @@ def _ancestry_and_declarations(txn, revision, scope, caller, declarations):
 def _basis(conn, caller, decider, refs):
     if not isinstance(refs, list):
         raise UpmsError("basis_invalid", reason="not_exact_revision")
+
+    def readable_basis(reader, ref):
+        if authz.readable(conn, reader, ref):
+            return True
+        inspector = replace(reader, route="inspection")
+        if not authz.readable(conn, inspector, ref):
+            return False
+        tenant, = conn.execute("SELECT tenant_id FROM canonical.record WHERE revision_id = %s",
+                               (ref,)).fetchone()
+        return any(authz.readable(conn, inspector, act)
+                   for _, act in withdrawn_basis(conn, tenant, [ref]))
+
     interpretation = False
     for ref in refs:
         if not is_id(ref):
@@ -249,8 +261,8 @@ def _basis(conn, caller, decider, refs):
             for revision, in conn.execute("SELECT revision_id FROM canonical.record WHERE logical_id = %s", (ref,)):
                 if authz.readable(conn, caller, revision):
                     raise UpmsError("basis_invalid", reason="not_exact_revision")
-        if row is None or not authz.readable(conn, caller, ref) or (
-                decider != caller.principal and not authz.readable(conn, authz.Caller(decider), ref)):
+        if row is None or not readable_basis(caller, ref) or (
+                decider != caller.principal and not readable_basis(authz.Caller(decider), ref)):
             raise UpmsError("basis_invalid", reason="absent_or_unreadable")
         interpretation |= row[0] == "rendering"
     return interpretation
@@ -697,7 +709,7 @@ class Relationships:
             content["more_possible_duplicates"] = True
 
 
-def projection_rows(conn, committer, scopes, position, when, eligible, revision=None, *, check):
+def projection_rows(conn, committer, scopes, position, when, eligible, revision=None, *, check, inspect=None):
     """Attributed record, conflict and duplicate-key fields with their supporting revisions."""
     records = []
     for row in conn.execute(
@@ -725,6 +737,11 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         content = {"kind": kind, "author": author, "status": status,
                    "recorded": True, "due": _utc(due),
                    "overdue": kind == "commitment" and status == "open" and due is not None and due < when}
+        if revision == rev:
+            from .lifecycle import suppressed
+
+            if suppressed(conn, committer.tenant_id, rev):
+                content.update(status="suppressed", coordination_status=status)
         sources = [rev, key_rev]
         if action is not None:
             sources.append(action)
@@ -764,7 +781,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             bounds = [_utc(x) for x in (interval.lower, interval.upper)]
             lower, upper = (bound if bound is not None else "open" for bound in bounds)
             effective = f"{interval.bounds[0]}{lower}, {upper}{interval.bounds[1]}"
-            shown, labels = _decision_labels(conn, committer.tenant_id, basis, d_kind, eligible)
+            shown, labels = _decision_labels(conn, committer.tenant_id, basis, d_kind, inspect if inspect is not None else eligible)
             sources.extend(shown)
             decision_fields = {"status": d_status, "kind": d_kind, "decider": decider,
                                "authority_basis_ref": authority, "effective_interval": bounds, "labels": labels}
@@ -851,8 +868,7 @@ def _relationships(records, check, revision=None):
 def _decision_labels(conn, tenant, basis, kind, eligible):
     """One decision-status owner for hubs and targeted inspection.
 
-    A 13b author retraction feeds withdrawn_basis here. Coordination withdrawals
-    already use the same hook.
+    The basis kind and author withdrawal remain historical qualifications of the exact citation.
     """
     labels, sources = [], []
     for (ref,) in conn.execute(
@@ -874,10 +890,19 @@ def _decision_labels(conn, tenant, basis, kind, eligible):
 
 def withdrawn_basis(conn, tenant, basis):
     return conn.execute(
-        "SELECT c.revision_id, a.revision_id FROM canonical.coordination c"
+        "SELECT target.revision_id, c.revision_id FROM canonical.control c"
+        " JOIN canonical.record actor ON actor.tenant_id = c.tenant_id AND actor.revision_id = c.revision_id"
+        " JOIN canonical.record target ON target.tenant_id = c.tenant_id AND c.target_refs ? target.revision_id"
+        " LEFT JOIN canonical.event e ON e.tenant_id = target.tenant_id AND e.revision_id = target.revision_id"
+        " LEFT JOIN canonical.coordination co ON co.tenant_id = target.tenant_id AND co.revision_id = target.revision_id"
+        " WHERE c.tenant_id = %s AND target.revision_id = ANY(%s) AND c.control_kind = 'correction'"
+        " AND c.state = 'applied' AND c.reason_class = 'retraction' AND target.owner = actor.owner"
+        " AND c.actor_session IS NOT DISTINCT FROM coalesce(e.session_id, co.session_id)"
+        " UNION ALL"
+        " SELECT c.revision_id, a.revision_id FROM canonical.coordination c"
         " JOIN canonical.coordination_action a ON a.target_ref = c.revision_id AND a.tenant_id = c.tenant_id"
         " JOIN canonical.record r ON r.revision_id = a.revision_id"
         " WHERE c.tenant_id = %s AND c.revision_id = ANY(%s) AND a.applied"
         " AND a.requested_status = 'withdrawn' AND c.author = r.owner"
-        " AND c.session_id IS NOT DISTINCT FROM a.session_id ORDER BY c.revision_id, a.revision_id",
-        (tenant, basis))
+        " AND c.session_id IS NOT DISTINCT FROM a.session_id ORDER BY 1, 2",
+        (tenant, basis, tenant, basis))

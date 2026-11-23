@@ -262,6 +262,9 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
                                (tenant, scope_key_ref)).fetchone()[0]
         if cited:
             reasons.append("protects_key_versions")
+        if conn.execute("SELECT 1 FROM upms_meta.lifecycle_stage WHERE tenant_id = %s"
+                        " AND scope_key_ref = %s LIMIT 1", (tenant, scope_key_ref)).fetchone() is not None:
+            reasons.append("lifecycle_stage")
         if current and "live" not in reasons:
             reasons.append("live")
         if archive.pinned(conn, tenant):

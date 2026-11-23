@@ -67,7 +67,7 @@ from dataclasses import dataclass, field
 import psycopg
 
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
-from . import release, sessions
+from . import canonical, history, lifecycle, release, sessions
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError
@@ -138,8 +138,10 @@ class Instance:
         local = FileLogCopy.open_local(self.cfg.local_log)
         reconcile(self._log_key, local, None)
         self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, None),
-                                       handlers(self.cfg.tenant))
+                                       handlers(self.cfg.tenant, committer=self.committer,
+                                                store=self.store, hook=lambda name: self.failpoints.hit(name)))
         self.logged.resolve_unresolved()
+        lifecycle.expire_stages(self.logged)
         self.payload_repairs = capture.recover_publishes(self.committer, self.store)
 
     def configuration_applied(self) -> bool:
@@ -574,6 +576,79 @@ class Connection:
             self.rights.add(out.right_id)
         return out.frame()
 
+    def op_correct(self, args: dict) -> dict:
+        return self._lifecycle(args, "correct")
+
+    def op_redact(self, args: dict) -> dict:
+        return self._lifecycle(args, "redact")
+
+    def op_suppress(self, args: dict) -> dict:
+        return self._lifecycle(args, "suppress")
+
+    def op_lift_suppression(self, args: dict) -> dict:
+        return self._lifecycle(args, "lift_suppression")
+
+    def _lifecycle(self, args, operation):
+        inst = self.daemon.instance
+        caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
+        task, bound = None, None
+        try:
+            task, bound = _budget_task(args.get("task_ref")), _content_bound(args)
+            if args.get("detail") not in (None, *reads.LAYERS):
+                raise UpmsError("plan_invalid", reason="detail")
+            context = {"request_id", "max_content", "task_ref", "detail", "continuation_token"}
+            logical = {k: v for k, v in args.items() if k not in context}
+            if "actor_session" in logical:
+                raise UpmsError("plan_invalid", reason="argument")
+            identity = _request(args)
+            try:
+                canonical.dumps(logical)
+            except (TypeError, ValueError, UnicodeError):
+                raise UpmsError("capture_rejected", reason="argument") from None
+            if operation in ("correct", "redact"):
+                kind = "correction" if operation == "correct" else "redaction"
+                result = inst.logged.run(principal=caller.principal, request_id=identity, operation=kind,
+                                         args={**logical, "actor_session": caller.session_id})
+                inst.logged.handlers[kind].finish(result)
+            else:
+                result = lifecycle.set_suppression(inst.committer, caller, operation, identity, logical)
+                cutoff = result.result.get("barrier_cutoff")
+                if cutoff is not None:
+                    release.wait_for_senders(inst.committer, cutoff, proactive_only=True)
+            receipt = {k: v for k, v in result.result.items() if k != "barrier_cutoff"}
+            if "error" in receipt:
+                raise UpmsError(receipt.pop("error"), **receipt)
+            return inst.delivery.acknowledge(
+                caller=caller, operation=operation, home_scope=self._home_scope(), task_ref=task,
+                max_content=bound, result={**receipt, "replayed": result.replayed}).frame()
+        except delivery._Injected:
+            return self._refusal(caller, operation, UpmsError("payload_unavailable", reason="interrupted"),
+                                 task, bound)
+        except UpmsError as error:
+            return self._refusal(caller, operation, error, task, bound)
+
+    def op_get_history(self, args: dict) -> dict:
+        return self._inspect(args, "get_history")
+
+    def op_get_evidence(self, args: dict) -> dict:
+        return self._inspect(args, "get_evidence")
+
+    def _inspect(self, args, operation):
+        inst = self.daemon.instance
+        caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
+        task, bound = None, None
+        try:
+            task, bound = _budget_task(args.get("task_ref")), _content_bound(args)
+            return self._give(history.get(
+                inst.delivery, inst.store, inst.server_key, caller=caller, connection_id=self.connection_id,
+                process_id=str(self.peer.pid), args=args, home_scope=self._home_scope(), operation=operation))
+        except UpmsError as error:
+            return self._refusal(caller, operation, error, task, bound)
+
     def op_get_overview(self, args: dict) -> dict:
         return self._view(args, "get_overview")
 
@@ -878,6 +953,12 @@ OPERATIONS = {
     "explain_access": (("cli", "mcp"), Connection.op_explain_access),
     "add_rendering": (("mcp",), Connection.op_add_rendering),
     "expand": (("mcp",), Connection.op_expand),
+    "correct": (TRANSMITTERS, Connection.op_correct),
+    "suppress": (TRANSMITTERS, Connection.op_suppress),
+    "lift_suppression": (TRANSMITTERS, Connection.op_lift_suppression),
+    "redact": (TRANSMITTERS, Connection.op_redact),
+    "get_history": (TRANSMITTERS, Connection.op_get_history),
+    "get_evidence": (TRANSMITTERS, Connection.op_get_evidence),
     "record_coordination": (TRANSMITTERS, Connection.op_record_coordination),
     "close_coordination": (TRANSMITTERS, Connection.op_close_coordination),
     "get_overview": (TRANSMITTERS, Connection.op_get_overview),
@@ -960,6 +1041,7 @@ class Daemon:
         while not self._stop.wait(STAGING_EXPIRY_SECONDS // 12):
             try:
                 capture.expire_uncommitted(self.instance.committer, self.instance.store)
+                lifecycle.expire_stages(self.instance.logged)
             except (OSError, psycopg.Error) as error:
                 _log("staging_cleanup_failed", kind=type(error).__name__)
 

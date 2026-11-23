@@ -854,6 +854,8 @@ class LineLogic(unittest.TestCase):
                 return SimpleNamespace(fetchone=lambda: ("key", None, b"sealed"))
             if "FROM canonical.coordination_action a JOIN" in sql:
                 return []
+            if "control_kind = 'suppression'" in sql:
+                return SimpleNamespace(fetchone=lambda: None)
             self.fail("unexpected projection query")
 
         def open_fields(conn, committer, revision, purpose, sealed):

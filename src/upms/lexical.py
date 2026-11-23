@@ -158,6 +158,8 @@ SURVIVING = """
  AND NOT EXISTS (
    SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = s.tenant_id
    AND t.logical_or_revision_id IN (s.revision_id, r.logical_id))
+ AND NOT EXISTS (SELECT 1 FROM canonical.inactive_revision inactive
+                 WHERE inactive.tenant_id = s.tenant_id AND inactive.revision_id = s.revision_id)
  AND (ren.revision_id IS NULL OR NOT EXISTS (
    SELECT 1 FROM serving.rendering_retired retired
    WHERE retired.tenant_id = s.tenant_id AND retired.revision_id = s.revision_id

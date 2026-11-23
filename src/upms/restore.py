@@ -349,8 +349,11 @@ def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bo
     return committer, kms, log, ops
 
 
-def handlers(tenant_id: str) -> dict:
+def handlers(tenant_id: str, *, committer=None, store=None, hook=None) -> dict:
+    from .lifecycle import Barrier
+
     return {**backup.handlers(tenant_id), "permission_revision": PermissionRevision(),
+            **{kind: Barrier(kind, tenant_id, committer, store, hook) for kind in ("correction", "redaction")},
             "session_grant": SessionGrant(),
             "restore": RestoreRecord(), "restore_resolution": RestoreResolution(),
             "restore_review": RestoreReview()}

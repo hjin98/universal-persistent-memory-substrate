@@ -58,7 +58,8 @@ class Failpoints:
 
     NAMES = ("release.before_commit", "release.after_commit_before_send", "release.after_assemble_before_commit",
              "account.before_commit", "account.hold_commit",
-             "capture.after_stage", "capture.after_commit_before_rename")
+             "capture.after_stage", "capture.after_commit_before_rename",
+             "redact.after_stage", "commit.mid_canonical_transaction")
 
     def __init__(self, armed: dict[str, str] | None = None, log: Callable[[str], None] | None = None) -> None:
         self.armed = dict(armed or {})
@@ -216,7 +217,7 @@ class Delivery:
     def read(self, *, caller: authz.Caller, connection_id: str, process_id: str, operation: str,
              class_limit: int, max_content: int | None, task_ref: str | None, scopes: list[str],
              home_scope: str, build: Callable[[int, str], Content],
-             budget_next_calls: list[dict] | None = None) -> Outbound:
+             budget_next_calls: list[dict] | None = None, proactive: bool = False) -> Outbound:
         """Assemble, bound, record and hand over one content-bearing result (§10.10, §13.1).
 
         ``build(bound, release_id)`` assembles the content under the bound after the right is
@@ -234,7 +235,7 @@ class Delivery:
                                           max_content=max_content, remaining=remaining, counts={},
                                           next_calls=calls, home_scope=home_scope, task_ref=task_ref)
             held = release.hold(self.committer, scopes=scopes, connection_id=connection_id,
-                                process_id=process_id)
+                                process_id=process_id, proactive=proactive or caller.route == "proactive")
             release_id = new_id()
             try:
                 content = build(bound, release_id)

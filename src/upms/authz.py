@@ -50,7 +50,7 @@ RIGHTS = "rwcm"
 class Caller:
     principal: str
     session_id: str | None = None
-    route: str = "explicit"          # "explicit" or "proactive"
+    route: str = "explicit"  # explicit, proactive, history text, or inspection metadata
 
 
 def authenticate(conn: psycopg.Connection, server_key: bytes, credential: bytes) -> str:
@@ -179,7 +179,12 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str,
         return set()
     if not tags_allow(caller, tags):
         return set()
-    if caller.route == "proactive" and archive_state != "active":
+    from . import lifecycle, rendering
+    if caller.route == "proactive" and (archive_state != "active" or lifecycle.suppressed(conn, tenant, revision_id)):
+        return set()
+    if caller.route not in ("history", "inspection") and rendering.inactive(conn, tenant, [revision_id]):
+        return set()
+    if caller.route == "history" and lifecycle.redacted(conn, tenant, revision_id):
         return set()
     if kind == "rendering" and "r" in rights and _rendering_blocked(conn, caller, tenant, revision_id, ancestors):
         return set()
@@ -198,7 +203,7 @@ def _rendering_blocked(conn, caller, tenant, revision, ancestors):
     if row is None:
         return True
     dependencies = set([row[0], *row[1]])
-    return (bool(inactive(conn, tenant, dependencies | {revision}))
+    return ((caller.route != "inspection" and bool(inactive(conn, tenant, dependencies | {revision})))
             or any(not readable(conn, caller, ref, ancestors=ancestors | {revision})
                    for ref in dependencies))
 

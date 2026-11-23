@@ -153,7 +153,7 @@ class Held:
 
 
 def hold(committer: Committer, *, scopes: list[str], connection_id: str, process_id: str,
-         deadline_seconds: float = 30.0) -> Held:
+         deadline_seconds: float = 30.0, proactive: bool = False) -> Held:
     """Take a release right at the eligibility check, recording the scopes' barrier epochs."""
     right = new_id()
     for s in scopes:
@@ -166,7 +166,7 @@ def hold(committer: Committer, *, scopes: list[str], connection_id: str, process
         txn.insert("release_right", {
             "right_id": right, "send_owner_connection": connection_id,
             "send_owner_process": process_id, "release_scope_set": sorted(scopes),
-            "barrier_epochs_at_check": epochs, "state": "held",
+            "barrier_epochs_at_check": epochs, "state": "held", "proactive": proactive,
             "deadline": txn.committed_at + datetime.timedelta(seconds=deadline_seconds)})
         return Held(right, epochs)
 
@@ -330,7 +330,7 @@ class Fence:
     cutoff: dict[str, int]
 
 
-def fence(txn: Txn, scopes: list[str], by: str | None = None) -> Fence:
+def fence(txn: Txn, scopes: list[str], by: str | None = None, *, proactive_only: bool = False) -> Fence:
     """In a barrier's committing transaction: advance the scopes' barrier epochs and fence every
     ``held`` or ``committed`` right over them recorded at an older epoch (§13.2). ``by`` is the
     principal the barrier is attributed to; each fenced right whose release record has
@@ -343,8 +343,9 @@ def fence(txn: Txn, scopes: list[str], by: str | None = None) -> Fence:
     for right, rscopes, recorded, release_id in txn.conn.execute(
             "SELECT right_id, release_scope_set, barrier_epochs_at_check, release_id"
             " FROM canonical.release_right"
-            " WHERE tenant_id = %s AND state IN ('held', 'committed') FOR UPDATE",
-            (txn.tenant_id,)).fetchall():
+            " WHERE tenant_id = %s AND state IN ('held', 'committed')"
+            " AND (NOT %s OR proactive) FOR UPDATE",
+            (txn.tenant_id, proactive_only)).fetchall():
         if any(s in rscopes and recorded.get(s, -1) < cutoff[s] for s in cutoff):
             txn.conn.execute("UPDATE canonical.release_right SET state = 'fenced' WHERE right_id = %s",
                              (right,))
@@ -367,7 +368,7 @@ def _revoke(txn: Txn, release_id: str, by: str) -> None:
 
 def wait_for_senders(committer: Committer, cutoff: dict[str, int],
                      deadline_seconds: float = BARRIER_DEADLINE_SECONDS,
-                     clock=time.monotonic, sleep=time.sleep) -> None:
+                     clock=time.monotonic, sleep=time.sleep, *, proactive_only: bool = False) -> None:
     """After the barrier commits: wait until no right **older than the barrier** (recorded below
     its cutoff epoch) over its scopes is sending or uncertain (§13.2; F-I7-03). Rights taken
     after the barrier do not hold it up.
@@ -381,8 +382,9 @@ def wait_for_senders(committer: Committer, cutoff: dict[str, int],
             busy = sum(c.execute(
                 "SELECT count(*) FROM canonical.release_right WHERE tenant_id = %s"
                 " AND state IN ('sending', 'uncertain') AND release_scope_set ? %s"
+                " AND (NOT %s OR proactive)"
                 " AND (barrier_epochs_at_check ->> %s)::bigint < %s",
-                (committer.tenant_id, scope, scope, epoch)).fetchone()[0]
+                (committer.tenant_id, scope, proactive_only, scope, epoch)).fetchone()[0]
                 for scope, epoch in cutoff.items())
             if busy == 0:
                 return

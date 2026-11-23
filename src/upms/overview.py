@@ -134,6 +134,10 @@ class Projection:
                                       and not rendering.inactive(self.conn, self.tenant, [revision]))
         return self.checked[revision]
 
+    def inspect(self, revision):
+        self.conn.check()
+        return authz.readable(self.conn, replace(self.caller, route="inspection"), revision)
+
     def source(self, revision):
         if revision not in self.source_meta:
             classes, tags = self.conn.execute(
@@ -222,7 +226,7 @@ class Projection:
                 "SELECT e.revision_id, r.home_scope, e.channel, e.observed_at, e.witness_principal,"
                 " e.session_id, r.source_classes FROM canonical.event e JOIN canonical.record r"
                 " USING (tenant_id, revision_id) WHERE e.tenant_id = %s AND r.home_scope = ANY(%s)"
-                " AND e.channel <> 'task_checkpoint' AND r.archive_state = 'active'"
+                " AND r.kind = 'event' AND e.channel <> 'task_checkpoint' AND r.archive_state = 'active'"
                 " AND e.commit_position <= %s AND e.observed_at >= %s"
                 " ORDER BY e.commit_position DESC, e.revision_id",
                 (self.tenant, self.scopes, position, self.clock - timedelta(days=7))):
@@ -396,9 +400,11 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
         return result
 
     class_limit = LEVEL_LIMITS[level] if revision is None else CLASS_LIMITS["recall"]
-    return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation=operation,
+    return delivery.read(caller=replace(caller, route="inspection"),
+                         connection_id=connection_id, process_id=process_id, operation=operation,
                          class_limit=class_limit, max_content=maximum, task_ref=task_ref,
-                         scopes=scopes, home_scope=home_scope, build=build, budget_next_calls=budget_next_calls)
+                         scopes=scopes, home_scope=home_scope, build=build, budget_next_calls=budget_next_calls,
+                         proactive=revision is None)
 
 
 def assemble(state, scopes, position, projected, detail, task_ref, operation, home_scope, revision, lines):
@@ -423,7 +429,8 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
         else:
             lines.extend(state.checkpoints(rows, detail))
     for rev, fields, refs, scope in coordination.projection_rows(
-            state.conn, state.committer, scopes, position, state.clock, state.usable, revision, check=state.conn.check):
+            state.conn, state.committer, scopes, position, state.clock, state.usable, revision, check=state.conn.check,
+            inspect=state.inspect):
         lines.append(state.line("Coordination", scope, {**fields, "revision_id": rev}, refs, bounded=not targeted))
     if targeted:
         return None, None

@@ -47,7 +47,7 @@ import psycopg
 from cryptography.exceptions import InvalidTag
 
 from . import authz, checkpoint, crypto, tokens
-from .capture import parse_payload_ref
+from .capture import _publish_ref, parse_payload_ref
 from .committer import Committer
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, Delivery, NothingFits, Outbound, render
 from .errors import UpmsError
@@ -95,6 +95,7 @@ class Target:
     position: int                      # the tenant's last commit position the snapshot saw
     processing: list[tuple]            # (kind, program_version, outcome) of readable processing over it
     session_id: str | None = None
+    suppressed: bool = False
 
 
 def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object) -> Target:
@@ -123,7 +124,10 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
         " WHERE p.tenant_id = %s AND m.input_revisions @> jsonb_build_array(jsonb_build_object('revision_id', %s::text))"
         " ORDER BY p.commit_position", (tenant, revision)).fetchall() if authz.readable(conn, caller, pid)]
     key = None if row[4] is None else (row[4], row[5], bytes(row[6]), row[7])
-    return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing, row[10])
+    from .lifecycle import suppressed
+
+    return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing,
+                  row[10], suppressed(conn, tenant, revision))
 
 
 def read_snapshot(conninfo: str) -> psycopg.Connection:
@@ -199,7 +203,11 @@ def _text(committer: Committer, store: ObjectStore, t: Target) -> bytes:
     try:
         sealed = store.get(unit, digest)
     except ObjectUnavailable:
-        raise UpmsError("payload_unavailable", reason="object") from None
+        _publish_ref(store, t.payload_ref)  # a committed replacement may still have its staged name
+        try:
+            sealed = store.get(unit, digest)
+        except ObjectUnavailable:
+            raise UpmsError("payload_unavailable", reason="object") from None
     try:
         return crypto.open_sealed(key, committer.tenant_id, unit, "payload", sealed)
     except Exception:  # noqa: BLE001: an object that does not open is unavailable, never guessed
@@ -255,6 +263,8 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
                                            "match": "matched", "versions": None}]},
         "via": "original", "interpretation": None, "assessments": [],
     }
+    if t.suppressed:
+        item["status"] = "suppressed"
     und = [s[0] for s in chosen if s[4] == "und"]
     return {
         "operation": "expand", "query_id": None, "intent": None, "consequence_class": "recall",
@@ -368,10 +378,11 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             head = (f"[record {revision} bytes {a}-{end} of {lo}-{hi}"
                     + (f" (spans {chosen[0][0]}-{chosen[-1][0]})" if chosen else "")
                     + f"; source classes {','.join(t.record_classes)}; span classes {','.join(observed)};"
-                    f" {t.channel} by {t.witness}; status {t.archive_state}; source integrity verified]")
+                    f" {t.channel} by {t.witness}; status {'suppressed' if t.suppressed else t.archive_state}; source integrity verified]")
             if structured:
                 head = (f"[checkpoint {revision} by {author}; projected UTF-8 bytes {a}-{end} of {hi};"
-                        f" source classes {','.join(t.record_classes)}; source integrity verified]")
+                        f" source classes {','.join(t.record_classes)};"
+                        f"{' status suppressed;' if t.suppressed else ''} source integrity verified]")
             tail = (f"[execution: exact; {'cut: continue with next_calls' if cut else 'skipped: none'};"
                     f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
             rendering = f"{DATA_NOTICE}\n{head}\n{part}\n{tail}"

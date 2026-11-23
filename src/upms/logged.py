@@ -76,6 +76,8 @@ VOID_REASON = {
     "not_found_or_unauthorized": "target_absent",
     "preview_changed": "preview_changed",
     "schema_unsupported": "schema",
+    "capture_rejected": "schema",
+    "quota_exceeded": "schema",
 }
 # Fields a void receipt may carry: identities only (§14.1 "content-free fields").
 RECEIPT_IDENTITY_FIELDS = ("current_revision", "fresh_confirmation_token_id")
@@ -90,6 +92,7 @@ class Prepared:
     needed_refs: list[str]
     preconditions: dict
     result_scope: str
+    stage: dict | None = None
 
 
 class Handler(Protocol):
@@ -164,8 +167,7 @@ class LoggedOperations:
             transmitter: str | None = None) -> CommitResult:
         handler = self.handlers[operation]
         binding = self.committer.binding(principal, request_id, operation, args)   # validates request_id
-        with self._lock:
-            conn = self.committer._connection()
+        with self._lock, psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
             if operation == SessionGrant.kind:
                 handler.require_transmitter(conn, principal, transmitter)
                 args = {**args, "transmitter": transmitter}
@@ -208,6 +210,8 @@ class LoggedOperations:
                 admit = scope or p.result_scope
                 if admit in self.contained and operation not in SCOPE_ADMISSION_EXEMPT:
                     raise UpmsError("restore_unresolved", scope=admit)
+                if p.stage is not None:
+                    handler.stage(p)
                 body = {"kind": handler.kind, "time": _now(), "request_binding": binding,
                         "allocated_ids": p.allocated_ids, "result_id": new_id(),
                         "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
@@ -237,8 +241,9 @@ class LoggedOperations:
         """A refusal before step 2 is the request's stored void result; nothing is logged."""
         def refuse(txn: Txn) -> dict:
             raise e
-        result_scope = self.committer.result_scope_for(self.committer._connection(), binding["principal"],
-                                                       scope if scope and is_id(scope) else None)
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+            result_scope = self.committer.result_scope_for(conn, binding["principal"],
+                                                           scope if scope and is_id(scope) else None)
         return self.committer.commit_bound(binding=binding, operation=operation,
                                            result_scope=result_scope,
                                            authorize=lambda t: None, apply=refuse)
@@ -296,12 +301,13 @@ class LoggedOperations:
             raise UpmsError("restore_unresolved", scope=entry_scope(entry))
         handler = self.handlers[entry["kind"]]
         binding = entry["request_binding"]
-        conn = self.committer._connection()
-        row = conn.execute("SELECT outcome, result_ref, commit_position FROM canonical.idempotency"
-                           " WHERE tenant_id = %s AND log_position = %s",
-                           (self.committer.tenant_id, entry["position"])).fetchone()
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+            row = conn.execute("SELECT outcome, result_ref, commit_position FROM canonical.idempotency"
+                               " WHERE tenant_id = %s AND log_position = %s",
+                               (self.committer.tenant_id, entry["position"])).fetchone()
+            if row is not None:
+                stored = self.committer.open_result(conn, row[1])
         if row is not None:                     # step 3 already ran: decide from its row
-            stored = self.committer.open_result(conn, row[1])
             recorded = CommitResult(row[2], row[0], stored, True, row[1])
             if entry["position"] not in self.log.resolved():
                 self._decide(entry, recorded, request_id)

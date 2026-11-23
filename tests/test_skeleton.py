@@ -616,7 +616,9 @@ class McpServer(SessionCase):
         tools = self.rpc(s, out, "tools/list")["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["upms_save_note", "upms_save_checkpoint",
                          "upms_add_rendering", "upms_expand", "upms_explain_access", "upms_record_coordination",
-                         "upms_close_coordination", "upms_get_overview", "upms_get_context"])
+                         "upms_close_coordination", "upms_get_overview", "upms_get_context",
+                         "upms_correct", "upms_redact", "upms_suppress", "upms_lift_suppression",
+                         "upms_get_history", "upms_get_evidence"])
 
     def test_tool_definitions_and_the_procedure_fit_their_budgets(self):
         """CM-7 (stand-in sizes; the pinned tokenizer's run is ``Tokenizer``)."""

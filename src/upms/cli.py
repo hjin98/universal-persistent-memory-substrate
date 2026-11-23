@@ -176,11 +176,15 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("save-checkpoint", help="enter a structured checkpoint directly from standard input")
     sub.add_parser("record-coordination", help="read a key offer or record coordination from JSON on stdin")
     sub.add_parser("close-coordination", help="close coordination with JSON on stdin")
-    for command in ("overview", "context"):
+    for command in ("correct", "suppress", "lift-suppression", "redact"):
+        sub.add_parser(command, help="apply a lifecycle operation from JSON on standard input")
+    for command in ("overview", "context", "history"):
         p = sub.add_parser(command)
         if command == "overview":
             p.add_argument("--level", choices=("L0", "L1"), default="L0")
             p.add_argument("--scope")
+        if command == "history":
+            p.add_argument("logical_id")
         p.add_argument("--task-ref")
         p.add_argument("--detail", choices=("index", "excerpt", "full"))
         p.add_argument("--max-content", type=int)
@@ -232,23 +236,26 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"upms: refused: {envelope['error']['error']}", file=sys.stderr)
                     return 1
                 print(envelope["result"]["revision_id"])
-            elif a.cmd in ("record-coordination", "close-coordination"):
+            elif a.cmd in ("record-coordination", "close-coordination", "correct", "suppress",
+                           "lift-suppression", "redact"):
                 try:
                     fields = json.load(sys.stdin)
                     if not isinstance(fields, dict):
                         raise ValueError
                 except (ValueError, UnicodeError):
-                    print("upms: invalid coordination input", file=sys.stderr)
+                    print("upms: invalid operation input", file=sys.stderr)
                     return 2
                 fields.setdefault("request_id", new_id())
                 return _print_released(cl, cl.call(a.cmd.replace("-", "_"), **fields))
-            elif a.cmd in ("overview", "context"):
+            elif a.cmd in ("overview", "context", "history"):
                 fields = {k: getattr(a, k) for k in ("task_ref", "detail", "max_content", "continuation_token")
                           if getattr(a, k) is not None}
                 if a.cmd == "overview":
                     fields.update(level=a.level)
                     if a.scope is not None:
                         fields["scope"] = a.scope
+                if a.cmd == "history":
+                    fields["logical_id"] = a.logical_id
                 return _print_released(cl, cl.call("get_" + a.cmd, **fields))
             elif a.cmd == "set-session-grant":
                 grant = {right: right in a.allow for right in bootstrap.DEFAULT_SESSION_GRANT}

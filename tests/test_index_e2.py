@@ -20,6 +20,7 @@ from upms.lexical import And, Not, Or, Phrase, Structural, Term
 
 from .test_index import LocalIndexer, ServingCase
 from .test_skeleton import FakeClient, SessionCase
+from .test_session_capture import CaptureCase
 from . import review_mutants
 
 
@@ -711,3 +712,40 @@ class WorkerBoundary(Integration):
                 with self.subTest(sql=sql), self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     conn.execute(sql)
         self.assertEqual(self.call(self.connection("cli"), "index_fields", unit=rev)["error"], "forbidden")
+
+
+class LifecycleIndex(CaptureCase, Integration):
+    def change(self, operation, target, **args):
+        field = "event_revision" if operation == "redact" else "target_revision"
+        reply = self.ok(self.connection("cli"), operation, request_id=new_id(), **{field: target}, **args)
+        answer = self.envelope(reply)
+        self.assertIsNone(answer["error"], answer)
+        return answer["result"]
+
+    def test_CH3_V11_old_e1_e2_retired_by_real_controls_and_new_delta_visible(self):
+        corrected = self.put("Ship old #41.")
+        rendered = self.add_render(corrected)["result"]["revision_id"]
+        other = self.put("Keep #45 from east.")
+        other_rendered = self.add_render(other)["result"]["revision_id"]
+        self.build()
+        self.build(tier="E2")
+        before = self.structural(Or((Structural("issue", "#41"), Structural("issue", "#654"))))
+        self.assertTrue({(corrected, 0), (rendered, 0), (other_rendered, 0)} <= set(before.matches))
+        new = self.change("correct", corrected, replacement="Ship new #42.")["revision_id"]
+        updated_render = self.change("correct", other_rendered, replacement={"edits": [
+            {"insert_at": 2, "text": " [Bob Lee, #655]", "link_ref": other, "basis": "Author correction"}
+        ]})["revision_id"]
+        new_issue = Structural("issue", "#655")
+        pending = self.structural(new_issue)
+        self.assertIn((updated_render, 0), pending.unevaluated_spans)
+        self.build(APPEND, tier="E2")  # Publish the new extractions and keep the older segment.
+        self.assertIn((updated_render, 0), self.structural(new_issue).matches)
+        redacted = self.change("redact", other, remove_spans=[{"byte_start": 5, "byte_end": 9}])["revision_id"]
+        snap = self.snap()  # No publication after redaction, and E1 still serves the original prefix.
+        self.assertFalse({corrected, rendered, other, other_rendered, updated_render}
+                         & {span.revision for span in snap.spans})
+        self.assertFalse(self.structural(Or((Structural("issue", "#41"), Structural("issue", "#654"), new_issue)),
+                                         snap).matches)
+        self.assertIn((new, 0), self.structural(Structural("issue", "#42"), snap).matches)
+        self.assertIn((new, 0), self.structural(Phrase("Ship new"), snap).matches)
+        self.assertIn(redacted, {s.revision for s in snap.spans})

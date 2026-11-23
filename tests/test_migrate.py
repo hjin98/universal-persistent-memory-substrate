@@ -36,6 +36,17 @@ class AppliedSchema(DbCase):
             "SELECT tablename FROM pg_tables WHERE schemaname = 'canonical'")}
         self.assertEqual(tables, SPEC_TABLES | SUPPORT_TABLES)
 
+    def test_lifecycle_stage_is_local_and_core_private(self):
+        self.assertEqual(self.sql("SELECT to_regclass('upms_meta.lifecycle_stage')::text"),
+                         [("upms_meta.lifecycle_stage",)])
+        self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', 'upms_meta.lifecycle_stage', 'SELECT')"),
+                         [(False,)])
+
+    def test_lifecycle_controls_are_append_only(self):
+        for privilege in ("UPDATE", "DELETE"):
+            self.assertEqual(self.sql("SELECT has_table_privilege('upms_core', 'canonical.control', %s)",
+                                      (privilege,)), [(False,)])
+
     def test_overview_support_table_is_core_private(self):
         self.assertEqual(self.sql("SELECT to_regclass('serving.hub_change')::text"), [("serving.hub_change",)])
         self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', 'serving.hub_change', 'SELECT')"),
