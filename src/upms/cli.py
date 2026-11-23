@@ -50,6 +50,7 @@ from .client import Client
 from .db import migrate
 from .errors import UpmsError
 from .ids import new_id
+from .process import disable_dumps
 
 DEFAULT_QUOTA = 64 << 30            # D-127: 64 GiB for the data directory
 GRANTED_ROLES = ("upms_core", "upms_worker", "upms_backup")
@@ -132,6 +133,11 @@ def _default_config() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        disable_dumps()
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        print("upms: crash_dump_protection_unavailable", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(prog="upms")
     ap.add_argument("--config", default=None, help="the instance's configuration file")
     sub = ap.add_subparsers(dest="cmd", required=True)

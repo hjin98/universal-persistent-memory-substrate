@@ -12,12 +12,16 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
 from contextlib import closing
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import psycopg
 
-from upms import analyzer, authz, capture, index, index_reference, lang, lexical, reads, worker
+from upms import analyzer, authz, capture, cli, index, index_reference, lang, lexical, mcp, reads, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD, IndexJobs
@@ -28,6 +32,13 @@ from .test_daemon import DaemonCase, UNIX
 from .test_restore import RestoreCase
 
 from upms.lexical import And, Not, Or, Phrase, Term, compile_plan
+
+
+def original_hits(predicate, language, span, raw, script=None):
+    entries = defaultdict(lambda: defaultdict(list))
+    for token in lexical.analyze_span(span, raw):
+        entries[token.stream][token.position].append((token.text, token.advance, token.start, token.end))
+    return index._exact(compile_plan(predicate, language, script).root, entries)
 
 
 class Analyzer(unittest.TestCase):
@@ -66,16 +77,138 @@ class Analyzer(unittest.TestCase):
         en = lexical.Span("fixture", 0, 1, "", lo, mid, "en", "Latn")
         zh = lexical.Span("fixture", 1, 1, "", mid, len(raw), "zh-Hans", "Hans")
         fixture = (en, zh)
-        self.assertEqual(index_reference.match(compile_plan(Phrase("foo run"), "en"), fixture, lambda _: raw),
+        self.assertEqual(index_reference.match(Phrase("foo run"), "en", fixture, lambda _: raw),
                          {en.ref: ((lo, mid - 1),)})
-        self.assertEqual(index_reference.match(compile_plan(Term("京大"), "zh-Hans"), fixture, lambda _: raw),
+        self.assertEqual(index_reference.match(Term("京大"), "zh-Hans", fixture, lambda _: raw),
                          {zh.ref: ((mid + 3, mid + 9),)})
-        self.assertEqual(index_reference.match(compile_plan(Phrase("running 北京"), "und"), fixture, lambda _: raw),
+        self.assertEqual(index_reference.match(Phrase("running 北京"), "und", fixture, lambda _: raw),
                          {})
+        self.assertIsNone(original_hits(Phrase("running 北京"), "und", en, raw))
         gap = b"alpha middle bravo"
         one = lexical.Span("fixture", 0, 1, "", 0, len(gap), "en", "Latn")
-        self.assertEqual(index_reference.match(compile_plan(Phrase("alpha bravo"), "en"), (one,), lambda _: gap),
+        self.assertEqual(index_reference.match(Phrase("alpha bravo"), "en", (one,), lambda _: gap),
                          {})
+
+    def test_T147_words_and_ngrams_do_not_borrow_each_others_positions(self):
+        for predicate, query_language, text, span_language in (
+            (Term("then"), "und", "the hen", "en"),
+            (Term("then"), "ko", "the hen", "ko"),
+            (Term("band"), "ko", "ban and", "ko"),
+            (Phrase("the hen"), "und", "then", "ko"),
+        ):
+            with self.subTest(predicate=predicate, language=query_language):
+                raw = text.encode()
+                span = lexical.Span("fixture", 0, 1, "", 0, len(raw), span_language, None)
+                self.assertIsNone(original_hits(predicate, query_language, span, raw))
+                self.assertEqual(index_reference.match(predicate, query_language, (span,), lambda _: raw), {})
+
+    def test_T60_Chinese_digits_and_kana_consume_word_positions(self):
+        text = "我们在2026年发布了3个版本"
+        raw = text.encode()
+        span = lexical.Span("fixture", 0, 1, "", 0, len(raw), "zh", "Hans")
+        start = raw.index(b"2026")
+        for query_language, script in (("und", None), ("zh", "Hans")):
+            with self.subTest(language=query_language):
+                expected = ((start, start + 4),)
+                self.assertEqual(original_hits(Term("2026"), query_language, span, raw, script), expected)
+                self.assertEqual(index_reference.match(Term("2026"), query_language, (span,), lambda _: raw,
+                                                       script=script), {span.ref: expected})
+        gap = "我们 2026 发布".encode()
+        span = replace(span, end=len(gap))
+        predicate = Phrase("我们 发布")
+        self.assertIsNone(original_hits(predicate, "zh-Hans", span, gap))
+        self.assertEqual(index_reference.match(predicate, "zh-Hans", (span,), lambda _: gap), {})
+
+        kana = "東京タワー 参观".encode()
+        span = replace(span, end=len(kana))
+        start = len("東京".encode())
+        end = len("東京タワー".encode())
+        self.assertEqual(original_hits(Term("タワー"), "zh-Hans", span, kana), ((start, end),))
+        self.assertEqual(index_reference.match(Term("タワー"), "zh-Hans", (span,), lambda _: kana),
+                         {span.ref: ((start, end),)})
+
+    def test_T145_oracle_does_not_use_the_production_query_compiler(self):
+        raw = b"ordinary context"
+        span = lexical.Span("fixture", 0, 1, "", 0, len(raw), "en", None)
+        predicate = Not(Or((Not(Phrase("ordinary context")), Term("absent"))))
+        with patch.object(lexical, "compile_plan", side_effect=AssertionError("production compiler")), \
+                patch.object(analyzer, "analyze", side_effect=AssertionError("production analyzer")):
+            self.assertEqual(index_reference.match(predicate, "en", (span,), lambda _: raw),
+                             {span.ref: ((0, len(raw)),)})
+
+    def test_S1_cli_dump_protection_failure_exits_before_loading_configuration(self):
+        with patch.object(cli, "disable_dumps", side_effect=RuntimeError), \
+                patch.object(cli.config, "load") as load, patch.object(sys, "stderr"):
+            exit_code = cli.main(["--config", "unused", "ping"])
+            load.assert_not_called()
+            self.assertEqual(exit_code, 2)
+
+    def test_S1_mcp_dump_protection_failure_exits_before_loading_configuration(self):
+        with patch.object(mcp, "disable_dumps", side_effect=RuntimeError), \
+                patch.object(mcp.config, "load") as load, patch.object(sys, "stderr"):
+            exit_code = mcp.main(["--config", "unused"])
+            load.assert_not_called()
+            self.assertEqual(exit_code, 2)
+
+    def test_S1_watchdog_exits_a_worker_with_a_stalled_store_read(self):
+        child = """
+import time
+from contextlib import nullcontext
+from unittest.mock import patch
+from upms import index, lexical, worker
+
+class Store:
+    def get(self, unit, digest):
+        print("read entered", flush=True)
+        time.sleep(15)
+        raise AssertionError("the watchdog did not exit")
+
+class Client:
+    def call(self, operation, **args):
+        if operation != "index_key":
+            raise AssertionError(operation)
+        life = 0.25 if "unit" in args else 3
+        return {"key": bytes(32).hex(), "deadline": time.monotonic() + life}
+
+class Connection:
+    timeout_installed = False
+
+    def transaction(self, *, force_rollback):
+        assert force_rollback
+        return nullcontext()
+
+    def execute(self, query, args):
+        assert "statement_timeout" in query and 0 < args[0] == args[1] <= 3000
+        self.timeout_installed = True
+
+conn = Connection()
+span = lexical.Span("revision", 0, 1, "revision:digest:run", 0, 1, "en", "Latn")
+def load_spans(connection, *_):
+    assert connection.timeout_installed, "span read has no statement timeout"
+    return [span]
+
+with patch.object(lexical, "spans", side_effect=load_spans):
+    worker.Worker("tenant", None, Store(), Client(), watchdog_grace=0.1)._stage(
+        conn, index.Segment("segment", "scope", 1, 1, 1, "1"))
+"""
+        with subprocess.Popen([sys.executable, "-B", "-c", child],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                entered = proc.stdout.readline()
+                self.assertEqual(entered, b"read entered\n", proc.stderr.read().decode() if not entered else None)
+                # The 0.35 s lease-plus-grace budget has scheduling headroom on this host.
+                self.assertEqual(proc.wait(timeout=1), 124)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_increment_9_readings_are_one_table_after_I82(self):
+        text = Path(index.__file__).with_name("README.md").read_text()
+        rows = text.splitlines()
+        start = next(i for i, line in enumerate(rows) if line.startswith("| I-82 |"))
+        self.assertEqual([row.split(" | ")[0] for row in rows[start:start + 17]],
+                         [f"| I-{number}" for number in range(82, 99)])
 
     def test_keyed_terms_bind_version_representation_and_scope(self):
         key = bytes(32)
@@ -156,9 +289,9 @@ class ServingCase(DaemonCase):
         return snapshot.evaluate(plan, index_key=kwargs.pop("index_key", self.jobs.index_key),
                                  read=kwargs.pop("read", self.jobs.read), clock=self.jobs.clock, **kwargs)
 
-    def same_as_reference(self, snap, plan):
-        expected = index_reference.match(plan, snap.spans, lambda s: self.jobs.read(snap.conn, s))
-        self.assertEqual(self.evaluate(plan, snap).matches, expected)
+    def same_as_reference(self, snap, predicate, language="en"):
+        result = self.jobs.verify_against_reference(snap, predicate, language)
+        self.assertEqual(result.outcome, "agreement")
 
 
 class Storage(ServingCase):
@@ -206,14 +339,30 @@ class Multilingual(ServingCase):
         ko = self.put("한국어", (("한국어", "ko", "Hang"),))
         und = self.put("Ωµα", (("Ωµα", "und", "Grek"),))
         self.build()
-        self.assertEqual(set(self.evaluate(compile_plan(Term("run"), "und")).matches), {(en, 0)})
-        self.assertEqual(set(self.evaluate(compile_plan(Term("北京大学"), "und")).matches), {(zh, 0)})
-        out = self.evaluate(compile_plan(Term("한국어"), "und"))
+        snap = self.snap({(en, 0), (zh, 0), (ko, 0), (und, 0)})
+        self.assertEqual(set(self.evaluate(compile_plan(Term("run"), "und"), snap).matches), {(en, 0)})
+        self.assertEqual(set(self.evaluate(compile_plan(Term("北京大学"), "und"), snap).matches), {(zh, 0)})
+        out = self.evaluate(compile_plan(Term("한국어"), "und"), snap)
         self.assertEqual(set(out.matches), {(ko, 0)})
         self.assertEqual(out.degraded, {(ko, 0): "degraded: n-gram only", (und, 0): "degraded: n-gram only"})
         self.assertEqual(out.und_share, 0.25)
         self.assertEqual(out.confidence_range, (0.6, 0.9))
         self.assertIn((ko, 0), out.cross_language)
+
+
+    def test_T60_unrepresentable_short_hangul_atom_withholds_absence(self):
+        text = "서울에서 만나요"
+        rev = self.put(text, ((text, "ko", "Hang"),))
+        seg = self.build()
+        snap = self.snap({(rev, 0)})
+        for query_language in ("und", "ko"):
+            for predicate in (Term("서울"), Not(Term("서울"))):
+                with self.subTest(language=query_language, predicate=predicate):
+                    out = self.evaluate(compile_plan(predicate, query_language), snap)
+                    self.assertEqual(out.matches, {})
+                    self.assertEqual(out.unevaluated_spans, {(rev, 0): "atom_not_representable"})
+                    self.assertEqual(out.segments[seg.identity].status, "unevaluated")
+                    self.assertFalse(out.absence)
 
 
 class Publication(ServingCase):
@@ -224,7 +373,8 @@ class Publication(ServingCase):
         self.assertEqual(pinned.position, self.sql("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                                                    (self.tenant,))[0][0])
         b = self.put("charlie")
-        plan = compile_plan(Or((Term("alpha"), Term("charlie"))), "en")
+        predicate = Or((Term("alpha"), Term("charlie")))
+        plan = compile_plan(predicate, "en")
         seen = []
 
         class Crash(Exception):
@@ -254,8 +404,8 @@ class Publication(ServingCase):
         self.build(MERGE)
         self.assertEqual(set(self.evaluate(plan, pinned).matches), {(a, 0)})
         self.assertEqual(self.evaluate(plan, pinned).delta.spans, 0)
-        self.same_as_reference(live, plan)
-        self.same_as_reference(self.snap(), plan)
+        self.same_as_reference(live, predicate)
+        self.same_as_reference(self.snap(), predicate)
 
     def test_T144_failed_publication_transaction_leaves_the_old_set(self):
         self.put("old")
@@ -287,6 +437,113 @@ class Publication(ServingCase):
         self.assertEqual(self.jobs.schedule(), [])
 
 
+class PublicationFences(ServingCase):
+    def test_T144_publication_refuses_a_changed_prior_set(self):
+        self.put("before")
+        self.build()
+        stale, winner = self.builder(), self.builder()
+        stage = stale._stage
+        staged, published = [], []
+
+        def interleave(conn, segment):
+            published.append(winner.build(self.scope, REBUILD))
+            stage(conn, segment)
+            staged.append(segment)
+
+        with patch.object(stale, "_lock_scope", return_value=True), \
+                patch.object(winner, "_lock_scope", return_value=True), \
+                patch.object(stale, "_stage", side_effect=interleave), self.assertRaises(UpmsError) as err:
+            stale.build(self.scope, REBUILD)
+        self.assertEqual(err.exception.fields.get("reason"), "e1_publication")
+        self.assertEqual([s.identity for s in self.snap().segments], [published[0].identity])
+        self.assertEqual(self.sql("SELECT outcome FROM canonical.processing WHERE revision_id = %s",
+                                  (staged[0].identity,)), [("uncertain",)])
+
+    def test_T144_publication_refuses_a_staged_job_after_barrier(self):
+        self.put("before")
+        first = self.build()
+
+        def raise_barrier(_):
+            self.inst.committer.internal(lambda txn: txn.advance_epoch(self.scope, barrier=True))
+
+        with self.assertRaises(UpmsError) as err:
+            self.build(REBUILD, before_publish=raise_barrier)
+        self.assertEqual(err.exception.fields.get("reason"), "e1_barrier")
+        self.assertEqual([s.identity for s in self.snap().segments], [first.identity])
+
+    def test_T144_manifest_pins_inputs_before_publication(self):
+        rev = self.put("manifest input")
+
+        def check(segment):
+            rows = self.sql("SELECT p.outcome, m.input_revisions, m.snapshot_position"
+                            " FROM canonical.processing p JOIN canonical.input_manifest m"
+                            " ON m.manifest_id = p.input_manifest_ref AND m.tenant_id = p.tenant_id"
+                            " WHERE p.revision_id = %s", (segment.identity,))
+            self.assertEqual(len(rows), 1)
+            outcome, revisions, position = rows[0]
+            self.assertEqual((outcome, position), ("uncertain", segment.last))
+            self.assertIn(rev, {r["revision_id"] for r in revisions})
+
+        self.build(REBUILD, before_publish=check)
+
+    def test_T144_evaluation_keeps_the_pinned_catalog_after_rebuild(self):
+        rev = self.put("existing sample")
+        first = self.build()
+        snap = self.snap({(rev, 0)})
+        newest = self.build(REBUILD)
+        self.assertNotEqual(first.identity, newest.identity)
+        result = self.evaluate(compile_plan(Term("existing"), "en"), snap)
+        self.assertEqual(set(result.segments), {first.identity})
+        self.assertEqual(set(result.matches), {(rev, 0)})
+
+    def test_T144_cadence_coverage_does_not_change_exactness(self):
+        self.put("already indexed")
+        self.build()
+        rev = self.put("unpublished sample")
+        ref = (rev, 0)
+        snap = self.snap({ref})
+        committed = snap.spans[0].committed_at
+        for predicate, expected in ((Term("unpublished"), {ref}), (Term("impossible"), set())):
+            plan = compile_plan(predicate, "en")
+            for seconds, missed in ((60, False), (61, True)):
+                with self.subTest(predicate=predicate, missed=missed):
+                    result = self.evaluate(plan, snap, now=lambda: committed + timedelta(seconds=seconds))
+                    self.assertEqual(result.delta.spans, 1)
+                    self.assertEqual(result.delta_age_seconds, seconds)
+                    self.assertEqual(result.cadence_target_missed, missed)
+                    self.assertEqual(set(result.matches), expected)
+                    self.assertEqual(result.absence, not expected)
+
+        self.build(APPEND)
+        overlap = self.evaluate(compile_plan(Term("unpublished"), "en"), self.snap({ref}),
+                                now=lambda: committed + timedelta(seconds=61))
+        self.assertEqual((overlap.delta.spans, overlap.delta_age_seconds), (1, 0.0))
+        self.assertFalse(overlap.cadence_target_missed)
+        self.assertEqual(set(overlap.matches), {ref})
+
+    def test_S1_evaluation_bounds_the_canonical_key_read(self):
+        rev = self.put("delta candidate")
+        self.build()
+        snap = self.snap({(rev, 0)})
+        snap.conn.execute("SET LOCAL statement_timeout = 0")
+
+        def short_lease(conn, scope, version):
+            lease = self.jobs.index_key(conn, scope, version)
+            return lexical.Lease(lease.key, self.jobs.clock() + 3)
+
+        def bounded_read(conn, span):
+            milliseconds, = conn.execute("SELECT setting::int FROM pg_settings"
+                                         " WHERE name = 'statement_timeout'").fetchone()
+            self.assertGreater(milliseconds, 0)
+            self.assertLessEqual(milliseconds, 3000)
+            return self.jobs.read(conn, span)
+
+        observed = self.evaluate(compile_plan(Term("candidate"), "en"), snap,
+                                 index_key=short_lease, read=bounded_read)
+        self.assertEqual(set(observed.matches), {(rev, 0)})
+        self.assertEqual(snap.conn.execute("SHOW statement_timeout").fetchone(), ("0",))
+
+
 class Exactness(ServingCase):
     def test_T145_merge_uses_all_surviving_inputs(self):
         a = self.put("alpha")
@@ -306,15 +563,35 @@ class Exactness(ServingCase):
         for text, expected in (("alpha", {(a, 0)}), ("bravo", {(b, 0)}), ("obsolete", set())):
             plan = compile_plan(Term(text), "en")
             self.assertEqual(set(self.evaluate(plan).matches), expected)
-            self.same_as_reference(self.snap(), plan)
+            self.same_as_reference(self.snap(), Term(text))
 
     def test_T146_wrong_version_is_scanned_under_current_analyzer(self):
         rev = self.put("older segments are searchable")
         seg = self.build()
         self.sql("UPDATE canonical.segment SET analyzer_version = 'legacy' WHERE segment_id = %s", (seg.identity,))
-        out = self.evaluate(compile_plan(Term("searchable"), "en"))
+        out = self.evaluate(compile_plan(Term("searchable"), "en"), self.snap({(rev, 0)}))
         self.assertEqual(set(out.matches), {(rev, 0)})
         self.assertEqual(out.segments[seg.identity].reason, "analyzer_version")
+
+    def test_T146_authenticated_incompatible_segment_cannot_prune(self):
+        rev = self.put("older spans searchable")
+        seg = self.build()
+        snap = self.snap({(rev, 0)})
+        old = replace(seg, version="legacy")
+        key = self.jobs.index_key(snap.conn, self.scope, old.key_version).use(self.jobs.clock)
+        builder = index.Builder(old)
+        span, = snap.spans
+        builder.add(span, lexical.analyze_span(span, self.jobs.read(snap.conn, span)), key)
+        postings, summary, stats = builder.seal(self.tenant, key)
+        self.assertIn(analyzer.keyed_term(key, "searchable", version=old.version).hex(),
+                      index.decode(self.tenant, old, index.SUMMARY, key, summary))
+        self.sql("UPDATE serving.e1_body SET postings = %s, summary = %s, statistics = %s WHERE segment_id = %s",
+                 (postings, summary, stats, old.identity))
+        self.sql("UPDATE canonical.segment SET analyzer_version = %s, summary_ref = %s, stats_ref = %s"
+                 " WHERE segment_id = %s", (old.version, index.digest(summary), index.digest(stats), old.identity))
+        out = self.evaluate(compile_plan(Term("searchable"), "en"), self.snap({(rev, 0)}))
+        self.assertEqual(set(out.matches), {(rev, 0)})
+        self.assertEqual(out.segments[old.identity].reason, "analyzer_version")
 
     def test_T147_negation_pruning_and_span_boundaries(self):
         rev = self.put("alpha bravo", (("alpha ", "en", "Latn"), ("bravo", "en", "Latn")))
@@ -333,13 +610,13 @@ class Exactness(ServingCase):
                 self.assertEqual(set(out.matches), expected)
                 self.assertEqual(out.segments[seg.identity].status, status)
                 self.assertEqual(out.absence, not expected)
-                self.same_as_reference(snap, plan)
+                self.same_as_reference(snap, expr)
         separated = self.put("alpha middle bravo")
         self.build(REBUILD)
         snap = self.snap({(separated, 0)})
         plan = compile_plan(Phrase("alpha bravo"), "en")
         self.assertTrue(self.evaluate(plan, snap).absence)
-        self.same_as_reference(snap, plan)
+        self.same_as_reference(snap, Phrase("alpha bravo"))
 
     def test_T147_keyed_collisions_are_checked_on_canonical_text(self):
         rev = self.put("alpha")
@@ -401,6 +678,46 @@ class PruningIncident(ServingCase):
         self.assertTrue(all(part.status == "evaluated" and part.reason == "pruning_disabled"
                             for part in next_run.segments.values()))
         self.assertFalse(next_run.absence)
+
+
+class ReferenceIncident(ServingCase):
+    def test_SUMM1_reference_detects_a_false_prune_with_empty_delta(self):
+        rev = self.put("raremark")
+        segment = self.build()
+        prepared = self.snap()
+        key = self.jobs.index_key(prepared.conn, self.scope, segment.key_version).use(self.jobs.clock)
+        empty = index.encode(self.tenant, segment, index.SUMMARY, key, [])
+        self.sql("UPDATE serving.e1_body SET summary = %s WHERE segment_id = %s", (empty, segment.identity))
+        self.sql("UPDATE canonical.segment SET summary_ref = %s WHERE segment_id = %s",
+                 (index.digest(empty), segment.identity))
+        snap = self.snap()
+        predicate = Term("raremark")
+        plan = compile_plan(predicate, "en")
+        before = self.evaluate(plan, snap)
+        self.assertEqual(before.delta.spans, 0)
+        self.assertEqual(before.segments[segment.identity].status, "pruned")
+        self.assertEqual(before.matches, {})
+
+        check = self.jobs.verify_against_reference(snap, predicate, "en")
+        self.assertEqual(check.outcome, "pruning_omission")
+        self.assertFalse(check.execution.absence)
+        self.assertEqual(set(check.expected), {(rev, 0)})
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.e1_pruning_incident"), [(1,)])
+        safe = self.evaluate(plan, snap)
+        self.assertEqual(safe.matches, check.expected)
+        self.assertEqual(safe.segments[segment.identity].reason, "pruning_disabled")
+
+
+class ReferenceDisagreement(ServingCase):
+    def test_SUMM1_reference_reports_nonpruning_disagreement_separately(self):
+        rev = self.put("citation sample")
+        segment = self.build()
+        snap = self.snap({(rev, 0)})
+        with patch.object(index_reference, "match", return_value={(rev, 0): ((0, 1),)}):
+            check = self.jobs.verify_against_reference(snap, Term("sample"), "en")
+        self.assertEqual(check.outcome, "mismatch")
+        self.assertEqual(check.execution.segments[segment.identity].status, "evaluated")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.e1_pruning_incident"), [(0,)])
 
 
 class Restore(RestoreCase):
@@ -547,12 +864,13 @@ class Concurrent(ServingCase):
         limit = 20 + size        # each wait covers inserting the documents and evaluating every plan
         rng = random.Random(928_719)
         vocab = ("alpha", "beta", "charlie", "delta", "absent")
-        docs, plans = [], []
+        docs, predicates = [], []
         for _ in range(size):
             docs.append(" ".join(rng.choices(vocab[:-1], k=rng.randint(2, 8))))
             a, b, c = rng.sample(vocab, 3)
-            plans.append(compile_plan(rng.choice((Term(a), Phrase(f"{a} {b}"), Not(Term(a)),
-                                                  And((Or((Term(a), Not(Term(b)))), Term(c))))), "en"))
+            choices = (Term(a), Phrase(f"{a} {b}"), Not(Term(a)),
+                       And((Or((Term(a), Not(Term(b)))), Term(c))))
+            predicates.append(rng.choice(choices))
         self.put(docs[0])
         first = self.build()
         self.put(docs[1])
@@ -596,15 +914,15 @@ class Concurrent(ServingCase):
                 self.assertTrue(inserted.wait(limit))
                 during = self.snap()
                 self.assertEqual({s.identity for s in during.segments}, {first.identity, second.identity})
-                for plan in plans:
-                    self.same_as_reference(during, plan)
+                for predicate in predicates:
+                    self.same_as_reference(during, predicate)
                 merge_release.set()
                 self.assertTrue(more.wait(limit))
                 merged = self.snap()
                 self.assertEqual(len(merged.segments), 1)
-                self.assertGreater(self.evaluate(plans[0], merged).delta.spans, 0)
-                for plan in plans:
-                    self.same_as_reference(merged, plan)
+                self.assertGreater(self.evaluate(compile_plan(predicates[0], "en"), merged).delta.spans, 0)
+                for predicate in predicates:
+                    self.same_as_reference(merged, predicate)
             finally:
                 merge_release.set()
                 rebuild_release.set()
@@ -613,9 +931,9 @@ class Concurrent(ServingCase):
         rebuilt = self.snap()
         self.assertEqual(len(rebuilt.segments), 1)
         self.assertNotEqual(rebuilt.segments, merged.segments)
-        for plan in plans:
-            self.same_as_reference(rebuilt, plan)
-            self.same_as_reference(during, plan)       # pinned rows survived catalog replacement
+        for predicate in predicates:
+            self.same_as_reference(rebuilt, predicate)
+            self.same_as_reference(during, predicate)       # pinned rows survived catalog replacement
         for postings, in self.sql("SELECT postings FROM serving.e1_body"):
             for term in vocab:
                 self.assertNotIn(term.encode(), postings)

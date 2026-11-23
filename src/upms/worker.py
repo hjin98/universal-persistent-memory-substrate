@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import sys
 import time
 from itertools import groupby
+from threading import Condition, Thread
 
 import psycopg
 
@@ -21,10 +23,56 @@ from .objectstore import ObjectStore
 from .process import disable_dumps
 
 
+class _LeaseWatchdog:
+    """One independent deadline watcher per stage, including blocked store and SQL calls."""
+
+    def __init__(self, clock, grace):
+        self.clock, self.grace = clock, grace
+        self._condition = Condition()
+        self._deadline = None
+        self._closed = False
+        self._thread = Thread(target=self._watch, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        with self._condition:
+            self._closed = True
+            self._condition.notify()
+        self._thread.join()
+
+    def hold(self, *leases):
+        with self._condition:
+            self._deadline = min((lease.deadline for lease in leases), default=None)
+            self._condition.notify()
+
+    def _watch(self):
+        with self._condition:
+            while not self._closed:
+                if self._deadline is None:
+                    self._condition.wait()
+                    continue
+                remaining = self._deadline + self.grace - self.clock()
+                if remaining <= 0:
+                    os._exit(124)
+                    return
+                self._condition.wait(remaining)
+
+
 class Worker:
-    def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic):
+    def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic, watchdog_grace=0.5):
         self.tenant, self.conninfo, self.store = tenant, conninfo, store
         self.client, self.clock = client, clock
+        if not 0 <= watchdog_grace <= 5:
+            raise ValueError("invalid watchdog grace")
+        self.watchdog_grace = watchdog_grace
+
+    def _lock_scope(self, conn, scope) -> bool:
+        lock = int.from_bytes(hashlib.sha256(f"upms/e1/worker/{self.tenant}/{scope}".encode()).digest()[:8],
+                              "big", signed=True)
+        return conn.execute("SELECT pg_try_advisory_lock(%s)", (lock,)).fetchone()[0]
 
     def _lease(self, unit=None):
         result = self.client.call("index_key", **({"unit": unit} if unit is not None else {}))
@@ -32,10 +80,8 @@ class Worker:
 
     def build(self, scope, mode, *, before_publish=None):
         """Take the scope's worker lock, stage one immutable body, then submit publication."""
-        lock = int.from_bytes(hashlib.sha256(f"upms/e1/worker/{self.tenant}/{scope}".encode()).digest()[:8],
-                              "big", signed=True)
         with psycopg.connect(self.conninfo, autocommit=True) as c:
-            if not c.execute("SELECT pg_try_advisory_lock(%s)", (lock,)).fetchone()[0]:
+            if not self._lock_scope(c, scope):
                 return None
             seg = None
             try:
@@ -58,27 +104,38 @@ class Worker:
 
     def _stage(self, conn, segment):
         builder = index.Builder(segment)
-        rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
-        index_lease = self._lease()
-        for unit, group in groupby(rows, key=lambda span: span.revision):
-            spans = list(group)
-            unit_lease = self._lease(unit)
-            text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
-            for span in spans:
-                tokens = lexical.analyze_span(span, text)
-                unit_lease.use(self.clock)
-                if self.clock() >= index_lease.deadline:
-                    index_lease = self._lease()
-                builder.add(span, tokens, index_lease.use(self.clock))
-                index_lease.use(self.clock)
-                unit_lease.use(self.clock)
-                del tokens
-            del text, unit_lease
-        if self.clock() >= index_lease.deadline:
+        with _LeaseWatchdog(self.clock, self.watchdog_grace) as watchdog:
             index_lease = self._lease()
-        parts = builder.seal(self.tenant, index_lease.use(self.clock))
-        index_lease.use(self.clock)
-        del index_lease
+            watchdog.hold(index_lease)
+            with lexical.statement_deadline(conn, index_lease.deadline, self.clock):
+                rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
+            for unit, group in groupby(rows, key=lambda span: span.revision):
+                spans = list(group)
+                unit_lease = self._lease(unit)
+                watchdog.hold(index_lease, unit_lease)
+                text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
+                for span in spans:
+                    tokens = lexical.analyze_span(span, text)
+                    unit_lease.use(self.clock)
+                    if self.clock() >= index_lease.deadline:
+                        del index_lease
+                        watchdog.hold(unit_lease)
+                        index_lease = self._lease()
+                        watchdog.hold(index_lease, unit_lease)
+                    builder.add(span, tokens, index_lease.use(self.clock))
+                    index_lease.use(self.clock)
+                    unit_lease.use(self.clock)
+                    del tokens
+                del text, unit_lease
+                watchdog.hold(index_lease)
+            if self.clock() >= index_lease.deadline:
+                del index_lease
+                watchdog.hold()
+                index_lease = self._lease()
+                watchdog.hold(index_lease)
+            parts = builder.seal(self.tenant, index_lease.use(self.clock))
+            index_lease.use(self.clock)
+            del index_lease
         conn.execute("INSERT INTO serving.e1_body (segment_id, tenant_id, scope_id, postings, summary, statistics)"
                      " VALUES (%s,%s,%s,%s,%s,%s)", (segment.identity, self.tenant, segment.scope, *parts))
 

@@ -58,6 +58,7 @@ from .client import Client
 from .errors import UpmsError
 from .ids import new_id
 from .protocol import ProtocolError
+from .process import disable_dumps
 
 SERVER_VERSION = "0.8b"
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -301,6 +302,11 @@ class Server:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        disable_dumps()
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        print("upms-mcp: crash_dump_protection_unavailable", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(prog="upms-mcp")
     ap.add_argument("--config", default=os.environ.get("UPMS_CONFIG"))
     a = ap.parse_args(argv)

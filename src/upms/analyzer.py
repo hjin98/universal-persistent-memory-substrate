@@ -17,11 +17,12 @@ ORIGINAL = "original"
 _GRAPHEME = regex.compile(r"\X")
 _WORD_BOUNDARY = regex.compile(r"\b", regex.WORD)
 _WORD_CONTENT = regex.compile(r"[\p{Alphabetic}\p{Number}\p{Connector_Punctuation}]")
-_HAN_LATIN = regex.compile(r"(?P<han>\p{sc=Han}+)|(?P<latin>[\p{sc=Latin}\p{sc=Common}\p{sc=Inherited}]+)")
+_CHINESE_RUN = regex.compile(r"(?P<dictionary>[\p{sc=Han}\p{Nd}]+)|"
+                             r"(?P<latin>\p{sc=Latin}[\p{sc=Latin}\p{sc=Common}\p{sc=Inherited}]*)")
+_HAN = regex.compile(r"\p{sc=Han}+")
 _SHARED = regex.compile("|".join(
     rf"\p{{sc={script}}}[\p{{sc={script}}}\p{{sc=Common}}\p{{sc=Inherited}}]*"
     for script in ("Latin", "Cyrillic", "Greek")))
-_LATIN = regex.compile(r"\p{sc=Latin}")
 _LOCAL = threading.local()
 _DICTIONARY_SHA256 = "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8"
 
@@ -117,25 +118,31 @@ def analyze(text: str, language: str, script: str | None = None) -> tuple[Token,
     if mode == "en":
         english(normalized, 0, 0, ("word",))
     elif mode == "zh":
-        position = 0
-        cursor = 0
-        for match in _HAN_LATIN.finditer(normalized):
-            if match.start() > cursor:
+        def other(start, end, position):
+            for word, a, b in _word_ranges(normalized[start:end]):
+                emit(word, "word", position, 1, start + a, start + b)
                 position += 1
+            return position
+
+        position = cursor = 0
+        for match in _CHINESE_RUN.finditer(normalized):
+            position = other(cursor, match.start(), position)
             cursor = match.end()
             run, offset = match.group(), match.start()
-            if match.lastgroup == "han":
-                a = 0
-                for word in _dictionary().cut(run, HMM=False):
-                    b = a + len(word)
-                    emit(word, "word", position + a, b - a, offset + a, offset + b)
-                    a = b
-                for a in range(len(run) - 1):
-                    advance = 2 if a == len(run) - 2 else 1
-                    emit(run[a:a + 2], "bigram", position + a, advance, offset + a, offset + a + 2)
-                position += len(run)
-            elif _LATIN.search(run):
+            if match.lastgroup == "latin":
                 position = english(run, offset, position, ("word", "bigram"))
+                continue
+            a = 0
+            for word in _dictionary().cut(run, HMM=False):
+                b = a + len(word)
+                emit(word, "word", position + a, b - a, offset + a, offset + b)
+                a = b
+            for han in _HAN.finditer(run):
+                for a in range(han.start(), han.end() - 1):
+                    advance = 2 if a == han.end() - 2 else 1
+                    emit(run[a:a + 2], "bigram", position + a, advance, offset + a, offset + a + 2)
+            position += len(run)
+        other(cursor, len(normalized), position)
     else:
         for a in range(len(normalized) - 2):
             emit(normalized[a:a + 3], "trigram", a, 1, a, a + 3)

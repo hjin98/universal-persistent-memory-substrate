@@ -467,9 +467,9 @@ def tree_digest(src: str) -> str:
     return h.hexdigest()
 
 
-def run_suite(src: str) -> tuple[bool, int, list[str], str]:
+def run_suite(src: str, modules: tuple[str, ...] = ()) -> tuple[bool, int, list[str], str]:
     env = {**os.environ, "PYTHONPATH": f"{src}{os.pathsep}{ROOT}"}
-    p = subprocess.run([sys.executable, "-m", "tests"], cwd=ROOT, env=env, capture_output=True,
+    p = subprocess.run([sys.executable, "-m", "tests", *modules], cwd=ROOT, env=env, capture_output=True,
                        text=True, timeout=900)
     out = p.stdout + p.stderr
     ran = _RAN.search(out)
@@ -1038,7 +1038,7 @@ MUTANTS += [
      [('dict.fromkeys((word, _stemmer().stemWord(word)))', '(word,)')],
      ["test_ML1_normalization_and_English_original_offsets"]),
     ("c9_no_Han_bigrams", "T60: Chinese second representation at Han positions", "upms/analyzer.py",
-     [('for a in range(len(run) - 1):', 'for a in range(0):')],
+     [('for a in range(han.start(), han.end() - 1):', 'for a in range(0):')],
      ["test_T60_Chinese_words_Han_bigrams_and_shared_Latin"]),
     ("c9_no_fallback", "T60: out-of-pilot spans have character trigrams", "upms/analyzer.py",
      [('for a in range(len(normalized) - 2):', 'for a in range(0):')],
@@ -1047,7 +1047,7 @@ MUTANTS += [
      [('("en", "zh-Hans", "und")', '("en",)')],
      ["test_T60_fallback_and_und_query_union", "test_T60_und_union_and_degraded_coverage"]),
     ("c9_drop_script_from_phrase", "T147: all lexical parts of a phrase must participate", "upms/lexical.py",
-     [('                if not required <= covered:', '                if False:')],
+     [('        if required <= covered:', '        if True:')],
      ["test_T145_independent_reference_fixed_offsets_and_boundaries"]),
     ("c9_bad_original_offsets", "ML-1: offset coordinates are original UTF-8 bytes", "upms/analyzer.py",
      [('source[a][0], source[b - 1][1]', 'a, b')],
@@ -1075,7 +1075,7 @@ MUTANTS += [
       ('                self.client.call("index_publish")\n',
        '                self.client.call("index_publish")\n                self._stage(c, seg)\n')],
      ["test_T144_snapshot_and_interrupted_publication"]),
-    ("c9_no_manifest", "S-1: key release is bound to a durable processing attempt", "upms/index_jobs.py",
+    ("c9_no_manifest", "S-1: the uncertain processing row exists", "upms/index_jobs.py",
      [('            self._record(txn, job, identity, "uncertain")\n', '')],
      ["test_T144_snapshot_and_interrupted_publication"]),
     ("c9_worker_can_write_canonical", "S-1: canonical writes are reserved to upmsd", "upms/db/migrations/0008_lexical.sql",
@@ -1096,14 +1096,14 @@ MUTANTS += [
     ("c9_worker_key_for_any_unit", "S-7: worker keys belong to its attempt", "upms/index_jobs.py",
      [('                if unit not in job.units:', '                if False:')],
      ["test_S1_worker_role_and_attempt_scoped_keys"]),
-    ("c9_late_compaction", "T144: the low-watermark delta triggers publication", "upms/index_jobs.py",
+    ("c9_late_compaction", "T144: the low-watermark delta triggers compaction scheduling", "upms/index_jobs.py",
      [('if count >= span_trigger or (age is not None and age >= age_trigger):', 'if False:')],
      ["test_T144_cadence_schedules_a_refresh_for_an_aged_low_watermark"]),
     ("c9_skip_delta", "T144: every span above the lowest watermark is evaluated", "upms/index.py",
-     [('        out.delta = scan(delta)', '        out.delta = scan([])')],
+     [('        out.delta = with_coverage(scan(delta), delta)', '        out.delta = with_coverage(scan([]), delta)')],
      ["test_T144_snapshot_and_interrupted_publication",
       "test_T145_seeded_exact_agreement_during_insert_merge_and_rebuild"]),
-    ("c9_loses_snapshot", "T144: the query retains its old published set and delta", "upms/index.py",
+    ("c9_loses_snapshot", "T144: the snapshot reports the pinned commit position", "upms/index.py",
      [('        self.position = position[0]', '        self.position = position[0] - 1')],
      ["test_T144_snapshot_and_interrupted_publication"]),
     ("c9_negation_prunes", "T147: a negated atom is unknown to the summary", "upms/index.py",
@@ -1112,15 +1112,15 @@ MUTANTS += [
     ("c9_phrase_as_terms", "T147: a phrase requires positional adjacency", "upms/index.py",
      [('for token, step, start, end in stream.get(pos, ())', 'for token, step, start, end in sum(stream.values(), [])')],
      ["test_T147_negation_pruning_and_span_boundaries"]),
-    ("c9_reuse_other_version", "T146: old analyzer versions cannot prune", "upms/index.py",
+    ("c9_reuse_other_version", "T146: changed-version metadata takes the explicit analyzer fallback", "upms/index.py",
      [('if segment.version != plan.version:', 'if False:')],
      ["test_T146_wrong_version_is_scanned_under_current_analyzer"]),
     ("c9_corrupt_summary_empty", "SUMM-1: damaged metadata forces exhaustive work or unevaluated", "upms/index.py",
-     [('            except (TypeError, ValueError, UnicodeError):\n                return scan(rows, "segment_integrity")',
+     [('            except (TypeError, ValueError, UnicodeError):\n                return rows, "segment_integrity"',
        '            except (TypeError, ValueError, UnicodeError):\n                return Part("pruned", len(rows))')],
      ["test_SUMM1_missing_corrupt_unknown_summary_and_statistics"]),
-    ("c9_prune_incident_not_recorded", "D4 §9.3: a detected false-negative prune stops that summary type", "upms/index.py",
-     [('                    if on_false_prune is not None:', '                    if False:')],
+    ("c9_prune_incident_not_recorded", "D4 §9.3: the operational prune conflict persists an incident",
+     "upms/index_jobs.py", [('        self.stop_pruning()\n', '')],
      ["test_SUMM1_false_negative_in_overlap_stops_dictionary_pruning"]),
     ("c9_degraded_omitted", "T60: the fallback population is labeled degraded", "upms/index.py",
      [('if analyzer.rule(s.language, s.script) == "fallback"', 'if False')],
@@ -1144,6 +1144,115 @@ MUTANTS += [
 ]
 
 
+# Increment 9 review repairs.
+MUTANTS += [('c9_paths_borrow_other_streams',
+  'T147: positional checks retain the query stream',
+  'upms/index.py',
+  [('        stream = entries.get(path.stream, {})',
+    '        stream = {pos: terms for lane in entries.values() for pos, terms in lane.items()}')],
+  ['test_T147_words_and_ngrams_do_not_borrow_each_others_positions']),
+ ('c9_oracle_borrows_other_streams',
+  'T147: reference paths retain the query stream',
+  'upms/index_reference.py',
+  [('if first[1] != stream or first[0] not in path[0]:', 'if first[0] not in path[0]:')],
+  ['test_T147_words_and_ngrams_do_not_borrow_each_others_positions']),
+ ('c9_Chinese_drops_digits_and_kana',
+  'T60: non-Han and non-Latin text consumes Chinese word positions',
+  'upms/analyzer.py',
+  [('[\\p{sc=Han}\\p{Nd}]+', '\\p{sc=Han}+'),
+   ('for word, a, b in _word_ranges(normalized[start:end]):', 'for word, a, b in ():')],
+  ['test_T60_Chinese_digits_and_kana_consume_word_positions']),
+ ('c9_reference_prune_not_contained',
+  'X4: a reference-proven false prune reaches the incident owner',
+  'upms/index_jobs.py',
+  [('if self._record_prune_conflict(execution, snapshot, disagreed):',
+    'if disagreed and execution.pruned_segments:')],
+  ['test_SUMM1_reference_detects_a_false_prune_with_empty_delta']),
+ ('c9_watchdog_disabled',
+  'S-1: stalled key-bearing work exits when the watchdog deadline expires',
+  'upms/worker.py',
+  [('                remaining = self._deadline + self.grace - self.clock()',
+    '                remaining = 60')],
+  ['test_S1_watchdog_exits_a_worker_with_a_stalled_store_read']),
+ ('c9_worker_lease_read_unbounded',
+  'D4 §15: the worker installs a lease-bounded SQL timeout',
+  'upms/worker.py',
+  [('            with lexical.statement_deadline(conn, index_lease.deadline, self.clock):', '            if True:')],
+  ['test_S1_watchdog_exits_a_worker_with_a_stalled_store_read']),
+ ('c9_evaluation_key_read_unbounded',
+  "D4 §15: canonical key reads use the active lease's SQL timeout",
+  'upms/index.py',
+  [('                with lexical.statement_deadline(self.conn, lease.deadline, clock):',
+    '                if True:')],
+  ['test_S1_evaluation_bounds_the_canonical_key_read']),
+ ('c9_reference_reuses_query_compiler',
+  'T145: the oracle independently analyzes the query',
+  'upms/index_reference.py',
+  [('def _paths(text, tag):\n',
+    'def _paths(text, tag):\n'
+    '    return [(path.stream, path.positions) for path in lexical.compile_plan(lexical.Term(text), '
+    'tag).root.paths]\n')],
+  ['test_T145_oracle_does_not_use_the_production_query_compiler']),
+ ('c9_unrepresentable_atom_claims_absence',
+  'T60: a short unrepresentable atom leaves coverage incomplete',
+  'upms/index.py',
+  [('if analyzer.rule(s.language, s.script) not in applicable}', 'if False}')],
+  ['test_T60_unrepresentable_short_hangul_atom_withholds_absence']),
+ ('c9_cli_skips_dump_protection',
+  'S-1: upms guards startup before loading configuration',
+  'upms/cli.py',
+  [('        disable_dumps()\n', '        pass\n')],
+  ['test_S1_cli_dump_protection_failure_exits_before_loading_configuration']),
+ ('c9_mcp_skips_dump_protection',
+  'S-1: upms-mcp guards startup before loading configuration',
+  'upms/mcp.py',
+  [('        disable_dumps()\n', '        pass\n')],
+  ['test_S1_mcp_dump_protection_failure_exits_before_loading_configuration']),
+ ('c9_publish_ignores_prior_set',
+  "T144: a stale worker cannot publish over the winner's set",
+  'upms/index_jobs.py',
+  [('            if tuple(s.identity for s in prior) != job.prior:', '            if False:')],
+  ['test_T144_publication_refuses_a_changed_prior_set']),
+ ('c9_publish_ignores_barrier',
+  'T144: publication rechecks the bound barrier after staging',
+  'upms/index_jobs.py',
+  [('            self._check_barrier(c, job)\n'
+    '            prior = index.published(c, self.tenant, seg.scope)',
+    '            prior = index.published(c, self.tenant, seg.scope)')],
+  ['test_T144_publication_refuses_a_staged_job_after_barrier']),
+ ('c9_manifest_missing',
+  "S-1: the durable input manifest records the attempt's inputs",
+  'upms/index_jobs.py',
+  [('            txn.insert("input_manifest", {', '            (lambda *args: None)("input_manifest", {')],
+  ['test_T144_manifest_pins_inputs_before_publication']),
+ ('c9_snapshot_refreshes_catalog',
+  'T144: refreshing the catalog would mix snapshots',
+  'upms/index.py',
+  [('        for segment in self.segments:\n            rows = [',
+    '        with psycopg.connect(self.conn.info.dsn) as fresh:\n'
+    '            segments = published(fresh, self.tenant, self.scope)\n'
+    '        for segment in segments:\n'
+    '            rows = [')],
+  ['test_T144_evaluation_keeps_the_pinned_catalog_after_rebuild']),
+ ('c9_authenticated_old_version_prunes',
+  'T146: valid incompatible ciphertext cannot prune a current query',
+  'upms/index.py',
+  [('            if segment.version != plan.version:',
+    '            if segment.version != plan.version and segment.summary_ref is None:')],
+  ['test_T146_authenticated_incompatible_segment_cannot_prune']),
+ ('c9_cadence_miss_unreported',
+  'T144: size and age misses are observable in coverage',
+  'upms/index.py',
+  [('out.cadence_target_missed = (len(delta) > DELTA_SPAN_TARGET or out.delta_age_seconds > '
+    'DELTA_AGE_TARGET)',
+    'out.cadence_target_missed = False')],
+  ['test_T144_cadence_coverage_does_not_change_exactness']),
+ ('c9_readings_split_from_table',
+  'Increment 9 readings are contiguous with I-82',
+  'upms/README.md',
+  [('\n| I-83 |', '\n\n| I-83 |')],
+  ['test_increment_9_readings_are_one_table_after_I82'])]
+
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")
     control_ok, control_count, control_failing, control_tail = run_suite(src)
@@ -1153,6 +1262,9 @@ def main(out: str) -> int:
     pg = subprocess.run([os.path.join(os.environ.get("UPMS_PG_BIN", ""), "postgres"), "-V"],
                         capture_output=True, text=True).stdout.strip()
     rows, bad = [], 0
+    # Each mutant runs only these test modules if given (the control run is always the whole suite).
+    # "Killed" still means its intended test failed; a mutant caught only elsewhere shows as not killed.
+    modules = tuple(os.environ.get("UPMS_MUTANT_MODULES", "").split())
     only = os.environ.get("UPMS_MUTANT_PREFIX")    # run a subset, e.g. one increment's mutants
     for label, finding, rel, edits, intended in MUTANTS:
         if only and not label.startswith(tuple(only.split(","))):
@@ -1170,7 +1282,7 @@ def main(out: str) -> int:
             for a, b in edits:
                 text = text.replace(a, b)
             open(path, "w").write(text)
-            passed, _count, failing, tail = run_suite(os.path.join(work, "src"))
+            passed, _count, failing, tail = run_suite(os.path.join(work, "src"), modules)
             names = {f.split(" ")[0] for f in failing}
             if passed:
                 outcome = "survived"
@@ -1189,7 +1301,8 @@ def main(out: str) -> int:
         f.write(f"- Source code (`src/**/*.py`, `*.sql`) SHA-256: `{tree_digest(src)}`\n")
         f.write(f"- Environment: Python {platform.python_version()}, {pg}, test transport "
                 f"{'TCP 127.0.0.1' if os.environ.get('UPMS_PG_TCP') == '1' else 'Unix socket'}\n")
-        f.write(f"- Control run: passed, {control_count} tests\n\n")
+        f.write(f"- Control run: passed, {control_count} tests\n")
+        f.write(f"- Tests run per mutant: {', '.join(f'`{m}`' for m in modules) if modules else 'the whole suite'}\n\n")
         f.write("| Mutant | Finding | File | Edits digest | Intended test | Failing tests | Outcome |\n"
                 "| --- | --- | --- | --- | --- | --- | --- |\n")
         for label, finding, rel, dig, intended, failing, tail, outcome in rows:

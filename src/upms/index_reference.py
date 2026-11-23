@@ -30,6 +30,15 @@ def _words(text):
             yield a, b
 
 
+def _mode(language, script):
+    primary, *suffix = language.lower().split("-")
+    if primary == "en":
+        return "en"
+    if primary == "zh" and (suffix[:1] == ["hans"] or (not suffix and script == "Hans")):
+        return "zh"
+    return "fallback"
+
+
 def _canonical_tokens(span, payload):
     """Yield (term, lane, position, next_position, original_start, original_end)."""
     text = payload[span.start:span.end].decode()
@@ -56,43 +65,55 @@ def _canonical_tokens(span, payload):
                 for value in values:
                     yield token(start + a, start + b, lane, i, i + 1, value)
 
-    primary, *subtags = span.language.lower().split("-")
-    if primary == "en":
+    mode = _mode(span.language, span.script)
+    if mode == "en":
         yield from words(0, len(text), 0, ["word"], Stemmer.Stemmer("english"))
         return
-    zh = primary == "zh" and (subtags[:1] == ["hans"] or (not subtags and span.script == "Hans"))
-    if zh:
-        pattern = r"\p{Han}+|[\p{Latin}\p{Common}\p{Inherited}]+"
-    else:
-        for i in range(len(text) - 2):
-            yield token(i, i + 3, "trigram", i, i + 1)
-        pattern = "|".join(r"\p{%s}[\p{%s}\p{Common}\p{Inherited}]*" % (s, s)
-                           for s in ("Latin", "Cyrillic", "Greek"))
+    if mode == "zh":
+        latin = r"\p{Latin}[\p{Latin}\p{Common}\p{Inherited}]*"
+        pattern = r"(?P<dictionary>[\p{Han}\p{Nd}]+)|(?P<latin>" + latin + ")"
+        pos, seen = 0, 0
+        stem = Stemmer.Stemmer("english")
+        for run in regex.finditer(pattern, text):
+            a, b = run.span()
+            yield from words(seen, a, pos, ["word"], None)
+            pos += len(list(_words(text[seen:a])))
+            if run.lastgroup == "latin":
+                yield from words(a, b, pos, ["word", "bigram"], stem)
+                pos += len(list(_words(text[a:b])))
+            else:
+                offset = 0
+                for word in _chinese_dictionary().cut(text[a:b], HMM=False):
+                    end = offset + len(word)
+                    yield token(a + offset, a + end, "word", pos + offset, pos + end)
+                    offset = end
+                for match in regex.finditer(r"\p{Han}+", text[a:b]):
+                    start, end = match.span()
+                    for i in range(start, end - 1):
+                        yield token(a + i, a + i + 2, "bigram", pos + i, pos + (end if i == end - 2 else i + 1))
+                pos += b - a
+            seen = b
+        yield from words(seen, len(text), pos, ["word"], None)
+        return
+
+    for i in range(len(text) - 2):
+        yield token(i, i + 3, "trigram", i, i + 1)
+    pattern = "|".join(r"\p{%s}[\p{%s}\p{Common}\p{Inherited}]*" % (s, s)
+                       for s in ("Latin", "Cyrillic", "Greek"))
     pos, seen = 0, 0
-    stemmer = Stemmer.Stemmer("english") if zh else None
     for run in regex.finditer(pattern, text):
         a, b = run.span()
         pos += int(a > seen)
         seen = b
-        if zh and regex.fullmatch(r"\p{Han}+", run.group()):
-            i = a
-            for term in _chinese_dictionary().cut(run.group(), HMM=False):
-                j = i + len(term)
-                yield token(i, j, "word", pos + i - a, pos + j - a)
-                i = j
-            for i in range(a, b - 1):
-                yield token(i, i + 2, "bigram", pos + i - a, pos + (i + 1 if i < b - 2 else b) - a)
-            pos += b - a
-        elif not zh or regex.search(r"\p{Latin}", run.group()):
-            yield from words(a, b, pos, ["word", "bigram"] if zh else ["word"], stemmer)
-            pos += sum(1 for _ in _words(run.group()))
+        yield from words(a, b, pos, ["word"], None)
+        pos += len(list(_words(text[a:b])))
 
 
 def _atom(paths, tokens):
     intervals = set()
-    for path in paths:
+    for stream, path in paths:
         for first in tokens:
-            if first[0] not in path[0]:
+            if first[1] != stream or first[0] not in path[0]:
                 continue
             ends = [first]
             for allowed in path[1:]:
@@ -102,22 +123,63 @@ def _atom(paths, tokens):
     return intervals
 
 
-def _interpret(predicate, tokens):
-    if isinstance(predicate, lexical.Atom):
-        hits = _atom(predicate.paths, tokens)
-        return (not hits, set()) if predicate.negated else (bool(hits), hits)
-    facts = [_interpret(operand, tokens) for operand in predicate.operands]
-    true = all(ok for ok, _ in facts) if predicate.conjunction else any(ok for ok, _ in facts)
-    return true, set().union(*(hits for ok, hits in facts if ok)) if true else set()
+def _paths(text, tag):
+    raw = text.encode()
+    query = lexical.Span("", 0, 0, "", 0, len(raw), tag, None)
+    tokens = tuple(_canonical_tokens(query, raw))
+    required = [len(text[:match.start()].encode()) for match in
+                regex.finditer(r"\p{Alphabetic}|\p{Number}|\p{Connector_Punctuation}", text)]
+    paths = []
+    for stream in {token[1] for token in tokens}:
+        lane = [token for token in tokens if token[1] == stream]
+        if all(any(start <= at < end for _, _, _, _, start, end in lane) for at in required):
+            positions = sorted({token[2] for token in lane})
+            paths.append((stream, tuple({t[0] for t in lane if t[2] == pos} for pos in positions)))
+    return paths
 
 
-def match(plan, spans, read):
-    """Read canonical bytes for each member of the caller's pinned population."""
+def _predicate(tree, language, script, complemented=False):
+    """Return an independent NNF evaluator on a span's rule and tokens."""
+    if isinstance(tree, lexical.Not):
+        return _predicate(tree.operand, language, script, not complemented)
+    if isinstance(tree, (lexical.And, lexical.Or)):
+        children = [_predicate(p, language, script, complemented) for p in tree.operands]
+        reduce = all if isinstance(tree, lexical.And) != complemented else any
+
+        def combine(mode, tokens):
+            values = [child(mode, tokens) for child in children]
+            if any(value is None for value in values):
+                return None
+            true = reduce(ok for ok, _ in values)
+            return true, set().union(*(hits for ok, hits in values if ok)) if true else set()
+
+        return combine
+    if not isinstance(tree, (lexical.Term, lexical.Phrase)):
+        raise ValueError("unknown reference predicate")
+    by_mode = {"en": _paths(tree.text, "en"), "zh": _paths(tree.text, "zh-Hans"),
+               "fallback": _paths(tree.text, "und")}
+    paths = ([path for forms in by_mode.values() for path in forms] if language.lower() == "und"
+             else by_mode[_mode(language, script)])
+    streams = {lane for lane, _ in paths}
+    applicable = {mode for mode, forms in by_mode.items() if any(lane in streams for lane, _ in forms)}
+
+    def atom(mode, tokens):
+        if mode not in applicable:
+            return None
+        hits = _atom(paths, tokens)
+        return (not hits, set()) if complemented else (bool(hits), hits)
+
+    return atom
+
+
+def match(predicate, language, spans, read, *, script=None):
+    """Compile the raw predicate independently and scan the pinned canonical population."""
+    query = _predicate(predicate, language, script)
     matches = {}
     for span in spans:
         tokens = tuple(_canonical_tokens(span, read(span)))
-        true, hits = _interpret(plan.root, tokens)
-        if true:
-            matches[span.ref] = (tuple(sorted((a + span.start, b + span.start) for a, b in hits))
+        answer = query(_mode(span.language, span.script), tokens)
+        if answer is not None and answer[0]:
+            matches[span.ref] = (tuple(sorted((a + span.start, b + span.start) for a, b in answer[1]))
                                  or ((span.start, span.end),))
     return matches

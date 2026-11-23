@@ -6,6 +6,7 @@ import hmac
 import json
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Callable
 
 import psycopg
@@ -15,6 +16,8 @@ from . import analyzer, canonical, crypto, lexical
 from .errors import UpmsError
 
 FORMAT = 1
+DELTA_SPAN_TARGET = 10_000
+DELTA_AGE_TARGET = 60.0
 POSTINGS, SUMMARY, STATISTICS = "postings", "summary", "statistics"
 
 
@@ -133,12 +136,16 @@ class Execution:
     unavailable: str | None = None
     gaps: Part | None = None
     pruning_incident: bool = False
+    pruned_segments: set[str] = field(default_factory=set)
     pruning_disabled: bool = False
+    unevaluated_spans: dict[tuple[str, int], str] = field(default_factory=dict)
+    delta_age_seconds: float = 0.0
+    cadence_target_missed: bool = False
 
     @property
     def absence(self) -> bool:
         return (not self.matches and self.unavailable is None and not self.pruning_disabled
-                and self.delta.status == "evaluated"
+                and not self.unevaluated_spans and self.delta.status == "evaluated"
                 and self.gaps is None and all(p.status in ("evaluated", "pruned") for p in self.segments.values()))
 
 
@@ -154,16 +161,16 @@ def _occurrences(paths, entries) -> lexical.Ranges:
     """Follow positional edges exclusively within a single representation stream."""
     ranges = set()
     for path in paths:
-        for stream in entries.values():
-            pending = {(pos, None, None) for pos in stream}
-            for alternatives in path:
-                pending = {(pos + step, lo if lo is not None else start, end)
-                           for pos, lo, _ in pending
-                           for token, step, start, end in stream.get(pos, ())
-                           if token in alternatives}
-                if not pending:
-                    break
-            ranges.update((lo, hi) for _, lo, hi in pending)
+        stream = entries.get(path.stream, {})
+        pending = {(pos, None, None) for pos in stream}
+        for alternatives in path.positions:
+            pending = {(pos + step, lo if lo is not None else start, end)
+                       for pos, lo, _ in pending
+                       for token, step, start, end in stream.get(pos, ())
+                       if token in alternatives}
+            if not pending:
+                break
+        ranges.update((lo, hi) for _, lo, hi in pending)
     return tuple(sorted(ranges))
 
 
@@ -192,15 +199,31 @@ def _posting_entries(postings, terms):
 
 def _tokens(node):
     if isinstance(node, lexical.Atom):
-        return {term for path in node.paths for position in path for term in position}
+        return {term for path in node.paths for position in path.positions for term in position}
     return set().union(*map(_tokens, node.operands))
 
 
 def _keyed(node, terms):
     if isinstance(node, lexical.Atom):
-        return lexical.Atom(tuple(tuple(frozenset(terms[t] for t in position) for position in path)
-                                  for path in node.paths), node.negated)
+        return lexical.Atom(tuple(lexical.Path(path.stream, tuple(frozenset(terms[t] for t in position)
+                                                                   for position in path.positions))
+                                  for path in node.paths), node.negated, node.applicable_rules)
     return lexical.Formula(node.conjunction, tuple(_keyed(p, terms) for p in node.operands))
+
+
+def _applicable_rules(node) -> frozenset[str]:
+    if isinstance(node, lexical.Atom):
+        return node.applicable_rules
+    first, *others = (_applicable_rules(child) for child in node.operands)
+    return first.intersection(*others)
+
+
+def pruned_matches(segments, spans, matches) -> bool:
+    """A verified match in any pruned segment refutes its covering-summary premise."""
+    if not matches:
+        return False
+    positions = [span.position for span in spans if span.ref in matches]
+    return any(segment.first <= position <= segment.last for segment in segments for position in positions)
 
 
 class Snapshot:
@@ -234,8 +257,15 @@ class Snapshot:
         return lexical.compile_plan(predicate, "und" if self.contained else language, script)
 
     def evaluate(self, plan: lexical.Plan, *, index_key: Callable, read: Callable, clock: Callable,
-                 prune: bool = True, on_false_prune: Callable | None = None) -> Execution:
+                 prune: bool = True, now: Callable = lambda: datetime.now(timezone.utc)) -> Execution:
         out = Execution(self.position, pruning_disabled=not prune)
+        lowest = min((s.last for s in self.segments), default=0)
+        delta = [s for s in self.spans if s.position > lowest]
+        unpublished_times = [span.committed_at for span in delta if span.committed_at is not None
+                             and not any(seg.first <= span.position <= seg.last for seg in self.segments)]
+        if unpublished_times:
+            out.delta_age_seconds = max(0.0, (now() - min(unpublished_times)).total_seconds())
+        out.cadence_target_missed = (len(delta) > DELTA_SPAN_TARGET or out.delta_age_seconds > DELTA_AGE_TARGET)
         if self.spans:
             out.und_share = sum(s.language.lower() == "und" for s in self.spans) / len(self.spans)
             confidence = [s.confidence for s in self.spans if s.confidence is not None]
@@ -250,11 +280,15 @@ class Snapshot:
         if plan.version != analyzer.VERSION or plan.representation != analyzer.ORIGINAL:
             return self._unavailable(out, "unsupported_plan_version")
 
+        applicable = _applicable_rules(plan.root)
+        out.unevaluated_spans = {s.ref: "atom_not_representable" for s in self.spans
+                                 if analyzer.rule(s.language, s.script) not in applicable}
         active_lease = None
 
         def verify_key():
             nonlocal active_lease
             if active_lease is None or clock() >= active_lease.deadline:
+                active_lease = None
                 version, check = self.ready
                 lease = index_key(self.conn, self.scope, version)
                 if not hmac.compare_digest(key_check(lease.use(clock), self.tenant, self.scope, version), check):
@@ -275,7 +309,9 @@ class Snapshot:
             if span.ref not in checked:
                 lease = verify_key()
                 entries = defaultdict(lambda: defaultdict(list))
-                for t in lexical.analyze_span(span, read(self.conn, span)):
+                with lexical.statement_deadline(self.conn, lease.deadline, clock):
+                    payload = read(self.conn, span)
+                for t in lexical.analyze_span(span, payload):
                     entries[t.stream][t.position].append(
                         (t.text, t.advance, span.start + t.start, span.start + t.end))
                 answer = _exact(plan.root, entries)
@@ -290,6 +326,8 @@ class Snapshot:
         def scan(rows, reason=None):
             failed = False
             for span in rows:
+                if span.ref in out.unevaluated_spans:
+                    continue
                 try:
                     confirm(span)
                 except (UpmsError, UnicodeError):
@@ -297,23 +335,24 @@ class Snapshot:
             return Part("unevaluated" if failed else "evaluated", len(rows),
                         "canonical_or_key_unavailable" if failed else reason)
 
-        def evaluate_segment(segment, rows):
+        def select_candidates(segment, rows):
             nonlocal prune
-            if segment.version != plan.version:
-                return scan(rows, "analyzer_version")
-            if not prune:
-                return scan(rows, "pruning_disabled")
             where = " FROM serving.e1_body WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s"
             binding = (self.tenant, segment.scope, segment.identity)
-            stored = self.conn.execute("SELECT summary, statistics" + where, binding).fetchone()
-            if stored is None:
-                return scan(rows, "body_missing")
             try:
-                lease = (verify_key() if segment.key_version == self.ready[0] else
-                         index_key(self.conn, self.scope, segment.key_version))
+                current = verify_key()
+                lease = current
+                if segment.key_version != self.ready[0]:
+                    with lexical.statement_deadline(self.conn, current.deadline, clock):
+                        lease = index_key(self.conn, self.scope, segment.key_version)
+                deadline = min(current.deadline, lease.deadline)
+                with lexical.statement_deadline(self.conn, deadline, clock):
+                    stored = self.conn.execute("SELECT summary, statistics" + where, binding).fetchone()
                 key = lease.use(clock)
-            except UpmsError:
-                return Part("unevaluated", len(rows), "index_key")
+            except UpmsError as exc:
+                return Part("unevaluated", len(rows), exc.fields.get("reason", "index_key"))
+            if stored is None:
+                return rows, "body_missing"
             summary, stats = stored
             try:
                 if (summary is None or stats is None or digest(summary) != segment.summary_ref
@@ -328,27 +367,26 @@ class Snapshot:
             except InvalidTag:
                 if segment.key_version != self.ready[0]:
                     return Part("unevaluated", len(rows), "segment_key_or_integrity")
-                return scan(rows, "segment_integrity")
+                return rows, "segment_integrity"
             except (TypeError, ValueError, UnicodeError):
-                return scan(rows, "segment_integrity")
+                return rows, "segment_integrity"
             except UpmsError:
                 return Part("unevaluated", len(rows), "index_key")
             if not _possible(keyed, lambda paths: any(
-                    all(options & dictionary for options in path) for path in paths)):
-                if any(span.ref in out.matches for span in rows):
+                    all(options & dictionary for options in path.positions) for path in paths)):
+                if pruned_matches((segment,), rows, out.matches):
                     out.pruning_incident = out.pruning_disabled = True
                     prune = False
-                    if on_false_prune is not None:
-                        on_false_prune()
-                    return scan(rows, "false_negative_prune")
+                    return rows, "false_negative_prune"
                 return Part("pruned", len(rows), "dictionary")
             try:
-                postings, = self.conn.execute("SELECT postings" + where, binding).fetchone()
-                entries = decode(self.tenant, segment, POSTINGS, lease.use(clock), postings)
-                documents = _posting_entries(entries, terms.values())
+                with lexical.statement_deadline(self.conn, deadline, clock):
+                    postings, = self.conn.execute("SELECT postings" + where, binding).fetchone()
+                documents = _posting_entries(decode(self.tenant, segment, POSTINGS, lease.use(clock), postings),
+                                             terms.values())
                 lease.use(clock)
             except (InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
-                return scan(rows, "postings_integrity")
+                return rows, "postings_integrity"
             except UpmsError:
                 return Part("unevaluated", len(rows), "index_key")
             candidates = []
@@ -360,23 +398,40 @@ class Snapshot:
                 lease.use(clock)
             except UpmsError:
                 return Part("unevaluated", len(rows), "index_key")
-            result = scan(candidates)
+            return candidates, None
+
+        def evaluate_segment(segment, rows):
+            if segment.version != plan.version:
+                return scan(rows, "analyzer_version")
+            if not prune:
+                return scan(rows, "pruning_disabled")
+            selection = select_candidates(segment, rows)
+            if isinstance(selection, Part):
+                return selection
+            candidates, reason = selection
+            result = scan(candidates, reason)
             return Part(result.status, len(rows), result.reason)
 
-        lowest = min(seg.last for seg in self.segments)
-        delta = [s for s in self.spans if s.position > lowest]
-        out.delta = scan(delta)
+        def with_coverage(part, rows):
+            if any(s.ref in out.unevaluated_spans for s in rows):
+                return Part("unevaluated", len(rows), "atom_not_representable")
+            return part
+
+        out.delta = with_coverage(scan(delta), delta)
         assigned = set()
         previously_pruned = {}
         for segment in self.segments:
             rows = [s for s in self.spans if segment.first <= s.position <= segment.last]
             assigned.update(s.ref for s in rows)
-            part = out.segments[segment.identity] = evaluate_segment(segment, rows)
+            part = evaluate_segment(segment, rows)
             if part.status == "pruned":
                 previously_pruned[segment.identity] = rows
+            out.segments[segment.identity] = with_coverage(part, rows)
         if out.pruning_incident:
             for identity, rows in previously_pruned.items():
-                out.segments[identity] = scan(rows, "pruning_disabled")
+                out.segments[identity] = with_coverage(scan(rows, "pruning_disabled"), rows)
+        else:
+            out.pruned_segments.update(previously_pruned)
         missing = [s for s in self.spans if s.position <= lowest and s.ref not in assigned]
         if missing:
             out.gaps = Part("unevaluated", len(missing), "uncovered_range")

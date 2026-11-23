@@ -38,6 +38,13 @@ class Job:
                 "version": self.segment.version}
 
 
+@dataclass(frozen=True)
+class Verification:
+    outcome: str
+    execution: index.Execution
+    expected: dict[tuple[str, int], lexical.Ranges]
+
+
 def _ready(conn, tenant, scope):
     return conn.execute("SELECT key_version FROM serving.e1_ready WHERE tenant_id = %s AND scope_id = %s",
                         (tenant, scope)).fetchone()
@@ -89,8 +96,32 @@ class IndexJobs:
         with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
             stopped = c.execute("SELECT 1 FROM canonical.e1_pruning_incident WHERE tenant_id = %s",
                                 (self.tenant,)).fetchone() is not None
-        return snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
-                                 prune=not stopped, on_false_prune=self.stop_pruning)
+        execution = snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
+                                      prune=not stopped)
+        self._record_prune_conflict(execution, snapshot, execution.matches)
+        return execution
+
+    def verify_against_reference(self, snapshot, predicate, language, script=None) -> Verification:
+        """Verify the pinned execution and contain a reference-proven false prune before returning."""
+        from . import index_reference
+
+        execution = self.evaluate(snapshot, snapshot.compile(predicate, language, script))
+        expected = index_reference.match(predicate, "und" if snapshot.contained else language,
+                                         snapshot.spans, lambda span: self.read(snapshot.conn, span), script=script)
+        if execution.pruning_incident:
+            return Verification("pruning_omission", execution, expected)
+        disagreed = {ref for ref, ranges in expected.items() if execution.matches.get(ref) != ranges}
+        if self._record_prune_conflict(execution, snapshot, disagreed):
+            return Verification("pruning_omission", execution, expected)
+        return Verification("agreement" if execution.matches == expected else "mismatch", execution, expected)
+
+    def _record_prune_conflict(self, execution, snapshot, known_matches) -> bool:
+        pruned = (segment for segment in snapshot.segments if segment.identity in execution.pruned_segments)
+        if not execution.pruning_incident and not index.pruned_matches(pruned, snapshot.spans, known_matches):
+            return False
+        self.stop_pruning()
+        execution.pruning_incident = execution.pruning_disabled = True
+        return True
 
     def stop_pruning(self) -> None:
         """Record a verified false-negative prune, without content, and stop using E1 dictionaries."""
@@ -230,7 +261,8 @@ class IndexJobs:
                 if unit not in job.units:
                     raise UpmsError("forbidden", reason="index_attempt")
                 lease = self._lease(_key_row(c, self.tenant, "unit_data", unit), unit)
-            self._check_barrier(c, job)
+            with lexical.statement_deadline(c, lease.deadline, self.clock):
+                self._check_barrier(c, job)
             return lease
 
     def publish(self, job: Job) -> None:
@@ -241,7 +273,9 @@ class IndexJobs:
             self._check_barrier(c, job)
             prior = index.published(c, self.tenant, seg.scope)
             live = _key_row(c, self.tenant, "scope_index", seg.scope)
-            if tuple(s.identity for s in prior) != job.prior or live is None or live[1] != seg.key_version:
+            if tuple(s.identity for s in prior) != job.prior:
+                raise UpmsError("revision_conflict", reason="e1_publication")
+            if live is None or live[1] != seg.key_version:
                 raise UpmsError("revision_conflict", reason="e1_publication")
             # Hold staging until the publication transaction has committed.
             refs = c.execute(
@@ -252,6 +286,7 @@ class IndexJobs:
                 raise UpmsError("revision_conflict", reason="e1_staging")
             lease = self.index_key(c, seg.scope, seg.key_version)
             check = index.key_check(lease.use(self.clock), self.tenant, seg.scope, seg.key_version)
+            del lease
             if job.mode != APPEND and prior:
                 c.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s"
                           " AND segment_id = ANY(%s)", (self.tenant, list(job.prior)))
