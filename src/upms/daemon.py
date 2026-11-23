@@ -66,7 +66,8 @@ from dataclasses import dataclass, field
 
 import psycopg
 
-from . import authz, capture, config, credentials, crypto, delivery, reads, refsize, release, sessions
+from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
+from . import release, sessions
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError
@@ -110,6 +111,7 @@ class Instance:
         self.authenticator = credentials.Authenticator(self.core_conninfo, self.kms)
         self.store = ObjectStore(cfg.objects)
         self.index_jobs = IndexJobs(self.committer, self.store)
+        self.projection = overview.consumer(self.committer)
         # Reference tokens from the pinned encoding file; without it no agent-facing result can be
         # sized, so none is released (reading I-74).
         if sizer is None:
@@ -522,6 +524,78 @@ class Connection:
         return self.daemon.instance.delivery.acknowledge(caller=caller, operation=operation,
                 home_scope=self._home_scope(), task_ref=task_ref, max_content=max_content, result=ack).frame()
 
+    def op_record_coordination(self, args: dict) -> dict:
+        return self._coordinate(args, "record_coordination")
+
+    def op_close_coordination(self, args: dict) -> dict:
+        return self._coordinate(args, "close_coordination")
+
+    def _coordinate(self, args: dict, operation: str) -> dict:
+        inst = self.daemon.instance
+        caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
+        task, bound = None, None
+        try:
+            bound = _content_bound(args)
+            task = _budget_task(args.get("task_ref"))
+            if args.get("detail") not in (None, *reads.LAYERS):
+                raise UpmsError("plan_invalid", reason="detail")
+            delivery_context = {"request_id", "max_content", "task_ref", "detail", "continuation_token"}
+            logical = {k: v for k, v in args.items() if k not in delivery_context}
+            scope = logical.get("scope", self._home_scope())
+            if not is_id(scope):
+                raise UpmsError("not_found_or_unauthorized")
+            continuation = args.get("continuation_token")
+            if operation == "record_coordination" and continuation is not None and not logical:
+                result = coordination.continued_offer(inst.committer, inst.server_key, caller, continuation)
+                scope = result.result["offer"]["scope"]
+            else:
+                write = coordination.record if operation == "record_coordination" else coordination.close
+                result = write(inst.committer, caller, scope, _request(args), logical, self.transmitter)
+            if "error" in result.result:
+                error = result.result
+                raise UpmsError(error["error"], **{k: v for k, v in error.items() if k != "error"})
+            if "offer" in result.result:
+                out = coordination.offer_result(
+                    inst.delivery, inst.server_key, caller, self.connection_id, str(self.peer.pid), result,
+                    scope=scope, task_ref=task, max_content=bound, continuation=args.get("continuation_token"))
+                return self._give(out)
+            if "revision_id" not in result.result:
+                raise UpmsError("payload_unavailable", reason="result")
+            return inst.delivery.acknowledge(
+                caller=caller, operation=operation, home_scope=self._home_scope(), task_ref=task,
+                max_content=bound, result={**result.result, "replayed": result.replayed}).frame()
+        except UpmsError as error:
+            return self._refusal(caller, operation, error, task, bound)
+
+    def _give(self, out):
+        if out.right_id is not None:
+            self.rights.add(out.right_id)
+        return out.frame()
+
+    def op_get_overview(self, args: dict) -> dict:
+        return self._view(args, "get_overview")
+
+    def op_get_context(self, args: dict) -> dict:
+        return self._view(args, "get_context")
+
+    def _view(self, args: dict, operation: str) -> dict:
+        inst = self.daemon.instance
+        caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
+        task, bound = None, None
+        try:
+            task = _budget_task(args.get("task_ref"))
+            bound = _content_bound(args)
+            out = overview.get(inst.delivery, inst.store, inst.server_key, caller=caller,
+                               connection_id=self.connection_id, process_id=str(self.peer.pid), args=args,
+                               home_scope=self._home_scope(), operation=operation)
+            return self._give(out)
+        except UpmsError as error:
+            return self._refusal(caller, operation, error, task, bound)
+
     def op_explain_access(self, args: dict) -> dict:
         inst = self.daemon.instance
         agent = self.transmitter_name == "mcp"
@@ -565,9 +639,22 @@ class Connection:
     def op_expand(self, args: dict) -> dict:
         inst, caller = self.daemon.instance, self._caller()
         try:
-            out = reads.expand(inst.delivery, inst.store, inst.server_key, caller=caller,
-                               connection_id=self.connection_id, process_id=str(self.peer.pid), args=args,
-                               home_scope=self._home_scope())
+            revision = args.get("revision")
+            is_coordination = False
+            if is_id(revision):
+                with reads.read_snapshot(inst.core_conninfo) as conn:
+                    is_coordination = conn.execute(
+                        "SELECT 1 FROM canonical.coordination WHERE tenant_id = %s AND revision_id = %s",
+                        (inst.cfg.tenant, revision)).fetchone() is not None
+            if is_coordination:
+                fields = {k: v for k, v in args.items() if k != "revision"}
+                out = overview.get(inst.delivery, inst.store, inst.server_key, caller=caller,
+                                   connection_id=self.connection_id, process_id=str(self.peer.pid), args=fields,
+                                   home_scope=self._home_scope(), operation="expand", revision=revision)
+            else:
+                out = reads.expand(inst.delivery, inst.store, inst.server_key, caller=caller,
+                                   connection_id=self.connection_id, process_id=str(self.peer.pid), args=args,
+                                   home_scope=self._home_scope())
         except UpmsError as e:
             return self._refusal(caller, "expand", e, args.get("task_ref"))
         if out.right_id is not None:
@@ -710,6 +797,18 @@ def _text_bytes(value: object) -> bytes:
         raise UpmsError("capture_rejected", reason="invalid_utf8") from None
 
 
+
+def _budget_task(value):
+    if value is not None:
+        if not isinstance(value, str) or not 1 <= len(value) <= 128 or "\x00" in value:
+            raise UpmsError("plan_invalid", reason="task_ref")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise UpmsError("plan_invalid", reason="task_ref") from None
+    return value
+
+
 def _content_bound(args):
     value = args.get("max_content")
     if value is not None and (type(value) is not int or not 0 <= value <= 1 << 30):
@@ -778,8 +877,12 @@ OPERATIONS = {
     "explain_access": (("cli", "mcp"), Connection.op_explain_access),
     "add_rendering": (("mcp",), Connection.op_add_rendering),
     "expand": (("mcp",), Connection.op_expand),
-    "begin_send": (("mcp",), Connection.op_begin_send),
-    "end_send": (("mcp",), Connection.op_end_send),
+    "record_coordination": (TRANSMITTERS, Connection.op_record_coordination),
+    "close_coordination": (TRANSMITTERS, Connection.op_close_coordination),
+    "get_overview": (TRANSMITTERS, Connection.op_get_overview),
+    "get_context": (TRANSMITTERS, Connection.op_get_context),
+    "begin_send": (TRANSMITTERS, Connection.op_begin_send),
+    "end_send": (TRANSMITTERS, Connection.op_end_send),
 }
 
 
@@ -831,6 +934,7 @@ class Daemon:
         self.recheck_configuration()
         _log("serving", configured=self._configured)
         threading.Thread(target=self._expire_staging, daemon=True).start()
+        threading.Thread(target=self._project_hubs, daemon=True).start()
         while not self._stop.is_set():
             try:
                 sock, _ = self._listener.accept()
@@ -839,6 +943,17 @@ class Daemon:
                     break
                 raise
             threading.Thread(target=self._serve_socket, args=(sock,), daemon=True).start()
+
+    def _project_hubs(self) -> None:
+        from .outbox import Blocked
+
+        while not self._stop.wait(0.25):
+            try:
+                self.instance.projection.run(limit=128)
+            except (Blocked, psycopg.Error) as error:
+                _log("projection_retry", kind=type(error).__name__)
+                if self._stop.wait(1):
+                    return
 
     def _expire_staging(self) -> None:
         while not self._stop.wait(STAGING_EXPIRY_SECONDS // 12):

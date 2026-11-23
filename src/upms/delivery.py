@@ -31,6 +31,7 @@ operation's recorded outcome is unchanged, so a retry returns it.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import threading
 from dataclasses import dataclass, field
@@ -38,7 +39,7 @@ from typing import Callable
 
 import psycopg
 
-from . import authz, release
+from . import authz, canonical, release
 from .committer import Committer
 from .errors import UpmsError
 from .ids import new_id
@@ -55,7 +56,7 @@ MAX_REASSEMBLY = 4
 class Failpoints:
     """Named failure points: ``fail`` raises at the point, ``hold`` waits until released."""
 
-    NAMES = ("release.before_commit", "release.after_commit_before_send",
+    NAMES = ("release.before_commit", "release.after_commit_before_send", "release.after_assemble_before_commit",
              "account.before_commit", "account.hold_commit",
              "capture.after_stage", "capture.after_commit_before_rename")
 
@@ -119,6 +120,9 @@ class Content:
     counts: dict
     next_calls: list[dict] = field(default_factory=list)
     result: str | None = None        # the operation's JSON, rendered (§10.5)
+    hub_lines: list[str] = field(default_factory=list)
+    key_offer_ref: str | None = None
+    validate: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -155,7 +159,12 @@ class Delivery:
     def allowance(self, caller: authz.Caller, task_ref: str | None) -> release.Allowance | None:
         if caller.session_id is None:
             return None
-        return release.Allowance("default" if task_ref is None else "task:" + task_ref, self.initial_allowance)
+        if task_ref is None:
+            return release.Allowance("default", self.initial_allowance)
+        # The selected task can be a checkpoint's protected authored reference.
+        legacy = "task:" + task_ref
+        digest = hmac.digest(self.committer.content_key(), canonical.dumps(["task-allowance", task_ref]), "sha256")
+        return release.Allowance("task-key-v1:" + digest.hex(), self.initial_allowance, legacy)
 
     def remaining(self, caller: authz.Caller, allowance: release.Allowance | None) -> int | None:
         if allowance is None:
@@ -235,15 +244,22 @@ class Delivery:
                 release.cancel(self.committer, held.right_id)
                 raise
             c_ref = self.sizer.count(content.text) + (self.sizer.count(content.result) if content.result else 0)
+            if c_ref > bound:
+                release.cancel(self.committer, held.right_id)
+                raise UpmsError("release_unavailable")
             text, e_ref = self.envelope(self._fields(
                 operation=operation, status=content.status, detail=content.detail, c_ref=c_ref,
                 class_limit=class_limit, max_content=max_content, remaining=remaining,
                 counts=content.counts, next_calls=content.next_calls, release_id=release_id))
             sizes = release.Sizes(c_ref, e_ref, self.sizer.identity)
             try:
+                if content.validate is not None:
+                    self.failpoints.hit("release.after_assemble_before_commit")
                 self.failpoints.hit("release.before_commit")
                 release.commit(self.committer, held, caller=caller, operation=operation, items=content.items,
-                               release_id=release_id, sizes=sizes, allowance=allowance, require_all=True)
+                               release_id=release_id, sizes=sizes, allowance=allowance, require_all=True,
+                               hub_lines=content.hub_lines, key_offer_ref=content.key_offer_ref,
+                               validate=content.validate)
             except (release.Overdrawn, release.Reassemble):
                 release.cancel(self.committer, held.right_id)
                 continue                                   # assembled again under the new state

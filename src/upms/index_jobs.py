@@ -75,6 +75,26 @@ def _key_row(conn, tenant, kind, subject, version=None):
         (tenant, kind, subject, *args)).fetchone()
 
 
+def ensure_scope_index_key(txn, scope):
+    existing = _key_row(txn.conn, txn.tenant_id, "scope_index", scope)
+    if existing is not None:
+        return existing
+    key_id = new_id()
+    version = txn.conn.execute(
+        "SELECT coalesce(max(key_version), 0) + 1 FROM canonical.key_inventory"
+        " WHERE tenant_id = %s AND key_kind = 'scope_index' AND subject_ref = %s",
+        (txn.tenant_id, scope)).fetchone()[0]
+    wrapper = txn._committer.scope_key_ref(txn.conn, scope)
+    try:
+        wrapped = txn._committer.kms.wrap(
+            wrapper, os.urandom(crypto.KEY_BYTES), crypto.wrap_context(txn.tenant_id, key_id, version, scope))
+    except (crypto.KmsUnavailable, crypto.ScopeKeyAbsent):
+        raise UpmsError("payload_unavailable", reason="kms") from None
+    txn.insert("key_inventory", {"key_id": key_id, "key_version": version, "key_kind": "scope_index",
+                                 "subject_ref": scope, "wrapped_key": wrapped, "scope_key_ref": wrapper,
+                                 "copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})
+    return key_id, version, wrapped, wrapper
+
 class IndexJobs:
     def __init__(self, committer, store):
         self.committer, self.store, self.tenant = committer, store, committer.tenant_id
@@ -232,24 +252,7 @@ class IndexJobs:
         self.committer.internal(mark)
 
     def _ensure_key(self, txn, scope) -> int:
-        existing = _key_row(txn.conn, self.tenant, "scope_index", scope)
-        if existing is not None:
-            return existing[1]
-        key_id = new_id()
-        version = txn.conn.execute(
-            "SELECT coalesce(max(key_version), 0) + 1 FROM canonical.key_inventory"
-            " WHERE tenant_id = %s AND key_kind = 'scope_index' AND subject_ref = %s",
-            (self.tenant, scope)).fetchone()[0]
-        wrapper = self.committer.scope_key_ref(txn.conn, scope)
-        try:
-            wrapped = self.committer.kms.wrap(
-                wrapper, os.urandom(crypto.KEY_BYTES), crypto.wrap_context(self.tenant, key_id, version, scope))
-        except (crypto.KmsUnavailable, crypto.ScopeKeyAbsent):
-            raise UpmsError("payload_unavailable", reason="kms") from None
-        txn.insert("key_inventory", {"key_id": key_id, "key_version": version, "key_kind": "scope_index",
-                                     "subject_ref": scope, "wrapped_key": wrapped, "scope_key_ref": wrapper,
-                                     "copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})
-        return version
+        return ensure_scope_index_key(txn, scope)[1]
 
     def schedule(self, *, span_trigger=SPAN_TRIGGER, age_trigger=AGE_TRIGGER, tier="E1") -> list[dict]:
         """Catch up on each poll. Compact overlapping low-watermark delta before its bound."""

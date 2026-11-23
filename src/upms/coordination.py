@@ -1,0 +1,754 @@
+"""Explicit coordination, key offers and decision integrity (D4 §12.1)."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import unicodedata
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+
+from cryptography.exceptions import InvalidTag
+from psycopg.types.range import TimestamptzRange
+
+from . import authz, bcp47, canonical, capture, crypto, release, rendering, sessions
+from .committer import CommitResult
+from .errors import UpmsError
+from .ids import is_id, new_id
+from .index_jobs import ensure_scope_index_key
+
+KINDS = ("decision", "commitment", "blocker", "ownership_claim", "interface_agreement")
+CLOSED = ("superseded", "fulfilled", "released", "withdrawn")
+RECORD_FIELDS = {"scope", "kind", "key", "value", "due", "supersedes", "decision",
+                 "key_offer_ref", "key_choice", "marks", "restriction_tags", "declarations"}
+CLOSE_FIELDS = {"scope", "revision", "expected_revision", "to_status", "receipt_ref", "marks",
+                "restriction_tags", "declarations"}
+
+
+def normalized(label):
+    return " ".join(unicodedata.normalize("NFKC", label).casefold().split())
+
+
+def edit_distance(left, right):
+    """Levenshtein distance, with an early exit outside the supported bound."""
+    if abs(len(left) - len(right)) > 2:
+        return 3
+    previous = range(len(right) + 1)
+    for i, char in enumerate(left, 1):
+        row = [i]
+        for j, other in enumerate(right, 1):
+            row.append(min(row[-1] + 1, previous[j] + 1, previous[j - 1] + (char != other)))
+        if min(row) > 2:
+            return 3
+        previous = row
+    return previous[-1]
+
+
+def similarity_criterion(left, right):
+    a, b = normalized(left), normalized(right)
+    if not a or not b:
+        return None
+    if a == b:
+        return "normalized_equality"
+    if edit_distance(a, b) <= 2:
+        return "edit_distance"
+    if set(re.findall(r"[^\W_]+", a)) & set(re.findall(r"[^\W_]+", b)):
+        return "shared_tokens"
+    return None
+
+
+def similar(left, right):
+    return similarity_criterion(left, right) is not None
+
+
+def _invalid(reason):
+    return UpmsError("plan_invalid", reason=reason)
+
+
+def _string(value, reason, limit=256):
+    if not isinstance(value, str) or not value.strip() or len(value) > limit or "\x00" in value:
+        raise _invalid(reason)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _invalid(reason) from None
+    capture._never_store(value)
+    return value
+
+
+def _utc(value):
+    """A stored time as UTC ISO 8601 (D4 §5.1), whatever the database session's time zone."""
+    return None if value is None else value.astimezone(timezone.utc).isoformat()
+
+
+def _time(value, reason):
+    try:
+        date = datetime.fromisoformat(value)
+        if date.utcoffset() is not None:
+            return date
+    except (ValueError, TypeError, OverflowError):
+        pass
+    raise _invalid(reason)
+
+
+def _key_input(value):
+    if isinstance(value, str):
+        return {"label": _string(value, "key")}
+    if isinstance(value, dict) and set(value) == {"system", "identifier"}:
+        return {k: _string(v, "key") for k, v in value.items()}
+    if isinstance(value, dict) and set(value) == {"label", "language"} and bcp47.is_well_formed(value["language"]):
+        return {"label": _string(value["label"], "key"), "language": value["language"].lower()}
+    if isinstance(value, dict) and set(value) == {"key_id"} and is_id(value["key_id"]):
+        return value
+    raise _invalid("key")
+
+
+def _open(conn, committer, revision, purpose, sealed):
+    row = conn.execute(
+        "SELECT key_id, key_version, wrapped_key, scope_key_ref FROM canonical.key_inventory"
+        " WHERE tenant_id = %s AND key_kind = 'unit_data' AND subject_ref = %s AND state = 'live'",
+        (committer.tenant_id, revision)).fetchone()
+    if row is None:
+        raise UpmsError("payload_unavailable", reason="key")
+    key = committer.unwrap(row[0], row[1], revision, bytes(row[2]), row[3])
+    try:
+        return json.loads(crypto.open_sealed(key, committer.tenant_id, revision, purpose, bytes(sealed)))
+    except (ValueError, InvalidTag):
+        raise UpmsError("payload_unavailable", reason="integrity") from None
+
+
+@dataclass(frozen=True)
+class Key:
+    key_id: str
+    revision: str
+    scope: str
+    system: str | None
+    identifier: str
+    labels: dict
+
+    def public(self):
+        out = {"key_id": self.key_id, "labels": self.labels}
+        if self.system is not None:
+            out.update(system=self.system, identifier=self.identifier)
+        return out
+
+    def terms(self):
+        return [*self.labels.values(), self.identifier]
+
+
+def load_key(conn, committer, caller, key_id):
+    row = conn.execute(
+        "SELECT revision_id, scope, system, sealed FROM canonical.key_registry_entry"
+        " WHERE tenant_id = %s AND key_id = %s", (committer.tenant_id, key_id)).fetchone()
+    if row is None or not authz.readable(conn, caller, row[0]):
+        return None
+    rev, scope, system, sealed = row
+    doc = _open(conn, committer, rev, "registry", sealed)
+    return Key(key_id, rev, scope, system, doc["identifier"], doc["labels"])
+
+
+def _new_key(txn, caller, scope, key, choice, *, classes, tags):
+    label = _string(choice.get("label"), "key_choice")
+    language = choice.get("language")
+    if set(choice) != {"label", "language"} or not bcp47.is_well_formed(language):
+        raise _invalid("key_choice")
+    system, identifier = key.get("system"), key.get("identifier", label)
+    key_id, version, wrapped, wrapper = ensure_scope_index_key(txn, scope)
+    index_key = txn._committer.unwrap(key_id, version, scope, bytes(wrapped), wrapper)
+    digest = hmac.digest(index_key, canonical.dumps(["coordination-key", scope, system, identifier]), "sha256")[:16]
+    existing = txn.conn.execute(
+        "SELECT key_id FROM canonical.key_registry_entry WHERE tenant_id = %s AND scope = %s"
+        " AND system IS NOT DISTINCT FROM %s AND identifier_hmac = %s",
+        (txn.tenant_id, scope, system, digest)).fetchone()
+    # A system-of-record identifier denotes the same key on repeated use.
+    if existing and system is not None:
+        found = load_key(txn.conn, txn._committer, caller, existing[0])
+        if found is None:
+            raise UpmsError("not_found_or_unauthorized")
+        return found
+    if existing:
+        raise UpmsError("revision_conflict", reason="duplicate_key")
+    key_id = new_id()
+    doc = {"identifier": identifier, "labels": {language.lower(): label}}
+    payload_bytes = len(canonical.dumps(doc))
+    capture._quota(txn.conn, scope, payload_bytes)
+    _record(txn, key_id, scope, caller, classes, tags, kind="key_registry_entry")
+    txn.insert("key_registry_entry", {
+        "key_id": key_id, "revision_id": key_id, "scope": scope, "system": system, "identifier_hmac": digest,
+        "payload_bytes": payload_bytes, "sealed": txn.seal(key_id, scope, "registry", doc)})
+    return Key(key_id, key_id, scope, system, identifier, doc["labels"])
+
+
+def _declarations(conn, caller, args):
+    declarations = capture.parse_declarations(args)
+    if caller.session_id is not None:
+        capture._declarations_given(declarations)
+    try:
+        capture._capture_metadata(declarations, None)
+    except UnicodeEncodeError:
+        raise UpmsError("capture_rejected", reason="invalid_utf8") from None
+    for d in declarations or []:
+        if d["kind"] == "referent":
+            ref = d.get("referent_ref")
+            if not is_id(ref) or not authz.readable(conn, caller, ref):
+                raise UpmsError("declaration_referent_unreadable")
+    return declarations or []
+
+
+def _classes(txn, caller, args, text):
+    marks = capture.parse_marks(args.get("marks", []))
+    if caller.session_id is None:
+        if marks:
+            raise _invalid("marks")
+        return ["R"]          # CLI JSON input has no observed typing mode (I-72).
+    runs = capture._note_runs(text.encode("utf-8"), marks) if marks else []
+    if not all(capture._on_boundary(text.encode("utf-8"), boundary) for run in runs
+               for boundary in (run.byte_start, run.byte_end)):
+        raise UpmsError("capture_rejected", reason="input_mode_marks")
+    inherited = capture.released_classes(txn.conn, txn.tenant_id, caller.session_id, txn.position)
+    return sorted({"M", *inherited, *(run.source_class for run in runs)})
+
+
+def _tags(args):
+    tags = args.get("restriction_tags", [])
+    if not isinstance(tags, list):
+        raise _invalid("restriction_tags")
+    return sorted({_string(tag, "restriction_tags", 128) for tag in tags})
+
+
+def _record(txn, revision, scope, caller, classes, tags, *, kind="coordination"):
+    txn.insert("record", {"revision_id": revision, "logical_id": new_id(), "kind": kind,
+                          "home_scope": scope, "owner": caller.principal, "schema_version": 1,
+                          "source_classes": classes, "restriction_tags": tags})
+
+
+def _ancestry_and_declarations(txn, revision, scope, caller, declarations):
+    if caller.session_id is not None:
+        release.exposure_edge(txn, revision, caller.session_id)
+    for no, d in enumerate(declarations):
+        txn.insert("declaration", {
+            "revision_id": revision, "declaration_no": no, "declaration_kind": d["kind"],
+            "referent_ref": d.get("referent_ref"),
+            "sealed": txn.seal(revision, scope, f"declaration:{no}",
+                               {"mention": d.get("mention"), "term": d.get("term")})})
+
+
+def _basis(conn, caller, decider, refs):
+    if not isinstance(refs, list):
+        raise UpmsError("basis_invalid", reason="not_exact_revision")
+    interpretation = False
+    for ref in refs:
+        if not is_id(ref):
+            raise UpmsError("basis_invalid", reason="not_exact_revision")
+        row = conn.execute("SELECT kind FROM canonical.record WHERE revision_id = %s", (ref,)).fetchone()
+        if row is None:
+            for revision, in conn.execute("SELECT revision_id FROM canonical.record WHERE logical_id = %s", (ref,)):
+                if authz.readable(conn, caller, revision):
+                    raise UpmsError("basis_invalid", reason="not_exact_revision")
+        if row is None or not authz.readable(conn, caller, ref) or (
+                decider != caller.principal and not authz.readable(conn, authz.Caller(decider), ref)):
+            raise UpmsError("basis_invalid", reason="absent_or_unreadable")
+        interpretation |= row[0] == "rendering"
+    return interpretation
+
+
+def _decision(txn, caller, args):
+    decision = args.get("decision")
+    allowed = {"status", "decision_kind", "decider", "authority_basis_ref", "purpose", "effective_interval",
+               "basis_records", "exposure_ref"}
+    if not isinstance(decision, dict) or set(decision) - allowed:
+        raise _invalid("decision")
+    status, kind = decision.get("status"), decision.get("decision_kind")
+    if status == "validated":
+        raise UpmsError("validated_not_accepted")
+    if kind not in ("outcome", "inquiry", "external") or kind == "external" and status != "reported":
+        raise UpmsError("decision_kind_unsupported")
+    if status not in ("reported", "recorded"):
+        raise _invalid("decision_status")
+    decider = decision.get("decider", caller.principal)
+    if not is_id(decider):
+        raise _invalid("decider")
+    if status == "recorded" and decider != caller.principal:
+        raise UpmsError("forbidden")
+    basis = decision.get("basis_records")
+    interpretation = _basis(txn.conn, caller, decider, basis)
+    if interpretation and status == "recorded":
+        raise UpmsError("basis_invalid", reason="interpretation")
+    interval = decision.get("effective_interval")
+    if not isinstance(interval, list) or len(interval) != 2:
+        raise _invalid("effective_interval")
+    lower, upper = (_time(v, "effective_interval") if v is not None else None for v in interval)
+    if lower is not None and upper is not None and lower >= upper:
+        raise _invalid("effective_interval")
+    exposure = _decision_exposure(txn, caller, status, decision.get("exposure_ref"))
+    authority = decision.get("authority_basis_ref")
+    if not is_id(authority):
+        raise _invalid("authority_basis_ref")
+    return ({"decision_kind": kind, "decision_status": status, "decider": decider,
+             "authority_basis_ref": authority, "effective_interval": TimestamptzRange(lower, upper),
+             "basis_records": basis, "exposure_ref": exposure},
+            {"purpose": _string(decision.get("purpose"), "purpose", 4096), "interpretation_basis": interpretation})
+
+
+def _decision_exposure(txn, caller, status, supplied):
+    if caller.session_id is not None:
+        group = sessions.group_of(txn.conn, caller.session_id, txn.position, txn.tenant_id)
+        refs = release.releases_covered(txn.conn, group, txn.position - 1, txn.tenant_id)
+        content = txn.conn.execute(
+            "SELECT 1 FROM canonical.release WHERE tenant_id = %s AND release_id = ANY(%s)"
+            " AND entry_kind = 'content' LIMIT 1", (txn.tenant_id, refs)).fetchone()
+        if content is not None:
+            return f"releases:{group}@{txn.position}"
+    elif supplied is not None:
+        refs = [supplied] if isinstance(supplied, str) else supplied
+        if isinstance(refs, list) and refs and all(is_id(x) for x in refs):
+            matches = txn.conn.execute(
+                "SELECT release_id FROM canonical.release WHERE tenant_id = %s AND principal = %s"
+                " AND session_id IS NULL AND commit_position < %s AND entry_kind = 'content'"
+                " AND release_id = ANY(%s)", (txn.tenant_id, caller.principal, txn.position, refs))
+            if {row[0] for row in matches} == set(refs):
+                return json.dumps(refs, separators=(",", ":"))
+    if status == "recorded" or supplied is not None and caller.session_id is None:
+        raise UpmsError("exposure_required")
+    return None
+
+
+def _can_close(conn, caller, revision, owner, session):
+    rights = authz.rights_on(conn, caller, revision)
+    author = caller.principal == owner and caller.session_id == session
+    return "c" in rights or author and "w" in rights
+
+
+def _target(conn, tenant, caller, revision):
+    if (not is_id(revision) or not authz.readable(conn, caller, revision)
+            or rendering.inactive(conn, tenant, [revision])):
+        raise UpmsError("not_found_or_unauthorized")
+    row = conn.execute(
+        "SELECT scope, author, session_id, status, key_ref, coord_kind FROM canonical.coordination"
+        " WHERE tenant_id = %s AND revision_id = %s", (tenant, revision)).fetchone()
+    if row is None:
+        raise UpmsError("not_found_or_unauthorized")
+    return row
+
+
+def _act(txn, caller, revision, target, status, applied, receipt, transmitter):
+    txn.insert("coordination_action", {
+        "revision_id": revision, "target_ref": target, "requested_status": status,
+        "applied": applied, "receipt_ref": receipt, "session_id": caller.session_id,
+        "transmitter_identity": transmitter})
+    if applied:
+        txn.conn.execute("UPDATE canonical.coordination SET status = %s WHERE revision_id = %s AND tenant_id = %s",
+                         (status, target, txn.tenant_id))
+
+
+def _write(committer, caller, scope, request_id, operation, args, apply):
+    # Encode malformed Unicode as an ASCII JSON value for the request binding,
+    # while validations in apply still produce an ordinary stored refusal.
+    wire = json.dumps(args, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    logical = {"scope": scope, "arguments_sha256": hashlib.sha256(wire.encode("ascii")).hexdigest()}
+    if caller.session_id is not None:
+        logical["session"] = caller.session_id
+    with reads_snapshot(committer) as conn:
+        result_scope = committer.result_scope_for(conn, caller.principal, scope)
+
+    def authorize(txn):
+        committer.check_open(scope)
+        capture._authorize(txn.conn, caller, scope, txn.tenant_id)
+        if caller.session_id is not None:
+            capture._session_is_callers(txn.conn, caller, txn.tenant_id)
+
+    return committer.commit(principal=caller.principal, request_id=request_id, operation=operation,
+                            logical_args=logical, result_scope=result_scope, authorize=authorize, apply=apply)
+
+
+def reads_snapshot(committer):
+    from .reads import read_snapshot
+
+    return read_snapshot(committer.conninfo)
+
+
+def _open_rows(conn, committer, caller, kind, candidates=None):
+    from . import reads
+
+    caller = replace(caller, route="proactive")
+    scopes = reads.readable_scopes(conn, committer.tenant_id, caller)
+    for revision, key, author, session, scope in conn.execute(
+            "SELECT c.revision_id, c.key_ref, c.author, c.session_id, c.scope FROM canonical.coordination c"
+            " JOIN canonical.record r USING (tenant_id, revision_id)"
+            " WHERE c.tenant_id = %s AND c.coord_kind = %s AND c.scope = ANY(%s)"
+            " AND c.status = 'open' AND r.archive_state = 'active'"
+            " AND (%s::text[] IS NULL OR c.revision_id = ANY(%s))"
+            " ORDER BY c.commit_position, c.revision_id", (committer.tenant_id, kind, scopes, candidates, candidates)):
+        if not authz.readable(conn, caller, revision) or rendering.inactive(conn, committer.tenant_id, [revision]):
+            continue
+        labels = load_key(conn, committer, caller, key)
+        if labels is not None:
+            yield revision, labels, author, session, scope
+
+
+def offer_items(conn, committer, caller, kind, candidates):
+    if not candidates:
+        return
+    for revision, key, author, session, scope in _open_rows(conn, committer, caller, kind, sorted(candidates)):
+        yield {"revision_id": revision, "key": key.public(), "author": attribution(author, session),
+               "kind": kind, "status": "open"}, [revision, key.revision], scope
+
+
+def _offer(txn, caller, scope, kind, key):
+    if "key_id" in key:
+        known = load_key(txn.conn, txn._committer, caller, key["key_id"])
+        if known is None:
+            raise UpmsError("not_found_or_unauthorized")
+        terms = known.terms()
+    else:
+        terms = [key.get("label", key.get("identifier"))]
+    refs = [revision for revision, other, _, _, _ in _open_rows(txn.conn, txn._committer, caller, kind)
+            if any(similar(term, label) for term in terms for label in other.terms())]
+    return {"offer": {"scope": scope, "kind": kind, "key": key, "session_id": caller.session_id,
+                      "similar_open_records": refs}}
+
+
+def _load_offer(conn, committer, caller, offer_id):
+    if not is_id(offer_id) or conn.execute(
+            "SELECT 1 FROM canonical.idempotency WHERE tenant_id = %s AND principal = %s"
+            " AND operation = 'record_coordination' AND result_ref = %s AND outcome = 'committed'",
+            (committer.tenant_id, caller.principal, offer_id)).fetchone() is None:
+        raise _invalid("key_offer")
+    result = committer.open_result(conn, offer_id)
+    offer = result.get("offer")
+    if offer is None or offer["session_id"] != caller.session_id:
+        raise _invalid("key_offer")
+    return result
+
+
+def continued_offer(committer, server_key, caller, continuation):
+    from . import tokens
+
+    token = tokens.verify(server_key, continuation, kind="continuation", tenant=committer.tenant_id,
+                          principal=caller.principal, bind=caller.session_id)
+    offer_id = (token.extra or {}).get("o")
+    with reads_snapshot(committer) as conn:
+        result = _load_offer(conn, committer, caller, offer_id)
+    return CommitResult(None, "committed", result, True, offer_id)
+
+
+def _admit_offer(txn, caller, scope, kind, key, offer_id):
+    offer = _load_offer(txn.conn, txn._committer, caller, offer_id)["offer"]
+    if (offer["scope"], offer["kind"], offer["key"]) != (scope, kind, key):
+        raise _invalid("key_offer")
+    current = {item["revision_id"] for item, _, _ in offer_items(
+        txn.conn, txn._committer, caller, kind, set(offer["similar_open_records"]))}
+    pages = txn.conn.execute(
+        "SELECT released_revisions FROM canonical.release WHERE tenant_id = %s AND key_offer_ref = %s"
+        " AND principal = %s AND session_id IS NOT DISTINCT FROM %s",
+        (txn.tenant_id, offer_id, caller.principal, caller.session_id)).fetchall()
+    if not pages or not current <= {revision for (page,) in pages for revision in page}:
+        raise _invalid("key_offer_incomplete")
+
+
+def record(committer, caller, scope, request_id, args, transmitter):
+    def apply(txn):
+        if set(args) - RECORD_FIELDS or args.get("kind") not in KINDS:
+            raise _invalid("coordination")
+        declarations = _declarations(txn.conn, caller, args)
+        kind, key = args["kind"], _key_input(args.get("key"))
+        offer_id = args.get("key_offer_ref")
+        value = _string(args.get("value"), "value", capture.MAX_INLINE_BYTES)
+        capture._limits(value.encode("utf-8"))
+        if offer_id is None:
+            return _offer(txn, caller, scope, kind, key)
+        _admit_offer(txn, caller, scope, kind, key, offer_id)
+        choice = args.get("key_choice")
+        if not isinstance(choice, dict) or len(choice) != 1:
+            raise _invalid("key_choice")
+        target = args.get("supersedes")
+        operation, selected = next(iter(choice.items()))
+        if operation == "supersede":
+            if target is not None and target != selected:
+                raise _invalid("key_choice")
+            if not is_id(selected):
+                raise UpmsError("not_found_or_unauthorized")
+            target = selected
+        prior = _target(txn.conn, txn.tenant_id, caller, target) if target is not None else None
+        if prior is not None and (prior[0] != scope or prior[5] != kind):
+            raise UpmsError("not_found_or_unauthorized")
+        applied = prior is not None and _can_close(txn.conn, caller, target, prior[1], prior[2])
+        if applied and prior[3] != "open":
+            raise UpmsError("revision_conflict")
+        classes, tags = _classes(txn, caller, args, value), _tags(args)
+        if operation in ("reuse", "supersede"):
+            key_id = prior[4] if operation == "supersede" else selected
+            registry = load_key(txn.conn, committer, caller, key_id) if is_id(key_id) else None
+            if registry is None or registry.scope != scope:
+                raise UpmsError("not_found_or_unauthorized")
+        elif operation == "new" and isinstance(selected, dict) and "key_id" not in key:
+            registry = _new_key(txn, caller, scope, key, selected, classes=classes, tags=tags)
+        else:
+            raise _invalid("key_choice")
+        if prior is not None and registry.key_id != prior[4]:
+            raise _invalid("supersedes_key")
+        due = _time(args["due"], "due") if args.get("due") is not None else None
+        if kind == "decision":
+            decision, protected = _decision(txn, caller, args)
+        elif args.get("decision") is not None:
+            raise _invalid("decision")
+        else:
+            decision, protected = {}, {}
+        revision = new_id()
+        doc = {"value": value, **protected}
+        payload_bytes = len(canonical.dumps(doc))
+        capture._quota(txn.conn, scope, payload_bytes)
+        _record(txn, revision, scope, caller, classes, tags)
+        txn.insert("coordination", {
+            "revision_id": revision, "coord_kind": kind, "key_ref": registry.key_id, "author": caller.principal,
+            "scope": scope, "due": due, "supersedes": target if applied else None, "status": "open",
+            "session_id": caller.session_id, "transmitter_identity": transmitter,
+            "payload_bytes": payload_bytes, "sealed": txn.seal(revision, scope, "coordination", doc), **decision})
+        _ancestry_and_declarations(txn, revision, scope, caller, declarations)
+        if prior is not None:
+            _act(txn, caller, revision, target, "superseded", applied, None, transmitter)
+        txn.advance_epoch(scope)
+        txn.outbox("coordination_recorded", [revision])
+        return {"revision_id": revision, "key_id": registry.key_id, "status": "open",
+                "conflict": prior is not None and not applied, "source_classes": classes}
+
+    return _write(committer, caller, scope, request_id, "record_coordination", args, apply)
+
+
+def close(committer, caller, scope, request_id, args, transmitter):
+    def apply(txn):
+        if set(args) - CLOSE_FIELDS:
+            raise _invalid("argument")
+        declarations = _declarations(txn.conn, caller, args)
+        revision, status, receipt = (args.get(k) for k in ("revision", "to_status", "receipt_ref"))
+        target_scope, owner, session, current, _, _ = _target(txn.conn, txn.tenant_id, caller, revision)
+        if target_scope != scope:
+            raise UpmsError("not_found_or_unauthorized")
+        applied = _can_close(txn.conn, caller, revision, owner, session)
+        if status not in CLOSED:
+            raise _invalid("coordination_status")
+        if applied and (current != "open" or args.get("expected_revision", revision) != revision):
+            row = txn.conn.execute(
+                "SELECT revision_id FROM canonical.coordination_action WHERE tenant_id = %s"
+                " AND target_ref = %s AND applied ORDER BY commit_position DESC LIMIT 1",
+                (txn.tenant_id, revision)).fetchone()
+            active = row[0] if row is not None else revision
+            fields = {"current_revision": active} if authz.readable(txn.conn, caller, active) else {}
+            raise UpmsError("revision_conflict", **fields)
+        if receipt is not None and (not is_id(receipt) or not authz.readable(txn.conn, caller, receipt)):
+            raise UpmsError("not_found_or_unauthorized")
+        act = new_id()
+        classes, tags = _classes(txn, caller, args, ""), _tags(args)
+        _record(txn, act, scope, caller, classes, tags)
+        _act(txn, caller, act, revision, status, applied, receipt, transmitter)
+        _ancestry_and_declarations(txn, act, scope, caller, declarations)
+        txn.advance_epoch(scope)
+        txn.outbox("coordination_closed", [act])
+        return {"revision_id": act, "target_ref": revision, "status": status if applied else "conflict",
+                "source_classes": classes}
+
+    return _write(committer, caller, scope, request_id, "close_coordination", args, apply)
+
+
+def attribution(principal, session):
+    return principal if session is None else f"session:{session}"
+
+
+def offer_result(delivery, server_key, caller, connection_id, process_id, result, *,
+                 scope, task_ref, max_content, continuation):
+    """Release a stored offer under current eligibility, recording each page as proof."""
+    from . import reads, tokens
+    from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
+
+    committer = delivery.committer
+    tenant = committer.tenant_id
+    offer_id = result.result_id
+    offer = result.result["offer"]
+    if offer["session_id"] != caller.session_id:
+        raise UpmsError("not_found_or_unauthorized")
+    with reads_snapshot(committer) as conn:
+        scopes = reads.readable_scopes(conn, tenant, caller)
+        authz.require_scope(conn, caller, scope, "r")
+    start, expected = 0, None
+    if continuation is not None:
+        token = tokens.verify(server_key, continuation, kind="continuation", tenant=tenant,
+                              principal=caller.principal, bind=caller.session_id)
+        page = token.extra or {}
+        if page.get("o") != offer_id or token.scopes != tuple(sorted(scopes)) or type(page.get("n")) is not int:
+            raise UpmsError("position_unsatisfied", reason="token")
+        start, expected = page["n"], page["f"]
+
+    def build(bound, release_id):
+        with reads_snapshot(committer) as conn:
+            items = list(offer_items(conn, committer, caller, offer["kind"], set(offer["similar_open_records"])))
+        items = [(item, refs) for item, refs, home in items if home in scopes]
+        fingerprint = hashlib.sha256(canonical.dumps([item for item, _ in items])).hexdigest()
+        if expected is not None and fingerprint != expected:
+            raise UpmsError("position_unsatisfied", reason="offer_projection_changed")
+        total = len(items)
+
+        def page(end):
+            last = end == total
+            token = None if last else tokens.issue(
+                server_key, kind="continuation", tenant=tenant, principal=caller.principal, scopes=scopes,
+                position=0, bind=caller.session_id, extra={"o": offer_id, "n": end, "f": fingerprint})
+            rows = [item for item, _ in items[start:end]]
+            counts = {"returned": len(rows), "total": total, "remaining": total - end}
+            result = render({"key_offer": {"offer_id": offer_id, "similar_open_records": rows,
+                                           "continuation_token": token, **counts}})
+            text = DATA_NOTICE + "\nKey offer. Similar keys are proposals.\n" + "\n".join(
+                f"{r['revision_id']} by {r['author']} {render(r['key'])}" for r in rows)
+            return result, text, token, counts
+
+        fit = reads.fit_page(delivery.sizer, bound, start, total, page)
+        if fit is None:
+            raise NothingFits([], {"returned": 0, "total": total, "remaining": total - start})
+        end, (result, text, token, counts) = fit
+        refs = list(dict.fromkeys(ref for _, sources in items[start:end] for ref in sources))
+
+        def validate(txn):
+            live = list(offer_items(txn.conn, committer, caller, offer["kind"], set(offer["similar_open_records"])))
+            current = [item for item, _, home in live if home in scopes]
+            fresh = committer.open_result(txn.conn, offer_id).get("offer")
+            if fresh != offer or hashlib.sha256(canonical.dumps(current)).hexdigest() != fingerprint:
+                raise release.Reassemble()
+
+        return Content(text, refs, "cut" if token else "complete", None, counts, result=result,
+                       key_offer_ref=offer_id, validate=validate)
+
+    return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
+                         operation="record_coordination", class_limit=CLASS_LIMITS["recall"],
+                         max_content=max_content, task_ref=task_ref, scopes=scopes, home_scope=scope, build=build)
+
+
+def projection_rows(conn, committer, scopes, position, when, eligible, revision=None):
+    """Attributed record, conflict and duplicate-key fields with their supporting revisions."""
+    records = []
+    for row in conn.execute(
+            "SELECT c.revision_id, c.key_ref, c.coord_kind, c.due, c.author, c.session_id, c.sealed,"
+            " c.decision_kind, c.decision_status, c.decider, c.authority_basis_ref, c.effective_interval,"
+            " c.basis_records, c.scope, coalesce(a.requested_status, 'open'), a.revision_id, a.receipt_ref"
+            " FROM canonical.coordination c LEFT JOIN LATERAL ("
+            " SELECT revision_id, requested_status, receipt_ref FROM canonical.coordination_action"
+            " WHERE target_ref = c.revision_id AND tenant_id = c.tenant_id AND applied AND commit_position <= %s"
+            " ORDER BY commit_position DESC LIMIT 1) a ON true"
+            " WHERE c.tenant_id = %s AND c.scope = ANY(%s) AND c.commit_position <= %s"
+            " AND (a.revision_id IS NULL OR c.revision_id = %s)"
+            " ORDER BY c.commit_position DESC, c.revision_id",
+            (position, committer.tenant_id, scopes, position, revision)):
+        rev, key_id, kind, due, principal, session, sealed, *decision = row
+        d_kind, d_status, decider, authority, interval, basis, scope, status, action, receipt = decision
+        key_row = conn.execute(
+            "SELECT revision_id, system, sealed FROM canonical.key_registry_entry WHERE tenant_id = %s"
+            " AND key_id = %s", (committer.tenant_id, key_id)).fetchone()
+        if key_row is None or not all(eligible(ref) for ref in (rev, key_row[0], action) if ref is not None):
+            continue
+        key_rev, system, key_sealed = key_row
+        doc = _open(conn, committer, rev, "coordination", sealed)
+        key_doc = _open(conn, committer, key_rev, "registry", key_sealed)
+        key = Key(key_id, key_rev, scope, system, key_doc["identifier"], key_doc["labels"])
+        author = attribution(principal, session)
+        content = {"kind": kind, "key": key.public(), "value": doc["value"], "author": author, "status": status,
+                   "recorded": True, "due": _utc(due),
+                   "overdue": kind == "commitment" and status == "open" and due is not None and due < when}
+        sources = [rev, key_rev]
+        if action is not None:
+            sources.append(action)
+        if kind == "commitment" and status == "fulfilled":
+            if receipt is None:
+                content["completion"] = f"claimed fulfilled by {author}"
+            elif eligible(receipt):
+                sources.append(receipt)
+                content["completion"] = "fulfilled"
+                content["receipt_ref"] = receipt
+            else:
+                content["completion"] = "fulfilled; receipt private"
+        if d_status is not None:
+            bounds = [_utc(x) for x in (interval.lower, interval.upper)]
+            shown, labels = _decision_labels(conn, committer.tenant_id, basis, doc, d_kind, eligible)
+            sources.extend(shown)
+            content["decision"] = {
+                "status": d_status, "kind": d_kind, "decider": decider, "authority_basis_ref": authority,
+                "purpose": doc["purpose"], "effective_interval": bounds, "labels": labels,
+                "display": f"decided by {decider} under {authority} for {doc['purpose']}, effective {interval}"}
+        records.append((rev, content, sources, key, scope))
+
+    open_rows = [row for row in records if row[1]["status"] == "open"]
+    relations = {row[0]: ([], []) for row in records}
+    for i, (rev, content, _, key, scope) in enumerate(open_rows):
+        for other_rev, other, _, other_key, _ in open_rows[i + 1:]:
+            if content["kind"] != other["kind"]:
+                continue
+            same = key.key_id == other_key.key_id
+            if same and (content["kind"] == "ownership_claim" or content["value"] != other["value"]):
+                relations[rev][0].append({"revision_id": other_rev, "author": other["author"],
+                                          "reason": "same_key", "sources": [other_rev, other_key.revision]})
+                relations[other_rev][0].append({"revision_id": rev, "author": content["author"],
+                                                "reason": "same_key", "sources": [rev, key.revision]})
+            if not same and any(similar(a, b) for a in key.terms() for b in other_key.terms()):
+                relations[rev][1].append((other_rev, other_key.revision))
+                relations[other_rev][1].append((rev, key.revision))
+
+    for act, target, status, owner, session in conn.execute(
+            "SELECT a.revision_id, a.target_ref, a.requested_status, r.owner, a.session_id"
+            " FROM canonical.coordination_action a JOIN canonical.record r USING (tenant_id, revision_id)"
+            " WHERE a.tenant_id = %s AND NOT a.applied AND a.commit_position <= %s"
+            " AND r.home_scope = ANY(%s) ORDER BY a.commit_position, a.revision_id",
+            (committer.tenant_id, position, scopes)):
+        if not eligible(act) or not eligible(target):
+            continue
+        if target in relations:
+            relations[target][0].append({"revision_id": act, "author": attribution(owner, session),
+                                         "reason": "unauthorized_" + status, "sources": [act]})
+        if act in relations:
+            target_owner = conn.execute(
+                "SELECT author, session_id, key_ref FROM canonical.coordination WHERE revision_id = %s",
+                (target,)).fetchone()
+            if target_owner is not None:
+                principal, session, key_ref = target_owner
+                if eligible(key_ref):
+                    relations[act][0].append({"revision_id": target, "author": attribution(principal, session),
+                                              "reason": "unauthorized_" + status, "sources": [target, key_ref]})
+
+    for rev, content, sources, _key, scope in records:
+        if revision is not None and rev != revision:
+            continue
+        conflicts, duplicates = relations[rev]
+        for conflict in conflicts:
+            sources.extend(conflict.pop("sources"))
+        for other, registry in duplicates:
+            sources.extend((other, registry))
+        content["conflicts"] = conflicts
+        content["possible_duplicate_key"] = [other for other, _ in duplicates]
+        yield rev, content, list(dict.fromkeys(sources)), scope
+
+
+def _decision_labels(conn, tenant, basis, document, kind, eligible):
+    """One decision-status owner for hubs and targeted inspection.
+
+    A 13b author retraction feeds withdrawn_basis here. Coordination withdrawals
+    already use the same hook.
+    """
+    labels, sources = [], []
+    if document["interpretation_basis"]:
+        labels.append("cites an interpretation")
+    if kind == "outcome":
+        labels.append("evidential routes: none recorded in Slice 1")
+    for target, act in withdrawn_basis(conn, tenant, basis):
+        if eligible(target) and eligible(act):
+            sources.extend((target, act))
+    if sources:
+        labels.append("cites a withdrawn record")
+    return sources, labels
+
+
+def withdrawn_basis(conn, tenant, basis):
+    return conn.execute(
+        "SELECT c.revision_id, a.revision_id FROM canonical.coordination c"
+        " JOIN canonical.coordination_action a ON a.target_ref = c.revision_id AND a.tenant_id = c.tenant_id"
+        " JOIN canonical.record r ON r.revision_id = a.revision_id"
+        " WHERE c.tenant_id = %s AND c.revision_id = ANY(%s) AND a.applied"
+        " AND a.requested_status = 'withdrawn' AND c.author = r.owner"
+        " AND c.session_id IS NOT DISTINCT FROM a.session_id",
+        (tenant, basis))

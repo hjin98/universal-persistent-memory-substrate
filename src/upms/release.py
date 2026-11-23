@@ -103,6 +103,7 @@ class Allowance:
 
     task_key: str
     initial: int
+    legacy_key: str | None = None
 
 
 class Overdrawn(Exception):
@@ -122,22 +123,26 @@ def allowance_remaining(conn: psycopg.Connection, tenant: str, session_id: str, 
     release's ``C_ref`` for the task. Inside a release's transaction (``txn``) the task's row is
     created if new and locked, so concurrent releases of one task draw down one after another
     (§10.10)."""
+    keys = [allowance.task_key]
+    if allowance.legacy_key is not None:
+        keys.append(allowance.legacy_key)
     if txn is not None:
-        # The task's lock for the rest of the transaction; the row stays append-only, so the lock
-        # is advisory rather than a row lock, which would need UPDATE on the table.
+        # Serialize the check and debit. Historical grants remain append-only.
         txn.conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                          (f"upms/task_allowance|{tenant}|{session_id}|{allowance.task_key}",))
+    row = conn.execute("SELECT content_ref_tokens FROM canonical.task_allowance WHERE tenant_id = %s"
+                       " AND session_id = %s AND task_key = ANY(%s)"
+                       " ORDER BY (task_key = %s) DESC LIMIT 1",
+                       (tenant, session_id, keys, allowance.task_key)).fetchone()
+    granted = allowance.initial if row is None else row[0]
+    if txn is not None:
         txn.conn.execute(
             "INSERT INTO canonical.task_allowance (tenant_id, session_id, task_key, commit_position,"
             " committed_at, content_ref_tokens) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-            (tenant, session_id, allowance.task_key, txn.position, txn.committed_at, allowance.initial))
-    row = conn.execute("SELECT content_ref_tokens FROM canonical.task_allowance WHERE tenant_id = %s"
-                       " AND session_id = %s AND task_key = %s",
-                       (tenant, session_id, allowance.task_key)).fetchone()
-    granted = allowance.initial if row is None else row[0]
+            (tenant, session_id, allowance.task_key, txn.position, txn.committed_at, granted))
     spent = conn.execute("SELECT coalesce(sum(c_ref), 0) FROM canonical.release WHERE tenant_id = %s"
-                         " AND session_id = %s AND task_key = %s",
-                         (tenant, session_id, allowance.task_key)).fetchone()[0]
+                         " AND session_id = %s AND task_key = ANY(%s)",
+                         (tenant, session_id, keys)).fetchone()[0]
     return max(0, granted - int(spent))
 
 
@@ -171,7 +176,8 @@ def hold(committer: Committer, *, scopes: list[str], connection_id: str, process
 def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation: str,
            items: list[str], plan_ref: str | None = None, release_id: str | None = None,
            sizes: Sizes | None = None, allowance: Allowance | None = None,
-           require_all: bool = False) -> dict:
+           require_all: bool = False, hub_lines: list[str] | None = None,
+           key_offer_ref: str | None = None, validate: Callable | None = None) -> dict:
     """Commit the release record for ``items`` (record revisions) under ``held`` (§13.1, §13.2).
 
     Each item must still be readable by the caller at this commit; an item that
@@ -188,7 +194,8 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
     """
     try:
         return _internal(committer, lambda txn: _commit(txn, held, caller, operation, items, plan_ref,
-                                                        release_id, sizes, allowance, require_all))
+                                                        release_id, sizes, allowance, require_all,
+                                                        hub_lines, key_offer_ref, validate))
     except UpmsError:
         raise
     except psycopg.Error:
@@ -197,7 +204,8 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
 
 def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: list[str],
             plan_ref: str | None, release_id: str | None, sizes: Sizes | None,
-            allowance: Allowance | None, require_all: bool) -> dict:
+            allowance: Allowance | None, require_all: bool, hub_lines: list[str] | None,
+            key_offer_ref: str | None, validate: Callable | None) -> dict:
     state, scopes, recorded, _ = _state(txn.conn, txn.tenant_id, held.right_id)
     if state != "held":
         raise UpmsError("release_revoked")
@@ -226,6 +234,8 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
         # The epochs moved since the check: the read above is the revalidation (§13.2).
         txn.conn.execute("UPDATE canonical.release_right SET barrier_epochs_at_check = %s"
                          " WHERE right_id = %s", (Jsonb(current), held.right_id))
+    if validate is not None:
+        validate(txn)
     if allowance is not None:
         if caller.session_id is None or sizes is None:
             raise ValueError("a task allowance belongs to a session's sized release")
@@ -234,7 +244,7 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
             raise Overdrawn(left)
     release_id = release_id or new_id()
     _release_row(txn, release_id, sorted(scopes)[0], caller, operation, "content", released, plan_ref,
-                 sizes, allowance)
+                 sizes, allowance, hub_lines, key_offer_ref)
     txn.conn.execute("UPDATE canonical.release_right SET state = 'committed', release_id = %s"
                      " WHERE right_id = %s", (release_id, held.right_id))
     return {"release_id": release_id, "released": released,
@@ -243,13 +253,18 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
 
 def _release_row(txn: Txn, release_id: str, home_scope: str, caller: authz.Caller, operation: str,
                  kind: str, released: list[str], plan_ref: str | None, sizes: Sizes | None,
-                 allowance: Allowance | None) -> None:
+                 allowance: Allowance | None, hub_lines: list[str] | None = None,
+                 key_offer_ref: str | None = None) -> None:
     txn.insert("record", {"revision_id": release_id, "logical_id": release_id, "kind": "release",
                           "home_scope": home_scope, "owner": caller.principal, "schema_version": 1,
                           "source_classes": ["M"] if caller.session_id else ["A"]})
     row = {"release_id": release_id, "principal": caller.principal, "session_id": caller.session_id,
            "operation": operation, "plan_ref": plan_ref, "released_revisions": released,
            "entry_kind": kind}
+    if hub_lines:
+        row["released_hub_lines"] = hub_lines
+    if key_offer_ref is not None:
+        row["key_offer_ref"] = key_offer_ref
     if sizes is not None:
         row.update(c_ref=sizes.c_ref, e_ref=sizes.e_ref, size_unit=sizes.unit)
     if allowance is not None:

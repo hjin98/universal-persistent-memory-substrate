@@ -95,3 +95,40 @@ def latest(conn, committer, store, *, caller, scope: str, task_ref: str) -> dict
     target = reads.target(conn, caller, committer.tenant_id, revision)
     _, payload = attributed(conn, caller, reads._text(committer, store, target), witness=witness, session=session)
     return {"revision_id": revision, "payload": payload}
+
+
+def latest_rows(conn, tenant, scopes, position, task_hmac=None):
+    """Latest as of the cut, including closed tasks so they can displace older open ones."""
+    return conn.execute(
+        "SELECT DISTINCT ON (r.home_scope, e.checkpoint_task_key)"
+        " e.revision_id, r.home_scope, e.witness_principal, e.session_id, e.commit_position"
+        " FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
+        " WHERE e.tenant_id = %s AND r.home_scope = ANY(%s) AND e.channel = 'task_checkpoint'"
+        " AND e.checkpoint_task_key IS NOT NULL AND e.commit_position <= %s"
+        " AND (%s::bytea IS NULL OR e.checkpoint_task_key = %s)"
+        " ORDER BY r.home_scope, e.checkpoint_task_key, e.commit_position DESC",
+        (tenant, scopes, position, task_hmac, task_hmac))
+
+
+def project(conn, committer, store, caller, revision):
+    """Return the display document and its supporting revisions. The cut stays internal."""
+    from . import authz, reads
+
+    target = reads.target(conn, caller, committer.tenant_id, revision)
+    author, document = attributed(conn, caller, reads._text(committer, store, target),
+                                  witness=target.witness, session=target.session_id)
+    cut = document.pop("watermark_position")
+    sources = [revision]
+
+    def shown(refs):
+        visible = [ref for ref in refs if is_id(ref) and authz.readable(conn, caller, ref)]
+        sources.extend(visible)
+        return visible
+
+    for field in REF_LISTS:
+        document[field] = shown(document[field])
+    for work in document["confirmed_work"]:
+        work["evidence_refs"] = shown(work["evidence_refs"])
+        if "claimed_by" in work:
+            work["status"] = f"claimed by {author}"
+    return cut, {"author": author, **document}, list(dict.fromkeys(sources))

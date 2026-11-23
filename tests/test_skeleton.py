@@ -19,7 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-from upms import capture, daemon, delivery, mcp, refsize, release, tokens
+from upms import authz, capture, daemon, delivery, mcp, refsize, release, tokens
 from upms.errors import UpmsError
 from upms.ids import new_id
 
@@ -166,7 +166,9 @@ class Notes(SessionCase):
         env = self.envelope(out)
         self.assertEqual(set(env["result"]), {"revision_id", "spans", "source_classes", "declarations", "replayed"})
         row = self.release_row(env["release_record_ref"])
-        self.assertEqual(row[:5], ("size_only", 0, SIZER.count(out["envelope"]), SIZER.identity, "task:t1"))
+        key = self.inst.delivery.allowance(authz.Caller(self.ids["owner"], self.mcp.session_id), "t1").task_key
+        self.assertNotEqual(key, "task:t1")
+        self.assertEqual(row[:5], ("size_only", 0, SIZER.count(out["envelope"]), SIZER.identity, key))
         self.assertEqual(env["sizes"], {"content_ref": 0, "envelope_ref": row[2]})
 
     def test_a_retry_returns_the_same_note_with_a_new_entry(self):
@@ -348,7 +350,8 @@ class Expand(SessionCase):
         for t in threads:
             t.join(60)
         spent = self.sql("SELECT coalesce(sum(c_ref), 0) FROM canonical.release WHERE session_id = %s"
-                         " AND task_key = 'task:t-a'", (self.mcp.session_id,))[0][0]
+                         " AND task_key = %s", (self.mcp.session_id, self.inst.delivery.allowance(
+                             authz.Caller(self.ids["owner"], self.mcp.session_id), "t-a").task_key))[0][0]
         self.assertLessEqual(spent, 3000)
         limited = [json.loads(o["result"]["envelope"]) for o in outs if "result" in o]
         self.assertTrue(any(e["status"] == "budget_limited" for e in limited))
@@ -612,7 +615,8 @@ class McpServer(SessionCase):
         self.assertEqual(row, [("codex", "0.166.0")])
         tools = self.rpc(s, out, "tools/list")["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["upms_save_note", "upms_save_checkpoint",
-                         "upms_add_rendering", "upms_expand", "upms_explain_access"])
+                         "upms_add_rendering", "upms_expand", "upms_explain_access", "upms_record_coordination",
+                         "upms_close_coordination", "upms_get_overview", "upms_get_context"])
 
     def test_tool_definitions_and_the_procedure_fit_their_budgets(self):
         """CM-7 (stand-in sizes; the pinned tokenizer's run is ``Tokenizer``)."""

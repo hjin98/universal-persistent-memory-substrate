@@ -36,7 +36,8 @@ class Edit:
             "SELECT s.byte_start, s.byte_end FROM canonical.span s"
             " JOIN canonical.event e USING (tenant_id, revision_id)"
             " JOIN canonical.record r USING (tenant_id, revision_id)"
-            " WHERE s.tenant_id = %s AND s.revision_id = %s AND s.span_no = %s AND r.kind = 'event'",
+            " WHERE s.tenant_id = %s AND s.revision_id = %s AND s.span_no = %s AND r.kind = 'event'"
+            " AND e.channel <> 'task_checkpoint'",
             (tenant, self.revision, self.span)).fetchone()
         if row is None:
             raise UpmsError("not_found_or_unauthorized")

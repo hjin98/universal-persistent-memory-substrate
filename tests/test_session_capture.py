@@ -238,7 +238,7 @@ class Checkpoints(CaptureCase):
         rev = self.checkpoint(v, declarations=NONE)["result"]["revision_id"]
         args = {"revision": rev, "detail": "index"}
         pieces = []
-        for _ in range(20):
+        for _ in range(40):   # about 20 pages; header sizes vary, so leave headroom
             out = self.expand(**args, max_content=1900)
             env = self.envelope(out)
             self.assertIn(env["status"], ("cut", "complete"))

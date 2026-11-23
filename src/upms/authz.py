@@ -144,11 +144,13 @@ def _record_grant(grant: dict, own: bool) -> set[str]:
 
 def _target(conn: psycopg.Connection, revision_id: str):
     return conn.execute(
-        "SELECT r.home_scope, r.owner, r.restriction_tags, r.archive_state, e.session_id,"
+        "SELECT r.home_scope, r.owner, r.restriction_tags, r.archive_state, coalesce(e.session_id, c.session_id, a.session_id),"
         "       r.tenant_id, r.kind,"
         "       EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.logical_or_revision_id IN"
         "               (r.revision_id, r.logical_id))"
         " FROM canonical.record r LEFT JOIN canonical.event e ON e.revision_id = r.revision_id"
+        " LEFT JOIN canonical.coordination c ON c.revision_id = r.revision_id"
+        " LEFT JOIN canonical.coordination_action a ON a.revision_id = r.revision_id"
         " WHERE r.revision_id = %s", (revision_id,)).fetchone()
 
 

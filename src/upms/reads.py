@@ -133,6 +133,47 @@ def read_snapshot(conninfo: str) -> psycopg.Connection:
     return conn
 
 
+
+def readable_scopes(conn, tenant, caller):
+    """Scopes visible to this reader under the current scope and session policy."""
+    scopes = []
+    for scope, in conn.execute("SELECT scope_id FROM canonical.scope WHERE tenant_id = %s ORDER BY scope_id",
+                               (tenant,)):
+        try:
+            authz.require_scope(conn, caller, scope, "r")
+        except UpmsError as error:
+            if error.code not in ("not_found_or_unauthorized", "forbidden", "scope_contained"):
+                raise
+        else:
+            scopes.append(scope)
+    return scopes
+
+
+def fit_page(sizer, bound, start, total, page):
+    """Fit a contiguous page and preserve the exact rendering measured for release."""
+    if not 0 <= start <= total:
+        raise UpmsError("position_unsatisfied", reason="token")
+    def fits(parts):
+        return sizer.count(parts[0]) + sizer.count(parts[1]) <= bound
+
+    if start == total:
+        parts = page(total)
+        return (total, parts) if fits(parts) else None
+    best = None
+    # Accumulate from the front. This avoids tokenizing an unbounded candidate result.
+    for end in range(start + 1, total + 1):
+        parts = page(end)
+        if not fits(parts):
+            # The terminal page can be smaller because it carries no continuation.
+            if end == total - 1:
+                last = page(total)
+                if fits(last):
+                    return total, last
+            break
+        best = end, parts
+    return best
+
+
 def _eligible(committer: Committer, caller: authz.Caller, revision: object) -> Target:
     with read_snapshot(committer.conninfo) as c:
         return target(c, caller, committer.tenant_id, revision)

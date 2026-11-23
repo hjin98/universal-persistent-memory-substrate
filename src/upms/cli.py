@@ -42,6 +42,7 @@ import getpass
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import psycopg
@@ -133,6 +134,28 @@ def _default_config() -> str:
                                                          "config.toml")
 
 
+
+def _print_released(client, reply):
+    envelope = json.loads(reply["envelope"])
+    if envelope["error"] is not None:
+        print(f"upms: refused: {envelope['error']['error']}", file=sys.stderr)
+        return 1
+    right = reply.get("right_id")
+    if right is None:
+        print(json.dumps(envelope, sort_keys=True))
+        return 0
+    client.call("begin_send", right_id=right)
+    # A connection lost during a bounded write must take its send owner with it.
+    timer = threading.Timer(1.0, os._exit, (3,))
+    timer.start()
+    try:
+        print(reply["envelope"], reply["result"], reply["content"], sep="\n", flush=True)
+    finally:
+        timer.cancel()
+    client.call("end_send", right_id=right)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         disable_dumps()
@@ -151,6 +174,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("text", nargs="?")
     p.add_argument("--file")
     sub.add_parser("save-checkpoint", help="enter a structured checkpoint directly from standard input")
+    sub.add_parser("record-coordination", help="read a key offer or record coordination from JSON on stdin")
+    sub.add_parser("close-coordination", help="close coordination with JSON on stdin")
+    for command in ("overview", "context"):
+        p = sub.add_parser(command)
+        if command == "overview":
+            p.add_argument("--level", choices=("L0", "L1"), default="L0")
+            p.add_argument("--scope")
+        p.add_argument("--task-ref")
+        p.add_argument("--detail", choices=("index", "excerpt", "full"))
+        p.add_argument("--max-content", type=int)
+        p.add_argument("--continuation-token")
     p = sub.add_parser("set-session-grant")
     p.add_argument("session_id")
     p.add_argument("--expected-revision", type=int, required=True, help="0 selects the configured default")
@@ -198,6 +232,24 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"upms: refused: {envelope['error']['error']}", file=sys.stderr)
                     return 1
                 print(envelope["result"]["revision_id"])
+            elif a.cmd in ("record-coordination", "close-coordination"):
+                try:
+                    fields = json.load(sys.stdin)
+                    if not isinstance(fields, dict):
+                        raise ValueError
+                except (ValueError, UnicodeError):
+                    print("upms: invalid coordination input", file=sys.stderr)
+                    return 2
+                fields.setdefault("request_id", new_id())
+                return _print_released(cl, cl.call(a.cmd.replace("-", "_"), **fields))
+            elif a.cmd in ("overview", "context"):
+                fields = {k: getattr(a, k) for k in ("task_ref", "detail", "max_content", "continuation_token")
+                          if getattr(a, k) is not None}
+                if a.cmd == "overview":
+                    fields.update(level=a.level)
+                    if a.scope is not None:
+                        fields["scope"] = a.scope
+                return _print_released(cl, cl.call("get_" + a.cmd, **fields))
             elif a.cmd == "set-session-grant":
                 grant = {right: right in a.allow for right in bootstrap.DEFAULT_SESSION_GRANT}
                 r = cl.call("set_session_grant", session_id=a.session_id, request_id=new_id(),

@@ -22,6 +22,7 @@ SUPPORT_TABLES = {"principal", "session", "result_record",
                   "instance_config",     # instance configuration revisions (§17; reading I-70)
                   "task_allowance",      # session task allowances (§10.10; reading I-73)
                   "session_grant",       # revision history (§4.4, §14.1)
+                  "coordination_action", # attributed close and supersession attempts (§12.1)
                   "e1_pruning_incident"}  # a detected false-negative prune (§9.3; reading I-90)
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
@@ -34,6 +35,11 @@ class AppliedSchema(DbCase):
         tables = {r[0] for r in self.sql(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'canonical'")}
         self.assertEqual(tables, SPEC_TABLES | SUPPORT_TABLES)
+
+    def test_overview_support_table_is_core_private(self):
+        self.assertEqual(self.sql("SELECT to_regclass('serving.hub_change')::text"), [("serving.hub_change",)])
+        self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', 'serving.hub_change', 'SELECT')"),
+                         [(False,)])
 
     def test_rerun_is_noop(self):
         report = migrate.migrate(self.super_dsn)

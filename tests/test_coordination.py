@@ -1,0 +1,345 @@
+"""Increment 13a branches of DEC-1/DEC-0, COORD-1, T55, T63, T64-sum, X1, X30 and W-6."""
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from unittest import mock
+
+from upms import authz, cli, coordination, delivery, mcp, refsize
+from upms.ids import new_id
+
+from .test_session_capture import CaptureCase, NONE
+
+
+class CoordinationCase(CaptureCase):
+    def send(self, conn, operation, **args):
+        out = self.ok(conn, operation, **args)
+        if out["right_id"] is not None:
+            self.ok(conn, "begin_send", right_id=out["right_id"])
+            self.ok(conn, "end_send", right_id=out["right_id"])
+        return out
+
+    def offer(self, conn=None, **fields):
+        conn = conn or self.mcp
+        args = {"kind": "commitment", "key": "test " + new_id(), "value": "implementation due",
+                "declarations": NONE, **fields}
+        out = self.send(conn, "record_coordination", request_id=new_id(), **args)
+        offer = json.loads(out["result"])["key_offer"]
+        self.assertIsNone(self.envelope(out)["error"])
+        return args, offer
+
+    def write(self, args, offer, choice, conn=None, **options):
+        wire = {**args, "key_offer_ref": offer["offer_id"], "key_choice": choice, **options}
+        wire.setdefault("request_id", new_id())
+        out = self.send(conn or self.mcp, "record_coordination", **wire)
+        return self.envelope(out)
+
+    def create(self, conn=None, choice=None, **fields):
+        args, offer = self.offer(conn, **fields)
+        label = args["key"] if isinstance(args["key"], str) else args["key"].get("identifier", "label")
+        env = self.write(args, offer, choice or {"new": {"label": label, "language": "en"}}, conn)
+        self.assertIsNone(env["error"])
+        return env["result"]
+
+    def close_record(self, revision, to_status="fulfilled", conn=None, **fields):
+        out = self.send(conn or self.mcp, "close_coordination",
+                        **{"revision": revision, "to_status": to_status,
+                           "request_id": new_id(), "declarations": NONE, **fields})
+        return self.envelope(out)
+
+    def line(self, revision, conn=None, detail="excerpt"):
+        out = self.send(conn or self.mcp, "expand", revision=revision, detail=detail)
+        self.assertIsNone(self.envelope(out)["error"])
+        self.assertIsNotNone(out["result"], self.envelope(out))
+        return json.loads(out["result"])["lines"][0]
+
+
+class KeysAndConflicts(CoordinationCase):
+    def test_T55_W6_key_choices_system_key_and_duplicate_registry(self):
+        label = f"driver-{new_id()}"
+        first = self.create(key=label, kind="ownership_claim")
+        args, offer = self.offer(key=label, kind="ownership_claim")
+        self.assertIn(first["revision_id"], {r["revision_id"] for r in offer["similar_open_records"]})
+        duplicate = self.write(args, offer, {"new": {"label": label, "language": "en"}})
+        self.assertEqual(duplicate["error"], {"error": "revision_conflict", "reason": "duplicate_key"})
+        second = self.write(args, offer, {"reuse": first["key_id"]})["result"]
+        self.assertEqual(second["key_id"], first["key_id"])
+        line = self.line(first["revision_id"])
+        self.assertIn(second["revision_id"], [entry["revision_id"] for entry in line["conflicts"]])
+        third = self.write(args, offer, {"supersede": second["revision_id"]})["result"]
+        self.assertEqual(third["key_id"], first["key_id"])
+        self.assertEqual(self.line(second["revision_id"])["status"], "superseded")
+        syskey = {"system": "issue tracker", "identifier": new_id()}
+        system = self.create(key=syskey, choice={"new": {"label": "接口", "language": "zh-Hans"}})
+        shown = self.line(system["revision_id"])["key"]
+        self.assertEqual(shown, {"key_id": system["key_id"], **syskey, "labels": {"zh-hans": "接口"}})
+        sealed = self.sql("SELECT sealed FROM canonical.key_registry_entry WHERE key_id = %s", (system["key_id"],))[0][0]
+        self.assertNotIn("接口".encode(), bytes(sealed))
+
+    def test_T55_V38_same_key_conflict_duplicate_cue_and_overdue(self):
+        label = "runtime " + new_id()
+        first = self.create(key=label, value="first view", due="2000-01-01T00:00:00Z")
+        second = self.create(key=label, value="second view", choice={"reuse": first["key_id"]})
+        other = self.create(key=label + " alternative", value="a different key")
+        for this, peer in ((first, second), (second, first)):
+            line = self.line(this["revision_id"])
+            self.assertEqual(line["kind"], "commitment")
+            self.assertEqual(line["author"], "session:" + self.mcp.session_id)
+            self.assertIn("M", line["source_classes"])
+            self.assertIn({"reason": "same_key", "revision_id": peer["revision_id"], "author": line["author"]},
+                          line["conflicts"])
+            self.assertIn(other["revision_id"], line["possible_duplicate_key"])
+            self.assertNotIn(other["revision_id"], [c["revision_id"] for c in line["conflicts"]])
+        overdue = self.line(first["revision_id"])
+        self.assertEqual((overdue["due"], overdue["overdue"], overdue["status"], overdue["value"]),
+                         ("2000-01-01T00:00:00+00:00", True, "open", "first view"))
+
+    def test_X30_V21_V22_wrong_session_conflict_and_direct_curator(self):
+        direct = self.connection("cli")
+        first = self.create(direct)
+        label = self.line(first["revision_id"])["key"]["labels"]["en"]
+        args, offer = self.offer(key=label)
+        conflicting = self.write(args, offer, {"supersede": first["revision_id"]})["result"]
+        self.assertTrue(conflicting["conflict"])
+        self.assertEqual(self.line(first["revision_id"])["status"], "open")
+        self.assertIn("unauthorized_superseded", [c["reason"] for c in self.line(first["revision_id"])["conflicts"]])
+        close = self.close_record(first["revision_id"], expected_revision=new_id())
+        self.assertEqual(close["result"]["status"], "conflict")
+        self.assertEqual(self.line(first["revision_id"])["status"], "open")
+        args, offer = self.offer(direct, key=label)
+        successor = self.write(args, offer, {"supersede": conflicting["revision_id"]}, direct)["result"]
+        self.assertFalse(successor["conflict"])
+        self.assertEqual(self.line(conflicting["revision_id"])["status"], "superseded")
+
+    def test_X30_duplicate_cue_does_not_name_a_restricted_source(self):
+        label = "connector " + new_id()
+        first = self.create(key=label)
+        second = self.create(key=label + " modified")
+        self.assertIn(second["revision_id"], self.line(first["revision_id"])["possible_duplicate_key"])
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s",
+                 (second["revision_id"],))
+        self.assertNotIn(second["revision_id"], json.dumps(self.line(first["revision_id"])))
+
+    def test_key_offer_all_pages_required_and_retry_rechecks_eligibility(self):
+        label = "offer command " + new_id()
+        existing = [self.create(key=f"{label} {i}") for i in range(4)]
+        args = {"kind": "commitment", "key": label, "value": "offer only", "declarations": NONE}
+        rid = new_id()
+        before = self.sql("SELECT (SELECT count(*) FROM canonical.coordination),"
+                          " (SELECT count(*) FROM canonical.key_registry_entry),"
+                          " (SELECT count(*) FROM canonical.coordination_action)")
+        first = self.send(self.mcp, "record_coordination", request_id=rid, max_content=530, **args)
+        offer = json.loads(first["result"])["key_offer"]
+        self.assertGreater(offer["remaining"], 0)
+        self.assertEqual(self.sql("SELECT (SELECT count(*) FROM canonical.coordination),"
+                                  " (SELECT count(*) FROM canonical.key_registry_entry),"
+                                  " (SELECT count(*) FROM canonical.coordination_action)"), before)
+        env = self.write(args, offer, {"reuse": existing[0]["key_id"]})
+        self.assertEqual(env["error"], {"error": "plan_invalid", "reason": "key_offer_incomplete"})
+        counts = [offer["returned"]]
+        while offer["continuation_token"]:
+            out = self.send(self.mcp, "record_coordination", continuation_token=offer["continuation_token"],
+                            max_content=530)
+            offer = json.loads(out["result"])["key_offer"]
+            counts.append(offer["returned"])
+        self.assertEqual(sum(counts), len(existing))
+        self.assertIsNone(self.write(args, offer, {"reuse": existing[0]["key_id"]})["error"])
+        hidden = existing[1]["revision_id"]
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (hidden,))
+        retry = self.send(self.mcp, "record_coordination", request_id=rid, **args)
+        later = json.loads(retry["result"])["key_offer"]
+        self.assertEqual(offer["offer_id"], later["offer_id"])
+        self.assertNotIn(hidden, retry["result"])
+        self.assertIn(later["offer_id"], [r[0] for r in self.sql(
+            "SELECT key_offer_ref FROM canonical.release WHERE release_id = %s",
+            (self.envelope(retry)["release_record_ref"],))])
+
+
+class DecisionIntegrity(CoordinationCase):
+    def decision(self, basis=(), **changes):
+        return {"status": "reported", "decision_kind": "outcome", "decider": self.ids["owner"],
+                "authority_basis_ref": new_id(), "purpose": "schedule the change",
+                "effective_interval": ["2025-01-01T00:00:00Z", None], "basis_records": list(basis), **changes}
+
+    def record_decision(self, decision, conn=None):
+        args, offer = self.offer(conn, kind="decision", decision=decision)
+        return self.write(args, offer, {"new": {"label": args["key"], "language": "en"}}, conn)
+
+    def test_X19_DEC0_records_only_exact_readable_basis_and_allowed_statuses(self):
+        hidden = self.direct("hidden basis")
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (hidden,))
+        read = self.direct("visible basis")
+        logical = self.sql("SELECT logical_id FROM canonical.record WHERE revision_id = %s", (read,))[0][0]
+        for decision, code, reason in (
+            (self.decision([hidden]), "basis_invalid", "absent_or_unreadable"),
+            (self.decision([new_id()]), "basis_invalid", "absent_or_unreadable"),
+            (self.decision([logical]), "basis_invalid", "not_exact_revision"),
+            (self.decision(decision_kind="finalization"), "decision_kind_unsupported", None),
+            (self.decision(decision_kind="override"), "decision_kind_unsupported", None),
+            (self.decision(decision_kind="resolution"), "decision_kind_unsupported", None),
+            (self.decision(status="validated"), "validated_not_accepted", None),
+            (self.decision(status="recorded", decision_kind="external"), "decision_kind_unsupported", None),
+        ):
+            env = self.record_decision(decision)
+            self.assertEqual(env["error"], {"error": code, **({"reason": reason} if reason else {})})
+            self.assertIsNone(env["result"])
+
+    def test_DEC1_command_line_and_session_exposure_reported_outcome(self):
+        conn = self.connection("cli")
+        for ref in (None, new_id()):
+            result = self.record_decision(self.decision(status="recorded", exposure_ref=ref), conn)
+            self.assertEqual(result["error"], {"error": "exposure_required"})
+        direct_view = self.send(conn, "get_overview")
+        good = self.envelope(direct_view)["release_record_ref"]
+        original, = self.sql("SELECT commit_position FROM canonical.release WHERE release_id = %s", (good,))[0]
+        self.sql("UPDATE canonical.release SET commit_position = %s WHERE release_id = %s", (10**12, good))
+        try:
+            result = self.record_decision(self.decision(status="recorded", exposure_ref=good), conn)
+            self.assertEqual(result["error"], {"error": "exposure_required"})
+        finally:
+            self.sql("UPDATE canonical.release SET commit_position = %s WHERE release_id = %s", (original, good))
+        for end in (conn, self.mcp):
+            result = self.record_decision(self.decision(status="recorded", exposure_ref=good), end)
+            self.assertIsNone(result["error"])
+            rev = result["result"]["revision_id"]
+            line = self.line(rev)
+            d = line["decision"]
+            self.assertEqual(d["status"], "recorded")
+            self.assertEqual(d["labels"], ["evidential routes: none recorded in Slice 1"])
+            self.assertIn("effective", d["display"])
+            self.assertNotIn("in force", d["display"])
+            if end == self.mcp:
+                exposure, edge = self.sql(
+                    "SELECT c.exposure_ref, a.parent_ref FROM canonical.coordination c"
+                    " JOIN canonical.ancestry_edge a ON a.child_revision = c.revision_id"
+                    " WHERE c.revision_id = %s", (rev,))[0]
+                self.assertEqual(exposure, edge)
+                self.assertTrue(exposure.startswith("releases:"))
+        reported = self.record_decision(self.decision(), conn)["result"]["revision_id"]
+        self.assertEqual(self.line(reported)["decision"]["status"], "reported")
+
+    def test_DEC1_interpretation_and_later_withdrawal_labels(self):
+        event = self.direct("source of an interpretation")
+        rendering = self.send(self.mcp, "add_rendering", request_id=new_id(), of_revision=event, of_span=0,
+                              declarations=NONE, edits=[{"insert_at": 0, "text": "I infer ", "link_ref": event,
+                                                         "basis": "authored inference"}])
+        ref = self.envelope(rendering)["result"]["revision_id"]
+        err = self.record_decision(self.decision([ref], status="recorded"))["error"]
+        self.assertEqual(err, {"error": "basis_invalid", "reason": "interpretation"})
+        rev = self.record_decision(self.decision([ref]))["result"]["revision_id"]
+        self.assertIn("cites an interpretation", self.line(rev)["decision"]["labels"])
+        basis = self.create()["revision_id"]
+        dec = self.record_decision(self.decision([basis]))["result"]["revision_id"]
+        self.assertNotIn("cites a withdrawn record", self.line(dec)["decision"]["labels"])
+        self.assertIsNone(self.close_record(basis, "withdrawn")["error"])
+        self.assertIn("cites a withdrawn record", self.line(dec)["decision"]["labels"])
+        later = self.record_decision(self.decision([basis]))
+        self.assertIsNone(later["error"])
+        self.assertIn("cites a withdrawn record", self.line(later["result"]["revision_id"])["decision"]["labels"])
+
+
+class AgentWrites(CoordinationCase):
+    def test_X1_DECL_M_both_coordination_writes_and_equal_refusals(self):
+        ref = self.direct("tagged reference")
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (ref,))
+        target = self.create()["revision_id"]
+        core = {"kind": "blocker", "key": new_id(), "value": "blocked"}
+        for op, fields in (("record_coordination", core),
+                           ("close_coordination", {"revision": target, "to_status": "released"})):
+            env = self.envelope(self.send(self.mcp, op, request_id=new_id(), **fields))
+            self.assertEqual(env["error"], {"error": "declarations_required"})
+            for revision in (ref, new_id()):
+                env = self.envelope(self.send(self.mcp, op, request_id=new_id(), **fields,
+                                              declarations=[{"kind": "referent", "referent_ref": revision}]))
+                self.assertEqual(env["error"], {"error": "declaration_referent_unreadable"})
+            ok = self.send(self.mcp, op, request_id=new_id(), **fields, declarations=NONE)
+            self.assertIsNone(self.envelope(ok)["error"])
+
+    def test_T64_sum_X26_T63_provenance_and_accounted_acknowledgements(self):
+        direct = self.direct("relayed exposure")
+        external = self.note(text="external exposure", marks=[[0, 17, "X"]])["result"]["revision_id"]
+        self.expand(revision=direct)
+        self.expand(revision=external)
+        writer = self.session()
+        args, offer = self.offer(writer)
+        rid = new_id()
+        wire = {**args, "request_id": rid, "key_offer_ref": offer["offer_id"],
+                "key_choice": {"new": {"label": args["key"], "language": "en"}}}
+        one = self.send(writer, "record_coordination", **wire)
+        env = self.envelope(one)
+        result = env["result"]
+        self.assertEqual(result["source_classes"], ["M", "R", "X"])
+        self.assertNotIn(args["value"], one["envelope"])
+        self.assertEqual(self.release_row(env["release_record_ref"])[:2], ("size_only", 0))
+        self.assertEqual(env["sizes"]["content_ref"], 0)
+        again = self.write(args, offer, wire["key_choice"], writer, request_id=rid, task_ref="another budget")
+        self.assertEqual(again["result"]["revision_id"], result["revision_id"])
+        self.assertTrue(again["result"]["replayed"])
+        self.assertEqual(self.write({**args, "value": "changed"}, offer, wire["key_choice"], writer,
+                                    request_id=rid)["error"], {"error": "idempotency_conflict"})
+        closed = self.close_record(result["revision_id"], conn=writer)
+        self.assertEqual(closed["result"]["source_classes"], ["M", "R", "X"])
+        for rev in (result["revision_id"], closed["result"]["revision_id"]):
+            self.assertEqual(self.sql("SELECT edge_kind FROM canonical.ancestry_edge WHERE child_revision = %s",
+                                      (rev,)), [("exposed_to_session_releases",)])
+        row = self.sql("SELECT c.transmitter_identity, c.session_id, c.sealed FROM canonical.coordination c"
+                       " WHERE c.revision_id = %s", (result["revision_id"],))[0]
+        self.assertEqual(row[:2], (writer.transmitter, writer.session_id))
+        self.assertNotIn(args["value"].encode(), bytes(row[2]))
+
+    def test_COORD1_fulfillment_with_and_without_receipt(self):
+        receipt = self.direct("receipt for completion")
+        for evidence in (None, receipt):
+            revision = self.create()["revision_id"]
+            self.assertIsNone(self.close_record(revision, receipt_ref=evidence)["error"])
+            line = self.line(revision)
+            expected = "fulfilled" if evidence else "claimed fulfilled by session:" + self.mcp.session_id
+            self.assertEqual(line["completion"], expected)
+            self.assertEqual(line.get("receipt_ref"), evidence)
+
+    def test_T63_offer_release_failure_records_no_proof(self):
+        fail = delivery.Failpoints({"release.before_commit": "fail"})
+        self.inst.delivery.failpoints = fail
+        rid = new_id()
+        args = {"kind": "blocker", "key": new_id(), "value": "hold eligibility", "declarations": NONE}
+        count = self.sql("SELECT count(*) FROM canonical.release WHERE key_offer_ref IS NOT NULL")[0][0]
+        self.assertEqual(self.call(self.mcp, "record_coordination", request_id=rid, **args)["error"],
+                         "release_unavailable")
+        self.assertEqual(fail.fired, ["release.before_commit"])
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.release WHERE key_offer_ref IS NOT NULL"), [(count,)])
+        self.inst.delivery.failpoints = delivery.Failpoints()
+        recovered = self.send(self.mcp, "record_coordination", request_id=rid, **args)
+        self.assertIn("offer_id", recovered["result"])
+
+
+class LexicalAndTransport(unittest.TestCase):
+    def test_V23_three_lexical_criteria_and_distance_three_near_miss(self):
+        self.assertEqual(coordination.similarity_criterion(" ＡＰＩ　Choice ", "api choice"), "normalized_equality")
+        self.assertEqual(coordination.similarity_criterion("abcde", "abxdey"), "edit_distance")
+        self.assertEqual(coordination.similarity_criterion("index handoff", "rebuild index"), "shared_tokens")
+        self.assertIsNone(coordination.similarity_criterion("abcde", "abxyez"))
+        self.assertEqual(coordination.edit_distance("abcde", "abxyez"), 3)
+        self.assertFalse(coordination.similar("database", "接口"))
+
+    def test_MCP_lists_all_13a_routes_within_stand_in_budget(self):
+        sizes = refsize.StandInTokens()
+        self.assertLessEqual(sizes.count(json.dumps(mcp.TOOLS, separators=(",", ":"))), 2000)
+        for key in ("record_coordination", "close_coordination", "get_context", "get_overview"):
+            self.assertEqual(mcp.TOOL_OPERATIONS["upms_" + key], key)
+        self.assertIn("request_id", mcp.tool_args("upms_record_coordination", {}))
+
+    def test_CLI_releases_overview_before_printing_and_finishes_send(self):
+        client = mock.MagicMock()
+        client.__enter__.return_value = client
+        out = {"envelope": '{"error":null}', "result": '{"lines":[]}', "content": "overview lines",
+               "right_id": "right"}
+        client.call.side_effect = [out, {}, {}]
+        stdout = io.StringIO()
+        with mock.patch.object(cli, "_client", return_value=client), mock.patch.object(cli.config, "load"), \
+                mock.patch.object(cli, "disable_dumps"), mock.patch("sys.stdout", stdout):
+            self.assertEqual(cli.main(["overview", "--level", "L1"]), 0)
+        self.assertEqual(client.call.call_args_list, [
+            mock.call("get_overview", level="L1"), mock.call("begin_send", right_id="right"),
+            mock.call("end_send", right_id="right")])
+        self.assertIn("overview lines", stdout.getvalue())
