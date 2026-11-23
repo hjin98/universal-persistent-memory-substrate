@@ -25,7 +25,7 @@ PROJECTION_VERSION = 1
 SCAN_COMMITS = 1000
 SCAN_SECONDS = 0.2
 LINE_SOURCE_LIMIT = 8
-LINE_DEPENDENCY_LIMIT = 64
+LINE_DEPENDENCY_LIMIT = coordination.LINE_DEPENDENCY_LIMIT
 CHECKPOINT_EXCERPT_CHARS = 2048
 PAGE_CHARS = 64 * 1024
 FINGERPRINT_CHARS = 1024
@@ -60,7 +60,6 @@ class Line:
     scope: str
     fields: dict
     sources: tuple[Source, ...]
-    sources_omitted: int = 0
 
     def public(self, detail, stale, *, check=None):
         sources, tags, classes = [], set(), set()
@@ -73,7 +72,7 @@ class Line:
             classes.update(source.classes)
         result = {"handle": self.handle, "title": self.title, "scope": self.scope, "sources": sources,
                   "tags": sorted(tags), "source_classes": sorted(classes), "stale": stale, "partial": stale}
-        omitted = self.sources_omitted + len(self.sources) - len(sources)
+        omitted = len(self.sources) - len(sources)
         if omitted:
             result["sources_omitted"] = omitted
         if detail == "index":
@@ -144,15 +143,17 @@ class Projection:
         return self.source_meta[revision]
 
     def line(self, title, scope, fields, refs, *, identity=None):
+        """Build a complete line, or mark it omitted if its dependencies exceed the bound."""
         handle = self.token(title, [scope, identity if identity is not None else refs[0]])
         seen, sources = set(), []
         for ref in refs:
             self.conn.check()
             if ref not in seen:
+                if len(sources) == LINE_DEPENDENCY_LIMIT:
+                    return None
                 seen.add(ref)
-                if len(sources) < LINE_DEPENDENCY_LIMIT:
-                    sources.append(self.source(ref))
-        return Line(handle, title, scope, fields, tuple(sources), len(seen) - len(sources))
+                sources.append(self.source(ref))
+        return Line(handle, title, scope, fields, tuple(sources))
 
     def cut(self, snapshot):
         projected, cut = self.conn.execute(
@@ -307,7 +308,10 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             or task_ref is not None and (not isinstance(task_ref, str) or not 1 <= len(task_ref) <= 128)
             or maximum is not None and (type(maximum) is not int or maximum < 0)):
         raise UpmsError("plan_invalid", reason="argument")
-    detail = reads.served_layer(requested, ("index", "excerpt"))
+    detail = reads.served_layer(requested, reads.LAYERS if revision is not None else ("index", "excerpt"))
+    budget_next_calls = None
+    if revision is not None and detail != "index":
+        budget_next_calls = [{"tool": "upms_expand", "args": {"revision": revision, "detail": "index"}}]
     with reads.read_snapshot(committer.conninfo) as conn:
         if revision is not None:
             authz.require(conn, caller, revision, "r")
@@ -376,7 +380,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                     raise UpmsError("not_found_or_unauthorized")
             result = pack(lines, earlier, cp_cut, position, stale, start, expected, detail,
                           level, operation, selection, opaque, release_id, bound, delivery.sizer,
-                          as_of=as_of, check=scan.check)
+                          as_of=as_of, check=scan.check, budget_next_calls=budget_next_calls)
             scan.check()
         except (ScanExpired, psycopg.errors.QueryCanceled):
             if revision is not None:
@@ -390,7 +394,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
     class_limit = LEVEL_LIMITS[level] if revision is None else CLASS_LIMITS["recall"]
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation=operation,
                          class_limit=class_limit, max_content=maximum, task_ref=task_ref,
-                         scopes=scopes, home_scope=home_scope, build=build)
+                         scopes=scopes, home_scope=home_scope, build=build, budget_next_calls=budget_next_calls)
 
 
 def assemble(state, scopes, position, projected, detail, task_ref, operation, home_scope, revision, lines):
@@ -437,7 +441,8 @@ def partial_page(lines, known_total, position, as_of, level, operation, selectio
     # lines are omitted as a unit so their computed qualifications stay intact.
     locators = []
     for line in lines[:8]:
-        if (len(line.sources) <= LINE_SOURCE_LIMIT and all(len(source.tags) <= 8 for source in line.sources)
+        if (line is not None and len(line.sources) <= LINE_SOURCE_LIMIT
+                and all(len(source.tags) <= 8 for source in line.sources)
                 and sum(len(tag) for source in line.sources for tag in source.tags) <= 256):
             locators.append(line)
     options = {"as_of": as_of, "partial_total": known_total, "enumerated": len(lines)}
@@ -484,23 +489,31 @@ def _fingerprint_line(digest, value, check):
 
 
 def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level, operation, selection, opaque,
-         release_id, bound, sizer, *, as_of=None, check=None, partial_total=None, enumerated=None):
-    public = []
+         release_id, bound, sizer, *, as_of=None, check=None, partial_total=None, enumerated=None,
+         budget_next_calls=None):
+    public, selected = [], []
     digest = hashlib.sha256()
     has_coordination = False
     for line in lines:
         if check is not None:
             check()
+        if line is None:
+            continue
         item = line.public(detail, stale, check=check)
         public.append(item)
-        if enumerated is None:
+        selected.append(line)
+        if enumerated is None and operation != "expand":
             _fingerprint_line(digest, item, check)
         has_coordination |= line.title == "Coordination"
+    total = len(selected)
+    dependency_omitted = len(lines) - total
+    digest.update(str(dependency_omitted).encode("ascii"))
     fingerprint = digest.hexdigest()
     if expected is not None and expected != fingerprint:
         raise UpmsError("position_unsatisfied", reason="hub_projection_changed")
-    total = len(lines)
-    known_total = total if enumerated is None else partial_total
+    known_total = len(lines) if enumerated is None else partial_total
+    remaining_total = total if enumerated is None else known_total
+    partial = stale or bool(dependency_omitted)
     watermark = opaque("watermark", position)
     consistent = None if stale else opaque("snapshot", position)
     checkpoint_watermark = None if cp_cut is None else opaque("watermark", cp_cut)
@@ -512,14 +525,16 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         token = None if end == total or enumerated is not None else opaque("continuation", position,
                                                  {"s": selection, "f": fingerprint, "n": end})
         counts = {"returned": end - start, "total": known_total,
-                  "remaining": known_total - end if known_total is not None else None}
+                  "remaining": remaining_total - end if remaining_total is not None else None}
         if enumerated is not None:
             counts["enumerated"] = enumerated
             counts["omitted"] = enumerated - counts["returned"]
+        elif dependency_omitted:
+            counts["omitted"] = dependency_omitted
         content = {"level": level, "projection_version": PROJECTION_VERSION, "lines": public[start:end],
                    "continuation_token": token, "coverage": coverage, "watermark": watermark,
                    "as_of": _utc(as_of), "consistency_token": consistent, "checkpoint_watermark": checkpoint_watermark,
-                   "stale": stale, "partial": stale, "earlier_changes": earlier,
+                   "stale": stale, "partial": partial, "earlier_changes": earlier,
                    "release_record_ref": release_id, **counts}
         if operation == "get_context":
             content["retrieval"] = "not_evaluated"
@@ -528,12 +543,16 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             text.append(coverage)
         if stale:
             text.append("Overview stale and partial.")
+        elif dependency_omitted:
+            text.append(f"Lines omitted because of the source dependency limit: {dependency_omitted}.")
         text_length = sum(len(part) + 1 for part in text)
         try:
             for i in range(start, end):
                 if check is not None:
                     check()
                 line = public[i]
+                if len(line.get("value", "")) > PAGE_CHARS:
+                    return None
                 part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
                 text_length += len(part) + 1
                 if text_length > PAGE_CHARS:
@@ -548,10 +567,15 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
     if fit is None:
         # Smaller-layer requests restart enumeration; their pagination identity
         # differs because they project a different set of fields.
-        raise NothingFits([{"tool": "upms_" + operation, "args": {"detail": "index"}}] if detail != "index" else [],
-                          {"returned": 0, "remaining": known_total - start if known_total is not None else None})
+        calls = budget_next_calls
+        if calls is None:
+            calls = [{"tool": "upms_" + operation, "args": {"detail": "index"}}] if detail != "index" else []
+        counts = {"returned": 0, "remaining": remaining_total - start if remaining_total is not None else None}
+        if dependency_omitted:
+            counts["omitted"] = dependency_omitted
+        raise NothingFits(calls, counts)
     end, (result, text, token, counts) = fit
-    returned = lines[start:end]
+    returned = selected[start:end]
     refs = {}
     for line in returned:
         for source in line.sources:
@@ -559,7 +583,7 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                 check()
             if source.record_backed:
                 refs[source.revision] = None
-    return Content(text, list(refs), "cut" if token or stale else "complete", detail, counts, result=result,
+    return Content(text, list(refs), "cut" if token or partial else "complete", detail, counts, result=result,
                    hub_lines=[line.handle for line in returned] if operation != "expand" else [])
 
 

@@ -271,6 +271,22 @@ class DecisionIntegrity(CoordinationCase):
         self.assertIsNone(later["error"])
         self.assertIn("cites a withdrawn record", self.line(later["result"]["revision_id"])["decision"]["labels"])
 
+    def test_R3_interpretation_label_survives_a_retired_unit_key(self):
+        event = self.direct("source of an interpretation")
+        rendered = self.send(self.mcp, "add_rendering", request_id=new_id(), of_revision=event, of_span=0,
+                             declarations=NONE, edits=[{"insert_at": 0, "text": "I infer ", "link_ref": event,
+                                                        "basis": "authored inference"}])
+        basis = self.envelope(rendered)["result"]["revision_id"]
+        revision = self.record_decision(self.decision([basis]))["result"]["revision_id"]
+        self.sql("UPDATE canonical.key_inventory SET state = 'retired'"
+                 " WHERE subject_ref = %s AND key_kind = 'unit_data'", (revision,))
+        out = self.send(self.mcp, "expand", revision=revision, detail="full")
+        line = json.loads(out["result"])["lines"][0]
+        self.assertEqual(line["availability"], "payload_unavailable")
+        self.assertIn("cites an interpretation", line["decision"]["labels"])
+        self.assertNotIn("cites a withdrawn record", line["decision"]["labels"])
+        self.assertIn(basis, self.release_row(self.envelope(out)["release_record_ref"])[5])
+
 
 class ExposureViews(CoordinationCase):
     def test_DEC1_empty_key_offer_does_not_count_as_a_view(self):

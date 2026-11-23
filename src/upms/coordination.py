@@ -631,6 +631,7 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
 
 
 LINE_RELATION_LIMIT = 8
+LINE_DEPENDENCY_LIMIT = 64
 VALUE_EXCERPT_BYTES = 240
 
 
@@ -648,35 +649,42 @@ class ProjectedRecord:
 
 @dataclass
 class Relationships:
-    conflicts: list[tuple[dict, tuple[str, ...]]] = field(default_factory=list)
-    duplicates: list[tuple[str, str]] = field(default_factory=list)
+    conflicts: list[dict] = field(default_factory=list)
+    duplicates: list[str] = field(default_factory=list)
+    dependencies: dict[str, None] = field(default_factory=dict)
     conflicts_omitted: int = 0
     unknown_conflicts_omitted: int = 0
     duplicates_omitted: int = 0
 
+    def _support(self, refs):
+        # One beyond the limit is enough to reject the line downstream.
+        for ref in refs:
+            if len(self.dependencies) > LINE_DEPENDENCY_LIMIT:
+                break
+            self.dependencies[ref] = None
+
     def conflict(self, peer, author, reason, sources, *, unknown=False):
+        self._support(sources)
         if len(self.conflicts) < LINE_RELATION_LIMIT:
             entry = {"revision_id": peer, "author": author, "reason": reason}
             if unknown:
                 entry["state"] = "unknown: payload unavailable"
-            self.conflicts.append((entry, sources))
+            self.conflicts.append(entry)
         else:
             self.conflicts_omitted += 1
             self.unknown_conflicts_omitted += int(unknown)
 
     def duplicate(self, peer, registry):
+        self._support((peer, registry))
         if len(self.duplicates) < LINE_RELATION_LIMIT:
-            self.duplicates.append((peer, registry))
+            self.duplicates.append(peer)
         else:
             self.duplicates_omitted += 1
 
     def project(self, content, sources):
-        content["conflicts"] = [entry for entry, _ in self.conflicts]
-        for _, refs in self.conflicts:
-            sources.extend(refs)
-        for other, registry in self.duplicates:
-            sources.extend((other, registry))
-        content["possible_duplicate_key"] = [other for other, _ in self.duplicates]
+        content["conflicts"] = self.conflicts
+        sources.extend(self.dependencies)
+        content["possible_duplicate_key"] = self.duplicates
         if self.conflicts_omitted:
             content["conflicts_omitted"] = self.conflicts_omitted
         if self.unknown_conflicts_omitted:
@@ -732,11 +740,13 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         if key is None or value is None:
             content["availability"] = "payload_unavailable"
         else:
-            excerpt = value[:VALUE_EXCERPT_BYTES].encode("utf-8")[:VALUE_EXCERPT_BYTES].decode(
-                "utf-8", errors="ignore")
-            content.update(key=key.public(), value=excerpt)
-            if excerpt != value:
-                content["value_truncated"] = True
+            content.update(key=key.public(), value=value)
+            if revision is None:
+                excerpt = value[:VALUE_EXCERPT_BYTES].encode("utf-8")[:VALUE_EXCERPT_BYTES].decode(
+                    "utf-8", errors="ignore")
+                content["value"] = excerpt
+                if excerpt != value:
+                    content["value_truncated"] = True
         if kind == "commitment" and status == "fulfilled":
             if receipt is None:
                 content["completion"] = f"claimed fulfilled by {author}"
@@ -750,7 +760,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             bounds = [_utc(x) for x in (interval.lower, interval.upper)]
             lower, upper = (bound if bound is not None else "open" for bound in bounds)
             effective = f"{interval.bounds[0]}{lower}, {upper}{interval.bounds[1]}"
-            shown, labels = _decision_labels(conn, committer.tenant_id, basis, doc, d_kind, eligible)
+            shown, labels = _decision_labels(conn, committer.tenant_id, basis, d_kind, eligible)
             sources.extend(shown)
             decision_fields = {"status": d_status, "kind": d_kind, "decider": decider,
                                "authority_basis_ref": authority, "effective_interval": bounds, "labels": labels}
@@ -821,23 +831,27 @@ def _relationships(records, check):
     return relations
 
 
-def _decision_labels(conn, tenant, basis, document, kind, eligible):
+def _decision_labels(conn, tenant, basis, kind, eligible):
     """One decision-status owner for hubs and targeted inspection.
 
     A 13b author retraction feeds withdrawn_basis here. Coordination withdrawals
     already use the same hook.
     """
     labels, sources = [], []
-    if document is not None and document["interpretation_basis"]:
-        labels.append("cites an interpretation")
+    for (ref,) in conn.execute(
+            "SELECT revision_id FROM canonical.record WHERE tenant_id = %s AND revision_id = ANY(%s)"
+            " AND kind = 'rendering' ORDER BY revision_id", (tenant, basis)):
+        if eligible(ref):
+            labels.append("cites an interpretation")
+            sources.append(ref)
+            break
     if kind == "outcome":
         labels.append("evidential routes: none recorded in Slice 1")
     for target, act in withdrawn_basis(conn, tenant, basis):
         if eligible(target) and eligible(act):
             sources.extend((target, act))
+            labels.append("cites a withdrawn record")
             break                 # one readable witness supports the existential label
-    if sources:
-        labels.append("cites a withdrawn record")
     return sources, labels
 
 

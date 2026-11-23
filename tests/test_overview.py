@@ -357,15 +357,62 @@ class QualifiedFallback(CoordinationCase):
 
 
 class MissingCoordinationRelationships(CoordinationCase):
-    def test_R2_excerpt_limits_value_but_conflicts_compare_originals(self):
+    def test_R3_hub_excerpt_is_capped_and_expand_serves_whole_value(self):
         common = "漢" * 80
         key = new_id()
         first = self.create(key=key, value=common + "a")
         second = self.create(key=key, value=common + "b", choice={"reuse": first["key_id"]})
-        line = self.line(first["revision_id"])
+        revision = first["revision_id"]
+        hub = self.send(self.mcp, "get_overview", level="L1")
+        line = next(line for line in json.loads(hub["result"])["lines"] if line.get("revision_id") == revision)
         self.assertEqual(line["value"], common)
         self.assertTrue(line["value_truncated"])
         self.assertIn(second["revision_id"], [item["revision_id"] for item in line["conflicts"]])
+        out = self.send(self.mcp, "expand", revision=revision, detail="full")
+        self.assertEqual(self.envelope(out)["detail"], "full")
+        expanded = json.loads(out["result"])["lines"][0]
+        self.assertEqual(expanded["value"], common + "a")
+        self.assertNotIn("value_truncated", expanded)
+        self.assertIn(common + "a", out["content"])
+        self.assertEqual(self.line(revision, detail="excerpt")["value"], common + "a")
+
+    def test_R3_large_expansion_is_budget_limited_with_a_usable_next_call(self):
+        revision = self.create(value="distinct word " * 5000)["revision_id"]
+        for args in ({}, {"max_content": 0}):
+            with self.subTest(args=args):
+                out = self.send(self.mcp, "expand", revision=revision, detail="full", **args)
+                env = self.envelope(out)
+                self.assertEqual(env["status"], "budget_limited")
+                self.assertIsNone(out["content"])
+                self.assertIsNone(out["result"])
+                self.assertIn({"tool": "upms_expand", "args": {"revision": revision, "detail": "index"}},
+                              env["next_calls"])
+        line = self.line(revision, detail="index")
+        self.assertEqual(line["sources"][0]["revision_id"], revision)
+
+    def test_R3_ninth_claim_supports_expansion_and_inherits_into_a_note(self):
+        writer = self.connection("cli")
+        label = new_id()
+        oldest = self.create(writer, key=label, kind="ownership_claim")
+        newest = None
+        for _ in range(9):
+            newest = self.create(writer, key=label, kind="ownership_claim", choice={"reuse": oldest["key_id"]})
+        old_ref, new_ref = oldest["revision_id"], newest["revision_id"]
+        tag = "test-oldest-claim"
+        self.sql("UPDATE canonical.record SET source_classes = ARRAY['R','X'], restriction_tags = ARRAY[%s]"
+                 " WHERE revision_id = %s", (tag, old_ref))
+        with mock.patch.dict(authz.TAG_SEMANTICS, {tag: lambda _: True}):
+            out = self.send(self.mcp, "expand", revision=new_ref, detail="full")
+        line = json.loads(out["result"])["lines"][0]
+        self.assertEqual(line["conflicts_omitted"], 1)
+        self.assertNotIn(old_ref, {conflict["revision_id"] for conflict in line["conflicts"]})
+        self.assertNotIn(old_ref, {source["revision_id"] for source in line["sources"]})
+        self.assertIn("X", line["source_classes"])
+        self.assertIn(tag, line["tags"])
+        self.assertIn(old_ref, self.release_row(self.envelope(out)["release_record_ref"])[5])
+        note = self.note(text="Subsequent note")["result"]["revision_id"]
+        classes, = self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (note,))[0]
+        self.assertIn("X", classes)
 
     def test_R2_unavailable_same_key_conflicts_in_hub_and_explicit_expand(self):
         pairs = []
@@ -584,11 +631,13 @@ class LineLogic(unittest.TestCase):
         self.assertIn("claimed fulfilled by author", page.text)
 
     def test_R2_large_population_caps_relationships_sources_and_tokenizer_inputs(self):
-        key = coordination.Key("key", "registry", "scope", None, "shared", {"en": "shared"})
-        records = [coordination.ProjectedRecord(
-            str(i), {"kind": "ownership_claim", "status": "open", "author": "author"},
-            [str(i), key.revision], key.key_id, key.revision, key, "scope", "entry")
-            for i in range(180)]
+        records = []
+        for i in range(180):
+            group = str(i // 12)
+            key = coordination.Key(group, "registry-" + group, "scope", "system", group, {})
+            records.append(coordination.ProjectedRecord(
+                str(i), {"kind": "ownership_claim", "status": "open", "author": "author"},
+                [str(i), key.revision], key.key_id, key.revision, key, "scope", "entry"))
         relationships = coordination._relationships(records, lambda: None)
         state = overview.Projection(SimpleNamespace(check=lambda: None), SimpleNamespace(tenant_id="tenant"),
                                     None, authz.Caller("author"), ["scope"], None, proactive=True)
@@ -600,9 +649,9 @@ class LineLogic(unittest.TestCase):
                 lines.append(state.line("Coordination", row.scope, row.content, row.sources))
         first = lines[0].public("excerpt", False)
         self.assertEqual(len(first["conflicts"]), 8)
-        self.assertEqual(first["conflicts_omitted"], len(records) - 1 - 8)
+        self.assertEqual(first["conflicts_omitted"], 3)
         self.assertEqual(len(first["sources"]), 8)
-        self.assertEqual(first["sources_omitted"], 2)
+        self.assertEqual(first["sources_omitted"], 5)
         self.assertIn(first["conflicts"][-1]["revision_id"], [source.revision for source in lines[0].sources])
         lengths = []
 
@@ -634,3 +683,101 @@ class LineLogic(unittest.TestCase):
                 overview._fingerprint_line(SimpleNamespace(update=write), {"long": "字" * 9000}, scan.check)
         self.assertEqual(sum(len(part) > overview.FINGERPRINT_CHARS for part in pieces), 1)
         self.assertLessEqual(max(map(len, pieces)), 4 * overview.FINGERPRINT_CHARS)
+
+    def test_R3_counted_relationships_keep_the_ninth_peers_sources(self):
+        for kind in ("ownership_claim", "commitment", "duplicate"):
+            with self.subTest(kind=kind):
+                rows = []
+                for i in range(10):
+                    key_id = f"key-{i}" if kind == "duplicate" else "key"
+                    key = coordination.Key(key_id, key_id, "scope", None, f"label {i}", {"en": "label"})
+                    value = None if kind == "commitment" and i == 9 else str(i)
+                    fields = {"kind": "blocker" if kind == "duplicate" else kind, "status": "open",
+                              "author": "author"}
+                    rows.append(coordination.ProjectedRecord(
+                        str(i), fields, [str(i), key_id], key_id, key_id, key, "scope", value))
+                target = rows[0]
+                relations = coordination._relationships(rows, lambda: None)
+                relations[target.revision].project(target.content, target.sources)
+                ninth_sources = {"9", "key-9"} if kind == "duplicate" else {"9"}
+                state = self._projection_with_sources(ninth_sources)
+                line = state.line("Coordination", target.scope, target.content, target.sources)
+                page = self._dependency_page([line])
+                shown = json.loads(page.result)["lines"][0]
+                if kind == "duplicate":
+                    self.assertEqual(shown["possible_duplicate_key_omitted"], 1)
+                    self.assertNotIn("9", shown["possible_duplicate_key"])
+                else:
+                    self.assertEqual(shown["conflicts_omitted"], 1)
+                    self.assertNotIn("9", {item["revision_id"] for item in shown["conflicts"]})
+                    if kind == "commitment":
+                        self.assertEqual(shown["unknown_conflicts_omitted"], 1)
+                self.assertTrue(ninth_sources.issubset(page.items))
+                self.assertTrue(ninth_sources.isdisjoint(item["revision_id"] for item in shown["sources"]))
+                self.assertEqual(shown["source_classes"], ["R", "X"])
+                self.assertEqual(shown["tags"], ["peer-tag"])
+
+    def test_R3_overbound_coordination_line_is_omitted_as_a_unit(self):
+        relation = coordination.Relationships()
+        state = self._projection_with_sources({"63"})
+        for i in range(63):
+            relation.conflict(str(i + 1), "author", "same_key", (str(i + 1), "key"))
+        content, refs = {}, ["0", "key"]
+        relation.project(content, refs)
+        self.assertIsNone(state.line("Coordination", "scope", content, refs))
+        for i in range(100):
+            relation.conflict(f"extra-{i}", "author", "same_key", (f"extra-{i}", "key"))
+        self.assertEqual(len(relation.dependencies), overview.LINE_DEPENDENCY_LIMIT + 1)
+        self.assertEqual(relation.conflicts_omitted, 155)
+        keep = state.line("Coordination", "scope", {"status": "open"}, ["other"])
+        page = self._dependency_page([None, keep])
+        data = json.loads(page.result)
+        self.assertEqual((data["total"], data["returned"], data["omitted"], data["remaining"]), (2, 1, 1, 0))
+        self.assertTrue(data["partial"])
+        self.assertEqual(page.status, "cut")
+        self.assertEqual(page.items, ["other"])
+
+    def test_R3_change_unions_all_references_or_is_omitted_as_a_unit(self):
+        refs = [new_id() for _ in range(65)]
+        at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        state = self._projection_with_sources({refs[63]})
+        state.clock = at
+        state.conn.execute = mock.Mock(side_effect=[
+            [(30, at, "event", refs), (29, at, "event", refs[:64])],
+            [(ref, "scope") for ref in refs],
+            [(ref, "scope") for ref in refs[:64]],
+        ])
+        with mock.patch.object(state, "usable", return_value=True):
+            lines, _ = state.overlay(0, 30, None)
+        page = self._dependency_page(lines)
+        result = json.loads(page.result)
+        self.assertEqual(result.get("omitted"), 1)
+        shown, = result["lines"]
+        self.assertEqual(shown["title"], "Change")
+        self.assertEqual(shown["sources_omitted"], 56)
+        self.assertEqual(shown["source_classes"], ["R", "X"])
+        self.assertEqual(shown["tags"], ["peer-tag"])
+        self.assertEqual(page.items, refs[:64])
+        self.assertNotIn(refs[64], page.items)
+
+    def test_R3_full_value_that_does_not_fit_has_no_truncated_page(self):
+        line = overview.Line("handle", "Coordination", "scope", {"value": "word " * 16000},
+                             (overview.Source("revision", ("R",), ()),))
+        calls = [{"tool": "upms_expand", "args": {"revision": "revision", "detail": "index"}}]
+        with self.assertRaises(delivery.NothingFits) as raised:
+            overview.pack([line], None, None, 1, False, 0, None, "full", "L0", "expand",
+                          "selection", lambda kind, *_: kind, "release", 4000, refsize.StandInTokens(),
+                          budget_next_calls=calls)
+        self.assertEqual(raised.exception.next_calls, calls)
+
+    def _projection_with_sources(self, restricted):
+        state = overview.Projection(SimpleNamespace(check=lambda: None), SimpleNamespace(tenant_id="tenant"),
+                                    None, authz.Caller("author"), ["scope"], None, proactive=True)
+        state.token = lambda title, value: str(value[1])
+        state.source = lambda ref: (overview.Source(ref, ("X",), ("peer-tag",)) if ref in restricted
+                                    else overview.Source(ref, ("R",), ()))
+        return state
+
+    def _dependency_page(self, lines):
+        return overview.pack(lines, None, None, 30, False, 0, None, "index", "L1", "get_overview",
+                             "selection", lambda kind, *_: kind, "release", 3000, refsize.StandInTokens())

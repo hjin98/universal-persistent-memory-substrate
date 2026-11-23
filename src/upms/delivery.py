@@ -215,18 +215,21 @@ class Delivery:
     # -------------------------------------------------- content-bearing results
     def read(self, *, caller: authz.Caller, connection_id: str, process_id: str, operation: str,
              class_limit: int, max_content: int | None, task_ref: str | None, scopes: list[str],
-             home_scope: str, build: Callable[[int, str], Content]) -> Outbound:
+             home_scope: str, build: Callable[[int, str], Content],
+             budget_next_calls: list[dict] | None = None) -> Outbound:
         """Assemble, bound, record and hand over one content-bearing result (§10.10, §13.1).
 
         ``build(bound, release_id)`` assembles the content under the bound after the right is
         held, naming the release record it will be recorded under, or raises ``NothingFits``; any
-        ``UpmsError`` it raises is the caller's to turn into a refusal."""
+        ``UpmsError`` it raises is the caller's to turn into a refusal. A route may suggest
+        ``budget_next_calls`` when the requested content limit is zero."""
         allowance = self.allowance(caller, task_ref)
         for _ in range(MAX_REASSEMBLY):
             remaining = self.remaining(caller, allowance)
             bound = min(x for x in (class_limit, max_content, remaining) if x is not None)
             if bound <= 0:
-                calls = [{"call": "escalate", "by": "owner_direct_entry"}] if remaining == 0 else []
+                calls = [{"call": "escalate", "by": "owner_direct_entry"}] if remaining == 0 else (
+                    budget_next_calls or [])
                 return self.envelope_only(caller=caller, operation=operation, class_limit=class_limit,
                                           max_content=max_content, remaining=remaining, counts={},
                                           next_calls=calls, home_scope=home_scope, task_ref=task_ref)
