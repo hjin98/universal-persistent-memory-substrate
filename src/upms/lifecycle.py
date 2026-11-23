@@ -6,6 +6,7 @@ import os
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from . import authz, canonical, capture, checkpoint, coordination, crypto, reads, release, rendering
 from .errors import UpmsError
@@ -324,7 +325,6 @@ class Barrier:
         doc = coordination._open(txn.conn, self.committer, target, "coordination", fields.pop("sealed"))
         doc["value"] = data["payload"]
         payload_bytes = len(canonical.dumps(doc))
-        capture._quota(txn.conn, scope, payload_bytes)
         transmitter = "mcp" if session else "cli"
         txn.insert("coordination", {**fields, "revision_id": revision, "author": principal,
                                     "supersedes": target, "status": "open", "session_id": session,
@@ -342,7 +342,6 @@ class Barrier:
         raw = checkpoint.prefix(cp) + checkpoint.suffix(txn.position) if cp is not None else data["payload"].encode()
         if cp is not None:
             capture._limits(raw)
-        capture._quota(txn.conn, scope, len(raw))
         run = new_id()
         sealed = crypto.seal(key, txn.tenant_id, revision, "payload", raw)
         staged = self.store.stage(run, revision, sealed)
@@ -355,7 +354,7 @@ class Barrier:
                              "session_id": old["session_id"] if copied else session,
                              "source_message_id": None, "source_revision": None, "content_hmac": None,
                              "observed_at": old["observed_at"] if copied else txn.committed_at,
-                             "declarations_state": "not_required",
+                             "declarations_state": old["declarations_state"] if copied else "not_required",
                              "checkpoint_task_key": checkpoint.task_key(self.committer, scope, cp["task_ref"])
                              if cp is not None else None,
                              "redaction_offsets": data.get("offsets"),
@@ -376,12 +375,19 @@ class Barrier:
                                      "sealed": txn.seal(revision, scope, "rendering", edit_data)})
             txn.insert("ancestry_edge", {"child_revision": revision, "parent_ref": edit.revision,
                                          "edge_kind": "renders"})
-        txn.insert("context_frame", {
-            "revision_id": revision, "session_id": session, "frame_time": txn.committed_at, "frame_scope": scope,
-            "sealed": txn.seal(revision, scope, "context_frame", {
+        if copied:
+            frame = _row(txn, "context_frame", target)
+            document = coordination._open(txn.conn, self.committer, target, "context_frame", frame.pop("sealed"))
+            if frame["preceding_turn_refs"] is not None:
+                frame["preceding_turn_refs"] = Jsonb(frame["preceding_turn_refs"])
+        else:
+            frame = {"session_id": session, "frame_time": txn.committed_at, "frame_scope": scope}
+            document = {
                 "speaker": principal if session is None else f"session:{session}",
                 "addressees": "unknown", "task_ref": cp["task_ref"] if cp else "unknown",
-                "project_ref": "unknown", "files_in_use": "unknown"})})
+                "project_ref": "unknown", "files_in_use": "unknown"}
+        txn.insert("context_frame", {**frame, "revision_id": revision,
+                                     "sealed": txn.seal(revision, scope, "context_frame", document)})
 
     def finish(self, result):
         cutoff = result.result.get("barrier_cutoff")
@@ -401,6 +407,8 @@ def _row(txn, table, revision):
     with txn.conn.cursor(row_factory=dict_row) as cur:
         row = cur.execute(f"SELECT * FROM canonical.{table} WHERE tenant_id = %s AND revision_id = %s",
                           (txn.tenant_id, revision)).fetchone()
+    if row is None:
+        raise UpmsError("payload_unavailable", reason=table)
     return {k: v for k, v in row.items() if k not in ("tenant_id", "commit_position", "committed_at")}
 
 

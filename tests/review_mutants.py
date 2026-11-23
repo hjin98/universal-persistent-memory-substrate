@@ -2139,8 +2139,10 @@ MUTANTS += [
      ["test_R3_change_unions_all_references_or_is_omitted_as_a_unit"]),
     ("c13a_r3_unavailable_decision_loses_label", "R3-2 interpretation label survives unavailable decision payload",
      "upms/coordination.py",
-     [["            sources.extend(shown)\n            decision_fields",
-       "            sources.extend(shown)\n            if doc is None:\n                labels = [label for label in labels if label != \"cites an interpretation\"]\n            decision_fields"]],
+     [["    shown, labels = _decision_labels(conn, tenant, basis, kind, eligible)\n    fields =",
+       "    shown, labels = _decision_labels(conn, tenant, basis, kind, eligible)\n"
+       "    if doc is None:\n        labels = [label for label in labels if label != \"cites an interpretation\"]\n"
+       "    fields ="]],
      ["test_R3_interpretation_label_survives_a_retired_unit_key"]),
 ]
 
@@ -2282,17 +2284,63 @@ MUTANTS += [
     ("c13b_redaction_lineage", "X23: record the redaction_of ancestry edge", "upms/lifecycle.py",
      [('"parent_ref": target, "edge_kind": "redaction_of"', '"parent_ref": target, "edge_kind": "copy_of"')],
      ["test_T04_X23_boundaries_exact_bytes_map_and_lineage"]),
-    ("c13b_before_stage_validation", "T04: interrupted staging cannot publish the replacement", "upms/lifecycle.py",
-     [('            self.hook("redact.after_stage")', '            pass')],
+    ("c13b_stage_expiry", "T04: ordinary restart removes an interrupted pre-log stage", "upms/lifecycle.py",
+     [('    with ops._lock:\n        decided = ops.log.resolved()',
+       '    return\n    with ops._lock:\n        decided = ops.log.resolved()')],
      ["test_T04_V12_staging_and_atomic_interruption"]),
-    ("c13b_redaction_failpoint_after_commit", "V-12: redaction replacement and barrier roll back together",
+    ("c13b_redaction_split_transaction", "V-12: commit the replacement before the barrier transaction",
+     "upms/logged.py",
+     [('        result = self.committer.commit_bound(\n'
+       '            binding=binding, operation=entry["kind"], result_scope=entry["result_scope"],\n'
+       '            authorize=lambda txn: self._authorize_entry(txn, handler, entry),\n'
+       '            apply=lambda txn: handler.apply_live(txn, entry),',
+       '        def apply(txn):\n'
+       '            return handler.apply_live(txn, entry)\n'
+       '        if entry["kind"] == "redaction":\n'
+       '            state = entry["replayable_state"]\n'
+       '            scope = state["scope_id"]\n'
+       '            def publish_replacement(txn):\n'
+       '                self._authorize_entry(txn, handler, entry)\n'
+       '                if not handler.preconditions_hold(txn.conn, entry):\n'
+       '                    raise UpmsError("revision_conflict")\n'
+       '                handler._publish(txn, state, binding["principal"], "event")\n'
+       '            self.committer.internal(publish_replacement)\n'
+       '            if handler.hook is not None:\n'
+       '                handler.hook("commit.mid_canonical_transaction")\n'
+       '            def apply(txn):\n'
+       '                epoch, = txn.conn.execute("SELECT barrier_epoch FROM canonical.epoch"\n'
+       '                                          " WHERE scope_id = %s", (scope,)).fetchone()\n'
+       '                handler.apply_decided(txn, entry)\n'
+       '                return {"status": "applied", "control_id": entry["allocated_ids"][0],\n'
+       '                        "revision_id": state["replacement"], "barrier_cutoff": {scope: epoch + 1}}\n'
+       '        result = self.committer.commit_bound(\n'
+       '            binding=binding, operation=entry["kind"], result_scope=entry["result_scope"],\n'
+       '            authorize=lambda txn: self._authorize_entry(txn, handler, entry),\n'
+       '            apply=apply,')],
+     ["test_T04_V12_staging_and_atomic_interruption"]),
+    ("c13b_barrier_quota", "F-13B-C01: scope quota wrongly refuses a barrier replacement at admission",
      "upms/lifecycle.py",
-     [('        if self.kind == "redaction" and self.hook is not None:\n'
-       '            self.hook("commit.mid_canonical_transaction")\n', ''),
-      ('    def finish(self, result):\n', '    def finish(self, result):\n'
-       '        if self.kind == "redaction" and self.hook is not None:\n'
-       '            self.hook("commit.mid_canonical_transaction")\n')],
-     ["test_T04_V12_staging_and_atomic_interruption"]),
+     [('        if stage is not None:\n            replay["replacement"] = new_id()',
+       '        if stage is not None:\n'
+       '            capture._quota(conn, scope, len(stage.get("payload", "").encode("utf-8")))\n'
+       '            replay["replacement"] = new_id()')],
+     ["test_C01_correction_and_redaction_apply_at_full_scope_quota"]),
+    ("c13b_redaction_synthesizes_frame", "F-13B-C02: attribute retained text to the redactor",
+     "upms/lifecycle.py",
+     [('        if copied:\n            frame = _row(txn, "context_frame", target)',
+       '        if False:\n            frame = _row(txn, "context_frame", target)')],
+     ["test_T04_X23_boundaries_exact_bytes_map_and_lineage"]),
+    ("c13b_history_unqualified_decision", "F-I13B-A01: publish decision text without qualifications", "upms/history.py",
+     [('            if status is None:\n                return Body(text=doc["value"])',
+       '            if True:\n                return Body(text=doc["value"])')],
+     ["test_A01_history_qualifies_both_sides_and_accounts_for_decision_support"]),
+    ("c13b_history_drops_decision_support", "F-I13B-A01: omit decision qualification support from release accounting",
+     "upms/history.py",
+     [('decision=fields, support=tuple(support)', 'decision=fields')],
+     ["test_A01_history_qualifies_both_sides_and_accounts_for_decision_support"]),
+    ("c13b_history_hides_payload_unavailability", "F-I13B-A02: omit the typed unavailable-body signal",
+     "upms/history.py", [('return Body(availability=error.code)', 'return Body()')],
+     ["test_A02_history_marks_unavailable_body_and_comparison_sides"]),
     ("c13b_serves_old_exact", "V-11: current E1 and E2 reject retired original revisions", "upms/lexical.py",
      [(' AND NOT EXISTS (SELECT 1 FROM canonical.inactive_revision inactive\n'
        '                 WHERE inactive.tenant_id = s.tenant_id AND inactive.revision_id = s.revision_id)\n', '')],

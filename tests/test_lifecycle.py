@@ -93,6 +93,12 @@ class LifecycleCase(CoordinationCase):
     def revisions(self, revision, **args):
         return self.inspect("get_history", logical_id=self.logical(revision), **args)["revisions"]
 
+    def applied_rendering(self, revision, conn=None, link=None):
+        out = self.ok(conn or self.mcp, "add_rendering", request_id=new_id(), of_revision=revision, of_span=0,
+                      edits=[{"insert_at": 0, "text": "Topic ", "link_ref": link or revision,
+                              "basis": "author context"}], declarations=NONE)
+        return self.envelope(out)["result"]["revision_id"]
+
     def state(self, right):
         return self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s", (right,))[0][0]
 
@@ -129,6 +135,7 @@ class HistoryAndVisibility(LifecycleCase):
         whole = self.revisions(first, detail="full")
         self.assertEqual([r.get("text") for r in whole], ["prior version", "second version", None, "Keep Tail."])
         self.assertEqual(whole[2]["status"], "redacted")
+        self.assertNotIn("availability", whole[2])
         excerpt = self.revisions(first, detail="excerpt")[0]["controls"][0]["changes"]
         self.assertIn("prior", excerpt["old"])
         self.assertIn("second", excerpt["new"])
@@ -140,12 +147,6 @@ class HistoryAndVisibility(LifecycleCase):
         hidden = self.inspect("get_evidence", item=cited)["evidence"]
         self.assertTrue(any(row.get("referent") == "private source" for row in hidden))
         self.assertNotIn(first, json.dumps(hidden))
-
-    def applied_rendering(self, revision, conn=None, link=None):
-        out = self.ok(conn or self.mcp, "add_rendering", request_id=new_id(), of_revision=revision, of_span=0,
-                      edits=[{"insert_at": 0, "text": "Topic ", "link_ref": link or revision,
-                              "basis": "author context"}], declarations=NONE)
-        return self.envelope(out)["result"]["revision_id"]
 
     def test_SUPP1_context_overview_history_expand_lift_and_retry(self):
         task = new_id()
@@ -273,6 +274,82 @@ class HistoryAndVisibility(LifecycleCase):
         self.assertIn("superseding objective", self.expand(revision=new, detail="full")["content"])
 
 
+class HistoryReview(LifecycleCase):
+    def test_A01_history_qualifies_both_sides_and_accounts_for_decision_support(self):
+        rendered = self.applied_rendering(self.own("source of interpretation"))
+        withdrawn = self.own("source to retract")
+        for basis, label in ((rendered, "cites an interpretation"), (withdrawn, "cites a withdrawn record")):
+            with self.subTest(label=label):
+                decision = {"status": "reported", "decision_kind": "outcome", "decider": self.ids["owner"],
+                            "authority_basis_ref": new_id(), "purpose": "record the decision",
+                            "effective_interval": [None, None], "basis_records": [basis]}
+                first = self.create(kind="decision", value="Use left route.", decision=decision)["revision_id"]
+                support = {basis}
+                if basis == withdrawn:
+                    support.add(self.applied("correct", withdrawn, retraction=True)["control_id"])
+                second = self.applied("correct", first, replacement="Use right route.")["revision_id"]
+                logical = self.logical(first)
+
+                def check_decision(fields):
+                    for key in ("status", "decider", "authority_basis_ref", "purpose"):
+                        self.assertEqual(fields[key], decision[key])
+                    self.assertIn(label, fields["labels"])
+                    self.assertIn("evidential routes: none recorded in Slice 1", fields["labels"])
+
+                full = self.inspect("get_history", logical_id=logical, detail="full")
+                self.assertEqual([row["revision_id"] for row in full["revisions"]], [first, second])
+                self.assertEqual([row["text"] for row in full["revisions"]], ["Use left route.", "Use right route."])
+                for row in full["revisions"]:
+                    self.assertIn("decision", row)
+                    check_decision(row["decision"])
+                self.assertTrue(support <= set(self.release_row(full["release_record_ref"])[5]))
+
+                excerpt = self.inspect("get_history", logical_id=logical, detail="excerpt")
+                changes = excerpt["revisions"][0]["controls"][0]["changes"]
+                self.assertIn("lef", changes["old"])
+                self.assertIn("righ", changes["new"])
+                check_decision(changes["old_decision"])
+                check_decision(changes["new_decision"])
+                self.assertTrue(support <= set(self.release_row(excerpt["release_record_ref"])[5]))
+
+    def test_A02_history_marks_unavailable_body_and_comparison_sides(self):
+        first = self.own("previous payload")
+        second = self.applied("correct", first, replacement="current payload")["revision_id"]
+        os.unlink(self.inst.store._committed_path(first))
+        old, new = self.revisions(first, detail="full")
+        self.assertEqual(old.get("availability"), "payload_unavailable")
+        self.assertNotIn("text", old)
+        self.assertEqual(new["text"], "current payload")
+        old = self.revisions(first, detail="excerpt")[0]
+        self.assertEqual(old["availability"], "payload_unavailable")
+        changes = old["controls"][0]["changes"]
+        self.assertEqual(changes, {"old": None, "new": "current payload", "old_availability": "payload_unavailable"})
+        os.unlink(self.inst.store._committed_path(second))
+        old, new = self.revisions(first, detail="excerpt")
+        self.assertEqual(new["availability"], "payload_unavailable")
+        self.assertEqual(old["controls"][0]["changes"]["new_availability"], "payload_unavailable")
+
+
+class QuotaBarrier(LifecycleCase):
+    def test_C01_correction_and_redaction_apply_at_full_scope_quota(self):
+        redact = self.own("remove this prefix")
+        correct = self.own("replace this event")
+        coord = self.create(value="replace this commitment")["revision_id"]
+        scope = self.ids["scope"]
+        self.sql("UPDATE canonical.scope_config SET quota_bytes = (SELECT sum(payload_bytes) FROM ("
+                 " SELECT e.payload_bytes FROM canonical.event e JOIN canonical.record r USING (revision_id)"
+                 " WHERE r.home_scope = %s UNION ALL SELECT payload_bytes FROM canonical.coordination WHERE scope = %s"
+                 " UNION ALL SELECT payload_bytes FROM canonical.key_registry_entry WHERE scope = %s) used)"
+                 " WHERE scope_id = %s", (scope, scope, scope, scope))
+        self.assertEqual(self.note(text="new capture at quota")["error"]["error"], "quota_exceeded")
+        for operation, target, args in (
+                ("redact", redact, {"remove_spans": [{"byte_start": 0, "byte_end": 7}]}),
+                ("correct", correct, {"replacement": "corrected event"}),
+                ("correct", coord, {"replacement": "corrected commitment"})):
+            with self.subTest(operation=operation, target_is_coordination=target == coord):
+                self.assertEqual(self.applied(operation, target, **args)["status"], "applied")
+
+
 class Grants(LifecycleCase):
     def test_GRANT1_X2_V18_checks_records_and_authorizes_before_revisions(self):
         cli_conn, other = self.connection("cli"), self.session()
@@ -332,7 +409,7 @@ class Redaction(LifecycleCase):
         self.assertEqual(self.mutate("redact", target, remove_spans=ranges)["error"],
                          {"error": "capture_rejected", "reason": "redaction_boundary"})
         self.assertEqual(self.stage_count(), before)
-        revision = self.applied("redact", target,
+        revision = self.applied("redact", target, conn=self.connection("cli"),
                                 remove_spans=[{"byte_start": 3, "byte_end": 9}])["revision_id"]
         self.assertIn("Aé🙂Z", self.expand(revision=revision, detail="full")["content"])
         self.assertEqual(self.envelope(self.expand(revision=target))["error"]["error"], "not_found_or_unauthorized")
@@ -340,6 +417,17 @@ class Redaction(LifecycleCase):
                          [([[0, 3, 0], [3, 8, 9]],)])
         self.assertEqual(self.sql("SELECT edge_kind FROM canonical.ancestry_edge WHERE child_revision = %s"
                                   " AND parent_ref = %s", (revision, target)), [("redaction_of",)])
+        def frame(ref):
+            *metadata, sealed = self.sql(
+                "SELECT session_id, session_unknown, frame_time, time_zone, frame_scope, preceding_turn_refs, sealed"
+                " FROM canonical.context_frame WHERE revision_id = %s", (ref,))[0]
+            return metadata, self.open_field(ref, "context_frame", sealed)
+
+        self.assertEqual(frame(revision), frame(target))
+        self.assertEqual(self.sql("SELECT declarations_state FROM canonical.event WHERE revision_id = %s",
+                                  (revision,)), [("present",)])
+        self.assertEqual(self.sql("SELECT declaration_no FROM canonical.declaration WHERE revision_id = %s",
+                                  (revision,)), [])
 
     def test_T04_V12_staging_and_atomic_interruption(self):
         for point in ("redact.after_stage", "commit.mid_canonical_transaction"):
@@ -354,6 +442,7 @@ class Redaction(LifecycleCase):
                 self.assertEqual(self.epochs(), before)
                 rows = self.revisions(target)
                 self.assertEqual([(r["revision_id"], r["controls"]) for r in rows], [(target, [])])
+                self.assertEqual(self.stage_count(), 1)
                 self.restart()
                 self.mcp = self.session()
                 rows = self.revisions(target)

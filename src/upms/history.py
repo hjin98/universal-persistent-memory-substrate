@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 
 from . import authz, canonical, coordination, lifecycle, overview, reads, tokens
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
@@ -126,7 +127,7 @@ def _revisions(conn, committer, store, caller, logical, detail):
             continue
         used = {rev}
         item = {"revision_id": rev, "kind": kind, "committed_at": at.isoformat(), "controls": []}
-        content = _body(conn, committer, store, caller, rev, kind) if detail != "index" else None
+        content = _body(conn, committer, store, caller, rev, kind) if detail != "index" else Body()
         controls = conn.execute(
             "SELECT revision_id, control_kind, state, reason_class, replacement_ref, committed_at"
             " FROM canonical.control WHERE tenant_id = %s AND target_refs @> jsonb_build_array(%s::text)"
@@ -134,8 +135,13 @@ def _revisions(conn, committer, store, caller, logical, detail):
         item["status"] = "redacted" if lifecycle.redacted(conn, tenant, rev) else (
             "suppressed" if lifecycle.suppressed(conn, tenant, rev) else (
                 "corrected" if any(k == "correction" for _, k, *_ in controls) else "active"))
-        if detail == "full" and content is not None:
-            item["text"] = content
+        if content.availability is not None:
+            item["availability"] = content.availability
+        if detail == "full" and content.text is not None:
+            item["text"] = content.text
+            if content.decision is not None:
+                item["decision"] = content.decision
+                used.update(content.support)
         for control, control_kind, state, mode, replacement, stamp in controls:
             if not authz.readable(conn, caller, control):
                 continue
@@ -149,14 +155,33 @@ def _revisions(conn, committer, store, caller, logical, detail):
                     row["replacement"] = replacement
                     if detail == "excerpt":
                         new = _body(conn, committer, store, caller, replacement, kind)
-                        row["changes"] = _changed(content, new)
+                        row["changes"] = _comparison(content, new, used)
                 else:
                     row["replacement"] = PRIVATE
-            elif mode == "retraction" and detail == "excerpt" and content is not None:
-                row["changes"] = _changed(content, "")
+            elif mode == "retraction" and detail == "excerpt" and (content.text is not None or content.availability):
+                row["changes"] = _comparison(content, Body(text=""), used)
             item["controls"].append(row)
         rows.append((item, used))
     return rows
+
+
+@dataclass(frozen=True)
+class Body:
+    text: str | None = None
+    availability: str | None = None
+    decision: dict | None = None
+    support: tuple[str, ...] = ()
+
+
+def _comparison(old, new, used):
+    changes = _changed(old.text, new.text)
+    for side, body in (("old", old), ("new", new)):
+        if body.availability is not None:
+            changes[f"{side}_availability"] = body.availability
+        if body.decision is not None:
+            changes[f"{side}_decision"] = body.decision
+            used.update(body.support)
+    return changes
 
 
 def _changed(old, new):
@@ -174,11 +199,11 @@ def _changed(old, new):
 
 
 def _body(conn, committer, store, caller, rev, kind):
-    if not authz.readable(conn, authz.Caller(caller.principal, caller.session_id, "history"), rev):
-        return None
+    historical = authz.Caller(caller.principal, caller.session_id, "history")
+    if not authz.readable(conn, historical, rev):
+        return Body()
     try:
         if kind == "event":
-            historical = authz.Caller(caller.principal, caller.session_id, "history")
             target = reads.target(conn, historical, committer.tenant_id, rev)
             raw = reads._text(committer, store, target)
             if target.channel == "task_checkpoint":
@@ -190,16 +215,25 @@ def _body(conn, committer, store, caller, rev, kind):
                     document.pop(field, None)
                 for work in document["confirmed_work"]:
                     work.pop("evidence_refs", None)
-                return render(document)
-            return raw.decode("utf-8")
+                return Body(text=render(document))
+            return Body(text=raw.decode("utf-8"))
         if kind == "coordination":
-            sealed, = conn.execute("SELECT sealed FROM canonical.coordination WHERE tenant_id = %s"
-                                   " AND revision_id = %s", (committer.tenant_id, rev)).fetchone()
-            return coordination._open(conn, committer, rev, "coordination", sealed)["value"]
+            sealed, status, decision_kind, decider, authority, interval, basis = conn.execute(
+                "SELECT sealed, decision_status, decision_kind, decider, authority_basis_ref,"
+                " effective_interval, basis_records FROM canonical.coordination WHERE tenant_id = %s"
+                " AND revision_id = %s", (committer.tenant_id, rev)).fetchone()
+            doc = coordination._open(conn, committer, rev, "coordination", sealed)
+            if status is None:
+                return Body(text=doc["value"])
+            fields, support = coordination.decision_projection(
+                conn, committer.tenant_id, doc, lambda ref: authz.readable(conn, caller, ref),
+                kind=decision_kind, status=status, decider=decider, authority=authority, interval=interval, basis=basis)
+            return Body(text=doc["value"], decision=fields, support=tuple(support))
     except UpmsError as error:
         if error.code != "payload_unavailable":
             raise
-    return None
+        return Body(availability=error.code)
+    return Body()
 
 
 def _evidence(conn, committer, caller, revision, visible):

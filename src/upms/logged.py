@@ -77,7 +77,6 @@ VOID_REASON = {
     "preview_changed": "preview_changed",
     "schema_unsupported": "schema",
     "capture_rejected": "schema",
-    "quota_exceeded": "schema",
 }
 # Fields a void receipt may carry: identities only (§14.1 "content-free fields").
 RECEIPT_IDENTITY_FIELDS = ("current_revision", "fresh_confirmation_token_id")

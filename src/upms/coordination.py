@@ -778,18 +778,11 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             else:
                 content["completion"] = "fulfilled; receipt private"
         if d_status is not None:
-            bounds = [_utc(x) for x in (interval.lower, interval.upper)]
-            lower, upper = (bound if bound is not None else "open" for bound in bounds)
-            effective = f"{interval.bounds[0]}{lower}, {upper}{interval.bounds[1]}"
-            shown, labels = _decision_labels(conn, committer.tenant_id, basis, d_kind, inspect if inspect is not None else eligible)
+            fields, shown = decision_projection(
+                conn, committer.tenant_id, doc, inspect if inspect is not None else eligible,
+                kind=d_kind, status=d_status, decider=decider, authority=authority, interval=interval, basis=basis)
             sources.extend(shown)
-            decision_fields = {"status": d_status, "kind": d_kind, "decider": decider,
-                               "authority_basis_ref": authority, "effective_interval": bounds, "labels": labels}
-            if doc is not None:
-                decision_fields.update(
-                    purpose=doc["purpose"],
-                    display=f"decided by {decider} under {authority} for {doc['purpose']}, effective {effective}")
-            content["decision"] = decision_fields
+            content["decision"] = fields
         records.append(ProjectedRecord(rev, content, sources, key_id, key_rev, key, scope, value))
 
     relations = _relationships(records, check, revision)
@@ -863,6 +856,20 @@ def _relationships(records, check, revision=None):
                 if second_rel is not None:
                     second_rel.duplicate(first.revision, key.revision)
     return relations
+
+
+def decision_projection(conn, tenant, doc, eligible, *, kind, status, decider, authority, interval, basis):
+    """Publish the decision fields and the readable support for their qualifications."""
+    bounds = [_utc(x) for x in (interval.lower, interval.upper)]
+    lower, upper = (bound if bound is not None else "open" for bound in bounds)
+    effective = f"{interval.bounds[0]}{lower}, {upper}{interval.bounds[1]}"
+    shown, labels = _decision_labels(conn, tenant, basis, kind, eligible)
+    fields = {"status": status, "kind": kind, "decider": decider, "authority_basis_ref": authority,
+              "effective_interval": bounds, "labels": labels}
+    if doc is not None:
+        fields.update(purpose=doc["purpose"],
+                      display=f"decided by {decider} under {authority} for {doc['purpose']}, effective {effective}")
+    return fields, shown
 
 
 def _decision_labels(conn, tenant, basis, kind, eligible):
