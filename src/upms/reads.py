@@ -155,6 +155,8 @@ def fit_page(sizer, bound, start, total, page, *, check=None):
     if not 0 <= start <= total:
         raise UpmsError("position_unsatisfied", reason="token")
     def fits(parts):
+        if parts is None:
+            return False
         if check is not None:
             check()
         json_size = sizer.count(parts[0])

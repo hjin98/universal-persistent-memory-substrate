@@ -382,8 +382,9 @@ class LexicalAndTransport(unittest.TestCase):
         schema = schemas["upms_record_coordination"]
         self.assertEqual(schema["properties"]["declarations"].get("minItems"), 1)
         self.assertEqual(schema["properties"]["declarations"]["items"]["required"], ["kind"])
-        self.assertEqual(schema["anyOf"], [{"required": ["kind", "key", "value", "declarations"]},
-                                          {"required": ["continuation_token"]}])
+        self.assertFalse({"anyOf", "oneOf", "allOf"} & schema.keys())
+        self.assertIn("Writes require declarations", next(
+            item["description"] for item in mcp.TOOLS if item["name"] == "upms_record_coordination"))
 
     def test_CLI_releases_overview_before_printing_and_finishes_send(self):
         client = mock.MagicMock()

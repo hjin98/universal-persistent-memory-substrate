@@ -133,7 +133,7 @@ TOOLS = [
          "target": {"type": "string"}, "detail": {"enum": ["index", "excerpt", "full"]},
          "max_content": {"type": "integer", "minimum": 0}, "task_ref": {"type": "string"}}}},
     {"name": "upms_record_coordination",
-     "description": "Read all offer pages before choosing a key. " + _DATA,
+     "description": "Writes require declarations. Read all offer pages before choosing a key. " + _DATA,
      "inputSchema": {"type": "object", "properties": {
          "kind": {"enum": ["decision", "commitment", "blocker", "ownership_claim", "interface_agreement"]},
          "key": {"description": "Label, {key_id}, {label,language}, or {system,identifier}."},
@@ -142,9 +142,7 @@ TOOLS = [
                                       "effective_interval [start,end], basis_records, exposure_ref?"},
          "key_offer_ref": {"type": "string"}, "key_choice": {"type": "object",
                            "description": "{reuse:key_id}, {supersede:revision}, or {new:{label,language}}"},
-         **_WRITE_OPTIONS, **_READ_OPTIONS},
-         "anyOf": [{"required": ["kind", "key", "value", "declarations"]},
-                   {"required": ["continuation_token"]}]}},
+         **_WRITE_OPTIONS, **_READ_OPTIONS}}},
     {"name": "upms_close_coordination",
      "description": "Close coordination.",
      "inputSchema": {"type": "object", "properties": {

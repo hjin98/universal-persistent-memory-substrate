@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 import psycopg
 
 from . import authz, canonical, checkpoint, coordination, outbox, reads, release, rendering, tokens
-from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
+from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits
 from .errors import UpmsError
 from .ids import is_id
 
@@ -24,6 +24,11 @@ def _utc(value):
 PROJECTION_VERSION = 1
 SCAN_COMMITS = 1000
 SCAN_SECONDS = 0.2
+LINE_SOURCE_LIMIT = 8
+LINE_DEPENDENCY_LIMIT = 64
+CHECKPOINT_EXCERPT_CHARS = 2048
+PAGE_CHARS = 64 * 1024
+FINGERPRINT_CHARS = 1024
 LEVEL_LIMITS = {"L0": 1500, "L1": 3000}
 COVERAGE = "Conflict detection covers identical coordination keys only; the rest of memory is unscreened in Slice 1."
 CONTROL_KINDS = ("correction", "suppression", "redaction", "deletion_request", "permission_revision")
@@ -55,19 +60,25 @@ class Line:
     scope: str
     fields: dict
     sources: tuple[Source, ...]
+    sources_omitted: int = 0
 
     def public(self, detail, stale, *, check=None):
         sources, tags, classes = [], set(), set()
         for source in self.sources:
             if check is not None:
                 check()
-            sources.append({"revision_id": source.revision, "classes": list(source.classes)})
+            if len(sources) < LINE_SOURCE_LIMIT:
+                sources.append({"revision_id": source.revision, "classes": list(source.classes)})
             tags.update(source.tags)
             classes.update(source.classes)
         result = {"handle": self.handle, "title": self.title, "scope": self.scope, "sources": sources,
                   "tags": sorted(tags), "source_classes": sorted(classes), "stale": stale, "partial": stale}
+        omitted = self.sources_omitted + len(self.sources) - len(sources)
+        if omitted:
+            result["sources_omitted"] = omitted
         if detail == "index":
-            metadata = ("kind", "status", "completion", "overdue", "conflicts", "possible_duplicate_key",
+            metadata = ("kind", "status", "completion", "overdue", "conflicts", "conflicts_omitted",
+                        "unknown_conflicts_omitted", "possible_duplicate_key", "possible_duplicate_key_omitted",
                         "headings", "availability")
             result.update({name: self.fields[name] for name in metadata if name in self.fields})
             if "decision" in self.fields:
@@ -134,12 +145,14 @@ class Projection:
 
     def line(self, title, scope, fields, refs, *, identity=None):
         handle = self.token(title, [scope, identity if identity is not None else refs[0]])
-        sources = {}
+        seen, sources = set(), []
         for ref in refs:
             self.conn.check()
-            if ref not in sources:
-                sources[ref] = self.source(ref)
-        return Line(handle, title, scope, fields, tuple(sources.values()))
+            if ref not in seen:
+                seen.add(ref)
+                if len(sources) < LINE_DEPENDENCY_LIMIT:
+                    sources.append(self.source(ref))
+        return Line(handle, title, scope, fields, tuple(sources), len(seen) - len(sources))
 
     def cut(self, snapshot):
         projected, cut = self.conn.execute(
@@ -171,8 +184,15 @@ class Projection:
                 fields = {"kind": "task_checkpoint", "status": state, "author": doc["author"],
                           "headings": CHECKPOINT_HEADINGS, "revision_id": rev}
                 if detail != "index":
-                    fields["checkpoint"] = doc
-                yield self.line("Task checkpoint", scope, fields, refs if detail != "index" else [rev])
+                    try:
+                        if len(refs) > LINE_DEPENDENCY_LIMIT:
+                            raise ProjectionTooLarge()
+                        _render(doc, self.conn.check, limit=CHECKPOINT_EXCERPT_CHARS)
+                    except ProjectionTooLarge:
+                        fields["excerpt_omitted"] = True
+                    else:
+                        fields["checkpoint"] = doc
+                yield self.line("Task checkpoint", scope, fields, refs if "checkpoint" in fields else [rev])
 
     def controls(self, position):
         for rev, scope, kind, observed in self.conn.execute(
@@ -243,10 +263,10 @@ class Projection:
                 visible = [(None, refs[1])]
             for rev, scope in visible:
                 key = commit, scope
-                entry = changes.setdefault(key, (observed, set(), set()))
+                entry = changes.setdefault(key, (observed, set(), {}))
                 entry[1].add(kind)
                 if rev is not None:
-                    entry[2].add(rev)
+                    entry[2][rev] = None
         older, lines = 0, []
         for (commit, scope), (observed, kinds, refs) in changes.items():
             self.conn.check()
@@ -254,7 +274,7 @@ class Projection:
                 older += 1
                 continue
             fields = {"kind": "change", "time": _utc(observed), "changes": sorted(kinds)}
-            line = self.line("Change", scope, fields, sorted(refs), identity=commit)
+            line = self.line("Change", scope, fields, refs, identity=commit)
             if not refs:
                 identity = self.token("grant-change", [scope, commit])
                 line = replace(line, sources=(Source(identity, ("A",), (), record_backed=False),))
@@ -274,6 +294,8 @@ def _accounting_check(txn, scopes, expected):
 
 def get(delivery, store, server_key, *, caller, connection_id, process_id, args, home_scope,
         operation="get_overview", revision=None):
+    deadline = time.monotonic() + SCAN_SECONDS
+    when = datetime.now(timezone.utc)
     committer = delivery.committer
     tenant = committer.tenant_id
     level = args.get("level", "L0")
@@ -317,13 +339,13 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                             position=position, extra=extra, bind=caller.session_id if kind == "continuation" else None)
 
     def build(bound, release_id):
-        deadline = time.monotonic() + SCAN_SECONDS
-        when = datetime.now(timezone.utc)
+        scan = Scan(None, deadline)
         position, as_of, epochs, known_total = 0, None, None, None
         lines = []
         try:
+            scan.check()
             with reads.read_snapshot(committer.conninfo) as conn:
-                scan = Scan(conn, deadline)
+                scan.conn = conn
                 state = Projection(scan, committer, store, caller, scopes, when, proactive=revision is None)
                 if revision is None:
                     for s in scopes:
@@ -411,14 +433,13 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
 
 
 def partial_page(lines, known_total, position, as_of, level, operation, selection, opaque, release_id, bound, sizer):
-    # Fallback work is limited to small locators. Unchecked relationships and
-    # long excerpts cannot make fallback serialization overrun as well.
+    # Retain the same compact projection as an ordinary index read. Large
+    # lines are omitted as a unit so their computed qualifications stay intact.
     locators = []
     for line in lines[:8]:
-        if len(line.sources) <= 8 and all(len(source.tags) <= 8 for source in line.sources):
-            fields = {k: line.fields[k] for k in ("kind", "status", "availability") if k in line.fields}
-            if sum(len(tag) for source in line.sources for tag in source.tags) <= 256:
-                locators.append(replace(line, fields=fields))
+        if (len(line.sources) <= LINE_SOURCE_LIMIT and all(len(source.tags) <= 8 for source in line.sources)
+                and sum(len(tag) for source in line.sources for tag in source.tags) <= 256):
+            locators.append(line)
     options = {"as_of": as_of, "partial_total": known_total, "enumerated": len(lines)}
     for candidates in (locators, []):
         try:
@@ -429,17 +450,37 @@ def partial_page(lines, known_total, position, as_of, level, operation, selectio
                 raise
 
 
-def _render(value, check):
-    if check is None:
-        return render(value)
+class ProjectionTooLarge(Exception):
+    """A bounded materialization would exceed its character limit."""
+
+
+def _json_parts(value, check):
     encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    parts = []
     for i, part in enumerate(encoder.iterencode(value)):
-        if i % 32 == 0:
+        if check is not None and i % 32 == 0:
             check()
+        yield part
+    if check is not None:
+        check()
+
+
+def _render(value, check, *, limit=PAGE_CHARS):
+    parts, length = [], 0
+    for part in _json_parts(value, check):
+        length += len(part)
+        if length > limit:
+            raise ProjectionTooLarge()
         parts.append(part)
-    check()
     return "".join(parts)
+
+
+def _fingerprint_line(digest, value, check):
+    for part in _json_parts(value, check):
+        for start in range(0, len(part), FINGERPRINT_CHARS):
+            if check is not None:
+                check()
+            digest.update(part[start:start + FINGERPRINT_CHARS].encode("utf-8"))
+    digest.update(b"\0")
 
 
 def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level, operation, selection, opaque,
@@ -453,8 +494,7 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         item = line.public(detail, stale, check=check)
         public.append(item)
         if enumerated is None:
-            digest.update(_render(item, check).encode("utf-8"))
-            digest.update(b"\0")
+            _fingerprint_line(digest, item, check)
         has_coordination |= line.title == "Coordination"
     fingerprint = digest.hexdigest()
     if expected is not None and expected != fingerprint:
@@ -475,6 +515,7 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                   "remaining": known_total - end if known_total is not None else None}
         if enumerated is not None:
             counts["enumerated"] = enumerated
+            counts["omitted"] = enumerated - counts["returned"]
         content = {"level": level, "projection_version": PROJECTION_VERSION, "lines": public[start:end],
                    "continuation_token": token, "coverage": coverage, "watermark": watermark,
                    "as_of": _utc(as_of), "consistency_token": consistent, "checkpoint_watermark": checkpoint_watermark,
@@ -487,12 +528,21 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             text.append(coverage)
         if stale:
             text.append("Overview stale and partial.")
-        for i in range(start, end):
-            if check is not None:
-                check()
-            line = public[i]
-            text.append(f"{line['title']} [{line['handle']}] " + _line_text(line, check))
-        return _render(content, check), "\n".join(text), token, counts
+        text_length = sum(len(part) + 1 for part in text)
+        try:
+            for i in range(start, end):
+                if check is not None:
+                    check()
+                line = public[i]
+                part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
+                text_length += len(part) + 1
+                if text_length > PAGE_CHARS:
+                    return None
+                text.append(part)
+            result = _render(content, check)
+        except ProjectionTooLarge:
+            return None
+        return result, "\n".join(text), token, counts
 
     fit = reads.fit_page(sizer, bound, start, total, page, check=check)
     if fit is None:
@@ -525,5 +575,8 @@ def _line_text(line, check=None):
     else:
         state = line.get("value", line.get("excerpt", line.get("completion", line.get("status", line.get("kind", "")))))
     related = {k: line[k] for k in ("author", "source_classes", "overdue", "due", "completion", "availability",
-                                     "conflicts", "possible_duplicate_key") if line.get(k)}
+                                     "conflicts", "conflicts_omitted", "unknown_conflicts_omitted",
+                                     "possible_duplicate_key",
+                                     "possible_duplicate_key_omitted", "sources_omitted", "value_truncated",
+                                     "excerpt_omitted") if line.get(k)}
     return state + (" " + _render(related, check) if related else "")

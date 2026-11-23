@@ -6,7 +6,7 @@ import hmac
 import json
 import re
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from itertools import combinations
 
@@ -630,6 +630,61 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
                          max_content=max_content, task_ref=task_ref, scopes=scopes, home_scope=scope, build=build)
 
 
+LINE_RELATION_LIMIT = 8
+VALUE_EXCERPT_BYTES = 240
+
+
+@dataclass(frozen=True)
+class ProjectedRecord:
+    revision: str
+    content: dict
+    sources: list[str]
+    key_id: str
+    key_revision: str
+    key: Key | None
+    scope: str
+    value: str | None
+
+
+@dataclass
+class Relationships:
+    conflicts: list[tuple[dict, tuple[str, ...]]] = field(default_factory=list)
+    duplicates: list[tuple[str, str]] = field(default_factory=list)
+    conflicts_omitted: int = 0
+    unknown_conflicts_omitted: int = 0
+    duplicates_omitted: int = 0
+
+    def conflict(self, peer, author, reason, sources, *, unknown=False):
+        if len(self.conflicts) < LINE_RELATION_LIMIT:
+            entry = {"revision_id": peer, "author": author, "reason": reason}
+            if unknown:
+                entry["state"] = "unknown: payload unavailable"
+            self.conflicts.append((entry, sources))
+        else:
+            self.conflicts_omitted += 1
+            self.unknown_conflicts_omitted += int(unknown)
+
+    def duplicate(self, peer, registry):
+        if len(self.duplicates) < LINE_RELATION_LIMIT:
+            self.duplicates.append((peer, registry))
+        else:
+            self.duplicates_omitted += 1
+
+    def project(self, content, sources):
+        content["conflicts"] = [entry for entry, _ in self.conflicts]
+        for _, refs in self.conflicts:
+            sources.extend(refs)
+        for other, registry in self.duplicates:
+            sources.extend((other, registry))
+        content["possible_duplicate_key"] = [other for other, _ in self.duplicates]
+        if self.conflicts_omitted:
+            content["conflicts_omitted"] = self.conflicts_omitted
+        if self.unknown_conflicts_omitted:
+            content["unknown_conflicts_omitted"] = self.unknown_conflicts_omitted
+        if self.duplicates_omitted:
+            content["possible_duplicate_key_omitted"] = self.duplicates_omitted
+
+
 def projection_rows(conn, committer, scopes, position, when, eligible, revision=None, *, check):
     """Attributed record, conflict and duplicate-key fields with their supporting revisions."""
     records = []
@@ -661,17 +716,27 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         sources = [rev, key_rev]
         if action is not None:
             sources.append(action)
+        doc = key_doc = None
         try:
             doc = _open(conn, committer, rev, "coordination", sealed)
+        except UpmsError as error:
+            if error.code != "payload_unavailable":
+                raise
+        try:
             key_doc = _open(conn, committer, key_rev, "registry", key_sealed)
         except UpmsError as error:
-            if error.code != "payload_unavailable" or revision == rev:
+            if error.code != "payload_unavailable":
                 raise
+        key = Key(key_id, key_rev, scope, system, key_doc["identifier"], key_doc["labels"]) if key_doc else None
+        value = doc["value"] if doc is not None else None
+        if key is None or value is None:
             content["availability"] = "payload_unavailable"
-            records.append((rev, content, sources, None, scope))
-            continue
-        key = Key(key_id, key_rev, scope, system, key_doc["identifier"], key_doc["labels"])
-        content.update(key=key.public(), value=doc["value"])
+        else:
+            excerpt = value[:VALUE_EXCERPT_BYTES].encode("utf-8")[:VALUE_EXCERPT_BYTES].decode(
+                "utf-8", errors="ignore")
+            content.update(key=key.public(), value=excerpt)
+            if excerpt != value:
+                content["value_truncated"] = True
         if kind == "commitment" and status == "fulfilled":
             if receipt is None:
                 content["completion"] = f"claimed fulfilled by {author}"
@@ -687,11 +752,14 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             effective = f"{interval.bounds[0]}{lower}, {upper}{interval.bounds[1]}"
             shown, labels = _decision_labels(conn, committer.tenant_id, basis, doc, d_kind, eligible)
             sources.extend(shown)
-            content["decision"] = {
-                "status": d_status, "kind": d_kind, "decider": decider, "authority_basis_ref": authority,
-                "purpose": doc["purpose"], "effective_interval": bounds, "labels": labels,
-                "display": f"decided by {decider} under {authority} for {doc['purpose']}, effective {effective}"}
-        records.append((rev, content, sources, key, scope))
+            decision_fields = {"status": d_status, "kind": d_kind, "decider": decider,
+                               "authority_basis_ref": authority, "effective_interval": bounds, "labels": labels}
+            if doc is not None:
+                decision_fields.update(
+                    purpose=doc["purpose"],
+                    display=f"decided by {decider} under {authority} for {doc['purpose']}, effective {effective}")
+            content["decision"] = decision_fields
+        records.append(ProjectedRecord(rev, content, sources, key_id, key_rev, key, scope, value))
 
     relations = _relationships(records, check)
 
@@ -705,8 +773,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         if not eligible(act) or not eligible(target):
             continue
         if target in relations:
-            relations[target][0].append({"revision_id": act, "author": attribution(owner, session),
-                                         "reason": "unauthorized_" + status, "sources": [act]})
+            relations[target].conflict(act, attribution(owner, session), "unauthorized_" + status, (act,))
         if act in relations:
             target_owner = conn.execute(
                 "SELECT author, session_id, key_ref FROM canonical.coordination WHERE revision_id = %s",
@@ -714,48 +781,43 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             if target_owner is not None:
                 principal, session, key_ref = target_owner
                 if eligible(key_ref):
-                    relations[act][0].append({"revision_id": target, "author": attribution(principal, session),
-                                              "reason": "unauthorized_" + status, "sources": [target, key_ref]})
+                    relations[act].conflict(target, attribution(principal, session),
+                                            "unauthorized_" + status, (target, key_ref))
 
-    for rev, content, sources, _key, scope in records:
+    for row in records:
         check()
-        if revision is not None and rev != revision:
+        if revision is not None and row.revision != revision:
             continue
-        conflicts, duplicates = relations[rev]
-        for conflict in conflicts:
-            check()
-            sources.extend(conflict.pop("sources"))
-        for other, registry in duplicates:
-            check()
-            sources.extend((other, registry))
-        content["conflicts"] = conflicts
-        content["possible_duplicate_key"] = [other for other, _ in duplicates]
-        yield rev, content, sources, scope
+        relations[row.revision].project(row.content, row.sources)
+        yield row.revision, row.content, row.sources, row.scope
 
 
 def _relationships(records, check):
     open_rows, relations = [], {}
     for row in records:
         check()
-        relations[row[0]] = ([], [])
-        if row[1]["status"] == "open" and row[3] is not None:
+        relations[row.revision] = Relationships()
+        if row.content["status"] == "open":
             open_rows.append(row)
     for first, second in combinations(open_rows, 2):
         check()
-        rev, content, _, key, _ = first
-        other_rev, other, _, other_key, _ = second
-        if content["kind"] != other["kind"]:
+        kind = first.content["kind"]
+        if kind != second.content["kind"]:
             continue
-        same = key.key_id == other_key.key_id
-        if same and (content["kind"] == "ownership_claim" or content["value"] != other["value"]):
-            relations[rev][0].append({"revision_id": other_rev, "author": other["author"],
-                                      "reason": "same_key", "sources": [other_rev, other_key.revision]})
-            relations[other_rev][0].append({"revision_id": rev, "author": content["author"],
-                                            "reason": "same_key", "sources": [rev, key.revision]})
-        if not same and key.system is None and other_key.system is None and any(
-                similar(a, b, check=check) for a in key.labels.values() for b in other_key.labels.values()):
-            relations[rev][1].append((other_rev, other_key.revision))
-            relations[other_rev][1].append((rev, key.revision))
+        same = first.key_id == second.key_id
+        ownership = kind == "ownership_claim"
+        unknown = not ownership and (first.value is None or second.value is None)
+        if same and (ownership or unknown or first.value != second.value):
+            relations[first.revision].conflict(second.revision, second.content["author"], "same_key",
+                                               (second.revision, second.key_revision), unknown=unknown)
+            relations[second.revision].conflict(first.revision, first.content["author"], "same_key",
+                                                (first.revision, first.key_revision), unknown=unknown)
+        key, other_key = first.key, second.key
+        if not same and key is not None and other_key is not None:
+            if key.system is None and other_key.system is None and any(
+                    similar(a, b, check=check) for a in key.labels.values() for b in other_key.labels.values()):
+                relations[first.revision].duplicate(second.revision, other_key.revision)
+                relations[second.revision].duplicate(first.revision, key.revision)
     return relations
 
 
@@ -766,13 +828,14 @@ def _decision_labels(conn, tenant, basis, document, kind, eligible):
     already use the same hook.
     """
     labels, sources = [], []
-    if document["interpretation_basis"]:
+    if document is not None and document["interpretation_basis"]:
         labels.append("cites an interpretation")
     if kind == "outcome":
         labels.append("evidential routes: none recorded in Slice 1")
     for target, act in withdrawn_basis(conn, tenant, basis):
         if eligible(target) and eligible(act):
             sources.extend((target, act))
+            break                 # one readable witness supports the existential label
     if sources:
         labels.append("cites a withdrawn record")
     return sources, labels
@@ -785,5 +848,5 @@ def withdrawn_basis(conn, tenant, basis):
         " JOIN canonical.record r ON r.revision_id = a.revision_id"
         " WHERE c.tenant_id = %s AND c.revision_id = ANY(%s) AND a.applied"
         " AND a.requested_status = 'withdrawn' AND c.author = r.owner"
-        " AND c.session_id IS NOT DISTINCT FROM a.session_id",
+        " AND c.session_id IS NOT DISTINCT FROM a.session_id ORDER BY c.revision_id, a.revision_id",
         (tenant, basis))

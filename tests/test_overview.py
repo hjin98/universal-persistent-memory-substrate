@@ -305,6 +305,94 @@ class DeadlineFallback(CoordinationCase):
         self.assertEqual(result["lines"][0]["sources"][0]["revision_id"], revision)
 
 
+class QualifiedFallback(CoordinationCase):
+    def test_R2_expires_after_assembling_a_labelled_decision_and_conflicts(self):
+        basis = self.create()["revision_id"]
+        self.assertIsNone(self.close_record(basis, "withdrawn")["error"])
+        decision = self.create(kind="decision", decision={
+            "status": "reported", "decision_kind": "outcome", "decider": self.ids["owner"],
+            "authority_basis_ref": new_id(), "purpose": "identified basis",
+            "effective_interval": [None, None], "basis_records": [basis]})["revision_id"]
+        key = new_id()
+        first = self.create(key=key, kind="ownership_claim")
+        second = self.create(key=key, kind="ownership_claim", choice={"reuse": first["key_id"]})
+        point = [0.0]
+        original = overview.assemble
+
+        def assemble_then_expire(*args):
+            result = original(*args)
+            point[0] = overview.SCAN_SECONDS + 0.01
+            return result
+
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])), \
+                mock.patch.object(overview, "assemble", side_effect=assemble_then_expire):
+            out = self.send(self.mcp, "get_overview", level="L1")
+        data = json.loads(out["result"])
+        self.assertTrue(data["stale"] and data["partial"])
+        lines = {line["sources"][0]["revision_id"]: line for line in data["lines"]
+                 if line["title"] == "Coordination"}
+        self.assertEqual(lines[decision].get("decision"), {
+            "status": "reported",
+            "labels": ["evidential routes: none recorded in Slice 1", "cites a withdrawn record"]})
+        self.assertIn({"revision_id": second["revision_id"], "author": "session:" + self.mcp.session_id,
+                       "reason": "same_key"}, lines[first["revision_id"]].get("conflicts", []))
+
+    def test_R2_release_reassembly_does_not_restart_deadline(self):
+        point = [0.0]
+        self.create()
+
+        def expire_and_retry(*args):
+            if point[0] == 0:
+                point[0] = overview.SCAN_SECONDS + 0.01
+                raise release.Reassemble()
+
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])), \
+                mock.patch.object(overview, "_accounting_check", side_effect=expire_and_retry), \
+                mock.patch.object(overview, "assemble", wraps=overview.assemble) as assembled:
+            out = self.send(self.mcp, "get_overview", level="L1")
+        self.assertEqual(assembled.call_count, 1)
+        data = json.loads(out["result"])
+        self.assertTrue(data["stale"] and data["partial"])
+        self.assertEqual(data["enumerated"], 0)
+
+
+class MissingCoordinationRelationships(CoordinationCase):
+    def test_R2_excerpt_limits_value_but_conflicts_compare_originals(self):
+        common = "漢" * 80
+        key = new_id()
+        first = self.create(key=key, value=common + "a")
+        second = self.create(key=key, value=common + "b", choice={"reuse": first["key_id"]})
+        line = self.line(first["revision_id"])
+        self.assertEqual(line["value"], common)
+        self.assertTrue(line["value_truncated"])
+        self.assertIn(second["revision_id"], [item["revision_id"] for item in line["conflicts"]])
+
+    def test_R2_unavailable_same_key_conflicts_in_hub_and_explicit_expand(self):
+        pairs = []
+        for kind in ("ownership_claim", "commitment"):
+            key = new_id()
+            first = self.create(key=key, kind=kind)
+            second = self.create(key=key, kind=kind, choice={"reuse": first["key_id"]})
+            healthy, missing = first["revision_id"], second["revision_id"]
+            self.sql("UPDATE canonical.key_inventory SET state = 'retired'"
+                     " WHERE subject_ref = %s AND key_kind = 'unit_data'", (missing,))
+            pairs.append((kind, healthy, missing))
+        out = self.send(self.mcp, "get_overview", level="L1")
+        lines = {line.get("revision_id"): line for line in json.loads(out["result"])["lines"]
+                 if line["title"] == "Coordination"}
+        for kind, healthy, missing in pairs:
+            for revision, peer in ((healthy, missing), (missing, healthy)):
+                for view in (lines[revision], self.line(revision)):
+                    expected = {"revision_id": peer, "author": "session:" + self.mcp.session_id,
+                                "reason": "same_key"}
+                    if kind == "commitment":
+                        expected["state"] = "unknown: payload unavailable"
+                    self.assertIn(expected, view["conflicts"])
+                    if revision == missing:
+                        self.assertEqual(view["availability"], "payload_unavailable")
+                        self.assertNotIn("value", view)
+
+
 class UnavailablePayloads(CoordinationCase):
     def test_F03_missing_payloads_are_locators_in_a_usable_hub(self):
         note = self.note(text="unavailable event text")["result"]["revision_id"]
@@ -387,9 +475,10 @@ class LineLogic(unittest.TestCase):
 
     def test_A03_relationship_deadline_stops_inside_pair_enumeration(self):
         point = [0.0]
-        records = [(str(i), {"kind": "blocker", "value": "entry", "status": "open", "author": "author"},
-                    [], coordination.Key(str(i), str(i), "scope", None, "shared", {"en": "shared"}), "scope")
-                   for i in range(50)]
+        records = [coordination.ProjectedRecord(
+            str(i), {"kind": "blocker", "status": "open", "author": "author"}, [], str(i), str(i),
+            coordination.Key(str(i), str(i), "scope", None, "shared", {"en": "shared"}), "scope", "entry")
+            for i in range(50)]
         comparisons = []
 
         def compare(left, right, *, check):
@@ -469,3 +558,79 @@ class LineLogic(unittest.TestCase):
         self.assertEqual(row["decision"], {"status": "reported", "labels": ["cites an interpretation"]})
         self.assertNotIn("purpose sentinel", result.result + result.text)
         self.assertIn("cites an interpretation", result.text)
+
+    def test_R2_fallback_keeps_qualifications_or_counts_omission(self):
+        source = overview.Source("r", ("A",), ())
+        conflict = {"revision_id": "other", "author": "other author", "reason": "same_key"}
+        decision = {"status": "recorded", "labels": ["cites a withdrawn record",
+                                                     "evidential routes: none recorded in Slice 1"]}
+        qualified = overview.Line("decision", "Coordination", "scope",
+                                  {"kind": "decision", "decision": decision, "conflicts": [conflict]}, (source,))
+        completion = overview.Line("commitment", "Coordination", "scope",
+                                   {"kind": "commitment", "completion": "claimed fulfilled by author"}, (source,))
+        oversized = overview.Line("omitted", "Coordination", "scope", qualified.fields,
+                                  (source,) * (overview.LINE_SOURCE_LIMIT + 1))
+        lines = [qualified, completion, oversized]
+        page = overview.partial_page(lines, None, 100, None, "L1", "get_overview", "selection",
+                                     lambda kind, *_: kind, "release", 1000, refsize.StandInTokens())
+        body = json.loads(page.result)
+        self.assertEqual(body["omitted"], 1)
+        self.assertIsNone(body["total"])
+        self.assertEqual([line["handle"] for line in body["lines"]], ["decision", "commitment"])
+        self.assertEqual(body["lines"][0].get("decision"), decision)
+        self.assertEqual(body["lines"][0].get("conflicts"), [conflict])
+        self.assertEqual(body["lines"][1].get("completion"), "claimed fulfilled by author")
+        self.assertIn("cites a withdrawn record", page.text)
+        self.assertIn("claimed fulfilled by author", page.text)
+
+    def test_R2_large_population_caps_relationships_sources_and_tokenizer_inputs(self):
+        key = coordination.Key("key", "registry", "scope", None, "shared", {"en": "shared"})
+        records = [coordination.ProjectedRecord(
+            str(i), {"kind": "ownership_claim", "status": "open", "author": "author"},
+            [str(i), key.revision], key.key_id, key.revision, key, "scope", "entry")
+            for i in range(180)]
+        relationships = coordination._relationships(records, lambda: None)
+        state = overview.Projection(SimpleNamespace(check=lambda: None), SimpleNamespace(tenant_id="tenant"),
+                                    None, authz.Caller("author"), ["scope"], None, proactive=True)
+        lines = []
+        with mock.patch.object(state, "source", side_effect=lambda ref: overview.Source(ref, ("A",), ())), \
+                mock.patch.object(state, "token", side_effect=lambda title, value: value[1]):
+            for row in records:
+                relationships[row.revision].project(row.content, row.sources)
+                lines.append(state.line("Coordination", row.scope, row.content, row.sources))
+        first = lines[0].public("excerpt", False)
+        self.assertEqual(len(first["conflicts"]), 8)
+        self.assertEqual(first["conflicts_omitted"], len(records) - 1 - 8)
+        self.assertEqual(len(first["sources"]), 8)
+        self.assertEqual(first["sources_omitted"], 2)
+        self.assertIn(first["conflicts"][-1]["revision_id"], [source.revision for source in lines[0].sources])
+        lengths = []
+
+        def count(text):
+            lengths.append(len(text))
+            return 1  # Force the materialization ceiling to bind before the token budget.
+
+        page = overview.pack(lines, 0, None, 100, False, 0, None, "excerpt", "L1", "get_overview",
+                             "continuation", lambda kind, *_: kind, "release", 3000, SimpleNamespace(count=count))
+        body = json.loads(page.result)
+        self.assertIsNotNone(body["continuation_token"])
+        self.assertEqual(body["remaining"], len(records) - body["returned"])
+        self.assertTrue(lengths)
+        self.assertLessEqual(max(lengths), overview.PAGE_CHARS)
+        self.assertIn(first["conflicts"][-1]["revision_id"], page.items)
+
+    def test_R2_fingerprint_checks_inside_a_long_serialization_piece(self):
+        point = [0.0]
+        pieces = []
+
+        def write(part):
+            pieces.append(part)
+            if len(part) > overview.FINGERPRINT_CHARS:
+                point[0] = overview.SCAN_SECONDS + 0.01
+
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])):
+            scan = overview.Scan(None, overview.SCAN_SECONDS)
+            with self.assertRaises(overview.ScanExpired):
+                overview._fingerprint_line(SimpleNamespace(update=write), {"long": "字" * 9000}, scan.check)
+        self.assertEqual(sum(len(part) > overview.FINGERPRINT_CHARS for part in pieces), 1)
+        self.assertLessEqual(max(map(len, pieces)), 4 * overview.FINGERPRINT_CHARS)
