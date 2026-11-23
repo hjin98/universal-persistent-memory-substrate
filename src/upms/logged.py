@@ -92,6 +92,7 @@ class Prepared:
     preconditions: dict
     result_scope: str
     stage: dict | None = None
+    reserved_bytes: int | None = None
 
 
 class Handler(Protocol):

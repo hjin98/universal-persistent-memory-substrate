@@ -10,6 +10,7 @@ from .errors import UpmsError
 from .ids import is_id
 
 PRIVATE = "private source"
+NOT_SERVED = "not_served_in_slice"
 OPTIONS = {"detail", "max_content", "task_ref", "continuation_token", "min_position"}
 
 
@@ -138,8 +139,8 @@ def _revisions(conn, committer, store, caller, logical, detail):
         if content.availability is not None:
             item["availability"] = content.availability
         if detail == "full":
-            if kind in ("rendering", "control"):
-                item["body"] = "not_served_in_slice"
+            if kind not in ("event", "coordination"):
+                item["body"] = NOT_SERVED
             if content.text is not None:
                 item["text"] = content.text
             if content.refs is not None:
@@ -184,6 +185,8 @@ def _comparison(old, new, used):
     for side, body in (("old", old), ("new", new)):
         if body.availability is not None:
             changes[f"{side}_availability"] = body.availability
+        if body.refs is not None:
+            changes[f"{side}_refs"] = body.refs
         if body.decision is not None:
             changes[f"{side}_decision"] = body.decision
             used.update(body.support)
@@ -215,13 +218,12 @@ def _body(conn, committer, store, caller, rev, kind):
             if target.channel == "task_checkpoint":
                 from . import checkpoint
                 document = checkpoint.project(conn, committer, store, historical, rev, check=lambda: None)[1]
-                # The checkpoint's independently protected endpoints belong to
-                # get_evidence; history of the checkpoint shows its authored text.
+                # History shows the checkpoint's authored text with reference lists omitted.
                 for field in checkpoint.REF_LISTS:
                     document.pop(field, None)
                 for work in document["confirmed_work"]:
                     work.pop("evidence_refs", None)
-                return Body(text=render(document), refs="see get_evidence")
+                return Body(text=render(document), refs=NOT_SERVED)
             return Body(text=raw.decode("utf-8"))
         if kind == "coordination":
             sealed, status, decision_kind, decider, authority, interval, basis = conn.execute(

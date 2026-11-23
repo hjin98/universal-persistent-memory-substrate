@@ -164,6 +164,7 @@ class Barrier:
         _current(conn, self.tenant, target, logical, expected, caller)
         replay = {"target": target, "scope_id": scope, "actor_session": caller.session_id,
                   "mode": "replacement"}
+        reserved_bytes = None
         if self.kind == "redaction":
             if kind != "event":
                 raise _invalid("redaction_target")
@@ -184,6 +185,7 @@ class Barrier:
         elif "replacement" in state and "retraction" not in state:
             stage, payload_bytes = self._replacement(conn, caller, target, kind, state["replacement"])
             capture._quota(conn, scope, payload_bytes)
+            reserved_bytes = payload_bytes
         else:
             raise _invalid("correction_mode")
         ids = [new_id()]
@@ -192,7 +194,7 @@ class Barrier:
             replay["replacement"] = new_id()
             ids.append(replay["replacement"])
             refs.append(replay["replacement"])
-        return Prepared(replay, ids, refs, {"current_revision": expected}, scope, stage)
+        return Prepared(replay, ids, refs, {"current_revision": expected}, scope, stage, reserved_bytes)
 
     def _replacement(self, conn, caller, target, kind, value):
         if kind == "event":
@@ -249,9 +251,10 @@ class Barrier:
             sealed = crypto.seal(key, self.tenant, revision, "lifecycle_stage", canonical.dumps(prepared.stage))
             txn.conn.execute(
                 "INSERT INTO upms_meta.lifecycle_stage"
-                " (revision_id, tenant_id, commit_position, committed_at, key_id, scope_key_ref, wrapped_key, sealed)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                (revision, txn.tenant_id, txn.position, txn.committed_at, key_id, scope_key, wrapped, sealed))
+                " (revision_id, tenant_id, commit_position, committed_at, key_id, scope_key_ref, wrapped_key, sealed,"
+                " reserved_scope, reserved_bytes) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (revision, txn.tenant_id, txn.position, txn.committed_at, key_id, scope_key, wrapped, sealed,
+                 scope if prepared.reserved_bytes is not None else None, prepared.reserved_bytes))
         self.committer.internal(write)
         if self.kind == "redaction" and self.hook is not None:
             self.hook("redact.after_stage")

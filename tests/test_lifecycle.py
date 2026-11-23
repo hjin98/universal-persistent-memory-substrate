@@ -14,12 +14,13 @@ import time
 import unittest
 from unittest import mock
 
-from upms import cli, daemon, delivery, history, lifecycle, mcp, refsize
+from upms import cli, daemon, delivery, history, lifecycle, mcp, recovery_log, refsize
 from upms.errors import UpmsError
 from upms.ids import new_id
 
 from . import test_skeleton as skeleton
 from .test_coordination import CoordinationCase
+from .test_recovery_log import Unavailable
 from .test_session_capture import NONE, fields
 
 
@@ -330,12 +331,17 @@ class HistoryReview(LifecycleCase):
         self.assertEqual(old["controls"][0]["changes"]["new_availability"], "payload_unavailable")
 
     def test_N3_full_history_marks_withheld_bodies_and_checkpoint_refs(self):
-        source = self.own("source for display markers")
+        note = self.note(text="source for display markers")
+        source = note["result"]["revision_id"]
         rendered = self.applied_rendering(source)
         control = self.applied("suppress", source)["control_id"]
-        for revision in (rendered, control):
-            with self.subTest(kind="rendering" if revision == rendered else "control"):
+        registry = self.create()["key_id"]
+        (processing,), = self.sql("SELECT revision_id FROM canonical.processing WHERE output_ref = %s", (source,))
+        for kind, revision in (("rendering", rendered), ("control", control), ("key_registry_entry", registry),
+                               ("processing", processing), ("release", note["release_record_ref"])):
+            with self.subTest(kind=kind):
                 row, = self.revisions(revision, detail="full")
+                self.assertEqual(row["kind"], kind)
                 self.assertEqual(row["body"], "not_served_in_slice")
                 self.assertNotIn("text", row)
                 self.assertNotIn("availability", row)
@@ -344,18 +350,25 @@ class HistoryReview(LifecycleCase):
                   "confirmed_work": [{"text": "Referenced work", "evidence_refs": [source]}]}
         checkpoint = self.checkpoint(values, declarations=NONE)["result"]["revision_id"]
         row, = self.revisions(checkpoint, detail="full")
-        self.assertEqual(row["refs"], "see get_evidence")
+        self.assertEqual(row["refs"], "not_served_in_slice")
         document = json.loads(row["text"])
         self.assertEqual(document["objective"], values["objective"])
         for field in ("decision_refs", "obligation_refs", "artifact_refs"):
             self.assertNotIn(field, document)
         self.assertNotIn("evidence_refs", document["confirmed_work"][0])
 
+        self.applied("correct", checkpoint, replacement={**values, "objective": "changed objective"})
+        old, _ = self.revisions(checkpoint, detail="excerpt")
+        changes = old["controls"][0]["changes"]
+        self.assertEqual(changes["old_refs"], "not_served_in_slice")
+        self.assertEqual(changes["new_refs"], "not_served_in_slice")
+
 
 class QuotaBarrier(LifecycleCase):
     def test_C01_replacement_refused_unlogged_but_restrictions_apply_at_quota(self):
         redact = self.own("remove this prefix")
         correct = self.own("replace this event")
+        rendered = self.applied_rendering(correct)
         coord = self.create(value="replace this commitment")["revision_id"]
         values = fields()
         checkpoint = self.checkpoint(values, declarations=NONE)["result"]["revision_id"]
@@ -367,9 +380,12 @@ class QuotaBarrier(LifecycleCase):
                  " WHERE scope_id = %s", (scope, scope, scope, scope))
         self.assertEqual(self.note(text="new capture at quota")["error"]["error"], "quota_exceeded")
         log = self.inst.logged.log.entries()
+        new_rendering = {"edits": [{"insert_at": 0, "text": "Revised ", "link_ref": correct,
+                                    "basis": "author context"}]}
         for kind, target, replacement in (
                 ("event", correct, "corrected event"),
                 ("coordination", coord, "corrected commitment"),
+                ("rendering", rendered, new_rendering),
                 ("checkpoint", checkpoint, {**values, "objective": "corrected checkpoint"})):
             with self.subTest(kind=kind):
                 request_id = new_id()
@@ -384,13 +400,63 @@ class QuotaBarrier(LifecycleCase):
             "SELECT i.outcome, r.error_code, i.log_position FROM canonical.idempotency i"
             " JOIN canonical.result_record r ON r.result_id = i.result_ref"
             " WHERE i.tenant_id = %s AND i.operation = 'correction'", (self.tenant,)),
-            [("void", "quota_exceeded", None)] * 3)
+            [("void", "quota_exceeded", None)] * 4)
 
         removed = self.applied("redact", redact, remove_spans=[{"byte_start": 0, "byte_end": 7}])
         self.assertEqual(removed["status"], "applied")
         withdrawn = self.applied("correct", correct, retraction=True)
         self.assertEqual(withdrawn["status"], "applied")
         self.assertEqual(withdrawn["revision_id"], withdrawn["control_id"])
+
+
+class PendingQuota(LifecycleCase):
+    def test_R2_A01_outage_reserves_replacement_bytes_until_replay(self):
+        size = 1024
+        first, second, third = (self.own(letter * size) for letter in "abc")
+        scope = self.ids["scope"]
+
+        def usage():
+            (used,), = self.sql("SELECT sum(e.payload_bytes) FROM canonical.event e"
+                                " JOIN canonical.record r USING (revision_id) WHERE r.home_scope = %s", (scope,))
+            return used
+
+        used = usage()
+        quota = used + size
+        self.sql("UPDATE canonical.scope_config SET quota_bytes = %s WHERE scope_id = %s", (quota, scope))
+        logged = self.inst.logged
+        offsite = Unavailable(recovery_log.FileLogCopy(os.path.join(self.root, "offsite.log")))
+        offsite.up = True
+        log = recovery_log.RecoveryLog(self.inst._log_key, logged.log.local, offsite)
+        log.flush_pending()
+        start = log.head
+        offsite.up = False
+        request_id = new_id()
+        replacement = "x" * size
+        capture_text = "captured during outage"
+        capture_size = len(capture_text.encode("utf-8"))
+        with mock.patch.object(logged, "log", log):
+            self.assertEqual(self.mutate("correct", first, request_id=request_id, replacement=replacement)["error"],
+                             {"error": "recovery_log_unavailable", "pending": True, "request_id": request_id})
+            self.assertEqual(self.mutate("correct", second, replacement=replacement)["error"],
+                             {"error": "quota_exceeded"})
+            self.assertEqual(usage(), used)
+            self.assertEqual(self.note(text=capture_text)["error"], {"error": "quota_exceeded"})
+
+            # Make room for the intervening capture while preserving the reservation.
+            self.sql("UPDATE canonical.scope_config SET quota_bytes = %s WHERE scope_id = %s",
+                     (quota + capture_size, scope))
+            self.own(capture_text)
+            self.assertEqual(self.mutate("correct", third, replacement=replacement)["error"],
+                             {"error": "quota_exceeded"})
+            self.assertEqual(log.head, start + 1)
+            offsite.up = True
+            applied = self.applied("correct", first, request_id=request_id, replacement=replacement)
+            self.assertEqual(applied["status"], "applied")
+            self.assertEqual(usage(), used + size + capture_size)
+            self.assertEqual([e.body["kind"] for e in log.entries()[start:]], ["correction", "commit"])
+            self.assertEqual(log.local.raw(), offsite.inner.raw())
+            self.assertEqual(self.sql("SELECT reserved_bytes FROM upms_meta.lifecycle_stage WHERE reserved_scope = %s",
+                                      (scope,)), [])
 
 
 class Grants(LifecycleCase):

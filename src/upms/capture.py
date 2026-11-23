@@ -175,8 +175,9 @@ def _quota(conn, scope: str, adding: int) -> None:
         "       (SELECT coalesce(sum(e.payload_bytes), 0) FROM canonical.event e"
         "        JOIN canonical.record r ON r.revision_id = e.revision_id WHERE r.home_scope = %s)"
         "     + (SELECT coalesce(sum(payload_bytes), 0) FROM canonical.coordination WHERE scope = %s)"
-        "     + (SELECT coalesce(sum(payload_bytes), 0) FROM canonical.key_registry_entry WHERE scope = %s)",
-        (scope, scope, scope, scope)).fetchone()
+        "     + (SELECT coalesce(sum(payload_bytes), 0) FROM canonical.key_registry_entry WHERE scope = %s)"
+        "     + (SELECT coalesce(sum(reserved_bytes), 0) FROM upms_meta.lifecycle_stage WHERE reserved_scope = %s)",
+        (scope, scope, scope, scope, scope)).fetchone()
     if quota is None:
         raise UpmsError("not_found_or_unauthorized")
     if used + adding > quota:
