@@ -90,7 +90,7 @@ class Offline(unittest.TestCase):
             "PR#123": set(), "2026-11": set(), "100 km/h": {("path", "km/h")},
             "5551234": {("date", "5551234")}, "km/h": {("path", "km/h")},
             "and/or": {("path", "and/or")}, "TCP/IP": {("path", "TCP/IP")},
-            "1/2": {("path", "1/2")}, "2026-1123": {("date", "2026-1123")},
+            "1/2": {("path", "1/2")}, "2026-1123": {("date", "2026-1123")}, r"a.C:\x": set(),
         }
         for spelling, expected in cases.items():
             with self.subTest(spelling=spelling):
@@ -122,7 +122,7 @@ class Offline(unittest.TestCase):
 
     def test_T142_offline_segment_and_reference_agree(self):
         tenant, scope, key = "tenant", "scope", b"K" * 32
-        raw = {"original": b"He did not merge PR #123. fixed PR#456."}
+        raw = {"original": b"He did not merge PR #123. fixed it PR#456."}
         edit = [{"insert_at": at, "text": text, "link_ref": "original", "basis": "source"} for at, text in (
             (2, " [Bob Lee #777]"), (7, " "), (raw["original"].index(b"fixed") + 2, " "),
             (raw["original"].index(b"#456"), " "))]
@@ -197,6 +197,18 @@ class Offline(unittest.TestCase):
         jobs = Jobs()
         bob, lee, unknown = Term("Bob"), Term("Lee"), Term("unseen")
         copied_issue, inserted_issue = Structural("issue", "#123"), Structural("issue", "#777")
+        without_word = Not(Term("fixed"))
+        mixed_fallbacks = (And((copied_issue, Not(Phrase("fixed it")))), And((without_word, copied_issue)))
+
+        def check_attribution(ref, fact):
+            if ref == spans[1].ref:
+                via, representation = "rendering_insertion", "rendering"
+                self.assertEqual((fact["modality"], fact["act_state"]), ("interpretation", "unconfirmed"))
+            else:
+                via, representation = ("extraction" if "kind" in fact else "original"), "original"
+            self.assertEqual((fact["via"], fact["representation"], fact["revision"], fact["span"]),
+                             (via, representation, ref[0], spans[0].ref))
+
         examples = (
             (And((Phrase("not merge"), copied_issue)), {spans[0].ref}),
             (Or((Phrase("Bob Lee"), copied_issue)), {s.ref for s in spans}),
@@ -212,7 +224,7 @@ class Offline(unittest.TestCase):
             (Not(Or((Not(bob), Not(inserted_issue)))), {spans[1].ref}),
             (Or((unknown, inserted_issue)), {spans[1].ref}),
             (Not(And((Not(unknown), Not(inserted_issue)))), {spans[1].ref}),
-            (And((Not(Term("fixed")), copied_issue)), {spans[0].ref}),
+            *((predicate, {spans[1].ref}) for predicate in mixed_fallbacks),
         )
         with patch.object(lexical, "statement_deadline", return_value=nullcontext()), \
                 patch.object(e2, "_catalog", return_value=e2_catalog):
@@ -227,14 +239,15 @@ class Offline(unittest.TestCase):
                     for ref, facts in outcome.matches.items():
                         observed = set()
                         for fact in facts:
-                            self.assertEqual(fact["span"], spans[0].ref)
+                            check_attribution(ref, fact)
                             if "kind" in fact:
-                                self.assertEqual(fact["via"], "rendering_insertion" if ref == spans[1].ref
-                                                 else "extraction")
                                 observed.add((fact["kind"], fact["value"], fact["match_range"]))
                             else:
                                 observed.update(("lexical", None, bounds) for bounds in fact["match_ranges"])
                         self.assertEqual(observed, oracle[ref])
+                    if predicate in mixed_fallbacks:
+                        fact, = outcome.matches[spans[1].ref]
+                        self.assertEqual(fact["match_ranges"], ())
             for plain, equivalent in (
                     (bob, Not(Not(bob))),
                     (Or((bob, unknown)), Not(And((Not(bob), Not(unknown))))),
@@ -247,18 +260,30 @@ class Offline(unittest.TestCase):
                 self.assertFalse(other.absence)
                 self.assertEqual(other.matches, index_reference.match(
                     equivalent, "en", spans, lambda s: raw[s.revision], edits=lambda s: edit))
-            for query, expected in ((Term("fi"), spans[1].ref), (Not(Term("fixed")), spans[0].ref)):
+            for query in (Term("fi"), without_word):
                 out = jobs.evaluate(snapshot, snapshot.compile(query, "en"))
-                self.assertEqual(set(out.matches), {expected})
+                self.assertEqual(set(out.matches), {spans[1].ref})
                 self.assertFalse(out.absence)
                 self.assertEqual(out.matches, index_reference.match(
                     query, "en", spans, lambda s: raw[s.revision], edits=lambda s: edit))
-                if expected == spans[0].ref:
-                    self.assertEqual(out.route_matches[expected][0]["rendering_revision"], spans[1].revision)
+                fact, = out.route_matches[spans[1].ref]
+                check_attribution(spans[1].ref, fact)
+                if query == without_word:
+                    self.assertEqual(fact["match_ranges"], ())
             copied = jobs.evaluate(snapshot, snapshot.compile(Phrase("did not merge"), "en"))
             self.assertEqual(set(copied.matches), {spans[0].ref})
+            self.assertFalse(copied.absence)
+            fact, = copied.route_matches[spans[0].ref]
+            check_attribution(spans[0].ref, fact)
             self.assertEqual(copied.matches, index_reference.match(
                 Phrase("did not merge"), "en", spans, lambda s: raw[s.revision], edits=lambda s: edit))
+            snapshot.spans = (spans[1],)
+            out = e2.evaluate(snapshot, snapshot.compile(copied_issue, "en"), jobs)
+            self.assertEqual(set(out.matches), {spans[1].ref})
+            self.assertFalse(out.absence)
+            fact, = out.matches[spans[1].ref]
+            check_attribution(spans[1].ref, fact)
+            self.assertEqual(fact["match_ranges"], ())
 
 
 class Integration(SessionCase, ServingCase):
@@ -365,6 +390,12 @@ class RenderingSourceClasses(Integration):
         self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s",
                                   (revision,)), [(["M", "R"],)])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind <> 'size_only'"), [(0,)])
+        expanded = self.expand(revision=revision)
+        item, = json.loads(expanded["result"])["items"]
+        self.assertEqual(item["span_classes"], list(span.source_classes))
+        self.assertEqual(item["revision_ref"], revision)
+        self.assertEqual(item["exact_facts"]["route_matches"][0]["representation"], "rendering")
+        self.assertIn("span classes M,R;", expanded["content"])
 
 class RenderingCoordinates(Integration):
     def test_T163_nonzero_source_span_and_route_coordinates(self):
@@ -551,9 +582,17 @@ class StructuralReadiness(Integration):
         self.build()
         self.build(tier="E2")
         self.assertEqual(self.ok(cli_conn, "status")["e2"], {self.scope: "published"})
-        # Recreate the two old metadata conditions before applying the data-only migration again.
+        # Recreate incomplete legacy provenance and verify that migration refuses it atomically.
         self.sql("UPDATE canonical.record SET source_classes = ARRAY['M'] WHERE revision_id = %s", (revision,))
         self.sql("DELETE FROM upms_migration.record WHERE version = 10")
+        with self.assertRaisesRegex(psycopg.errors.CheckViolation, "Rebuild the database and re-add the renderings"):
+            migrate.migrate(self.super_dsn)
+        self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (revision,)),
+                         [(["M"],)])
+        self.assertEqual(self.sql("SELECT version FROM upms_migration.record WHERE version = 10"), [])
+        self.assertEqual(self.sql("SELECT scope_id FROM serving.e2_ready"), [(self.scope,)])
+        # Restore the valid fixture and exercise readiness invalidation independently of the guard.
+        self.sql("UPDATE canonical.record SET source_classes = ARRAY['M','R'] WHERE revision_id = %s", (revision,))
         self.assertEqual(migrate.migrate(self.super_dsn).applied, [10])
         state = self.ok(cli_conn, "status")
         self.assertEqual((state["e1"], state["e2"]), ({self.scope: "published"}, {self.scope: "unavailable"}))

@@ -1,20 +1,24 @@
 SET LOCAL ROLE upms_owner;
 
--- A pre-repair body omits extractions from copies in the rendering representation.
--- Keep the catalog for provenance and require a rebuild before serving E2 again.
-DELETE FROM serving.e2_ready;
+-- Incomplete canonical provenance requires recreating the affected database.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM canonical.rendering AS edit
+    JOIN canonical.record AS original
+      ON (original.tenant_id, original.revision_id) = (edit.tenant_id, edit.of_revision)
+    JOIN canonical.record AS rendered
+      ON (rendered.tenant_id, rendered.revision_id) = (edit.tenant_id, edit.revision_id)
+    WHERE NOT (original.source_classes <@ rendered.source_classes)
+  ) THEN
+    RAISE EXCEPTION 'Rebuild the database and re-add the renderings to preserve canonical source classes'
+      USING ERRCODE = 'check_violation';
+  END IF;
+END
+$$;
 
--- The copied revision was an input to every existing authored rendering.
-UPDATE canonical.record AS rendered
-SET source_classes = ARRAY(
-  SELECT DISTINCT cls
-  FROM unnest(rendered.source_classes || original.source_classes) AS classes(cls)
-  ORDER BY cls
-)
-FROM canonical.rendering AS edit
-JOIN canonical.record AS original
-  ON (original.tenant_id, original.revision_id) = (edit.tenant_id, edit.of_revision)
-WHERE (rendered.tenant_id, rendered.revision_id) = (edit.tenant_id, edit.revision_id)
-  AND NOT original.source_classes <@ rendered.source_classes;
+-- Pre-repair E2 bodies omit extractions from copies in the rendering representation.
+DELETE FROM serving.e2_ready;
 
 RESET ROLE;

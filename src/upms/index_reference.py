@@ -184,7 +184,7 @@ def match(predicate, language, spans, read, *, script=None, edits=lambda span: (
     query = _predicate(predicate, language, script)
     by_ref = {s.ref: s for s in spans}
     matches = {}
-    copies = {}
+    citations = {}
     for span in spans:
         tokens = tuple(_canonical_tokens(span, read(span)))
         answer = query(_mode(span.language, span.script), tokens)
@@ -194,12 +194,10 @@ def match(predicate, language, spans, read, *, script=None, edits=lambda span: (
                 original = by_ref.get(span.citation) or source_of(span)
                 ranges = _added_hits(ranges, _insertion_mask(edits(span)), query, original, read)
                 if not ranges:
-                    if original is not None:
-                        copies[original.ref] = ((original.start, original.end),)
+                    citations[span.ref] = span.citation
                     continue
             matches[span.ref] = ranges or ((span.start, span.end),)
-    for ref, ranges in copies.items():
-        matches.setdefault(ref, ranges)
+    matches.update({ref: () for ref, citation in citations.items() if citation not in matches})
     return matches
 
 
@@ -361,7 +359,7 @@ def exact(predicate, language, spans, read, *, edits=lambda span: (), fields=lam
         return truth, facts
 
     matches = {}
-    copies = {}
+    citations = {}
     by_ref = {s.ref: s for s in spans}
 
     def original_of(span):
@@ -372,8 +370,7 @@ def exact(predicate, language, spans, read, *, edits=lambda span: (), fields=lam
         value, facts = evaluate(predicate, span, read(span), mask)
         if value and (facts or mask is None):
             matches[span.ref] = facts
-        elif value and (original := original_of(span)) is not None:
-            copies[original.ref] = {("lexical", None, (original.start, original.end))}
-    for ref, facts in copies.items():
-        matches.setdefault(ref, facts)
+        elif value:
+            citations[span.ref] = span.citation
+    matches.update({ref: set() for ref, citation in citations.items() if citation not in matches})
     return matches

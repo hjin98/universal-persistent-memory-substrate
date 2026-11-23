@@ -317,7 +317,9 @@ def evaluate(snapshot, plan, jobs):
             else:
                 route = jobs.evaluate(snapshot, node.atom)
                 lexicals.append(route)
-                facts = route.route_matches
+                # A lexical leaf may present an empty-range rendering hit on its own.
+                # The complete formula decides whether that rendering needs a fact.
+                facts = {ref: witnesses for ref, witnesses in route.route_matches.items() if route.matches[ref]}
             return ({ref: (ref in route.satisfied) != node.negated for ref in route.evaluated},
                     {} if node.negated else facts)
         children = [collect(child) for child in node.children]
@@ -344,13 +346,5 @@ def evaluate(snapshot, plan, jobs):
     for ref, yes in states.items():
         span = population[ref]
         if yes and ref not in matches and span.citation not in matches:
-            source = population.get(span.citation)
-            if source is None:
-                try:
-                    _, _, source = jobs.render_input(snapshot.conn, span)
-                except UpmsError:
-                    unknown.add(ref)
-                    continue
-            bounds = (source.start, source.end)
-            matches[span.citation] = [index.original_fact(source, (bounds,), rendering_revision=span.revision)]
+            matches[ref] = [index.rendering_fact_without_ranges(span)]
     return ExactExecution(snapshot.position, matches, unknown, lexicals, queries)
