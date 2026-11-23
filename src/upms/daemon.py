@@ -14,7 +14,11 @@ through the start-up gate (``credentials.Authenticator``, I-57); the owner's mus
 tenant's human user and the transmitter's a ``cli`` or ``mcp`` service principal. Any failure
 is ``unauthenticated`` and nothing else, and the connection closes.
 
-**Operations** (increments 8a and 8b):
+The session-capture adapter uses the same greeting only when the applied configuration names
+its service principal. That principal can call ``capture_turn``; the binding is absent in
+the MCP-only profile.
+
+**Capture and access operations:**
 
 - ``ping``;
 - ``session_open`` (§4.3), only through ``mcp``, once per connection, under the configured
@@ -27,6 +31,9 @@ is ``unauthenticated`` and nothing else, and the connection closes.
   envelope, the content if any, and for content the release right; every refusal of these
   operations is itself a size-accounted envelope, except ``release_unavailable`` and
   ``release_revoked``;
+- ``save_checkpoint`` through ``cli`` or an open MCP session, with a size-accounted receipt;
+- ``capture_turn`` through the configured adapter, for an existing owner session;
+- ``set_session_grant`` through ``cli``, and ``explain_access`` through either front end;
 - ``begin_send`` and ``end_send`` (§13.2), only through ``mcp``, for a right this connection
   was handed.
 
@@ -59,23 +66,25 @@ from dataclasses import dataclass, field
 
 import psycopg
 
-from . import authz, capture, config, credentials, crypto, delivery, reads, refsize, release, sessions
+from . import authz, capture, checkpoint, config, credentials, crypto, delivery, reads, refsize, release, sessions
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
 from .index_jobs import AGE_TRIGGER, MODES, SPAN_TRIGGER, VERSIONS, IndexJobs, Job
-from .objectstore import ObjectStore
+from .logged import LoggedOperations
+from .objectstore import ObjectStore, ObjectUnavailable, STAGING_EXPIRY_SECONDS
 from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, request_id, write_frame
-from .restore import LOG_KEY_SECRET, status as restore_status
+from .recovery_log import FileLogCopy, RecoveryLog, reconcile
+from .restore import LOG_KEY_SECRET, handlers, status as restore_status
 
 TRANSMITTERS = ("cli", "mcp")
 MAX_TEXT_FIELD = 256          # integration names, builds, session keys
 
 
 def _log(event: str, **fields: object) -> None:
-    """A content-free line on standard error: an event name and identities or classes only."""
+    """A content-free line on standard error."""
     parts = " ".join(f"{k}={v}" for k, v in fields.items())
     print(f"upmsd: {event} {parts}".rstrip(), file=sys.stderr, flush=True)
 
@@ -95,6 +104,8 @@ class Instance:
         if log_key is None:
             raise UpmsError("unauthenticated")          # an instance without its log key is not ours
         self.committer = Committer(self.core_conninfo, cfg.tenant, self.kms, derive_request_key(log_key))
+        self._log_key = log_key
+        self.logged: LoggedOperations | None = None
         self.places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
         self.authenticator = credentials.Authenticator(self.core_conninfo, self.kms)
         self.store = ObjectStore(cfg.objects)
@@ -107,7 +118,9 @@ class Instance:
             except refsize.TokenizerUnavailable:
                 _log("tokenizer_unavailable")
         self.sizer = sizer
-        self.delivery = delivery.Delivery(self.committer, sizer, failpoints) if sizer is not None else None
+        self.failpoints = failpoints or delivery.Failpoints()
+        self.delivery = delivery.Delivery(self.committer, sizer, self.failpoints) if sizer is not None else None
+        self.payload_repairs: dict[str, str] = {}
 
     @property
     def server_key(self) -> bytes:
@@ -120,6 +133,13 @@ class Instance:
             migrate.require_current(c)                   # §5.4: upmsd only checks the version
         self.committer.acquire()
         self.authenticator.start(self.places)
+        os.makedirs(os.path.dirname(self.cfg.local_log), mode=0o700, exist_ok=True)
+        local = FileLogCopy(self.cfg.local_log)
+        reconcile(self._log_key, local, None)
+        self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, None),
+                                       handlers(self.cfg.tenant))
+        self.logged.resolve_unresolved()
+        self.payload_repairs = capture.recover_publishes(self.committer, self.store)
 
     def configuration_applied(self) -> bool:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
@@ -221,9 +241,11 @@ class Connection:
                 "SELECT principal_id, coalesce(service_name, principal_kind) FROM canonical.principal"
                 " WHERE tenant_id = %s AND principal_id = ANY(%s)",
                 (inst.cfg.tenant, [owner, transmitter])).fetchall())
-        if kinds.get(owner) != "human" or kinds.get(transmitter) not in TRANSMITTERS:
+        name = kinds.get(transmitter)
+        is_adapter = name == "capture" and transmitter == inst.cfg.capture_adapter_principal
+        if kinds.get(owner) != "human" or (name not in TRANSMITTERS and not is_adapter):
             raise UpmsError("unauthenticated")
-        self.owner, self.transmitter, self.transmitter_name = owner, transmitter, kinds[transmitter]
+        self.owner, self.transmitter, self.transmitter_name = owner, transmitter, name
         return {"principal": owner, "transmitter": self.transmitter_name,
                 "connection_id": self.connection_id}
 
@@ -271,7 +293,23 @@ class Connection:
             raise UpmsError("plan_invalid", reason="argument")
         inst = self.daemon.instance
         with reads.read_snapshot(inst.core_conninfo) as conn:
-            return restore_status(conn, inst.committer.tenant_id)
+            tenant = inst.committer.tenant_id
+            result = restore_status(conn, tenant, inst.logged)
+            result["integration_defects"] = {"missing_declarations": conn.execute(
+                "SELECT count(*) FROM canonical.event WHERE tenant_id = %s AND witness_principal = %s"
+                " AND channel = 'captured_turn' AND declarations_state = 'missing'",
+                (tenant, self.owner)).fetchone()[0]}
+            revisions = conn.execute(
+                "SELECT revision_id FROM canonical.event WHERE tenant_id = %s AND witness_principal = %s"
+                " AND revision_id = ANY(%s) ORDER BY revision_id", (tenant, self.owner, list(inst.payload_repairs)))
+            result["payload_repairs"] = []
+            for revision, in revisions:
+                unit, digest, _ = capture.parse_payload_ref(inst.payload_repairs[revision])
+                try:
+                    inst.store.get(unit, digest)
+                except ObjectUnavailable:
+                    result["payload_repairs"].append({"revision_id": revision, "state": "payload_unavailable"})
+            return result
 
     def op_session_open(self, args: dict) -> dict:
         if self.session_id is not None:
@@ -321,8 +359,40 @@ class Connection:
         if tz is not None and not _short(tz):
             raise UpmsError("capture_rejected", reason="time_zone")
         r = capture.capture_direct(inst.committer, inst.store, principal=self.owner, request_id=_request(args),
-                                   scope=scope, text=text.encode("utf-8"), input_modes=runs,
-                                   source_message_id=msg, declarations=decl, time_zone=tz)
+                                   scope=scope, text=_text_bytes(text), input_modes=runs,
+                                   source_message_id=msg, declarations=decl, time_zone=tz,
+                                   hook=inst.failpoints.hit)
+        return _commit_result(r)
+
+    def op_capture_turn(self, args: dict) -> dict:
+        inst = self.daemon.instance
+        if inst.cfg.capture_adapter_principal is None or self.transmitter != inst.cfg.capture_adapter_principal:
+            raise UpmsError("forbidden", reason="capture_adapter")
+        if set(args) - {"request_id", "session_id", "role", "text", "marks", "declarations", "frame",
+                        "source_message_id"}:
+            raise UpmsError("plan_invalid", reason="argument")
+        session_id, message_id = args.get("session_id"), args.get("source_message_id")
+        if not is_id(session_id):
+            raise UpmsError("not_found_or_unauthorized")
+        if message_id is not None and (not _short(message_id) or "\x00" in message_id):
+            raise UpmsError("capture_rejected", reason="source_message_id")
+        r = capture.capture_turn(
+            inst.committer, inst.store, principal=self.owner, session_id=session_id, transmitter=self.transmitter,
+            role=args.get("role"), request_id=_request(args), scope=self._home_scope(),
+            text=_text_bytes(args.get("text")), marks=_marks(args.get("marks", [])),
+            declarations=_declarations(args), frame=args.get("frame", {}), source_message_id=message_id,
+            hook=inst.failpoints.hit)
+        return _commit_result(r)
+
+    def op_set_session_grant(self, args: dict) -> dict:
+        inst = self.daemon.instance
+        rid = _request(args)
+        state = {k: v for k, v in args.items() if k != "request_id"}
+        state.setdefault("scope_id", self._home_scope())
+        r = inst.logged.run(principal=self.owner, request_id=rid, operation="session_grant", args=state)
+        cutoff = r.result.get("barrier_cutoff")
+        if cutoff is not None:
+            release.wait_for_senders(inst.committer, cutoff)
         return _commit_result(r)
 
     def op_config_apply(self, args: dict) -> dict:
@@ -355,20 +425,50 @@ class Connection:
                 self._home = inst.committer.result_scope_for(c, self.owner, None)
         return self._home
 
-    def _refusal(self, caller: authz.Caller, operation: str, e: UpmsError, task_ref) -> dict:
+    def _refusal(self, caller: authz.Caller, operation: str, e: UpmsError, task_ref,
+                 max_content=None) -> dict:
         """A refusal to an agent session is an envelope with its own size-only entry (§10.10)."""
         if e.code in ("release_unavailable", "release_revoked"):
             raise UpmsError(e.code)
         return self.daemon.instance.delivery.acknowledge(
             caller=caller, operation=operation, home_scope=self._home_scope(),
             task_ref=task_ref if isinstance(task_ref, str) and 0 < len(task_ref) <= 128 else None,
-            error=e.to_dict()).frame()
+            error=e.to_dict(), max_content=max_content).frame()
 
     def op_save_note(self, args: dict) -> dict:
         return self._save_agent_text(args, "save_note")
 
     def op_add_rendering(self, args: dict) -> dict:
         return self._save_agent_text(args, "add_rendering")
+
+    def op_save_checkpoint(self, args: dict) -> dict:
+        inst = self.daemon.instance
+        agent = self.transmitter_name == "mcp"
+        caller = self._caller() if agent else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
+        bound = None
+        try:
+            allowed = checkpoint.FIELDS | {"request_id", "scope", "declarations", "max_content"}
+            if set(args) - (allowed | ({"marks"} if agent else {"input_mode"})):
+                raise UpmsError("plan_invalid", reason="argument")
+            bound = _content_bound(args)
+            scope = args.get("scope") or self._home_scope()
+            if not is_id(scope):
+                raise UpmsError("not_found_or_unauthorized")
+            marks = _marks(args.get("marks", []))
+            input_mode = args.get("input_mode", "unknown")
+            if input_mode not in ("typed", "unknown"):
+                raise UpmsError("capture_rejected", reason="input_mode_marks")
+            declarations = _declarations(args)
+            r = capture.save_checkpoint(
+                inst.committer, inst.store, principal=caller.principal, session_id=caller.session_id,
+                request_id=_request(args), scope=scope, fields={k: args[k] for k in checkpoint.FIELDS if k in args},
+                marks=marks, declarations=declarations, input_mode=input_mode, hook=inst.failpoints.hit)
+        except UpmsError as e:
+            return self._refusal(caller, "save_checkpoint", e, None, bound)
+        # The authored task reference belongs to the payload. The receipt carries no content.
+        return self._capture_ack(caller, "save_checkpoint", r, declarations, None, bound)
 
     def _save_agent_text(self, args: dict, operation: str) -> dict:
         from . import rendering
@@ -405,18 +505,75 @@ class Connection:
             content = {"edit": edit} if adding_rendering else {"text": text.encode("utf-8")}
             r = write(inst.committer, inst.store, principal=self.owner, session_id=self.session_id,
                       request_id=_request(args), scope=scope, **content,
-                      marks=[capture.ClassRun(a, b, c) for a, b, c in marks], declarations=decl)
+                      marks=[capture.ClassRun(a, b, c) for a, b, c in marks], declarations=decl,
+                      hook=inst.failpoints.hit)
         except UpmsError as e:
             return self._refusal(caller, operation, e, task_ref)
+        return self._capture_ack(caller, operation, r, decl, task_ref)
+
+    def _capture_ack(self, caller, operation, r, decl, task_ref, max_content=None):
+        if r.outcome == "committed" and "revision_id" not in r.result and "error" not in r.result:
+            return self._refusal(caller, operation, UpmsError("payload_unavailable", reason="result"),
+                                 task_ref, max_content)
         if r.outcome != "committed" or "error" in r.result:
             return self._refusal(caller, operation, UpmsError(r.result["error"], **{
-                k: v for k, v in r.result.items() if k != "error"}), task_ref)
+                k: v for k, v in r.result.items() if k != "error"}), task_ref, max_content)
         # Writes echo nothing: identities, status and counts (§10.10).
         ack = {"revision_id": r.result["revision_id"], "spans": r.result.get("spans"),
                "source_classes": r.result.get("source_classes"), "declarations": len(decl or []),
                "replayed": r.replayed}
-        return inst.delivery.acknowledge(caller=caller, operation=operation, home_scope=self._home_scope(),
-                                         task_ref=task_ref, result=ack).frame()
+        return self.daemon.instance.delivery.acknowledge(caller=caller, operation=operation,
+                home_scope=self._home_scope(), task_ref=task_ref, max_content=max_content, result=ack).frame()
+
+    def op_explain_access(self, args: dict) -> dict:
+        inst = self.daemon.instance
+        agent = self.transmitter_name == "mcp"
+        caller = self._caller() if agent else authz.Caller(self.owner, args.get("session_id"))
+        home = self._home_scope()
+        target, task = args.get("target"), args.get("task_ref")
+        try:
+            allowed = {"target", "detail", "task_ref", "max_content"}
+            if not agent:
+                allowed.add("session_id")
+            if set(args) - allowed:
+                raise UpmsError("plan_invalid", reason="argument")
+            if caller.session_id is not None and not is_id(caller.session_id):
+                raise UpmsError("not_found_or_unauthorized")
+            if target is not None and not is_id(target):
+                raise UpmsError("not_found_or_unauthorized")
+            if task is not None and not (isinstance(task, str) and 0 < len(task) <= 128):
+                raise UpmsError("plan_invalid", reason="task_ref")
+            requested = args.get("detail")
+            if requested is not None and requested not in reads.LAYERS:
+                raise UpmsError("plan_invalid", reason="detail")
+            detail = reads.served_layer(requested, ("index", "full"), "index")
+            maximum = _content_bound(args)
+            with reads.read_snapshot(inst.core_conninfo) as conn:
+                result, scope = authz.explain(conn, caller, home, target, detail)
+            if not agent:
+                return result
+
+            def build(bound, _release_id):
+                with reads.read_snapshot(inst.core_conninfo) as conn:
+                    explained, _ = authz.explain(conn, caller, home, target, detail)
+                rendering = f"{reads.DATA_NOTICE}\nRights: {explained['rights']}. Grant or permission: {explained['reason']}."
+                rendered = delivery.render(explained)
+                if inst.sizer.count(rendering) + inst.sizer.count(rendered) > bound:
+                    raise delivery.NothingFits([])
+                return delivery.Content(rendering, [] if target is None else [target],
+                                        "complete", detail, {"items": 1}, result=rendered)
+
+            out = inst.delivery.read(caller=caller, connection_id=self.connection_id,
+                                     process_id=str(self.peer.pid), operation="explain_access",
+                                     class_limit=delivery.CLASS_LIMITS["recall"], max_content=maximum,
+                                     task_ref=task, scopes=[scope], home_scope=home, build=build)
+        except UpmsError as e:
+            if not agent:
+                raise
+            return self._refusal(caller, "explain_access", e, task)
+        if out.right_id is not None:
+            self.rights.add(out.right_id)
+        return out.frame()
 
     def op_expand(self, args: dict) -> dict:
         inst, caller = self.daemon.instance, self._caller()
@@ -532,14 +689,14 @@ class Connection:
                 elif state[0] in release.OPEN_STATES:
                     release.cancel(committer, right)
             except Exception as e:  # noqa: BLE001: content-free; the right stays blocking
-                _log("right_unsettled", connection=self.connection_id, kind=type(e).__name__)
+                _log("right_unsettled", kind=type(e).__name__)
         self.rights.clear()
         if uncertain and self.process is not None and self.process.bound:
             threading.Thread(target=self._abort_on_exit, args=(uncertain,), daemon=True).start()
             return
         if uncertain:
             # No handle bound to the peer: no exit can be observed, so the rights stay uncertain.
-            _log("right_uncertain_unobservable", connection=self.connection_id, rights=len(uncertain))
+            _log("right_uncertain_unobservable", rights=len(uncertain))
         if self.process is not None:
             self.process.close()
 
@@ -549,12 +706,48 @@ class Connection:
             for right in rights:
                 release.process_exited(self.daemon.instance.committer, right)
         except Exception as e:  # noqa: BLE001
-            _log("right_unsettled", connection=self.connection_id, kind=type(e).__name__)
+            _log("right_unsettled", kind=type(e).__name__)
         finally:
             self.process.close()
 
 
 _ORIGIN = {"own": "M", "relayed": "R", "external": "X"}
+
+
+def _text_bytes(value: object) -> bytes:
+    if not isinstance(value, str):
+        raise UpmsError("capture_rejected", reason="text")
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise UpmsError("capture_rejected", reason="invalid_utf8") from None
+
+
+def _marks(value: object) -> list[capture.ClassRun]:
+    if not isinstance(value, list) or not all(
+            isinstance(m, list) and len(m) == 3 and type(m[0]) is int and type(m[1]) is int
+            and isinstance(m[2], str) for m in value):
+        raise UpmsError("capture_rejected", reason="input_mode_marks")
+    return [capture.ClassRun(*m) for m in value]
+
+
+def _declarations(args: dict) -> list[dict] | None:
+    value = args.get("declarations")
+    if value is not None and not (isinstance(value, list) and all(
+            isinstance(d, dict) and all(isinstance(v, str) for v in d.values()) for d in value)):
+        raise UpmsError("capture_rejected", reason="declaration_kind")
+    for declaration in value or []:
+        for key, text in declaration.items():
+            _text_bytes(key)
+            _text_bytes(text)
+    return value
+
+
+def _content_bound(args):
+    value = args.get("max_content")
+    if value is not None and (type(value) is not int or not 0 <= value <= 1 << 30):
+        raise UpmsError("plan_invalid", reason="max_content")
+    return value
 
 
 def note_text(args: dict) -> tuple[object, object]:
@@ -610,8 +803,12 @@ OPERATIONS = {
     "rebuild": (("cli",), Connection.op_rebuild),
     "session_open": (("mcp",), Connection.op_session_open),
     "capture_direct": (("cli",), Connection.op_capture_direct),
+    "capture_turn": (("capture",), Connection.op_capture_turn),
+    "set_session_grant": (("cli",), Connection.op_set_session_grant),
     "config_apply": (("cli",), Connection.op_config_apply),
     "save_note": (("mcp",), Connection.op_save_note),
+    "save_checkpoint": (("cli", "mcp"), Connection.op_save_checkpoint),
+    "explain_access": (("cli", "mcp"), Connection.op_explain_access),
     "add_rendering": (("mcp",), Connection.op_add_rendering),
     "expand": (("mcp",), Connection.op_expand),
     "begin_send": (("mcp",), Connection.op_begin_send),
@@ -666,6 +863,7 @@ class Daemon:
         assert self._listener is not None
         self.recheck_configuration()
         _log("serving", configured=self._configured)
+        threading.Thread(target=self._expire_staging, daemon=True).start()
         while not self._stop.is_set():
             try:
                 sock, _ = self._listener.accept()
@@ -674,6 +872,13 @@ class Daemon:
                     break
                 raise
             threading.Thread(target=self._serve_socket, args=(sock,), daemon=True).start()
+
+    def _expire_staging(self) -> None:
+        while not self._stop.wait(STAGING_EXPIRY_SECONDS // 12):
+            try:
+                capture.expire_uncommitted(self.instance.committer, self.instance.store)
+            except (OSError, psycopg.Error) as error:
+                _log("staging_cleanup_failed", kind=type(error).__name__)
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -695,7 +900,7 @@ class Daemon:
             except OSError:
                 return
             if peer.uid != self.owner_uid:
-                _log("refused_peer", uid=peer.uid)                # refused before any read (§3.2)
+                _log("refused_peer")                             # refused before any read (§3.2)
                 return
             rfile, wfile = sock.makefile("rb"), sock.makefile("wb")
             conn = Connection(self, peer, process=ProcessHandle.of(sock, peer.pid))
@@ -722,11 +927,11 @@ class Daemon:
                     return
                 write_frame(wfile, conn.handle(frame))
         except ProtocolError:
-            _log("protocol_error", connection=conn.connection_id)
+            _log("protocol_error")
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:  # noqa: BLE001: content-free, then close
-            _log("internal_error", connection=conn.connection_id, kind=type(e).__name__)
+            _log("internal_error", kind=type(e).__name__)
         finally:
             if conn.owner is not None:
                 conn.closed()

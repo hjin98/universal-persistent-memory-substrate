@@ -64,45 +64,62 @@ def authenticate(conn: psycopg.Connection, server_key: bytes, credential: bytes)
 
 def scope_rights(conn: psycopg.Connection, principal: str, scope_id: str) -> set[str] | None:
     """The principal's rights on the scope, or ``None`` when the permission state is unknown."""
+    state = _scope_evaluation(conn, principal, scope_id)
+    return None if state is None else state[0]
+
+
+def _scope_evaluation(conn, principal: str, scope_id: str):
     row = conn.execute(
-        "SELECT s.owner, s.tenant_id, p.entries FROM canonical.scope s JOIN LATERAL ("
-        "  SELECT entries FROM canonical.permission_revision WHERE scope_id = s.scope_id"
+        "SELECT s.owner, s.tenant_id, p.entries, p.revision_no FROM canonical.scope s JOIN LATERAL ("
+        "  SELECT entries, revision_no FROM canonical.permission_revision WHERE scope_id = s.scope_id"
         "  ORDER BY revision_no DESC LIMIT 1) p ON true WHERE s.scope_id = %s", (scope_id,)).fetchone()
     if row is None:
         return None                                   # unknown scope or permission state
-    owner, tenant, entries = row
+    owner, tenant, entries, revision = row
     who = conn.execute("SELECT principal_kind, tenant_id FROM canonical.principal WHERE principal_id = %s",
                        (principal,)).fetchone()
     if who is None:
         return None                                   # unknown principal
     kind, principal_tenant = who
     if kind != "human" or principal_tenant != tenant:
-        return set()                                  # services act by component role, never by entries
+        return set(), revision, [], set()              # services act by component role, never by entries
     matching = {"other"} | ({"owner"} if principal == owner else set())
     out: set[str] = set()
     for e in entries:
         if e.get("who") in matching:
             out |= {c for c in e.get("rights", "") if c in RIGHTS}
-    return out
+    return out, revision, entries, matching
 
 
 def session_grant(conn: psycopg.Connection, session_id: str, scope_id: str,
                   principal: str) -> dict | None:
-    """The session's grant on the scope: the scope configuration's default grant (§4.4).
+    """The session's latest revision, falling back to the scope's configured default."""
+    selected = grant_selection(conn, session_id, scope_id, principal)
+    return selected["grant"] if selected is not None else None
+
+
+def grant_selection(conn, session_id: str, scope_id: str, principal: str) -> dict | None:
+    """Select the effective grant together with the revision that supplied it.
 
     Only a session of ``principal`` in the scope's tenant has a grant there; any
     other combination, including an unknown session, has none (F-I4-05).
     """
     known = conn.execute(
-        "SELECT 1 FROM canonical.session s JOIN canonical.scope c ON c.scope_id = %s"
+        "SELECT s.tenant_id FROM canonical.session s JOIN canonical.scope c ON c.scope_id = %s"
         " WHERE s.session_id = %s AND s.principal_id = %s AND s.tenant_id = c.tenant_id"
         "   AND s.ended_by_restore IS NULL",                 # ended by a restore: no grant (§14.6)
         (scope_id, session_id, principal)).fetchone()
     if known is None:
         return None
-    row = conn.execute("SELECT default_session_grant FROM canonical.scope_config WHERE scope_id = %s"
+    revised = conn.execute(
+        "SELECT revision_no, grant_rights FROM canonical.session_grant"
+        " WHERE tenant_id = %s AND session_id = %s AND scope_id = %s ORDER BY revision_no DESC LIMIT 1",
+        (known[0], session_id, scope_id)).fetchone()
+    if revised is not None:
+        return {"source": "session_grant", "revision_no": revised[0], "grant": revised[1]}
+    row = conn.execute("SELECT default_session_grant, revision_no FROM canonical.scope_config WHERE scope_id = %s"
                        " ORDER BY revision_no DESC LIMIT 1", (scope_id,)).fetchone()
-    return row[0] if row else None
+    return {"source": "default_session_grant", "revision_no": row[1], "grant": row[0]} if row else None
 
 
 def _grant_letters(grant: dict) -> set[str]:
@@ -113,9 +130,14 @@ def _grant_letters(grant: dict) -> set[str]:
         letters.add("w")
     if grant.get("curate") is True:
         letters.add("c")
-    if grant.get("manage") is True:
-        letters.add("m")
     return letters
+
+
+def _record_grant(grant: dict, own: bool) -> set[str]:
+    rights = _grant_letters(grant)
+    if grant.get("write_own" if own else "write_others") is not True:
+        rights.discard("w")
+    return rights
 
 
 def _target(conn: psycopg.Connection, revision_id: str):
@@ -148,10 +170,7 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str,
         grant = session_grant(conn, caller.session_id, scope, caller.principal)
         if grant is None:
             return set()
-        rights &= _grant_letters(grant)
-        # Write on records other sessions or direct entry wrote needs the write_others grant.
-        if "w" in rights and writer_session != caller.session_id and not grant.get("write_others"):
-            rights.discard("w")
+        rights &= _record_grant(grant, writer_session == caller.session_id)
     if tombstoned:
         return set()
     if not tags_allow(caller, tags):
@@ -206,7 +225,13 @@ def containment(conn: psycopg.Connection, caller: Caller, scope_id: str) -> str 
         return None
     opened = conn.execute("SELECT commit_position FROM canonical.session WHERE session_id = %s",
                           (caller.session_id,)).fetchone()
-    return review[1] if opened is not None and opened[0] < review[0] else None
+    if opened is None or opened[0] >= review[0]:
+        return None
+    renewed = conn.execute(
+        "SELECT 1 FROM canonical.session_grant WHERE tenant_id = %s AND session_id = %s"
+        " AND scope_id = %s AND commit_position > %s LIMIT 1",
+        (tenant, caller.session_id, scope_id, review[0])).fetchone()
+    return None if renewed is not None else review[1]
 
 
 def require(conn: psycopg.Connection, caller: Caller, revision_id: str, right: str) -> None:
@@ -253,3 +278,43 @@ def require_scope(conn: psycopg.Connection, caller: Caller, scope_id: str, right
         raise UpmsError("scope_contained", restore_id=contained)
     if right not in rights:
         raise UpmsError("forbidden")
+
+
+def explain(conn, caller: Caller, home_scope: str, revision: str | None, detail: str) -> tuple[dict, str]:
+    """Explain the same effective rights applied by the authorization path."""
+    own = None
+    if revision is not None:
+        require(conn, caller, revision, "r")
+        scope, owner, tags, archive, writer, *_ = _target(conn, revision)
+        effective = rights_on(conn, caller, revision)
+        own = caller.session_id is not None and writer == caller.session_id
+    else:
+        scope = home_scope
+        require_scope(conn, caller, scope, "r")
+    base, permission_revision, entries, matching = _scope_evaluation(conn, caller.principal, scope)
+    owner_read = revision is not None and caller.principal == owner
+    if owner_read:
+        base.add("r")
+    selected = None
+    granted = base
+    if caller.session_id is not None:
+        selected = grant_selection(conn, caller.session_id, scope, caller.principal)
+        grant = selected["grant"]
+        granted = _grant_letters(grant) if own is None else _record_grant(grant, own)
+    if revision is None:
+        effective = base & granted
+    result = {"decision": "allowed", "rights": "".join(r for r in RIGHTS if r in effective),
+              "reason": selected["source"] if selected else "permission_revision",
+              "right_reasons": {r: (selected["source"] if selected and r in base and r not in granted
+                                    else "own_record" if r == "r" and owner_read
+                                    else "permission_revision") for r in RIGHTS}}
+    if selected:
+        result["session_grant"] = {"source": selected["source"], "revision_no": selected["revision_no"]}
+    if detail == "full":
+        result["permission"] = {"revision_no": permission_revision, "owner_read": owner_read,
+                                "entries": [{**e, "matched": e.get("who") in matching} for e in entries]}
+        result["session_grant"] = selected
+        if revision is not None:
+            result.update(revision_id=revision, own_session_record=own, tags_satisfied=tags_allow(caller, tags),
+                          archive_state=archive)
+    return result, scope

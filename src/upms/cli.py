@@ -46,7 +46,7 @@ import time
 
 import psycopg
 
-from . import config, credentials
+from . import bootstrap, config, credentials
 from .client import Client
 from .db import migrate
 from .errors import UpmsError
@@ -150,6 +150,17 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("add")
     p.add_argument("text", nargs="?")
     p.add_argument("--file")
+    p = sub.add_parser("save-checkpoint", help="enter a structured checkpoint directly from standard input")
+    p.add_argument("--typed", action="store_true", help="declare that the checkpoint text was typed")
+    p = sub.add_parser("set-session-grant")
+    p.add_argument("session_id")
+    p.add_argument("--expected-revision", type=int, required=True, help="0 selects the configured default")
+    p.add_argument("--allow", nargs="*", default=[], choices=sorted(bootstrap.DEFAULT_SESSION_GRANT),
+                   help="the complete set of allowed rights")
+    p = sub.add_parser("explain-access")
+    p.add_argument("target", nargs="?")
+    p.add_argument("--session")
+    p.add_argument("--detail", choices=["index", "full"], default="full")
     p = sub.add_parser("config")
     p.add_argument("action", choices=["apply"])
     sub.add_parser("ping")
@@ -174,6 +185,32 @@ def main(argv: list[str] | None = None) -> int:
                 print(cl.call("ping"))
             elif a.cmd == "status":
                 print(json.dumps(cl.call("status"), sort_keys=True))
+            elif a.cmd == "save-checkpoint":
+                try:
+                    fields = json.load(sys.stdin)
+                    if not isinstance(fields, dict) or set(fields) & {"request_id", "marks", "input_mode"}:
+                        raise ValueError
+                except (ValueError, UnicodeError):
+                    print("upms: invalid checkpoint input", file=sys.stderr)
+                    return 2
+                r = cl.call("save_checkpoint", request_id=new_id(), input_mode="typed" if a.typed else "unknown",
+                            **fields)
+                envelope = json.loads(r["envelope"])
+                if envelope["error"] is not None:
+                    print(f"upms: refused: {envelope['error']['error']}", file=sys.stderr)
+                    return 1
+                print(envelope["result"]["revision_id"])
+            elif a.cmd == "set-session-grant":
+                grant = {right: right in a.allow for right in bootstrap.DEFAULT_SESSION_GRANT}
+                r = cl.call("set_session_grant", session_id=a.session_id, request_id=new_id(),
+                            expected_revision=a.expected_revision, grant=grant)
+                if r["outcome"] != "committed" or "error" in r["result"]:
+                    print(f"upms: refused: {r['result'].get('error')}", file=sys.stderr)
+                    return 1
+                print(r["result"]["revision_no"])
+            elif a.cmd == "explain-access":
+                print(json.dumps(cl.call("explain_access", target=a.target, detail=a.detail,
+                                         session_id=a.session), sort_keys=True))
             elif a.cmd == "config":
                 r = cl.call("config_apply", request_id=new_id(), digest=cfg.digest)
                 if r["outcome"] != "committed" or "error" in r["result"]:
@@ -197,8 +234,12 @@ def main(argv: list[str] | None = None) -> int:
                 if a.text is not None:
                     text, modes = a.text, None              # R: typed or pasted, unknown (§8.1)
                 elif a.file is not None:
-                    with open(a.file, encoding="utf-8") as f:
-                        text, modes = f.read(), None        # R: file input (§8.1)
+                    try:
+                        with open(a.file, encoding="utf-8") as f:
+                            text, modes = f.read((1 << 20) + 1), None    # inline R in this increment
+                    except UnicodeDecodeError:
+                        print("upms: capture_rejected reason=invalid_utf8", file=sys.stderr)
+                        return 1
                 else:
                     text, modes = sys.stdin.read(), None    # R: input mode unknown
                 r = cl.call("capture_direct", request_id=new_id(), text=text, input_modes=modes)

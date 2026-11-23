@@ -56,7 +56,8 @@ class Failpoints:
     """Named failure points: ``fail`` raises at the point, ``hold`` waits until released."""
 
     NAMES = ("release.before_commit", "release.after_commit_before_send",
-             "account.before_commit", "account.hold_commit")
+             "account.before_commit", "account.hold_commit",
+             "capture.after_stage", "capture.after_commit_before_rename")
 
     def __init__(self, armed: dict[str, str] | None = None, log: Callable[[str], None] | None = None) -> None:
         self.armed = dict(armed or {})

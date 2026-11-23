@@ -35,6 +35,7 @@ import secrets
 import stat
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 STAGING_EXPIRY_SECONDS = 3600
 _ID = re.compile(r"^[a-z2-7]{26}$")
@@ -198,25 +199,50 @@ class ObjectStore:
                     return Staged(run_id, unit, int(m["expiry"]), digest, len(data))
         return None
 
-    def expire_staged(self) -> list[str]:
+    def require_staged(self, staged: Staged) -> None:
+        """An unpublished unit cannot commit after its staging name has expired."""
+        if staged.expiry <= self.clock():
+            raise ObjectUnavailable(staged.unit, "staged_expired")
+        try:
+            info = os.stat(staged.name, dir_fd=self._staging, follow_symlinks=False)
+        except FileNotFoundError:
+            raise ObjectUnavailable(staged.unit, "staged_missing") from None
+        if not stat.S_ISREG(info.st_mode):
+            raise ObjectUnavailable(staged.unit, "staged_object_changed")
+
+    def expire_staged(self, protected: Callable[[str, str], bool] | None = None) -> list[str]:
         """Remove staged objects past their run-owned expiry, and publication temporaries older
         than that expiry (left by attempts that crashed)."""
         now, removed = self.clock(), []
         for name in os.listdir(self._staging):
             m = _STAGED.fullmatch(name)
             if m and int(m["expiry"]) <= now:
-                os.unlink(name, dir_fd=self._staging)
+                if protected is not None and protected(m["run"], m["unit"]):
+                    continue
+                try:
+                    os.unlink(name, dir_fd=self._staging)
+                except FileNotFoundError:
+                    continue                    # an overlapping publisher consumed it
                 removed.append(name)
         if removed:
             os.fsync(self._staging)
         for shard_name in os.listdir(self._objects):
             shard = os.open(shard_name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
             try:
+                changed = False
                 for name in os.listdir(shard):
-                    if name.startswith(".tmp.") and \
-                            os.stat(name, dir_fd=shard, follow_symlinks=False).st_mtime + STAGING_EXPIRY_SECONDS <= now:
+                    if not name.startswith(".tmp."):
+                        continue
+                    try:
+                        if os.stat(name, dir_fd=shard, follow_symlinks=False).st_mtime + STAGING_EXPIRY_SECONDS > now:
+                            continue
                         os.unlink(name, dir_fd=shard)
-                        removed.append(f"{shard_name}/{name}")
+                    except FileNotFoundError:
+                        continue
+                    removed.append(f"{shard_name}/{name}")
+                    changed = True
+                if changed:
+                    os.fsync(shard)
             finally:
                 os.close(shard)
         return removed

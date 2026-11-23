@@ -259,7 +259,12 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
     else:
         revision, span = args.get("revision"), args.get("span")
         neighbors, detail = args.get("neighbors", 1), served_layer(args.get("detail"))
-    scope = _eligible(committer, caller, revision).scope
+    selected = _eligible(committer, caller, revision)
+    if selected.channel == "task_checkpoint":
+        # The canonical JSON includes an internal numeric watermark (§12.2).
+        # Generic byte-for-byte expansion cannot expose it as a client watermark (§5.1).
+        raise UpmsError("unsupported_in_slice", operation="checkpoint_expand")
+    scope = selected.scope
 
     def build(bound: int, release_id: str) -> Content:
         # The eligibility check runs here, after the release right was taken (§13.2).

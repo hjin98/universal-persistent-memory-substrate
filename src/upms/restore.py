@@ -74,7 +74,7 @@ from .committer import CommitResult, Committer, Txn, derive_request_key, request
 from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
-from .logged import LoggedOperations, PermissionRevision, Prepared, VOID_REASON, entry_scope
+from .logged import LoggedOperations, PermissionRevision, Prepared, SessionGrant, VOID_REASON, entry_scope
 from .objectstore import ObjectStore
 from .bootstrap import DEFAULT_SESSION_GRANT
 from .capture import LANGUAGE_PROCESSOR
@@ -342,6 +342,7 @@ def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bo
 
 def handlers(tenant_id: str) -> dict:
     return {**backup.handlers(tenant_id), "permission_revision": PermissionRevision(),
+            "session_grant": SessionGrant(),
             "restore": RestoreRecord(), "restore_resolution": RestoreResolution(),
             "restore_review": RestoreReview()}
 

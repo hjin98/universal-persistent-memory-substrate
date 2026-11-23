@@ -53,7 +53,7 @@ import sys
 import threading
 from typing import BinaryIO, Callable
 
-from . import config, credentials
+from . import checkpoint, config, credentials
 from .client import Client
 from .errors import UpmsError
 from .ids import new_id
@@ -76,6 +76,8 @@ _DECLARATIONS = {
         "referent_ref": {"type": "string"}, "mention": {"type": "string"}, "term": {"type": "string"}},
         "required": ["kind"]}}
 
+_STRING_LIST = {"type": "array", "items": {"type": "string"}}
+
 TOOLS = [
     {"name": "upms_save_note",
      "description": "Save a note to UPMS memory. Give text in your own words, or parts, marking each part "
@@ -91,6 +93,20 @@ TOOLS = [
          "declarations": _DECLARATIONS,
          "task_ref": {"type": "string"}, "request_id": {"type": "string"}},
          "required": ["declarations"]}},
+    {"name": "upms_save_checkpoint",
+     "description": "Save a structured task checkpoint. Give confirmed work with evidence references where "
+                    "available, declarations, and the task's state. Reuse request_id to retry safely.",
+     "inputSchema": {"type": "object", "properties": {
+         "task_ref": {"type": "string"}, "objective": {"type": "string"},
+         "confirmed_work": {"type": "array", "items": {"type": "object", "properties": {
+             "text": {"type": "string"}, "evidence_refs": _STRING_LIST}, "required": ["text"]}},
+         **{key: _STRING_LIST for key in checkpoint.TEXT_LISTS + checkpoint.REF_LISTS},
+         "task_state": {"type": "string", "enum": ["open", "closed"]},
+         "declarations": _DECLARATIONS, "request_id": {"type": "string"},
+         "marks": {"type": "array", "items": {"type": "array"},
+                   "description": "Optional relayed or external UTF-8 byte ranges in the serialized fields."},
+         "max_content": {"type": "integer", "minimum": 0}},
+         "required": sorted(checkpoint.FIELDS | {"declarations"})}},
     {"name": "upms_add_rendering",
      "description": "Record your interpretation by inserting text into a copy of one readable original span. "
                     "Use UTF-8 byte offsets relative to that span, with a link and basis for every insertion. "
@@ -116,6 +132,11 @@ TOOLS = [
          "detail": {"type": "string", "enum": ["index", "excerpt", "full"]},
          "max_content": {"type": "integer", "minimum": 0}, "task_ref": {"type": "string"},
          "continuation": {"type": "string"}}}},
+    {"name": "upms_explain_access",
+     "description": "Explain your effective access to a readable record or to your personal scope. " + _DATA,
+     "inputSchema": {"type": "object", "properties": {
+         "target": {"type": "string"}, "detail": {"type": "string", "enum": ["index", "excerpt", "full"]},
+         "max_content": {"type": "integer", "minimum": 0}, "task_ref": {"type": "string"}}}},
 ]
 
 PROCEDURE_NAME = "upms_procedure"
@@ -128,7 +149,8 @@ PROCEDURE = (
     "5. Record your decisions and checkpoints as you go.\n"
     + _DATA)
 
-TOOL_OPERATIONS = {"upms_save_note": "save_note", "upms_add_rendering": "add_rendering", "upms_expand": "expand"}
+TOOL_OPERATIONS = {"upms_save_note": "save_note", "upms_add_rendering": "add_rendering", "upms_expand": "expand",
+                   "upms_save_checkpoint": "save_checkpoint", "upms_explain_access": "explain_access"}
 
 
 class Invalid(Exception):
@@ -141,7 +163,7 @@ def tool_args(name: str, arguments: object) -> dict:
     if not isinstance(arguments, dict):
         return {"arguments_not_object": True}      # upmsd refuses it, with an entry
     args = dict(arguments)
-    if name in ("upms_save_note", "upms_add_rendering") and "request_id" not in args:
+    if name in ("upms_save_note", "upms_add_rendering", "upms_save_checkpoint") and "request_id" not in args:
         args["request_id"] = new_id()
     return args
 
@@ -287,7 +309,7 @@ class Server:
             # The result is written: a second answer to this request would be another terminal
             # response. The right stays ``sending`` in the record, counted as possibly sent,
             # and the failure goes to the log only (F-I8BR-01).
-            _log(f"end_send_failed right={right} code={e.code}")
+            _log(f"end_send_failed code={e.code}")
 
     def _result(self, rid: object, texts: list[str], is_error: bool) -> None:
         self._write({"jsonrpc": "2.0", "id": rid,

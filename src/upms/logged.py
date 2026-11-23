@@ -555,3 +555,92 @@ class PermissionRevision:
             self._write(txn, entry)
         else:
             self._insert_revision(txn, s)
+
+
+class SessionGrant:
+    """Log-first revisions of an owner's grant to one session (D4 §§4.4, 7.3, 14.1)."""
+
+    kind = "session_grant"
+
+    def validate(self, args: dict) -> dict:
+        from .bootstrap import DEFAULT_SESSION_GRANT
+
+        if (set(args) != {"scope_id", "session_id", "expected_revision", "grant"}
+                or not is_id(args.get("scope_id")) or not is_id(args.get("session_id"))
+                or type(args.get("expected_revision")) is not int or args["expected_revision"] < 0):
+            raise UpmsError("plan_invalid", reason="session_grant_arguments")
+        grant = args["grant"]
+        if (not isinstance(grant, dict) or set(grant) != set(DEFAULT_SESSION_GRANT)
+                or any(type(v) is not bool for v in grant.values())):
+            raise UpmsError("plan_invalid", reason="session_grant_rights")
+        return args
+
+    def authorize(self, conn, principal: str, state: dict) -> None:
+        scope, session = state["scope_id"], state["session_id"]
+        if conn.execute(
+                "SELECT 1 FROM canonical.scope c JOIN canonical.session s ON s.tenant_id = c.tenant_id"
+                " WHERE c.scope_id = %s AND s.session_id = %s AND c.owner = %s AND s.principal_id = c.owner"
+                " AND s.ended_by_restore IS NULL", (scope, session, principal)).fetchone() is None:
+            raise UpmsError("forbidden")
+        authz.require_scope(conn, authz.Caller(principal), scope, "m")
+        if state["grant"]["manage"]:
+            raise UpmsError("forbidden", reason="session_manage")
+
+    def _current(self, conn, state: dict) -> int:
+        return conn.execute(
+            "SELECT coalesce(max(revision_no), 0) FROM canonical.session_grant"
+            " WHERE session_id = %s AND scope_id = %s", (state["session_id"], state["scope_id"])).fetchone()[0]
+
+    def prepare(self, conn, principal: str, state: dict) -> Prepared:
+        del principal
+        current = self._current(conn, state)
+        if current != state["expected_revision"]:
+            raise UpmsError("revision_conflict", current_revision=str(current))
+        return Prepared(replayable_state={"scope_id": state["scope_id"], "session_id": state["session_id"],
+                                          "revision_no": current + 1, "grant": state["grant"]},
+                        allocated_ids=[], needed_refs=[state["session_id"], state["scope_id"]],
+                        preconditions={"current_revision": current}, result_scope=state["scope_id"])
+
+    def preconditions_hold(self, conn, entry: dict) -> bool:
+        return self._current(conn, entry["replayable_state"]) == entry["preconditions"]["current_revision"]
+
+    def _append(self, txn: Txn, state: dict) -> None:
+        txn.insert("session_grant", {"scope_id": state["scope_id"], "session_id": state["session_id"],
+                                     "revision_no": state["revision_no"], "grant_rights": state["grant"]})
+
+    def apply_live(self, txn: Txn, entry: dict) -> dict:
+        from . import release
+
+        state = entry["replayable_state"]
+        current = self._current(txn.conn, state)
+        if current != entry["preconditions"]["current_revision"]:
+            raise UpmsError("revision_conflict", current_revision=str(current))
+        principal = entry["request_binding"]["principal"]
+        scope, session = state["scope_id"], state["session_id"]
+        prior = authz.session_grant(txn.conn, session, scope, principal) or {}
+        self._append(txn, state)
+        result = {"session_id": session, "revision_no": state["revision_no"]}
+        if any(prior.get(right) is True and not enabled for right, enabled in state["grant"].items()):
+            result["barrier_cutoff"] = release.fence(txn, [scope], principal).cutoff
+        txn.outbox("session_grant_revised", [session, scope])
+        return result
+
+    def apply_decided(self, txn: Txn, entry: dict) -> None:
+        state = entry["replayable_state"]
+        scope, session, revision = (state[k] for k in ("scope_id", "session_id", "revision_no"))
+        row = txn.conn.execute(
+            "SELECT grant_rights FROM canonical.session_grant WHERE tenant_id = %s AND scope_id = %s"
+            " AND session_id = %s AND revision_no = %s",
+            (txn.tenant_id, scope, session, revision)).fetchone()
+        if row is not None:
+            if row[0] != state["grant"]:
+                raise rl.LogError("session grant differs from its log entry")
+            return
+        if self._current(txn.conn, state) > revision:
+            return
+        # A session created after the backup cut may not have survived that cut.
+        if not txn.conn.execute("SELECT 1 FROM canonical.session WHERE tenant_id = %s AND session_id = %s",
+                                (txn.tenant_id, session)).fetchone():
+            return
+        txn._committer.require_local(txn.conn, scope=scope)
+        self._append(txn, state)

@@ -18,14 +18,15 @@ Schema version 1::
 
     [sessions]
     binding = "conservative"          # profile 0.60 §3.2 (D-177)
+    # capture_adapter_principal = "…" # omitted in profile 0.60 (D-141)
 
 Every effective configuration is stored as an instance configuration revision, attributed
 and committed (``canonical.instance_config``). ``upmsd`` serves only when the file's digest
 is the newest revision's; a changed file is applied by restarting ``upmsd`` with it and the
 owner's direct entry (``upms config apply``), which names the digest of the file the owner
 supplied and is refused unless it is the file ``upmsd`` loaded (F-I8A-02). Schema version 1
-holds locations and the session binding only, none of which narrows what may be exposed, so
-none needs a recovery-log entry; a later schema that adds an exposure-narrowing setting must
+holds locations and bindings for sessions and capture, none of which narrows existing memory
+exposure, so none needs a recovery-log entry; a later schema that adds an exposure-narrowing setting must
 log its narrowing as §17 requires (reading I-70).
 
 **Paths** are absolute, normalized and drawn from a restricted alphabet (letters, digits and
@@ -43,6 +44,7 @@ from dataclasses import dataclass
 from psycopg.conninfo import make_conninfo
 
 from . import sessions
+from .ids import is_id
 
 SCHEMA = 1
 SOCKET_PATH_MAX = 107               # sun_path, including its terminating byte
@@ -68,13 +70,17 @@ class Config:
     service_dir: str
     binding: str
     digest: str                      # SHA-256 of the file's bytes
+    capture_adapter_principal: str | None = None
 
     def settings(self) -> dict:
         """What a configuration revision records: every setting, and no secret."""
-        return {"schema": SCHEMA, "tenant": self.tenant, "data_dir": self.data_dir, "socket": self.socket,
+        out = {"schema": SCHEMA, "tenant": self.tenant, "data_dir": self.data_dir, "socket": self.socket,
                 "pg_socket_dir": self.pg_socket_dir, "database": self.database, "pg_bin": self.pg_bin,
                 "owner_dir": self.owner_dir, "service_dir": self.service_dir,
                 "sessions": {"binding": self.binding}}
+        if self.capture_adapter_principal is not None:
+            out["sessions"]["capture_adapter_principal"] = self.capture_adapter_principal
+        return out
 
     # Locations under the data directory (delegated layout, D4 §23).
     @property
@@ -129,10 +135,15 @@ def parse(raw: bytes) -> Config:
     if not doc["database"].replace("_", "").isalnum():
         raise ConfigError("database must be a plain identifier")
     s = doc.get("sessions")
-    if not isinstance(s, dict) or set(s) != {"binding"} or s["binding"] not in sessions.BINDINGS:
+    if (not isinstance(s, dict) or set(s) - {"binding", "capture_adapter_principal"}
+            or s.get("binding") not in sessions.BINDINGS):
         raise ConfigError(f"sessions.binding must be one of {', '.join(sessions.BINDINGS)}")
+    adapter = s.get("capture_adapter_principal")
+    if "capture_adapter_principal" in s and not is_id(adapter):
+        raise ConfigError("sessions.capture_adapter_principal must name a service principal")
     return Config(doc["tenant"], doc["data_dir"], doc["socket"], doc["pg_socket_dir"], doc["database"],
-                  doc["pg_bin"], doc["owner_dir"], doc["service_dir"], s["binding"], hashlib.sha256(raw).hexdigest())
+                  doc["pg_bin"], doc["owner_dir"], doc["service_dir"], s["binding"],
+                  hashlib.sha256(raw).hexdigest(), adapter)
 
 
 def load(path: str) -> Config:
@@ -141,7 +152,8 @@ def load(path: str) -> Config:
 
 
 def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bin: str, owner_dir: str,
-           service_dir: str, database: str = "upms", binding: str = "conservative") -> bytes:
+           service_dir: str, database: str = "upms", binding: str = "conservative",
+           capture_adapter_principal: str | None = None) -> bytes:
     """The file ``upms init`` writes. Values are quoted as TOML basic strings."""
     def q(v: str) -> str:
         if any(ch in v for ch in '"\\\n\r'):
@@ -150,6 +162,8 @@ def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bi
     text = (f"schema = {SCHEMA}\ntenant = {q(tenant)}\ndata_dir = {q(data_dir)}\nsocket = {q(socket)}\n"
             f"pg_socket_dir = {q(pg_socket_dir)}\ndatabase = {q(database)}\npg_bin = {q(pg_bin)}\nowner_dir = {q(owner_dir)}\n"
             f"service_dir = {q(service_dir)}\n\n[sessions]\nbinding = {q(binding)}\n")
+    if capture_adapter_principal is not None:
+        text += f"capture_adapter_principal = {q(capture_adapter_principal)}\n"
     raw = text.encode("utf-8")
     parse(raw)
     return raw

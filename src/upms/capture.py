@@ -1,5 +1,5 @@
-"""Capture: the owner's direct entry (``capture_direct``) and an agent session's note
-(``save_note``) (D4 0.51 §8.1, §8.2, §8.4, §13.3; reading I-76).
+"""Capture: direct entry, notes, renderings, task checkpoints and session turns
+(D4 0.51 §§8.1, 8.2, 8.4, 12.2, 13.3).
 
 **Direct entry** through ``upms``: source class A for typed spans and R for pasted or file
 input; no session, so no release ancestry (T63).
@@ -54,8 +54,8 @@ when it exists and otherwise the tenant user's personal scope (F-I3-09).
 ``payload_ref`` is ``<unit>:<ciphertext sha256>:<staging run>``: enough to read
 the object through ``ObjectStore.get`` and to recover an interrupted publish.
 
-Not here: a data replica's payload mirror (§8.2 step 4, profile §3.5) and
-start-up recovery from the mirror or a backup (§8.2 step 7).
+Startup completes matching local stages before cleanup. The mirror and backup
+lookup paths of §8.2 step 7 remain separate work.
 """
 from __future__ import annotations
 
@@ -63,16 +63,18 @@ import hashlib
 import hmac
 import os
 import re
+from datetime import datetime
+from typing import Callable
 
 import psycopg
 from psycopg.types.json import Jsonb
 from dataclasses import dataclass
 
-from . import authz, canonical, crypto, lang, rendering
+from . import authz, canonical, checkpoint, crypto, lang, rendering
 from .committer import TERMINAL, CommitResult, Committer, Txn
 from .errors import UpmsError
 from .ids import is_id, new_id
-from .objectstore import ObjectStore, ObjectUnavailable
+from .objectstore import ObjectConflict, ObjectStore, ObjectUnavailable, Staged
 
 MAX_INLINE_BYTES = 1 << 20
 
@@ -116,6 +118,8 @@ class ClassRun:
 def _limits(text: bytes) -> str:
     if len(text) > MAX_INLINE_BYTES:
         raise UpmsError("capture_rejected", reason="too_large")
+    if text.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        raise UpmsError("capture_rejected", reason="file_type")
     try:
         decoded = text.decode("utf-8")
     except UnicodeDecodeError:
@@ -190,21 +194,69 @@ def parse_payload_ref(ref: str) -> tuple[str, str, str]:
 def ensure_published(committer: Committer, store: ObjectStore, revision_id: str) -> None:
     """Establish that the event's sealed payload is published before acknowledging (F-I3-04)."""
     with psycopg.connect(committer.conninfo, autocommit=True) as c:
-        row = c.execute("SELECT payload_ref FROM canonical.event WHERE revision_id = %s",
-                        (revision_id,)).fetchone()
+        row = c.execute("SELECT payload_ref FROM canonical.event WHERE revision_id = %s AND tenant_id = %s",
+                        (revision_id, committer.tenant_id)).fetchone()
     if row is None:
         raise UpmsError("payload_unavailable", reason="no_event")
-    unit, digest, run = parse_payload_ref(row[0])
+    _publish_ref(store, row[0])
+
+
+def _publish_ref(store: ObjectStore, ref: str) -> None:
+    unit, digest, run = parse_payload_ref(ref)
     try:
         store.make_durable(unit, digest)                  # readable is not enough (F-I4-04)
         return
     except ObjectUnavailable:
         pass
+    except ObjectConflict:
+        raise UpmsError("payload_unavailable", reason="integrity") from None
     staged = store.find_staged(run, unit, digest)
     if staged is None:
-        raise UpmsError("payload_unavailable", reason="not_published")
-    store.publish(staged)
-    store.make_durable(unit, digest)
+        # An overlapping publisher may have consumed the staged name.
+        try:
+            store.make_durable(unit, digest)
+        except (ObjectUnavailable, ObjectConflict):
+            raise UpmsError("payload_unavailable", reason="not_published") from None
+        return
+    try:
+        store.publish(staged)
+        store.make_durable(unit, digest)
+    except (ObjectUnavailable, ObjectConflict):
+        raise UpmsError("payload_unavailable", reason="object") from None
+
+
+def recover_publishes(committer: Committer, store: ObjectStore) -> dict[str, str]:
+    """Recover committed objects before expiring stages. Return unrecovered refs for repair."""
+    repair = {}
+    with psycopg.connect(committer.conninfo, autocommit=True) as conn:
+        for revision, ref in conn.execute(
+                "SELECT e.revision_id, e.payload_ref FROM canonical.event e"
+                " JOIN canonical.record r USING (tenant_id, revision_id) WHERE e.tenant_id = %s"
+                " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
+                " AND t.logical_or_revision_id IN (e.revision_id, r.logical_id))", (committer.tenant_id,)):
+            try:
+                _publish_ref(store, ref)
+            except UpmsError as error:
+                if error.code != "payload_unavailable":
+                    raise
+                repair[revision] = ref
+    store.expire_staged()
+    return repair
+
+
+def expire_uncommitted(committer: Committer, store: ObjectStore) -> None:
+    """Expire stages while preserving a committed reference that awaits publication."""
+    with committer._commit_lock, psycopg.connect(committer.conninfo, autocommit=True) as conn:
+        def protected(run, unit):
+            row = conn.execute(
+                "SELECT e.payload_ref FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
+                " WHERE e.tenant_id = %s AND e.revision_id = %s"
+                " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
+                " AND t.logical_or_revision_id IN (e.revision_id, r.logical_id))",
+                (committer.tenant_id, unit)).fetchone()
+            return row is not None and parse_payload_ref(row[0])[2] == run
+
+        store.expire_staged(protected)
 
 
 @dataclass(frozen=True)
@@ -218,10 +270,15 @@ class Source:
     marks: tuple[str, ...]          # the classes a run may carry
     default_class: str              # the class of the whole text when no run is given
     declarations_required: bool
+    turn_role: str | None = None
 
     @property
     def session_id(self) -> str | None:
         return self.caller.session_id
+
+    @property
+    def model_derived(self) -> bool:
+        return self.session_id is not None and self.turn_role not in ("user", "tool")
 
 
 def _ingested(conn, tenant: str, namespace: str, message_id: str | None):
@@ -236,33 +293,94 @@ def _ingested(conn, tenant: str, namespace: str, message_id: str | None):
 def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, request_id: str,
                    scope: str, text: bytes, input_modes: list[ClassRun] | None = None,
                    source_namespace: str = "upms-cli", source_message_id: str | None = None,
-                   declarations: list[dict] | None = None, time_zone: str | None = None) -> CommitResult:
+                   declarations: list[dict] | None = None, time_zone: str | None = None,
+                   hook: Callable[[str], None] | None = None) -> CommitResult:
     source = Source("capture_direct", "direct_entry", "cli", authz.Caller(principal), ("A", "R"), "R", False)
     return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
                     input_modes=input_modes, source_namespace=source_namespace,
-                    source_message_id=source_message_id, declarations=declarations, time_zone=time_zone)
+                    source_message_id=source_message_id, declarations=declarations, time_zone=time_zone, hook=hook)
 
 
 def save_note(committer: Committer, store: ObjectStore, *, principal: str, session_id: str,
               request_id: str, scope: str, text: bytes, marks: list[ClassRun] | None,
-              declarations: list[dict] | None) -> CommitResult:
+              declarations: list[dict] | None, hook: Callable[[str], None] | None = None) -> CommitResult:
     """An agent session's note (§8.1): ``marks`` are the R and X runs; the rest is M."""
     runs = None if marks is None else _note_runs(text, marks)
     source = Source("save_note", "agent_note", "mcp", authz.Caller(principal, session_id), ("M", "R", "X"),
                     "M", True)
     return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
                     input_modes=runs, source_namespace="upms-mcp", source_message_id=None,
-                    declarations=declarations, time_zone=None)
+                    declarations=declarations, time_zone=None, hook=hook)
 
 
 def add_rendering(committer: Committer, store: ObjectStore, *, principal: str, session_id: str,
                   request_id: str, scope: str, edit: rendering.Edit, marks: list[ClassRun],
-                  declarations: list[dict] | None) -> CommitResult:
+                  declarations: list[dict] | None, hook: Callable[[str], None] | None = None) -> CommitResult:
     source = Source("add_rendering", "author_rendering", "mcp", authz.Caller(principal, session_id),
                     ("M", "R", "X"), "M", True)
     return _capture(committer, store, source, request_id=request_id, scope=scope, text=b"",
                     input_modes=marks, source_namespace="upms-mcp", source_message_id=None,
-                    declarations=declarations, time_zone=None, edit=edit)
+                    declarations=declarations, time_zone=None, edit=edit, hook=hook)
+
+
+def save_checkpoint(committer: Committer, store: ObjectStore, *, principal: str, session_id: str | None,
+                    request_id: str, scope: str, fields: dict, marks: list[ClassRun],
+                    declarations: list[dict] | None, input_mode: str = "unknown",
+                    hook: Callable[[str], None] | None = None) -> CommitResult:
+    agent = session_id is not None
+    transmitter = "mcp" if agent else "cli"
+    cls = "M" if agent else "A" if input_mode == "typed" else "R"
+    source = Source("save_checkpoint", "task_checkpoint", transmitter, authz.Caller(principal, session_id),
+                    ("M", "R", "X") if agent else (cls,), cls, agent)
+    text = checkpoint.prefix(fields)
+    runs = _note_runs(text, marks) if agent else [ClassRun(0, len(text), cls)]
+    return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
+                    input_modes=runs, source_namespace=f"upms-{transmitter}", source_message_id=None,
+                    declarations=declarations, time_zone=None, checkpoint_task=fields["task_ref"], hook=hook)
+
+
+def parse_frame(frame: object) -> dict:
+    """Accept only adapter-observed, typed frame fields. Missing fields stay unknown."""
+    if not isinstance(frame, dict) or set(frame) - {
+            "speaker", "addressees", "task_ref", "project_ref", "files_in_use", "time", "time_zone",
+            "preceding_turn_refs"}:
+        raise UpmsError("capture_rejected", reason="context_frame")
+    for field, value in frame.items():
+        if value == "unknown":
+            continue
+        if field in ("addressees", "files_in_use", "preceding_turn_refs"):
+            if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+                raise UpmsError("capture_rejected", reason="context_frame")
+            if field == "preceding_turn_refs" and not all(is_id(v) for v in value):
+                raise UpmsError("capture_rejected", reason="context_frame")
+        elif not isinstance(value, str) or not value or "\x00" in value:
+            raise UpmsError("capture_rejected", reason="context_frame")
+        if field == "time":
+            try:
+                if datetime.fromisoformat(value).utcoffset() is None:
+                    raise ValueError
+            except (ValueError, OverflowError):
+                raise UpmsError("capture_rejected", reason="context_frame") from None
+    try:
+        canonical.dumps(frame)
+    except UnicodeEncodeError:
+        raise UpmsError("capture_rejected", reason="invalid_utf8") from None
+    return frame
+
+
+def capture_turn(committer: Committer, store: ObjectStore, *, principal: str, session_id: str,
+                 transmitter: str, role: str, request_id: str, scope: str, text: bytes, marks: list[ClassRun],
+                 declarations: list[dict] | None, frame: dict, source_message_id: str | None = None,
+                 hook: Callable[[str], None] | None = None) -> CommitResult:
+    if role not in ("user", "agent", "tool") or (marks and role != "agent"):
+        raise UpmsError("capture_rejected", reason="turn_role")
+    cls = {"user": "R", "agent": "M", "tool": "X"}[role]
+    source = Source("capture_turn", "captured_turn", transmitter, authz.Caller(principal, session_id),
+                    ("M", "R", "X") if role == "agent" else (cls,), cls, False, role)
+    return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
+                    input_modes=_note_runs(text, marks) if role == "agent" and marks else None,
+                    source_namespace="upms-session:" + session_id, source_message_id=source_message_id,
+                    declarations=declarations, time_zone=None, frame=parse_frame(frame), hook=hook)
 
 
 def _note_runs(text: bytes, marks: list[ClassRun]) -> list[ClassRun]:
@@ -302,7 +420,9 @@ def released_classes(conn, tenant: str, session_id: str, position: int) -> set[s
 def _capture(committer: Committer, store: ObjectStore, source: Source, *, request_id: str, scope: str,
              text: bytes, input_modes: list[ClassRun] | None, source_namespace: str,
              source_message_id: str | None, declarations: list[dict] | None,
-             time_zone: str | None, edit: rendering.Edit | None = None) -> CommitResult:
+             time_zone: str | None, edit: rendering.Edit | None = None,
+             checkpoint_task: str | None = None, frame: dict | None = None,
+             hook: Callable[[str], None] | None = None) -> CommitResult:
     caller = source.caller
     principal = caller.principal
     logical = {"scope": scope, "payload_sha256": hashlib.sha256(text).hexdigest(),
@@ -314,7 +434,13 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         logical["session"] = source.session_id
     if edit is not None:
         logical.update(edit.logical())
-    equality = content_hmac(committer, source_namespace, source_message_id, text) \
+    if frame is not None:
+        logical.update(frame=frame, turn_role=source.turn_role)
+    try:
+        equality_input = text if frame is None else canonical.dumps(logical)
+    except UnicodeEncodeError:
+        raise UpmsError("capture_rejected", reason="invalid_utf8") from None
+    equality = content_hmac(committer, source_namespace, source_message_id, equality_input) \
         if source_message_id is not None else None
 
     def authorize(txn: Txn) -> None:
@@ -335,6 +461,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         """Every return of a committed capture passes here (F-I3-04, F-I4-03). A surviving
         receipt whose result content was deleted is returned as it is (F-I4-08)."""
         if result.outcome == "committed" and "revision_id" in result.result:
+            if hook is not None and not result.replayed and not result.result.get("existing"):
+                hook("capture.after_commit_before_rename")
             ensure_published(committer, store, result.result["revision_id"])
         return result
 
@@ -351,6 +479,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
     try:
         if source.declarations_required:
             _declarations_given(declarations)            # §8.4, before anything is stored
+        if checkpoint_task is not None or frame is not None:
+            _capture_metadata(declarations, frame)
         if edit is not None:
             from . import reads
 
@@ -366,7 +496,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             input_modes = _note_runs(text, input_modes or [])
             for insertion in edit.edits:
                 _never_store(insertion["basis"])
-        decoded = _limits(text)                          # §8.2 steps 1-2, before anything is stored
+        minimum_bytes = text if checkpoint_task is None else text + checkpoint.suffix(1)
+        decoded = _limits(minimum_bytes)                 # §8.2 steps 1-2, before anything is stored
         _never_store(decoded)
         runs = _class_runs(text, input_modes, source)
         if not all(_on_boundary(text, r.byte_start) and _on_boundary(text, r.byte_end) for r in runs):
@@ -379,7 +510,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             if _ingested(c, committer.tenant_id, source_namespace, source_message_id) is not None:
                 # Resolved inside the commit, before quota (equal bytes: the same event).
                 return finish(commit(lambda txn: duplicate(txn) or _never_new(txn)))
-            _quota(c, scope, len(text))
+            _quota(c, scope, len(minimum_bytes))
             scope_key_ref = committer.scope_key_ref(c, scope)
             eligible, _ = _language_processor_eligible(c, scope)    # preflight only
     except UpmsError as refusal:
@@ -391,7 +522,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
 
     rev, run_id, key_id = new_id(), new_id(), new_id()
     classes = sorted({r.source_class for r in runs} | copied_classes)
-    if source.session_id is not None:
+    if source.model_derived:
         classes = sorted(set(classes) | {"M"})           # model-derived (§8.1); the release union
                                                          # is added in the commit, below
     # UPMS processing outputs carry M plus their inputs' classes (D4 §9.2; F-I5-07); the
@@ -446,9 +577,14 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                  min(confidence) if confidence and len(tags) == 1 else None))]
     key = os.urandom(crypto.KEY_BYTES)
     wrapped = committer.kms.wrap(scope_key_ref, key, crypto.wrap_context(committer.tenant_id, key_id, 1, rev))
-    sealed = crypto.seal(key, committer.tenant_id, rev, "payload", text)
-    staged = store.stage(run_id, rev, sealed)
-    payload_ref = f"{rev}:{staged.digest}:{run_id}"
+    def stage(payload: bytes) -> Staged:
+        sealed = crypto.seal(key, committer.tenant_id, rev, "payload", payload)
+        staged = store.stage(run_id, rev, sealed)
+        if hook is not None:
+            hook("capture.after_stage")
+        return staged
+
+    staged_payload = stage(text) if checkpoint_task is None else None
 
     def apply(txn: Txn) -> dict:
         dup = duplicate(txn)
@@ -456,9 +592,12 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             return dup
         if edit is not None:
             edit.authorize(txn.conn, txn.tenant_id, caller)
-        _quota(txn.conn, scope, len(text))
+        payload = text if checkpoint_task is None else text + checkpoint.suffix(txn.position)
+        if checkpoint_task is not None:
+            _limits(payload)
+        _quota(txn.conn, scope, len(payload))
         record_classes = classes
-        if source.session_id is not None:
+        if source.model_derived:
             record_classes = sorted(set(classes) | released_classes(txn.conn, txn.tenant_id,
                                                                     source.session_id, txn.position))
         for d in declarations or []:
@@ -468,6 +607,16 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                     raise UpmsError("declaration_referent_unreadable")
             elif d.get("kind") not in ("index_term", "none"):
                 raise UpmsError("capture_rejected", reason="declaration_kind")
+        staged = staged_payload if staged_payload is not None else stage(payload)
+        try:
+            store.require_staged(staged)
+        except ObjectUnavailable:
+            raise UpmsError("payload_unavailable", reason="stage") from None
+        payload_ref = f"{rev}:{staged.digest}:{run_id}"
+        payload_spans = spans
+        if checkpoint_task is not None:
+            payload_spans = [*spans, (len(text), len(payload), source.default_class,
+                             lang.TaggedSpan(len(text), len(payload), "und", "Zyyy", None))]
         # The key was wrapped before this transaction; a rotation committed since then moved the
         # scope to a new version, so the key is wrapped again under the scope's current one, which
         # this fenced transaction reads (reading I-62).
@@ -485,14 +634,18 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                               "kind": "rendering" if edit is not None else "event",
                               "home_scope": scope, "owner": principal, "schema_version": 1,
                               "source_classes": record_classes})
-        txn.insert("event", {
+        event = {
             "revision_id": rev, "channel": source.channel, "witness_principal": principal,
             "transmitter_identity": source.transmitter, "source_namespace": source_namespace,
             "source_message_id": source_message_id, "observed_at": txn.committed_at,
-            "observed_precision": "exact", "payload_ref": payload_ref, "payload_bytes": len(text),
+            "observed_precision": "exact", "payload_ref": payload_ref, "payload_bytes": len(payload),
             "content_hmac": equality, "session_id": source.session_id,
-            "declarations_state": "present" if declarations else "not_required"})
-        for no, (a, b, cls, t) in enumerate(spans):
+            "declarations_state": ("present" if declarations else
+                                   "missing" if source.turn_role is not None else "not_required")}
+        if checkpoint_task is not None:
+            event["checkpoint_task_key"] = checkpoint.task_key(committer, scope, checkpoint_task)
+        txn.insert("event", event)
+        for no, (a, b, cls, t) in enumerate(payload_spans):
             txn.insert("span", {"revision_id": rev, "span_no": no, "byte_start": a, "byte_end": b,
                                 "source_class": cls, "language": t.language, "script": t.script,
                                 "language_confidence": None if t.confidence is None
@@ -508,13 +661,28 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         # The frame holds only what the path authenticates (§8.4): the session and the speaker
         # it implies, the time and the scope; nothing is inferred from the content (FRAME-1).
         speaker = principal if source.session_id is None else f"session:{source.session_id}"
+        metadata = frame or {}
+        if source.turn_role == "user":
+            speaker = principal
+        elif source.turn_role == "tool":
+            speaker = "unknown"
+        frame_time = txn.committed_at
+        if frame is not None:
+            observed = frame.get("time", "unknown")
+            frame_time = None if observed == "unknown" else datetime.fromisoformat(observed)
+            time_zone_value = frame.get("time_zone")
+            time_zone_value = None if time_zone_value == "unknown" or frame_time is None else time_zone_value
+        else:
+            time_zone_value = time_zone
         txn.insert("context_frame", {
             "revision_id": rev, "session_id": source.session_id, "session_unknown": False,
-            "frame_time": txn.committed_at, "time_zone": time_zone, "frame_scope": scope,
-            "preceding_turn_refs": Jsonb("unknown"),
+            "frame_time": frame_time, "time_zone": time_zone_value, "frame_scope": scope,
+            "preceding_turn_refs": Jsonb(metadata.get("preceding_turn_refs", "unknown")),
             "sealed": txn.seal(rev, scope, "context_frame", {
-                "speaker": speaker, "addressees": "unknown", "task_ref": "unknown",
-                "project_ref": "unknown", "files_in_use": "unknown"})})
+                "speaker": metadata.get("speaker", speaker), "addressees": metadata.get("addressees", "unknown"),
+                "task_ref": metadata.get("task_ref", checkpoint_task or "unknown"),
+                "project_ref": metadata.get("project_ref", "unknown"),
+                "files_in_use": metadata.get("files_in_use", "unknown")})})
         if source.session_id is not None:
             from . import release
             release.exposure_edge(txn, rev, source.session_id)     # §13.3
@@ -531,7 +699,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                                          (scope,)).fetchone()[0]
             # Under containment, language processing is deferred (§14.6, §8.3); otherwise the
             # scope's configuration does not bind the identifier (I-15).
-            return {"revision_id": rev, "spans": len(spans), "source_classes": record_classes,
+            return {"revision_id": rev, "spans": len(payload_spans), "source_classes": record_classes,
                     "language_tags": "deferred_contained" if contained else "processor_ineligible"}
         output = new_id()
         txn.insert("record", {"revision_id": output, "logical_id": output, "kind": "processing",
@@ -544,7 +712,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             "started_at": txn.committed_at, "completed_at": txn.committed_at})
         txn.advance_epoch(scope)
         txn.outbox("event_committed", [rev])
-        return {"revision_id": rev, "spans": len(spans), "source_classes": record_classes}
+        return {"revision_id": rev, "spans": len(payload_spans), "source_classes": record_classes}
 
     return finish(commit(apply))
 
@@ -576,6 +744,19 @@ def _declarations_given(declarations: list[dict] | None) -> None:
         raise UpmsError("declarations_required")
     if any(d.get("kind") == "none" for d in declarations) and len(declarations) != 1:
         raise UpmsError("capture_rejected", reason="declaration_kind")
+
+
+def _capture_metadata(declarations: list[dict] | None, frame: dict | None) -> None:
+    for d in declarations or []:
+        kind = d.get("kind")
+        optional = {"referent": {"referent_ref", "mention"}, "index_term": {"term", "mention"}, "none": set()}
+        if (not isinstance(kind, str) or kind not in optional or set(d) - (optional[kind] | {"kind"})
+                or any(not isinstance(v, str) for v in d.values())
+                or (kind == "index_term" and not d.get("term"))
+                or (kind == "none" and len(declarations) != 1)):
+            raise UpmsError("capture_rejected", reason="declaration_kind")
+    # Metadata is memory too, subject to the same deterministic screening.
+    _never_store(canonical.dumps([declarations, frame]).decode("utf-8"))
 
 
 def _never_new(txn: Txn) -> dict:
