@@ -23,6 +23,7 @@ import datetime
 import hashlib
 import os
 import platform
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -61,7 +62,7 @@ MUTANTS = [
      [("        authz.require_scope(conn, authz.Caller(principal), state[\"scope_id\"], \"m\")", "        pass")],
      ["test_i3_06_revoked_manage_refuses_a_permission_revision"]),
     ("i3_07_existence_only", "F-I3-07", "upms/capture.py",
-     [("                if \"r\" not in authz.rights_on(txn.conn, caller, str(d.get(\"referent_ref\"))):",
+     [("                if not is_id(d.get(\"referent_ref\")) or not authz.readable(txn.conn, caller, d[\"referent_ref\"]):",
        "                if txn.conn.execute(\"SELECT 1 FROM canonical.record WHERE revision_id = %s\", (str(d.get(\"referent_ref\")),)).fetchone() is None:")],
      ["test_f07_unreadable_referents_are_refused"]),
     ("i3_08_unknown_state_allows", "F-I3-08", "upms/authz.py",
@@ -110,8 +111,8 @@ MUTANTS = [
        "        store.get(unit, digest)")],
      ["test_i4_04_retry_establishes_durability_not_just_readability"]),
     ("i4_05_any_principals_session", "F-I4-05", "upms/authz.py",
-     [("\" WHERE s.session_id = %s AND s.principal_id = %s AND s.tenant_id = c.tenant_id\",",
-       "\" WHERE s.session_id = %s AND (s.principal_id = %s OR true) AND (s.tenant_id = c.tenant_id OR true)\",")],
+     [("\" WHERE s.session_id = %s AND s.principal_id = %s AND s.tenant_id = c.tenant_id\"",
+       "\" WHERE s.session_id = %s AND (s.principal_id = %s OR true) AND (s.tenant_id = c.tenant_id OR true)\"")],
      ["test_another_principals_session_grants_nothing"]),
     ("i4_06_epochs_any_tenant", "F-I4-06", "upms/release.py",
      [("\" WHERE tenant_id = %s AND scope_id = ANY(%s)\", (tenant, scopes)",
@@ -202,7 +203,9 @@ MUTANTS += [
        "")],
      ["test_i8_01_foreign_tenant_request_is_refused_before_logging"]),
     ("i8_02_release_any_principal", "F-I8-02", "upms/release.py",
-     [("    txn._committer.require_local(txn.conn, principal=caller.principal, session=caller.session_id)\n", "")],
+     [("    txn._committer.require_local(txn.conn, principal=caller.principal, session=caller.session_id)\n"
+       "    if caller.session_id is not None and txn.conn.execute(",
+       "    if caller.session_id is not None and txn.conn.execute(")],
      ["test_foreign_principal_without_session_is_refused"]),
     ("i8_02_entitlement_across_tenants", "F-I8-02", "upms/authz.py",
      [("    if same_tenant is None:\n        return set()                                  # another tenant's principal",
@@ -853,12 +856,13 @@ MUTANTS += [
      [('data.get("t") != tenant or data.get("p") != principal', 'data.get("t") != tenant')],
      ["test_every_refusal_is_the_same_content_free_code"]),
     ("c8a_token_age_unchecked", "I-69 24 h", "upms/tokens.py",
-     [("    if at - issued > TOKEN_SECONDS or issued - at > CLOCK_TOLERANCE_SECONDS:\n",
-       "    if issued - at > CLOCK_TOLERANCE_SECONDS:\n")],
+     [("    if at - issued > LIFETIMES.get(kind, TOKEN_SECONDS) or issued - at > CLOCK_TOLERANCE_SECONDS:\n",
+       "    if (kind in LIFETIMES and at - issued > LIFETIMES[kind]) or "
+       "issued - at > CLOCK_TOLERANCE_SECONDS:\n")],
      ["test_every_refusal_is_the_same_content_free_code"]),
     ("c8a_token_kind_unbound", "I-69 the token's kind", "upms/tokens.py",
-     [("        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, kind))\n",
-       '        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, "snapshot"))\n')],
+     [("        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, kind, bind))\n",
+       '        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, "snapshot", bind))\n')],
      ["test_every_refusal_is_the_same_content_free_code"]),
     ("c8a_config_unknown_accepted", "I-70 an invalid file stops the start", "upms/config.py",
      [("    if unknown:\n", "    if False:\n")],
@@ -1338,12 +1342,11 @@ MUTANTS += [
        '"revision": span.revision, "span": span.ref, "byte_range":')],
      ["test_T163_rendering_representation_citation_and_reference"]),
     ("c10a_copied_text_reported_as_insertion", "T163: copied occurrences are excluded", "upms/index.py",
-     [('                    else:\n                        answer = None\n                    if answer:',
-       '                    else:\n                        pass\n                    if answer:')],
+     [('not in copied) or None', 'not in copied or not rendering.intersects(hit, insertions)) or None')],
      ["test_T163_rendering_representation_citation_and_reference"]),
     ("c10a_copied_phrase_with_inserted_space_reported", "T163: project to check the copied occurrence",
      "upms/index.py",
-     [('not in copied) or None', 'not in ()) or None')],
+     [('not in copied) or None', 'not in copied or rendering.intersects(hit, insertions)) or None')],
      ["test_T142_offline_segment_and_reference_agree"]),
     ("c10a_rendering_interpretation_claims_confirmation", "RT7: author's rendering stays unconfirmed",
      "upms/index.py",
@@ -1378,7 +1381,8 @@ MUTANTS += [
        'if isinstance(value, str) and value and domain != "referent":\n            yield domain,')],
      ["test_T142_exact_E2_provenance_values_and_reference"]),
     ("c10a_e2_omits_tags", "D4 §9.2: index restriction tags", "upms/e2.py",
-     [('for tag in tags:\n            yield "tag", tag, span.ref, ()', 'for tag in ():\n            yield "tag", tag, span.ref, ()')],
+     [('for tag in metadata["tags"]:\n            yield "tag", tag, span.ref, ()',
+       'for tag in ():\n            yield "tag", tag, span.ref, ()')],
      ["test_T142_exact_E2_provenance_values_and_reference"]),
     ("c10a_e2_implies_support", "T142: structural matches carry no assessment or support", "upms/e2.py",
      [('"kind": atom.kind, "extractor_version": eq.VERSION, "assessments": [], **extra}',
@@ -1388,7 +1392,7 @@ MUTANTS += [
      [('"match_range": matched, "text": text,', '"match_range": matched, "text": value,')],
      ["test_T142_exact_E2_provenance_values_and_reference"]),
     ("c10a_e2_conjunction_becomes_union", "D2 §3.1: E2 composes with lexical predicates", "upms/e2.py",
-     [('            if node.op == "and":', '            if False:')],
+     [('            if node.conjunction:', '            if False:')],
      ["test_T142_offline_segment_and_reference_agree"]),
     ("c10a_e2_wrong_key_looks_empty", "D4 §9.6: reject the wrong key as unavailable", "upms/e2.py",
      [('    if not hmac.compare_digest(index.key_check(lease.use(jobs.clock), tenant, scope, version, "E2"), check):',
@@ -1436,8 +1440,113 @@ MUTANTS += [
 ]
 
 
+# Increment 10a, round one.
+MUTANTS += [
+    ("c10a_e2_rendering_truth_only_insertions", "F-I10AC-01: record copied identifiers in the rendering",
+     "upms/e2.py",
+     [('            yield hit.kind, hit.value, hit.span, hit.byte_range',
+       '            if not metadata["insertions"] or rendering.intersects(hit.byte_range, '
+       '((p, p + n) for p, n in metadata["insertions"])):\n'
+       '                yield hit.kind, hit.value, hit.span, hit.byte_range')],
+     ["test_T142_offline_segment_and_reference_agree", "test_T163_nonzero_source_span_and_route_coordinates"]),
+    ("c10a_e2_double_negation_drops_witnesses", "F-I10A-01: preserve positive witnesses through double negation",
+     "upms/e2.py",
+     [('    conjunction: bool\n    children: tuple',
+       '    conjunction: bool\n    children: tuple\n    hide_facts: bool = False'),
+      ('            return compile_(node.operand, not negated)',
+       '            if isinstance(node.operand, lexical.Not):\n'
+       '                return Formula(True, (compile_(node.operand.operand, negated),), True)\n'
+       '            return compile_(node.operand, not negated)'),
+      ('            if state:\n                matches =', '            if state and not node.hide_facts:\n                matches =')],
+     ["test_T142_offline_segment_and_reference_agree"]),
+    ("c10a_e1_copied_satisfaction_dropped", "F-I10A-01: copied-only satisfaction is reported at its original",
+     "upms/index.py",
+     [('if ref in rendered.satisfied and ref not in rendered.matches and source.ref not in out.matches:', 'if False:')],
+     ["test_T142_offline_segment_and_reference_agree"]),
+    ("c10a_mixed_copied_satisfaction_dropped", "F-I10A-01: mixed copied witnesses report their original",
+     "upms/e2.py",
+     [('if yes and ref not in matches and span.citation not in matches:', 'if False:')],
+     ["test_T142_offline_segment_and_reference_agree"]),
+    ("c10a_copied_source_classes_omitted", "F-I10AC-02: copied original classes are included",
+     "upms/capture.py",
+     [('                copied_classes.update(target.record_classes)\n', '')],
+     ["test_T163_inherits_copied_R_without_prior_release"]),
+    ("c10a_rendering_span_keeps_scalar_class", "F-I10AC-02: the effective rendering span class is the union",
+     "upms/lexical.py",
+     [('CASE WHEN ren.revision_id IS NULL THEN ARRAY[s.source_class] ELSE r.source_classes END',
+       'ARRAY[s.source_class]')],
+     ["test_T163_inherits_copied_R_without_prior_release"]),
+    ("c10a_rendering_split_word_dropped", "F-I10AC-03: a new token need not overlap inserted bytes",
+     "upms/index.py",
+     [('not in copied) or None', 'not in copied and rendering.intersects(hit, insertions)) or None')],
+     ["test_T142_offline_segment_and_reference_agree"]),
+    ("c10a_extractor_restarts_inside_punctuation", "F-I10AC-04: avoid repeated scans of punctuated runs",
+     "upms/eq.py",
+     [('_COMPONENT = r"[\\w.~@+%-]++"', '_COMPONENT = r"[\\w.~@+%-]+"'),
+      ('rf"(?<![\\w.~@+%/\\\\-])', 'rf"(?<![\\w/\\\\])')],
+     ["test_T142_extractor_caps_candidates_and_finishes_punctuated_runs"]),
+    ("c10a_extractor_candidate_unbounded", "F-I10AC-04: enforce the version-1 candidate bound",
+     "upms/eq.py",
+     [('if byte_at[hi] - byte_at[lo] > MAX_CANDIDATE_BYTES:', 'if False:')],
+     ["test_T142_extractor_caps_candidates_and_finishes_punctuated_runs"]),
+    ("c10a_worker_receives_sealed_fields", "F-I10AC-05: worker receives only needed fields", "upms/index_jobs.py",
+     [('"insertions": insertions,', '"insertions": insertions,\n'
+       '            "sealed": bytes(sealed[0]).hex() if sealed is not None else None,')],
+     ["test_S1_worker_fields_bound_to_E2_job_and_SQL_grants"]),
+    ("c10a_e2_via_enum_extended", "SC-I10AC-01: use original for canonical fields", "upms/e2.py",
+     [('via = "original" if matched is None else "extraction"',
+       'via = "declaration" if matched is None else "extraction"')],
+     ["test_T142_exact_E2_provenance_values_and_reference"]),
+    ("c10a_e2_insertions_via_extraction", "R7.3: rendered extraction names its representation path",
+     "upms/e2.py",
+     [('            via = "rendering_insertion"', '            via = "extraction"')],
+     ["test_T142_offline_segment_and_reference_agree"]),
+    ("c10a_status_omits_e2", "O-5: status reports E2 readiness", "upms/restore.py",
+     [('for tier in ("e1", "e2"):', 'for tier in ("e1",):')],
+     ["test_S1_status_and_migration_withhold_legacy_rendering_extent"]),
+    ("c10a_migration_retains_incomplete_e2", "F-I10AC-01: old incomplete E2 bodies require rebuild",
+     "upms/db/migrations/0010_rendering_extent.sql",
+     [('DELETE FROM serving.e2_ready;', '')],
+     ["test_S1_status_and_migration_withhold_legacy_rendering_extent"]),
+    ("c10a_rendering_original_range_is_relative", "O-7: original citation bounds are payload-relative",
+     "upms/index.py",
+     [('"byte_range": (source.start, source.end),', '"byte_range": (0, source.end - source.start),')],
+     ["test_T163_nonzero_source_span_and_route_coordinates"]),
+    ("c10a_rebuild_ignores_redaction_edge", "O-8: exact rebuild honors the canonical redaction edge",
+     "upms/db/migrations/0009_rendering_e2.sql",
+     [("a.edge_kind = 'redaction_of'", "false AND a.edge_kind = 'redaction_of'")],
+     ["test_CH3_rendering_dependency_rejection_after_each_barrier"]),
+]
+
+
+def check_anchors(src: str | Path, definitions=None) -> bool:
+    """List every invalid anchor before running the control or any mutant."""
+    definitions = MUTANTS if definitions is None else definitions
+    sources = {}
+    invalid = []
+    for name, _, rel, edits, _ in definitions:
+        if rel not in sources:
+            try:
+                sources[rel] = (Path(src) / rel).read_text()
+            except (OSError, UnicodeError):
+                sources[rel] = None
+        source = sources[rel]
+        for number, (anchor, replacement) in enumerate(edits, 1):
+            count = source.count(anchor) if source is not None else 0
+            if count != 1:
+                invalid.append((name, rel, number, count))
+            else:
+                source = source.replace(anchor, replacement, 1)
+    print(f"Anchor check: {len(definitions)} mutant definitions, {len(invalid)} invalid anchors.")
+    for name, rel, number, count in invalid:
+        print(f"{name} {rel} anchor {number}: expected 1 occurrence, found {count}")
+    return not invalid
+
+
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")
+    if not check_anchors(src):
+        return 2
     control_ok, control_count, control_failing, control_tail = run_suite(src)
     if not control_ok:
         print("control run failed:", control_tail, control_failing)
@@ -1458,12 +1567,10 @@ def main(out: str) -> int:
             shutil.copytree(src, os.path.join(work, "src"), ignore=shutil.ignore_patterns("__pycache__"))
             path = os.path.join(work, "src", rel)
             text = open(path).read()
-            if any(text.count(a) != 1 for a, _ in edits):
-                rows.append((label, finding, rel, edit_digest, intended, [], "anchor not found once", "invalid"))
-                bad += 1
-                continue
             for a, b in edits:
-                text = text.replace(a, b)
+                if text.count(a) != 1:
+                    raise RuntimeError("mutant anchor changed since preflight")
+                text = text.replace(a, b, 1)
             open(path, "w").write(text)
             passed, _count, failing, tail = run_suite(os.path.join(work, "src"), modules)
             names = {f.split(" ")[0] for f in failing}
@@ -1499,4 +1606,6 @@ def main(out: str) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-anchors"]:
+        sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
     sys.exit(main(sys.argv[1]))

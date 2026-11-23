@@ -118,6 +118,11 @@ class IndexJobs:
 
     def render_input(self, conn, span):
         insertions = tuple(rendering.insertion_ranges(self.read_edits(conn, span)))
+        original = self.source_span(conn, span)
+        payload = self.read(conn, original)
+        return insertions, payload[original.start:original.end].decode(), original
+
+    def source_span(self, conn, span):
         row = conn.execute(
             "SELECT s.commit_position, e.payload_ref, s.byte_start, s.byte_end, s.language, s.script"
             " FROM canonical.span s JOIN canonical.event e USING (tenant_id, revision_id)"
@@ -125,9 +130,7 @@ class IndexJobs:
             (self.tenant, *span.citation)).fetchone()
         if row is None:
             raise UpmsError("payload_unavailable", reason="rendering_input")
-        original = lexical.Span(*span.citation, *row)
-        payload = self.read(conn, original)
-        return insertions, payload[original.start:original.end].decode(), original
+        return lexical.Span(*span.citation, *row)
 
     def evaluate(self, snapshot: index.Snapshot, plan: lexical.Plan | e2.ExactPlan
                  ) -> index.Execution | e2.ExactExecution:
@@ -141,7 +144,7 @@ class IndexJobs:
                                 (self.tenant,)).fetchone() is not None
         execution = snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
                                       prune=not stopped, render_input=self.render_input)
-        self._record_prune_conflict(execution, snapshot, execution.matches)
+        self._record_prune_conflict(execution, snapshot, execution.satisfied)
         return execution
 
     def verify_against_reference(self, snapshot, predicate, language, script=None) -> Verification:
@@ -157,10 +160,13 @@ class IndexJobs:
         def edits(span):
             return self.read_edits(snapshot.conn, span)
 
+        def source_of(span):
+            return self.source_span(snapshot.conn, span)
+
         if isinstance(execution, e2.ExactExecution):
             first_spans = {s.revision: s.number for s in reversed(snapshot.spans)}
             expected = index_reference.exact(
-                predicate, language, snapshot.spans, read, edits=edits, script=script,
+                predicate, language, snapshot.spans, read, edits=edits, script=script, source_of=source_of,
                 fields=lambda s: self._reference_fields(snapshot, s, s.number == first_spans[s.revision]),
             )
             actual = {}
@@ -172,10 +178,12 @@ class IndexJobs:
                     else:
                         actual[ref].update(("lexical", None, hit) for hit in fact["match_ranges"])
             return Verification("agreement" if actual == expected else "mismatch", execution, expected)
-        expected = index_reference.match(predicate, language, snapshot.spans, read, script=script, edits=edits)
+        expected = index_reference.match(predicate, language, snapshot.spans, read, script=script, edits=edits,
+                                         source_of=source_of)
         if execution.pruning_incident:
             return Verification("pruning_omission", execution, expected)
-        disagreed = {ref for ref, ranges in expected.items() if execution.matches.get(ref) != ranges}
+        raw_matches = index_reference.match(predicate, language, snapshot.spans, read, script=script, raw_truth=True)
+        disagreed = raw_matches.keys() - execution.satisfied
         if self._record_prune_conflict(execution, snapshot, disagreed):
             return Verification("pruning_omission", execution, expected)
         return Verification("agreement" if execution.matches == expected else "mismatch", execution, expected)
@@ -370,10 +378,22 @@ class IndexJobs:
                 tags, declarations = e2.fields(c, self.tenant, unit)
                 sealed = c.execute("SELECT sealed FROM canonical.rendering WHERE tenant_id = %s AND revision_id = %s",
                                    (self.tenant, unit)).fetchone()
+                lease = self.unit_key(c, unit)
+                try:
+                    values = [[no, *e2._declaration(self.tenant, unit, no, kind, ref, body, lease.use(self.clock))]
+                              for no, kind, ref, body in declarations if kind != "none"]
+                    insertions = []
+                    if sealed is not None:
+                        edit = rendering.open_field(lease.use(self.clock), self.tenant, unit, "rendering", sealed[0])
+                        insertions = [[a, b - a] for a, b in rendering.insertion_ranges(edit["edits"])]
+                        del edit
+                    lease.use(self.clock)
+                except (InvalidTag, ValueError, KeyError, TypeError):
+                    raise UpmsError("payload_unavailable", reason="extraction_input") from None
         encoded = canonical.dumps({
             "tags": tags,
-            "declarations": [[no, kind, ref, bytes(body).hex()] for no, kind, ref, body in declarations],
-            "rendering": bytes(sealed[0]).hex() if sealed is not None else None,
+            "declarations": values,
+            "insertions": insertions,
         })
         end = offset + FIELD_PAGE_BYTES
         if offset >= len(encoded):

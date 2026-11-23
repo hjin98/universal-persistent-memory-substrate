@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import unittest
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 import psycopg
 
 from upms import analyzer, cli, crypto, e2, eq, index, index_reference, lexical, mcp, reads, rendering
+from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD
@@ -18,9 +20,32 @@ from upms.lexical import And, Not, Or, Phrase, Structural, Term
 
 from .test_index import LocalIndexer, ServingCase
 from .test_skeleton import FakeClient, SessionCase
+from . import review_mutants
 
 
 class Offline(unittest.TestCase):
+    def test_mutant_preflight_lists_every_invalid_anchor(self):
+        definitions = [("missing", "-", "upms/eq.py", [("absent sentinel", "")], []),
+                       ("duplicate", "-", "upms/eq.py", [("import", "")], [])]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertFalse(review_mutants.check_anchors("src", definitions))
+        messages = out.getvalue().splitlines()
+        self.assertEqual(messages[0], "Anchor check: 2 mutant definitions, 2 invalid anchors.")
+        self.assertEqual(len(messages), 3)
+        self.assertTrue(messages[1].startswith("missing "))
+        self.assertTrue(messages[2].startswith("duplicate "))
+
+    def test_S1_status_cli_reads_readiness(self):
+        client = Mock()
+        client.call.return_value = {"e2": {"fixture": "published"}}
+        out = io.StringIO()
+        with patch.object(cli, "disable_dumps"), patch.object(cli.config, "load"), \
+                patch.object(cli, "_client", return_value=nullcontext(client)), redirect_stdout(out):
+            self.assertEqual(cli.main(["--config", "fixture", "status"]), 0)
+        client.call.assert_called_once_with("status")
+        self.assertEqual(json.loads(out.getvalue()), client.call.return_value)
+
     def test_S1_E2_rebuild_cli_preserves_tier_and_request_id(self):
         client = Mock()
         client.call.side_effect = [{"state": "pending"}, {"state": "published"}]
@@ -60,6 +85,29 @@ class Offline(unittest.TestCase):
             oracle = set(index_reference._identifiers(raw))
         self.assertEqual(oracle, {(h.kind, h.value, (h.byte_range[0] - 17, h.byte_range[1] - 17)) for h in hits})
 
+    def test_T142_version_one_recorded_spelling_limits(self):
+        cases = {
+            "PR#123": set(), "2026-11": set(), "100 km/h": {("path", "km/h")},
+            "5551234": {("date", "5551234")}, "km/h": {("path", "km/h")},
+            "and/or": {("path", "and/or")}, "TCP/IP": {("path", "TCP/IP")},
+            "1/2": {("path", "1/2")}, "2026-1123": {("date", "2026-1123")},
+        }
+        for spelling, expected in cases.items():
+            with self.subTest(spelling=spelling):
+                self.assertEqual({(h.kind, h.value) for h in eq.extract(spelling.encode(), ("r", 0))}, expected)
+                self.assertEqual({(kind, value) for kind, value, _ in index_reference._identifiers(spelling.encode())},
+                                 expected)
+
+    def test_T142_extractor_caps_candidates_and_finishes_punctuated_runs(self):
+        for body in (b"a." * 16384, b"a-" * 16384):
+            start = time.perf_counter()
+            self.assertEqual(eq.extract(body, ("r", 0)), ())
+            self.assertLess(time.perf_counter() - start, 2.0)
+        maximum = b"#" + b"1" * 4095
+        hit, = eq.extract(maximum, ("r", 0))
+        self.assertEqual(hit.byte_range, (0, 4096))
+        self.assertEqual(eq.extract(maximum + b"1", ("r", 0)), ())
+
     def test_T163_utf8_insertion_preserves_original_bytes(self):
         ref = new_id()
         original = "éclair ".encode()
@@ -74,9 +122,10 @@ class Offline(unittest.TestCase):
 
     def test_T142_offline_segment_and_reference_agree(self):
         tenant, scope, key = "tenant", "scope", b"K" * 32
-        edit = [{"insert_at": 2, "text": " [Bob Lee #777]", "link_ref": "original", "basis": "source"},
-                {"insert_at": 7, "text": " ", "link_ref": "original", "basis": "source"}]
-        raw = {"original": b"He did not merge PR #123."}
+        raw = {"original": b"He did not merge PR #123. fixed PR#456."}
+        edit = [{"insert_at": at, "text": text, "link_ref": "original", "basis": "source"} for at, text in (
+            (2, " [Bob Lee #777]"), (7, " "), (raw["original"].index(b"fixed") + 2, " "),
+            (raw["original"].index(b"#456"), " "))]
         raw["rendered"] = rendering.apply(raw["original"], edit)
         spans = (
             lexical.Span("original", 0, 1, "original:digest:run", 0, len(raw["original"]), "en", "Latn"),
@@ -88,10 +137,10 @@ class Offline(unittest.TestCase):
         first, second = index.Builder(segment), e2.Builder(structural_segment)
         for span in spans:
             first.add(span, lexical.analyze_span(span, raw[span.revision]), key)
-            for match in eq.extract(raw[span.revision], span.ref):
-                if span.original_revision is None or rendering.intersects(match.byte_range,
-                                                                            rendering.insertion_ranges(edit)):
-                    second.add(match.kind, match.value, span.ref, match.byte_range, key)
+            insertions = [[a, b - a] for a, b in rendering.insertion_ranges(edit)] if span.original_revision else []
+            for kind, value, ref, locator in e2.sources(
+                    [span], raw[span.revision], {"insertions": insertions, "declarations": [], "tags": []}):
+                second.add(kind, value, ref, locator, key)
             second.span_count += 1
         p1, d1, n1 = first.seal(tenant, key)
         p2, d2, n2 = second.seal(tenant, key)
@@ -146,12 +195,24 @@ class Offline(unittest.TestCase):
         snapshot.contained, snapshot.spans, snapshot.segments, snapshot.caller = False, spans, [segment], None
         snapshot.ready = (1, index.key_check(key, tenant, scope, 1))
         jobs = Jobs()
+        bob, lee, unknown = Term("Bob"), Term("Lee"), Term("unseen")
+        copied_issue, inserted_issue = Structural("issue", "#123"), Structural("issue", "#777")
         examples = (
-            (And((Phrase("not merge"), Structural("issue", "#123"))), {spans[0].ref}),
-            (Or((Phrase("Bob Lee"), Structural("issue", "#123"))), {s.ref for s in spans}),
+            (And((Phrase("not merge"), copied_issue)), {spans[0].ref}),
+            (Or((Phrase("Bob Lee"), copied_issue)), {s.ref for s in spans}),
             (And((Term("merge"), Structural("issue", "#777"))), {spans[1].ref}),
-            (Not(Structural("issue", "#123")), set()),
+            (And((bob, copied_issue)), {spans[1].ref}),
+            (And((bob, Not(copied_issue))), set()),
+            (Not(copied_issue), set()),
             (Structural("issue", "#unseen"), set()),
+            (Structural("issue", "#456"), {spans[1].ref}),
+            (inserted_issue, {spans[1].ref}),
+            (Not(Not(inserted_issue)), {spans[1].ref}),
+            (And((bob, inserted_issue)), {spans[1].ref}),
+            (Not(Or((Not(bob), Not(inserted_issue)))), {spans[1].ref}),
+            (Or((unknown, inserted_issue)), {spans[1].ref}),
+            (Not(And((Not(unknown), Not(inserted_issue)))), {spans[1].ref}),
+            (And((Not(Term("fixed")), copied_issue)), {spans[0].ref}),
         )
         with patch.object(lexical, "statement_deadline", return_value=nullcontext()), \
                 patch.object(e2, "_catalog", return_value=e2_catalog):
@@ -161,18 +222,39 @@ class Offline(unittest.TestCase):
                     oracle = index_reference.exact(predicate, "en", spans, lambda s: raw[s.revision],
                                                    edits=lambda s: edit)
                     self.assertEqual(set(outcome.matches), expected)
+                    self.assertEqual(outcome.absence, not expected)
                     self.assertEqual(set(outcome.matches), set(oracle))
                     for ref, facts in outcome.matches.items():
                         observed = set()
                         for fact in facts:
+                            self.assertEqual(fact["span"], spans[0].ref)
                             if "kind" in fact:
+                                self.assertEqual(fact["via"], "rendering_insertion" if ref == spans[1].ref
+                                                 else "extraction")
                                 observed.add((fact["kind"], fact["value"], fact["match_range"]))
                             else:
                                 observed.update(("lexical", None, bounds) for bounds in fact["match_ranges"])
                         self.assertEqual(observed, oracle[ref])
-            lexical_hit = jobs.evaluate(snapshot, snapshot.compile(Phrase("Bob Lee"), "en"))
-            self.assertEqual(set(lexical_hit.matches), {spans[1].ref})
-            self.assertEqual(lexical_hit.route_matches[spans[1].ref][0]["span"], spans[0].ref)
+            for plain, equivalent in (
+                    (bob, Not(Not(bob))),
+                    (Or((bob, unknown)), Not(And((Not(bob), Not(unknown))))),
+                    (And((bob, lee)), Not(Or((Not(bob), Not(lee)))))):
+                base = jobs.evaluate(snapshot, snapshot.compile(plain, "en"))
+                other = jobs.evaluate(snapshot, snapshot.compile(equivalent, "en"))
+                self.assertEqual(base.route_matches, other.route_matches)
+                self.assertEqual(set(other.matches), {spans[1].ref})
+                self.assertEqual(other.route_matches[spans[1].ref][0]["span"], spans[0].ref)
+                self.assertFalse(other.absence)
+                self.assertEqual(other.matches, index_reference.match(
+                    equivalent, "en", spans, lambda s: raw[s.revision], edits=lambda s: edit))
+            for query, expected in ((Term("fi"), spans[1].ref), (Not(Term("fixed")), spans[0].ref)):
+                out = jobs.evaluate(snapshot, snapshot.compile(query, "en"))
+                self.assertEqual(set(out.matches), {expected})
+                self.assertFalse(out.absence)
+                self.assertEqual(out.matches, index_reference.match(
+                    query, "en", spans, lambda s: raw[s.revision], edits=lambda s: edit))
+                if expected == spans[0].ref:
+                    self.assertEqual(out.route_matches[expected][0]["rendering_revision"], spans[1].revision)
             copied = jobs.evaluate(snapshot, snapshot.compile(Phrase("did not merge"), "en"))
             self.assertEqual(set(copied.matches), {spans[0].ref})
             self.assertEqual(copied.matches, index_reference.match(
@@ -271,6 +353,49 @@ class RenderingIndex(Integration):
         declared = self.structural(Structural("issue", "#654"), snap)
         self.assertEqual(declared.matches[rev, 0][0]["span"], (source, 0))
 
+class RenderingSourceClasses(Integration):
+    def test_T163_inherits_copied_R_without_prior_release(self):
+        source = self.direct("He fixed it yesterday.")
+        rendering_env = self.add_render(source)
+        self.assertEqual(rendering_env["result"]["source_classes"], ["M", "R"])
+        revision = rendering_env["result"]["revision_id"]
+        snap = self.snap()
+        span, = [s for s in snap.spans if s.revision == revision]
+        self.assertEqual(span.source_classes, ("M", "R"))
+        self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s",
+                                  (revision,)), [(["M", "R"],)])
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind <> 'size_only'"), [(0,)])
+
+class RenderingCoordinates(Integration):
+    def test_T163_nonzero_source_span_and_route_coordinates(self):
+        prefix, source_text = "Café. ", "He fixed PR #123."
+        source = self.put(prefix + source_text, tags=((prefix, "en", "Latn"), (source_text, "en", "Latn")))
+        edit = [{"insert_at": 2, "text": " [Bob Lee, #654]", "link_ref": source, "basis": "Author"},
+                {"insert_at": 16, "text": " [4 November]", "link_ref": source, "basis": "Calendar"}]
+        revision = self.add_render(source, of_span=1, edits=edit)["result"]["revision_id"]
+        self.build()
+        self.build(tier="E2")
+        snap = self.snap()
+        rendered = rendering.apply(source_text.encode(), edit)
+        bounds = (len(prefix.encode()), len((prefix + source_text).encode()))
+        bob = Term("Bob")
+        copied = Structural("issue", "#123")
+        inserted = Structural("issue", "#654")
+        for predicate in (And((bob, copied)), Not(Or((Not(bob), Not(copied)))), Not(Not(inserted))):
+            out = self.structural(predicate, snap)
+            self.assertFalse(out.absence)
+            route, = out.matches[revision, 0]
+            self.assertEqual(set(out.matches), {(revision, 0)})
+            self.assertEqual((route["span"], route["byte_range"], route["via"]),
+                             ((source, 1), bounds, "rendering_insertion"))
+            value = b"#654" if "match_range" in route else b"Bob"
+            ranges = [route["match_range"]] if "match_range" in route else route["match_ranges"]
+            self.assertTrue(all(rendered[a:b].lower() == value.lower() for a, b in ranges))
+            self.assertEqual(self.jobs.verify_against_reference(snap, predicate, "und").outcome, "agreement")
+        negative = self.structural(And((bob, Not(copied))), snap)
+        self.assertEqual(negative.matches, {})
+        self.assertTrue(negative.absence)
+
 class StructuralStorage(Integration):
     def test_T142_exact_E2_provenance_values_and_reference(self):
         source = self.put("Do not merge PR #123 until Sam approves.")
@@ -284,15 +409,17 @@ class StructuralStorage(Integration):
         snap = self.snap()
         outcomes = [
             (And((Structural("issue", "#123"), Phrase("do not merge"))), source, "extraction", "#123"),
-            (Structural("declared", "typed exact phrase"), note, "declaration", "typed exact phrase"),
-            (Structural("referent", source), note, "declaration", source),
-            (Structural("tag", "embargo"), source, "declaration", "embargo"),
+            (Structural("declared", "typed exact phrase"), note, "original", "typed exact phrase"),
+            (Structural("referent", source), note, "original", source),
+            (Structural("tag", "embargo"), source, "original", "embargo"),
         ]
         for predicate, revision, via, value in outcomes:
             with self.subTest(predicate=predicate):
                 result = self.structural(predicate, snap)
                 self.assertEqual(set(result.matches), {(revision, 0)})
-                route, = [fact for fact in result.matches[revision, 0] if fact["via"] == via]
+                route, = [fact for fact in result.matches[revision, 0] if fact["via"] == via and "kind" in fact]
+                self.assertEqual(route["representation"], "original")
+                self.assertEqual(route["kind"], "issue" if via == "extraction" else predicate.kind)
                 self.assertEqual((route["span"], route["value"], route["assessments"]), ((revision, 0), value, []))
                 self.assertEqual(result.answer_support, {"assessed": 0, "unassessed": 1})
                 self.assertEqual(self.jobs.verify_against_reference(snap, predicate, "und").outcome, "agreement")
@@ -415,24 +542,52 @@ class StructuralPublication(Integration):
         self.build(APPEND, tier="E2")
         self.assertEqual(set(self.structural(Structural("issue", "#903")).matches), {(third, 0)})
 
+class StructuralReadiness(Integration):
+    def test_S1_status_and_migration_withhold_legacy_rendering_extent(self):
+        source = self.direct("He fixed PR #123.")
+        revision = self.add_render(source)["result"]["revision_id"]
+        cli_conn = self.connection("cli")
+        self.assertEqual(self.ok(cli_conn, "status")["e2"], {self.scope: "unavailable"})
+        self.build()
+        self.build(tier="E2")
+        self.assertEqual(self.ok(cli_conn, "status")["e2"], {self.scope: "published"})
+        # Recreate the two old metadata conditions before applying the data-only migration again.
+        self.sql("UPDATE canonical.record SET source_classes = ARRAY['M'] WHERE revision_id = %s", (revision,))
+        self.sql("DELETE FROM upms_migration.record WHERE version = 10")
+        self.assertEqual(migrate.migrate(self.super_dsn).applied, [10])
+        state = self.ok(cli_conn, "status")
+        self.assertEqual((state["e1"], state["e2"]), ({self.scope: "published"}, {self.scope: "unavailable"}))
+        self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (revision,)),
+                         [(["M", "R"],)])
+        predicate = And((Term("Bob"), Structural("issue", "#123")))
+        old = self.structural(predicate)
+        self.assertEqual(old.matches, {})
+        self.assertFalse(old.absence)
+        self.build(tier="E2")
+        self.assertEqual(set(self.structural(predicate).matches), {(revision, 0)})
+
 class RenderingBarriers(Integration):
     def test_CH3_rendering_dependency_rejection_after_each_barrier(self):
         source = self.put("He fixed it yesterday.")
-        variants = [self.put("He fixed it yesterday.") for _ in range(3)]
+        variants = [self.put("He fixed it yesterday.") for _ in range(4)]
         sources = [source, *variants]
         renders = [self.add_render(src)["result"]["revision_id"] for src in sources]
+        replacement = self.put("Redacted source.")
         self.build()
         self.build(tier="E2")
         predicate = Or((Phrase("Bob Lee"), Structural("issue", "#654")))
         initial = self.snap()
         self.assertTrue({(r, 0) for r in renders} <= self.structural(predicate, initial).matches.keys())
-        for kind, target, result in zip(("correction", "delete", "redaction", "delete"),
-                                        (renders[0], renders[1], sources[2], sources[3]), renders, strict=True):
+        for kind, target, result in zip(("correction", "delete", "redaction", "delete", "redaction_of"),
+                                        (renders[0], renders[1], *sources[2:]), renders, strict=True):
             with self.subTest(kind=kind, rendering_target=target in renders):
                 def barrier(txn):
                     if kind == "delete":
                         txn.insert("tombstone", {"logical_or_revision_id": target, "unit_kind": "record",
                                                  "deleted_at": txn.committed_at, "request_id": new_id()})
+                    elif kind == "redaction_of":
+                        txn.insert("ancestry_edge", {"child_revision": replacement, "parent_ref": target,
+                                                     "edge_kind": kind})
                     else:
                         control = new_id()
                         txn.insert("record", {"revision_id": control, "logical_id": control, "kind": "control",
@@ -460,6 +615,12 @@ class RenderingBarriers(Integration):
 class WorkerBoundary(Integration):
     def test_S1_worker_fields_bound_to_E2_job_and_SQL_grants(self):
         rev = self.put("Review #987.")
+        context = self.put("Private context.")
+        authored = self.add_render(rev, context_drawn_on=[context], marks=[[3, 4, "X"]], declarations=[
+            {"kind": "index_term", "term": "findable", "mention": "private mention"},
+            {"kind": "referent", "referent_ref": rev, "mention": "another private mention"},
+        ])["result"]["revision_id"]
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (authored,))
         before = LocalIndexer(self)
         with self.assertRaises(UpmsError) as refused:
             before.call("index_fields", unit=rev)
@@ -469,11 +630,14 @@ class WorkerBoundary(Integration):
             field_bytes = bytearray()
             offset = 0
             while offset is not None:
-                page = before.call("index_fields", unit=rev, offset=offset)
+                page = before.call("index_fields", unit=authored, offset=offset)
                 self.assertLessEqual(len(page["chunk"]), 40)
                 field_bytes.extend(bytes.fromhex(page["chunk"]))
                 offset = page["next_offset"]
-        self.assertEqual(json.loads(field_bytes), {"tags": [], "declarations": [], "rendering": None})
+        self.assertEqual(json.loads(field_bytes), {
+            "tags": ["embargo"], "declarations": [[0, "declared", "findable"], [1, "referent", rev]],
+            "insertions": [[2, len(" [Bob Lee, #654]".encode())]],
+        })
         with self.assertRaises(UpmsError) as refused:
             before.call("index_fields", unit=new_id())
         self.assertEqual(refused.exception.code, "forbidden")

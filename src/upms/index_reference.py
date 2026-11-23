@@ -178,21 +178,28 @@ def _predicate(tree, language, script, complemented=False, *, strict=False):
     return atom
 
 
-def match(predicate, language, spans, read, *, script=None, edits=lambda span: ()):
+def match(predicate, language, spans, read, *, script=None, edits=lambda span: (),
+          source_of=lambda span: None, raw_truth=False):
     """Compile the raw predicate independently and scan the pinned canonical population."""
     query = _predicate(predicate, language, script)
     by_ref = {s.ref: s for s in spans}
     matches = {}
+    copies = {}
     for span in spans:
         tokens = tuple(_canonical_tokens(span, read(span)))
         answer = query(_mode(span.language, span.script), tokens)
         if answer is not None and answer[0]:
             ranges = tuple(sorted((a + span.start, b + span.start) for a, b in answer[1]))
-            if span.original_revision is not None:
-                ranges = _added_hits(ranges, _insertion_mask(edits(span)), query, by_ref.get(span.citation), read)
+            if span.original_revision is not None and not raw_truth:
+                original = by_ref.get(span.citation) or source_of(span)
+                ranges = _added_hits(ranges, _insertion_mask(edits(span)), query, original, read)
                 if not ranges:
+                    if original is not None:
+                        copies[original.ref] = ((original.start, original.end),)
                     continue
             matches[span.ref] = ranges or ((span.start, span.end),)
+    for ref, ranges in copies.items():
+        matches.setdefault(ref, ranges)
     return matches
 
 
@@ -215,7 +222,7 @@ def _added_hits(ranges, mask, query, original, read):
         if result is not None and result[0]:
             copied = result[1]
     return tuple((a, b) for a, b in ranges
-                 if any(mask[a:b]) and (a - sum(mask[:a]), b - sum(mask[:b])) not in copied)
+                 if (a - sum(mask[:a]), b - sum(mask[:b])) not in copied)
 
 
 def _dates(value):
@@ -239,17 +246,29 @@ def _identifiers(raw):
     """Scan canonical input with independent recognition and byte accounting."""
     text = raw.decode()
     occupied = []
-
-    def position(start, value):
-        return len(text[:start].encode()), len(text[:start].encode()) + len(value.encode())
-
-    for candidate in regex.finditer(r"""(?i)(?<!\w)[a-z][a-z\d+.-]*://[^\s<>"`]+""", text):
-        value = candidate[0].rstrip(".,;:!?'\"")
+    byte_at = [0]
+    for c in text:
+        byte_at.append(byte_at[-1] + len(c.encode()))
+    url_body = regex.compile(r"""[^\s<>"`]+""")
+    initial = regex.compile(r"(?i)\b[a-z]")
+    consumed = 0
+    for scheme in regex.finditer(r"(?i)[a-z0-9+.-]+", text):
+        colon = scheme.end()
+        if scheme.start() < consumed or not text.startswith("://", colon):
+            continue
+        start = initial.search(text, scheme.start(), colon)
+        body = url_body.match(text, colon + 3)
+        if start is None or body is None:
+            continue
+        lo, consumed = start.start(), body.end()
+        if byte_at[consumed] - byte_at[lo] > 4096:
+            continue
+        value = text[lo:consumed].rstrip(".,;:!?'\"")
         while value and value[-1] in ")]}" and value.count(value[-1]) > value.count(dict(zip(")]}", "([{"))[value[-1]]):
             value = value[:-1].rstrip(".,;:!?'\"")
         if value.partition("://")[2].strip("/"):
-            occupied.append((candidate.start(), candidate.start() + len(value)))
-            yield "url", value, position(candidate.start(), value)
+            occupied.append((lo, lo + len(value)))
+            yield "url", value, (byte_at[lo], byte_at[lo + len(value)])
 
     factors = []
     for unit in ("m s g A K mol cd rad sr Hz N Pa J W C V F Ω S Wb T H °C lm lx Bq Gy Sv kat L l".split()):
@@ -263,22 +282,29 @@ def _identifiers(raw):
         "date": r"(?<![\w-])\d{4}(?:-?W\d\d(?:-?[1-7])?|-?\d{3}|-?\d\d-?\d\d)(?![\d-])",
         "quantity": (r"(?<![\w.])[-+−]?(?:[0-9]*\.[0-9]+|[0-9]+)(?:[eE][-+]?[0-9]+)?"
                      r"[ \t\N{NO-BREAK SPACE}]*" + factor + r"(?:[·*/]" + factor + r")*(?![\w·*/^])"),
-        "path": r"(?<![\w/\\])(?:[a-zA-Z]:[\\/]|\\\\|~?/|[\w.%~@+-]+[\\/])"
-                r"[\w.%~@+-]+(?:[\\/][\w.%~@+-]+)*(?:[\\/](?!\w))?",
+        "path": r"(?<![\w.%~@+/\\-])(?:[a-zA-Z]:[\\/]|\\\\|~?/|[\w.%~@+-]++[\\/])"
+                r"[\w.%~@+-]++(?:[\\/][\w.%~@+-]++)*+(?:[\\/](?!\w))?",
     }
     for kind, pattern in patterns.items():
+        urls = iter(occupied)
+        url = next(urls, None)
         for hit in regex.finditer(pattern, text):
             group = 1 if kind == "code" else 0
             start, end = hit.span(group)
+            if byte_at[end] - byte_at[start] > 4096:
+                continue
             value = hit[group].rstrip(".") if kind == "path" else hit[group]
-            if any(start < hi and lo < end for lo, hi in occupied) or not value:
+            end = start + len(value)
+            while url is not None and url[1] <= start:
+                url = next(urls, None)
+            if (url is not None and url[0] < end) or not value:
                 continue
             if kind != "date" or (value.isascii() and _dates(value)):
-                yield kind, value, position(start, value)
+                yield kind, value, (byte_at[start], byte_at[end])
 
 
 def exact(predicate, language, spans, read, *, edits=lambda span: (), fields=lambda span: (),
-          recorded=None, script=None):
+          recorded=None, script=None, source_of=lambda span: None):
     """Canonical exact-route oracle with independent lexical and structural matching.
 
     `fields` yields (kind, value) for the authorized declarations and tags of this
@@ -294,25 +320,33 @@ def exact(predicate, language, spans, read, *, edits=lambda span: (), fields=lam
                 return None, set()
             facts = {(kind, value, None) for kind, value in fields(span)
                      if (kind, value) == (tree.kind, tree.value)}
+            truth = bool(facts)
+            copied = set()
+            original = original_of(span) if mask is not None else None
+            if original is not None:
+                copied = set(_identifiers(read(original)[original.start:original.end]))
             for kind, value, (a, b) in _identifiers(raw[span.start:span.end]):
                 a, b = a + span.start, b + span.start
-                if (kind, value) == (tree.kind, tree.value) and (mask is None or any(mask[a:b])):
+                if (kind, value) != (tree.kind, tree.value):
+                    continue
+                truth = True
+                if mask is None or any(mask[a:b]) or (
+                        kind, value, (a - sum(mask[:a]), b - sum(mask[:b]))) not in copied:
                     facts.add((kind, value, (a, b)))
-            return bool(facts), facts
-        if isinstance(tree, lexical.Not) and has_structure(tree):
-            value, _ = evaluate(tree.operand, span, raw, mask)
-            return (None if value is None else not value), set()
-        if isinstance(tree, (lexical.And, lexical.Or)) and has_structure(tree):
+            return truth, facts
+        if isinstance(tree, lexical.Not):
+            value, witnesses = evaluate(tree.operand, span, raw, mask)
+            return (None if value is None else not value), witnesses
+        if isinstance(tree, (lexical.And, lexical.Or)):
             children = [evaluate(child, span, raw, mask) for child in tree.operands]
-            if isinstance(tree, lexical.And):
-                if any(value is False for value, _ in children):
-                    return False, set()
-                known = all(value is True for value, _ in children)
+            decisive = isinstance(tree, lexical.Or)
+            if any(value is decisive for value, _ in children):
+                truth = decisive
+            elif any(value is None for value, _ in children):
+                return None, set()
             else:
-                known = any(value is True for value, _ in children)
-                if not known and all(value is False for value, _ in children):
-                    return False, set()
-            return (True, set().union(*(f for yes, f in children if yes))) if known else (None, set())
+                truth = not decisive
+            return truth, set().union(*(facts for value, facts in children if value is truth))
         query = _predicate(tree, language, script)
         answer = query(_mode(span.language, span.script), tuple(_canonical_tokens(span, raw)))
         if answer is None:
@@ -320,24 +354,26 @@ def exact(predicate, language, spans, read, *, edits=lambda span: (), fields=lam
         truth, ranges = answer
         offsets = tuple((a + span.start, b + span.start) for a, b in ranges)
         if mask is not None:
-            offsets = _added_hits(offsets, mask, query, by_ref.get(span.citation), read)
+            offsets = _added_hits(offsets, mask, query, original_of(span), read)
         facts = {("lexical", None, bounds) for bounds in offsets}
         if truth and not ranges and mask is None:
             facts.add(("lexical", None, (span.start, span.end)))
         return truth, facts
 
-    def has_structure(tree):
-        if isinstance(tree, lexical.Structural):
-            return True
-        if isinstance(tree, lexical.Not):
-            return has_structure(tree.operand)
-        return isinstance(tree, (lexical.And, lexical.Or)) and any(map(has_structure, tree.operands))
-
     matches = {}
+    copies = {}
     by_ref = {s.ref: s for s in spans}
+
+    def original_of(span):
+        return by_ref.get(span.citation) or source_of(span)
+
     for span in spans:
         mask = _insertion_mask(edits(span)) if span.original_revision is not None else None
         value, facts = evaluate(predicate, span, read(span), mask)
         if value and (facts or mask is None):
             matches[span.ref] = facts
+        elif value and (original := original_of(span)) is not None:
+            copies[original.ref] = {("lexical", None, (original.start, original.end))}
+    for ref, facts in copies.items():
+        matches.setdefault(ref, facts)
     return matches

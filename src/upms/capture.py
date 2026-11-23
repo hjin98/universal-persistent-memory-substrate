@@ -347,6 +347,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             return {"revision_id": prior[0], "existing": True}
         raise UpmsError("capture_rejected", reason="ingestion_identity_conflict")
 
+    copied_classes = set()
     try:
         if source.declarations_required:
             _declarations_given(declarations)            # §8.4, before anything is stored
@@ -358,8 +359,9 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                 _authorize(c, caller, scope, committer.tenant_id)
                 _session_is_callers(c, caller, committer.tenant_id)
                 a, b = edit.authorize(c, committer.tenant_id, caller)
-                original = reads._text(committer, store, reads.target(c, caller, committer.tenant_id,
-                                                                    edit.revision))
+                target = reads.target(c, caller, committer.tenant_id, edit.revision)
+                copied_classes.update(target.record_classes)
+                original = reads._text(committer, store, target)
                 text = rendering.apply(original[a:b], edit.edits)
             input_modes = _note_runs(text, input_modes or [])
             for insertion in edit.edits:
@@ -388,7 +390,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         return finish(commit(refuse))           # a replay of an earlier success is still published
 
     rev, run_id, key_id = new_id(), new_id(), new_id()
-    classes = sorted({r.source_class for r in runs})
+    classes = sorted({r.source_class for r in runs} | copied_classes)
     if source.session_id is not None:
         classes = sorted(set(classes) | {"M"})           # model-derived (§8.1); the release union
                                                          # is added in the commit, below

@@ -34,25 +34,21 @@ def fields(conn, tenant, revision):
     return tags, declarations
 
 
-def sources(tenant, spans, raw, key, metadata):
+def sources(spans, raw, metadata):
     """Yield a value and its typed canonical locator. Called under the job's leases."""
     first = spans[0]
-    revision = first.revision
-    tags, declarations = metadata["tags"], metadata["declarations"]
-    inserted = None
-    if first.original_revision is not None:
-        sealed = bytes.fromhex(metadata["rendering"])
-        edit = rendering.open_field(key, tenant, revision, "rendering", sealed)
-        inserted = tuple(rendering.insertion_ranges(edit["edits"]))
+    end = 0
+    for start, length in metadata["insertions"]:
+        if start < end or length <= 0 or start + length > len(raw):
+            raise ValueError("rendering locator")
+        end = start + length
     for span in spans:
-        for tag in tags:
+        for tag in metadata["tags"]:
             yield "tag", tag, span.ref, ()
         for hit in eq.extract(raw[span.start:span.end], span.ref, span.start):
-            if inserted is None or rendering.intersects(hit.byte_range, inserted):
-                yield hit.kind, hit.value, hit.span, hit.byte_range
+            yield hit.kind, hit.value, hit.span, hit.byte_range
     # Declarations are revision fields with no byte offsets. Cite the first span.
-    for no, kind, referent, sealed in declarations:
-        domain, value = _declaration(tenant, revision, no, kind, referent, bytes.fromhex(sealed), key)
+    for no, domain, value in metadata["declarations"]:
         if isinstance(value, str) and value:
             yield domain, value, first.ref, (no,)
 
@@ -78,6 +74,7 @@ class Builder:
 class Lookup:
     routes: dict[tuple[str, int], list[dict]] = field(default_factory=dict)
     evaluated: set[tuple[str, int]] = field(default_factory=set)
+    satisfied: set[tuple[str, int]] = field(default_factory=set)
     parts: dict[str, index.Part] = field(default_factory=dict)
     unavailable: str | None = None
 
@@ -114,16 +111,25 @@ def _canonical_match(snapshot, span, atom, locator, jobs):
             matched = tuple(locator)
             value = payload[matched[0]:matched[1]].decode()
         if value != atom.value:
-            return None
+            return False, None
         text = payload[lo:hi].decode()
         lease.use(jobs.clock)
     extra = {}
+    via = "original" if matched is None else "extraction"
     if span.original_revision is not None:
         inserted, original, source = jobs.render_input(conn, span)
+        if matched is not None:
+            projected = rendering.project(matched, inserted, source.start)
+            if not rendering.intersects(matched, inserted) and any(
+                    (hit.kind, hit.value, hit.byte_range) == (atom.kind, value, projected)
+                    for hit in eq.extract(original.encode(), source.ref, source.start)):
+                return True, None
+            via = "rendering_insertion"
         extra = {"rendered_text": text, "insertion_ranges": inserted,
-                 "modality": "interpretation", "act_state": "unconfirmed"}
+                 "modality": "interpretation", "act_state": "unconfirmed",
+                 "span_classes": span.source_classes}
         text, lo, hi = original, source.start, source.end
-    return {"via": "declaration" if atom.kind in ("declared", "referent", "tag") else "extraction",
+    return True, {"via": via,
             "representation": span.representation, "revision": span.revision, "span": span.citation,
             "byte_range": (lo, hi), "match_range": matched, "text": text, "value": value,
             "kind": atom.kind, "extractor_version": eq.VERSION, "assessments": [], **extra}
@@ -176,22 +182,27 @@ def lookup(snapshot, atom, jobs, *, catalog=None):
             lease.use(jobs.clock)
             eligible = set(spans)
             pending = {}
+            matched = set()
             for revision, number, *locator in selected:
                 ref = (revision, number)
                 if ref not in eligible:
                     continue
                 try:
-                    hit = _canonical_match(snapshot, spans[ref], atom, locator, jobs)
+                    confirmed, hit = _canonical_match(snapshot, spans[ref], atom, locator, jobs)
                 except (UpmsError, ValueError, InvalidTag, KeyError, TypeError):
                     eligible.discard(ref)
                     pending.pop(ref, None)
+                    matched.discard(ref)
                     status, reason = "unevaluated", "canonical_or_key_unavailable"
                 else:
+                    if confirmed:
+                        matched.add(ref)
                     if hit:
                         pending.setdefault(ref, []).append(hit)
             lease.use(jobs.clock)
             current.use(jobs.clock)
             result.evaluated.update(eligible)
+            result.satisfied.update(matched)
             result.routes.update(pending)
         except UpmsError as exc:
             status, reason = "unevaluated", exc.fields.get("reason", "index_key")
@@ -223,13 +234,19 @@ def _catalog(snapshot):
 
 @dataclass(frozen=True)
 class Formula:
-    op: str
+    conjunction: bool
     children: tuple
 
 
 @dataclass(frozen=True)
+class Literal:
+    atom: eq.Structural | lexical.Plan
+    negated: bool = False
+
+
+@dataclass(frozen=True)
 class ExactPlan:
-    root: Formula | eq.Structural | lexical.Plan
+    root: Formula | Literal
 
 
 @dataclass
@@ -266,18 +283,20 @@ def contains_structural(node):
 
 
 def compile_plan(predicate, language, script):
-    def compile_(node):
-        if not contains_structural(node):
-            return lexical.compile_plan(node, language, script)
+    def compile_(node, negated=False):
         if isinstance(node, eq.Structural):
             if not isinstance(node.kind, str) or node.kind not in eq.KINDS or not isinstance(node.value, str) \
                     or not node.value or len(node.value) > (1 << 20):
                 raise UpmsError("plan_invalid", reason="structural_atom")
-            return node
+            return Literal(node, negated)
         if isinstance(node, lexical.Not):
-            return Formula("not", (compile_(node.operand),))
-        return Formula("and" if isinstance(node, lexical.And) else "or",
-                       tuple(compile_(child) for child in node.operands))
+            return compile_(node.operand, not negated)
+        if isinstance(node, (lexical.And, lexical.Or)):
+            if not node.operands:
+                raise UpmsError("plan_invalid", reason="empty_boolean")
+            return Formula(isinstance(node, lexical.And) != negated,
+                           tuple(compile_(child, negated) for child in node.operands))
+        return Literal(lexical.compile_plan(node, language, script), negated)
     return ExactPlan(compile_(predicate))
 
 
@@ -289,24 +308,23 @@ def evaluate(snapshot, plan, jobs):
     population = {span.ref: span for span in snapshot.spans}
 
     def collect(node):
-        if isinstance(node, eq.Structural):
-            if node not in queries:
-                queries[node] = lookup(snapshot, node, jobs, catalog=catalog)
-            route = queries[node]
-            return ({ref: route.routes.get(ref) for ref in route.evaluated}, route.routes)
-        if isinstance(node, lexical.Plan):
-            route = jobs.evaluate(snapshot, node)
-            lexicals.append(route)
-            return ({ref: ref in route.satisfied for ref in route.evaluated}, route.route_matches)
+        if isinstance(node, Literal):
+            if isinstance(node.atom, eq.Structural):
+                if node.atom not in queries:
+                    queries[node.atom] = lookup(snapshot, node.atom, jobs, catalog=catalog)
+                route = queries[node.atom]
+                facts = route.routes
+            else:
+                route = jobs.evaluate(snapshot, node.atom)
+                lexicals.append(route)
+                facts = route.route_matches
+            return ({ref: (ref in route.satisfied) != node.negated for ref in route.evaluated},
+                    {} if node.negated else facts)
         children = [collect(child) for child in node.children]
         values, facts = {}, {}
         for ref in population:
-            states = [bool(v[ref]) if ref in v else None for v, _ in children]
-            if node.op == "not":
-                if states[0] is not None:
-                    values[ref] = not states[0]
-                continue
-            if node.op == "and":
+            states = [values.get(ref) for values, _ in children]
+            if node.conjunction:
                 state = False if False in states else None if None in states else True
             else:
                 state = True if True in states else None if None in states else False
@@ -320,6 +338,19 @@ def evaluate(snapshot, plan, jobs):
         return values, facts
 
     states, facts = collect(plan.root)
-    return ExactExecution(snapshot.position, {ref: facts.get(ref, []) for ref, yes in states.items()
-                          if yes and (ref in facts or population[ref].original_revision is None)},
-                          set(population) - states.keys(), lexicals, queries)
+    matches = {ref: facts.get(ref, []) for ref, yes in states.items()
+               if yes and (ref in facts or population[ref].original_revision is None)}
+    unknown = set(population) - states.keys()
+    for ref, yes in states.items():
+        span = population[ref]
+        if yes and ref not in matches and span.citation not in matches:
+            source = population.get(span.citation)
+            if source is None:
+                try:
+                    _, _, source = jobs.render_input(snapshot.conn, span)
+                except UpmsError:
+                    unknown.add(ref)
+                    continue
+            bounds = (source.start, source.end)
+            matches[span.citation] = [index.original_fact(source, (bounds,), rendering_revision=span.revision)]
+    return ExactExecution(snapshot.position, matches, unknown, lexicals, queries)

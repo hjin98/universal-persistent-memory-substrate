@@ -37,6 +37,7 @@ bootstrap mode, the core process (§3.1, §3.2; F-I8A-03).
 from __future__ import annotations
 
 import argparse
+import json
 import getpass
 import os
 import subprocess
@@ -152,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("config")
     p.add_argument("action", choices=["apply"])
     sub.add_parser("ping")
+    sub.add_parser("status")
     p = sub.add_parser("rebuild")
     p.add_argument("--tier", choices=["E1", "E2"], required=True)
     a = ap.parse_args(argv)
@@ -170,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
         with _client(cfg) as cl:
             if a.cmd == "ping":
                 print(cl.call("ping"))
+            elif a.cmd == "status":
+                print(json.dumps(cl.call("status"), sort_keys=True))
             elif a.cmd == "config":
                 r = cl.call("config_apply", request_id=new_id(), digest=cfg.digest)
                 if r["outcome"] != "committed" or "error" in r["result"]:

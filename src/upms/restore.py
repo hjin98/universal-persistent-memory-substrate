@@ -976,13 +976,14 @@ def review_items(conn, scope_id: str) -> dict:
 def status(conn, tenant_id: str, ops: LoggedOperations | None = None) -> dict:
     """The restore part of ``upms status`` (§14.4 steps 2, 4 and 5; §14.6)."""
     out: dict = {"serving_plane": "not_built"}
-    out["e1"] = {scope: "unavailable" if ready is None else "published"
-                 for scope, ready in conn.execute(
-                     "SELECT s.scope_id, r.key_version FROM canonical.scope s"
-                     " LEFT JOIN serving.e1_ready r USING (tenant_id, scope_id)"
-                     " WHERE s.tenant_id = %s", (tenant_id,))}
-    if "published" in out["e1"].values():
-        out["serving_plane"] = "partial"
+    for tier in ("e1", "e2"):
+        out[tier] = {scope: "unavailable" if ready is None else "published"
+                     for scope, ready in conn.execute(
+                         f"SELECT s.scope_id, r.key_version FROM canonical.scope s"
+                         f" LEFT JOIN serving.{tier}_ready r USING (tenant_id, scope_id)"
+                         " WHERE s.tenant_id = %s", (tenant_id,))}
+        if "published" in out[tier].values():
+            out["serving_plane"] = "partial"
     st = conn.execute("SELECT restore_id, state, unproven_interval FROM upms_meta.restore_state"
                       " WHERE tenant_id = %s ORDER BY started_at DESC LIMIT 1", (tenant_id,)).fetchone()
     if st is not None and st[1] == "closed_unproven":

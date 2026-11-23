@@ -188,7 +188,7 @@ class Worker:
                 encoded.extend(bytes.fromhex(page["chunk"]))
                 offset = page["next_offset"]
             fields = json.loads(encoded)
-            for kind, value, ref, locator in e2.sources(self.tenant, spans, text, unit_lease.use(self.clock), fields):
+            for kind, value, ref, locator in e2.sources(spans, text, fields):
                 builder.add(kind, value, ref, locator, index_lease.use(self.clock))
             builder.span_count += len(spans)
             unit_lease.use(self.clock)

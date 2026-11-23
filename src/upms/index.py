@@ -147,10 +147,11 @@ class Execution:
     rendering: Execution | None = None
     evaluated: set[tuple[str, int]] = field(default_factory=set)
     satisfied: set[tuple[str, int]] = field(default_factory=set)
+    source_spans: dict[tuple[str, int], lexical.Span] = field(default_factory=dict)
 
     @property
     def absence(self) -> bool:
-        return (not self.matches and self.unavailable is None and not self.pruning_disabled
+        return (not self.matches and not self.satisfied and self.unavailable is None and not self.pruning_disabled
                 and not self.unevaluated_spans and self.delta.status == "evaluated"
                 and self.gaps is None and all(p.status in ("evaluated", "pruned") for p in self.segments.values())
                 and (self.rendering is None or self.rendering.absence))
@@ -253,6 +254,14 @@ def pruned_matches(segments, spans, matches) -> bool:
     return any(segment.first <= position <= segment.last for segment in segments for position in positions)
 
 
+def original_fact(span, ranges, *, rendering_revision=None):
+    fact = {"via": "original", "representation": analyzer.ORIGINAL, "revision": span.revision,
+            "span": span.ref, "match_ranges": ranges, "assessments": []}
+    if rendering_revision is not None:
+        fact["rendering_revision"] = rendering_revision
+    return fact
+
+
 class Snapshot:
     """One repeatable-read transaction fixes canonical spans, E1 descriptors and bodies.
 
@@ -313,7 +322,9 @@ class Snapshot:
         original = tuple(s for s in self.spans if s.representation == analyzer.ORIGINAL)
         rendered = tuple(s for s in self.spans if s.representation == analyzer.RENDERING)
         if plan.representation == analyzer.RENDERING:
-            return self._evaluate(plan, rendered, **options)
+            out = self._evaluate(plan, rendered, **options)
+            self._present_sources(out, out)
+            return out
         out = self._evaluate(plan, original, **options)
         if rendered:
             route = self._evaluate(replace(plan, representation=analyzer.RENDERING), rendered, **options)
@@ -322,7 +333,16 @@ class Snapshot:
             out.route_matches.update(route.route_matches)
             out.evaluated.update(route.evaluated)
             out.satisfied.update(route.satisfied)
+            self._present_sources(out, route)
         return out
+
+    @staticmethod
+    def _present_sources(out, rendered):
+        for ref, source in rendered.source_spans.items():
+            if ref in rendered.satisfied and ref not in rendered.matches and source.ref not in out.matches:
+                bounds = ((source.start, source.end),)
+                out.matches[source.ref] = bounds
+                out.route_matches[source.ref] = [original_fact(source, bounds, rendering_revision=ref[0])]
 
     def _evaluate(self, plan, spans, *, index_key, read, clock, prune, now, render_input):
         out = Execution(self.position, pruning_disabled=not prune)
@@ -382,18 +402,17 @@ class Snapshot:
                                      rule)
                 satisfied = answer is not None
                 route_match = None
-                if answer and span.representation == analyzer.RENDERING:
+                if satisfied and span.representation == analyzer.RENDERING:
                     if render_input is None:
                         raise UpmsError("payload_unavailable", reason="rendering_input")
                     with lexical.statement_deadline(self.conn, lease.deadline, clock):
                         insertions, original, source = render_input(self.conn, span)
-                    touched = [hit for hit in answer if rendering.intersects(hit, insertions)]
-                    if touched:
+                    if answer:
                         # An inserted space or punctuation can leave the canonical phrase match intact.
                         tokens = analyzer.analyze(original, source.language, source.script)
                         source_rule = analyzer.rule(source.language, source.script)
                         copied = _span_exact(plan.root, _canonical_entries(tokens, source.start), source_rule) or ()
-                        answer = tuple(hit for hit in touched if rendering.project(hit, insertions, source.start)
+                        answer = tuple(hit for hit in answer if rendering.project(hit, insertions, source.start)
                                        not in copied) or None
                     else:
                         answer = None
@@ -404,12 +423,14 @@ class Snapshot:
                             "text": original, "rendered_text": payload[span.start:span.end].decode(),
                             "insertion_ranges": insertions, "match_ranges": answer,
                             "modality": "interpretation", "act_state": "unconfirmed", "assessments": [],
+                            "span_classes": span.source_classes,
                         }
-                elif answer == () and span.representation == analyzer.RENDERING:
-                    answer = None
                 lease.use(clock)
                 if satisfied:
                     out.satisfied.add(span.ref)
+                    out.unevaluated_spans.pop(span.ref, None)
+                    if span.representation == analyzer.RENDERING:
+                        out.source_spans[span.ref] = source
                 if satisfied or span.ref not in out.unevaluated_spans:
                     out.evaluated.add(span.ref)
                 if route_match is not None:
@@ -420,10 +441,7 @@ class Snapshot:
                 out.unevaluated_spans.pop(span.ref, None)
                 out.matches[span.ref] = hit or ((span.start, span.end),)
                 if span.representation == analyzer.ORIGINAL:
-                    out.route_matches[span.ref] = [{
-                        "via": "original", "representation": analyzer.ORIGINAL, "revision": span.revision,
-                        "span": span.ref, "match_ranges": out.matches[span.ref], "assessments": [],
-                    }]
+                    out.route_matches[span.ref] = [original_fact(span, out.matches[span.ref])]
                 if span.language.lower() != plan.language.lower():
                     out.cross_language.add(span.ref)
 
@@ -479,7 +497,7 @@ class Snapshot:
                 return Part("unevaluated", len(rows), "index_key")
             if not _possible(keyed, lambda paths: any(
                     all(options & dictionary for options in path.positions) for path in paths)):
-                if pruned_matches((segment,), rows, out.matches):
+                if pruned_matches((segment,), rows, out.satisfied):
                     out.pruning_incident = out.pruning_disabled = True
                     prune = False
                     return rows, "false_negative_prune"

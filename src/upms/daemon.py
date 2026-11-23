@@ -68,7 +68,7 @@ from .index_jobs import AGE_TRIGGER, MODES, SPAN_TRIGGER, VERSIONS, IndexJobs, J
 from .objectstore import ObjectStore
 from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, request_id, write_frame
-from .restore import LOG_KEY_SECRET
+from .restore import LOG_KEY_SECRET, status as restore_status
 
 TRANSMITTERS = ("cli", "mcp")
 MAX_TEXT_FIELD = 256          # integration names, builds, session keys
@@ -265,6 +265,13 @@ class Connection:
     # -------------------------------------------------- operations
     def op_ping(self, args: dict) -> dict:
         return {"configured": self.daemon.configured()}
+
+    def op_status(self, args: dict) -> dict:
+        if args:
+            raise UpmsError("plan_invalid", reason="argument")
+        inst = self.daemon.instance
+        with reads.read_snapshot(inst.core_conninfo) as conn:
+            return restore_status(conn, inst.committer.tenant_id)
 
     def op_session_open(self, args: dict) -> dict:
         if self.session_id is not None:
@@ -592,6 +599,7 @@ def _commit_result(r: CommitResult) -> dict:
 
 
 OPERATIONS = {
+    "status": (("cli",), Connection.op_status),
     "ping": (TRANSMITTERS, Connection.op_ping),
     "index_schedule": (("indexer",), Connection.op_index_schedule),
     "index_begin": (("indexer",), Connection.op_index_begin),

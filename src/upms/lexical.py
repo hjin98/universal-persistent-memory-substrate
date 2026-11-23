@@ -134,6 +134,7 @@ class Span:
     committed_at: datetime | None = None
     original_revision: str | None = None
     original_span: int | None = None
+    source_classes: tuple[str, ...] | None = None
 
     @property
     def ref(self) -> tuple[str, int]:
@@ -172,9 +173,13 @@ def spans(conn, tenant: str, scope: str, first: int, last: int, *, confidence=Fa
     else:
         fields += ", NULL, NULL"
     fields += ", ren.of_revision, ren.of_span"
-    return [Span(*row) for row in conn.execute(
+    if confidence:
+        # An author rendering has one span whose classes are the record's union.
+        fields += ", CASE WHEN ren.revision_id IS NULL THEN ARRAY[s.source_class] ELSE r.source_classes END"
+    rows = conn.execute(
         "SELECT " + fields + SURVIVING + " ORDER BY s.commit_position, s.revision_id, s.span_no",
-        (tenant, scope, first, last))]
+        (tenant, scope, first, last))
+    return [Span(*row[:-1], tuple(row[-1])) if confidence else Span(*row) for row in rows]
 
 
 @dataclass(frozen=True, repr=False)
