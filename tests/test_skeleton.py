@@ -248,6 +248,9 @@ class Expand(SessionCase):
         self.assertEqual(cov["impact_pending"], {"status": "not_evaluated"})
         self.assertEqual(result["budget"]["requested_tokens"]["value"], 20000)
         self.assertEqual(result["budget"]["selected_tokens"]["value"], SIZER.count(out["content"]))
+        self.assertEqual(result["budget"]["tokenizer"], SIZER.identity)
+        for count in ("requested_tokens", "selected_tokens"):
+            self.assertEqual(result["budget"][count]["unit"], SIZER.identity)
         self.assertEqual(result["budget"]["omissions"], [])
         for p in cov["processing"]["by_version"]:
             self.assertEqual(set(p), {"kind", "version", "outcome"})
@@ -549,7 +552,7 @@ MEMORY_RESULT_TOP = ["query_id", "intent", "effective_scope", "time_constraints"
                      "lineage_exclusions_applied", "release_record_ref", "items", "coverage",
                      "authorized_conflict_or_pending_correction_refs", "budget", "continuation_token",
                      "plan_ref", "consequence_class", "groups"]
-BUDGET_FIELDS = ["requested_tokens", "selected_tokens", "omissions"]
+BUDGET_FIELDS = ["requested_tokens", "selected_tokens", "tokenizer", "omissions"]
 ITEM_FIELDS = ["revision_ref", "selected_span", "source_refs", "judgment_refs", "statement_refs", "flag_refs",
                "source_classes", "attribution", "modality", "act_state", "conditions", "synthesis",
                "standing_ref", "applicable_objection_refs", "review_obligation_refs", "freshness",

@@ -48,8 +48,8 @@ the instance. The steps:
    containment and the end of every earlier session (§14.6). Then the restore state
    is ``open`` and the committer serves the instance.
 
-Step 5's serving order has only the fidelity plane to open in this slice: the serving
-plane is not built, and ``status`` says so.
+Step 5 opens the fidelity plane and E0. An archive has no serving rows. E1 lexical
+execution reports unavailable until its scope publishes a rebuilt set.
 
 The owner's resolutions (``resolve``) and restore reviews (``review``) are log-first
 operations too: ``restore_resolution`` (§14.4 step 3) and ``restore_review`` (§14.6).
@@ -976,6 +976,13 @@ def review_items(conn, scope_id: str) -> dict:
 def status(conn, tenant_id: str, ops: LoggedOperations | None = None) -> dict:
     """The restore part of ``upms status`` (§14.4 steps 2, 4 and 5; §14.6)."""
     out: dict = {"serving_plane": "not_built"}
+    out["e1"] = {scope: "unavailable" if ready is None else "published"
+                 for scope, ready in conn.execute(
+                     "SELECT s.scope_id, r.key_version FROM canonical.scope s"
+                     " LEFT JOIN serving.e1_ready r USING (tenant_id, scope_id)"
+                     " WHERE s.tenant_id = %s", (tenant_id,))}
+    if "published" in out["e1"].values():
+        out["serving_plane"] = "partial"
     st = conn.execute("SELECT restore_id, state, unproven_interval FROM upms_meta.restore_state"
                       " WHERE tenant_id = %s ORDER BY started_at DESC LIMIT 1", (tenant_id,)).fetchone()
     if st is not None and st[1] == "closed_unproven":

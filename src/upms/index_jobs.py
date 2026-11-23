@@ -1,0 +1,276 @@
+"""The upmsd side of E1 jobs. The committer owns the catalog and attempt records."""
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from dataclasses import dataclass
+
+import psycopg
+from cryptography.exceptions import InvalidTag
+
+from . import analyzer, crypto, index, lexical
+from .errors import UpmsError
+from .ids import new_id
+
+APPEND, MERGE, REBUILD = "append", "merge", "rebuild"
+MODES = (APPEND, MERGE, REBUILD)
+SPAN_TRIGGER = 8_000
+AGE_TRIGGER = 45.0
+
+
+@dataclass
+class Job:
+    segment: index.Segment
+    prior: tuple[str, ...]
+    manifest: str
+    owner: str
+    classes: list[str]
+    tags: list[str]
+    units: frozenset[str]
+    barrier: int
+    mode: str
+    started_at: datetime
+    requests: tuple[str, ...]
+
+    def descriptor(self) -> dict:
+        return {"identity": self.segment.identity, "scope": self.segment.scope,
+                "first": self.segment.first, "last": self.segment.last, "key_version": self.segment.key_version,
+                "version": self.segment.version}
+
+
+def _ready(conn, tenant, scope):
+    return conn.execute("SELECT key_version FROM serving.e1_ready WHERE tenant_id = %s AND scope_id = %s",
+                        (tenant, scope)).fetchone()
+
+
+def _pending(conn, tenant, scope):
+    return tuple(row[0] for row in conn.execute(
+        "SELECT request_id FROM serving.e1_rebuild WHERE tenant_id = %s AND scope_id = %s"
+        " AND completed_at IS NULL ORDER BY requested_at, request_id", (tenant, scope)))
+
+
+def _key_row(conn, tenant, kind, subject, version=None):
+    if version is None:
+        criterion, args = "state = 'live'", ()
+    else:
+        criterion, args = "key_version = %s AND state IN ('live', 'retired')", (version,)
+    return conn.execute(
+        "SELECT key_id, key_version, wrapped_key, scope_key_ref FROM canonical.key_inventory"
+        " WHERE tenant_id = %s AND key_kind = %s AND subject_ref = %s AND " + criterion,
+        (tenant, kind, subject, *args)).fetchone()
+
+
+class IndexJobs:
+    def __init__(self, committer, store):
+        self.committer, self.store, self.tenant = committer, store, committer.tenant_id
+        self.clock = committer.key_cache.clock
+
+    def _lease(self, row, subject) -> lexical.Lease:
+        if row is None:
+            raise UpmsError("payload_unavailable", reason="key")
+        identity, version, wrapped, wrapper = row
+        try:
+            key, at = self.committer.unwrap_with_time(identity, version, subject, wrapped, wrapper, cache=False)
+        except (crypto.ScopeKeyAbsent, InvalidTag, ValueError):
+            raise UpmsError("payload_unavailable", reason="key") from None
+        return lexical.Lease(key, crypto.KeyCache.expires_at(at))
+
+    def index_key(self, conn, scope, version) -> lexical.Lease:
+        return self._lease(_key_row(conn, self.tenant, "scope_index", scope, version), scope)
+
+    def read(self, conn, span) -> bytes:
+        lease = self._lease(_key_row(conn, self.tenant, "unit_data", span.revision), span.revision)
+        return lexical.payload(self.store, self.tenant, span.payload_ref, lease, self.clock)
+
+    def evaluate(self, snapshot: index.Snapshot, plan: lexical.Plan) -> index.Execution:
+        """Internal entry point for retrieval once it has fixed its eligible population."""
+        if snapshot.tenant != self.tenant:
+            raise UpmsError("not_found_or_unauthorized")
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+            stopped = c.execute("SELECT 1 FROM canonical.e1_pruning_incident WHERE tenant_id = %s",
+                                (self.tenant,)).fetchone() is not None
+        return snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
+                                 prune=not stopped, on_false_prune=self.stop_pruning)
+
+    def stop_pruning(self) -> None:
+        """Record a verified false-negative prune, without content, and stop using E1 dictionaries."""
+        def mark(txn):
+            txn.conn.execute("INSERT INTO canonical.e1_pruning_incident (tenant_id, commit_position, committed_at)"
+                             " VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                             (self.tenant, txn.position, txn.committed_at))
+
+        self.committer.internal(mark)
+
+    def _ensure_key(self, txn, scope) -> int:
+        existing = _key_row(txn.conn, self.tenant, "scope_index", scope)
+        if existing is not None:
+            return existing[1]
+        key_id = new_id()
+        version = txn.conn.execute(
+            "SELECT coalesce(max(key_version), 0) + 1 FROM canonical.key_inventory"
+            " WHERE tenant_id = %s AND key_kind = 'scope_index' AND subject_ref = %s",
+            (self.tenant, scope)).fetchone()[0]
+        wrapper = self.committer.scope_key_ref(txn.conn, scope)
+        try:
+            wrapped = self.committer.kms.wrap(
+                wrapper, os.urandom(crypto.KEY_BYTES), crypto.wrap_context(self.tenant, key_id, version, scope))
+        except (crypto.KmsUnavailable, crypto.ScopeKeyAbsent):
+            raise UpmsError("payload_unavailable", reason="kms") from None
+        txn.insert("key_inventory", {"key_id": key_id, "key_version": version, "key_kind": "scope_index",
+                                     "subject_ref": scope, "wrapped_key": wrapped, "scope_key_ref": wrapper,
+                                     "copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})
+        return version
+
+    def schedule(self, *, span_trigger=SPAN_TRIGGER, age_trigger=AGE_TRIGGER) -> list[dict]:
+        """Catch up on each poll. Compact overlapping low-watermark delta before its bound."""
+        work = []
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+            for scope, in c.execute("SELECT scope_id FROM canonical.scope WHERE tenant_id = %s", (self.tenant,)):
+                segments = index.published(c, self.tenant, scope)
+                ready = _ready(c, self.tenant, scope)
+                live = _key_row(c, self.tenant, "scope_index", scope)
+                if (ready is None or not segments or live is None or ready[0] != live[1]
+                        or _pending(c, self.tenant, scope) or any(s.version != analyzer.VERSION for s in segments)):
+                    mode = REBUILD
+                else:
+                    low = min(s.last for s in segments)
+                    high = max(s.last for s in segments)
+                    count, age, newest = c.execute(
+                        "SELECT count(*), extract(epoch FROM clock_timestamp() - min(s.committed_at)),"
+                        " max(s.commit_position)" + lexical.SURVIVING,
+                        (self.tenant, scope, low + 1, 2**63 - 1)).fetchone()
+                    if count >= span_trigger or (age is not None and age >= age_trigger):
+                        mode = MERGE
+                    elif newest is not None and newest > high:
+                        mode = APPEND
+                    else:
+                        continue
+                work.append({"scope": scope, "mode": mode})
+        return work
+
+    def queue(self, scope, request_id) -> None:
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+            self.committer.require_local(c, scope=scope)
+            c.execute("INSERT INTO serving.e1_rebuild (request_id, tenant_id, scope_id) VALUES (%s,%s,%s)"
+                      " ON CONFLICT DO NOTHING", (request_id, self.tenant, scope))
+
+    def request_status(self, scope, request_id) -> str:
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+            row = c.execute("SELECT completed_at FROM serving.e1_rebuild WHERE request_id = %s"
+                            " AND tenant_id = %s AND scope_id = %s", (request_id, self.tenant, scope)).fetchone()
+        if row is None:
+            raise UpmsError("not_found_or_unauthorized")
+        return "published" if row[0] is not None else "pending"
+
+    def begin(self, scope, mode) -> Job:
+        def bind(txn):
+            c = txn.conn
+            self.committer.require_local(c, scope=scope)
+            self.committer.check_open(scope)
+            owner, barrier = c.execute(
+                "SELECT s.owner, e.barrier_epoch FROM canonical.scope s JOIN canonical.epoch e"
+                " USING (scope_id, tenant_id) WHERE tenant_id = %s AND scope_id = %s",
+                (self.tenant, scope)).fetchone()
+            prior = index.published(c, self.tenant, scope)
+            ready = _ready(c, self.tenant, scope)
+            version = self._ensure_key(txn, scope)
+            if mode == APPEND and (not ready or not prior or ready[0] != version
+                                   or any(s.version != analyzer.VERSION for s in prior)):
+                raise UpmsError("revision_conflict", reason="e1_requires_rebuild")
+            first = max(s.last for s in prior) + 1 if mode == APPEND else 1
+            last = txn.position - 1
+            manifest, identity = new_id(), new_id()
+            inputs = c.execute(
+                "SELECT s.revision_id, r.source_classes, r.restriction_tags, count(*)" + lexical.SURVIVING +
+                " GROUP BY s.revision_id, r.source_classes, r.restriction_tags ORDER BY s.revision_id",
+                (self.tenant, scope, first, last)).fetchall()
+            if mode == APPEND and not inputs:
+                raise UpmsError("revision_conflict", reason="e1_no_new_spans")
+            classes = sorted({"M"}.union(*(set(row[1]) for row in inputs)))
+            tags = sorted(set().union(*(set(row[2]) for row in inputs)))
+            txn.insert("input_manifest", {
+                "manifest_id": manifest, "processor_identity": "indexer",
+                "input_revisions": [{"revision_id": rev, "source_classes": cls, "restriction_tags": tags}
+                                    for rev, cls, tags, _ in inputs],
+                "versions": {"analyzer": analyzer.VERSION, "index_key": version},
+                "snapshot_position": last, "input_coverage": {"spans": sum(r[3] for r in inputs)}})
+            job = Job(index.Segment(identity, scope, first, last, version, analyzer.VERSION),
+                      tuple(s.identity for s in prior), manifest, owner, classes, tags,
+                      frozenset(row[0] for row in inputs), barrier, mode, txn.committed_at,
+                      _pending(c, self.tenant, scope) if mode == REBUILD else ())
+            self._record(txn, job, identity, "uncertain")
+            return job
+
+        return self.committer.internal(bind)
+
+    def _record(self, txn, job, identity, outcome):
+        txn.insert("record", {"revision_id": identity, "logical_id": identity, "kind": "processing",
+                              "home_scope": job.segment.scope, "owner": job.owner, "schema_version": 1,
+                              "source_classes": job.classes, "restriction_tags": job.tags})
+        txn.insert("processing", {
+            "revision_id": identity, "processing_kind": "e1_segment", "invoker": "indexer",
+            "input_manifest_ref": job.manifest, "program_version": analyzer.VERSION,
+            "configuration_ref": job.mode, "outcome": outcome, "started_at": job.started_at,
+            **({"output_ref": job.segment.identity, "completed_at": txn.committed_at}
+               if outcome == "completed" else {})})
+
+    def _check_barrier(self, conn, job):
+        scope = job.segment.scope
+        if conn.execute("SELECT barrier_epoch FROM canonical.epoch WHERE tenant_id = %s AND scope_id = %s",
+                        (self.tenant, scope)).fetchone() != (job.barrier,):
+            raise UpmsError("revision_conflict", reason="e1_barrier")
+
+    def lease(self, job: Job, unit: str | None) -> lexical.Lease:
+        """Only keys for the bound attempt, and only against its barrier epoch."""
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+            self._check_barrier(c, job)
+            if unit is None:
+                lease = self.index_key(c, job.segment.scope, job.segment.key_version)
+            else:
+                if unit not in job.units:
+                    raise UpmsError("forbidden", reason="index_attempt")
+                lease = self._lease(_key_row(c, self.tenant, "unit_data", unit), unit)
+            self._check_barrier(c, job)
+            return lease
+
+    def publish(self, job: Job) -> None:
+        seg = job.segment
+
+        def publish_(txn):
+            c = txn.conn
+            self._check_barrier(c, job)
+            prior = index.published(c, self.tenant, seg.scope)
+            live = _key_row(c, self.tenant, "scope_index", seg.scope)
+            if tuple(s.identity for s in prior) != job.prior or live is None or live[1] != seg.key_version:
+                raise UpmsError("revision_conflict", reason="e1_publication")
+            # Hold staging until the publication transaction has committed.
+            refs = c.execute(
+                "SELECT encode(sha256(summary), 'hex'), encode(sha256(statistics), 'hex')"
+                " FROM serving.e1_body WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s FOR SHARE",
+                (self.tenant, seg.scope, seg.identity)).fetchone()
+            if refs is None or None in refs:
+                raise UpmsError("revision_conflict", reason="e1_staging")
+            lease = self.index_key(c, seg.scope, seg.key_version)
+            check = index.key_check(lease.use(self.clock), self.tenant, seg.scope, seg.key_version)
+            if job.mode != APPEND and prior:
+                c.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s"
+                          " AND segment_id = ANY(%s)", (self.tenant, list(job.prior)))
+            txn.insert("segment", {"segment_id": seg.identity, "scope_id": seg.scope,
+                                   "first_position": seg.first, "covered_watermark": seg.last, "tier": "E1",
+                                   "index_key_version": seg.key_version, "analyzer_version": seg.version,
+                                   "state": "published", "summary_ref": refs[0], "stats_ref": refs[1]})
+            c.execute("DELETE FROM serving.e1_body b WHERE b.tenant_id = %s AND b.scope_id = %s"
+                      " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.segment_id = b.segment_id"
+                      " AND s.tenant_id = b.tenant_id AND s.scope_id = b.scope_id AND s.state = 'published')",
+                      (self.tenant, seg.scope))
+            c.execute("INSERT INTO serving.e1_ready (tenant_id, scope_id, key_version, key_check)"
+                      " VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET"
+                      " key_version = excluded.key_version, key_check = excluded.key_check",
+                      (self.tenant, seg.scope, seg.key_version, check))
+            self._record(txn, job, new_id(), "completed")
+            if job.requests:
+                c.execute("UPDATE serving.e1_rebuild SET completed_at = %s WHERE tenant_id = %s AND scope_id = %s"
+                          " AND request_id = ANY(%s)",
+                          (txn.committed_at, self.tenant, seg.scope, list(job.requests)))
+
+        self.committer.internal(publish_)

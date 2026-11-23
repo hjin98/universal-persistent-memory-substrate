@@ -34,13 +34,16 @@ class Client:
         return cls(socket_path, credentials.read_credential(places.path(credentials.OWNER)),
                    credentials.read_credential(places.path(transmitter)))
 
+    def greeting(self) -> dict:
+        return {"op": "hello", "owner_credential": self._owner.hex(),
+                "transmitter_credential": self._transmitter.hex()}
+
     def connect(self) -> "Client":
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.connect(self._path)
         self._sock = s
         self._r, self._w = s.makefile("rb"), s.makefile("wb")
-        write_frame(self._w, {"op": "hello", "owner_credential": self._owner.hex(),
-                              "transmitter_credential": self._transmitter.hex()})
+        write_frame(self._w, self.greeting())
         answer = read_frame(self._r)
         if answer is None:
             raise ConnectionError("upmsd closed the connection")
@@ -78,3 +81,13 @@ class Client:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+class IndexClient(Client):
+    """The indexer authenticates as itself, without an owner's credential."""
+
+    def __init__(self, socket_path: str, places: credentials.CredentialPlaces) -> None:
+        super().__init__(socket_path, b"", credentials.read_credential(places.path("indexer")))
+
+    def greeting(self) -> dict:
+        return {"op": "indexer_hello", "credential": self._transmitter.hex()}

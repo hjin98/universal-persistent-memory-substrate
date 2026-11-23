@@ -20,7 +20,8 @@ SPEC_TABLES = {
 SUPPORT_TABLES = {"principal", "session", "result_record",
                   "scope_key_version",   # scope-key versions (I-61), a physical detail §5.2 does not list
                   "instance_config",     # instance configuration revisions (§17; reading I-70)
-                  "task_allowance"}      # session task allowances (§10.10; reading I-73)
+                  "task_allowance",      # session task allowances (§10.10; reading I-73)
+                  "e1_pruning_incident"}  # a detected false-negative prune (§9.3; reading I-90)
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
 

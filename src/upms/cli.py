@@ -41,6 +41,7 @@ import getpass
 import os
 import subprocess
 import sys
+import time
 
 import psycopg
 
@@ -145,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("config")
     p.add_argument("action", choices=["apply"])
     sub.add_parser("ping")
+    p = sub.add_parser("rebuild")
+    p.add_argument("--tier", choices=["E1"], required=True)
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
@@ -168,6 +171,15 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
                 state = "unchanged" if r["result"].get("unchanged") else "applied"
                 print(f"configuration revision {r['result'].get('revision_no')} {state}; digest {cfg.digest}")
+            elif a.cmd == "rebuild":
+                rid = new_id()
+                reply = cl.call("rebuild", tier=a.tier, request_id=rid)
+                deadline = time.monotonic() + 60
+                while reply["state"] == "pending" and time.monotonic() < deadline:
+                    time.sleep(0.5)
+                    reply = cl.call("rebuild", tier=a.tier, request_id=rid, status=True)
+                print(f"E1 rebuild {reply['state']}")
+                return 0 if reply["state"] == "published" else 1
             elif a.cmd == "add":
                 if a.file is not None and a.text is not None:
                     print("upms: give text or --file, not both", file=sys.stderr)

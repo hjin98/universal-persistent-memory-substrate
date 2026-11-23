@@ -178,11 +178,12 @@ def _n(value: int, unit: str, status: str = "exact") -> dict:
 
 def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, detail: str, a: int, end: int,
                   lo: int, hi: int, chosen: list[tuple], span_classes: list[str], status: str,
-                  continuation: str | None, requested: int | None, selected: int) -> dict:
+                  continuation: str | None, requested: int | None, selected: int, tokenizer: str) -> dict:
     """``expand``'s ``MemoryResult``: core §10.3's fields and R4's, each present (D4 §10.5), with
     ``null``, an empty list or ``{"status": "not_evaluated"}`` where ``expand`` has nothing to
     report or this increment evaluates nothing; no memory text (reading I-82). ``selected`` is
     the rendering's size ("tokens in MemoryResult refer to the selected rendering", §10.4)."""
+    unit = tokenizer if tokenizer.startswith("stand-in/") else TOKEN_UNIT
     ends = [chosen[0][0], chosen[-1][0]] if chosen else None
     item = {
         "revision_ref": revision,
@@ -231,8 +232,9 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
             "scope_note": SCOPE_NOTE,
         },
         "authorized_conflict_or_pending_correction_refs": [],
-        "budget": {"requested_tokens": None if requested is None else _n(requested, TOKEN_UNIT),
-                   "selected_tokens": _n(selected, TOKEN_UNIT),
+        "budget": {"requested_tokens": None if requested is None else _n(requested, unit),
+                   "selected_tokens": _n(selected, unit),
+                   "tokenizer": tokenizer,
                    "omissions": [{"bytes": [end, hi], "reason": "bound"}] if end < hi else []},
         "continuation_token": continuation,
     }
@@ -298,7 +300,8 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                                           detail=detail, a=a, end=end, lo=lo, hi=hi, chosen=chosen,
                                           span_classes=observed, status="cut" if cut else "complete",
                                           continuation=cont, requested=max_content,
-                                          selected=delivery.sizer.count(rendering)))
+                                          selected=delivery.sizer.count(rendering),
+                                          tokenizer=delivery.sizer.identity))
             return result, rendering, cont
 
         def size(p: tuple[str, str, str | None]) -> int:

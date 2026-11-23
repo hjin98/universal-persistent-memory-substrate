@@ -281,13 +281,16 @@ class Committer:
         return row[0]
 
     def unwrap_with_time(self, key_id: str, version: int, subject_ref: str, wrapped: bytes,
-                         scope_key_ref: str) -> tuple[bytes, float]:
+                         scope_key_ref: str, *, cache: bool = True) -> tuple[bytes, float]:
         def do() -> bytes:
             try:
                 return self.kms.unwrap(scope_key_ref, wrapped,
                                        crypto.wrap_context(self.tenant_id, key_id, version, subject_ref))
             except crypto.KmsUnavailable:
                 raise UpmsError("payload_unavailable", reason="kms") from None
+        if not cache:
+            key = do()
+            return key, self.key_cache.clock()
         return self.key_cache.get_with_time(key_id, version, subject_ref, do)
 
     def unwrap(self, key_id: str, version: int, subject_ref: str, wrapped: bytes,

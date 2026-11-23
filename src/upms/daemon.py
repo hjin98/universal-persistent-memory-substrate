@@ -64,7 +64,9 @@ from .committer import CommitResult, Committer, CommitterBusy, derive_request_ke
 from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
+from .index_jobs import AGE_TRIGGER, MODES, SPAN_TRIGGER, IndexJobs, Job
 from .objectstore import ObjectStore
+from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, request_id, write_frame
 from .restore import LOG_KEY_SECRET
 
@@ -96,6 +98,7 @@ class Instance:
         self.places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
         self.authenticator = credentials.Authenticator(self.core_conninfo, self.kms)
         self.store = ObjectStore(cfg.objects)
+        self.index_jobs = IndexJobs(self.committer, self.store)
         # Reference tokens from the pinned encoding file; without it no agent-facing result can be
         # sized, so none is released (reading I-74).
         if sizer is None:
@@ -196,11 +199,14 @@ class Connection:
     process: ProcessHandle | None = None
     rights: set = field(default_factory=set)
     _home: str | None = None
+    index_job: Job | None = field(default=None, repr=False)
 
     # -------------------------------------------------- hello
     def hello(self, frame: dict) -> dict:
         """Authenticate both credentials, or ``unauthenticated`` and nothing else."""
         inst = self.daemon.instance
+        if frame.get("op") == "indexer_hello":
+            return self._indexer_hello(frame)
         try:
             if frame.get("op") != "hello" or set(frame) != {"op", "owner_credential", "transmitter_credential"}:
                 raise ValueError
@@ -220,6 +226,21 @@ class Connection:
         self.owner, self.transmitter, self.transmitter_name = owner, transmitter, kinds[transmitter]
         return {"principal": owner, "transmitter": self.transmitter_name,
                 "connection_id": self.connection_id}
+
+    def _indexer_hello(self, frame: dict) -> dict:
+        inst = self.daemon.instance
+        try:
+            if set(frame) != {"op", "credential"}:
+                raise ValueError
+            principal = inst.authenticator.authenticate(bytes.fromhex(frame["credential"]))
+        except (ValueError, TypeError):
+            raise UpmsError("unauthenticated") from None
+        with psycopg.connect(inst.core_conninfo, autocommit=True) as c:
+            if c.execute("SELECT service_name FROM canonical.principal WHERE tenant_id = %s AND principal_id = %s",
+                         (inst.cfg.tenant, principal)).fetchone() != ("indexer",):
+                raise UpmsError("unauthenticated")
+        self.transmitter, self.transmitter_name = principal, "indexer"
+        return {"transmitter": "indexer"}
 
     # -------------------------------------------------- requests
     def handle(self, frame: dict) -> dict:
@@ -385,6 +406,55 @@ class Connection:
             self.rights.add(out.right_id)
         return out.frame()
 
+    def op_index_schedule(self, args: dict) -> dict:
+        spans, seconds = args.get("spans", SPAN_TRIGGER), args.get("seconds", AGE_TRIGGER)
+        if (set(args) - {"spans", "seconds"} or type(spans) is not int or not 1 <= spans <= SPAN_TRIGGER
+                or type(seconds) not in (int, float) or not 0 < seconds <= AGE_TRIGGER):
+            raise UpmsError("plan_invalid", reason="index_trigger")
+        return {"work": self.daemon.instance.index_jobs.schedule(span_trigger=spans, age_trigger=seconds)}
+
+    def op_index_begin(self, args: dict) -> dict:
+        scope, mode = args.get("scope"), args.get("mode")
+        if set(args) != {"scope", "mode"} or not is_id(scope) or mode not in MODES:
+            raise UpmsError("plan_invalid", reason="index_job")
+        if self.index_job is not None:
+            raise UpmsError("revision_conflict", reason="index_job_active")
+        self.index_job = self.daemon.instance.index_jobs.begin(scope, mode)
+        return self.index_job.descriptor()
+
+    def op_index_key(self, args: dict) -> dict:
+        job, unit = self.index_job, args.get("unit")
+        if job is None or set(args) - {"unit"} or (unit is not None and not is_id(unit)):
+            raise UpmsError("forbidden", reason="index_attempt")
+        jobs = self.daemon.instance.index_jobs
+        lease = jobs.lease(job, unit)
+        return {"key": lease.use(jobs.clock).hex(), "deadline": lease.deadline}
+
+    def op_index_publish(self, args: dict) -> dict:
+        if args or self.index_job is None:
+            raise UpmsError("forbidden", reason="index_attempt")
+        job, self.index_job = self.index_job, None
+        self.daemon.instance.index_jobs.publish(job)
+        return {"state": "published"}
+
+    def op_index_abort(self, args: dict) -> dict:
+        if args:
+            raise UpmsError("plan_invalid", reason="index_job")
+        self.index_job = None
+        return {}
+
+    def op_rebuild(self, args: dict) -> dict:
+        rid = args.get("request_id")
+        if args.get("tier") != "E1" or not is_id(rid) or set(args) - {"tier", "request_id", "status"}:
+            raise UpmsError("plan_invalid", reason="rebuild")
+        if type(args.get("status", False)) is not bool:
+            raise UpmsError("plan_invalid", reason="rebuild")
+        jobs = self.daemon.instance.index_jobs
+        scope = self._home_scope()
+        if not args.get("status", False):
+            jobs.queue(scope, rid)
+        return {"state": jobs.request_status(scope, rid)}
+
     def _own_right(self, args: dict) -> str:
         right = args.get("right_id")
         if right not in self.rights:
@@ -492,6 +562,12 @@ def _commit_result(r: CommitResult) -> dict:
 
 OPERATIONS = {
     "ping": (TRANSMITTERS, Connection.op_ping),
+    "index_schedule": (("indexer",), Connection.op_index_schedule),
+    "index_begin": (("indexer",), Connection.op_index_begin),
+    "index_key": (("indexer",), Connection.op_index_key),
+    "index_publish": (("indexer",), Connection.op_index_publish),
+    "index_abort": (("indexer",), Connection.op_index_abort),
+    "rebuild": (("cli",), Connection.op_rebuild),
     "session_open": (("mcp",), Connection.op_session_open),
     "capture_direct": (("cli",), Connection.op_capture_direct),
     "config_apply": (("cli",), Connection.op_config_apply),
@@ -613,6 +689,8 @@ class Daemon:
         finally:
             if conn.owner is not None:
                 conn.closed()
+            elif conn.process is not None:
+                conn.process.close()
 
 
 # ------------------------------------------------------------------ PostgreSQL
@@ -700,6 +778,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bootstrap", action="store_true", help="provision a new instance, then exit (upms init)")
     ap.add_argument("--quota-bytes", type=int, default=64 << 30)
     args = ap.parse_args(argv)
+    try:
+        disable_dumps()
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        _log("crash_dump_protection_unavailable")
+        return 2
     try:
         cfg = config.load(args.config)
     except (OSError, config.ConfigError) as e:

@@ -96,6 +96,9 @@ class Config:
     def core_conninfo(self) -> str:
         return make_conninfo(host=self.pg_socket_dir, dbname=self.database, user="upms_core")
 
+    def worker_conninfo(self) -> str:
+        return make_conninfo(host=self.pg_socket_dir, dbname=self.database, user="upms_worker")
+
     def super_conninfo(self, superuser: str, database: str | None = None) -> str:
         return make_conninfo(host=self.pg_socket_dir, dbname=database or self.database, user=superuser)
 
