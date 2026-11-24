@@ -328,6 +328,42 @@ class ReviewRepairs(CoordinationCase):
 
 
 class DeadlineFallback(CoordinationCase):
+    def test_D123_deadline_before_reading_restore_gap_reads_bounded_coverage(self):
+        from psycopg import errors
+        from psycopg.types.range import Range
+
+        from upms import restore_coverage
+
+        rid = new_id()
+        cut = datetime(2026, 11, 23, tzinfo=timezone.utc)
+        end = datetime(2026, 11, 24, tzinfo=timezone.utc)
+        self.inst.committer.internal(lambda txn: txn.insert(
+            "restore_record", {"restore_id": rid, "fault_class": "machine_loss", "log_position_applied": 0,
+                               "gap_interval": Range(cut, end, "[)"), "proof": "proven"}))
+        self.addCleanup(self.sql, "DELETE FROM canonical.restore_record WHERE restore_id = %s", (rid,))
+        line = f"records committed between {cut.isoformat()} and {end.isoformat()} may be missing (restore {rid})"
+        observed = []
+        gap_lines = restore_coverage.gap_lines
+
+        def observe_timeout(conn, tenant, *, limit):
+            observed.append((conn.execute("SHOW statement_timeout").fetchone()[0], limit))
+            return gap_lines(conn, tenant, limit=limit)
+
+        with mock.patch.object(overview.Scan, "check", side_effect=overview.ScanExpired):
+            with mock.patch.object(restore_coverage, "gap_lines", side_effect=observe_timeout):
+                result = self.send(self.mcp, "get_overview", level="L1")
+            self.assertEqual(json.loads(result["result"])["restore_coverage"], [line])
+            self.assertIn(line, result["content"])
+            self.assertEqual(len(observed), 1)
+            self.assertEqual(observed[0][0], "200ms")
+            self.assertGreater(observed[0][1], 0)
+            with mock.patch.object(restore_coverage, "gap_lines", side_effect=errors.QueryCanceled):
+                refused = self.send(self.mcp, "get_overview", level="L1")
+            self.assertEqual(self.envelope(refused)["status"], "budget_limited")
+            self.assertIsNone(refused["content"])
+            self.assertIsNone(refused["result"])
+            self.assertIsNone(refused["right_id"])
+
     def test_D123_deadline_after_reading_restore_gap_keeps_coverage(self):
         from upms import restore_coverage
 

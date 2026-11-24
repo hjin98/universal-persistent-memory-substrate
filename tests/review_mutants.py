@@ -3204,8 +3204,7 @@ MUTANTS += [
          "test_BK3_iii_offsite_lost_acknowledgments_leave_restore_closed_and_retryable"]),
     ("c16a_r1_affirmation_erases_canonical_gap", "BK-3(iii)/D-123: a proven log leaves the canonical gap",
      "upms/restore.py", [
-         (" unproven_interval = NULL, log_source = 'replica' WHERE restore_id = %s",
-          " gap_interval = NULL, unproven_interval = NULL, log_source = 'replica' WHERE restore_id = %s"),
+         ('"gap_interval": interval_json(gap)', '"gap_interval": None if proof == "proven" else interval_json(gap)'),
      ], ["test_BK3_iii_owner_attestation_is_durable_before_serve_and_replays"]),
     ("c16a_r1_deadline_drops_restore_coverage", "D-123: carry the restore gap through overview deadline fallback",
      "upms/overview.py", [
@@ -3253,6 +3252,19 @@ MUTANTS += [
      ], ["test_BK5_BK1_verified_remote_return_and_remote_scratch_read"]),
 ]
 
+
+
+MUTANTS += [
+    ("c16a_r2_test_restore_is_not_custody", "BK-5/BK-11(g): working test restores hold deletion completion",
+     "upms/restore_command.py", [
+         ('    custody.extend({"kind": "test_restore", "state": "unknown_custody"} for _ in jobs)\n', ''),
+     ], ["test_BK5_BK11g_crashed_test_restore_holds_deletion_until_swept"]),
+    ("c16a_r2_unread_restore_coverage_discarded", "D-123: a pre-read deadline still requires gap coverage",
+     "upms/overview.py", [
+         ("            if restore_lines is None:\n", "            if restore_lines is None:\n"
+          "                restore_lines = []\n            if False:\n"),
+     ], ["test_D123_deadline_before_reading_restore_gap_reads_bounded_coverage"]),
+]
 
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")

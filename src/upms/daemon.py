@@ -1881,13 +1881,14 @@ def main(argv: list[str] | None = None) -> int:
         from .restore_command import main as restore_main
 
         return restore_main(cfg, args.restore_job)
-    from .restore_command import sweep_staging
+    from .restore_command import sweep_staging, sweep_test_jobs
 
     try:
         with ExitStack() as running:
             with runtime_lock(cfg, suffix=".cutover"):
                 running.enter_context(runtime_lock(cfg))
                 sweep_staging(cfg)
+                sweep_test_jobs(cfg)
             return _run_instance(cfg, args)
     except (LogError, CopyUnavailable) as error:
         print(f"upmsd: startup_refused code={restore_diagnostic(log_refusal(error))}", file=sys.stderr, flush=True)

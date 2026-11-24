@@ -2,12 +2,12 @@
 from datetime import timezone
 
 
-def gap_lines(conn, tenant):
+def gap_lines(conn, tenant, *, limit=None):
     lines = []
     for identity, lower, upper in conn.execute(
             "SELECT restore_id, lower(gap_interval), upper(gap_interval) FROM canonical.restore_record"
             " WHERE tenant_id = %s AND gap_interval IS NOT NULL AND NOT isempty(gap_interval)"
-            " ORDER BY commit_position, restore_id", (tenant,)):
+            " ORDER BY commit_position, restore_id LIMIT %s", (tenant, limit)):
         start = lower.astimezone(timezone.utc).isoformat()
         if upper is None:
             lines.append(f"records committed after {start} may be missing; gap end unknown (restore {identity})")

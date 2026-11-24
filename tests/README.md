@@ -328,7 +328,15 @@ T13(f) uses a synthetic `per_session` binding for both the primary and the resto
 | F6, I-154 | The existing I-154 deletion and key case skews timestamps in opposite directions on both sides of the restore position. | `c16a_retained_copy_holds_new_unit`, `c16a_retained_copy_holds_new_key` |
 | F7, BK-11(g) | The F-REMOTE scratch test plants one stale restore-reader configuration snapshot and checks that the next read sweeps it. | `c16a_r1_restore_reader_never_sweeps` |
 
-For the review repairs, include `tests.test_overview` with `tests.test_restore_assembly` and select `UPMS_MUTANT_PREFIX=c16a_r1_`. The two I-154 fence mutants keep their original names. PostgreSQL execution and mutation evidence are pending integration.
+#### Increment 16a round-two review repairs
+
+| Finding | Regression and mutant |
+|---|---|
+| A01 / N4 | `test_BK5_BK11g_crashed_test_restore_holds_deletion_until_swept` kills `upms restore test` at `restore.after_load`, verifies that the scratch payload is present, then drives the ordinary purge controller and reads public deletion status after verified archive exits. On restart the daemon removes the abandoned job and clears its custody. The fixture verifies archive removal and records it through the writer's inventory transition, isolating the scheduler from continuous archive rotation. `test_BK11g_test_restore_loads_keys_replays_and_preserves_live_secrets` restarts the daemon while an independent job holds the lock and checks that it remains in custody; the next test restore sweeps it after the kill. Offline `test_BK11g_scratch_sweep_waits_for_lock_and_verifies_removal` checks lock exclusion, empty-root handling and continued custody on failed removal. Mutant `c16a_r2_test_restore_is_not_custody`. |
+| A02 / N1 | `c16a_r1_affirmation_erases_canonical_gap` now drops the final recorded gap on the proven path after reconstruction. The existing BK-3(iii) oracle still checks the post-cut capture and all four coverage surfaces. |
+| N3 | `test_D123_deadline_before_reading_restore_gap_reads_bounded_coverage` expires before the restore query, checks the real restored gap and SQL timeout on the fallback, and verifies content is withheld if that query is canceled. Mutant `c16a_r2_unread_restore_coverage_discarded`. |
+
+For the review repairs, include `tests.test_overview` with `tests.test_restore_assembly` and select `UPMS_MUTANT_PREFIX=c16a_r1_,c16a_r2_`. The two I-154 fence mutants keep their original names. PostgreSQL execution and mutation evidence are pending integration.
 
 Run the new host fixtures with `UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/python -m tests tests.test_restore_assembly`. Add `UPMS_PG_TCP=1` for the source test clusters over TCP. Select the hand mutants with `UPMS_MUTANT_PREFIX=c16a_` and include `tests.test_restore_assembly`. Their intended host tests and the primary control have not been executed by the implementation author. Existing mutants whose anchors moved keep their original intended mutations.
 

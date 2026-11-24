@@ -494,31 +494,63 @@ def _staging_dirs(data):
                   and (path.is_symlink() or path.is_dir()))
 
 
+def _test_root(data):
+    return data.with_name(f".{data.name}.restore-tests")
+
+
+def _test_root_exists(root):
+    try:
+        st = root.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise UpmsError("restore_incomplete", reason="test_restore_directory")
+    return True
+
+
+def _test_jobs(root):
+    return sorted(path for path in root.iterdir()
+                  if path.name.startswith("job-") and not path.is_symlink() and path.is_dir())
+
+
 def restore_custody(data_dir):
-    """Staging and retained clusters are unknown custody until removed."""
+    """Staging, scratch jobs and retained clusters are custody until removed."""
     data = Path(data_dir)
     try:
         paths = _staging_dirs(data)
         retired = _retired(data) if paths else None
     except (OSError, UpmsError):
         return [{"kind": "restore_staging", "state": "unknown_custody"}]
-    return [{"kind": "retained_instance" if retired and path == retired[0] else "restore_staging",
-             "state": "unknown_custody"} for path in paths]
+    custody = [{"kind": "retained_instance" if retired and path == retired[0] else "restore_staging",
+                "state": "unknown_custody"} for path in paths]
+    root = _test_root(data)
+    try:
+        jobs = _test_jobs(root) if _test_root_exists(root) else []
+    except (OSError, UpmsError):
+        return [*custody, {"kind": "test_restore", "state": "unknown_custody"}]
+    custody.extend({"kind": "test_restore", "state": "unknown_custody"} for _ in jobs)
+    return custody
 
 
-def _remove_stage(cfg, old):
+def _remove_stage(cfg, old, *, cluster_dir=None):
     from .daemon import pg_running, pg_stop
 
-    if old.is_symlink() or (old / "pg").is_symlink():
+    data = old if cluster_dir is None else cluster_dir
+    if old.is_symlink() or data.is_symlink() or (data / "pg").is_symlink():
         raise UpmsError("restore_incomplete", reason="restore_staging_unsafe")
-    staging = replace(cfg, data_dir=str(old))
+    staging = replace(cfg, data_dir=str(data))
     with checked("cutover", "restore_staging_cleanup"):
-        if (old / "pg").exists() and pg_running(staging, timeout=5):
+        if (data / "pg").exists() and pg_running(staging, timeout=5):
             pg_stop(staging)
             if pg_running(staging, timeout=5):
                 raise UpmsError("restore_incomplete", reason="restore_staging_running")
         shutil.rmtree(old)
-        _sync_directory(old.parent)
+        try:
+            old.lstat()
+        except FileNotFoundError:
+            _sync_directory(old.parent)
+        else:
+            raise UpmsError("restore_incomplete", reason="restore_staging_cleanup")
 
 
 def cleanup_retired(cfg):
@@ -705,32 +737,50 @@ def add_arguments(parser):
 
 
 @contextlib.contextmanager
-def _test_work(cfg):
-    from .daemon import pg_running, pg_stop
-
-    data = Path(cfg.data_dir)
-    root = data.with_name(f".{data.name}.restore-tests")
-    root.mkdir(mode=0o700, exist_ok=True)
-    st = root.lstat()
-    if not root.is_dir() or root.is_symlink() or st.st_uid != os.geteuid() or st.st_mode & 0o077:
-        raise UpmsError("restore_incomplete", reason="test_restore_directory")
+def _test_lock(root, *, blocking):
     fd = os.open(root / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        for stale in root.iterdir():
-            if not stale.name.startswith("job-") or stale.is_symlink() or not stale.is_dir():
-                continue
-            staging = replace(cfg, data_dir=str(stale / "data"))
-            if pg_running(staging):
-                pg_stop(staging)
-                if pg_running(staging):
-                    raise UpmsError("restore_incomplete", reason="test_restore_running")
-            shutil.rmtree(stale)
-        with tempfile.TemporaryDirectory(prefix="job-", dir=root) as work:
-            yield work
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise UpmsError("restore_incomplete", reason="test_restore_directory")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if blocking:
+                raise
+            yield False
+        else:
+            yield True
     finally:
         os.close(fd)
 
+
+def _sweep_test_jobs(cfg, root):
+    """The caller holds the exclusive scratch lock."""
+    for job in _test_jobs(root):
+        _remove_stage(cfg, job, cluster_dir=job / "data")
+
+
+def sweep_test_jobs(cfg):
+    root = _test_root(Path(cfg.data_dir))
+    with checked("prepare", "test_restore_directory"):
+        if _test_root_exists(root):
+            with _test_lock(root, blocking=False) as acquired:
+                if acquired:
+                    _sweep_test_jobs(cfg, root)
+
+
+@contextlib.contextmanager
+def _test_work(cfg):
+    root = _test_root(Path(cfg.data_dir))
+    root.mkdir(mode=0o700, exist_ok=True)
+    _test_root_exists(root)
+    with _test_lock(root, blocking=True):
+        _sweep_test_jobs(cfg, root)
+        work = Path(tempfile.mkdtemp(prefix="job-", dir=root))
+        try:
+            yield str(work)
+        finally:
+            _remove_stage(cfg, work, cluster_dir=work / "data")
 
 
 @contextlib.contextmanager

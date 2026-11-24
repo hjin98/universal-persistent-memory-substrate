@@ -142,6 +142,29 @@ class RestoreLogic(unittest.TestCase):
             self.assertEqual(restore_command.restore_custody(data),
                              [{"kind": "retained_instance", "state": "unknown_custody"}])
 
+    def test_BK11g_scratch_sweep_waits_for_lock_and_verifies_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = make_config(directory, "fixture")
+            root = restore_command._test_root(Path(cfg.data_dir))
+            held = [{"kind": "test_restore", "state": "unknown_custody"}]
+            with restore_command._test_work(cfg) as work:
+                self.assertEqual(restore_command.restore_custody(cfg.data_dir), held)
+                restore_command.sweep_test_jobs(cfg)
+                self.assertTrue(Path(work).is_dir())
+            self.assertEqual(restore_command.restore_custody(cfg.data_dir), [])
+            self.assertEqual(list(root.iterdir()), [root / "lock"])
+
+            abandoned = root / "job-abandoned"
+            abandoned.mkdir()
+            with patch.object(restore_command.shutil, "rmtree"):
+                with self.assertRaises(UpmsError) as error:
+                    restore_command.sweep_test_jobs(cfg)
+            self.assertEqual(error.exception.fields["reason"], "restore_staging_cleanup")
+            self.assertEqual(restore_command.restore_custody(cfg.data_dir), held)
+            restore_command.sweep_test_jobs(cfg)
+            self.assertFalse(abandoned.exists())
+            self.assertEqual(restore_command.restore_custody(cfg.data_dir), [])
+
     def test_physical_start_diagnostic_reports_recovery_check_without_log_text(self):
         from types import SimpleNamespace
 
@@ -614,6 +637,103 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         with self.client() as client:
             self.assertNotIn("restore_custody", client.call("status")["protection"])
 
+    def test_BK5_BK11g_crashed_test_restore_holds_deletion_until_swept(self):
+        from upms.capture import parse_payload_ref
+        from upms.objectstore import ObjectStore
+        from upms.refsize import StandInTokens
+
+        # Run the serving instance without timer threads so the archive and
+        # purge scheduler steps can be driven at exact fixture boundaries.
+        self.stop()
+        self.addCleanup(restore_command.sweep_test_jobs, self.product_cfg)
+        daemon.pg_start(self.product_cfg)
+        instance = daemon.Instance(self.product_cfg, sizer=StandInTokens())
+        server = daemon.Daemon(instance)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        fields = {}
+        try:
+            instance.start()
+            server.bind()
+            with patch.object(server, "start_workers", server.recheck_configuration):
+                thread.start()
+                with Client.from_places(self.product_cfg.socket, self.places(), "cli") as client:
+                    revision = self.capture(client)
+                    (payload,), = self.sql_target("SELECT payload_ref FROM canonical.event WHERE revision_id = %s",
+                                                  (revision,))
+                    source = self.backup(client)
+                    env = {**self.child_env(), "UPMS_TEST_FAILPOINTS": "restore.after_load=hold"}
+                    command = [sys.executable, "-m", "upms.cli", "--config", str(self.path), "restore", "test",
+                               "--archive", str(source), "--kit", str(self.kit_file)]
+                    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.PIPE, env=env, bufsize=0, start_new_session=True) as job:
+                        try:
+                            self.await_line(job, (b"failpoint name=restore.after_load",))
+                            root = restore_command._test_root(Path(self.product_cfg.data_dir))
+                            scratch, = root.glob("job-*/data")
+                            self.assertTrue((scratch / "keys" / "kms.json").is_file())
+                            objects = ObjectStore(str(scratch / "objects"))
+                            try:
+                                self.assertTrue(objects.exists(parse_payload_ref(payload)[0]))
+                            finally:
+                                objects.close()
+                        finally:
+                            if job.poll() is None:
+                                os.killpg(job.pid, signal.SIGKILL)
+                            job.wait(15)
+                    self.assertTrue(scratch.is_dir())
+
+                    receipt = released(client, client.call("delete_confirm", request_id=new_id(),
+                                                          confirmation_token=self.preview(client, revision)))
+                    fields = {"deletion_id": receipt["deletion_id"]}
+                    # Inject the verified exit of the ordinary archives. This
+                    # isolates scratch custody from continuous archive/key retention.
+                    writer = instance.archives.writer()
+                    target = backup.LocalTarget(self.tid, str(self.target))
+                    for copy in writer.copies(self.tid):
+                        target.delete(copy["name"])
+                        self.assertNotIn(copy["name"], target.names())
+                        writer._transition(copy, "removed", may_exist=False, claimed=[], exit_basis="verified_removal")
+                    copies = client.call("backup_inventory")["copies"]
+                    self.assertTrue(copies)
+                    self.assertFalse(any(copy["may_exist"] for copy in copies))
+
+                    for _ in range(32):
+                        instance.purge.tick()
+                        if self.sql_target("SELECT purged_position IS NOT NULL FROM canonical.deletion"
+                                           " WHERE deletion_id = %s", (fields["deletion_id"],)) == [(True,)]:
+                            break
+                    else:
+                        self.fail("live purge did not finish")
+                    # Run completion again after the live purge and ordinary
+                    # archive exits. Observe both durable and public states.
+                    instance.purge.tick()
+                    surfaces = []
+                    for _ in range(32):
+                        page = released(client, client.call("deletion_status", **fields))
+                        self.assertEqual(page["recorded_state"], "purged_live")
+                        self.assertTrue(page["copies_may_exist"])
+                        surfaces.extend(page["surfaces"])
+                        if page["continuation_token"] is None:
+                            break
+                        fields["continuation_token"] = page["continuation_token"]
+                    else:
+                        self.fail("deletion status did not finish paging")
+                    self.assertIn({"surface": "test_restore", "state": "unknown_custody"}, surfaces)
+        finally:
+            server.shutdown()
+            if thread.ident is not None:
+                thread.join(10)
+            instance.close()
+            instance.store.close()
+            daemon.pg_stop(self.product_cfg)
+
+        self.start()
+        self.assertFalse(scratch.parent.exists())
+        self.assertEqual(list(root.iterdir()), [root / "lock"])
+        with self.client() as client:
+            page = released(client, client.call("deletion_status", deletion_id=fields["deletion_id"]))
+            self.assertFalse(page["copies_may_exist"])
+
     def test_BK11g_test_restore_loads_keys_replays_and_preserves_live_secrets(self):
         with self.client() as client:
             self.capture(client)
@@ -642,6 +762,15 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
                                  for path in Path(directory).glob("*.pending-*")))
             with self.client() as client:
                 self.assertTrue(client.call("ping")["configured"])
+            # A second process starts and tries to sweep while the restore job
+            # is still stopped at its failpoint with the scratch lock held.
+            self.stop()
+            self.start()
+            self.assertTrue((scratch / "keys" / "kms.json").is_file())
+            self.assertIsNone(job.poll())
+            with self.client() as client:
+                self.assertEqual(client.call("status")["protection"]["restore_custody"],
+                                 [{"kind": "test_restore", "state": "unknown_custody"}])
         finally:
             if job.poll() is None:
                 os.killpg(job.pid, signal.SIGKILL)

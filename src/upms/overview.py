@@ -355,7 +355,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
 
         scan = Scan(None, deadline)
         position, as_of, epochs, known_total = 0, None, None, None
-        lines, restore_lines = [], []
+        lines, restore_lines = [], None
         try:
             scan.check()
             with reads.read_snapshot(committer.conninfo) as conn:
@@ -405,6 +405,20 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
         except (ScanExpired, psycopg.errors.QueryCanceled):
             if revision is not None:
                 raise NothingFits(index_calls) from None
+            if restore_lines is None:
+                # The main snapshot may have timed out before reading the gap.
+                # Retry coverage alone with independent connection and SQL bounds.
+                conninfo = psycopg.conninfo.make_conninfo(committer.conninfo, connect_timeout=2)
+                max_lines = PAGE_CHARS // len("records committed after ")
+                try:
+                    with reads.read_snapshot(conninfo) as conn:
+                        conn.execute("SELECT set_config('statement_timeout', %s, true)",
+                                     (str(int(SCAN_SECONDS * 1000)),))
+                        restore_lines = restore_coverage.gap_lines(conn, tenant, limit=max_lines + 1)
+                except psycopg.OperationalError:
+                    raise NothingFits([]) from None
+                if len(restore_lines) > max_lines:
+                    raise NothingFits([])
             result = partial_page(lines, known_total, position, as_of, level, operation, selection,
                                   opaque, release_id, bound, delivery.sizer, restore_lines=restore_lines)
         if epochs is not None:
