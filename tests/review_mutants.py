@@ -529,8 +529,8 @@ MUTANTS += [
 # Fourth review of increment 5 (F-I5T-01 to F-I5T-06): each u5_ mutant undoes one repair.
 MUTANTS += [
     ("u5_01_local_folder_not_exclusive", "F-I5T-01", "upms/backup.py",
-     [("                foreign = [n for n in tgt.names() if not own.fullmatch(n)]\n",
-       "                foreign = [n for n in tgt.names() if tgt.remote and not own.fullmatch(n)]\n")],
+     [('                           if not (own.fullmatch(n) or disable_marker.name_matches(n, self.instance))]',
+       '                           if tgt.remote and not (own.fullmatch(n) or disable_marker.name_matches(n, self.instance))]')],
      ["test_t01_a_local_folder_holding_a_foreign_name_is_refused"]),
     ("u5_02_unrecognized_counts_as_absent", "F-I5T-02", "upms/backup.py",
      [("            else:\n                unproven.append(n)\n",
@@ -2564,7 +2564,8 @@ MUTANTS += [
      ["test_BK5ad_interrupted_and_unavailable_target_rescan_are_durable_and_retry"]),
     ("c14b_scan_skips_new_copies", "BK-5(a,b): retain listed copies absent from the restored inventory",
      "upms/reconcile.py",
-     [('untracked = sorted(set(listed) - known)', 'untracked = []')],
+     [('untracked = sorted(n for n in set(listed) - known\n'
+       '                                           if archive.NAME.fullmatch(n.removesuffix(".partial")))', 'untracked = []')],
      ["test_BK5ad_interrupted_and_unavailable_target_rescan_are_durable_and_retry",
       "test_BK5_replayed_attestations_restore_lost_scan_and_residual_records"]),
     ("c14b_reconcile_trusts_attestation_from_service", "BK-5(c): only the owner can attest to no target use",
@@ -2824,6 +2825,59 @@ MUTANTS += [
      [('        return backup.protection(conn, self.cfg.tenant, replica_core=core)',
        '        return backup.protection(conn, self.cfg.tenant, replica_core=core,\n                                 replica_synchronized=core == "core_synchronized")')],
      ["test_BK6_restart_resynchronizes_but_core_is_not_full_protection"]),
+    ("c15a_r1_markers_are_foreign", "BK-6 F-1: own marker names pass archive preflight", "upms/backup.py",
+     [('if not (own.fullmatch(n) or disable_marker.name_matches(n, self.instance))]',
+       'if not own.fullmatch(n)]')],
+     ["test_BK6_preflight_accepts_only_this_instances_marker_names",
+      "test_BK6_marker_targets_stay_exclusive_through_archive_rotation"]),
+    ("c15a_r1_markers_are_archives_in_reconcile", "BK-6 F-1: a marker is not an untracked archive", "upms/reconcile.py",
+     [('untracked = sorted(n for n in set(listed) - known\n'
+       '                                           if archive.NAME.fullmatch(n.removesuffix(".partial")))',
+       'untracked = sorted(set(listed) - known)')],
+     ["test_BK6_reconcile_does_not_add_disable_markers_as_copies"]),
+    ("c15a_r1_uncertain_switch_keeps_old_runtime", "BK-6 F-15A-A01: reconcile mode after a lost COMMIT reply",
+     "upms/logged.py",
+     [('''            try:
+                result = self._resolve(entry, request_id=None, local_switch=True)
+            finally:
+                # COMMIT may have succeeded before its reply was lost. Until
+                # this read succeeds, ordinary commits cannot use the old mode.
+                self._reconcile_replica_configuration(conn)''',
+       '''            result = self._resolve(entry, request_id=None, local_switch=True)
+            self._reconcile_replica_configuration(conn)''')],
+     ["test_BK6_committed_enable_survives_lost_reply_in_live_daemon",
+      "test_BK6_committed_disable_survives_lost_reply_in_live_daemon"]),
+    ("c15a_r1_marker_published_in_place", "BK-6 F-15A-A03: verify staging before publishing the final name",
+     "upms/archive_ops.py",
+     [('        staged = name + disable_marker.STAGING_SUFFIX\n',
+       '        target.put(source, name)\n        return target.verify(name, size, digest)\n')],
+     ["test_BK6_local_marker_stages_recovers_and_keeps_a_valid_final",
+      "test_BK6_interrupted_marker_transfer_recovers_local_and_remote_worker"]),
+    ("c15a_r1_disabled_startup_ignores_kms_failure", "RL-1 F-2: bound inactive startup propagates resolution failure",
+     "upms/daemon.py",
+     [('''            except (CopyUnavailable, crypto.KmsUnavailable):
+                if not self.replica.active:
+                    raise
+''', '''            except (CopyUnavailable, crypto.KmsUnavailable):
+                pass
+''')],
+     ["test_RL1_disabled_replica_binding_propagates_startup_kms_failure"]),
+    ("c15a_r1_mode_depends_on_synchronization", "BK-6 F-3: report configured mode independently of protection",
+     "upms/backup.py",
+     [('    mode = effective_mode(cfg)\n', '    mode = effective_mode(cfg) if synchronized else ("archive" if cfg and cfg["targets"] else "none")\n')],
+     ["test_BK6_mode_and_protection_are_independent",
+      "test_BK6_restart_resynchronizes_but_core_is_not_full_protection",
+      "test_BK6_marker_targets_stay_exclusive_through_archive_rotation"]),
+    ("c15a_r1_accept_missing_or_torn_log", "RL-1 F-4: start refuses detected loss with the copy unreachable",
+     "upms/daemon.py",
+     [('''                if not frames or end != len(raw) or len(frames) < recorded:
+                    raise LogError("cannot reconcile a missing or torn local log without the off-site copy") from None
+''', '')],
+     ["test_RL1h_j_unreachable_copy_refuses_start_after_torn_or_missing_local_tail"]),
+    ("c15a_r1_serve_after_position_conflict", "BK-6 SC-I15A-01: stop serving when the fork is detected",
+     "upms/logged.py",
+     [('                    self.replica.log_conflicted = self.replica.startup_replay = True\n', '                    pass\n')],
+     ["test_BK6_frame_boundary_media_loss_stops_serving_on_position_conflict"]),
 ]
 
 

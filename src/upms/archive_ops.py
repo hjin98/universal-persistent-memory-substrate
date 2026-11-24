@@ -190,7 +190,7 @@ class ArchiveOperations:
         Repeating a publication is harmless if the existing bytes are identical.
         """
         inst = self.instance
-        if inst.replica is None or inst.replica.startup_pending:
+        if inst.replica is None or inst.replica.startup_replay:
             return
         if not self.busy.acquire(blocking=False):
             return
@@ -245,10 +245,48 @@ class ArchiveOperations:
 
     @staticmethod
     def _put_marker(target, source, name, size, digest):
+        staged = name + disable_marker.STAGING_SUFFIX
+        with open(source, "rb") as file:
+            expected = file.read()
+        names = target.names()
+        if name in names and target.verify(name, size, digest):
+            if isinstance(target, backup.LocalTarget):
+                target.sync_file(name)
+            if staged in names and expected.startswith(target.head(staged, size + 1)):
+                target.delete(staged)
+            return True
+
+        # The deterministic marker names belong to this authenticated disable
+        # under the exclusive-target binding. Only recover a prefix of these
+        # exact bytes. Leave any other existing data in place.
+        if name in names:
+            observed = target.head(name, size + 1)
+            if len(observed) >= size or not expected.startswith(observed):
+                return False
+        if staged in names and not target.verify(staged, size, digest):
+            observed = target.head(staged, size + 1)
+            if len(observed) >= size or not expected.startswith(observed):
+                return False
+            target.delete(staged)
+            names = [held for held in names if held != staged]
+        if staged not in names:
+            target.put(source, staged)
+        if not target.verify(staged, size, digest):
+            return False
+        if isinstance(target, backup.LocalTarget):
+            target.sync_file(staged)
+        if name in names:
+            target.delete(name)
         try:
-            target.put(source, name)
+            target.move(staged, name)
         except FileExistsError:
-            pass
+            # An occupied final name has priority, including on retry.
+            if not target.verify(name, size, digest):
+                return False
+            if isinstance(target, backup.LocalTarget):
+                target.sync_file(name)
+            target.delete(staged)
+            return True
         return target.verify(name, size, digest)
 
     def retry_status(self):

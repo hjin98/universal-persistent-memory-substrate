@@ -312,7 +312,8 @@ def scan(writer, owner, restore_id, target_ids, *, none=False):
                         known = {n for c in copies if c["may_exist"] for n in c["claimed"]}
                         # A restored inventory may lack newer names. Preserve their existence and
                         # unknown closure; a listing alone cannot authenticate an archive's cut.
-                        untracked = sorted(set(listed) - known)
+                        untracked = sorted(n for n in set(listed) - known
+                                           if archive.NAME.fullmatch(n.removesuffix(".partial")))
                         observation = {"target": tid, "listed_at": utc(backup._now()), "outcome": "listed",
                                        "untracked": untracked}
                     except (OSError, UpmsError):

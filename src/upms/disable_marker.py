@@ -8,8 +8,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from . import canonical
 
-NAME = re.compile(r"^upms-[A-Za-z0-9-]{1,64}-disable-[1-9][0-9]{0,19}\.upmsmark$")
+NAME = re.compile(r"^upms-(?P<instance>[A-Za-z0-9-]{1,64})-disable-[1-9][0-9]{0,19}\.upmsmark$")
+STAGING_SUFFIX = ".partial"
 DOMAIN = b"upms/replica-disable/v1|"
+
+
+def name_matches(name: str, instance: str | None = None) -> bool:
+    matched = NAME.fullmatch(name.removesuffix(STAGING_SUFFIX))
+    return bool(matched and (instance is None or re.fullmatch(re.escape(instance), matched["instance"])))
 
 
 def encode(instance, position, when, signing_key):

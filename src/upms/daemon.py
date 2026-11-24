@@ -147,14 +147,11 @@ class Instance:
         with psycopg.connect(self.core_conninfo, autocommit=True) as conn:
             cfg = backup.current_config(conn, self.cfg.tenant)
         remote = None
+        if self.replica is not None:
+            self.replica.startup_replay = True
         if cfg and cfg["replica_enabled"]:
             if self.replica is None:
                 raise UpmsError("plan_invalid", reason="replica_unconfigured")
-            self.replica.startup_replay = True
-            try:
-                self.replica.enable(self.kms)
-            except crypto.KmsUnavailable:
-                pass
             try:
                 reconcile(self._log_key, local, self.replica.log_copy)
                 remote = self.replica.log_copy
@@ -181,9 +178,10 @@ class Instance:
             try:
                 self.retry_replica()
             except (CopyUnavailable, crypto.KmsUnavailable):
-                pass
+                if not self.replica.active:
+                    raise
             except UpmsError as error:
-                if error.code not in ("replica_unavailable", "recovery_log_unavailable"):
+                if not self.replica.active or error.code not in ("replica_unavailable", "recovery_log_unavailable"):
                     raise
         self.purge = purge.Controller(self.logged, self.index_jobs, self.store,
                                      report_error=lambda error: _log("purge_retry", kind=type(error).__name__),
@@ -209,6 +207,7 @@ class Instance:
         if self._recover_payloads:
             self.complete_key_destructions()
             self.recover_payloads()
+        self.replica.startup_replay = False
 
     def protection(self, conn):
         core = None if self.replica is None else self.replica.status(conn, self.cfg.tenant, self.logged.log, self.kms)

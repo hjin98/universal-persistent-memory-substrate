@@ -373,7 +373,7 @@ PIN_MARGIN_SECONDS = 300            # a build aborts this long before its pin wo
 def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, kms,
           log: rl.RecoveryLog, log_key: bytes, recovery_public_key: str, staging_root: str,
           pg_bin: str, admission: Admission, prefix_deadline_s: float = PREFIX_DEADLINE_SECONDS,
-          poll_s: float = 0.2, effective_mode: str = "archive",
+          poll_s: float = 0.2,
           hook: Callable[[str], None] = lambda point: None,
           clock: Callable[[], float] = time.monotonic,
           archive_id: str | None = None, created: _dt.datetime | None = None,
@@ -420,7 +420,7 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
                            kms=kms, log=log, log_key=log_key, signing_private=signing_private,
                            recovery_public_key=recovery_public_key, workdir=workdir, pg_bin=pg_bin,
                            prefix_deadline_s=prefix_deadline_s, poll_s=poll_s,
-                           effective_mode=effective_mode, hook=hook, clock=clock,
+                           hook=hook, clock=clock,
                            archive_id=archive_id, created=created, name=name, meta=meta, pin_key=key,
                            admission=admission, deadline=deadline)
         except BaseException:
@@ -457,8 +457,10 @@ def _encrypt_bytes(data: bytes, recipient: str) -> bytes:
 
 
 def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_private,
-           recovery_public_key, workdir, pg_bin, prefix_deadline_s, poll_s, effective_mode, hook,
+           recovery_public_key, workdir, pg_bin, prefix_deadline_s, poll_s, hook,
            clock, archive_id, created, name, meta, admission, deadline, pin_key=None) -> Built:
+    from .backup import protection
+
     parts = os.path.join(workdir, "parts")
     for d in ("", "db", "payloads", "keys", "log", "config"):
         os.makedirs(os.path.join(parts, d), mode=0o700, exist_ok=True)
@@ -530,6 +532,7 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
                       "SELECT revision_no, replica_enabled, targets, recovery_public_key,"
                       " signing_public_key FROM canonical.backup_config WHERE tenant_id = %s"
                       " ORDER BY revision_no", (tenant_id,))]
+        protection_at_cut = protection(snap, tenant_id, now=cut_at)
         snap.execute("COMMIT")
     # The key part is encrypted to the recovery key before it is written: no unwrapped key is
     # ever on disk, even if the process dies before the archive is sealed (F-I5B-03).
@@ -565,7 +568,9 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     manifest = {
         "format": FORMAT, "instance": instance, "tenant_id": tenant_id, "archive_id": archive_id,
         "cut": cut, "cut_at": cut_at.isoformat(), "created_at": created.isoformat(),
-        "effective_mode": effective_mode,
+        "effective_mode": protection_at_cut["mode"],
+        "protection": {field: protection_at_cut[field]
+                       for field in ("replica_synchronized", "would_lose", "warnings")},
         "log": {"first": 1 if p else 0, "last": p, "undecided": undecided},
         "closure": closure, "schema": schema, "row_counts": counts,
         "payloads": len(units), "payload_units": units, "payload_bytes": payload_bytes,
@@ -759,6 +764,17 @@ def check_manifest(m: object) -> None:
         and isinstance(m.get("tenant_id"), str) and _is_int(m.get("cut")) \
         and _is_time(m.get("cut_at")) and _is_time(m.get("created_at")) \
         and m.get("effective_mode") in ("none", "archive", "replica")
+    if ok and "protection" in m:
+        protection = m["protection"]
+        ok = (isinstance(protection, dict)
+              and set(protection) == {"replica_synchronized", "would_lose", "warnings"}
+              and isinstance(protection["replica_synchronized"], bool)
+              and isinstance(protection["would_lose"], dict)
+              and protection["would_lose"].get("row") in ("replica", "verified_off_machine", "declared_only", "none")
+              and protection["replica_synchronized"] == (protection["would_lose"]["row"] == "replica")
+              and (not protection["replica_synchronized"] or m["effective_mode"] == "replica")
+              and isinstance(protection["warnings"], list)
+              and all(isinstance(warning, str) for warning in protection["warnings"]))
     log = m.get("log") if ok else None
     ok = ok and isinstance(log, dict) and set(log) == {"first", "last", "undecided"} \
         and _is_int(log["first"]) and _is_int(log["last"]) and isinstance(log["undecided"], list) \

@@ -815,6 +815,23 @@ class ReconcileAfterRestore(test_restore.RestoreCase):
                                    signing_public_key=self.kit.signing_public_key)
         self.assertEqual(result.outcome, "committed", result.result)
 
+    def test_BK6_reconcile_does_not_add_disable_markers_as_copies(self):
+        from upms import disable_marker
+
+        restored, c, writer = self.restored_writer()
+        target = self.local_target()
+        self.configure(writer, [self.target, target])
+        name, raw = disable_marker.encode(writer.instance, 1, backup._now().isoformat(),
+                                          writer.kms.get_secret(archive.SIGNING_SECRET))
+        marker = Path(target["locator"]["path"]) / name
+        marker.write_bytes(raw)
+        result = reconcile.scan(writer, self.owner, restored["restore_id"], [target["target_id"]])
+        self.assertEqual(result["state"], "reconciled")
+        (entry,) = reconcile.provider_entries(c._connection(), self.tenant)
+        self.assertEqual(entry["scans"][0]["untracked"], [])
+        self.assertEqual(entry["residual_entries"], [])
+        self.assertEqual(marker.read_bytes(), raw)
+
     def test_BK5c_none_is_an_explicit_owner_attestation(self):
         restored, c, writer = self.restored_writer()
         identity = restored["restore_id"]

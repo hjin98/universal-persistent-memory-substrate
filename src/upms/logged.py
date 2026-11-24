@@ -58,6 +58,7 @@ from __future__ import annotations
 import datetime as _dt
 import re
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -165,11 +166,25 @@ class LoggedOperations:
 
     # ---------------------------------------------------------------- the operation
 
+    @contextmanager
+    def _operation_lock(self):
+        with self._lock:
+            if self.replica is not None and self.replica.log_conflicted:
+                raise rl.PositionConflict("replica log requires recovery")
+            try:
+                yield
+            except rl.PositionConflict:
+                if self.replica is not None:
+                    self.replica.log_conflicted = self.replica.startup_replay = True
+                raise
+
     def run(self, *, principal: str, request_id: str, operation: str, args: dict,
             transmitter: str | None = None) -> CommitResult:
         handler = self.handlers[operation]
         binding = self.committer.binding(principal, request_id, operation, args)   # validates request_id
-        with self._lock, psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+        with self._operation_lock(), psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+            if self.replica is not None and self.replica.configuration_pending:
+                self._reconcile_replica_configuration(conn)
             if self.replica is not None and self.replica.startup_pending:
                 if operation != "backup_config" or args.get("replica_enabled") is not False:
                     raise UpmsError("recovery_log_unavailable", pending=True, request_id=request_id)
@@ -256,6 +271,27 @@ class LoggedOperations:
             result = self._resolve(entry, request_id=request_id)
             return result
 
+    def _reconcile_replica_configuration(self, conn):
+        """Use the latest committed mode, including after an uncertain switch."""
+        from .backup import current_config
+
+        with self.committer._commit_lock:
+            cfg = current_config(conn, self.committer.tenant_id)
+            replica = self.replica
+            if cfg and cfg["replica_enabled"]:
+                if self.log.offsite is None and not replica.startup_pending:
+                    self.log.configure_offsite(replica.log_copy)
+                try:
+                    replica.enable(self.committer.kms)
+                except crypto.KmsUnavailable:
+                    # The committed mode applies. Canonical writes wait for the member.
+                    pass
+            else:
+                replica.disable(self.committer.kms)
+                if self.log.offsite is not None:
+                    self.log.configure_offsite(None)
+            replica.configuration_pending = False
+
     def _switch_replica(self, entry, conn):
         """Record the owner's switch locally before processing queued operations.
 
@@ -269,36 +305,34 @@ class LoggedOperations:
         if enabled == replica.active:
             return None
         handler = self.handlers["backup_config"]
+        # A stored outcome is resolved from its row, irrespective of its old precondition.
+        if self.committer.stored(conn, entry["request_binding"]) is not None:
+            return None
         if not handler.preconditions_hold(conn, entry):
             return None
         handler.authorize(conn, entry["request_binding"]["principal"], entry["replayable_state"])
         if not enabled:
             replica.hook("replica.mid_disable")
         with self.committer._commit_lock:
-            result = self._resolve(entry, request_id=None, local_switch=True)
-            if result.outcome != "committed":
-                return result
-            if enabled:
-                self.log.configure_offsite(replica.log_copy)
-                replica.active = True
+            replica.configuration_pending = True
+            try:
+                result = self._resolve(entry, request_id=None, local_switch=True)
+            finally:
+                # COMMIT may have succeeded before its reply was lost. Until
+                # this read succeeds, ordinary commits cannot use the old mode.
+                self._reconcile_replica_configuration(conn)
+            if result.outcome == "committed" and enabled:
                 replica.hook("replica.mid_resync")
-                try:
-                    replica.enable(self.committer.kms)
-                except crypto.KmsUnavailable:
-                    # Configuration is durable. The resolver retries the KMS
-                    # copy, and canonical writes cannot acknowledge meanwhile.
-                    pass
-            else:
-                replica.disable(self.committer.kms)
-                self.log.configure_offsite(None)
             self._decide(entry, result, None, local_switch=True)
         return result
 
     def retry_replica(self):
         """Resolve logged work after reconnect, preserving startup's serve gate."""
-        with self._lock:
+        with self._operation_lock():
             if self.replica is None:
                 return
+            with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+                self._reconcile_replica_configuration(conn)
             if self.replica.active:
                 self._finish_pending_disable()
             if self.replica.active:
@@ -317,7 +351,6 @@ class LoggedOperations:
                 self.reload_restore_state()
             self._resolve_before(self.log.head + 1)
             self.complete_implied()
-            self.replica.startup_replay = False
 
     def _finish_pending_disable(self):
         decided = self.log.resolved()
@@ -344,6 +377,9 @@ class LoggedOperations:
     def _stored(self, binding, operation, handler, state, row, request_id) -> CommitResult:
         """A request with a canonical row returns its stored result (§6.2) once its decision,
         if it has a log entry, is durable in both copies; a lost decision is appended."""
+        if self.replica is not None and operation == "backup_config" and row[1] == "committed":
+            with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+                self._reconcile_replica_configuration(conn)
         replay = self.committer.commit_bound(
             binding=binding, operation=operation, result_scope="",
             authorize=lambda t: handler.authorize(t.conn, binding["principal"], state),
@@ -401,6 +437,8 @@ class LoggedOperations:
                                " WHERE tenant_id = %s AND log_position = %s",
                                (self.committer.tenant_id, entry["position"])).fetchone()
             if row is not None:
+                if self.replica is not None and entry["kind"] == "backup_config" and row[0] == "committed":
+                    self._reconcile_replica_configuration(conn)
                 stored = self.committer.open_result(conn, row[1])
         if row is not None:                     # step 3 already ran: decide from its row
             if self.replica is not None and not local_switch:

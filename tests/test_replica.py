@@ -1,9 +1,11 @@
 """Increment 15a branches under F-MODE replica, on an isolated physical standby."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
-import io
+import shutil
 import tempfile
 import threading
 import unittest
@@ -14,7 +16,7 @@ from unittest.mock import patch
 import psycopg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from upms import archive, backup, canonical, config, credentials, crypto, daemon, delivery, refsize
+from upms import archive, archive_ops, backup, backup_worker, canonical, config, credentials, crypto, daemon, delivery, refsize
 from upms import disable_marker, recovery_log as rl, replica, replica_log
 from upms.ids import new_id
 from upms.restore import LOG_KEY_SECRET
@@ -279,7 +281,7 @@ class ReplicaCases(ReplicaFixture):
         self.assertIn("result", self.call("end_send", conn=mcp, right_id=out["right_id"]))
         self.assertEqual(self.call("backup_config_set", **update)["error"], "recovery_log_unavailable")
         self.service.start()
-        self.inst.logged.retry_replica()
+        self.inst.retry_replica()
         self.assertIn("result", self.call("backup_config_set", **update))
         self.assertEqual(self.inst.logged.log.pending, [])
 
@@ -298,7 +300,7 @@ class ReplicaCases(ReplicaFixture):
         self.assertEqual(self.recall(mcp, existing), {"id": 1, "error": "release_unavailable"})
         self.service.start()
         self.resume_standby()
-        self.inst.logged.retry_replica()
+        self.inst.retry_replica()
         saved = self.capture(request)["result"]
         self.assertEqual(saved["outcome"], "committed")
         self.assertEqual(self.capture(request)["result"]["result"], saved["result"])
@@ -391,7 +393,7 @@ class ReplicaCases(ReplicaFixture):
             self.assertEqual(backup.current_config(primary, self.tenant)["revision_no"], 2)
         self.assertEqual(self.call("backup_config_set", **update)["error"], "replica_unavailable")
         self.sql("SELECT pg_wal_replay_resume()", dsn=standby_admin)
-        self.inst.logged.retry_replica()
+        self.inst.retry_replica()
         self.assertIn("result", self.call("backup_config_set", **update))
 
     def test_BK6_disable_overtakes_pending_work_and_signed_marker_survives_restart(self):
@@ -446,15 +448,18 @@ class ReplicaCases(ReplicaFixture):
         self.start_instance()
         pending = self.call("backup_status")["result"]
         self.assertTrue(pending["configured_replica"])
+        self.assertEqual(pending["mode"], "replica")
         self.assertEqual(pending["replica_core"], "resynchronizing")
         self.assertEqual(pending["would_lose"]["row"], "none")
         self.assertEqual(self.capture()["error"], "recovery_log_unavailable")
         self.resume_standby()
         self.service.start()
-        self.inst.logged.retry_replica()
+        self.inst.retry_replica()
         ready = self.call("status")["result"]["protection"]
         self.assertEqual(ready["replica_core"], "core_synchronized")
         self.assertFalse(ready["replica_synchronized"])
+        self.assertEqual(ready["mode"], "replica")
+        self.assertIn("no_verified_off_machine_copy", ready["warnings"])
         self.assertEqual(ready["would_lose"]["row"], "none")
         with psycopg.connect(self.core_dsn, autocommit=True) as primary:
             self.assertEqual(backup.protection(primary, self.tenant, replica_synchronized=True)
@@ -462,6 +467,222 @@ class ReplicaCases(ReplicaFixture):
         self.assertEqual(self.sql("SELECT revision_id FROM canonical.event WHERE revision_id = %s",
                                   (revision,), dsn=self.secondary_dsn), [(revision,)])
         self.assertEqual(self.inst.replica.log_copy.frames(), self.inst.logged.log.local.frames())
+
+    def test_BK6_committed_enable_survives_lost_reply_in_live_daemon(self):
+        for background_first in (False, True):
+            with self.subTest(background_first=background_first):
+                request = self.backup_args(True)
+                self.halt_standby()
+                self.lose_switch_reply(request)
+                self.assertTrue(self.inst.replica.active)
+                self.assertTrue(self.kms.secondary_current())
+                self.assertIs(self.inst.logged.log.offsite, self.inst.replica.log_copy)
+                self.assertEqual(self.capture()["error"], "replica_unavailable")
+                self.resume_standby()
+                if background_first:
+                    self.inst.retry_replica()
+                    self.assert_switch_decided(request)
+                result = self.call("backup_config_set", **request)["result"]
+                self.assertEqual(result["revision_no"], request["expected_revision"] + 1)
+                self.inst.retry_replica()
+                self.assert_switch_decided(request)
+                self.assertIn("result", self.capture())
+                self.assertIn("result", self.set_replica(False))
+                self.assertIn("result", self.call("backup_config_set", **request))
+                self.assertFalse(self.inst.replica.active)
+
+    def test_BK6_committed_disable_survives_lost_reply_in_live_daemon(self):
+        for background_first in (False, True):
+            with self.subTest(background_first=background_first):
+                self.enable()
+                request = self.backup_args(False)
+                self.halt_standby()
+                self.service.stop()
+                self.lose_switch_reply(request)
+                self.assertFalse(self.inst.replica.active)
+                self.assertFalse(self.kms.secondary_current())
+                self.assertIsNone(self.inst.logged.log.offsite)
+                self.assertIn("result", self.capture())
+                if background_first:
+                    self.inst.retry_replica()
+                    self.assert_switch_decided(request)
+                result = self.call("backup_config_set", **request)["result"]
+                self.assertEqual(result["revision_no"], request["expected_revision"] + 1)
+                self.inst.retry_replica()
+                self.assert_switch_decided(request)
+                self.service.start()
+                self.resume_standby()
+                self.enable()
+                self.assertIn("result", self.call("backup_config_set", **request))
+                self.assertTrue(self.inst.replica.active)
+                self.assertIn("result", self.set_replica(False))
+
+    def lose_switch_reply(self, request):
+        def lose_reply(point):
+            if point != "replica.after_switch_commit":
+                return
+            with psycopg.connect(self.core_dsn, autocommit=True) as primary:
+                cfg = backup.current_config(primary, self.tenant)
+                self.assertEqual(cfg["revision_no"], request["expected_revision"] + 1)
+                self.assertEqual(cfg["replica_enabled"], request["replica_enabled"])
+            self.assertNotEqual(self.inst.replica.active, request["replica_enabled"])
+            raise psycopg.OperationalError("injected lost COMMIT reply")
+
+        instance = self.inst
+        with patch.object(instance.replica, "hook", side_effect=lose_reply), self.assertRaises(psycopg.OperationalError):
+            self.call("backup_config_set", **request)
+        self.assertIs(self.inst, instance)
+
+    def assert_switch_decided(self, request):
+        binding = self.inst.committer.binding(self.ids["owner"], request["request_id"], "backup_config", {})
+        log = self.inst.logged.log
+        positions = [e.position for e in log.entries()
+                     if e.body.get("request_binding", {}).get("request_ref") == binding["request_ref"]]
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(log.resolved()[positions[0]].body["kind"], "commit")
+
+    def test_RL1_disabled_replica_binding_propagates_startup_kms_failure(self):
+        request = self.backup_args(False)
+        with patch.object(self.inst.logged, "_resolve", side_effect=OSError("injected interruption")):
+            with self.assertRaises(OSError):
+                self.call("backup_config_set", **request)
+
+        def unavailable(*_):
+            self.assertTrue(self.inst.replica.startup_replay)
+            self.assertFalse(self.inst.replica.active)
+            raise crypto.KmsUnavailable("fixture")
+
+        with patch.object(self.kms, "wrap", side_effect=unavailable), self.assertRaises(crypto.KmsUnavailable):
+            self.start_instance()
+        self.assertIsNone(self.inst.archives)
+        self.start_instance()
+        self.assertIn("result", self.call("backup_config_set", **request))
+        self.assertFalse(self.inst.replica.startup_replay)
+
+    def test_RL1h_j_unreachable_copy_refuses_start_after_torn_or_missing_local_tail(self):
+        self.enable()
+        self.assertIn("result", self.set_replica(True))
+        good = Path(self.cfg.local_log).read_bytes()
+        frames, _ = rl.read_frames(good)
+        self.assertEqual(len(frames), 4)
+        self.service.stop()
+        for damage in (good[:-1], b"", b"".join(frames[:-2])):
+            with self.subTest(size=len(damage)):
+                self.close_instance()
+                Path(self.cfg.local_log).write_bytes(damage)
+                with self.assertRaises(rl.LogError):
+                    self.start_instance()
+                self.assertIsNone(self.inst.logged)
+                self.assertIsNone(self.inst.archives)
+                self.assertEqual(Path(self.cfg.local_log).read_bytes(), damage)
+        self.service.start()
+        self.start_instance()
+        self.assertIn("result", self.capture())
+
+    def test_BK6_frame_boundary_media_loss_stops_serving_on_position_conflict(self):
+        self.enable()
+        local = Path(self.cfg.local_log)
+        old_prefix = local.read_bytes()
+        request = self.backup_args(True)
+        point = delivery.Failpoints({"replica.before_canonical": "fail"})
+        with patch.object(self.inst.replica, "hook", side_effect=point.hit):
+            with self.assertRaises(delivery._Injected):
+                self.call("backup_config_set", **request)
+        remote_frames = self.inst.replica.log_copy.frames()
+        self.assertEqual(len(remote_frames), len(rl.read_frames(old_prefix)[0]) + 1)
+        self.close_instance()
+        local.write_bytes(old_prefix)
+        self.service.stop()
+        self.start_instance()
+        self.assertEqual(self.capture()["error"], "recovery_log_unavailable")
+        self.assertIn("result", self.set_replica(False))
+        self.inst.retry_replica()
+        self.assertIn("result", self.capture())
+        self.service.start()
+        with self.assertRaises(rl.PositionConflict):
+            self.set_replica(True)
+        self.assertTrue(self.inst.replica.log_conflicted)
+        self.assertEqual(self.capture()["error"], "recovery_log_unavailable")
+        with self.assertRaises(rl.PositionConflict):
+            self.inst.retry_replica()
+        self.assertEqual(self.inst.replica.log_copy.frames(), remote_frames)
+
+    def marker_targets(self):
+        local, remote = (Path(self.root) / part for part in ("archive-local", "archive-remote"))
+        local.mkdir()
+        remote.mkdir()
+        config_dir = Path(self.cfg.owner_dir) / "backup"
+        config_dir.mkdir(mode=0o700)
+        rclone_config = config_dir / "rclone.conf"
+        rclone_config.write_text("[fixture]\ntype = local\n")
+        rclone_config.chmod(0o600)
+        settings = [
+            {"target_id": new_id(), "class": "local", "policy": "single", "locator": {"path": str(local)}},
+            {"target_id": new_id(), "class": "remote", "policy": "dated", "keep_latest": 1,
+             "locator": {"remote": "fixture", "path": str(remote), "backend": "local"}},
+        ]
+        offer = backup.offer_kit(self.kms, self.tenant)
+        self.cli._kit_public = (offer.kit.recovery_recipient, offer.kit.signing_public_key, offer.code)
+        self.enable(targets=settings, confirmation=offer.code)
+        return local, remote, offer.kit
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires the F-REMOTE local backend")
+    def test_BK6_marker_targets_stay_exclusive_through_archive_rotation(self):
+        local, remote, kit = self.marker_targets()
+        outcomes = self.call("backup_run")["result"]["outcomes"]
+        self.assertEqual([row["state"] for row in outcomes], ["current", "current"])
+        (name,) = local.glob("*.upmsarc")
+        scratch = tempfile.TemporaryDirectory(dir=self.root)
+        self.addCleanup(scratch.cleanup)
+        verified = archive.validate(str(name), kit, os.path.join(scratch.name, "validated"),
+                                    pg_bin=self.cfg.pg_bin)
+        self.assertEqual(verified.manifest["effective_mode"], "replica")
+        protection = verified.manifest["protection"]
+        self.assertFalse(protection["replica_synchronized"])
+        self.assertEqual(protection["would_lose"]["row"], "none")
+        self.assertIn("no_verified_off_machine_copy", protection["warnings"])
+
+        self.assertIn("result", self.set_replica(False))
+        self.inst.archives.publish_disable_markers()
+        old_markers = {path: next(path.glob("*.upmsmark")).read_bytes() for path in (local, remote)}
+        for _ in range(2):
+            outcomes = self.call("backup_run")["result"]["outcomes"]
+            self.assertEqual([row["state"] for row in outcomes], ["current", "current"])
+        for path, marker in old_markers.items():
+            self.assertEqual([p.read_bytes() for p in path.glob("*.upmsmark")], [marker])
+            self.assertEqual(len(list(path.glob("*.upmsarc"))), 1)
+            self.assertEqual(len(list(path.iterdir())), 2)
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires the F-REMOTE local backend")
+    def test_BK6_interrupted_marker_transfer_recovers_local_and_remote_worker(self):
+        local, remote, _ = self.marker_targets()
+        self.assertIn("result", self.set_replica(False))
+
+        def interrupted_move(path):
+            def move(target, staged, final):
+                partial = Path(self.root) / "interrupted"
+                partial.write_bytes((path / staged).read_bytes()[:17])
+                target.put(str(partial), final)
+                raise OSError("injected interruption during transfer")
+            return move
+
+        with patch.object(backup.LocalTarget, "move", interrupted_move(local)), \
+                patch.object(backup_worker.Remote, "move", interrupted_move(remote)):
+            self.inst.archives.publish_disable_markers()
+        for path in (local, remote):
+            (failed,) = path.glob("*.upmsmark")
+            self.assertEqual(len(failed.read_bytes()), 17)
+            self.assertTrue(Path(str(failed) + ".partial").is_file())
+        self.inst.archives.publish_disable_markers()
+        expected = []
+        for path in (local, remote):
+            (marker,) = path.iterdir()
+            expected.append(marker.read_bytes())
+            doc = json.loads(expected[-1])
+            signing = self.kms.get_secret(archive.SIGNING_SECRET)
+            Ed25519PrivateKey.from_private_bytes(signing).public_key().verify(
+                bytes.fromhex(doc["signature"]), disable_marker.DOMAIN + canonical.dumps(doc["marker"]))
+        self.assertEqual(expected[0], expected[1])
 
     def test_V4_X18_new_scope_key_is_secondary_durable_before_first_wrap(self):
         self.enable()
@@ -501,6 +722,78 @@ class ReplicaMarkerLogic(unittest.TestCase):
                                           "time": "2026-11-23T14:30:00+00:00"})
         Ed25519PrivateKey.from_private_bytes(signing).public_key().verify(
             bytes.fromhex(body["signature"]), disable_marker.DOMAIN + canonical.dumps(body["marker"]))
+
+
+    def test_BK6_preflight_accepts_only_this_instances_marker_names(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = backup._check_target({"target_id": new_id(), "class": "local", "policy": "single",
+                                           "locator": {"path": root}})
+            identity = target["target_id"]
+            writer = SimpleNamespace(instance="fixture-1", transfer=None, rclone="unused",
+                                     _history=lambda _: ({identity: {backup.physical_place(target, None)}},
+                                                         {identity: {backup._binding(target)}}),
+                                     copies=lambda: [])
+            cfg = {"targets": [target]}
+            good = Path(root) / "upms-fixture-1-disable-12.upmsmark"
+            good.touch()
+            Path(str(good) + ".partial").touch()
+            self.assertIsNone(backup.Writer._preflight(writer, cfg, [target], None)[0][2])
+            for name in ("upms-fixture-10-disable-12.upmsmark", "upms-fixture-1-disable-0.upmsmark"):
+                foreign = Path(root) / name
+                foreign.touch()
+                self.assertEqual(backup.Writer._preflight(writer, cfg, [target], None)[0][2],
+                                 "target_not_exclusive")
+                foreign.unlink()
+
+    def test_BK6_local_marker_stages_recovers_and_keeps_a_valid_final(self):
+        name, encoded = disable_marker.encode("fixture", 19, "2026-11-23T14:30:00Z", bytes(32))
+        digest = hashlib.sha256(encoded).hexdigest()
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "source"
+            source.write_bytes(encoded)
+            folder = Path(root) / "target"
+            folder.mkdir()
+            target = backup.LocalTarget("fixture", str(folder))
+            final = folder / name
+            staged = folder / (name + disable_marker.STAGING_SUFFIX)
+
+            def interrupt(staging, destination):
+                self.assertEqual(staging, staged.name)
+                self.assertEqual(destination, final.name)
+                self.assertEqual(staged.read_bytes(), encoded)
+                final.write_bytes(encoded[:17])
+                raise OSError("injected interruption")
+
+            publish = archive_ops.ArchiveOperations._put_marker
+            with patch.object(target, "move", side_effect=interrupt), self.assertRaises(OSError):
+                publish(target, str(source), name, len(encoded), digest)
+            self.assertEqual(final.read_bytes(), encoded[:17])
+            self.assertTrue(publish(target, str(source), name, len(encoded), digest))
+            self.assertEqual(final.read_bytes(), encoded)
+            self.assertFalse(staged.exists())
+            identity = final.stat().st_ino
+            self.assertTrue(publish(target, str(source), name, len(encoded), digest))
+            self.assertEqual(final.stat().st_ino, identity)
+
+
+    def test_BK6_mode_and_protection_are_independent(self):
+        class EmptyRows(list):
+            def fetchall(self):
+                return self
+
+        conn = SimpleNamespace(execute=lambda *args: EmptyRows())
+        cfg = {"replica_enabled": True, "targets": []}
+        with patch.object(backup, "current_config", return_value=cfg):
+            pending = backup.protection(conn, "fixture")
+            healthy = backup.protection(conn, "fixture", replica_synchronized=True)
+        self.assertEqual(pending["mode"], healthy["mode"])
+        self.assertEqual(pending["mode"], "replica")
+        self.assertFalse(pending["replica_synchronized"])
+        self.assertEqual(pending["would_lose"]["row"], "none")
+        self.assertEqual(pending["warnings"], ["no_verified_off_machine_copy"])
+        self.assertTrue(healthy["replica_synchronized"])
+        self.assertEqual(healthy["would_lose"]["row"], "replica")
+        self.assertEqual(healthy["warnings"], [])
 
 
 class ReplicaKmsLogic(unittest.TestCase):

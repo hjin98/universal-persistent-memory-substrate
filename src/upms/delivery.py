@@ -61,7 +61,7 @@ class Failpoints:
              "capture.after_stage", "capture.after_commit_before_rename",
              "redact.after_stage", "commit.mid_canonical_transaction",
              "replica.mid_disable", "replica.mid_resync", "replica.after_local_append",
-             "replica.before_canonical", "replica.before_decision")
+             "replica.before_canonical", "replica.before_decision", "replica.after_switch_commit")
 
     def __init__(self, armed: dict[str, str] | None = None, log: Callable[[str], None] | None = None) -> None:
         self.armed = dict(armed or {})

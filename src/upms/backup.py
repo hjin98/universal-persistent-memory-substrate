@@ -93,7 +93,7 @@ from typing import Callable, Protocol
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import archive, crypto
+from . import archive, crypto, disable_marker
 from .committer import Txn
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -875,6 +875,14 @@ class LocalTarget:
         except OSError:
             return False
 
+    def sync_file(self, name: str) -> None:
+        fd = os.open(os.path.join(self.path, name), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_dir(self.path)
+
     def move(self, src_name: str, dst_name: str) -> None:
         # A hard link fails if the new name exists, so nothing is renamed onto a name (F-D442-04).
         os.link(os.path.join(self.path, src_name), os.path.join(self.path, dst_name))
@@ -1411,7 +1419,7 @@ class Writer:
           (an enforced restriction: one remote target per provider type while the other may
           hold copies);
         * ``target_not_exclusive``: the target folder, local or remote, holds a name that is not
-          this instance's archive (the exclusive folder of reading I-21)."""
+          this instance's archive or disable marker (readings I-21 and I-160)."""
         dump = (config.config_dump() if config is not None else None) if self.transfer is not None else (
             rclone_config_dump(config, self.rclone))
         places, bindings = self._history(dump)
@@ -1451,7 +1459,8 @@ class Writer:
                     tgt = open_target(t, rclone_config=config, rclone=self.rclone)
                 tgt.storage_dir = storage_dir(t, dump)
                 tgt.off_machine = away
-                foreign = [n for n in tgt.names() if not own.fullmatch(n)]
+                foreign = [n for n in tgt.names()
+                           if not (own.fullmatch(n) or disable_marker.name_matches(n, self.instance))]
                 if foreign:
                     out.append((t, None, "target_not_exclusive"))
                     continue
@@ -1580,7 +1589,7 @@ class Writer:
                 recovery_public_key=cfg["recovery_public_key"], staging_root=self.staging_root,
                 pg_bin=self.pg_bin, admission=self.admission,
                 prefix_deadline_s=self.prefix_deadline_s, poll_s=self.poll_s,
-                effective_mode=effective_mode(cfg), hook=self.hook, archive_id=archive_id, created=created,
+                hook=self.hook, archive_id=archive_id, created=created,
                 pin_seconds=self.pin_seconds, build_seconds=self.build_seconds)
         except UpmsError as e:
             if e.code != "archive_failed" or e.fields.get("reason") == "disk_reserve":
@@ -1660,10 +1669,10 @@ def discover(target: Target, kit: archive.Kit, workdir: str, *,
 
 # ==================================================================== protection statement (§14.5)
 
-def effective_mode(cfg: dict | None, *, replica_synchronized: bool = False) -> str:
+def effective_mode(cfg: dict | None) -> str:
     if cfg is None:
         return "none"
-    if cfg["replica_enabled"] and replica_synchronized:
+    if cfg["replica_enabled"]:
         return "replica"
     return "archive" if cfg["targets"] else "none"
 
@@ -1686,7 +1695,7 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
     cfg = current_config(conn, tenant_id)
     configured_replica = bool(cfg and cfg["replica_enabled"])
     synchronized = configured_replica and replica_synchronized
-    mode = effective_mode(cfg, replica_synchronized=synchronized)
+    mode = effective_mode(cfg)
     targets_out = []
     newest: dict[str, dict | None] = {"remote": None, "declared_off_machine": None}
     any_failed_last = False
@@ -1746,7 +1755,7 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
                 newest[bucket] = cand
     off = newest["remote"]
     warnings = []
-    if mode != "replica":
+    if not synchronized:
         if off is None:
             warnings.append("no_verified_off_machine_copy")
         elif now - off["_at"] > 2 * off["_period"]:
@@ -1774,12 +1783,12 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
             "warnings": warnings,
             "l0_line": None if not warnings else
                 f"Backup: {'; '.join(lines[w] for w in warnings)}; see upms backup status",
-            "would_lose": _would_lose(mode, public(off), public(newest["declared_off_machine"]))}
+            "would_lose": _would_lose(synchronized, public(off), public(newest["declared_off_machine"]))}
 
 
-def _would_lose(mode: str, off: dict | None, declared: dict | None) -> dict:
+def _would_lose(replica_synchronized: bool, off: dict | None, declared: dict | None) -> dict:
     """Core 6.29 §12.7's row for this configuration."""
-    if mode == "replica":
+    if replica_synchronized:
         return {"row": "replica", "text": "nothing acknowledged"}
     if off is not None:
         q = "" if off["closure"]["closure"] == "closed" else \

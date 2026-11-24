@@ -77,6 +77,8 @@ class Core:
         self.kms_ready = False
         self.startup_pending = False
         self.startup_replay = False
+        self.configuration_pending = False
+        self.log_conflicted = False
         self.hook = lambda name: None
 
     def enable(self, kms):
@@ -91,10 +93,14 @@ class Core:
 
     @contextmanager
     def transaction(self, conn, tenant, *, local_only=False):
+        if self.log_conflicted or (self.configuration_pending and not local_only):
+            raise UpmsError("replica_unavailable")
         if not self.active or local_only:
             with conn.transaction():
                 conn.execute("SET LOCAL synchronous_commit = local")
                 yield
+            if local_only and self.configuration_pending:
+                self.hook("replica.after_switch_commit")
             return
 
         if self.startup_pending or not self.kms_ready:
@@ -130,7 +136,8 @@ class Core:
     def status(self, conn, tenant, log, kms):
         if not self.active:
             return "disabled"
-        if self.startup_pending or self.startup_replay or not self.kms_ready or log.pending:
+        if (self.startup_pending or self.startup_replay or self.configuration_pending
+                or not self.kms_ready or log.pending):
             return "resynchronizing"
         try:
             if not kms.secondary_current():

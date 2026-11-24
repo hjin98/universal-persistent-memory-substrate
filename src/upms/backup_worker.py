@@ -119,7 +119,7 @@ def start(config, tenant, lock_fd, *, rclone="rclone"):
 
 def _name(value):
     if not isinstance(value, str) or not (archive.NAME.fullmatch(value.removesuffix(".partial"))
-                                               or disable_marker.NAME.fullmatch(value)):
+                                               or disable_marker.name_matches(value)):
         raise ValueError("archive name")
     return value
 
