@@ -180,10 +180,16 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
     def configure(self, targets):
         kit = backup.offer_kit(self.kms, self.tenant)
         kit.activate(self.inst.logged, owner=self.ids["owner"], typed_code=kit.code, targets=targets)
-        self.addCleanup(backup.set_config, self.inst.logged, owner=self.ids["owner"], replica_enabled=False,
-                        targets=[], recovery_public_key=kit.kit.recovery_recipient,
+        self.addCleanup(self.clear_backup_targets, recovery_public_key=kit.kit.recovery_recipient,
                         signing_public_key=kit.kit.signing_public_key)
         return kit.kit
+
+    def clear_backup_targets(self, *, recovery_public_key=None, signing_public_key=None):
+        # Resolve the log owner at cleanup time because the test may restart the daemon.
+        result = backup.set_config(self.inst.logged, owner=self.ids["owner"], replica_enabled=False,
+                                   targets=[], recovery_public_key=recovery_public_key,
+                                   signing_public_key=signing_public_key)
+        self.assertEqual(result.outcome, "committed", result.result)
 
     def test_BK8_reauthentication_and_kit_leave_no_secret_in_the_log(self):
         direct = self.connection("cli")
@@ -199,8 +205,7 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         self.assertEqual(wrong["reason"], "kit_not_confirmed")
         saved = self.ok(direct, "backup_config_set", request_id=new_id(), targets=[target], confirmation=code,
                         **auth)
-        self.addCleanup(backup.set_config, self.inst.logged, owner=self.ids["owner"], replica_enabled=False,
-                        targets=[], recovery_public_key=None, signing_public_key=None)
+        self.addCleanup(self.clear_backup_targets)
         self.assertGreater(saved["revision_no"], 0)
         log = json.dumps([e.body for e in self.inst.logged.log.entries()])
         self.assertIn("backup_config", log)

@@ -865,13 +865,18 @@ class Repairs(BackupCase):
             if point == "archive.before_encrypt":
                 time.sleep(1.2)
         out = self.writer(rclone_config=self.rclone_conf, hook=slow).run()[0]
-        p = backup.protection(self.committer._connection(), self.tenant)
+        conn = self.committer._connection()
+        with conn.transaction():
+            conn.execute("SET LOCAL TIME ZONE 'America/Chicago'")
+            p = backup.protection(conn, self.tenant)
         off = p["newest_verified_off_machine"]
         cut_at, current_at = self.sql("SELECT cut_at, current_at FROM canonical.backup_inventory WHERE name = %s",
                                       (out.name,))[0]
-        self.assertEqual(off["cut_at"], cut_at.isoformat())
+        rendered_cut = dt.datetime.fromisoformat(off["cut_at"])
+        self.assertEqual(rendered_cut, cut_at)
+        self.assertEqual(rendered_cut.utcoffset(), dt.timedelta(0))
         self.assertLess(cut_at, current_at - dt.timedelta(seconds=1))
-        self.assertIn(cut_at.isoformat(), p["would_lose"]["text"])
+        self.assertIn(cut_at.astimezone(dt.timezone.utc).isoformat(), p["would_lose"]["text"])
         self.assertEqual(off["closure"], {"closure": "closed"})
         self.assertIn("closure", p["targets"][0]["last_verified_success"])
         # A copy that stops being current stops counting, though its success stays in history.
