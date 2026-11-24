@@ -162,7 +162,7 @@ def _clean_fields(txn, refs):
         " AND subject_ref = ANY(%s)", (txn.position, tenant, refs + results))
 
 
-def _step(txn, jobs, store, row):
+def _step(txn, jobs, store, row, hook):
     conn, tenant = txn.conn, txn.tenant_id
     identity = row["deletion_id"]
     if archive.pinned(conn, tenant):
@@ -181,6 +181,7 @@ def _step(txn, jobs, store, row):
     if row["rewrite_segments"]:
         segment, *rest = row["rewrite_segments"]
         _rewrite(txn, jobs, segment)
+        hook("purge.mid_rewrite")
         conn.execute("UPDATE canonical.deletion SET rewrite_segments = %s WHERE tenant_id = %s AND deletion_id = %s",
                      (Jsonb(rest), tenant, identity))
         return
@@ -202,6 +203,9 @@ def _step(txn, jobs, store, row):
     _clean_fields(txn, refs)
     surfaces = [{"surface": s["surface"], "state": "complete", "committed_at": deletion._utc(txn.committed_at)}
                 for s in row["surfaces"] if s["surface"] != "keys"]
+    if not any(s["surface"] == "result_records" for s in surfaces):
+        surfaces.append({"surface": "result_records", "state": "complete",
+                         "committed_at": deletion._utc(txn.committed_at)})
     surfaces += [{"surface": "keys", "state": "destroy_pending"},
                  {"surface": "logs", "state": "content_free"}]
     conn.execute("UPDATE canonical.deletion SET state = 'purged_live', purged_position = %s, surfaces = %s"
@@ -209,9 +213,10 @@ def _step(txn, jobs, store, row):
 
 
 class Controller:
-    def __init__(self, ops, jobs, store, *, report_error=None):
+    def __init__(self, ops, jobs, store, *, report_error=None, hook=lambda _: None):
         self.ops, self.committer, self.jobs, self.store = ops, ops.committer, jobs, store
         self.report_error = report_error
+        self.hook = hook
 
     def tick(self):
         """Process schedules and at most one catalogued segment per tick."""
@@ -288,7 +293,7 @@ class Controller:
             return
 
         def step(txn):
-            _step(txn, self.jobs, self.store, deletion._row(txn.conn, txn.tenant_id, identity))
+            _step(txn, self.jobs, self.store, deletion._row(txn.conn, txn.tenant_id, identity), self.hook)
 
         try:
             self.committer.internal(step)

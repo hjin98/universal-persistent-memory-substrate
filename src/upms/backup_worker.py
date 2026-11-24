@@ -1,0 +1,228 @@
+"""The upms-backup transfer process. Its private socket carries only sealed files and target metadata."""
+from __future__ import annotations
+
+import argparse
+import os
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager
+
+from . import archive, backup
+from .errors import UpmsError
+from .process import disable_dumps
+from .protocol import ProtocolError, read_frame, write_frame
+
+
+class Transfer:
+    def __init__(self, sock, process):
+        self.sock, self.process = sock, process
+        self.wire = sock.makefile("rwb")
+
+    def call(self, operation, *, source=None, **args):
+        try:
+            write_frame(self.wire, {"operation": operation, **args})
+            if source is not None:
+                if read_frame(self.wire) != {"ready": True}:
+                    raise ProtocolError("transfer did not accept the sealed file")
+                with open(source, "rb") as sealed:
+                    socket.send_fds(self.sock, [b"A"], [sealed.fileno()])
+            result = read_frame(self.wire)
+        except (OSError, ProtocolError):
+            raise UpmsError("archive_failed", reason="target_unavailable") from None
+        if result is None or "error" in result:
+            if result == {"error": "name_exists"}:
+                raise FileExistsError
+            raise UpmsError("archive_failed", reason="target_unavailable")
+        return result["value"]
+
+    def config_dump(self):
+        return self.call("config_dump")
+
+    def target(self, settings):
+        return Remote(self, settings)
+
+    def abort(self):
+        # Kill the transfer and its rclone children together. The supervisor waits on
+        # the child before another run can take the archive writer lock.
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+class Remote:
+    remote = True
+
+    def __init__(self, transfer, settings):
+        self.transfer, self.settings = transfer, settings
+        self.target_id = settings["target_id"]
+        self.can_move = settings["locator"]["can_move"]
+
+    def names(self):
+        return self.transfer.call("names", target=self.settings)
+
+    def head(self, name, size):
+        return bytes.fromhex(self.transfer.call("head", target=self.settings, name=name, size=size))
+
+    def put(self, src, name):
+        self.transfer.call("put", target=self.settings, name=name, source=src)
+
+    def verify(self, name, size, sha256):
+        return self.transfer.call("verify", target=self.settings, name=name, size=size, sha256=sha256)
+
+    def move(self, src_name, dst_name):
+        self.transfer.call("move", target=self.settings, name=src_name, destination=dst_name)
+
+    def delete(self, name):
+        self.transfer.call("delete", target=self.settings, name=name)
+
+
+@contextmanager
+def start(config, tenant, lock_fd, *, rclone="rclone"):
+    parent, child = socket.socketpair()
+    with parent, child:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-m", "upms.backup_worker", "--socket-fd", str(child.fileno()),
+                 "--lock-fd", str(lock_fd), "--tenant", tenant, "--config", config, "--rclone", rclone],
+                start_new_session=True, pass_fds=(child.fileno(), lock_fd),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={key: os.environ[key] for key in ("PATH", "PYTHONPATH") if key in os.environ})
+        except OSError:
+            raise UpmsError("archive_failed", reason="target_unavailable") from None
+        child.close()
+        transfer = Transfer(parent, proc)
+        try:
+            yield transfer
+        finally:
+            try:
+                transfer.call("close")
+            except UpmsError:
+                pass
+            finally:
+                try:
+                    transfer.wire.close()
+                except OSError:
+                    pass
+                parent.close()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                transfer.abort()
+                proc.wait()
+
+
+def _name(value):
+    if not isinstance(value, str) or not archive.NAME.fullmatch(value.removesuffix(".partial")):
+        raise ValueError("archive name")
+    return value
+
+
+def _put(target, name, sock, wire):
+    write_frame(wire, {"ready": True})
+    data, fds, flags, _ = socket.recv_fds(sock, 1, 1, socket.MSG_CMSG_CLOEXEC)
+    try:
+        if data != b"A" or len(fds) != 1 or flags & socket.MSG_CTRUNC:
+            raise ProtocolError("sealed file descriptor")
+        if name in target.names():
+            raise FileExistsError
+        target._rc("copyto", "--ignore-existing", "--copy-links",
+                   f"/proc/self/fd/{fds[0]}", f"{target.base}/{name}", pass_fds=(fds[0],))
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def serve(sock, config, rclone, closed):
+    with sock.makefile("rwb") as wire:
+        while (req := read_frame(wire)) is not None:
+            operation = req["operation"]
+            if operation == "close":
+                closed.set()
+                write_frame(wire, {"value": None})
+                return
+            if operation == "config_dump":
+                write_frame(wire, {"value": backup.rclone_config_dump(config, rclone)})
+                continue
+            # Only the parent can use this private socket.
+            settings = backup._check_target(req["target"])
+            if settings["class"] != "remote":
+                raise ProtocolError("remote target required")
+            try:
+                target = backup.open_target(settings, rclone_config=config, rclone=rclone)
+                name = _name(req["name"]) if operation != "names" else None
+                if operation == "names":
+                    value = target.names()
+                elif operation == "put":
+                    value = _put(target, name, sock, wire)
+                elif operation == "head":
+                    value = target.head(name, min(req["size"], len(archive.MAGIC) + archive.MAX_HEADER)).hex()
+                elif operation == "verify":
+                    value = target.verify(name, req["size"], req["sha256"])
+                elif operation == "move":
+                    value = target.move(name, _name(req["destination"]))
+                elif operation == "delete":
+                    value = target.delete(name)
+                else:
+                    raise ProtocolError("unknown transfer operation")
+                result = {"value": value}
+            except FileExistsError:
+                result = {"error": "name_exists"}
+            except (OSError, UpmsError, subprocess.TimeoutExpired):
+                result = {"error": "target_unavailable"}
+            write_frame(wire, result)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="upms-backup")
+    parser.add_argument("--socket-fd", type=int, required=True)
+    parser.add_argument("--lock-fd", type=int, required=True)
+    parser.add_argument("--tenant", required=True)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--rclone", required=True)
+    args = parser.parse_args(argv)
+    disable_dumps()
+    os.set_inheritable(args.lock_fd, False)
+    sock = socket.socket(fileno=args.socket_fd)
+    os.set_inheritable(args.socket_fd, False)
+    private = os.path.dirname(args.config)
+    try:
+        info = os.lstat(private)
+        usable = stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
+    except OSError:
+        usable = False
+    config, scratch = None, None
+    if usable:
+        backup._sweep_snapshots(args.config, args.tenant)
+        config, scratch = backup._snapshot_config(args.config, args.tenant)
+    # If upmsd dies mid-transfer, stop rclone before relinquishing its inherited
+    # writer lock. A server-side write may still have left a claimed copy.
+    closed = threading.Event()
+
+    def watch_parent():
+        watch = select.poll()
+        watch.register(sock, select.POLLHUP | select.POLLRDHUP)
+        watch.poll()
+        if not closed.is_set():
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+
+    try:
+        with sock:
+            threading.Thread(target=watch_parent, daemon=True).start()
+            serve(sock, config, args.rclone, closed)
+    finally:
+        if scratch is not None:
+            import shutil
+
+            shutil.rmtree(scratch, ignore_errors=True)
+        os.close(args.lock_fd)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

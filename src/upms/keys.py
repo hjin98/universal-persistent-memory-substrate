@@ -35,7 +35,7 @@ from typing import Callable
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import archive, crypto
+from . import archive, crypto, reconcile
 from .committer import Committer, Txn
 from .errors import UpmsError
 from .ids import new_id
@@ -210,10 +210,13 @@ def _abandon(committer: Committer, ref: str) -> bool:
 def _archive_copies_holding(conn: psycopg.Connection, tenant: str, created: int,
                             retired: int | None) -> list[str]:
     """Surviving archive copies whose cuts fall within the supplied version's copy interval."""
-    return [r[0] for r in conn.execute(
+    copies = [r[0] for r in conn.execute(
         "SELECT backup_id FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive'"
         " AND may_exist AND lower(covered_positions) >= %s AND (%s::bigint IS NULL OR lower(covered_positions) < %s)"
         " ORDER BY backup_id", (tenant, created, retired, retired)).fetchall()]
+    copies.extend(item["copy"] for item in reconcile.source_copies(conn, tenant, created, retired)
+                  if item["may_exist"])
+    return copies
 
 
 def _staging_holding(conn: psycopg.Connection, tenant: str, created: int, retired: int | None) -> list[str]:
@@ -271,6 +274,8 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
         staged = _staging_holding(conn, tenant, created, retired)
         if staged:
             reasons.append("archive_staging")
+        if reconcile.holds_keys(conn, tenant):
+            reasons.append("unresolved_archive_copies")
         held = _archive_copies_holding(conn, tenant, created, retired)
         if held:
             reasons.append("archive_copies")
@@ -285,6 +290,23 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
     if out["state"] == "destroyed" and not out.get("already"):
         out["kms_removed"] = _remove(committer.kms, scope_key_ref)
     return out
+
+
+def reclaim_scope_wrappers(committer: Committer) -> None:
+    """Retry retired wrappers when the inventory no longer holds their versions."""
+    tenant = committer.tenant_id
+    with psycopg.connect(committer.conninfo, autocommit=True) as conn:
+        if archive.pinned(conn, tenant) or reconcile.holds_keys(conn, tenant):
+            return
+        ready = []
+        for ref, created, retired in conn.execute(
+                "SELECT scope_key_ref, commit_position, retired_position FROM canonical.scope_key_version"
+                " WHERE tenant_id = %s AND state = 'retired' ORDER BY version", (tenant,)):
+            if not (_archive_copies_holding(conn, tenant, created, retired)
+                    or _staging_holding(conn, tenant, created, retired)):
+                ready.append(ref)
+    for ref in ready:
+        destroy_scope_key(committer, ref)
 
 
 def _remove(kms: crypto.Kms, ref: str) -> bool:
@@ -406,14 +428,23 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
                           (tenant_id, created, destroyed, destroyed)).fetchall():
         out.append({"kind": "staging", "archive_id": r[0], "cut": r[1]})
     for r in conn.execute(
-            "SELECT backup_id, archive_id, target, name, lower(covered_positions), state"
+            "SELECT backup_id, archive_id, target, name, lower(covered_positions), state, closure"
             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive' AND may_exist"
             " AND lower(covered_positions) >= %s AND (%s::bigint IS NULL OR lower(covered_positions) < %s)"
             " ORDER BY backup_id", (tenant_id, created, destroyed, destroyed)).fetchall():
         wrapper = next((e["identity"] for e in history if e.get("wrapper") == "kms" and _covers(e, created, r[4])),
                        None)
         out.append({"kind": "archive", "backup_id": r[0], "archive_id": r[1], "target_id": r[2],
-                    "name": r[3], "cut": r[4], "state": r[5], "wrapper": wrapper})
+                    "name": r[3], "cut": r[4], "state": r[5], "wrapper": wrapper,
+                    "closure": r[6] or {"closure": "unknown"}})
+    out.extend(item for item in reconcile.source_copies(conn, tenant_id, created, destroyed)
+               if item["may_exist"])
+    for record in reconcile.provider_entries(conn, tenant_id):
+        if record["state"] == "open":
+            out.append({"kind": "unresolved_copy", "restore_id": record["restore_id"], "state": "open"})
+        for copy in record["residual_entries"]:
+            if copy["may_exist"]:
+                out.append({**copy, "kind": "archive_residual", "restore_id": record["restore_id"]})
     return out
 
 
@@ -447,9 +478,7 @@ def _attested_unit_copies(conn, tenant, subject):
 def destroy_retired(txn):
     """Clear wrapped forms once their live subjects and known backup copies are gone."""
     conn, tenant = txn.conn, txn.tenant_id
-    if archive.pinned(conn, tenant) or conn.execute(
-            "SELECT 1 FROM canonical.unresolved_copy WHERE tenant_id = %s AND state = 'open' LIMIT 1",
-            (tenant,)).fetchone():
+    if archive.pinned(conn, tenant) or reconcile.holds_keys(conn, tenant):
         return
     candidates = conn.execute(
         "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position,"

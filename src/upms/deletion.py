@@ -8,6 +8,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from . import reconcile
 from . import authz, canonical, capture, reads, release, tokens
 from .delivery import CLASS_LIMITS, Content, NothingFits, render
 from .errors import UpmsError
@@ -371,7 +372,7 @@ def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
         txn.advance_epoch(s)
     txn.outbox("deletion_barrier", [deletion_id, *refs])
     surfaces = [{"surface": name, "state": "pending"} for name in
-                ("payload", "staging", "canonical_fields", "E1", "E2", "caches", "hubs", "keys")]
+                ("payload", "staging", "canonical_fields", "result_records", "E1", "E2", "caches", "hubs", "keys")]
     txn.conn.execute(
         "UPDATE canonical.deletion SET state = 'requested', units = %s, barrier_position = %s,"
         " barrier_at = %s, barrier_cutoff = %s, log_position = %s, surfaces = %s, rewrite_segments = %s,"
@@ -611,16 +612,37 @@ def _copies(conn, tenant, row):
             copy_until = None if pending else max(copy_until, destroyed)
     attested = {a.get("copy") for a in row["attestations"] if a["kind"] == "attest_copy"}
     backups = []
-    for identity, kind, target, state, basis, due, may_exist in conn.execute(
-            """SELECT backup_id, kind, target, state, exit_basis, rotation_due, may_exist
+    for identity, kind, target, state, basis, due, may_exist, closure, current_at in conn.execute(
+            """SELECT backup_id, kind, target, state, exit_basis, rotation_due, may_exist, closure, current_at
                FROM canonical.backup_inventory WHERE tenant_id = %s
                  AND ((kind = 'archive' AND lower(covered_positions) >= %s)
                     OR (kind <> 'archive' AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)))
                  AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)
                ORDER BY backup_id""", (tenant, created, created, copy_until, copy_until)):
-        basis = "attested" if identity in attested else basis
-        backups.append({"copy": identity, "kind": kind, "target": target, "state": state, "exit_basis": basis,
-                        "rotation_due": _utc(due), "may_exist": may_exist is not False and basis is None})
+        possible_before_attest = may_exist
+        if identity in attested:
+            state, basis, may_exist = "attested_destroyed", "attested", False
+        item = {"copy": identity, "kind": kind, "target": target, "state": state, "exit_basis": basis,
+                "rotation_due": _utc(due), "may_exist": may_exist if kind == "archive" else basis is None}
+        if kind == "archive":
+            item["closure"] = closure or {"closure": "unknown"}
+            item["was_published"] = current_at is not None or possible_before_attest or basis == "attested"
+        if state == "provider_held":
+            item["target_removal_basis"], item["exit_basis"] = basis, None
+        if basis == "expired_by_provider_policy":
+            item["exit_notice"] = reconcile.POLICY_NOTICE
+        backups.append(item)
+    for entry in reconcile.provider_entries(conn, tenant):
+        for item in entry["residual_entries"]:
+            copy = {**item, "kind": "archive_residual", "restore_id": entry["restore_id"]}
+            if entry["state"] == "open":
+                copy["reconciliation_pending"] = True
+            if item.get("kind") == "archive_source":
+                continue
+            if item["exit_basis"] == "expired_by_provider_policy":
+                copy["exit_notice"] = reconcile.POLICY_NOTICE
+            backups.append(copy)
+    backups.extend(reconcile.source_copies(conn, tenant, created, copy_until))
     unresolved = [ref for ref, in conn.execute(
         "SELECT restore_id FROM canonical.unresolved_copy WHERE tenant_id = %s AND state = 'open'"
         " ORDER BY restore_id", (tenant,))]
@@ -631,13 +653,24 @@ def _copies(conn, tenant, row):
     return backups, unresolved, staging
 
 
+def _archives_written(conn, tenant, row, backups):
+    if any(item["kind"] in ("archive_residual", "archive_source") or item.get("was_published") for item in backups):
+        return True
+    created = min((u["created"] for u in row["units"]), default=row["commit_position"])
+    # The source archive is cut before recording its own publication. Its existence
+    # can be known from the restore record even when it is absent from the inventory.
+    return conn.execute(
+        "SELECT 1 FROM canonical.restore_record WHERE tenant_id = %s AND archive_id IS NOT NULL"
+        " AND backup_position >= %s LIMIT 1", (tenant, created)).fetchone() is not None
+
+
 def copy_state(conn, tenant, row):
     backups, unresolved, staging = _copies(conn, tenant, row)
     if unresolved or staging or any(item["may_exist"] for item in backups):
         return "purged_live"
     if row["state"] == "purged_live":
         return "managed_complete"
-    if not any(item["kind"] == "archive" for item in backups) or any(
+    if not _archives_written(conn, tenant, row, backups) or any(
             a["kind"] == "attest_no_outside_copies" for a in row["attestations"]):
         return "complete"
     return "managed_complete"
@@ -661,13 +694,20 @@ def _status(conn, tenant, caller, row):
     for surface in surfaces:
         if surface["surface"] == "keys":
             surface["versions"] = states
+            surface["erasure_claimed"] = False
             if states and set(states) == {"destroyed"}:
                 surface["state"] = "destroyed"
     config = conn.execute("SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = %s"
                           " ORDER BY revision_no DESC LIMIT 1", (tenant,)).fetchone()
     if config == (True,):
         surfaces += [{"surface": name, "state": "pending"} for name in ("mirror", "mirror_staging", "standby")]
-    outside = any(b["kind"] == "archive" for b in backups) or unresolved or staging
+    if not any(item["surface"] == "result_records" for item in surfaces) and row["barrier_at"] is not None:
+        state = "complete" if row["purged_position"] is not None else "pending"
+        surfaces.append({"surface": "result_records", "state": state})
+    if not any(item["surface"] == "logs" for item in surfaces):
+        surfaces.append({"surface": "logs", "state": "content_free"})
+    surfaces.append({"surface": "A", "state": "not_enabled"})
+    outside = _archives_written(conn, tenant, row, backups) or unresolved or staging
     return {"deletion_id": row["deletion_id"], "state": row["state"], "execute_at": _utc(row["execute_at"]),
             "serving_blocked_at": _utc(row["barrier_ack_at"]),
             "reason": row["reason_class"], "missed_target": row["missed_target"],
@@ -763,8 +803,11 @@ class Attestation:
 
     def __init__(self, tenant):
         self.tenant = tenant
+        self.reconcile = reconcile.Attestations(tenant)
 
     def validate(self, args):
+        if args.get("kind") in reconcile.KINDS:
+            return self.reconcile.validate(args)
         if (set(args) - {"kind", "deletion_id", "copy"} or not is_id(args.get("deletion_id"))
                 or args.get("kind") not in ("attest_copy", "attest_no_outside_copies")
                 or (args["kind"] == "attest_copy" and not is_id(args.get("copy")))
@@ -775,19 +818,27 @@ class Attestation:
     def authorize(self, conn, principal, state):
         from .backup import _owner
 
+        if state["kind"] in reconcile.KINDS:
+            return self.reconcile.authorize(conn, principal, state)
         row = _row(conn, self.tenant, state["deletion_id"])
         if _owner(conn, self.tenant) != principal or row["principal"] != principal:
             raise _absent()
 
     def prepare(self, conn, principal, state):
+        if state["kind"] in reconcile.KINDS:
+            return self.reconcile.prepare(conn, principal, state)
         row = _row(conn, self.tenant, state["deletion_id"])
         return Prepared(state, [], [], {}, row["scope_id"])
 
     def preconditions_hold(self, conn, entry):
+        if entry["replayable_state"]["kind"] in reconcile.KINDS:
+            return self.reconcile.preconditions_hold(conn, entry)
         return True
 
     def apply_live(self, txn, entry):
         state = entry["replayable_state"]
+        if state["kind"] in reconcile.KINDS:
+            return self.reconcile.apply_live(txn, entry)
         row = _row(txn.conn, self.tenant, state["deletion_id"])
         if row["state"] not in ("purged_live", "managed_complete", "complete"):
             raise UpmsError("revision_conflict", reason="deletion_pending")
@@ -796,14 +847,36 @@ class Attestation:
             held = next((c for c in copies if c["copy"] == state["copy"]), None)
             if held is None:
                 raise _absent()
-            if held["state"] == "provider_held":
-                raise UpmsError("forbidden", reason="provider_held")
+            if held.get("reconciliation_pending"):
+                raise UpmsError("revision_conflict", reason="reconciliation_pending")
+            if held["state"] == "provider_held" and held["rotation_due"] is not None:
+                raise UpmsError("forbidden", reason="retention_stated")
         self.apply_decided(txn, entry)
         return {"deletion_id": state["deletion_id"], "status": "attested"}
 
     def apply_decided(self, txn, entry):
         state = entry["replayable_state"]
+        if state["kind"] in reconcile.KINDS:
+            return self.reconcile.apply_decided(txn, entry)
         item = {**state, "principal": entry["request_binding"]["principal"], "time": entry["time"]}
+        if state["kind"] == "attest_copy":
+            copy = state["copy"]
+            reconcile.attest_source(txn.conn, self.tenant, copy, entry)
+            txn.conn.execute(
+                "UPDATE canonical.backup_inventory SET state = 'attested_destroyed', exit_basis = 'attested',"
+                " may_exist = false, state_at = %s WHERE backup_id = %s AND tenant_id = %s"
+                " AND kind = 'archive' AND (state = 'unreachable'"
+                " OR (state = 'provider_held' AND rotation_due IS NULL))",
+                (entry["time"], copy, self.tenant))
+            for restore in reconcile.provider_entries(txn.conn, self.tenant):
+                entries = restore["residual_entries"]
+                updated = [reconcile.exited(r, "attested", entry)
+                           if r["copy"] == copy and r["may_exist"] and r["rotation_due"] is None else r
+                           for r in entries]
+                if updated != entries:
+                    txn.conn.execute("UPDATE canonical.unresolved_copy SET residual_entries = %s"
+                                     " WHERE tenant_id = %s AND restore_id = %s",
+                                     (Jsonb(updated), self.tenant, restore["restore_id"]))
         row = _row(txn.conn, self.tenant, state["deletion_id"])
         if item not in row["attestations"]:
             txn.conn.execute("UPDATE canonical.deletion SET attestations = attestations || %s"

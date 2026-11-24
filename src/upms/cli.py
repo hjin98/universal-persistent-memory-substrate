@@ -69,6 +69,7 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
     data_dir, config_dir, runtime_dir = (os.path.abspath(p) for p in (data_dir, config_dir, runtime_dir))
     for p in (data_dir, config_dir, runtime_dir):
         _new_dir(p)
+    os.mkdir(os.path.join(config_dir, "backup"), 0o700)
     for sub in ("keys", "objects", "log", "credentials"):
         os.mkdir(os.path.join(data_dir, sub), 0o700)
     pg_sock = os.path.join(runtime_dir, "pg")
@@ -181,6 +182,88 @@ def _delete(client, targets):
     return _print_released(client, client.call("delete_confirm", confirmation_token=token, request_id=new_id()))
 
 
+def _backup_args(sub):
+    backup = sub.add_parser("backup").add_subparsers(dest="action", required=True)
+    backup.add_parser("status")
+    inventory = backup.add_parser("inventory")
+    inventory.add_argument("--rescan", action="store_true")
+    run = backup.add_parser("run")
+    run.add_argument("--target")
+    reconcile = backup.add_parser("reconcile")
+    reconcile.add_argument("restore_id")
+    selection = reconcile.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--targets", nargs="+")
+    selection.add_argument("--none", action="store_true")
+    for action in ("enable", "new-recovery-key", "disable"):
+        command = backup.add_parser(action)
+        command.add_argument("--reason", required=True)
+        if action == "enable":
+            command.add_argument("--target-settings", action="append", default=[], help="one target as JSON")
+    target = backup.add_parser("target").add_subparsers(dest="target_action", required=True)
+    for action in ("add", "set", "remove"):
+        command = target.add_parser(action)
+        command.add_argument("--reason", required=True)
+        if action == "remove":
+            command.add_argument("target_id")
+        else:
+            command.add_argument("settings", help="one target as a JSON object")
+
+
+def _backup(client, args):
+    action = args.action
+    if action in ("status", "inventory", "run", "reconcile"):
+        fields = {}
+        if action == "inventory":
+            fields["rescan"] = args.rescan
+        elif action == "run" and args.target is not None:
+            fields["target"] = args.target
+        elif action == "reconcile":
+            fields = {"restore_id": args.restore_id, "targets": args.targets or [], "none": args.none}
+        result = client.call("backup_" + action, **fields)
+        print(json.dumps(result, sort_keys=True))
+        return int(any(out["state"] != "current" for out in result.get("outcomes", []))
+                   or action == "reconcile" and result["state"] == "open")
+
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise UpmsError("forbidden", reason="interactive_reauthentication_required")
+    fields = {"credential": getpass.getpass("Owner credential: ").strip(), "reason": args.reason,
+              "request_id": new_id()}
+    current = client.call("backup_status")["configuration"] or {"revision_no": 0, "targets": []}
+    fields["expected_revision"] = current["revision_no"]
+    if action in ("enable", "new-recovery-key"):
+        if action == "enable" and current["revision_no"] > 0 and current["targets"]:
+            raise UpmsError("revision_conflict", reason="archive_already_enabled")
+        if action == "enable" and args.target_settings:
+            try:
+                fields["targets"] = [json.loads(item) for item in args.target_settings]
+            except ValueError:
+                raise UpmsError("plan_invalid", reason="backup_target") from None
+        offer = client.call("backup_kit", credential=fields["credential"], reason=args.reason)
+        print(offer["kit"], file=sys.stderr, flush=True)
+        fields["confirmation"] = input("Enter the confirmation code from the saved kit: ").strip().lower()
+    elif action == "disable":
+        fields["targets"] = []
+    else:
+        existing = {t["target_id"]: t for t in current["targets"]}
+        if args.target_action == "remove":
+            if existing.pop(args.target_id, None) is None:
+                raise UpmsError("not_found_or_unauthorized")
+        else:
+            try:
+                settings = json.loads(args.settings)
+                identity = settings["target_id"]
+                if not isinstance(identity, str):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                raise UpmsError("plan_invalid", reason="backup_target") from None
+            if (identity in existing) != (args.target_action == "set"):
+                raise UpmsError("revision_conflict", reason="backup_target")
+            existing[identity] = settings
+        fields["targets"] = list(existing.values())
+    print(json.dumps(client.call("backup_config_set", **fields), sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         disable_dumps()
@@ -244,6 +327,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=["apply"])
     sub.add_parser("ping")
     sub.add_parser("status")
+    _backup_args(sub)
+    keys = sub.add_parser("keys").add_subparsers(dest="action", required=True)
+    keys.add_parser("rotate-scope").add_argument("--scope")
     p = sub.add_parser("rebuild")
     p.add_argument("--tier", choices=["E1", "E2"], required=True)
     a = ap.parse_args(argv)
@@ -264,6 +350,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(cl.call("ping"))
             elif a.cmd == "status":
                 print(json.dumps(cl.call("status"), sort_keys=True))
+            elif a.cmd == "backup":
+                return _backup(cl, a)
+            elif a.cmd == "keys":
+                result = cl.call("scope_key_rotate", **({"scope": a.scope} if a.scope is not None else {}))
+                print(json.dumps(result, sort_keys=True))
             elif a.cmd == "save-checkpoint":
                 try:
                     fields = json.load(sys.stdin)

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 
-from . import authz, canonical, checkpoint, coordination, outbox, reads, release, rendering, tokens
+from . import authz, backup, canonical, checkpoint, coordination, outbox, reads, release, rendering, tokens
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits
 from .errors import UpmsError
 from .ids import is_id
@@ -381,6 +381,11 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                     as_of = stamp[0] if stamp else None
                 else:
                     as_of = snapshot_time
+                if level == "L0" and revision is None and backup.current_config(scan, tenant) is not None:
+                    warning = backup.protection(scan, tenant, now=when)["l0_line"]
+                    if warning:
+                        lines.append(state.line("Backup", home_scope, {"kind": "backup_warning", "status": warning},
+                                                [], identity="backup"))
                 earlier, cp_cut = assemble(state, scopes, position, projected, detail, task_ref,
                                            operation, home_scope, revision, lines)
                 known_total = len(lines)
@@ -564,7 +569,10 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                 line = public[i]
                 if len(line.get("value", "")) > PAGE_CHARS:
                     return None
-                part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
+                if line.get("kind") == "backup_warning":
+                    part = line["status"]
+                else:
+                    part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
                 text_length += len(part) + 1
                 if text_length > PAGE_CHARS:
                     return None

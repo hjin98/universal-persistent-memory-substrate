@@ -330,7 +330,14 @@ def _pg_dump(pg_bin: str, conninfo: str, snapshot: str, out: str, selector: list
         raise UpmsError("archive_failed", reason="incomplete", part="db", detail="deadline") from None
     if p.returncode != 0:
         raise UpmsError("archive_failed", reason="incomplete", part="db",
-                        detail=p.stderr.strip()[-200:])
+                        detail="pg_dump")
+
+
+def _dump_canonical_snapshot(pg_bin, conninfo, snapshot, out, timeout):
+    # SC-I14AR-C01. The canonical dump includes key_inventory with all wrapped
+    # forms, including destroy_pending. Any future filtering belongs here, using
+    # this same exported snapshot for the replacement key_inventory rows.
+    _pg_dump(pg_bin, conninfo, snapshot, out, ["-n", "canonical"], timeout=timeout)
 
 
 def decision_closed_prefix(log: rl.RecoveryLog, *, deadline_s: float = PREFIX_DEADLINE_SECONDS,
@@ -370,7 +377,7 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
           hook: Callable[[str], None] = lambda point: None,
           clock: Callable[[], float] = time.monotonic,
           archive_id: str | None = None, created: _dt.datetime | None = None,
-          pin_seconds: float = PIN_SECONDS) -> Built:
+          pin_seconds: float = PIN_SECONDS, build_seconds: float | None = None) -> Built:
     """Build one signed archive in ``staging_root``; see the module docstring for the steps.
 
     The caller admits the whole build first (``Admission.require(staging_estimate(…))``). The
@@ -388,7 +395,10 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
         raise ValueError("an archive identity is 32 hex digits")
     created = created or _dt.datetime.now(_dt.timezone.utc)
     name = archive_name(instance, created, archive_id)
-    deadline = clock() + pin_seconds - PIN_MARGIN_SECONDS
+    budget = pin_seconds - PIN_MARGIN_SECONDS
+    if build_seconds is not None:
+        budget = min(budget, build_seconds)
+    deadline = clock() + budget
     with psycopg.connect(conninfo, autocommit=True) as meta:
         workdir = os.path.join(staging_root, archive_id)
         os.mkdir(workdir, 0o700)
@@ -404,8 +414,8 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
                      " SELECT %s, tenant_id, last_position, %s, clock_timestamp() + make_interval(secs => %s)"
                      " FROM upms_meta.tenant WHERE tenant_id = %s",
                      (archive_id, key, pin_seconds, tenant_id))
-        hook("archive.after_pin")
         try:
+            hook("archive.after_pin")
             built = _build(conninfo=conninfo, tenant_id=tenant_id, instance=instance, store=store,
                            kms=kms, log=log, log_key=log_key, signing_private=signing_private,
                            recovery_public_key=recovery_public_key, workdir=workdir, pg_bin=pg_bin,
@@ -472,12 +482,16 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         counts = {t: snap.execute(f'SELECT count(*) FROM canonical."{t}"').fetchone()[0] for t in tables}
         hook("archive.after_snapshot")
         db_size = meta.execute("SELECT pg_database_size(current_database())").fetchone()[0]
-        for out, selector in (("canonical.dump", ["-n", "canonical"]), ("tenant.dump", ["-t", "upms_meta.tenant"])):
-            _check_deadline(clock, deadline, meta, pin_key)
-            admission.require(int(db_size))       # an estimate of the dump, not a bound (I-31)
-            _pg_dump(pg_bin, conninfo, snapshot, os.path.join(parts, "db", out), selector,
-                     timeout=deadline - clock())
-            admission.require(0)
+        _check_deadline(clock, deadline, meta, pin_key)
+        admission.require(int(db_size))       # an estimate of the dump, not a bound (I-31)
+        _dump_canonical_snapshot(pg_bin, conninfo, snapshot, os.path.join(parts, "db", "canonical.dump"),
+                                 deadline - clock())
+        admission.require(0)
+        _check_deadline(clock, deadline, meta, pin_key)
+        admission.require(int(db_size))
+        _pg_dump(pg_bin, conninfo, snapshot, os.path.join(parts, "db", "tenant.dump"),
+                 ["-t", "upms_meta.tenant"], timeout=deadline - clock())
+        admission.require(0)
         # Step 2: payloads referenced at the cut, except tombstoned units.
         refs = [r[0] for r in snap.execute(
             "SELECT e.payload_ref FROM canonical.event e WHERE e.tenant_id = %s AND NOT EXISTS"
@@ -898,7 +912,7 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str) -> dict:
                            capture_output=True, text=True)
         if p.returncode != 0:
             raise UpmsError("archive_failed", reason="verification_failed", part=part,
-                            detail=p.stderr.strip()[-200:])
+                            detail="pg_dump")
     report: dict = {"archive_id": v.archive_id, "cut": m["cut"], "signature": "valid",
                     "digests": "valid"}
     keys = v.keys()
