@@ -101,6 +101,8 @@ class Core:
     def enable(self, kms):
         self.active = True
         if not self.kms_ready:
+            if self.secondary_kms is None or self.standby is None:
+                raise crypto.KmsUnavailable("replica")
             kms.bind_secondary(self.secondary_kms)
             self.kms_ready = True
 

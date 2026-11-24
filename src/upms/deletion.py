@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from . import reconcile
 from . import authz, canonical, capture, reads, release, tokens
+from .committer import request_ref
 from .delivery import CLASS_LIMITS, Content, NothingFits, render
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -221,8 +222,36 @@ def confirmation(conn, server_key, tenant, caller, value):
     return {"preview_id": extra["result"], "bulk": extra["bulk"], "scope_id": token.scopes[0]}
 
 
+def historical_confirmation(conn, ops, caller, request_id):
+    """Recover arguments for an already recorded pre-restore request, never for a new deletion.
+
+    The supplied token is still required by the request digest. Its old bytes
+    can identify the first request without authenticating a capability under
+    the replacement server key.
+    """
+    tenant = ops.committer.tenant_id
+    ref = request_ref(ops.committer.request_key, tenant, caller.principal, request_id)
+    row = conn.execute(
+        "SELECT i.log_position FROM canonical.idempotency i WHERE i.tenant_id = %s AND i.principal = %s"
+        " AND i.request_ref = %s AND i.operation IN ('deletion_barrier', 'deletion_schedule')"
+        " AND EXISTS (SELECT 1 FROM canonical.restore_record r WHERE r.tenant_id = i.tenant_id"
+        " AND r.log_position_applied >= i.log_position)", (tenant, caller.principal, ref)).fetchone()
+    if row is None:
+        return None
+    entry = next((e.body for e in ops.log.entries() if e.position == row[0]), None)
+    if entry is None or entry["kind"] not in ("deletion_barrier", "deletion_schedule"):
+        return None
+    state = entry["replayable_state"]
+    if ("preview_id" not in state or state.get("actor_session") != caller.session_id
+            or entry["request_binding"]["request_ref"] != ref.hex()):
+        return None
+    _admit(conn, tenant, _caller(caller.principal, caller.session_id), state["scope_id"])
+    return {"preview_id": state["preview_id"], "bulk": entry["kind"] == "deletion_schedule",
+            "scope_id": state["scope_id"]}
+
+
 def preview_page(delivery, server_key, caller, home, connection_id, process_id, args, operation,
-                 result_id, document, *, changed=False):
+                 result_id, document, *, changed=False, historical=False, prior_token=None):
     committer = delivery.committer
     tenant = committer.tenant_id
     caller = _caller(caller.principal, caller.session_id)
@@ -240,7 +269,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
     scopes = sorted({scope, *(row[2] for row in rows)})
     delivery_args = {k: v for k, v in args.items() if k not in ("max_content", "continuation_token")}
 
-    def check(conn):
+    def require_current(conn):
         try:
             current = snapshot(conn, committer, caller, home, document["selection"])
         except UpmsError as e:
@@ -250,9 +279,25 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
         if current["digest"] != document["digest"]:
             raise UpmsError("preview_changed")
 
+    def check(conn):
+        if historical:
+            _admit(conn, tenant, caller, scope)
+            if any(not authz.readable(conn, caller, ref) for _, ref, _, _ in rows):
+                raise UpmsError("preview_changed")
+        else:
+            require_current(conn)
+
     def build(bound, release_id):
+        issue = not historical
         with reads.read_snapshot(committer.conninfo) as conn:
             check(conn)
+            if historical and prior_token is None:
+                try:
+                    require_current(conn)
+                    issue = True  # the first delivery of the recorded preview, after a lost reply
+                except UpmsError as error:
+                    if error.code != "preview_changed":
+                        raise
 
         def page(end):
             final = end == len(rows)
@@ -260,12 +305,14 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                     "items": [{"effect": effect, "revision_id": ref, "kind_or_label": label}
                               for effect, ref, _, label in rows[start:end]],
                     "notice": NOTICE, "total": len(rows)}
-            if final:
+            if final and historical and prior_token is not None:
+                body["confirmation_token"] = prior_token
+            elif final and issue:
                 body["confirmation_token"] = tokens.issue(
                     server_key, kind="deletion_confirmation", tenant=tenant, principal=caller.principal,
                     scopes=[scope], position=0, bind=caller.session_id,
                     extra={"result": result_id, "release": release_id, "bulk": document["bulk"]})
-            else:
+            elif not final:
                 body["continuation_token"] = tokens.issue(
                     server_key, kind="continuation", tenant=tenant, principal=caller.principal,
                     scopes=[scope], position=0, bind=caller.session_id,
@@ -285,12 +332,22 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
 
         def validate(txn):
             check(txn.conn)
-            if end == len(rows):
+            if end == len(rows) and issue:
+                if historical:
+                    require_current(txn.conn)
                 binding = {k: document[k] for k in ("scope", "selection", "digest", "bulk")}
                 binding.update(principal=caller.principal, actor_session=caller.session_id)
                 txn.conn.execute("UPDATE canonical.result_record SET deletion_binding = %s"
                                  " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL",
                                  (Jsonb(binding), tenant, result_id))
+                if operation == "delete_confirm" and changed:
+                    saved = committer.open_result(txn.conn, result_id)
+                    if saved.get("fresh_preview") is not None and "confirmation_token" not in saved:
+                        saved["confirmation_token"] = body["confirmation_token"]
+                        sealed = txn.seal(result_id, scope, "result", saved)
+                        txn.conn.execute("UPDATE canonical.result_record SET sealed = %s"
+                                         " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL",
+                                         (sealed, tenant, result_id))
 
         return Content(text, sorted({row[1] for row in rows[start:end]}),
                        "complete" if end == len(rows) else "cut", None,
@@ -689,7 +746,12 @@ def _copies(conn, tenant, row):
         if basis == "expired_by_provider_policy":
             item["exit_notice"] = reconcile.POLICY_NOTICE
         backups.append(item)
-    for entry in reconcile.provider_entries(conn, tenant):
+    refs = [unit["ref"] for unit in row["units"]]
+    count, oldest = conn.execute("SELECT count(*), min(committed_at) FROM canonical.record"
+                                 " WHERE tenant_id = %s AND revision_id = ANY(%s)", (tenant, refs)).fetchone()
+    # A replayed deletion can name a missing revision. Its absent row cannot prove a new unit.
+    restore_holds = reconcile.provider_entries(conn, tenant, created_at=oldest if count == len(refs) else None)
+    for entry in restore_holds:
         for item in entry["residual_entries"]:
             copy = {**item, "kind": "archive_residual", "restore_id": entry["restore_id"]}
             if entry["state"] == "open":
@@ -701,9 +763,7 @@ def _copies(conn, tenant, row):
             backups.append(copy)
     backups.extend(reconcile.source_copies(conn, tenant, created, copy_until))
     backups.extend(secondary_copies(conn, tenant, row))
-    unresolved = [ref for ref, in conn.execute(
-        "SELECT restore_id FROM canonical.unresolved_copy WHERE tenant_id = %s AND state = 'open'"
-        " ORDER BY restore_id", (tenant,))]
+    unresolved = [entry["restore_id"] for entry in restore_holds if entry["state"] == "open"]
     staging = [ref for ref, in conn.execute(
         "SELECT archive_id FROM upms_meta.archive_staging WHERE tenant_id = %s"
         " AND (cut IS NULL OR (cut >= %s AND (%s::bigint IS NULL OR cut < %s))) ORDER BY archive_id",
@@ -876,6 +936,10 @@ class Attestation:
         self.reconcile = reconcile.Attestations(tenant)
 
     def validate(self, args):
+        if args.get("kind") == "attest_continuity":
+            from .restore import Continuity
+
+            return Continuity.validate(args)
         if args.get("kind") in reconcile.KINDS:
             return self.reconcile.validate(args)
         if (set(args) - {"kind", "deletion_id", "copy"} or not is_id(args.get("deletion_id"))
@@ -888,6 +952,10 @@ class Attestation:
     def authorize(self, conn, principal, state):
         from .backup import _owner
 
+        if state["kind"] == "attest_continuity":
+            if principal != _owner(conn, self.tenant):
+                raise UpmsError("forbidden")
+            return
         if state["kind"] in reconcile.KINDS:
             return self.reconcile.authorize(conn, principal, state)
         row = _row(conn, self.tenant, state["deletion_id"])
@@ -895,6 +963,10 @@ class Attestation:
             raise _absent()
 
     def prepare(self, conn, principal, state):
+        if state["kind"] == "attest_continuity":
+            from .restore import Continuity
+
+            return Continuity.prepare(conn, self.tenant, state)
         if state["kind"] in reconcile.KINDS:
             return self.reconcile.prepare(conn, principal, state)
         row = _row(conn, self.tenant, state["deletion_id"])
@@ -907,6 +979,9 @@ class Attestation:
 
     def apply_live(self, txn, entry):
         state = entry["replayable_state"]
+        if state["kind"] == "attest_continuity":
+            self.apply_decided(txn, entry)
+            return {"restore_id": state["restore_id"], "attestation": state["basis"]["attestation"]}
         if state["kind"] in reconcile.KINDS:
             return self.reconcile.apply_live(txn, entry)
         row = _row(txn.conn, self.tenant, state["deletion_id"])
@@ -933,6 +1008,10 @@ class Attestation:
 
     def apply_decided(self, txn, entry):
         state = entry["replayable_state"]
+        if state["kind"] == "attest_continuity":
+            from .restore import Continuity
+
+            return Continuity.apply(txn, entry)
         if state["kind"] in reconcile.KINDS:
             return self.reconcile.apply_decided(txn, entry)
         item = {**state, "principal": entry["request_binding"]["principal"], "time": entry["time"]}

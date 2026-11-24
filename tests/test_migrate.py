@@ -24,7 +24,8 @@ SUPPORT_TABLES = {"principal", "session", "result_record",
                   "session_grant",       # revision history (§4.4, §14.1)
                   "coordination_action", # attributed close and supersession attempts (§12.1)
                   "e1_pruning_incident", # a detected false-negative prune (§9.3; reading I-90)
-                  "checkpoint_reference"}  # authored citation identities (§12.6)
+                  "checkpoint_reference",  # authored citation identities (§12.6)
+                  "restore_continuity"}      # step 2's attestation can precede the restore record
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
 

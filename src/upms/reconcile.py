@@ -29,19 +29,23 @@ def expiry(retention, at):
         raise UpmsError("plan_invalid", reason="retention") from None
 
 
-def provider_entries(conn, tenant):
+def provider_entries(conn, tenant, *, created_at=None):
     rows = conn.execute(
         "SELECT restore_id, archive_time, state, named_targets, scans, residual_entries"
-        " FROM canonical.unresolved_copy WHERE tenant_id = %s ORDER BY restore_id", (tenant,))
+        " FROM canonical.unresolved_copy WHERE tenant_id = %s"
+        " AND (%s::timestamptz IS NULL OR %s <= coalesce(custody_at, committed_at)) ORDER BY restore_id",
+        (tenant, created_at, created_at))
     return [{"restore_id": rid, "archive_time": utc(at), "state": state,
              "named_targets": targets, "scans": scans, "residual_entries": entries}
             for rid, at, state, targets, scans, entries in rows]
 
 
-def holds_keys(conn, tenant):
+def holds_keys(conn, tenant, created_at):
     return conn.execute(
-        "SELECT 1 FROM canonical.unresolved_copy WHERE tenant_id = %s AND (state = 'open'"
-        " OR residual_entries @> '[{\"may_exist\":true}]'::jsonb) LIMIT 1", (tenant,)).fetchone() is not None
+        "SELECT 1 FROM canonical.unresolved_copy WHERE tenant_id = %s"
+        " AND %s <= coalesce(custody_at, committed_at) AND (state = 'open'"
+        " OR residual_entries @> '[{\"may_exist\":true}]'::jsonb) LIMIT 1",
+        (tenant, created_at)).fetchone() is not None
 
 
 def target_history(conn, tenant):
@@ -321,6 +325,8 @@ def scan(writer, owner, restore_id, target_ids, *, none=False):
                     if writer.check is not None:
                         writer.check()
                     writer.mark_unreachable(tid, set(listed) if observation["outcome"] == "listed" else set())
+                    if observation["outcome"] == "listed":
+                        writer.verify_returns(tid, target, listed)
                     _record(writer, owner, **common, scan=observation)
         with writer._conn() as conn:
             _, state, _, scans, entries = _row(conn, tenant, restore_id)

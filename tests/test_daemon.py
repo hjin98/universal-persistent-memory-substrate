@@ -508,7 +508,8 @@ class FailedStart(unittest.TestCase):
         import subprocess
         from unittest import mock
         stops = []
-        with mock.patch.object(daemon.config, "load", return_value=object()), \
+        with tempfile.TemporaryDirectory(prefix="ust") as root, \
+                mock.patch.object(daemon.config, "load", return_value=make_config(root, "synthetic")), \
                 mock.patch.object(daemon, "pg_running", return_value=False), \
                 mock.patch.object(daemon, "pg_start", side_effect=subprocess.CalledProcessError(1, "pg_ctl")), \
                 mock.patch.object(daemon, "pg_stop", side_effect=stops.append):

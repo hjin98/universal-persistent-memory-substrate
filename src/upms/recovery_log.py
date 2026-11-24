@@ -43,8 +43,8 @@ OPERATION_KINDS = frozenset({
     "attestation",  # D4 0.51 §14.1: typed, content-free attestations.
     # Optional backup (D4 0.48 §14.1): configuration revisions and archive copies.
     "backup_config", "archive_copy",
-    # Restore (D4 0.48 §14.1, §14.4, §14.6): the owner's resolution of an entry restore left
-    # unresolved, and a scope's restore review.
+    # Restore (§14.1, §14.4, §14.6). Replica continuity uses the existing typed
+    # attestation operation. Resolution and scope review have their own kinds.
     "restore_resolution", "restore_review",
 })
 # Core §12.4 kinds that do not occur in this slice; the format reserves them (§14.1).

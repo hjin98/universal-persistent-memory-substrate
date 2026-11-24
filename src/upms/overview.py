@@ -351,9 +351,11 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                             position=position, extra=extra, bind=caller.session_id if kind == "continuation" else None)
 
     def build(bound, release_id):
+        from . import restore_coverage
+
         scan = Scan(None, deadline)
         position, as_of, epochs, known_total = 0, None, None, None
-        lines = []
+        lines, restore_lines = [], []
         try:
             scan.check()
             with reads.read_snapshot(committer.conninfo) as conn:
@@ -367,6 +369,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 snapshot, snapshot_time = scan.execute(
                     "SELECT last_position, last_committed_at FROM upms_meta.tenant WHERE tenant_id = %s",
                     (tenant,)).fetchone()
+                restore_lines = restore_coverage.gap_lines(scan, tenant)
                 epochs = scan.execute(
                     "SELECT scope_id, evidence_epoch, barrier_epoch FROM canonical.epoch WHERE tenant_id = %s"
                     " AND scope_id = ANY(%s) ORDER BY scope_id", (tenant, scopes)).fetchall()
@@ -396,7 +399,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                     raise UpmsError("not_found_or_unauthorized")
             result = pack(lines, earlier, cp_cut, position, stale, start, expected, detail,
                           level, operation, selection, opaque, release_id, bound, delivery.sizer,
-                          as_of=as_of, check=scan.check, budget_next_calls=budget_next_calls)
+                          as_of=as_of, check=scan.check, budget_next_calls=budget_next_calls,
+                          restore_lines=restore_lines)
             scan.check()
         except (ScanExpired, psycopg.errors.QueryCanceled):
             if revision is not None:
@@ -509,7 +513,7 @@ def _fingerprint_line(digest, value, check):
 
 def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level, operation, selection, opaque,
          release_id, bound, sizer, *, as_of=None, check=None, partial_total=None, enumerated=None,
-         budget_next_calls=None):
+         budget_next_calls=None, restore_lines=()):
     public, selected = [], []
     digest = hashlib.sha256()
     has_coordination = False
@@ -557,9 +561,12 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                    "release_record_ref": release_id, **counts}
         if operation == "get_context":
             content["retrieval"] = "not_evaluated"
+        if restore_lines:
+            content["restore_coverage"] = restore_lines
         text = [DATA_NOTICE]
         if coverage:
             text.append(coverage)
+        text.extend(restore_lines)
         if stale:
             text.append("Overview stale and partial.")
         elif dependency_omitted:

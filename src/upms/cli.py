@@ -271,6 +271,98 @@ def _backup(client, args):
     return 0
 
 
+def _restore_args(sub):
+    from .restore_command import add_arguments
+
+    parser = sub.add_parser("restore")
+    parser.add_argument("action", nargs="?", choices=("test", "acknowledge-unproven", "attest-continuity",
+                                                       "resolve", "review"))
+    parser.add_argument("subject", nargs="?")
+    parser.add_argument("--review-settings")
+    choices = parser.add_mutually_exclusive_group()
+    choices.add_argument("--set-aside", action="store_true")
+    choices.add_argument("--reissue", action="store_true")
+    add_arguments(parser)
+
+
+def _restore_job(config_path, args):
+    command = [sys.executable, "-m", "upms.daemon", "--config", config_path, "--restore-job"]
+    fields = ("archive", "kit", "recovery_key", "reason", "replica_log", "fault_class", "source", "kms",
+              "mirror", "credentials_from", "physical_id")
+    for field in fields:
+        value = getattr(args, field)
+        if value is not None:
+            command += ["--from" if field == "source" else "--" + field.replace("_", "-"), value]
+    if args.test or args.action == "test":
+        command.append("--test")
+    source = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (source, os.environ.get("PYTHONPATH")) if p)}
+    return subprocess.run(command, env=env, check=False).returncode
+
+
+def _restore_owner(client, args):
+    from .restore_command import _approved
+
+    if not args.reason or args.subject is None:
+        raise UpmsError("plan_invalid", reason="restore_subject_and_reason")
+    if args.action in ("acknowledge-unproven", "attest-continuity"):
+        status = client.call("status")
+        if status.get("restore_unproven", {}).get("restore_id") != args.subject:
+            raise UpmsError("plan_invalid", reason="no_unproven_restore")
+        if args.action == "acknowledge-unproven":
+            warning = status.get("acknowledgment_warning")
+            if warning is None:
+                raise UpmsError("plan_invalid", reason="no_unproven_archive_restore")
+            if not _approved(warning):
+                return 0
+            reply = client.call("restore_acknowledge", restore_id=args.subject, confirmed=True,
+                                **_backup_authorization(args.reason))
+        else:
+            candidate = status.get("continuity_candidate")
+            if candidate is None:
+                raise UpmsError("plan_invalid", reason="no_continuity_candidate")
+            print(json.dumps(candidate, sort_keys=True), flush=True)
+            choice = input("Was replication continuously enabled after the displayed head? Type yes or unknown: ")
+            if choice not in ("yes", "unknown"):
+                return 1
+            reply = client.call("restore_attest_continuity", restore_id=args.subject,
+                                candidate_digest=candidate["candidate_digest"], answer=choice,
+                                **_backup_authorization(args.reason))
+    else:
+        fields = _backup_authorization(args.reason)
+        if args.action == "resolve":
+            try:
+                position = int(args.subject)
+            except ValueError:
+                raise UpmsError("plan_invalid", reason="restore_position") from None
+            if not (args.set_aside or args.reissue):
+                raise UpmsError("plan_invalid", reason="restore_resolution_choice")
+            offer = client.call("restore_resolve", position=position, **fields)
+            print(json.dumps(offer, sort_keys=True), flush=True)
+            if not _approved("Resolve this entry?"):
+                return 0
+            reply = client.call("restore_resolve", position=position, request_id=new_id(),
+                                choice="set_aside" if args.set_aside else "reissue", **fields)
+        else:
+            offer = client.call("restore_review", scope=args.subject, **fields)
+            print(json.dumps(offer, sort_keys=True), flush=True)
+            bindings = {"eligible_processors": offer["eligible_processors"], "entries": offer["permission_entries"],
+                        "default_session_grant": offer["default_session_grant"]}
+            if args.review_settings is not None:
+                with open(args.review_settings) as f:
+                    changes = json.load(f)
+                if not isinstance(changes, dict) or set(changes) - bindings.keys():
+                    raise UpmsError("plan_invalid", reason="review_arguments")
+                bindings.update(changes)
+                print(json.dumps(bindings, sort_keys=True), flush=True)
+            if not _approved("Approve the scope bindings?"):
+                return 0
+            reply = client.call("restore_review", scope=args.subject, request_id=new_id(),
+                                restore_id=offer["restore_id"], **bindings, **fields)
+    print(json.dumps(reply, sort_keys=True))
+    return int(reply.get("outcome") == "void" or reply.get("resolution", {}).get("outcome") == "void")
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         disable_dumps()
@@ -327,6 +419,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--expected-revision", type=int, required=True, help="0 selects the configured default")
     p.add_argument("--allow", nargs="*", default=[], choices=sorted(bootstrap.DEFAULT_SESSION_GRANT),
                    help="the complete set of allowed rights")
+    for command in ("set-permissions", "set-scope-config", "add-restriction-tag"):
+        sub.add_parser(command, help="read the owner's control arguments from JSON on standard input")
     p = sub.add_parser("explain-access")
     p.add_argument("target", nargs="?")
     p.add_argument("--session")
@@ -336,6 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("ping")
     sub.add_parser("status")
     _backup_args(sub)
+    _restore_args(sub)
     keys = sub.add_parser("keys").add_subparsers(dest="action", required=True)
     keys.add_parser("rotate-scope").add_argument("--scope")
     p = sub.add_parser("rebuild")
@@ -348,11 +443,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"start the memory core with: upmsd --config {path}")
         return 0
     try:
-        cfg = config.load(a.config or _default_config())
+        config_path = a.config or _default_config()
+        cfg = config.load(config_path)
     except (OSError, config.ConfigError) as e:
         print(f"upms: invalid configuration: {e}", file=sys.stderr)
         return 2
     try:
+        if a.cmd == "restore" and a.action in (None, "test"):
+            return _restore_job(config_path, a)
         with _client(cfg) as cl:
             if a.cmd == "ping":
                 print(cl.call("ping"))
@@ -360,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(cl.call("status"), sort_keys=True))
             elif a.cmd == "backup":
                 return _backup(cl, a)
+            elif a.cmd == "restore":
+                return _restore_owner(cl, a)
             elif a.cmd == "keys":
                 result = cl.call("scope_key_rotate", **({"scope": a.scope} if a.scope is not None else {}))
                 print(json.dumps(result, sort_keys=True))
@@ -421,6 +521,14 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"upms: refused: {r['result'].get('error')}", file=sys.stderr)
                     return 1
                 print(r["result"]["revision_no"])
+            elif a.cmd in ("set-permissions", "set-scope-config", "add-restriction-tag"):
+                fields = json.load(sys.stdin)
+                if not isinstance(fields, dict):
+                    raise UpmsError("plan_invalid", reason="argument")
+                fields.setdefault("request_id", new_id())
+                result = cl.call(a.cmd.replace("-", "_"), **fields)
+                print(json.dumps(result, sort_keys=True))
+                return int(result["outcome"] != "committed")
             elif a.cmd == "explain-access":
                 reply = cl.call("explain_access", target=a.target, detail=a.detail, session_id=a.session)
                 envelope = json.loads(reply["envelope"])

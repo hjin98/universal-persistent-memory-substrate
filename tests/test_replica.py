@@ -1361,7 +1361,8 @@ class ReplicaContinuityLogic(unittest.TestCase):
             with self.subTest(verified=verified):
                 conn = Mock()
                 conn.execute.side_effect = [
-                    Mock(fetchall=lambda: [("key", 1, "unit_data", "result", 10, 40, "scope-key", None)]),
+                    Mock(fetchall=lambda: [("key", 1, "unit_data", "result", 10, 40, "scope-key", None,
+                                            replica_backup.now())]),
                     Mock(fetchone=lambda: None),
                     Mock(),
                 ]

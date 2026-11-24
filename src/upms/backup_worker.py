@@ -23,7 +23,7 @@ class Transfer:
         self.sock, self.process = sock, process
         self.wire = sock.makefile("rwb")
 
-    def call(self, operation, *, source=None, **args):
+    def call(self, operation, *, source=None, receive_fd=None, **args):
         try:
             write_frame(self.wire, {"operation": operation, **args})
             if source is not None:
@@ -31,6 +31,10 @@ class Transfer:
                     raise ProtocolError("transfer did not accept the sealed file")
                 with open(source, "rb") as sealed:
                     socket.send_fds(self.sock, [b"A"], [sealed.fileno()])
+            if receive_fd is not None:
+                if read_frame(self.wire) != {"ready": True}:
+                    raise ProtocolError("transfer did not accept the restore descriptor")
+                socket.send_fds(self.sock, [b"R"], [receive_fd])
             result = read_frame(self.wire)
         except (OSError, ProtocolError):
             raise UpmsError("archive_failed", reason="target_unavailable") from None
@@ -81,15 +85,25 @@ class Remote:
     def delete(self, name):
         self.transfer.call("delete", target=self.settings, name=name)
 
+    def fetch(self, name, dest):
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            self.transfer.call("fetch", target=self.settings, name=name, receive_fd=fd)
+        finally:
+            os.close(fd)
+
 
 @contextmanager
-def start(config, tenant, lock_fd, *, rclone="rclone"):
+def start(config, tenant, lock_fd, *, rclone="rclone", restore_reader=False):
     parent, child = socket.socketpair()
     with parent, child:
         try:
+            command = [sys.executable, "-B", "-m", "upms.backup_worker", "--socket-fd", str(child.fileno()),
+                       "--lock-fd", str(lock_fd), "--tenant", tenant, "--config", config, "--rclone", rclone]
+            if restore_reader:
+                command.append("--restore-reader")
             proc = subprocess.Popen(
-                [sys.executable, "-B", "-m", "upms.backup_worker", "--socket-fd", str(child.fileno()),
-                 "--lock-fd", str(lock_fd), "--tenant", tenant, "--config", config, "--rclone", rclone],
+                command,
                 start_new_session=True, pass_fds=(child.fileno(), lock_fd),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env={key: os.environ[key] for key in ("PATH", "PYTHONPATH") if key in os.environ})
@@ -139,7 +153,23 @@ def _put(target, name, sock, wire):
             os.close(fd)
 
 
-def serve(sock, config, rclone, closed):
+def _fetch(target, name, sock, wire):
+    write_frame(wire, {"ready": True})
+    data, fds, flags, _ = socket.recv_fds(sock, 1, 1, socket.MSG_CMSG_CLOEXEC)
+    try:
+        if data != b"R" or len(fds) != 1 or flags & socket.MSG_CTRUNC:
+            raise ProtocolError("restore output descriptor")
+        result = subprocess.run([target.rclone, "--config", target.config, "cat", f"{target.base}/{name}"],
+                                stdout=fds[0], stderr=subprocess.DEVNULL, timeout=target.timeout,
+                                env={"PATH": os.environ.get("PATH", "")})
+        if result.returncode:
+            raise UpmsError("archive_failed", reason="target_unavailable")
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def serve(sock, config, rclone, closed, *, restore_reader=False):
     with sock.makefile("rwb") as wire:
         while (req := read_frame(wire)) is not None:
             operation = req["operation"]
@@ -150,6 +180,8 @@ def serve(sock, config, rclone, closed):
             if operation == "config_dump":
                 write_frame(wire, {"value": backup.rclone_config_dump(config, rclone)})
                 continue
+            if restore_reader and operation not in ("names", "head", "fetch"):
+                raise ProtocolError("restore reader operation")
             # Only the parent can use this private socket.
             settings = backup._check_target(req["target"])
             if settings["class"] != "remote":
@@ -161,6 +193,8 @@ def serve(sock, config, rclone, closed):
                     value = target.names()
                 elif operation == "put":
                     value = _put(target, name, sock, wire)
+                elif operation == "fetch":
+                    value = _fetch(target, name, sock, wire)
                 elif operation == "head":
                     value = target.head(name, min(req["size"], len(archive.MAGIC) + archive.MAX_HEADER)).hex()
                 elif operation == "verify":
@@ -186,6 +220,7 @@ def main(argv=None):
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--config", required=True)
     parser.add_argument("--rclone", required=True)
+    parser.add_argument("--restore-reader", action="store_true")
     args = parser.parse_args(argv)
     disable_dumps()
     os.set_inheritable(args.lock_fd, False)
@@ -199,8 +234,10 @@ def main(argv=None):
         usable = False
     config, scratch = None, None
     if usable:
-        backup._sweep_snapshots(args.config, args.tenant)
-        config, scratch = backup._snapshot_config(args.config, args.tenant)
+        if not args.restore_reader:
+            backup._sweep_snapshots(args.config, args.tenant)
+        namespace = args.tenant + "-restore" if args.restore_reader else args.tenant
+        config, scratch = backup._snapshot_config(args.config, namespace)
     # If upmsd dies mid-transfer, stop rclone before relinquishing its inherited
     # writer lock. A server-side write may still have left a claimed copy.
     closed = threading.Event()
@@ -215,7 +252,7 @@ def main(argv=None):
     try:
         with sock:
             threading.Thread(target=watch_parent, daemon=True).start()
-            serve(sock, config, args.rclone, closed)
+            serve(sock, config, args.rclone, closed, restore_reader=args.restore_reader)
     finally:
         if scratch is not None:
             import shutil

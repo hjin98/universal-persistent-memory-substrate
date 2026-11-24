@@ -1208,6 +1208,32 @@ class Writer:
             if c["state"] == "current" and c["name"] not in listed:
                 self._transition(c, "unreachable", may_exist=True, failure="target_unavailable")
 
+    def verify_returns(self, target_id, target, listed):
+        """Re-admit only previously current copies whose returning bytes authenticate."""
+        import tempfile
+
+        candidates = [c for c in self.copies(target_id) if c["state"] == "unreachable"
+                      and c["current_at"] is not None and c["may_exist"] and c["name"] in listed]
+        if not candidates:
+            return
+        signing = self.kms.get_secret(archive.SIGNING_SECRET)
+        if signing is None:
+            return
+        os.makedirs(self.staging_root, mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="return-", dir=self.staging_root) as work:
+            for c in candidates:
+                path = os.path.join(work, c["name"])
+                try:
+                    target.fetch(c["name"], path)
+                    verified = archive.verify_signed_copy(path, archive.signing_public_hex(signing))
+                except (OSError, UpmsError):
+                    continue
+                finally:
+                    if os.path.lexists(path):
+                        os.unlink(path)
+                if verified == c["archive_id"]:
+                    self._transition(c, "current", may_exist=True)
+
     def _apply_policy(self, cfg_target: dict, target: Target) -> list[str]:
         tid = cfg_target["target_id"]
         current = [c for c in self.copies(tid) if c["state"] in ("current", "unreachable")

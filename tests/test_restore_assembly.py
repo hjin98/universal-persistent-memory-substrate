@@ -1,0 +1,937 @@
+"""Increment 16a restore trajectories. Case names describe the branch exercised."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+from time import monotonic
+import unittest
+from dataclasses import replace
+
+import psycopg
+import upms
+
+from upms import archive, backup, bootstrap, config, credentials, daemon, delivery, disable_marker
+from upms import physical_restore, recovery_log, restore
+from upms.cli import init
+from upms.client import Client
+from upms.errors import UpmsError
+from upms.ids import new_id
+
+from .test_daemon import PG_BIN, UNIX
+from .test_replica import ReplicaDeletionFixture
+
+
+SOURCE = str(Path(upms.__file__).resolve().parents[1])
+
+
+class RestoreLogic(unittest.TestCase):
+    def test_BK3_v_viii_head_selection_checks_length_and_local_provenance(self):
+        key = b"K" * 32
+        with tempfile.TemporaryDirectory() as root:
+            copy = recovery_log.FileLogCopy(os.path.join(root, "log"))
+            log = recovery_log.RecoveryLog(key, copy, None)
+            from .test_recovery_log import op
+
+            log.append(op())
+            early = copy.raw()
+            log.append(op())
+            latest = copy.raw()
+        candidate, basis = restore.select_head(key, archive_log=early, surviving=early, in_place=True,
+                                               replica_log=latest)
+        self.assertFalse(candidate.proven)
+        self.assertEqual(candidate.heads, {"archive": 1, "surviving": 1, "replica": 2})
+        self.assertTrue(basis["eligible"])
+        self.assertEqual(len(candidate.frames), 2)
+        copy_only, _ = restore.select_head(key, archive_log=early, surviving=latest, in_place=False)
+        self.assertFalse(copy_only.proven)
+        live, _ = restore.select_head(key, archive_log=early, surviving=latest, in_place=True, replica_log=early)
+        self.assertTrue(live.proven)
+        replica_behind, basis = restore.select_head(key, archive_log=latest, replica_log=early)
+        self.assertFalse(replica_behind.proven)
+        self.assertFalse(basis["eligible"])
+        self.assertEqual(len(replica_behind.frames), 2)
+
+    def test_T13d_physical_metadata_rejects_bad_names_identity_and_naive_time(self):
+        identity = new_id()
+        item = {"id": identity, "cut": 1, "cut_at": "2026-11-20T00:00:00+00:00", "lsn": "0/A",
+                "wal": ["000000010000000000000001"], "due": "2026-11-27T00:00:00+00:00"}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "cut"
+            path.write_text(json.dumps(item))
+            self.assertEqual(physical_restore._read_cut(path, identity), item)
+            for field, invalid in (("wal", ["../other"]), ("id", new_id()), ("cut_at", "2026-11-20T00:00:00")):
+                with self.subTest(field=field):
+                    path.write_text(json.dumps(item | {field: invalid}))
+                    with self.assertRaises(UpmsError):
+                        physical_restore._read_cut(path, identity)
+
+
+class ProcessFixture:
+    """The process is started once per phase. Readiness comes from upmsd's own notification."""
+
+    def child_env(self):
+        return {**os.environ, "PYTHONPATH": SOURCE, "UPMS_TEST_SIZER": "stand-in", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def start(self):
+        self.proc = subprocess.Popen([sys.executable, "-m", "upms.daemon", "--config", str(self.path)],
+                                     stderr=subprocess.PIPE, env=self.child_env(), bufsize=0, start_new_session=True)
+        self.await_line(self.proc, (b"upmsd: serving", b"upmsd: restore_waiting"))
+
+    def await_line(self, process, expected):
+        deadline = monotonic() + 30
+        with selectors.DefaultSelector() as ready:
+            ready.register(process.stderr, selectors.EVENT_READ)
+            while (remaining := deadline - monotonic()) > 0 and ready.select(remaining):
+                line = process.stderr.readline()
+                if any(value in line for value in expected):
+                    return
+                if not line:
+                    break
+        self.fail("restore process did not reach its observed checkpoint")
+
+    def stop(self):
+        proc = getattr(self, "proc", None)
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(10)
+            proc.stderr.close()
+            self.proc = None
+        if daemon.pg_running(self.product_cfg):
+            daemon.pg_stop(self.product_cfg)
+
+    def front(self, *args, input_text="", failpoint=None):
+        env = self.child_env()
+        if failpoint is not None:
+            env["UPMS_TEST_FAILPOINTS"] = failpoint + "=fail"
+        return subprocess.run([sys.executable, "-m", "upms.cli", "--config", str(self.path), *args],
+                              input=input_text, capture_output=True, text=True, env=env,
+                              timeout=240, start_new_session=True)
+
+    def places(self):
+        return credentials.CredentialPlaces(self.product_cfg.owner_dir, self.product_cfg.service_dir)
+
+    def client(self, service="cli"):
+        return Client.from_places(self.product_cfg.socket, self.places(), service).connect()
+
+    def authorization(self):
+        return {"credential": credentials.read_credential(self.places().path("owner")).hex(), "reason": "fixture"}
+
+    def sql_target(self, query, args=()):
+        with psycopg.connect(self.product_cfg.core_conninfo(), autocommit=True) as conn:
+            return conn.execute(query, args).fetchall()
+
+    def result(self, output):
+        self.assertEqual(output.returncode, 0, output.stderr)
+        # Interactive prompts share stdout; the operation's final response is the last JSON object.
+        return json.loads(output.stdout.splitlines()[-1].split(": ", 1)[-1]
+                          if not output.stdout.splitlines()[-1].startswith("{") else output.stdout.splitlines()[-1])
+
+
+def released(client, reply):
+    right = reply.get("right_id")
+    if right is None:
+        envelope = json.loads(reply["envelope"])
+        return envelope["error"] or envelope["result"]
+    client.call("begin_send", right_id=right)
+    client.call("end_send", right_id=right)
+    return json.loads(reply["result"])
+
+
+@unittest.skipUnless(UNIX and PG_BIN, "needs the real daemon and local PostgreSQL sockets")
+class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory(prefix="uar-")
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.path = init(data_dir=str(self.root / "d"), config_dir=str(self.root / "c"),
+                         runtime_dir=str(self.root / "r"), pg_bin=PG_BIN, quota_bytes=1 << 30)
+        self.product_cfg = config.load(self.path)
+        self.addCleanup(self.stop)
+        self.start()
+        self.target = self.root / "archive"
+        self.target.mkdir()
+        self.tid = new_id()
+        with self.client() as client:
+            auth = self.authorization()
+            offer = client.call("backup_kit", **auth)["kit"]
+            kit = archive.Kit.parse(offer)
+            client.call("backup_config_set", **auth, expected_revision=0, request_id=new_id(),
+                        targets=[{"target_id": self.tid, "class": "local", "policy": "dated",
+                                  "locator": {"path": str(self.target)}}], confirmation=backup.confirmation_code(kit))
+        self.kit_file = self.root / "kit"
+        archive._write_file(str(self.kit_file), kit.dumps().encode())
+
+    def capture(self, client, text="Synthetic restore fixture."):
+        return client.call("capture_direct", request_id=new_id(), text=text)["result"]["revision_id"]
+
+    def backup(self, client):
+        result = client.call("backup_run")["outcomes"]
+        self.assertEqual([row["state"] for row in result], ["current"])
+        return self.target / result[0]["name"]
+
+    def preview(self, client, revision):
+        fields = {"request_id": new_id(), "targets": [revision]}
+        for _ in range(32):
+            page = released(client, client.call("delete_preview", **fields))
+            if "confirmation_token" in page:
+                return page["confirmation_token"]
+            fields["continuation_token"] = page["continuation_token"]
+        self.fail("deletion preview did not complete")
+
+    def unresolved_copies(self, client, deletion_id):
+        fields, identities = {"deletion_id": deletion_id}, []
+        for _ in range(32):
+            page = released(client, client.call("deletion_status", **fields))
+            identities.extend(page["unresolved_copies"])
+            if page["continuation_token"] is None:
+                return identities
+            fields["continuation_token"] = page["continuation_token"]
+        self.fail("deletion status did not complete")
+
+    def archive_command(self, source, *extra, input_text="", failpoint=None):
+        return self.front("restore", *extra, "--archive", str(source), "--kit", str(self.kit_file),
+                          input_text=input_text, failpoint=failpoint)
+
+    def test_BK1_BK11e_T156_live_archive_is_first_and_new_credentials_gate_reading(self):
+        with self.client() as client:
+            revision = self.capture(client)
+            history = released(client, client.call("get_history", logical_id=revision, detail="index"))
+            token = history["snapshot"]
+            confirmed = released(client, client.call("get_history", logical_id=revision, detail="index",
+                                                       min_position=token))
+            self.assertEqual(confirmed["logical_id"], revision)
+            source = self.backup(client)
+            self.capture(client, "Post-cut synthetic fixture.")
+        old = {p: credentials.read_credential(self.places().path(p)) for p in self.places().places()}
+        denied = self.archive_command(source, "--reason", "fixture", input_text="yes\n" + "00" * 32 + "\n")
+        self.assertNotEqual(denied.returncode, 0)
+        with self.client() as client:
+            self.assertIn("configured", client.call("ping"))
+        self.assertFalse((Path(self.product_cfg.owner_dir) / "restore-archives").exists())
+        restored = self.result(self.archive_command(source, "--reason", "fixture",
+                                                    input_text="yes\n" + old["owner"].hex() + "\n"))
+        self.assertEqual(restored["state"], "replaying")
+        local_archive = Path(self.product_cfg.owner_dir) / "restore-archives" / restored["local_archive"]["name"]
+        self.assertTrue(local_archive.is_file())
+        self.stop()
+        self.start()
+        with self.assertRaises(UpmsError) as error:
+            with Client(self.product_cfg.socket, old["owner"], old["cli"]).connect():
+                pass
+        self.assertEqual(error.exception.code, "unauthenticated")
+        self.assertTrue(all(old[p] != credentials.read_credential(self.places().path(p)) for p in old))
+        with self.client("mcp") as client:
+            client.call("session_open", request_id=new_id(), integration={"name": "fixture", "build": "1"})
+            page = released(client, client.call("expand", revision=revision, detail="full"))
+            self.assertEqual(page["coverage"]["execution"]["tiers"]["E0"], "available")
+            self.assertEqual(page["coverage"]["execution"]["tiers"]["E1"], "unavailable")
+            self.assertEqual(page["coverage"]["execution"]["tiers"]["A"], "unavailable")
+            self.assertTrue(page["coverage"]["restore"])
+        with self.client() as client:
+            status = client.call("status")
+            self.assertIn("credentials replaced", status["restore_lines"][-1])
+            stale = released(client, client.call("get_history", logical_id=revision, detail="index",
+                                                 min_position=token))
+            self.assertEqual(stale["error"], "position_unsatisfied")
+            history = released(client, client.call("get_history", logical_id=revision, detail="index"))
+            self.assertTrue(history["restore_coverage"])
+        self.assertEqual(self.sql_target("SELECT fault_class, proof FROM canonical.restore_record"),
+                         [("corruption", "proven")])
+
+    def test_BK11g_test_restore_loads_keys_replays_and_preserves_live_secrets(self):
+        with self.client() as client:
+            self.capture(client)
+            source = self.backup(client)
+        before = {p: Path(self.places().path(p)).read_bytes() for p in self.places().places()}
+        root = Path(self.product_cfg.data_dir).with_name(".d.restore-tests")
+
+        def stop_scratch():
+            for orphan in root.glob("job-*/data"):
+                daemon.pg_stop(replace(self.product_cfg, data_dir=str(orphan)))
+
+        self.addCleanup(stop_scratch)
+        env = {**self.child_env(), "UPMS_TEST_FAILPOINTS": "restore.mid_load=hold"}
+        job = subprocess.Popen([sys.executable, "-m", "upms.cli", "--config", str(self.path), "restore", "test",
+                                "--archive", str(source), "--kit", str(self.kit_file)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               env=env, bufsize=0, start_new_session=True)
+        try:
+            self.await_line(job, (b"name=restore.mid_load",))
+            scratch, = list(root.glob("job-*/data"))
+            self.assertTrue((scratch / "keys" / "kms.json").is_file())
+            self.assertEqual(len(list((scratch / "restore-owner").glob("*.pending-*"))), 1)
+            self.assertTrue(all(before[p] == Path(self.places().path(p)).read_bytes() for p in before))
+            self.assertFalse(any(Path(directory).glob("*.pending-*"))
+                             for directory in (self.places().owner_dir, self.places().service_dir))
+            with self.client() as client:
+                self.assertTrue(client.call("ping")["configured"])
+        finally:
+            if job.poll() is None:
+                os.killpg(job.pid, signal.SIGKILL)
+            job.wait(15)
+            job.stderr.close()
+        report = self.result(self.archive_command(source, "test"))
+        self.assertTrue(report["ok"])
+        self.assertGreater(report["replay"]["applied"], 0)
+        self.assertTrue(all(before[p] == Path(self.places().path(p)).read_bytes() for p in before))
+        with self.client() as client:
+            self.assertTrue(client.call("ping")["configured"])
+        self.assertEqual([item.name for item in root.iterdir()], ["lock"])
+        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.unresolved_copy"), [(0,)])
+
+    def test_BK5_I155_returning_copy_must_authenticate_before_current(self):
+        with self.client() as client:
+            self.capture(client)
+            source = self.backup(client)
+            original = self.root / "away"
+            self.target.rename(original)
+            self.assertEqual(client.call("backup_inventory", rescan=True)["copies"][-1]["state"], "unreachable")
+            self.target.mkdir()
+            data = bytearray((original / source.name).read_bytes())
+            data[len(data) // 2] ^= 1
+            source.write_bytes(data)
+            self.assertEqual(client.call("backup_inventory", rescan=True)["copies"][-1]["state"], "unreachable")
+            os.replace(original / source.name, source)
+            self.assertEqual(client.call("backup_inventory", rescan=True)["copies"][-1]["state"], "current")
+
+    @unittest.skipUnless(shutil.which("rclone"), "needs F-REMOTE's local rclone backend")
+    def test_BK5_BK1_verified_remote_return_and_remote_scratch_read(self):
+        conf = Path(self.product_cfg.owner_dir) / "backup" / "rclone.conf"
+        archive._write_file(str(conf), b"[fixture]\ntype = local\n")
+        remote = self.root / "remote"
+        remote.mkdir()
+        identity = new_id()
+        with self.client() as client:
+            self.capture(client)
+            client.call("backup_config_set", **self.authorization(), request_id=new_id(),
+                        targets=[{"target_id": identity, "class": "remote", "policy": "dated",
+                                  "locator": {"remote": "fixture", "path": str(remote), "backend": "local"}}])
+            published, = client.call("backup_run", target=identity)["outcomes"]
+            self.assertEqual(published["state"], "current")
+            away = remote.with_name("away")
+            remote.rename(away)
+            self.assertEqual(client.call("backup_inventory", rescan=True)["copies"][-1]["state"], "unreachable")
+            away.rename(remote)
+            self.assertEqual(client.call("backup_inventory", rescan=True)["copies"][-1]["state"], "current")
+        report = self.result(self.archive_command(f"fixture:{remote / published['name']}", "test"))
+        self.assertTrue(report["ok"])
+
+    def test_BK5_I154_only_pre_restore_units_and_keys_have_restore_holds(self):
+        with self.client() as client:
+            previous = self.capture(client)
+            source = self.backup(client)
+        output = self.archive_command(source, "--reason", "fixture",
+                                      input_text="yes\n" + self.authorization()["credential"] + "\n")
+        rid = self.result(output)["restore_id"]
+        self.stop()
+        self.start()
+        deletions = {}
+        with self.client() as client:
+            new = self.capture(client)
+            for revision, expected in ((previous, [rid]), (new, [])):
+                receipt = released(client, client.call("delete_confirm", request_id=new_id(),
+                                                      confirmation_token=self.preview(client, revision)))
+                self.assertEqual(self.unresolved_copies(client, receipt["deletion_id"]), expected)
+                deletions[revision] = receipt["deletion_id"]
+        from upms import keys
+
+        with psycopg.connect(self.product_cfg.core_conninfo(), autocommit=True) as conn:
+            for revision, expected in ((previous, True), (new, False)):
+                key, version = conn.execute("SELECT key_id, key_version FROM canonical.key_inventory"
+                                            " WHERE subject_ref = %s AND key_kind = 'unit_data'", (revision,)).fetchone()
+                copies = keys.inventory_copies(conn, self.product_cfg.tenant, key, version)
+                self.assertEqual(any(c["kind"] == "unresolved_copy" and c["restore_id"] == rid for c in copies),
+                                 expected)
+        name = archive.archive_name(self.product_cfg.tenant, datetime.now(timezone.utc), archive.new_archive_id())
+        shutil.copyfile(source, self.target / name)  # an inventory-lost name has no verified provenance
+        with self.client() as client:
+            response = client.call("backup_reconcile", **self.authorization(), restore_id=rid, targets=[self.tid])
+            self.assertEqual(response["state"], "reconciled")
+            for revision, expected in ((previous, True), (new, False)):
+                fields, copies = {"deletion_id": deletions[revision]}, []
+                for _ in range(32):
+                    page = released(client, client.call("deletion_status", **fields))
+                    copies.extend(page["backups"])
+                    if page["continuation_token"] is None:
+                        break
+                    fields["continuation_token"] = page["continuation_token"]
+                else:
+                    self.fail("deletion status did not complete")
+                self.assertEqual(any(c["kind"] == "archive_residual" and c.get("name") == name for c in copies), expected)
+
+    def test_RL1l_committed_confirmation_retry_matches_old_digest_and_returns_receipt(self):
+        with self.client() as client:
+            victim = self.capture(client)
+            source = self.backup(client)
+            token = self.preview(client, victim)
+            request = new_id()
+            original = released(client, client.call("delete_confirm", request_id=request, confirmation_token=token))
+        output = self.archive_command(source, "--reason", "fixture",
+                                      input_text="yes\n" + self.authorization()["credential"] + "\n")
+        rid = self.result(output)["restore_id"]
+        self.stop()
+        self.start()
+        with self.client() as client:
+            retry = released(client, client.call("delete_confirm", request_id=request, confirmation_token=token))
+            self.assertEqual(retry["result_missing_since_restore"], rid)
+            self.assertIn(original["deletion_id"], retry["created"])
+            other = released(client, client.call("delete_confirm", request_id=request, confirmation_token="wrong"))
+            self.assertEqual(other["error"], "idempotency_conflict")
+            fresh = released(client, client.call("delete_confirm", request_id=new_id(), confirmation_token=token))
+            self.assertEqual(fresh["error"], "position_unsatisfied")
+        self.assertEqual(self.sql_target("SELECT deletion_id FROM canonical.deletion"), [(original["deletion_id"],)])
+
+    def test_T04_old_backup_with_retained_revision_preserves_only_exact_retained_bytes(self):
+        with self.client() as client:
+            original = self.capture(client, "Aésecret🙂Z")
+            result = released(client, client.call("redact", request_id=new_id(), event_revision=original,
+                                                  remove_spans=[{"byte_start": 3, "byte_end": 9}]))
+            replacement = result["revision_id"]
+            source = self.backup(client)
+            self.capture(client)
+        old = self.authorization()["credential"]
+        self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\n"))
+        self.stop()
+        self.start()
+        with self.client("mcp") as client:
+            client.call("session_open", request_id=new_id(), integration={"name": "fixture", "build": "1"})
+            missing = released(client, client.call("expand", revision=original, detail="full"))
+            self.assertEqual(missing["error"], "not_found_or_unauthorized")
+            reply = client.call("expand", revision=replacement, detail="full")
+            self.assertIn("Aé🙂Z", reply["content"])
+            self.assertNotIn("secret", reply["content"])
+            released(client, reply)
+
+
+@unittest.skipUnless(UNIX and PG_BIN, "needs separate local log, standby, and daemon endpoints")
+class ReplicaRecoveryCommands(ProcessFixture, ReplicaDeletionFixture):
+    def setUp(self):
+        super().setUp()
+        self.path = Path(self.root) / "restore.toml"
+        settings = self.cfg.settings()
+        raw = config.render(tenant=settings["tenant"], data_dir=settings["data_dir"],
+                            socket=settings["socket"], pg_socket_dir=settings["pg_socket_dir"],
+                            pg_bin=settings["pg_bin"], database=self.dbname, owner_dir=settings["owner_dir"],
+                            service_dir=settings["service_dir"])
+        self.path.write_bytes(raw)
+        self.product_cfg = config.parse(raw)
+        applied = config.apply(self.inst.committer, self.product_cfg, owner=self.ids["owner"],
+                               transmitter=self.ids["services"]["cli"], request_id=new_id())
+        self.assertEqual(applied.outcome, "committed")
+        self.cfg = self.product_cfg
+        self.addCleanup(self.stop)
+
+    def make_archive(self):
+        target = Path(self.root) / "source-archives"
+        target.mkdir()
+        identity = new_id()
+        auth = self.authorization()
+        kit = archive.Kit.parse(self.call("backup_kit", **auth)["result"]["kit"])
+        expected = self.call("backup_status")["result"]["configuration"]["revision_no"]
+        change = self.call("backup_config_set", **auth, expected_revision=expected, request_id=new_id(),
+                           targets=[{"target_id": identity, "class": "local", "policy": "dated",
+                                     "locator": {"path": str(target)}}], confirmation=backup.confirmation_code(kit))
+        self.assertIn("result", change)
+        result = self.call("backup_run")["result"]["outcomes"]
+        self.assertEqual([row["state"] for row in result], ["current"])
+        kit_file = Path(self.root) / "kit"
+        archive._write_file(str(kit_file), kit.dumps().encode())
+        return target / result[0]["name"], kit_file
+
+    def lose_primary(self, *, lose_local):
+        self.close_instance()
+        self.primary.halt()
+        if lose_local:
+            shutil.rmtree(self.cfg.data_dir)
+
+    def stage_archive(self, source, kit):
+        output = self.front("restore", "--archive", str(source), "--kit", str(kit),
+                            "--replica-log", self.service.endpoint, input_text="yes\n")
+        result = self.result(output)
+        self.assertEqual(result["state"], "restore_unproven")
+        self.start()
+        return result["restore_id"]
+
+    def attest(self, client, rid, answer):
+        offer = client.call("status")["continuity_candidate"]
+        self.assertIn("mistaken attestation", offer["warning"])
+        return client.call("restore_attest_continuity", **self.authorization(),
+                           candidate_digest=offer["candidate_digest"], restore_id=rid, answer=answer)
+
+    def narrow(self, expected, quota, request=None):
+        scope = self.ids["scope"]
+        return {"scope_id": scope, "request_id": request or new_id(), "expected_revision": expected,
+                "eligible_processors": [], "quota_bytes": quota,
+                "default_session_grant": {**bootstrap.DEFAULT_SESSION_GRANT, "read": False}}
+
+    def disable_restored_replica(self, client):
+        client.call("backup_config_set", **self.authorization(), replica_enabled=False, request_id=new_id())
+
+
+class ReplicaArchiveContinuity(ReplicaRecoveryCommands):
+    def test_BK3_iii_owner_attestation_is_durable_before_serve_and_replays(self):
+        self.enable()
+        source, kit = self.make_archive()
+        self.lose_primary(lose_local=True)
+        rid = self.stage_archive(source, kit)
+        with self.client() as client:
+            with self.assertRaises(UpmsError) as error:
+                client.call("capture_direct", request_id=new_id(), text="closed fixture")
+            self.assertEqual(error.exception.code, "restore_unproven")
+            candidate = client.call("status")["continuity_candidate"]
+            with self.assertRaises(UpmsError) as error:
+                client.call("restore_attest_continuity", credential="00" * 32, reason="fixture", restore_id=rid,
+                            candidate_digest=candidate["candidate_digest"], answer="yes")
+            self.assertEqual(error.exception.code, "forbidden")
+            opened = self.attest(client, rid, "yes")
+            self.assertEqual(opened["proof"], "proven")
+            self.disable_restored_replica(client)
+        self.assertEqual(self.sql_target("SELECT basis->>'attestation', basis->'markers' FROM canonical.restore_continuity"
+                                         " WHERE restore_id = %s", (rid,)), [("yes", [])])
+        frames = Path(self.product_cfg.local_log).read_bytes()
+        kms = self.inst_kms()
+        chain = restore._chain(kms.get_secret(restore.LOG_KEY_SECRET), frames, torn_tail_allowed=False)
+        attempts = [e.body for e in chain if e.body["kind"] == "attestation"
+                    and e.body["replayable_state"]["kind"] == "attest_continuity"]
+        self.assertEqual([a["replayable_state"]["restore_id"] for a in attempts], [rid])
+        self.assertEqual(attempts[0]["replayable_state"]["basis"]["position"], candidate["position"])
+        self.assertNotIn("credential", json.dumps(attempts))
+        self.result(self.front("restore", "--archive", str(source), "--kit", str(kit), "--reason", "fixture",
+                               input_text="yes\n" + self.authorization()["credential"] + "\n"))
+        self.stop()
+        self.start()
+        self.assertEqual(self.sql_target("SELECT basis->>'attestation' FROM canonical.restore_continuity"
+                                         " WHERE restore_id = %s", (rid,)), [("yes",)])
+
+    def inst_kms(self):
+        from upms.crypto import LocalKeyStore
+        return LocalKeyStore(self.product_cfg.key_store, create=False)
+
+
+class ReplicaArchiveStale(ReplicaRecoveryCommands):
+    def test_BK3_ii_vi_marker_blocks_affirmation_and_vii_unknown_stays_closed(self):
+        self.enable()
+        source, kit = self.make_archive()
+        self.assertIn("result", self.set_replica(False))
+        self.inst.archives.publish_disable_markers()
+        self.assertTrue(any(disable_marker.name_matches(p.name, self.tenant) for p in source.parent.iterdir()))
+        self.lose_primary(lose_local=True)
+        rid = self.stage_archive(source, kit)
+        with self.client() as client:
+            candidate = client.call("status")["continuity_candidate"]
+            self.assertTrue(candidate["markers"])
+            self.assertFalse(candidate["eligible"])
+            self.assertEqual(self.attest(client, rid, "yes")["state"], "restore_unproven")
+            self.assertEqual(client.call("status")["restore_unproven"]["restore_id"], rid)
+        self.assertEqual(self.sql_target("SELECT basis->>'attestation' FROM canonical.restore_continuity"
+                                         " WHERE restore_id = %s", (rid,)), [("yes",)])
+        self.stop()
+        held = source.parent.with_name("unreachable-target")
+        source.parent.rename(held)
+        shutil.rmtree(self.product_cfg.data_dir)
+        rid = self.stage_archive(held / source.name, kit)
+        with self.client() as client:
+            candidate = client.call("status")["continuity_candidate"]
+            self.assertTrue(candidate["unreachable"])
+            self.assertEqual(self.attest(client, rid, "unknown")["state"], "restore_unproven")
+            self.assertEqual(client.call("status")["restore_unproven"]["restore_id"], rid)
+            opened = client.call("restore_acknowledge", **self.authorization(), restore_id=rid, confirmed=True)
+            self.assertEqual(opened["proof"], "unproven_acknowledged")
+        self.assertEqual(self.sql_target("SELECT basis->>'attestation' FROM canonical.restore_continuity"
+                                         " WHERE restore_id = %s", (rid,)), [("unknown",)])
+
+
+@unittest.skipUnless(UNIX and PG_BIN, "needs a PostgreSQL physical recovery cut")
+class PhysicalCorruptionCut(ReplicaRecoveryCommands):
+    archive_wal = True
+
+    def test_T13d_g_X18_earlier_physical_cut_uses_keys_and_contains_missing_outcome(self):
+        self.enable()
+        captured = self.capture()["result"]["result"]["revision_id"]
+        self.assertIn("result", self.call("scope_key_rotate", scope=self.ids["scope"]))
+        repository = self.physical_repository()
+        self.finish_physical_cut(repository)
+        source, = [p for p in repository.root.iterdir() if p.is_dir()]
+        first = self.narrow(1, 1 << 24)
+        second = self.narrow(2, 1 << 23)
+        self.assertEqual(self.call("set_scope_config", **first)["result"]["outcome"], "committed")
+        fault = delivery.Failpoints({"replica.before_decision": "fail"})
+        self.inst.replica.hook = fault.hit
+        with self.assertRaises(delivery._Injected):
+            self.call("set_scope_config", **second)
+        self.assertEqual(fault.fired, ["replica.before_decision"])
+        pending = self.inst.logged.log.head
+        self.assertNotIn(pending, self.inst.logged.log.resolved())
+        prior_secrets = self.authorization()
+        self.lose_primary(lose_local=False)
+        report = self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
+                                       "--physical-id", source.name, "--kms", self.second_kms._path,
+                                       "--replica-log", self.service.endpoint))
+        self.assertFalse(report["credentials_replaced"])
+        self.start()
+        with self.client() as client:
+            self.disable_restored_replica(client)
+            status = client.call("status")
+            self.assertTrue(status["restore_coverage"])
+            self.assertEqual(status["restore_unresolved"][0]["position"], pending)
+            copies = client.call("backup_inventory")["replica_copies"]
+            self.assertTrue(any(c["kind"] == "payload_snapshot" and c["state"] == "current" for c in copies))
+        self.assertTrue(self.authorization() == prior_secrets)
+        row, = self.sql_target("SELECT gap_interval, fault_class, backup_position, log_position_applied,"
+                               " unresolved_entries FROM canonical.restore_record")
+        self.assertEqual(row[1], "corruption")
+        self.assertIsNotNone(row[0])
+        self.assertGreater(row[2], 0)
+        self.assertGreaterEqual(row[3], pending)
+        self.assertEqual(row[4], [pending])
+        self.assertEqual(self.sql_target("SELECT max(revision_no), min(quota_bytes)"
+                                         " FROM canonical.scope_config WHERE scope_id = %s", (self.ids["scope"],)),
+                         [(2, 1 << 24)])
+        self.assertEqual(self.sql_target("SELECT 1 FROM canonical.event WHERE revision_id = %s", (captured,)), [(1,)])
+
+
+class PromotedNodeLoss(ReplicaRecoveryCommands):
+    def test_T13g_X18_promoted_cut_keeps_credentials_and_recovers_commit_by_outcome(self):
+        self._promoted("node_loss")
+
+    def _promoted(self, fault):
+        self.enable()
+        self.assertIn("result", self.capture())
+        scope = self.ids["scope"]
+        self.assertIn("result", self.call("scope_key_rotate", scope=scope))
+        self.assertEqual(self.call("set_scope_config", **self.narrow(1, 1 << 25))["result"]["outcome"], "committed")
+        fail = delivery.Failpoints({"replica.before_decision": "fail"})
+        self.inst.replica.hook = fail.hit
+        with self.assertRaises(delivery._Injected):
+            self.call("set_scope_config", **self.narrow(2, 1 << 24))
+        pending = self.inst.logged.log.head
+        self.wait_standby()
+        self.secondary.halt()
+        self.lose_primary(lose_local=True)
+        self.result(self.front("restore", "--fault-class", fault, "--from", self.secondary.data,
+                               "--kms", self.second_kms._path, "--mirror", self.mirror.root,
+                               "--replica-log", self.service.endpoint))
+        self.start()
+        with self.client() as client:
+            rid = client.call("status")["restore_unproven"]["restore_id"]
+            self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
+            self.disable_restored_replica(client)
+        self.assertEqual(self.sql_target("SELECT fault_class, unresolved_entries FROM canonical.restore_record"),
+                         [(fault, [])])
+        self.assertEqual(self.sql_target("SELECT max(revision_no), min(quota_bytes) FROM canonical.scope_config"
+                                         " WHERE scope_id = %s", (scope,)), [(3, 1 << 24)])
+        self.assertEqual(self.sql_target("SELECT outcome FROM canonical.idempotency WHERE log_position = %s",
+                                         (pending,)), [("committed",)])
+
+
+class PromotedSiteLoss(ReplicaRecoveryCommands):
+    def test_X18_site_loss_promotes_survivor_and_replays_before_open(self):
+        PromotedNodeLoss._promoted(self, "site_loss")
+
+
+class PhysicalAppendWindow(ReplicaRecoveryCommands):
+    archive_wal = True
+
+    def test_T13f_cut_between_replica_append_and_commit_replays_acknowledged_deletion(self):
+        self.enable()
+        victim = self.capture()["result"]["result"]["revision_id"]
+        survivor = self.capture()["result"]["result"]["revision_id"]
+        corrected = self.capture()["result"]["result"]["revision_id"]
+        tagged = self.capture()["result"]["result"]["revision_id"]
+        scope = self.ids["scope"]
+        permission = {"scope_id": scope, "expected_revision": 1,
+                      "entries": [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "r---"}]}
+        self.assertEqual(self.call("set_permissions", request_id=new_id(), **permission)["result"]["outcome"],
+                         "committed")
+        sessions = {}
+        integration = {"name": "fixture", "build": "1"}
+        for name in ("narrowed", "default"):
+            outcome = self.call("session_open", conn=self.connection("mcp"), request_id=new_id(),
+                                session_key=name, integration=integration)
+            sessions[name] = outcome["result"]["result"]["session_id"]
+        for _ in range(24):
+            self.assertIn("result", self.capture())
+        preview = self.deletion_preview(victim)
+        repository = self.physical_repository()
+        entered, release = threading.Event(), threading.Event()
+        errors, deletion = [], []
+
+        def hook(point):
+            if point == "replica.before_canonical":
+                entered.set()
+                if not release.wait(30):
+                    raise TimeoutError("deletion cut fixture")
+
+        def confirm():
+            try:
+                deletion.append(self.confirm_preview(preview))
+            except BaseException as error:
+                errors.append(error)
+
+        self.inst.replica.hook = hook
+        thread = threading.Thread(target=confirm)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(15))
+            position = self.inst.logged.log.head
+            self.assertGreater(self.sql("SELECT last_position FROM upms_meta.tenant")[0][0], position + 16)
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE logical_or_revision_id = %s",
+                                      (victim,)), [(0,)])
+            self.assertEqual(len(self.inst.replica.log_copy.frames()), position)
+            self.finish_physical_cut(repository)
+            cut, = [p for p in repository.root.iterdir() if p.is_dir()]
+        finally:
+            release.set()
+            thread.join(35)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(deletion), 1)
+        self.inst.replica.hook = lambda _: None
+        permission["expected_revision"] = 2
+        permission["entries"][1]["rights"] = "----"
+        self.assertEqual(self.call("set_permissions", request_id=new_id(), **permission)["result"]["outcome"],
+                         "committed")
+        narrower = {**bootstrap.DEFAULT_SESSION_GRANT, "read": False}
+        self.assertEqual(self.call("set_session_grant", request_id=new_id(), session_id=sessions["narrowed"],
+                                   expected_revision=0, grant=narrower)["result"]["outcome"], "committed")
+        configuration = self.narrow(1, 1 << 28)
+        configuration["default_session_grant"] = bootstrap.DEFAULT_SESSION_GRANT
+        self.assertEqual(self.call("set_scope_config", **configuration)["result"]["outcome"], "committed")
+        self.assertEqual(self.call("add_restriction_tag", request_id=new_id(), target=tagged,
+                                   tag="fixture")["result"]["outcome"], "committed")
+        applied = self.send("correct", request_id=new_id(), target_revision=corrected, replacement="New synthetic text.")
+        replacement = json.loads(applied["envelope"])["result"]["revision_id"]
+        payload, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (victim,))[0]
+        from upms.capture import parse_payload_ref
+
+        unit, _, _ = parse_payload_ref(payload)
+        self.lose_primary(lose_local=False)
+        self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
+                               "--physical-id", cut.name, "--kms", self.second_kms._path,
+                               "--replica-log", self.service.endpoint))
+        self.start()
+        self.assertEqual(self.sql_target("SELECT request_id FROM canonical.tombstone"
+                                         " WHERE logical_or_revision_id = %s", (victim,)), [(deletion[0],)])
+        self.assertEqual(self.sql_target("SELECT eligible_processors, quota_bytes FROM canonical.scope_config"
+                                         " WHERE scope_id = %s AND revision_no = 2", (scope,)), [([], 1 << 28)])
+        self.assertEqual(self.sql_target("SELECT entries FROM canonical.permission_revision WHERE scope_id = %s"
+                                         " AND revision_no = 3", (scope,)), [(permission["entries"][::-1],)])
+        self.assertEqual(self.sql_target("SELECT restriction_tags FROM canonical.record WHERE revision_id = %s",
+                                         (tagged,)), [(["fixture"],)])
+        from upms.objectstore import ObjectStore
+
+        objects = ObjectStore(self.product_cfg.objects)
+        try:
+            self.assertFalse(objects.exists(unit))
+        finally:
+            objects.close()
+        with self.client() as client:
+            self.disable_restored_replica(client)
+            history = released(client, client.call("get_history", logical_id=survivor, detail="index"))
+            self.assertTrue(history["restore_coverage"])
+            changed = released(client, client.call("get_history", logical_id=corrected, detail="index"))
+            self.assertTrue(any("replacement missing since restore" in c.get("replacement", "")
+                                for r in changed["revisions"] for c in r["controls"]))
+            missing, = self.sql_target("SELECT missing_references FROM canonical.restore_record")
+            self.assertIn(replacement, [item["ref"] for item in missing[0]])
+        for name, session in sessions.items():
+            with self.client("mcp") as client:
+                resumed = client.call("session_open", request_id=new_id(), integration=integration, session_key=name)
+                self.assertEqual(resumed["result"]["session_id"], session)
+                reply = released(client, client.call("expand", revision=survivor))
+                if name == "narrowed":
+                    self.assertEqual(reply["error"], "not_found_or_unauthorized")
+                else:
+                    self.assertEqual(reply["items"][0]["revision_ref"], survivor)
+                    reply = released(client, client.call("expand", revision=victim))
+                    self.assertEqual(reply["error"], "not_found_or_unauthorized")
+
+
+class TerminalRestoreFixture(ReplicaRecoveryCommands):
+    def precondition_failure(self):
+        self.enable()
+        self.assertIn("result", self.capture())
+        args = {"request_id": new_id(), "targets": {"plan": {"scope": self.ids["scope"]}}}
+        for _ in range(32):
+            preview = json.loads(self.send("delete_preview", **args)["result"])
+            if "confirmation_token" in preview:
+                break
+            args["continuation_token"] = preview["continuation_token"]
+        else:
+            self.fail("deletion plan preview did not complete")
+        points = []
+
+        def hook(name):
+            if name == "replica.before_canonical":
+                points.append(name)
+                self.assertIn("result", self.capture())
+            if name == "replica.before_decision":
+                points.append(name)
+                raise delivery._Injected(name)
+
+        self.inst.replica.hook = hook
+        fields = {"request_id": new_id(), "confirmation_token": preview["confirmation_token"]}
+        with self.assertRaises(delivery._Injected):
+            self.call("delete_confirm", **fields)
+        self.assertEqual(points, ["replica.before_canonical", "replica.before_decision"])
+        pending = self.inst.logged.log.head
+        self.assertNotIn(pending, self.inst.logged.log.resolved())
+        self.assertEqual(self.sql("SELECT outcome FROM canonical.idempotency WHERE log_position = %s",
+                                  (pending,)), [("void",)])
+        return pending, fields
+
+    def terminal_result(self, client, pending, fields):
+        self.assertEqual(self.sql_target("SELECT outcome FROM canonical.idempotency WHERE log_position = %s",
+                                         (pending,)), [("void",)])
+        reply = client.call("delete_confirm", **fields)
+        self.assertEqual(json.loads(reply["envelope"])["error"]["error"], "preview_changed")
+        preview = released(client, reply)
+        self.assertIn("confirmation_token", preview)
+        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.deletion"), [(0,)])
+        from upms.crypto import LocalKeyStore
+
+        kms = LocalKeyStore(self.product_cfg.key_store, create=False)
+        frames = Path(self.product_cfg.local_log).read_bytes()
+        decisions = [entry.body for entry in restore._chain(kms.get_secret(restore.LOG_KEY_SECRET), frames,
+                                                          torn_tail_allowed=False)
+                     if entry.body.get("decides") == pending]
+        self.assertEqual([(d["kind"], d["reason_class"]) for d in decisions], [("void", "preview_changed")])
+
+
+class TerminalPromotion(TerminalRestoreFixture):
+    def test_RL1m_promotion_recovers_durable_void_before_serving(self):
+        pending, fields = self.precondition_failure()
+        self.wait_standby()
+        self.secondary.halt()
+        self.lose_primary(lose_local=True)
+        self.result(self.front("restore", "--fault-class", "node_loss", "--from", self.secondary.data,
+                               "--kms", self.second_kms._path, "--mirror", self.mirror.root,
+                               "--replica-log", self.service.endpoint))
+        self.start()
+        with self.client() as client:
+            rid = client.call("status")["restore_unproven"]["restore_id"]
+            self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
+            self.disable_restored_replica(client)
+            self.terminal_result(client, pending, fields)
+
+
+class TerminalPhysical(TerminalRestoreFixture):
+    archive_wal = True
+
+    def test_RL1m_physical_cut_holds_void_row_and_returns_original_preview(self):
+        pending, fields = self.precondition_failure()
+        repository = self.physical_repository()
+        self.finish_physical_cut(repository)
+        cut, = [p for p in repository.root.iterdir() if p.is_dir()]
+        self.lose_primary(lose_local=False)
+        self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
+                               "--physical-id", cut.name, "--kms", self.second_kms._path,
+                               "--replica-log", self.service.endpoint))
+        self.start()
+        with self.client() as client:
+            self.disable_restored_replica(client)
+            self.terminal_result(client, pending, fields)
+
+
+class VoidedHistoricalCut(TerminalRestoreFixture):
+    def test_RL1k_l_voided_deletion_and_correction_never_apply_to_earlier_archive(self):
+        self.enable()
+        correction_target = self.capture()["result"]["result"]["revision_id"]
+        source, kit = self.make_archive()
+        pending, fields = self.precondition_failure()
+        self.inst.replica.hook = lambda _: None
+        decisions = self.inst.logged.resolve_unresolved()
+        self.assertIn((pending, "void"), decisions)
+        before = self.send("delete_confirm", **fields)
+        self.assertEqual(json.loads(before["envelope"])["error"]["error"], "preview_changed")
+        self.assertIn("confirmation_token", json.loads(before["result"]))
+
+        new_revision = new_id()
+        request = {"request_id": new_id(), "target_revision": correction_target, "replacement": "Synthetic edit."}
+
+        def competing_revision(point):
+            if point == "replica.before_canonical":
+                def write(txn):
+                    txn.insert("record", {"revision_id": new_revision, "logical_id": correction_target,
+                                          "schema_version": 1, "kind": "event", "source_classes": ["R"],
+                                          "home_scope": self.ids["scope"], "owner": self.ids["owner"],
+                                          "prior_revision": correction_target})
+                self.inst.committer.internal(write)
+        self.inst.replica.hook = competing_revision
+        original = self.send("correct", **request)
+        self.assertEqual(json.loads(original["envelope"])["error"]["error"], "revision_conflict")
+        self.lose_primary(lose_local=False)
+        out = self.result(self.front("restore", "--fault-class", "corruption", "--archive", str(source),
+                                     "--kit", str(kit), input_text="yes\n"))
+        self.start()
+        with self.client() as client:
+            self.disable_restored_replica(client)
+            retry = released(client, client.call("delete_confirm", **fields))
+            self.assertEqual(retry["error"], "preview_changed")
+            self.assertEqual(retry["result_missing_since_restore"], out["restore_id"])
+            correction = released(client, client.call("correct", **request))
+            self.assertEqual(correction["error"], "revision_conflict")
+            self.assertEqual(correction["result_missing_since_restore"], out["restore_id"])
+            self.assertEqual(correction["identities"]["current_revision"], new_revision)
+        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.deletion"), [(0,)])
+        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.control WHERE control_kind = 'correction'"),
+                         [(0,)])
+        self.assertEqual(self.sql_target("SELECT revision_id FROM canonical.record WHERE logical_id = %s",
+                                         (correction_target,)), [(correction_target,)])
+
+
+class RestoreVersusRestart(ReplicaRecoveryCommands):
+    def test_RL1n_restore_contains_undecided_entries_that_normal_restart_resolves(self):
+        self.enable()
+        self.assertIn("result", self.capture())
+        source, kit = self.make_archive()
+        fail = delivery.Failpoints({"replica.before_canonical": "fail"})
+        self.inst.replica.hook = fail.hit
+        requests = [self.narrow(1, 1 << 25), self.narrow(1, 1 << 24)]
+        positions = []
+        for request in requests:
+            with self.assertRaises(delivery._Injected):
+                self.call("set_scope_config", **request)
+            positions.append(self.inst.logged.log.head)
+        self.assertEqual(len(fail.fired), 2)
+        self.assertEqual(self.inst.logged.log.local.frames(), self.inst.replica.log_copy.frames())
+        # The cloned machine keeps its own configured writer state. Its local log
+        # contains the interrupted prefix before the intact machine's restart.
+        clone = Path(self.root) / "clone"
+        clone.mkdir()
+        shutil.copytree(self.cfg.data_dir, clone / "d")
+        self.start_instance()
+        outcomes = self.inst.logged.log.resolved()
+        self.assertEqual([outcomes[p].body["kind"] for p in positions], ["commit", "void"])
+        self.assertEqual(outcomes[positions[-1]].body["reason_class"], "revision_changed")
+        self.assertEqual(self.call("set_scope_config", **requests[-1])["result"]["outcome"], "void")
+
+        self.path = clone / "restore.toml"
+        raw = config.render(tenant=self.tenant, data_dir=str(clone / "d"), pg_socket_dir=str(clone / "pg"),
+                            socket=str(clone / "run" / "upmsd.sock"), pg_bin=PG_BIN,
+                            database=self.dbname, owner_dir=str(clone / "owner"), service_dir=str(clone / "services"))
+        self.path.write_bytes(raw)
+        self.product_cfg = config.parse(raw)
+        self.result(self.front("restore", "--fault-class", "corruption", "--archive", str(source),
+                               "--kit", str(kit), input_text="yes\n"))
+        self.start()
+        self.assertEqual(self.sql_target("SELECT unresolved_entries FROM canonical.restore_record"), [(positions,)])
+        from upms.crypto import LocalKeyStore
+
+        key = LocalKeyStore(self.product_cfg.key_store).get_secret(restore.LOG_KEY_SECRET)
+        entries = restore._chain(key, Path(self.product_cfg.local_log).read_bytes(), torn_tail_allowed=False)
+        self.assertFalse(any(entry.body.get("decides") in positions for entry in entries))

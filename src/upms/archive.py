@@ -729,6 +729,10 @@ def read_header(path: str) -> tuple[str, int, int, bytes]:
 
 def verify_signature(path: str, kit: Kit) -> str:
     """The outer signature against the kit's signing public key; returns the archive identity."""
+    return verify_signed_copy(path, kit.signing_public_key)
+
+
+def verify_signed_copy(path: str, signing_public: str) -> str:
     archive_id, start, end, sig = read_header(path)
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -736,7 +740,7 @@ def verify_signature(path: str, kit: Kit) -> str:
         for b in iter(lambda: r.read(1 << 20), b""):
             h.update(b)
     try:
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(kit.signing_public_key)).verify(
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(signing_public)).verify(
             sig, _sign_message(archive_id, h.digest()))
     except (InvalidSignature, ValueError):
         raise UpmsError("archive_signature_invalid") from None
@@ -932,6 +936,12 @@ def test_restore(v: Validated, *, scratch_conninfo: str, pg_bin: str) -> dict:
         if p.returncode != 0:
             raise UpmsError("archive_failed", reason="verification_failed", part=part,
                             detail="pg_dump")
+    return check_test_restore(v, scratch_conninfo)
+
+
+def check_test_restore(v: Validated, scratch_conninfo: str) -> dict:
+    """Check the loaded cut before recovery replay changes any canonical rows."""
+    m = v.manifest
     report: dict = {"archive_id": v.archive_id, "cut": m["cut"], "signature": "valid",
                     "digests": "valid"}
     keys = v.keys()

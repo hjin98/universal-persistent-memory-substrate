@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+
+from . import restore_coverage
 from dataclasses import dataclass
 
 from . import authz, canonical, coordination, lifecycle, overview, reads, release, tokens
@@ -74,6 +76,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 logical, = conn.execute("SELECT logical_id FROM canonical.record WHERE tenant_id = %s"
                                         " AND revision_id = %s", (tenant, identity)).fetchone()
                 rows = _evidence(conn, committer, caller, identity, visible)
+            restore_lines = restore_coverage.gap_lines(conn, tenant)
         digest = hashlib.sha256(canonical.dumps([row for row, _ in rows])).hexdigest()
         if fingerprint is not None and fingerprint != digest:
             raise UpmsError("position_unsatisfied", reason="history_changed")
@@ -94,7 +97,9 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             selected = [row for row, _ in rows[start:end]]
             body = {name: selected, "snapshot": snapshot, "release_record_ref": release_id}
             body["logical_id"] = identity if history else logical
-            return render(body), DATA_NOTICE + "\n" + "\n".join(map(render, selected)), next_calls
+            if restore_lines:
+                body["restore_coverage"] = restore_lines
+            return render(body), DATA_NOTICE + "\n" + "\n".join([*restore_lines, *map(render, selected)]), next_calls
 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
@@ -165,7 +170,8 @@ def _revisions(conn, committer, store, caller, logical, detail):
                         new = _body(conn, committer, store, caller, replacement, kind)
                         row["changes"] = _comparison(content, new, used)
                 else:
-                    row["replacement"] = PRIVATE
+                    label = restore_coverage.missing_reference(conn, tenant, replacement, "replacement")
+                    row["replacement"] = label or PRIVATE
             elif mode == "retraction" and detail == "excerpt" and (content.text is not None or content.availability):
                 row["changes"] = _comparison(content, Body(text=""), used)
             item["controls"].append(row)

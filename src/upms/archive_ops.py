@@ -311,6 +311,9 @@ class ArchiveOperations:
                                     names = target.names()
                                 except (OSError, UpmsError):
                                     failure = "target_unavailable"
+                            writer.mark_unreachable(t["target_id"], names)
+                            if not failure:
+                                writer.verify_returns(t["target_id"], target, names)
                             scans.append({"target": t["target_id"],
                                           "listed_at": None if failure else reconcile.utc(backup._now()),
                                           "outcome": failure or "listed", "names": names})
@@ -335,6 +338,12 @@ class ArchiveOperations:
             replica = getattr(self.instance, "replica", None)
             if replica is not None and replica.backups is not None:
                 result["replica_copies"] = replica.backups.inventory(conn, writer.tenant_id)
+            elif conn.execute("SELECT 1 FROM canonical.restore_record WHERE tenant_id = %s"
+                              " AND fault_class IN ('node_loss', 'site_loss', 'corruption') LIMIT 1",
+                              (writer.tenant_id,)).fetchone() is not None:
+                from .replica_backup import Repository
+
+                result["replica_copies"] = Repository.inventory(conn, writer.tenant_id)
             return result
 
     def rotate(self, scope, *, due_only=False):

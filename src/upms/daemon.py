@@ -54,6 +54,7 @@ connection and is logged by its type only, never its message.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import select
 import socket
@@ -62,6 +63,7 @@ import struct
 import subprocess
 import sys
 import threading
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 
 import psycopg
@@ -81,6 +83,7 @@ from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, request_id, write_frame
 from .recovery_log import CopyUnavailable, FileLogCopy, LogError, PositionConflict, RecoveryLog, read_frames, reconcile
 from .restore import LOG_KEY_SECRET, handlers, status as restore_status
+from . import restore as recovery
 
 TRANSMITTERS = ("cli", "mcp")
 MAX_TEXT_FIELD = 256          # integration names, builds, session keys
@@ -134,6 +137,7 @@ class Instance:
         self.delivery = delivery.Delivery(self.committer, sizer, self.failpoints) if sizer is not None else None
         self.payload_repairs: dict[str, str] = {}
         self._recover_payloads = True
+        self.restore_pending = None
 
     @property
     def server_key(self) -> bytes:
@@ -143,11 +147,35 @@ class Instance:
     def start(self) -> None:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
             migrate.require_current(c)                   # §5.4: upmsd only checks the version
+            pending = c.execute("SELECT restore_id, state FROM upms_meta.restore_state WHERE tenant_id = %s"
+                                " AND state <> 'open' ORDER BY started_at DESC LIMIT 1",
+                                (self.cfg.tenant,)).fetchone()
+        if pending is not None:
+            rid, state = pending
+            if state == "loading":
+                raise UpmsError("restore_incomplete", restore_id=rid)
+            self.authenticator.start(self.places, hook=self.failpoints.hit)
+            if state == "closed_unproven":
+                self.restore_pending = rid
+                return
+            recovery._complete(core_conninfo=self.core_conninfo,
+                               places=recovery.Places(self.cfg.data_dir, self.cfg.key_store),
+                               restore_id=rid, hook=self.failpoints.hit)
         self.committer.acquire()
-        self.authenticator.start(self.places)
+        if pending is None:
+            self.authenticator.start(self.places, hook=self.failpoints.hit)
         local = FileLogCopy.open_local(self.cfg.local_log)
         with psycopg.connect(self.core_conninfo, autocommit=True) as conn:
             cfg = backup.current_config(conn, self.cfg.tenant)
+            restored = conn.execute("SELECT restore_id FROM upms_meta.restore_state WHERE tenant_id = %s"
+                                    " AND state = 'open' ORDER BY started_at DESC LIMIT 1",
+                                    (self.cfg.tenant,)).fetchone()
+        if cfg and cfg["replica_enabled"] and self.replica is None and restored is not None:
+            from .replica import Core
+
+            remote = recovery.restore_remote(self.core_conninfo, self.cfg.tenant, restored[0])
+            self.replica = self.committer.replica = Core(None, remote, None)
+            self.committer.replica_protection = self.protection
         remote = None
         if self.replica is not None:
             self.replica.startup_replay = True
@@ -191,10 +219,11 @@ class Instance:
         if self.replica is None:
             self.recover_payloads()
         with psycopg.connect(self.core_conninfo, autocommit=True) as conn:
-            recovery = conn.execute(
+            recovery_principal = conn.execute(
                 "SELECT principal_id FROM canonical.principal WHERE tenant_id = %s AND service_name = 'recovery'",
                 (self.cfg.tenant,)).fetchone()[0]
-        self.archives = archive_ops.ArchiveOperations(self, recovery, log=_log)
+        self.archives = archive_ops.ArchiveOperations(self, recovery_principal, log=_log)
+        self.restore_pending = None
 
     def complete_key_destructions(self):
         keys.complete_destructions(self.committer)
@@ -374,7 +403,12 @@ class Connection:
                 if op == "backup_reconcile" or (op == "deletion_attest" and args.get("kind") == "attest_copy"):
                     raise UpmsError("forbidden", reason="reauthentication_required")
                 raise UpmsError("forbidden", reason="transmitter")
-            if op not in ("ping", "config_apply") and not self.daemon.configured():
+            pending = self.daemon.instance.restore_pending
+            if pending is not None and op not in ("status", "restore_acknowledge", "restore_attest_continuity"):
+                with reads.read_snapshot(self.daemon.instance.core_conninfo) as conn:
+                    status = restore_status(conn, self.daemon.instance.cfg.tenant)
+                raise UpmsError("restore_unproven", **status.get("restore_unproven", {"restore_id": pending}))
+            if pending is None and op not in ("ping", "config_apply") and not self.daemon.configured():
                 raise UpmsError("forbidden", reason="configuration_unapplied")
             replica = self.daemon.instance.replica
             if replica is not None and replica.startup_replay and op not in (
@@ -399,6 +433,10 @@ class Connection:
         with reads.read_snapshot(inst.core_conninfo) as conn:
             tenant = inst.committer.tenant_id
             result = restore_status(conn, tenant, inst.logged)
+            if inst.restore_pending is not None:
+                if self.owner != backup._owner(conn, tenant):
+                    raise UpmsError("forbidden")
+                return result
             result["purge_debt"] = purge.debt(conn, tenant)
             result["protection"] = inst.protection(conn)
             if inst.replica is not None and inst.replica.backups is not None:
@@ -422,6 +460,79 @@ class Connection:
                 except ObjectUnavailable:
                     result["payload_repairs"].append({"revision_id": revision, "state": "payload_unavailable"})
             return result
+
+    def op_restore_acknowledge(self, args):
+        if set(args) != {"restore_id", "credential", "reason", "confirmed"} or args["confirmed"] is not True:
+            raise UpmsError("plan_invalid", reason="restore_confirmation")
+        inst = self._backup_reauthenticate(args)
+        with self.daemon.restore_lock:
+            result = recovery.acknowledge_unproven(
+                args["restore_id"], core_conninfo=inst.core_conninfo, data_dir=inst.cfg.data_dir,
+                confirm_warning=lambda _: True, auth=inst.authenticator,
+                owner_credential=bytes.fromhex(args["credential"]), hook=inst.failpoints.hit, cfg=inst.cfg)
+            self.daemon.restore_opened(result)
+            return result
+
+    def op_restore_attest_continuity(self, args):
+        if (set(args) != {"restore_id", "credential", "reason", "candidate_digest", "answer"}
+                or args["answer"] not in ("yes", "unknown")):
+            raise UpmsError("plan_invalid", reason="continuity_attestation")
+        inst = self._backup_reauthenticate(args)
+        with self.daemon.restore_lock:
+            result = recovery.attest_continuity(
+                args["restore_id"], cfg=inst.cfg, core_conninfo=inst.core_conninfo, auth=inst.authenticator,
+                owner_credential=bytes.fromhex(args["credential"]), candidate_digest=args["candidate_digest"],
+                answer=args["answer"], hook=inst.failpoints.hit)
+            self.daemon.restore_opened(result)
+            return result
+
+    def op_restore_resolve(self, args):
+        inst = self._backup_reauthenticate(args)
+        if set(args) == {"position", "credential", "reason"}:
+            position = args["position"]
+            if type(position) is not int or position not in inst.logged.unresolved:
+                raise UpmsError("plan_invalid", reason="not_restore_unresolved")
+            entry = next(entry.body for entry in inst.logged.log.entries() if entry.position == position)
+            return {"position": position, "kind": entry["kind"], "targets": entry["needed_refs"]}
+        if set(args) != {"position", "credential", "reason", "choice", "request_id"}:
+            raise UpmsError("plan_invalid", reason="resolution_arguments")
+        reply = recovery.resolve(inst.logged, auth=inst.authenticator, owner_credential=bytes.fromhex(args["credential"]),
+                                 position=args["position"], choice=args["choice"], request_id=_request(args))
+        return {k: _commit_result(v) if isinstance(v, CommitResult) else v for k, v in reply.items()}
+
+    def op_restore_review(self, args):
+        inst = self._backup_reauthenticate(args)
+        scope = args.get("scope")
+        if not is_id(scope):
+            raise UpmsError("plan_invalid", reason="review_arguments")
+        if set(args) == {"scope", "credential", "reason"}:
+            with reads.read_snapshot(inst.core_conninfo) as conn:
+                if conn.execute("SELECT 1 FROM canonical.scope WHERE tenant_id = %s AND scope_id = %s",
+                                (inst.cfg.tenant, scope)).fetchone() is None:
+                    raise UpmsError("not_found_or_unauthorized")
+                return recovery.review_items(conn, scope)
+        fields = {k: v for k, v in args.items() if k not in ("scope", "credential", "reason", "request_id")}
+        if set(fields) != {"restore_id", "eligible_processors", "entries", "default_session_grant"}:
+            raise UpmsError("plan_invalid", reason="review_arguments")
+        return _commit_result(recovery.review(inst.logged, auth=inst.authenticator,
+                                              owner_credential=bytes.fromhex(args["credential"]), scope_id=scope,
+                                              request_id=_request(args), **fields))
+
+    def op_restore_prepare_live(self, args):
+        from .restore_command import guard_archive
+
+        inst = self._backup_reauthenticate(args)
+        if (set(args) != {"credential", "reason", "confirmed", "archive_id", "cut", "signing_public"}
+                or args["confirmed"] is not True or type(args["cut"]) is not int):
+            raise UpmsError("plan_invalid", reason="restore_confirmation")
+        self.daemon.quiesce_for_restore()
+        try:
+            result = guard_archive(inst, args["signing_public"], self.owner)
+        except BaseException:
+            self.daemon.cancel_quiesce()
+            raise
+        self.daemon.restore_replacement_ready.set()
+        return result
 
     def _backup_owner(self):
         inst = self.daemon.instance
@@ -620,6 +731,21 @@ class Connection:
         if cutoff is not None:
             release.wait_for_senders(inst.committer, cutoff)
         return _commit_result(r)
+
+    def _scope_control(self, args, operation):
+        inst = self._backup_owner()
+        state = {k: v for k, v in args.items() if k != "request_id"}
+        return _commit_result(inst.logged.run(principal=self.owner, request_id=_request(args),
+                                              operation=operation, args=state))
+
+    def op_set_permissions(self, args):
+        return self._scope_control(args, "permission_revision")
+
+    def op_set_scope_config(self, args):
+        return self._scope_control(args, "scope_config")
+
+    def op_add_restriction_tag(self, args):
+        return self._scope_control(args, "restriction_tag")
 
     def op_config_apply(self, args: dict) -> dict:
         """Apply the file ``upmsd`` loaded, and only if it is the file the owner supplied: a
@@ -888,12 +1014,16 @@ class Connection:
                     inst.delivery, inst.server_key, caller, home, self.connection_id,
                     str(self.peer.pid), args))
             request = _request(args)
+            historical = False
             if operation == "delete_preview" and set(fields) == {"targets"}:
                 result = deletion.preview(inst.committer, caller, home, request, fields)
             elif operation == "delete_confirm" and set(fields) == {"confirmation_token"}:
                 with reads.read_snapshot(inst.core_conninfo) as conn:
-                    selected = deletion.confirmation(conn, inst.server_key, inst.cfg.tenant, caller,
-                                                     fields["confirmation_token"])
+                    selected = deletion.historical_confirmation(conn, inst.logged, caller, request)
+                    historical = selected is not None
+                    if selected is None:
+                        selected = deletion.confirmation(conn, inst.server_key, inst.cfg.tenant, caller,
+                                                         fields["confirmation_token"])
                 kind = "deletion_schedule" if selected["bulk"] else "deletion_barrier"
                 result = inst.logged.run(principal=caller.principal, request_id=request, operation=kind,
                                          args={**selected, **fields, "actor_session": caller.session_id})
@@ -912,7 +1042,8 @@ class Connection:
                 return self._give(deletion.preview_page(
                     inst.delivery, inst.server_key, caller, home, self.connection_id,
                     str(self.peer.pid), args, operation, result.result_id, document,
-                    changed="fresh_preview" in result.result))
+                    changed="fresh_preview" in result.result, historical=historical,
+                    prior_token=result.result.get("confirmation_token")))
             receipt = dict(result.result)
             if "error" in receipt:
                 code = receipt.pop("error")
@@ -1236,6 +1367,11 @@ def _commit_result(r: CommitResult) -> dict:
 
 OPERATIONS = {
     "status": (("cli",), Connection.op_status),
+    "restore_acknowledge": (("cli",), Connection.op_restore_acknowledge),
+    "restore_attest_continuity": (("cli",), Connection.op_restore_attest_continuity),
+    "restore_resolve": (("cli",), Connection.op_restore_resolve),
+    "restore_review": (("cli",), Connection.op_restore_review),
+    "restore_prepare_live": (("cli",), Connection.op_restore_prepare_live),
     "backup_status": (("cli",), Connection.op_backup_status),
     "backup_inventory": (("cli",), Connection.op_backup_inventory),
     "backup_run": (("cli",), Connection.op_backup_run),
@@ -1255,6 +1391,9 @@ OPERATIONS = {
     "capture_direct": (("cli",), Connection.op_capture_direct),
     "capture_turn": (("capture",), Connection.op_capture_turn),
     "set_session_grant": (("cli",), Connection.op_set_session_grant),
+    "set_permissions": (("cli",), Connection.op_set_permissions),
+    "set_scope_config": (("cli",), Connection.op_set_scope_config),
+    "add_restriction_tag": (("cli",), Connection.op_add_restriction_tag),
     "config_apply": (("cli",), Connection.op_config_apply),
     "save_note": (("mcp",), Connection.op_save_note),
     "save_checkpoint": (("cli", "mcp"), Connection.op_save_checkpoint),
@@ -1292,6 +1431,32 @@ class Daemon:
         self._listener: socket.socket | None = None
         self._stop = threading.Event()
         self._terminating = threading.Event()
+        self.restore_lock = threading.Lock()
+        self.restore_replacement_ready = threading.Event()
+        self._admission = threading.Lock()
+        self._active_requests = 0
+        self._quiescing = False
+
+    def quiesce_for_restore(self):
+        with self._admission:
+            if self._quiescing or self._active_requests != 1:
+                raise UpmsError("restore_incomplete", reason="active_requests")
+            self._quiescing = True
+
+    def cancel_quiesce(self):
+        with self._admission:
+            self._quiescing = False
+
+    def dispatch(self, conn, frame):
+        with self._admission:
+            if self._quiescing:
+                return {"id": request_id(frame), "error": "restore_incomplete", "reason": "replacing_instance"}
+            self._active_requests += 1
+        try:
+            return conn.handle(frame)
+        finally:
+            with self._admission:
+                self._active_requests -= 1
 
     def configured(self) -> bool:
         return self._configured
@@ -1327,6 +1492,25 @@ class Daemon:
 
     def serve_forever(self) -> None:
         assert self._listener is not None
+        if self.instance.restore_pending is None:
+            self.start_workers()
+        else:
+            _log("restore_waiting")
+        while not self._stop.is_set():
+            try:
+                sock, _ = self._listener.accept()
+            except OSError:
+                if self._stop.is_set():
+                    break
+                raise
+            threading.Thread(target=self._serve_socket, args=(sock,), daemon=True).start()
+
+    def restore_opened(self, result):
+        if result["state"] == "open":
+            self.instance.start()
+            self.start_workers()
+
+    def start_workers(self):
         self.recheck_configuration()
         _log("serving", configured=self._configured)
         threading.Thread(target=self._expire_staging, daemon=True).start()
@@ -1340,14 +1524,6 @@ class Daemon:
             threading.Thread(target=self._retry_replica, daemon=True).start()
             if self.instance.replica.backups is not None:
                 threading.Thread(target=self._replica_backups, daemon=True).start()
-        while not self._stop.is_set():
-            try:
-                sock, _ = self._listener.accept()
-            except OSError:
-                if self._stop.is_set():
-                    break
-                raise
-            threading.Thread(target=self._serve_socket, args=(sock,), daemon=True).start()
 
     def _purge_deletions(self) -> None:
         while not self._stop.wait(0.25):
@@ -1478,7 +1654,13 @@ class Daemon:
                 frame = read_frame(rfile)
                 if frame is None:
                     return
-                write_frame(wfile, conn.handle(frame))
+                result = self.dispatch(conn, frame)
+                try:
+                    write_frame(wfile, result)
+                finally:
+                    if (frame.get("op") == "restore_prepare_live" and "result" in result
+                            and self.restore_replacement_ready.is_set()):
+                        self.shutdown()
         except ProtocolError:
             _log("protocol_error")
         except (BrokenPipeError, ConnectionResetError):
@@ -1500,10 +1682,14 @@ def pg_running(cfg: config.Config) -> bool:
     return r.returncode == 0
 
 
-def pg_start(cfg: config.Config) -> None:
+def pg_start(cfg: config.Config, *, extra_options="") -> None:
     """Start the instance's cluster on its socket only (no TCP listener; profile §3.1)."""
+    os.makedirs(cfg.pg_socket_dir, mode=0o700, exist_ok=True)
+    sock_dir = os.lstat(cfg.pg_socket_dir)
+    if not stat.S_ISDIR(sock_dir.st_mode) or sock_dir.st_uid != os.geteuid() or sock_dir.st_mode & 0o077:
+        raise UpmsError("forbidden", reason="pg_socket_directory")
     opts = (f"-c listen_addresses='' -c unix_socket_directories={cfg.pg_socket_dir} -c wal_level=replica"
-            " -c synchronous_commit=on -c fsync=on")
+            " -c synchronous_commit=on -c fsync=on" + (" " + extra_options if extra_options else ""))
     subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-l",
                     os.path.join(cfg.data_dir, "pg.log"), "-o", opts, "start"],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1512,6 +1698,25 @@ def pg_start(cfg: config.Config) -> None:
 def pg_stop(cfg: config.Config) -> None:
     subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-m", "fast", "stop"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@contextmanager
+def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
+    """A restoring process and a serving process cannot own the same configured endpoint."""
+    parent = os.path.dirname(cfg.socket)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    st = os.lstat(parent)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        raise UpmsError("forbidden", reason="runtime_directory")
+    fd = os.open(cfg.socket + suffix, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise UpmsError("restore_incomplete", reason="instance_running") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def _bootstrap_lock_key(tenant_id: str) -> int:
@@ -1575,6 +1780,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="upmsd")
     ap.add_argument("--config", required=True)
     ap.add_argument("--bootstrap", action="store_true", help="provision a new instance, then exit (upms init)")
+    ap.add_argument("--restore-job", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     ap.add_argument("--quota-bytes", type=int, default=64 << 30)
     ap.add_argument("--test-replica", nargs=3, metavar=("PG_SOCKET", "LOG_SOCKET", "KMS_FILE"),
                     help="bind the local second-cluster fixture to an already configured primary")
@@ -1601,6 +1807,24 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, config.ConfigError) as e:
         print(f"upmsd: invalid configuration: {e}", file=sys.stderr)
         return 2
+    if args.restore_job is not None:
+        from .restore_command import main as restore_main
+
+        return restore_main(cfg, args.restore_job)
+    try:
+        with ExitStack() as running:
+            with runtime_lock(cfg, suffix=".cutover"):
+                running.enter_context(runtime_lock(cfg))
+            return _run_instance(cfg, args)
+    except UpmsError as error:
+        _log("startup_refused", code=error.code)
+        return 3
+
+
+def _run_instance(cfg, args):
+    from .restore_command import cleanup_retired
+
+    cleanup_retired(cfg)
     started_pg = False
     try:
         # A cluster this run starts, or tried to start, is asked to stop on every exit: a start

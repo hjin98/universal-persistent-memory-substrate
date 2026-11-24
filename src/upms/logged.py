@@ -154,6 +154,16 @@ class LoggedOperations:
                 listed |= set(b["replayable_state"].get("unresolved_entries", []))
         decided = self.log.resolved()
         self.unresolved = {p for p in listed if p not in decided and p in entries}
+        if listed & decided.keys():
+            from .restore import _row_for, outcome_conflicts
+
+            for position in listed & decided.keys() & entries.keys():
+                body = entries[position]
+                if body["kind"] not in rl.OPERATION_KINDS:
+                    continue
+                row = _row_for(conn, self.committer.tenant_id, body["request_binding"])
+                if row is not None and outcome_conflicts(row, decided[position].body):
+                    self.unresolved.add(position)
         self.recontain()
 
     def recontain(self) -> None:

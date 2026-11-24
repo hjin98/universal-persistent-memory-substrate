@@ -306,6 +306,8 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
 
 def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller: authz.Caller,
            connection_id: str, process_id: str, args: dict, home_scope: str) -> Outbound:
+    from . import restore_coverage
+
     committer = delivery.committer
     tenant = committer.tenant_id
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
@@ -334,6 +336,8 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         with read_snapshot(committer.conninfo) as conn:
             t = target(conn, caller, tenant, revision)
             text = _text(committer, store, t)
+            restore_lines = restore_coverage.gap_lines(conn, tenant)
+            tiers = restore_coverage.tiers(conn, tenant, [t.scope])
             if structured:
                 author, document = checkpoint.attributed(conn, caller, text, witness=t.witness, session=t.session_id)
                 position = document.pop("watermark_position")
@@ -386,12 +390,18 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             tail = (f"[execution: exact; {'cut: continue with next_calls' if cut else 'skipped: none'};"
                     f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
             rendering = f"{DATA_NOTICE}\n{head}\n{part}\n{tail}"
+            if restore_lines:
+                rendering += "\n" + "\n".join(restore_lines)
             result = memory_result(t=t, revision=revision, snapshot=snapshot, release_id=release_id,
                                           detail=detail, a=a, end=end, lo=lo, hi=hi, chosen=chosen,
                                           span_classes=observed, status="cut" if cut else "complete",
                                           continuation=cont, requested=max_content,
                                           selected=delivery.sizer.count(rendering),
                                           tokenizer=delivery.sizer.identity)
+            if restore_lines:
+                result["coverage"]["restore"] = restore_lines
+            if tiers is not None:
+                result["coverage"]["execution"]["tiers"] = tiers
             if structured:
                 item = result["items"][0]
                 item["selected_span"] = None
