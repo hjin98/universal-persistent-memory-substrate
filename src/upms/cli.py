@@ -195,7 +195,7 @@ def _backup_args(sub):
     selection = reconcile.add_mutually_exclusive_group(required=True)
     selection.add_argument("--targets", nargs="+")
     selection.add_argument("--none", action="store_true")
-    for action in ("enable", "new-recovery-key", "disable"):
+    for action in ("enable", "new-recovery-key", "disable", "enable-replica", "disable-replica"):
         command = backup.add_parser(action)
         command.add_argument("--reason", required=True)
         if action == "enable":
@@ -248,6 +248,8 @@ def _backup(client, args):
         fields["confirmation"] = input("Enter the confirmation code from the saved kit: ").strip().lower()
     elif action == "disable":
         fields["targets"] = []
+    elif action in ("enable-replica", "disable-replica"):
+        fields["replica_enabled"] = action == "enable-replica"
     else:
         existing = {t["target_id"]: t for t in current["targets"]}
         if args.target_action == "remove":

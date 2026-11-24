@@ -198,7 +198,8 @@ class Committer:
         self.generation: int | None = None
         self._lock_conn: psycopg.Connection | None = None
         self._conn: psycopg.Connection | None = None
-        self._commit_lock = threading.Lock()
+        self._commit_lock = threading.RLock()
+        self.replica = None
         # Set by the log-first operations: does a pending recovery-log entry hold this
         # (principal, request reference)? A non-logged call may not claim it (F-I4-01).
         self.pending_request: Callable[[str, bytes], bool] | None = None
@@ -244,7 +245,7 @@ class Committer:
             if not got:
                 lock_conn.close()
                 raise CommitterBusy(self.tenant_id)
-        with lock_conn.transaction():
+        with self._transaction(lock_conn, local_only=True):
             lock_conn.execute(
                 "INSERT INTO upms_meta.tenant (tenant_id) VALUES (%s) ON CONFLICT DO NOTHING",
                 (self.tenant_id,))
@@ -270,6 +271,11 @@ class Committer:
         if self._conn is None or self._conn.closed:
             self._conn = psycopg.connect(self.conninfo, autocommit=True)
         return self._conn
+
+    def _transaction(self, conn, *, local_only=False):
+        if self.replica is None:
+            return conn.transaction()
+        return self.replica.transaction(conn, self.tenant_id, local_only=local_only)
 
     # ------------------------------------------------------------ keys
 
@@ -393,7 +399,7 @@ class Committer:
         """One fenced canonical transaction for an internal ``upmsd`` state change: no request
         identity, no result record (release rights, processing attempts)."""
         conn = self._connection()
-        with self._commit_lock, conn.transaction():
+        with self._commit_lock, self._transaction(conn):
             position, at = self._begin(conn)
             txn = Txn(conn, self.tenant_id, position, at, self)
             out = fn(txn)
@@ -468,7 +474,8 @@ class Committer:
 
     def commit_bound(self, *, binding: dict, operation: str, result_scope: str,
                      authorize: Callable[[Txn], None], apply: Callable[[Txn], dict],
-                     log_position: int | None = None, result_id: str | None = None) -> CommitResult:
+                     log_position: int | None = None, result_id: str | None = None,
+                     local_only: bool = False) -> CommitResult:
         """``commit`` for a request known only by its binding, as a log entry holds it."""
         if result_id is not None and not is_id(result_id):
             raise ValueError("result_id must be an identifier")
@@ -477,7 +484,7 @@ class Committer:
             raise ValueError("malformed request binding")
         with self._commit_lock:
             return self._commit(binding["principal"], ref, operation, digest, result_scope,
-                                authorize, apply, log_position, result_id or new_id())
+                                authorize, apply, log_position, result_id or new_id(), local_only)
 
     def stored(self, conn: psycopg.Connection, binding: dict):
         """The idempotency row of a binding's request: (request_digest, outcome, result_ref,
@@ -488,11 +495,11 @@ class Committer:
             (self.tenant_id, binding["principal"], bytes.fromhex(binding["request_ref"]))).fetchone()
 
     def _commit(self, principal, ref, operation, digest, result_scope, authorize, apply,
-                log_position, result_id) -> CommitResult:
+                log_position, result_id, local_only) -> CommitResult:
         conn = self._connection()
         refusal: UpmsError | None = None
         try:
-            with conn.transaction():
+            with self._transaction(conn, local_only=local_only):
                 position, at = self._begin(conn)
                 txn = Txn(conn, self.tenant_id, position, at, self)
                 prior = conn.execute(
@@ -535,7 +542,7 @@ class Committer:
             refusal = r.__cause__
         # A terminal refusal: record the void outcome in its own transaction (§6.2; §14.2 step 4).
         result = refusal.to_dict()
-        with conn.transaction():
+        with self._transaction(conn, local_only=local_only):
             position, at = self._begin(conn)
             txn = Txn(conn, self.tenant_id, position, at, self)
             self._store_result(txn, principal=principal, ref=ref, operation=operation,

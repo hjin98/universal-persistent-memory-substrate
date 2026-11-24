@@ -13,12 +13,16 @@ from __future__ import annotations
 
 import getpass
 import os
+import shlex
 import shutil
 import socket
 import subprocess
 import tempfile
 
 import psycopg
+from psycopg.conninfo import make_conninfo
+
+from upms.replica import STANDBY_NAME, STANDBY_SETTING
 
 
 def _free_port() -> int:
@@ -28,7 +32,7 @@ def _free_port() -> int:
 
 
 class Cluster:
-    def __init__(self) -> None:
+    def __init__(self, *, primary_for_replica=False) -> None:
         self.bin = os.environ.get("UPMS_PG_BIN") or os.path.dirname(shutil.which("pg_ctl") or "")
         if not self.bin or not os.path.exists(os.path.join(self.bin, "initdb")):
             raise RuntimeError("set UPMS_PG_BIN to the PostgreSQL 16 bin directory")
@@ -39,38 +43,68 @@ class Cluster:
         self.superuser = getpass.getuser()
         self.tcp = os.environ.get("UPMS_PG_TCP") == "1"
         self.port = _free_port() if self.tcp else 5432
+        self.primary_for_replica = primary_for_replica
 
     def _run(self, *args: str) -> None:
         subprocess.run([os.path.join(self.bin, args[0]), *args[1:]], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    def start(self) -> "Cluster":
-        self._run("initdb", "-D", self.data, "--data-checksums", "-A", "trust",
-                  "-E", "UTF8", "--locale=C", "-U", self.superuser)
+    def start(self, *, upstream=None) -> "Cluster":
+        try:
+            if upstream is None:
+                self._run("initdb", "-D", self.data, "--data-checksums", "-A", "trust",
+                          "-E", "UTF8", "--locale=C", "-U", self.superuser)
+            else:
+                dsn = make_conninfo(upstream.conninfo(user="upms_backup"), application_name=STANDBY_NAME)
+                self._run("pg_basebackup", "-D", self.data, "-d", dsn, "--wal-method=stream",
+                          "--write-recovery-conf", "--no-password", "--slot=upms_fixture", "--create-slot")
+            self.resume()
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def resume(self):
         if self.tcp:
-            listen = f"-c listen_addresses=127.0.0.1 -c port={self.port} -c unix_socket_directories=''"
+            listen = ["listen_addresses=127.0.0.1", f"port={self.port}", "unix_socket_directories="]
         else:
-            listen = f"-c listen_addresses='' -c unix_socket_directories={self.sock}"
-        opts = f"{listen} -c wal_level=replica -c synchronous_commit=on -c fsync=on"
+            listen = ["listen_addresses=", f"unix_socket_directories={self.sock}"]
+        settings = [*listen, "wal_level=replica", "synchronous_commit=on", "fsync=on"]
+        if self.primary_for_replica:
+            # Only the committer's protected transactions opt into the sync
+            # standby. Test setup and control writes need to run before it exists.
+            settings.extend(("synchronous_commit=local", f"synchronous_standby_names={STANDBY_SETTING}"))
+        opts = shlex.join([word for setting in settings for word in ("-c", setting)])
         try:
             self._run("pg_ctl", "-D", self.data, "-w", "-l", os.path.join(self.root, "log"),
                       "-o", opts, "start")
         except subprocess.CalledProcessError:
-            with open(os.path.join(self.root, "log")) as f:
-                tail = f.read()[-2000:]
-            shutil.rmtree(self.root, ignore_errors=True)
+            path = os.path.join(self.root, "log")
+            tail = ""
+            if os.path.exists(path):
+                with open(path) as log:
+                    tail = log.read()[-2000:]
             raise RuntimeError(f"PostgreSQL did not start:\n{tail}") from None
-        return self
 
-    def stop(self) -> None:
+    def halt(self):
+        if not os.path.exists(os.path.join(self.data, "postmaster.pid")):
+            return
         try:
             self._run("pg_ctl", "-D", self.data, "-w", "-m", "immediate", "stop")
-        finally:
-            shutil.rmtree(self.root, ignore_errors=True)
+        except subprocess.CalledProcessError:
+            status = subprocess.run([os.path.join(self.bin, "pg_ctl"), "-D", self.data, "status"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if status.returncode != 3:
+                raise
+
+    def stop(self) -> None:
+        self.halt()
+        if os.path.exists(self.root):
+            shutil.rmtree(self.root)
 
     def conninfo(self, dbname: str = "postgres", user: str | None = None) -> str:
-        host = f"127.0.0.1 port={self.port}" if self.tcp else self.sock
-        return f"host={host} dbname={dbname} user={user or self.superuser}"
+        host = "127.0.0.1" if self.tcp else self.sock
+        return make_conninfo(host=host, port=self.port, dbname=dbname, user=user or self.superuser)
 
     def create_database(self, name: str) -> str:
         with psycopg.connect(self.conninfo(), autocommit=True) as c:

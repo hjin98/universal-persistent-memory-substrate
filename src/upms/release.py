@@ -61,7 +61,12 @@ BLOCKING_STATES = ("sending", "uncertain")
 
 def _internal(committer: Committer, fn: Callable[[Txn], object]) -> object:
     """One fenced canonical transaction for an internal ``upmsd`` state change."""
-    return committer.internal(fn)
+    try:
+        return committer.internal(fn)
+    except UpmsError as error:
+        if error.code != "replica_unavailable":
+            raise
+        raise UpmsError("release_unavailable") from None
 
 
 def _epochs(conn: psycopg.Connection, tenant: str, scopes: list[str]) -> dict[str, int]:

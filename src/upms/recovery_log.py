@@ -25,6 +25,7 @@ import json
 import os
 import struct
 import threading
+import time
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -33,6 +34,7 @@ from . import canonical
 MAC_BYTES = 32
 _LEN = struct.Struct(">I")
 MAX_ENTRY_BYTES = 1 << 20
+COPY_DEADLINE = 5.0
 
 OPERATION_KINDS = frozenset({
     "tombstone", "permission_revision", "scope_config", "restriction_tag", "correction",
@@ -399,6 +401,18 @@ class RecoveryLog:
         except (CopyUnavailable, OSError):
             self._offsite_head = 0
 
+    def configure_offsite(self, copy: LogCopy | None) -> None:
+        with self._lock:
+            self.offsite = copy
+            self._offsite_head = 0 if copy is not None else self._head
+
+    def reconcile_offsite(self, copy: LogCopy) -> None:
+        with self._lock:
+            report = reconcile(self.key, self.local, copy)
+            self._reload()
+            self.offsite = copy
+            self._offsite_head = report.head
+
     @property
     def head(self) -> int:
         return self._head
@@ -443,7 +457,7 @@ class RecoveryLog:
             self.flush_pending()
         return entry
 
-    def flush_pending(self) -> None:
+    def flush_pending(self, *, through: int | None = None) -> None:
         """Send queued entries to the off-site copy in position order; raises ``CopyUnavailable``."""
         with self._lock:
             if len(authenticated_prefix(self.key, self.local.frames())) != self._head:
@@ -452,8 +466,14 @@ class RecoveryLog:
                 self._offsite_head = self._head
                 return
             frames = self.local.frames()
-            for pos in range(self._offsite_head + 1, self._head + 1):
-                self.offsite.append(pos, frames[pos - 1])
+            deadline = time.monotonic() + COPY_DEADLINE
+            append_until = getattr(self.offsite, "append_until", None)
+            end = self._head if through is None else min(through, self._head)
+            for pos in range(self._offsite_head + 1, end + 1):
+                if append_until is None:
+                    self.offsite.append(pos, frames[pos - 1])
+                else:
+                    append_until(pos, frames[pos - 1], deadline)
                 self._offsite_head = pos
 
     def resolved(self) -> dict[int, Entry]:

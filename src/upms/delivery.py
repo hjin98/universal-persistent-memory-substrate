@@ -59,7 +59,9 @@ class Failpoints:
     NAMES = ("release.before_commit", "release.after_commit_before_send", "release.after_assemble_before_commit",
              "account.before_commit", "account.hold_commit",
              "capture.after_stage", "capture.after_commit_before_rename",
-             "redact.after_stage", "commit.mid_canonical_transaction")
+             "redact.after_stage", "commit.mid_canonical_transaction",
+             "replica.mid_disable", "replica.mid_resync", "replica.after_local_append",
+             "replica.before_canonical", "replica.before_decision")
 
     def __init__(self, armed: dict[str, str] | None = None, log: Callable[[str], None] | None = None) -> None:
         self.armed = dict(armed or {})

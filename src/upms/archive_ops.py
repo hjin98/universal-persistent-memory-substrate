@@ -1,7 +1,9 @@
 """Supervise archive triggers and scope-wrapper rotation in upmsd."""
 from __future__ import annotations
 
+import hashlib
 import os
+import tempfile
 import threading
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
@@ -9,7 +11,7 @@ from time import monotonic
 
 import psycopg
 
-from . import archive, backup, backup_worker, crypto, keys, reconcile
+from . import archive, backup, backup_worker, crypto, disable_marker, keys, reconcile
 from .errors import UpmsError
 
 SHUTDOWN_SECONDS = 120
@@ -94,6 +96,7 @@ class ArchiveOperations:
         self.transfer = None
         self.deadline = None
         self.scheduled_refusal = None
+        self._published_markers = set()
 
     def check(self):
         if self.cancelled.is_set() or (self.deadline is not None and monotonic() >= self.deadline):
@@ -179,6 +182,74 @@ class ArchiveOperations:
                         self.scheduled_refusal = (reason, backup._now() + ARCHIVE_RETRY_DELAY)
             finally:
                 self.busy.release()
+
+    def publish_disable_markers(self):
+        """Try each target from the switching revisions, separately from commit acknowledgements.
+
+        A committed disable in the authenticated local log is the restart source.
+        Repeating a publication is harmless if the existing bytes are identical.
+        """
+        inst = self.instance
+        if inst.replica is None or inst.replica.startup_pending:
+            return
+        if not self.busy.acquire(blocking=False):
+            return
+        try:
+            writer = self.writer(controlled=False)
+            entries = inst.logged.log.entries()
+            committed = {e.body["decides"] for e in entries if e.body["kind"] == "commit"}
+            for entry in entries:
+                if entry.position not in committed or entry.body["kind"] != "backup_config":
+                    continue
+                state = entry.body["replayable_state"]
+                if state["replica_enabled"] or state["revision_no"] <= 1:
+                    continue
+                with writer._conn() as conn:
+                    prior = conn.execute(
+                        "SELECT replica_enabled, targets FROM canonical.backup_config"
+                        " WHERE tenant_id = %s AND revision_no = %s",
+                        (inst.cfg.tenant, state["revision_no"] - 1)).fetchone()
+                if prior is None or not prior[0]:
+                    continue
+                targets = {t["target_id"]: t for t in [*prior[1], *state["targets"]]}
+                pending = [t for tid, t in targets.items()
+                           if (entry.position, tid) not in self._published_markers]
+                if pending:
+                    self._publish_marker(writer, entry, pending)
+        finally:
+            self.busy.release()
+
+    def _publish_marker(self, writer, entry, pending):
+        signing_key = self.instance.kms.get_secret(archive.SIGNING_SECRET)
+        name, encoded = disable_marker.encode(self.instance.cfg.tenant, entry.position,
+                                              entry.body["time"], signing_key)
+        digest = hashlib.sha256(encoded).hexdigest()
+        with tempfile.NamedTemporaryFile(dir=self.instance.cfg.data_dir) as source:
+            source.write(encoded)
+            source.flush()
+            with writer.locked() as lock_fd:
+                # Try local targets even when the remote worker cannot start.
+                for settings in pending:
+                    try:
+                        if settings["class"] == "remote":
+                            with self._transfer(lock_fd) as transfer:
+                                ok = self._put_marker(transfer.target(settings), source.name,
+                                                      name, len(encoded), digest)
+                        else:
+                            ok = self._put_marker(backup.open_target(settings), source.name,
+                                                  name, len(encoded), digest)
+                        if ok:
+                            self._published_markers.add((entry.position, settings["target_id"]))
+                    except (OSError, UpmsError):
+                        self.log("disable_marker_retry")
+
+    @staticmethod
+    def _put_marker(target, source, name, size, digest):
+        try:
+            target.put(source, name)
+        except FileExistsError:
+            pass
+        return target.verify(name, size, digest)
 
     def retry_status(self):
         refusal = self.scheduled_refusal

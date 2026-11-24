@@ -1,6 +1,7 @@
 """Shared fixtures: one PostgreSQL cluster per test run, one database per test class."""
 from __future__ import annotations
 
+import atexit
 import os
 import tempfile
 import unittest
@@ -31,6 +32,9 @@ def stop_cluster() -> None:
         _cluster = None
 
 
+atexit.register(stop_cluster)
+
+
 class DbCase(unittest.TestCase):
     """A fresh, migrated database per test class."""
 
@@ -51,6 +55,25 @@ class DbCase(unittest.TestCase):
         with psycopg.connect(dsn or self.super_dsn, autocommit=True) as c:
             cur = c.execute(query, params)
             return cur.fetchall() if cur.description else None
+
+
+class ReplicaDbCase(DbCase):
+    """An isolated primary and physical standby, discarded even after fixture failure."""
+
+    @classmethod
+    def setUpClass(cls):
+        primary = Cluster(primary_for_replica=True)
+        cls.addClassCleanup(primary.stop)
+        cls.primary = primary.start()
+        cls.dbname = primary.create_database("t_" + new_id()[:12])
+        cls.super_dsn = primary.conninfo(cls.dbname)
+        cls.core_dsn = primary.conninfo(cls.dbname, "upms_core")
+        cls.worker_dsn = primary.conninfo(cls.dbname, "upms_worker")
+        migrate.migrate(cls.super_dsn)
+        secondary = Cluster()
+        cls.addClassCleanup(secondary.stop)
+        cls.secondary = secondary.start(upstream=primary)
+        cls.secondary_dsn = secondary.conninfo(cls.dbname, "upms_core")
 
 
 class TenantCase(DbCase):

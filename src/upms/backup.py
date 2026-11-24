@@ -474,10 +474,6 @@ class BackupConfig:
         if not isinstance(exp, int) or isinstance(exp, bool) or exp < 0 \
                 or not isinstance(args["replica_enabled"], bool) or not isinstance(args["targets"], list):
             raise UpmsError("plan_invalid", reason="backup_config_arguments")
-        if args["replica_enabled"]:
-            # The online replica (data replica, off-site log copy, KMS member) is not built in
-            # this increment; accepting the switch would state a protection nothing provides.
-            raise UpmsError("plan_invalid", reason="replica_not_built")
         targets = [_check_target(t) for t in args["targets"]]
         if len({t["target_id"] for t in targets}) != len(targets):
             raise UpmsError("plan_invalid", reason="backup_target")
@@ -1664,10 +1660,10 @@ def discover(target: Target, kit: archive.Kit, workdir: str, *,
 
 # ==================================================================== protection statement (§14.5)
 
-def effective_mode(cfg: dict | None) -> str:
+def effective_mode(cfg: dict | None, *, replica_synchronized: bool = False) -> str:
     if cfg is None:
         return "none"
-    if cfg["replica_enabled"]:
+    if cfg["replica_enabled"] and replica_synchronized:
         return "replica"
     return "archive" if cfg["targets"] else "none"
 
@@ -1676,7 +1672,8 @@ def _period(schedule: dict) -> _dt.timedelta:
     return _dt.timedelta(days=1)            # every schedule in this slice is daily
 
 
-def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | None = None) -> dict:
+def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | None = None,
+               *, replica_synchronized: bool = False, replica_core: str | None = None) -> dict:
     """What ``upms status`` and ``upms backup status`` show (core 6.29 §12.7; D4 §14.5).
 
     Present protection comes only from **surviving** copies, those now ``current``; history
@@ -1687,7 +1684,9 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
     means now never moves an existing copy (F-I5V-02)."""
     now = now or _now()
     cfg = current_config(conn, tenant_id)
-    mode = effective_mode(cfg)
+    configured_replica = bool(cfg and cfg["replica_enabled"])
+    synchronized = configured_replica and replica_synchronized
+    mode = effective_mode(cfg, replica_synchronized=synchronized)
     targets_out = []
     newest: dict[str, dict | None] = {"remote": None, "declared_off_machine": None}
     any_failed_last = False
@@ -1758,8 +1757,9 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
     lines = {"no_verified_off_machine_copy": "no verified off-machine copy",
              "newest_off_machine_copy_too_old": "newest off-machine copy is old",
              "last_attempt_failed": "last archive attempt failed"}
-    return {"mode": mode, "configured_replica": bool(cfg and cfg["replica_enabled"]),
-            "replica_synchronized": False, "targets": targets_out,
+    return {"mode": mode, "configured_replica": configured_replica,
+            "replica_synchronized": synchronized, "targets": targets_out,
+            **({"replica_core": replica_core} if replica_core is not None else {}),
             # Kept remnants of targets no longer configured stay in the inventory and are listed
             # here, so leaving the configuration does not hide them (F-I5T-07).
             "unconfigured_unproven_remnants": [
@@ -1780,7 +1780,7 @@ def protection(conn: psycopg.Connection, tenant_id: str, now: _dt.datetime | Non
 def _would_lose(mode: str, off: dict | None, declared: dict | None) -> dict:
     """Core 6.29 §12.7's row for this configuration."""
     if mode == "replica":
-        return {"row": "replica", "text": "nothing acknowledged, once the replica is synchronized"}
+        return {"row": "replica", "text": "nothing acknowledged"}
     if off is not None:
         q = "" if off["closure"]["closure"] == "closed" else \
             f" (archive closure {off['closure']['closure']}: some operations' outcomes are not established)"

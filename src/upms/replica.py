@@ -1,0 +1,149 @@
+"""Synchronous PostgreSQL standby and the local fixture's second KMS member."""
+from __future__ import annotations
+
+import time
+from contextlib import contextmanager
+from threading import Event
+
+import psycopg
+
+from .errors import UpmsError
+from .recovery_log import CopyUnavailable, LogError, authenticated_prefix
+
+STANDBY_NAME = "upms_standby"
+STANDBY_SETTING = f"FIRST 1 ({STANDBY_NAME})"
+STANDBY_WAIT = 2.0
+
+
+class Standby:
+    """Confirm replay of the primary's fenced commit on the bound standby.
+
+    PostgreSQL first waits for synchronous WAL flush. Replay of the precise
+    canonical head also proves durability on retry, including after cancellation
+    of a PostgreSQL synchronous-commit wait left a locally committed row.
+    """
+
+    def __init__(self, conninfo):
+        self.conninfo = conninfo
+
+    @contextmanager
+    def connect(self):
+        try:
+            conn = psycopg.connect(self.conninfo, autocommit=True, connect_timeout=2,
+                                   options="-c statement_timeout=500")
+        except psycopg.Error:
+            raise UpmsError("replica_unavailable") from None
+        with conn:
+            try:
+                standby = conn.execute("SELECT pg_is_in_recovery()").fetchone()
+            except psycopg.Error:
+                raise UpmsError("replica_unavailable") from None
+            if standby != (True,):
+                raise UpmsError("replica_unavailable")
+            yield conn
+
+    @staticmethod
+    def head(conn, tenant):
+        return conn.execute(
+            "SELECT last_position, last_committed_at FROM upms_meta.tenant WHERE tenant_id = %s",
+            (tenant,)).fetchone()
+
+    def secondary_head(self, conn, tenant):
+        try:
+            return self.head(conn, tenant)
+        except psycopg.Error:
+            raise UpmsError("replica_unavailable") from None
+
+    def confirm(self, secondary, primary, tenant):
+        head = self.head(primary, tenant)
+        deadline = time.monotonic() + STANDBY_WAIT
+        poll = Event()
+        while self.secondary_head(secondary, tenant) != head:
+            if time.monotonic() >= deadline:
+                raise UpmsError("replica_unavailable")
+            poll.wait(0.02)
+
+
+class Core:
+    """The 15a binding, using a physical standby, an independent log endpoint
+    and an owner-private second key store on the local test host.
+    """
+
+    def __init__(self, standby, log_copy, secondary_kms):
+        self.standby = standby
+        self.log_copy = log_copy
+        self.secondary_kms = secondary_kms
+        self.active = False
+        self.kms_ready = False
+        self.startup_pending = False
+        self.startup_replay = False
+        self.hook = lambda name: None
+
+    def enable(self, kms):
+        self.active = True
+        if not self.kms_ready:
+            kms.bind_secondary(self.secondary_kms)
+            self.kms_ready = True
+
+    def disable(self, kms):
+        kms.bind_secondary(None)
+        self.active = self.kms_ready = self.startup_pending = False
+
+    @contextmanager
+    def transaction(self, conn, tenant, *, local_only=False):
+        if not self.active or local_only:
+            with conn.transaction():
+                conn.execute("SET LOCAL synchronous_commit = local")
+                yield
+            return
+
+        if self.startup_pending or not self.kms_ready:
+            raise UpmsError("replica_unavailable")
+        if conn.execute("SHOW synchronous_standby_names").fetchone() != (STANDBY_SETTING,):
+            raise UpmsError("replica_unavailable")
+        with self.standby.connect() as secondary:
+            # Also covers a read-only idempotent replay of a prior locally committed result.
+            self.standby.confirm(secondary, conn, tenant)
+            committing = False
+            try:
+                with conn.transaction():
+                    conn.execute("SET LOCAL synchronous_commit = on")
+                    yield
+                    conn.execute("SET LOCAL statement_timeout = '2s'")
+                    committing = True
+            except (psycopg.errors.QueryCanceled, psycopg.OperationalError):
+                if not committing:
+                    raise
+                # Do not infer rollback from a failed COMMIT reply.
+                conn.close()
+                raise UpmsError("replica_unavailable") from None
+            self.standby.confirm(secondary, conn, tenant)
+
+    def confirm(self, conn, tenant):
+        """Fence a recovered canonical outcome before writing its log decision."""
+        if self.active:
+            if self.startup_pending or not self.kms_ready:
+                raise UpmsError("replica_unavailable")
+            with self.standby.connect() as secondary:
+                self.standby.confirm(secondary, conn, tenant)
+
+    def status(self, conn, tenant, log, kms):
+        if not self.active:
+            return "disabled"
+        if self.startup_pending or self.startup_replay or not self.kms_ready or log.pending:
+            return "resynchronizing"
+        try:
+            if not kms.secondary_current():
+                return "resynchronizing"
+            if conn.execute("SHOW synchronous_standby_names").fetchone() != (STANDBY_SETTING,):
+                return "resynchronizing"
+            with self.standby.connect() as secondary:
+                if self.standby.secondary_head(secondary, tenant) != self.standby.head(conn, tenant):
+                    return "resynchronizing"
+            remote = authenticated_prefix(log.key, self.log_copy.frames())
+            if [entry.framed for entry in remote] != [entry.framed for entry in log.entries()]:
+                return "resynchronizing"
+        except (UpmsError, OSError, CopyUnavailable, LogError):
+            return "resynchronizing"
+        return "core_synchronized"
+

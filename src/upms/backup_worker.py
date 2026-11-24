@@ -12,7 +12,7 @@ import sys
 import threading
 from contextlib import contextmanager
 
-from . import archive, backup
+from . import archive, backup, disable_marker
 from .errors import UpmsError
 from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, write_frame
@@ -118,7 +118,8 @@ def start(config, tenant, lock_fd, *, rclone="rclone"):
 
 
 def _name(value):
-    if not isinstance(value, str) or not archive.NAME.fullmatch(value.removesuffix(".partial")):
+    if not isinstance(value, str) or not (archive.NAME.fullmatch(value.removesuffix(".partial"))
+                                               or disable_marker.NAME.fullmatch(value)):
         raise ValueError("archive name")
     return value
 

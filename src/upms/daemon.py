@@ -78,7 +78,7 @@ from .logged import LoggedOperations
 from .objectstore import ObjectStore, ObjectUnavailable, STAGING_EXPIRY_SECONDS
 from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, request_id, write_frame
-from .recovery_log import FileLogCopy, RecoveryLog, reconcile
+from .recovery_log import CopyUnavailable, FileLogCopy, LogError, RecoveryLog, read_frames, reconcile
 from .restore import LOG_KEY_SECRET, handlers, status as restore_status
 
 TRANSMITTERS = ("cli", "mcp")
@@ -98,7 +98,7 @@ class Instance:
     the configuration's; tests pass a TCP connection and their own key store."""
 
     def __init__(self, cfg: config.Config, *, core_conninfo: str | None = None, kms=None, sizer=None,
-                 failpoints: delivery.Failpoints | None = None) -> None:
+                 failpoints: delivery.Failpoints | None = None, replica=None) -> None:
         self.cfg = cfg
         self.core_conninfo = core_conninfo or cfg.core_conninfo()
         self.kms = kms if kms is not None else crypto.LocalKeyStore(cfg.key_store, create=False)
@@ -106,6 +106,7 @@ class Instance:
         if log_key is None:
             raise UpmsError("unauthenticated")          # an instance without its log key is not ours
         self.committer = Committer(self.core_conninfo, cfg.tenant, self.kms, derive_request_key(log_key))
+        self.replica = self.committer.replica = replica
         self._log_key = log_key
         self.logged: LoggedOperations | None = None
         self.purge: purge.Controller | None = None
@@ -126,8 +127,11 @@ class Instance:
                 _log("tokenizer_unavailable")
         self.sizer = sizer
         self.failpoints = failpoints or delivery.Failpoints()
+        if self.replica is not None:
+            self.replica.hook = self.failpoints.hit
         self.delivery = delivery.Delivery(self.committer, sizer, self.failpoints) if sizer is not None else None
         self.payload_repairs: dict[str, str] = {}
+        self._recover_payloads = True
 
     @property
     def server_key(self) -> bytes:
@@ -140,23 +144,75 @@ class Instance:
         self.committer.acquire()
         self.authenticator.start(self.places)
         local = FileLogCopy.open_local(self.cfg.local_log)
-        reconcile(self._log_key, local, None)
-        self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, None),
+        with psycopg.connect(self.core_conninfo, autocommit=True) as conn:
+            cfg = backup.current_config(conn, self.cfg.tenant)
+        remote = None
+        if cfg and cfg["replica_enabled"]:
+            if self.replica is None:
+                raise UpmsError("plan_invalid", reason="replica_unconfigured")
+            self.replica.startup_replay = True
+            try:
+                self.replica.enable(self.kms)
+            except crypto.KmsUnavailable:
+                pass
+            try:
+                reconcile(self._log_key, local, self.replica.log_copy)
+                remote = self.replica.log_copy
+            except CopyUnavailable:
+                raw = local.raw()
+                frames, end = read_frames(raw)
+                with psycopg.connect(self.core_conninfo, autocommit=True) as conn:
+                    recorded = conn.execute(
+                        "SELECT coalesce(max(log_position), 0) FROM canonical.idempotency WHERE tenant_id = %s",
+                        (self.cfg.tenant,)).fetchone()[0]
+                if not frames or end != len(raw) or len(frames) < recorded:
+                    raise LogError("cannot reconcile a missing or torn local log without the off-site copy") from None
+                self.replica.startup_pending = True
+        else:
+            reconcile(self._log_key, local, None)
+        self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, remote),
                                        handlers(self.cfg.tenant, committer=self.committer,
                                                 store=self.store, hook=lambda name: self.failpoints.hit(name)))
         self._server_key = credentials.server_key(self.kms)
-        keys.complete_destructions(self.committer)
-        self.logged.resolve_unresolved()
+        if self.replica is None:
+            self.complete_key_destructions()
+            self.logged.resolve_unresolved()
+        else:
+            try:
+                self.retry_replica()
+            except (CopyUnavailable, crypto.KmsUnavailable):
+                pass
+            except UpmsError as error:
+                if error.code not in ("replica_unavailable", "recovery_log_unavailable"):
+                    raise
         self.purge = purge.Controller(self.logged, self.index_jobs, self.store,
                                      report_error=lambda error: _log("purge_retry", kind=type(error).__name__),
                                      hook=lambda name: self.failpoints.hit(name))
-        lifecycle.expire_stages(self.logged)
-        self.payload_repairs = capture.recover_publishes(self.committer, self.store)
+        if self.replica is None:
+            self.recover_payloads()
         with psycopg.connect(self.core_conninfo, autocommit=True) as conn:
             recovery = conn.execute(
                 "SELECT principal_id FROM canonical.principal WHERE tenant_id = %s AND service_name = 'recovery'",
                 (self.cfg.tenant,)).fetchone()[0]
         self.archives = archive_ops.ArchiveOperations(self, recovery, log=_log)
+
+    def complete_key_destructions(self):
+        keys.complete_destructions(self.committer)
+
+    def recover_payloads(self):
+        lifecycle.expire_stages(self.logged)
+        self.payload_repairs = capture.recover_publishes(self.committer, self.store)
+        self._recover_payloads = False
+
+    def retry_replica(self):
+        self.logged.retry_replica()
+        if self._recover_payloads:
+            self.complete_key_destructions()
+            self.recover_payloads()
+
+    def protection(self, conn):
+        core = None if self.replica is None else self.replica.status(conn, self.cfg.tenant, self.logged.log, self.kms)
+        return backup.protection(conn, self.cfg.tenant, replica_core=core)
 
     def configuration_applied(self) -> bool:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
@@ -300,6 +356,10 @@ class Connection:
                 raise UpmsError("forbidden", reason="transmitter")
             if op not in ("ping", "config_apply") and not self.daemon.configured():
                 raise UpmsError("forbidden", reason="configuration_unapplied")
+            replica = self.daemon.instance.replica
+            if replica is not None and replica.startup_replay and op not in (
+                    "ping", "status", "backup_status", "backup_config_set"):
+                raise UpmsError("recovery_log_unavailable", pending=True)
             return {"id": rid, "result": fn(self, args)}
         except UpmsError as e:
             return {"id": rid, **e.to_dict()}
@@ -316,7 +376,7 @@ class Connection:
             tenant = inst.committer.tenant_id
             result = restore_status(conn, tenant, inst.logged)
             result["purge_debt"] = purge.debt(conn, tenant)
-            result["protection"] = backup.protection(conn, tenant)
+            result["protection"] = inst.protection(conn)
             result["scope_key_rotation"] = archive_ops.rotation_status(conn, tenant)
             result["scheduled_deletions"] = deletion.scheduled(conn, tenant)
             result["integration_defects"] = {"missing_declarations": conn.execute(
@@ -349,12 +409,13 @@ class Connection:
         if args:
             raise UpmsError("plan_invalid", reason="argument")
         with reads.read_snapshot(inst.core_conninfo) as conn:
-            status = backup.protection(conn, inst.cfg.tenant)
+            status = inst.protection(conn)
             status["triggers"] = archive_ops.trigger_status(conn, inst.cfg.tenant, backup._now())
             status["scheduled_retry"] = inst.archives.retry_status()
             status["reconciliation"] = archive_reconcile.provider_entries(conn, inst.cfg.tenant)
             cfg = backup.current_config(conn, inst.cfg.tenant)
-            status["configuration"] = {"revision_no": cfg["revision_no"], "targets": cfg["targets"]} if cfg else None
+            status["configuration"] = {"revision_no": cfg["revision_no"], "targets": cfg["targets"],
+                                       "replica_enabled": cfg["replica_enabled"]} if cfg else None
             return status
 
     def op_backup_inventory(self, args):
@@ -419,7 +480,8 @@ class Connection:
 
     def op_backup_config_set(self, args):
         inst = self._backup_reauthenticate(args)
-        if set(args) - {"credential", "reason", "request_id", "targets", "confirmation", "expected_revision"}:
+        if set(args) - {"credential", "reason", "request_id", "targets", "confirmation",
+                        "expected_revision", "replica_enabled"}:
             raise UpmsError("plan_invalid", reason="argument")
         with inst.backup_config_lock:
             with reads.read_snapshot(inst.core_conninfo) as conn:
@@ -435,7 +497,7 @@ class Connection:
                 recovery, signing = self._kit_public[:2]
             result = inst.logged.run(principal=self.owner, request_id=_request(args), operation="backup_config",
                                      args={"expected_revision": expected, "targets": targets,
-                                           "replica_enabled": prior["replica_enabled"],
+                                           "replica_enabled": args.get("replica_enabled", prior["replica_enabled"]),
                                            "recovery_public_key": recovery, "signing_public_key": signing})
             out = dict(result.result)
             if "error" in out:
@@ -564,6 +626,9 @@ class Connection:
     def _refusal(self, caller: authz.Caller, operation: str, e: UpmsError, task_ref,
                  max_content=None) -> dict:
         """A refusal to an agent session is an envelope with its own size-only entry (§10.10)."""
+        if e.code == "replica_unavailable" and operation in (
+                "save_note", "save_checkpoint", "add_rendering", "capture_turn"):
+            raise e
         if e.code in ("release_unavailable", "release_revoked"):
             raise UpmsError(e.code)
         return self.daemon.instance.delivery.acknowledge(
@@ -1243,6 +1308,8 @@ class Daemon:
         if self.instance.archives is not None:
             threading.Thread(target=self._maintenance, daemon=True).start()
             threading.Thread(target=self._rotate_keys, daemon=True).start()
+        if self.instance.replica is not None:
+            threading.Thread(target=self._retry_replica, daemon=True).start()
         while not self._stop.is_set():
             try:
                 sock, _ = self._listener.accept()
@@ -1267,7 +1334,7 @@ class Daemon:
         while not self._stop.wait(0.25):
             try:
                 self.instance.projection.run(limit=128)
-            except (Blocked, psycopg.Error) as error:
+            except (Blocked, UpmsError, psycopg.Error) as error:
                 _log("projection_retry", kind=type(error).__name__)
                 if self._stop.wait(1):
                     return
@@ -1280,10 +1347,22 @@ class Daemon:
             except (OSError, psycopg.Error) as error:
                 _log("staging_cleanup_failed", kind=type(error).__name__)
 
+    def _retry_replica(self):
+        while not self._stop.wait(1):
+            try:
+                self.instance.retry_replica()
+            except (CopyUnavailable, crypto.KmsUnavailable, UpmsError, psycopg.Error) as error:
+                _log("replica_retry", kind=type(error).__name__)
+            except LogError:
+                self.instance.replica.startup_replay = True
+                _log("replica_log_conflict")
+                return
+
     def _maintenance(self):
         while not self._stop.is_set():
             if self.configured():
                 try:
+                    self.instance.archives.publish_disable_markers()
                     self.instance.archives.tick()
                 except Exception as error:
                     _log("archive_retry", kind=type(error).__name__)
@@ -1457,6 +1536,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", required=True)
     ap.add_argument("--bootstrap", action="store_true", help="provision a new instance, then exit (upms init)")
     ap.add_argument("--quota-bytes", type=int, default=64 << 30)
+    ap.add_argument("--test-replica", nargs=3, metavar=("PG_SOCKET", "LOG_SOCKET", "KMS_FILE"),
+                    help="bind the local second-cluster fixture to an already configured primary")
     args = ap.parse_args(argv)
     try:
         disable_dumps()
@@ -1495,7 +1576,16 @@ def main(argv: list[str] | None = None) -> int:
         if os.environ.get("UPMS_TEST_SIZER") == "stand-in":
             sizer = refsize.StandInTokens()
             _log("sizer", identity=sizer.identity)
-        inst = Instance(cfg, failpoints=fp, sizer=sizer)
+        replica = None
+        if args.test_replica:
+            from psycopg.conninfo import make_conninfo
+            from .replica import Core, Standby
+            from .replica_log import LogClient
+
+            pg_socket, log_socket, kms_file = args.test_replica
+            conninfo = make_conninfo(host=pg_socket, dbname=cfg.database, user="upms_core")
+            replica = Core(Standby(conninfo), LogClient(log_socket), crypto.LocalKeyStore(kms_file, create=False))
+        inst = Instance(cfg, failpoints=fp, sizer=sizer, replica=replica)
         try:
             inst.start()
             d = Daemon(inst)

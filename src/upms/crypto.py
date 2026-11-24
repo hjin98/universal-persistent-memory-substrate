@@ -82,6 +82,7 @@ class LocalKeyStore:
         (an authentication, F-R6AR-01); a missing store then reads as unavailable."""
         self._path = path
         self._lock = threading.Lock()
+        self._secondary = None
         self.available = True  # tests flip this to exercise KMS outage
         if create and not os.path.exists(path):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -122,7 +123,38 @@ class LocalKeyStore:
 
     # Named instance secrets (D4 0.48 §15: the archive signing key is held under the KMS).
     # Their names contain "/", so they never collide with a scope key's identifier.
+    def bind_secondary(self, secondary: "LocalKeyStore | None") -> None:
+        """Copy the current state before requiring the second member for new keys."""
+        with self._lock:
+            if secondary is not None:
+                if (os.path.realpath(self._path) == os.path.realpath(secondary._path)
+                        or (os.path.exists(secondary._path) and os.path.samefile(self._path, secondary._path))):
+                    raise KmsUnavailable("replica")
+                secondary._receive_state(self._load())
+            self._secondary = secondary
+
+    def secondary_current(self) -> bool:
+        with self._lock:
+            secondary = self._secondary
+            if secondary is None or not secondary.available:
+                return False
+            try:
+                return self._load() == secondary._load()
+            except (OSError, RecursionError, ValueError):
+                return False
+
+    def _receive_state(self, keys: dict) -> None:
+        if not self.available:
+            raise KmsUnavailable("replica")
+        with self._lock:
+            try:
+                self._write(keys)
+            except OSError:
+                raise KmsUnavailable("replica") from None
+
     def _write(self, keys: dict) -> None:
+        if self._secondary is not None:
+            self._secondary._receive_state(keys)
         tmp = self._path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:

@@ -64,7 +64,7 @@ from typing import Protocol
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import authz, recovery_log as rl
+from . import authz, crypto, recovery_log as rl
 from .committer import TERMINAL, CommitResult, Committer, Txn
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -122,6 +122,7 @@ class LoggedOperations:
         self.committer = committer
         self.log = log
         self.handlers = handlers
+        self.replica = committer.replica
         self.contained = committer.contained     # shared: capture and release check it too (F-I6-04)
         # Positions of operation entries a restore left unresolved and nothing has decided since
         # (§14.2 (d), §14.4 step 3): no rule decides them.
@@ -169,6 +170,9 @@ class LoggedOperations:
         handler = self.handlers[operation]
         binding = self.committer.binding(principal, request_id, operation, args)   # validates request_id
         with self._lock, psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+            if self.replica is not None and self.replica.startup_pending:
+                if operation != "backup_config" or args.get("replica_enabled") is not False:
+                    raise UpmsError("recovery_log_unavailable", pending=True, request_id=request_id)
             if operation == SessionGrant.kind:
                 handler.require_transmitter(conn, principal, transmitter)
                 args = {**args, "transmitter": transmitter}
@@ -181,6 +185,9 @@ class LoggedOperations:
                 state = handler.validate(args)
             except UpmsError as e:
                 return self._refuse_unlogged(binding, operation, e, scope=None)
+            if operation == "backup_config" and state["replica_enabled"] and self.replica is None:
+                return self._refuse_unlogged(binding, operation,
+                                             UpmsError("plan_invalid", reason="replica_unconfigured"), scope=None)
             scope = state.get("scope_id")
             if scope in self.contained and operation not in RESTORE_OPERATIONS:
                 raise UpmsError("restore_unresolved", scope=scope)
@@ -228,14 +235,99 @@ class LoggedOperations:
                     return self._stored(binding, operation, handler, state, row, request_id)
             else:
                 entry = pending
+            if self.replica is not None and self.replica.active:
+                self.replica.hook("replica.after_local_append")
+            switched = self._switch_replica(entry, conn)
+            if switched is not None:
+                if self.replica.active:
+                    try:
+                        self.log.flush_pending()
+                    except rl.CopyUnavailable:
+                        raise UpmsError("recovery_log_unavailable", pending=True, request_id=request_id) from None
+                return switched
             try:
                 self.log.flush_pending()
             except rl.CopyUnavailable:
                 raise UpmsError("recovery_log_unavailable", pending=True,
                                 request_id=request_id) from None
+            if self.replica is not None and self.replica.active:
+                self.replica.hook("replica.before_canonical")
             self._resolve_before(entry["position"])
             result = self._resolve(entry, request_id=request_id)
             return result
+
+    def _switch_replica(self, entry, conn):
+        """Record the owner's switch locally before processing queued operations.
+
+        A disable must overtake pending replication work. Entries already in
+        the authenticated chain keep their positions and receive decisions later.
+        """
+        replica = self.replica
+        if replica is None or entry["kind"] != "backup_config":
+            return None
+        enabled = entry["replayable_state"]["replica_enabled"]
+        if enabled == replica.active:
+            return None
+        handler = self.handlers["backup_config"]
+        if not handler.preconditions_hold(conn, entry):
+            return None
+        handler.authorize(conn, entry["request_binding"]["principal"], entry["replayable_state"])
+        if not enabled:
+            replica.hook("replica.mid_disable")
+        with self.committer._commit_lock:
+            result = self._resolve(entry, request_id=None, local_switch=True)
+            if result.outcome != "committed":
+                return result
+            if enabled:
+                self.log.configure_offsite(replica.log_copy)
+                replica.active = True
+                replica.hook("replica.mid_resync")
+                try:
+                    replica.enable(self.committer.kms)
+                except crypto.KmsUnavailable:
+                    # Configuration is durable. The resolver retries the KMS
+                    # copy, and canonical writes cannot acknowledge meanwhile.
+                    pass
+            else:
+                replica.disable(self.committer.kms)
+                self.log.configure_offsite(None)
+            self._decide(entry, result, None, local_switch=True)
+        return result
+
+    def retry_replica(self):
+        """Resolve logged work after reconnect, preserving startup's serve gate."""
+        with self._lock:
+            if self.replica is None:
+                return
+            if self.replica.active:
+                self._finish_pending_disable()
+            if self.replica.active:
+                if self.replica.startup_pending:
+                    self.log.reconcile_offsite(self.replica.log_copy)
+                    self.reload_restore_state()
+                    self.replica.startup_pending = False
+                with self.committer._commit_lock:
+                    self.replica.enable(self.committer.kms)
+            try:
+                self.log.flush_pending()
+            except rl.CopyUnavailable:
+                if not self.replica.active:
+                    raise
+                self.log.reconcile_offsite(self.replica.log_copy)
+                self.reload_restore_state()
+            self._resolve_before(self.log.head + 1)
+            self.complete_implied()
+            self.replica.startup_replay = False
+
+    def _finish_pending_disable(self):
+        decided = self.log.resolved()
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+            for entry in self.log.entries():
+                if entry.position in decided or entry.position in self.unresolved:
+                    continue
+                if entry.body["kind"] == "backup_config" and not entry.body["replayable_state"]["replica_enabled"]:
+                    if self._switch_replica(entry.body, conn) is not None:
+                        return
 
     def _refuse_unlogged(self, binding: dict, operation: str, e: UpmsError,
                          scope: str | None) -> CommitResult:
@@ -266,11 +358,13 @@ class LoggedOperations:
                 # Before a stored result returns, what it implies is durable too (F-R6A-02).
                 self._after_commit(entry, CommitResult(row[3], row[1], replay.result, True, row[2]),
                                    request_id)
-            try:
-                self.log.flush_pending()
-            except rl.CopyUnavailable:
-                raise UpmsError("recovery_log_unavailable", pending=True,
-                                request_id=request_id) from None
+            decision = self.log.resolved().get(log_position)
+            if decision is not None:
+                try:
+                    self.log.flush_pending(through=decision.position)
+                except rl.CopyUnavailable:
+                    raise UpmsError("recovery_log_unavailable", pending=True,
+                                    request_id=request_id) from None
         return replay
 
     def _pending_reference(self, principal: str, ref: bytes) -> bool:
@@ -295,7 +389,7 @@ class LoggedOperations:
                 return b
         return None
 
-    def _resolve(self, entry: dict, *, request_id: str | None) -> CommitResult:
+    def _resolve(self, entry: dict, *, request_id: str | None, local_switch=False) -> CommitResult:
         """Steps 3 and 4 for one entry, from the entry alone; None if its scope is contained."""
         if entry["position"] in self.unresolved:
             # No rule decides an entry restore left unresolved, at start-up or on a retry (F-R6A-01).
@@ -309,8 +403,11 @@ class LoggedOperations:
             if row is not None:
                 stored = self.committer.open_result(conn, row[1])
         if row is not None:                     # step 3 already ran: decide from its row
+            if self.replica is not None and not local_switch:
+                with self.committer._commit_lock:
+                    self.replica.confirm(self.committer._connection(), self.committer.tenant_id)
             recorded = CommitResult(row[2], row[0], stored, True, row[1])
-            if entry["position"] not in self.log.resolved():
+            if not local_switch and entry["position"] not in self.log.resolved():
                 self._decide(entry, recorded, request_id)
             self._after_commit(entry, recorded, request_id)
             if request_id is None:
@@ -326,8 +423,11 @@ class LoggedOperations:
             binding=binding, operation=entry["kind"], result_scope=entry["result_scope"],
             authorize=lambda txn: self._authorize_entry(txn, handler, entry),
             apply=lambda txn: handler.apply_live(txn, entry),
-            log_position=entry["position"], result_id=entry["result_id"])
-        self._decide(entry, result, request_id)
+            log_position=entry["position"], result_id=entry["result_id"], local_only=local_switch)
+        if not local_switch:
+            if self.replica is not None and self.replica.active:
+                self.replica.hook("replica.before_decision")
+            self._decide(entry, result, request_id)
         self._after_commit(entry, result, request_id)
         return result
 
@@ -364,11 +464,18 @@ class LoggedOperations:
             if scope in self.contained:
                 out.append((b["position"], "contained"))
                 continue
+            if self.replica is not None and b["kind"] == "backup_config":
+                with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+                    switched = self._switch_replica(b, conn)
+                if switched is not None:
+                    self.log.flush_pending()
+                    out.append((b["position"], switched.outcome))
+                    continue
             r = self._resolve(b, request_id=None)
             out.append((b["position"], r.outcome))
         return out
 
-    def _decide(self, entry: dict, result: CommitResult, request_id: str | None) -> None:
+    def _decide(self, entry: dict, result: CommitResult, request_id: str | None, *, local_switch=False) -> None:
         if result.outcome == "dispositioned":
             # The row's receipt names the resolution R that dispositioned the entry (§14.2 (d)).
             r = result.result
@@ -394,7 +501,7 @@ class LoggedOperations:
                     "reason_class": reason,
                     "receipt": {"error": code, "result_ref": result.result_id, "identities": identities}}
         try:
-            self.log.append(body)
+            self.log.append(body, flush=not local_switch)
         except rl.CopyUnavailable:
             # The decision is durable locally; nothing is acknowledged until it is off-site.
             raise UpmsError("recovery_log_unavailable", pending=True, request_id=request_id) from None
