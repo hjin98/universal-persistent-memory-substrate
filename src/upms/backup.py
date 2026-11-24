@@ -104,8 +104,9 @@ POLICIES = ("single", "dated")
 DEFAULT_KEEP_LATEST = 3                     # §22
 DEFAULT_SCHEDULE = {"daily_at": "03:00"}    # §22
 STAGING_STATES = ("staged", "verified")
-# Allowed transitions of a copy's state (§14.5 inventory). ``failed`` → ``failed`` clears
-# *may exist* once a deletion is verified on a local target.
+# Recovery-service transitions (§14.5 inventory). ``failed`` → ``failed`` clears *may exist*
+# once removal is verified on a local target. The owner's ``failed`` → ``attested_destroyed``
+# transition is applied by the attestation operation.
 TRANSITIONS = {
     None: {"staged"},
     "staged": {"verified", "failed", "provider_held"},

@@ -847,7 +847,9 @@ class Attestation:
             held = next((c for c in copies if c["copy"] == state["copy"]), None)
             if held is None:
                 raise _absent()
-            if held["kind"] == "archive" and held["state"] not in ("unreachable", "provider_held", "attested_destroyed"):
+            if (held["kind"] == "archive"
+                    and held["state"] not in ("unreachable", "provider_held", "attested_destroyed")
+                    and not (held["state"] == "failed" and held["may_exist"])):
                 reason = "managed_copy" if held["state"] in ("staged", "verified", "current") else "copy_not_attestable"
                 raise UpmsError("forbidden", reason=reason)
             if held.get("reconciliation_pending"):
@@ -869,6 +871,7 @@ class Attestation:
                 "UPDATE canonical.backup_inventory SET state = 'attested_destroyed', exit_basis = 'attested',"
                 " may_exist = false, state_at = %s WHERE backup_id = %s AND tenant_id = %s"
                 " AND kind = 'archive' AND (state = 'unreachable'"
+                " OR (state = 'failed' AND may_exist)"
                 " OR (state = 'provider_held' AND rotation_due IS NULL))",
                 (entry["time"], copy, self.tenant))
             for restore in reconcile.provider_entries(txn.conn, self.tenant):

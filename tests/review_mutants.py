@@ -2722,6 +2722,12 @@ MUTANTS += [
      [('held["state"] not in ("unreachable", "provider_held", "attested_destroyed")',
        'held["state"] not in ("unreachable", "provider_held", "attested_destroyed", "staged", "verified", "current")')],
      ["test_BK5_attest_copy_refuses_managed_archive_states"]),
+    ("c14b_failed_copy_attestation_leaves_inventory_held", "BK-5: owner attestation ends a failed copy's hold",
+     "upms/deletion.py",
+     [('                " OR (state = \'failed\' AND may_exist)"\n', '')],
+     ["test_BK5_failed_publication_attestation_releases_deletion_and_key_holds",
+      "test_BK5_ownership_unproven_copy_exits_after_owner_removal",
+      "test_BK5_failed_copy_attestation_replays_after_restore"]),
     ("c14b_timeout_duplicates_completed_target", "BK-7: timeout preserves this attempt's terminal outcomes",
      "upms/archive_ops.py",
      [('''            for target in targets:

@@ -831,6 +831,47 @@ class ReplayDeletion(test_restore.RestoreCase):
         observed = capture.capture_direct(committer, store, request_id=new_id(), **original)
         self.assertEqual(observed.result, {"error": "capture_rejected", "reason": "ingestion_identity_conflict"})
 
+    def test_BK5_failed_copy_attestation_replays_after_restore(self):
+        captured = capture.capture_direct(self.committer, self.store, principal=self.owner, request_id=new_id(),
+                                          scope=self.ids["scope"], text=b"failed archive replay fixture")
+        self.assertEqual(captured.outcome, "committed")
+        path = self.archive_cls()
+        # Both the failed row and its owner attestation are after the restore source's cut.
+        writer = self.writer()
+        created, archive_id = backup._now(), archive.new_archive_id()
+        name = archive.archive_name(self.instance, created, archive_id)
+        common = {"archive_id": archive_id, "target_id": self.target["target_id"], "name": name,
+                  "cut": captured.position, "cut_at": created.isoformat(), "may_exist": True,
+                  "closure": {"closure": "undecided", "positions": [1]},
+                  "claimed": [name + ".partial"], "off_machine": False}
+        copy = writer.record(**common, state="staged", prior_state=None)
+        writer.record(**common, state="failed", prior_state="staged", backup_id=copy,
+                      failure="shutdown_timeout", attempt="failed")
+        inventory = ("SELECT state, may_exist, exit_basis, attempt, attempt_at, failure, claimed_names, closure"
+                     " FROM canonical.backup_inventory WHERE backup_id = %s")
+        (before,) = self.q(self.core_dsn, inventory, (copy,))
+        self.assertEqual(before[:3], ("failed", True, None))
+
+        ops, identity = self.archive_deletion(captured.result["revision_id"])
+        controller = purge.Controller(ops, IndexJobs(self.committer, self.store), self.store)
+        for _ in range(10):
+            controller.tick()
+            (state,), = self.q(self.core_dsn, "SELECT state FROM canonical.deletion WHERE deletion_id = %s",
+                               (identity,))
+            if state == "purged_live":
+                break
+        self.assertEqual(state, "purged_live")
+        args = {"kind": "attest_copy", "deletion_id": identity, "copy": copy}
+        receipt = ops.run(principal=self.owner, request_id=new_id(), operation="attestation", args=args)
+        self.assertEqual(receipt.outcome, "committed", receipt.result)
+        loaded = self.restore(path, surviving=b"".join(self.log.local.frames()))
+        self.assertEqual(self.q(loaded["core"], inventory, (copy,)),
+                         [("attested_destroyed", False, "attested", *before[3:])])
+        (attestations,), = self.q(loaded["core"], "SELECT attestations FROM canonical.deletion WHERE deletion_id = %s",
+                                  (identity,))
+        self.assertEqual([{k: v for k, v in item.items() if k != "time"} for item in attestations],
+                         [{**args, "principal": self.owner}])
+
     def test_BK2_post_purge_archive_holds_wrapped_key_after_first_archive_exits(self):
         captured = capture.capture_direct(self.committer, self.store, principal=self.owner, request_id=new_id(),
                                           scope=self.ids["scope"], text=b"two archive deletion fixture")

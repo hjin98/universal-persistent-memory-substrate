@@ -576,6 +576,79 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         self.assertEqual(self.status(identity, direct)["attestations"], [])
         self.assertEqual(self.state_of(identity), "purged_live")
 
+    def assert_failed_copy_attestation(self, revision, copy, failure, direct):
+        inventory = ("SELECT state, may_exist, exit_basis, failure, attempt, attempt_at, claimed_names, closure"
+                     " FROM canonical.backup_inventory WHERE backup_id = %s")
+        key = ("SELECT state, octet_length(wrapped_key) > 0 FROM canonical.key_inventory"
+               " WHERE key_kind = 'unit_data' AND subject_ref = %s")
+        (before,) = self.sql(inventory, (copy,))
+        self.assertEqual(before[:5], ("failed", True, None, failure, "failed"))
+        self.assertIsNotNone(before[5])
+        self.assertTrue(before[6])
+
+        identity = self.drop([revision], conn=direct)["deletion_id"]
+        self.finish_purge(identity, states=("purged_live",))
+        self.inst.purge.tick()  # runs both destroy_retired and deletion completion
+        status = self.status(identity, direct)
+        self.assertEqual(status["state"], "purged_live")
+        held = next(item for item in status["backups"] if item["copy"] == copy)
+        self.assertEqual((held["state"], held["may_exist"]), ("failed", True))
+        self.assertEqual(self.sql(key, (revision,)), [("destroy_pending", True)])
+
+        receipt = self.envelope(self.send(direct, "deletion_attest", deletion_id=identity, request_id=new_id(),
+                                          kind="attest_copy", copy=copy, **self.owner_entry()))
+        self.assertIsNone(receipt["error"], receipt)
+        self.assertEqual(self.sql(inventory, (copy,)), [("attested_destroyed", False, "attested", *before[3:])])
+        self.inst.purge.tick()
+        self.assertEqual(self.sql(key, (revision,)), [("destroyed", False)])
+        status = self.status(identity, direct)
+        self.assertEqual(status["state"], "managed_complete")
+        self.assertEqual(status["outside_notice"], deletion.OUTSIDE)
+        exited = next(item for item in status["backups"] if item["copy"] == copy)
+        self.assertEqual((exited["state"], exited["may_exist"], exited["exit_basis"]),
+                         ("attested_destroyed", False, "attested"))
+
+    def test_BK5_failed_publication_attestation_releases_deletion_and_key_holds(self):
+        target = self.local()
+        self.configure([target])
+        revision = self.put("archive target disconnected after a partial write")
+        direct = self.connection("cli")
+        location = Path(target["locator"]["path"])
+        disconnected = location.with_name(location.name + "-disconnected")
+        put = backup.LocalTarget.put
+
+        def lose_target(destination, source, name):
+            put(destination, source, name)
+            location.rename(disconnected)
+            raise UpmsError("archive_failed", reason="target_unavailable")
+
+        with mock.patch.object(backup.LocalTarget, "put", lose_target):
+            (outcome,) = self.ok(direct, "backup_run")["outcomes"]
+        self.assertEqual((outcome["state"], outcome["failure"]), ("failed", "target_unavailable"))
+        self.assertTrue((disconnected / (outcome["name"] + ".partial")).is_file())
+        shutil.rmtree(disconnected)  # the owner destroys the copy while the target stays unavailable
+        self.assert_failed_copy_attestation(revision, outcome["backup_id"], "target_unavailable", direct)
+
+    def test_BK5_ownership_unproven_copy_exits_after_owner_removal(self):
+        target = self.local()
+        self.configure([target])
+        revision = self.put("archive with a damaged ownership header")
+        direct = self.connection("cli")
+        put = backup.LocalTarget.put
+
+        def damage_header(destination, source, name):
+            put(destination, source, name)
+            with open(Path(destination.path, name), "r+b") as part:
+                part.write(b"X")
+
+        with mock.patch.object(backup.LocalTarget, "put", damage_header):
+            (outcome,) = self.ok(direct, "backup_run")["outcomes"]
+        self.assertEqual((outcome["state"], outcome["failure"]), ("failed", "verification_failed"))
+        partial = Path(target["locator"]["path"], outcome["name"] + ".partial")
+        self.assertTrue(partial.is_file())  # cleanup refused to remove the unproven name
+        partial.unlink()
+        self.assert_failed_copy_attestation(revision, outcome["backup_id"], "ownership_unproven", direct)
+
     def test_BK7_maintenance_reads_committed_configuration_and_survives_exception(self):
         stable, provisional = self.local(), self.local()
         kit = self.configure([stable])
