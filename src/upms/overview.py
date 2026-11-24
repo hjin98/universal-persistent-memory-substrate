@@ -406,7 +406,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             if revision is not None:
                 raise NothingFits(index_calls) from None
             result = partial_page(lines, known_total, position, as_of, level, operation, selection,
-                                  opaque, release_id, bound, delivery.sizer)
+                                  opaque, release_id, bound, delivery.sizer, restore_lines=restore_lines)
         if epochs is not None:
             result.validate = lambda txn: _accounting_check(txn, scopes, epochs)
         return result
@@ -459,7 +459,8 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
     return earlier, cp_cut
 
 
-def partial_page(lines, known_total, position, as_of, level, operation, selection, opaque, release_id, bound, sizer):
+def partial_page(lines, known_total, position, as_of, level, operation, selection, opaque, release_id, bound, sizer,
+                 *, restore_lines=()):
     # Retain the same compact projection as an ordinary index read. Large
     # lines are omitted as a unit so their computed qualifications stay intact.
     locators = []
@@ -468,7 +469,7 @@ def partial_page(lines, known_total, position, as_of, level, operation, selectio
                 and all(len(source.tags) <= 8 for source in line.sources)
                 and sum(len(tag) for source in line.sources for tag in source.tags) <= 256):
             locators.append(line)
-    options = {"as_of": as_of, "partial_total": known_total, "enumerated": len(lines)}
+    options = {"as_of": as_of, "partial_total": known_total, "enumerated": len(lines), "restore_lines": restore_lines}
     for candidates in (locators, []):
         try:
             return pack(candidates, None, None, position, True, 0, None, "index", level, operation,

@@ -183,7 +183,7 @@ class Committer:
 
     def __init__(self, conninfo: str, tenant_id: str, kms: crypto.Kms, request_key: bytes,
                  key_cache: crypto.KeyCache | None = None,
-                 lease_seconds: int = LEASE_SECONDS, restoring: bool = False) -> None:
+                 lease_seconds: int = LEASE_SECONDS, restoring: bool = False, *, data_dir: str | None = None) -> None:
         if len(request_key) < 32:
             raise ValueError("the request key is at least 256 bits")
         self.conninfo = conninfo
@@ -194,6 +194,7 @@ class Committer:
         self.lease_seconds = lease_seconds
         # Only restore itself may commit to an instance whose restore has not completed (I-40).
         self.restoring = restoring
+        self.data_dir = data_dir
         self.holder = f"{socket.gethostname()}:{os.getpid()}:{new_id()}"
         self.generation: int | None = None
         self._lock_conn: psycopg.Connection | None = None

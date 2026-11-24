@@ -328,6 +328,28 @@ class ReviewRepairs(CoordinationCase):
 
 
 class DeadlineFallback(CoordinationCase):
+    def test_D123_deadline_after_reading_restore_gap_keeps_coverage(self):
+        from upms import restore_coverage
+
+        point = [0.0]
+        lines = ["records committed between 2026-11-23T00:00:00+00:00 and "
+                 "2026-11-23T01:00:00+00:00 may be missing (restore fixture)"]
+
+        def read_gap(scan, tenant):
+            scan.check()
+            point[0] = overview.SCAN_SECONDS + 0.01
+            return lines
+
+        with mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])), \
+                mock.patch.object(restore_coverage, "gap_lines", side_effect=read_gap) as read:
+            result = self.send(self.mcp, "get_overview", level="L1")
+        self.assertEqual(read.call_count, 1)
+        body = json.loads(result["result"])
+        self.assertTrue(body["partial"])
+        self.assertEqual(body["returned"], 0)
+        self.assertEqual(body["restore_coverage"], lines)
+        self.assertIn(lines[0], result["content"])
+
     def test_A03_relationship_expiration_releases_only_a_partial_locator(self):
         revision = self.checkpoint(fields(), declarations=NONE)["result"]["revision_id"]
         label = new_id()
@@ -739,6 +761,27 @@ class LineLogic(unittest.TestCase):
         self.assertEqual(result["remaining"], len(lines) - result["returned"])
         self.assertGreater(result["returned"], 0)
         self.assertLessEqual(result["returned"], 8)
+
+    def test_D123_empty_locator_fallback_charges_mandatory_restore_coverage(self):
+        sizer = refsize.StandInTokens()
+        restore_lines = ["records committed during the displayed restore interval may be missing"]
+        line = overview.Line("huge", "Long locator " * 600, "scope", {},
+                             (overview.Source("fixture", ("A",), ()),))
+
+        def page(lines, bound):
+            return overview.partial_page(lines, 1, 200, None, "L0", "get_overview", "selection",
+                                         lambda kind, *_: kind, "release", bound, sizer,
+                                         restore_lines=restore_lines)
+
+        empty = page([None], 1000)
+        bound = sizer.count(empty.result) + sizer.count(empty.text)
+        result = page([line], bound)
+        body = json.loads(result.result)
+        self.assertEqual(body["lines"], [])
+        self.assertEqual(body["restore_coverage"], restore_lines)
+        self.assertIn(restore_lines[0], result.text)
+        with self.assertRaises(delivery.NothingFits):
+            page([line], bound - 1)
 
     def test_A04_long_decision_purpose_is_absent_from_compact_index(self):
         sentinel = "purpose sentinel " * 200

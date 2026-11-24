@@ -333,7 +333,8 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
           surviving_log: str | None = None, surviving_log_in_place: bool = False,
           hook: Callable[[str], None] = lambda p: None, trace: creds.Trace | None = None,
           cfg: Config | None = None, fault_class: str = FAULT_CLASS, replica_log=None,
-          targets=(), gap_end=None, stage_only=False, empty_cluster=False) -> dict:
+          targets=(), gap_end=None, replica_log_socket=None, scratch=False,
+          stage_only=False, empty_cluster=False) -> dict:
     """Steps 1 and 2; then steps 3 and 4 if the latest position is proven.
 
     ``confirm`` is shown the archive's identity, cut and creation time and must return True
@@ -346,6 +347,8 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
     if not confirm({"archive_id": v.archive_id, "cut": m["cut"], "cut_at": m["cut_at"],
                     "created_at": m["created_at"]}):
         return {"state": "not_confirmed"}
+    if gap_end is None and not scratch:
+        gap_end = _now()
     places = Places(data_dir, cfg.key_store if cfg else None)
     _fresh(admin_conninfo, places, empty_cluster=empty_cluster)
     # The proof is classified before anything is written, so a damaged log changes nothing.
@@ -366,25 +369,34 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
     hook("restore.after_load")
     return stage_loaded(core_conninfo, places, restore_id, m["cut_at"], proof, basis,
                         fault_class=fault_class, gap_end=gap_end, credentials=credentials,
+                        replica_log_socket=replica_log_socket,
                         hook=hook, trace=trace, stage_only=stage_only)
 
 
+
+def _canonical_gap(cut_time, end):
+    # A restoring host may report an earlier time than the cut's source host.
+    return Range(cut_time, end if end > cut_time else None, "[)")
+
+
 def stage_loaded(core_conninfo, places, restore_id, cut_at, proof, basis, *, fault_class,
-                 gap_end=None, credentials=None, hook=lambda _: None, trace=None, stage_only=False):
+                 gap_end=None, credentials=None, replica_log_socket=None, hook=lambda _: None, trace=None,
+                 stage_only=False):
     """Publish the authenticated log and leave a resumable serve gate after the load."""
     local = rl.FileLogCopy.open_local(places.log)
     local.replace_from(1, proof.frames)
     now = _now()
     cut_time = _dt.datetime.fromisoformat(cut_at)
     interval = None if proof.proven else Range(cut_time, max(now, cut_time + _dt.timedelta(microseconds=1)), "[)")
-    gap = Range(cut_time, gap_end, "[)") if gap_end is not None and gap_end > cut_time else None
+    gap = _canonical_gap(cut_time, gap_end) if gap_end is not None else None
     with psycopg.connect(core_conninfo, autocommit=True) as c:
         c.execute("UPDATE upms_meta.restore_state SET state = %s, proof = %s, unproven_interval = %s,"
                   " log_head = %s, log_source = %s, fault_class = %s, gap_interval = %s,"
-                  " continuity_candidate = %s WHERE restore_id = %s",
+                  " continuity_candidate = %s, replica_log_socket = coalesce(%s, replica_log_socket)"
+                  " WHERE restore_id = %s",
                   ("replaying" if proof.proven else "closed_unproven",
                    "proven" if proof.proven else "unproven", interval, len(proof.frames), proof.source,
-                   fault_class, gap, Jsonb(basis) if basis else None, restore_id))
+                   fault_class, gap, Jsonb(basis) if basis else None, replica_log_socket, restore_id))
     # The load has completed: the pending credentials replace the provisioned ones, owner
     # first, before any prompt of step 2 (§14.7). A stop in between is completed by start-up.
     if credentials is not None and not stage_only:
@@ -409,16 +421,19 @@ def acknowledge_unproven(restore_id: str, *, core_conninfo: str, data_dir: str,
     §14.6). Nothing changes unless the credential is the owner's and the warning is confirmed."""
     places = Places(data_dir, cfg.key_store if cfg else None)
     with psycopg.connect(core_conninfo, autocommit=True) as c:
-        row = c.execute("SELECT state, cut_at, tenant_id, archive_id FROM upms_meta.restore_state WHERE restore_id = %s",
+        row = c.execute("SELECT state, cut_at, tenant_id, archive_id, proof FROM upms_meta.restore_state WHERE restore_id = %s",
                         (restore_id,)).fetchone()
-        if row is None or row[0] != "closed_unproven" or row[3] is None:
+        if row is None or row[0] not in ("closed_unproven", "replaying") or row[3] is None:
             raise UpmsError("plan_invalid", reason="no_unproven_restore")
         owner_entry(auth, owner_credential, conninfo=core_conninfo,
                     kms=crypto.LocalKeyStore(places.keys, create=False), tenant_id=row[2])
         if not confirm_warning(WARNING.format(archive_time=utc(row[1]))):
             return {"state": "restore_unproven", "restore_id": restore_id}
-        if c.execute("UPDATE upms_meta.restore_state SET state = 'replaying', acknowledged_at = clock_timestamp()"
-                     " WHERE restore_id = %s AND state = 'closed_unproven'", (restore_id,)).rowcount != 1:
+        if row[4] != "unproven":
+            raise UpmsError("plan_invalid", reason="no_unproven_restore")
+        if row[0] == "closed_unproven" and c.execute(
+                "UPDATE upms_meta.restore_state SET state = 'replaying', acknowledged_at = clock_timestamp()"
+                " WHERE restore_id = %s AND state = 'closed_unproven'", (restore_id,)).rowcount != 1:
             raise UpmsError("plan_invalid", reason="no_unproven_restore")
     return _complete(core_conninfo=core_conninfo, places=places, restore_id=restore_id, hook=hook)
 
@@ -431,10 +446,14 @@ def attest_continuity(restore_id, *, cfg, core_conninfo, auth, owner_credential,
     owner = owner_entry(auth, owner_credential, conninfo=core_conninfo,
                         kms=crypto.LocalKeyStore(places.keys, create=False), tenant_id=cfg.tenant)
     with psycopg.connect(core_conninfo, autocommit=True) as conn:
-        row = conn.execute("SELECT continuity_candidate FROM upms_meta.restore_state WHERE tenant_id = %s"
-                           " AND restore_id = %s AND state = 'closed_unproven'",
-                           (cfg.tenant, restore_id)).fetchone()
+        row = conn.execute("SELECT continuity_candidate, state, log_head, proof FROM upms_meta.restore_state"
+                           " WHERE tenant_id = %s AND restore_id = %s", (cfg.tenant, restore_id)).fetchone()
         if row is None or row[0] is None or continuity_digest(row[0]) != candidate_digest:
+            raise UpmsError("revision_conflict", reason="continuity_candidate")
+        if row[1] == "replaying" and row[3] == "proven" and answer == "yes":
+            return _complete(core_conninfo=core_conninfo, places=places, restore_id=restore_id, hook=hook,
+                             remote=remote)
+        if row[1] != "closed_unproven":
             raise UpmsError("revision_conflict", reason="continuity_candidate")
         fresh = refresh_continuity(cfg, conn, row[0])
         if continuity_digest(fresh) != candidate_digest:
@@ -442,10 +461,15 @@ def attest_continuity(restore_id, *, cfg, core_conninfo, auth, owner_credential,
                          " AND tenant_id = %s AND state = 'closed_unproven'", (Jsonb(fresh), restore_id, cfg.tenant))
             raise UpmsError("revision_conflict", reason="continuity_candidate")
         basis = {**row[0], "attestation": answer}
-    if answer == "yes" and basis["eligible"] and remote is None:
+    if remote is None:
         remote = restore_remote(core_conninfo, cfg.tenant, restore_id)
-    c, _, _, ops = instance(core_conninfo, cfg.data_dir, cfg.tenant, restoring=True, cfg=cfg, remote=remote)
+    c, _, log, ops = instance(core_conninfo, cfg.data_dir, cfg.tenant, restoring=True, cfg=cfg)
     try:
+        # Before replay, the selected prefix can require an extra copy. Only replay
+        # can discharge a requirement that the cut already records.
+        enabled = (_replica_mode(c._connection(), cfg.tenant)
+                   or _replica_mode(c._connection(), cfg.tenant, log.entries()[:row[2]]))
+        _bind_restore_copy(log, remote, enabled)
         # The attestation authorizes replay. Its own commit must not run startup resolution
         # on the source prefix before restore has classified the historical outcomes.
         decisions = ops.log.resolved()
@@ -480,6 +504,35 @@ def restore_remote(conninfo, tenant, restore_id):
         row = conn.execute("SELECT replica_log_socket FROM upms_meta.restore_state WHERE restore_id = %s"
                            " AND tenant_id = %s", (restore_id, tenant)).fetchone()
     return LogClient(row[0]) if row and row[0] else None
+
+
+def _replica_mode(conn, tenant, entries=()):
+    cfg = backup.current_config(conn, tenant)
+    revision, enabled = (cfg["revision_no"], cfg["replica_enabled"]) if cfg else (0, False)
+    committed = {e.body["decides"] for e in entries if e.body["kind"] == "commit"}
+    for entry in entries:
+        if entry.body["kind"] == "backup_config" and entry.position in committed:
+            state = entry.body["replayable_state"]
+            if state["revision_no"] > revision:
+                revision, enabled = state["revision_no"], state["replica_enabled"]
+    return enabled
+
+
+def _bind_restore_copy(log, remote, enabled):
+    if not enabled:
+        log.configure_offsite(None)
+        return
+    if remote is None:
+        raise UpmsError("recovery_log_unavailable", pending=True, copy="offsite", reason="not_configured")
+    if log.offsite is not remote:
+        try:
+            remote.sync()
+            frames = remote.frames()
+        except rl.CopyUnavailable:
+            raise UpmsError("recovery_log_unavailable", pending=True, copy="offsite", reason="unreachable") from None
+        if frames != log.local.frames()[:len(frames)]:
+            raise rl.PositionConflict(len(frames))
+        log.configure_offsite(remote, verified_head=len(frames))
 
 
 def utc(at):
@@ -578,13 +631,20 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
     if remote is None and not scratch:
         remote = restore_remote(core_conninfo, tenant, restore_id)
     committer, _kms, log, ops = instance(core_conninfo, places.data_dir, tenant, restoring=True,
-                                        places=places, remote=remote, hook=hook)
+                                        places=places, hook=hook)
     try:
         conn = committer._connection()
-        report = replay(ops, restore_id, head)
+
+        def bind_copy():
+            if not scratch:
+                _bind_restore_copy(log, remote, _replica_mode(conn, tenant))
+
+        report = replay(ops, restore_id, head, before_decision=bind_copy)
         hook("restore.after_replay")
         if scratch:
             return {**report, "purged_payloads": _purge_tombstoned(committer, places)}
+        if gap is None and archive_id is not None:
+            gap = _canonical_gap(cut_at, started)
         owner = backup._owner(conn, tenant)
         found = conn.execute("SELECT basis FROM canonical.restore_continuity WHERE restore_id = %s AND tenant_id = %s"
                              " ORDER BY commit_position DESC LIMIT 1",
@@ -596,18 +656,20 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
                 "acknowledged_at": None if acknowledged_at is None else utc(acknowledged_at),
                 "unresolved_entries": report["unresolved_entries"],
                 "missing_references": report["missing_references"],
-                "credentials_replaced": replaced, "fault_class": fault, "gap_interval": interval_json(interval or gap),
+                "credentials_replaced": replaced, "fault_class": fault, "gap_interval": interval_json(gap),
                 "custody_at": utc(started), "continuity": found[0] if found else None}
         # A crash after the operation append (or its canonical commit) retries the same binding.
         for entry in log.entries()[head:]:
             if entry.body["kind"] == "restore" and entry.body["replayable_state"]["restore_id"] == restore_id:
                 args = entry.body["replayable_state"]
                 break
+        bind_copy()
         r = ops.run(principal=owner, request_id="restore:" + restore_id, operation="restore", args=args)
         if r.outcome != "committed":
             raise UpmsError("plan_invalid", reason="restore_record_refused", detail=r.result.get("error"))
         hook("restore.after_record")
         purged = _purge_tombstoned(committer, places)
+        hook("restore.after_purge")
         with psycopg.connect(core_conninfo, autocommit=True) as c:
             c.execute("UPDATE upms_meta.restore_state SET state = 'open' WHERE restore_id = %s", (restore_id,))
         return {"state": "open", "restore_id": restore_id, "proof": args["proof"],
@@ -676,7 +738,7 @@ def outcome_conflicts(row, decision):
     return row[0] != outcome or row[1] != expected
 
 
-def replay(ops: LoggedOperations, restore_id: str, head: int) -> dict:
+def replay(ops: LoggedOperations, restore_id: str, head: int, *, before_decision=lambda: None) -> dict:
     """Step 3 over the log's first ``head`` entries, in position order (§14.4 step 3)."""
     committer, log = ops.committer, ops.log
     entries = log.entries()[:head]
@@ -700,6 +762,8 @@ def replay(ops: LoggedOperations, restore_id: str, head: int) -> dict:
             # A prior interrupted attempt may have recovered this entry's decision outside the source prefix.
             recovered = log.resolved().get(b["position"])
             if recovered is not None:
+                before_decision()
+                log.flush_pending(through=recovered.position)
                 d = recovered.body
         row = _row_for(committer._connection(), committer.tenant_id, b["request_binding"])
         if d is not None and row is not None and outcome_conflicts(row, d):
@@ -725,6 +789,7 @@ def replay(ops: LoggedOperations, restore_id: str, head: int) -> dict:
                     row[0] == "dispositioned" and not isinstance(stored.get("dispositioned_by"), int):
                 leave(b)                        # a row that cannot be read contains the scope
                 continue
+            before_decision()
             ops._decide(b, CommitResult(row[2], row[0], stored, True, row[1]), None)
             decided += 1
             if row[0] == "committed":
@@ -816,11 +881,12 @@ def owner_entry(auth: creds.Authenticator, credential: bytes, *, conninfo: str, 
 
 
 def _interval(v):
-    return None if v is None else Range(_dt.datetime.fromisoformat(v[0]), _dt.datetime.fromisoformat(v[1]), "[)")
+    return None if v is None else Range(_dt.datetime.fromisoformat(v[0]),
+                                        _dt.datetime.fromisoformat(v[1]) if v[1] is not None else None, "[)")
 
 
 def interval_json(value):
-    return None if not value else [utc(value.lower), utc(value.upper)]
+    return None if not value else [utc(value.lower), utc(value.upper) if value.upper is not None else None]
 
 
 def _credentials_value(v) -> bool:
@@ -1267,6 +1333,11 @@ def status(conn, tenant_id: str, ops: LoggedOperations | None = None) -> dict:
             out["continuity_candidate"] = {**st[3], "candidate_digest": continuity_digest(st[3])}
     elif st is not None and st[1] != "open":
         out["restore_incomplete"] = {"restore_id": st[0], "state": st[1]}
+        if st[1] == "replaying":
+            if st[3] is not None:
+                out["continuity_candidate"] = {**st[3], "candidate_digest": continuity_digest(st[3])}
+            if st[5] is not None and st[2] is not None:
+                out["acknowledgment_warning"] = WARNING.format(archive_time=utc(st[4]))
     lines = []
     for rid, lower, replaced in conn.execute(
             "SELECT restore_id, lower(unproven_interval), credentials_replaced FROM canonical.restore_record"

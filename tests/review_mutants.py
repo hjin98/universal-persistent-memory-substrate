@@ -2823,8 +2823,8 @@ MUTANTS += [
      ["test_X18_second_file_has_complete_state_after_primary_key_store_loss",
       "test_T13c_X18_promoted_standby_has_canonical_result_and_rotated_key"]),
     ("c15a_core_claims_full_replica", "BK-6: configured and core-synchronized do not prove the mirror", "upms/daemon.py",
-     [('        return backup.protection(conn, self.cfg.tenant, replica_core=core)',
-       '        return backup.protection(conn, self.cfg.tenant, replica_core=core,\n                                 replica_synchronized=core == "core_synchronized")')],
+     [('                                   replica_synchronized=synchronized)',
+       '                                   replica_synchronized=core == "core_synchronized")')],
      ["test_BK6_restart_resynchronizes_but_core_is_not_full_protection"]),
     ("c15a_r1_markers_are_foreign", "BK-6 F-1: own marker names pass archive preflight", "upms/backup.py",
      [('if not (own.fullmatch(n) or disable_marker.name_matches(n, self.instance))]',
@@ -3034,10 +3034,10 @@ MUTANTS += [
      ["test_BK5_pre_enable_deletion_keeps_recorded_state_and_exits_only_standby"]),
     ("c15b_r3_later_result_retirement_keeps_hold", "BK-5: verified resynchronization ends the old result key hold",
      "upms/keys.py", [
-         ('SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind,"',
-          'SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind, unused_position,"'),
-         ("created, current_ref, history, state, destroyed, subject, key_kind, created_at = row",
-          "created, current_ref, history, state, destroyed, subject, key_kind, unused, created_at = row"),
+         ('SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind"',
+          'SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind, unused_position"'),
+         ("created, current_ref, history, state, destroyed, subject, key_kind = row",
+          "created, current_ref, history, state, destroyed, subject, key_kind, unused = row"),
          ("_disabled_standby_hold(window, created, destroyed, copies):\n        out.append",
           "_disabled_standby_hold(window, created, unused, destroyed, copies):\n        out.append"),
          ("def _disabled_standby_hold(window, created, destroyed, copies):",
@@ -3120,7 +3120,7 @@ MUTANTS += [
        'credentials.CredentialPlaces(stage.owner_dir, stage.service_dir),')],
      ["test_BK11g_test_restore_loads_keys_replays_and_preserves_live_secrets"]),
     ("c16a_test_stops_before_replay", "BK-11(g): exercise recovery replay in scratch", "upms/restore.py",
-     [('        report = replay(ops, restore_id, head)', '        report = {"applied": 0} if scratch else replay(ops, restore_id, head)')],
+     [('        report = replay(ops, restore_id, head, before_decision=bind_copy)', '        report = {"applied": 0} if scratch else replay(ops, restore_id, head, before_decision=bind_copy)')],
      ["test_BK11g_test_restore_loads_keys_replays_and_preserves_live_secrets"]),
     ("c16a_gap_omitted", "D-123: name the restore gap in inspection coverage", "upms/restore_coverage.py",
      [('    return lines\n', '    return []\n')],
@@ -3134,7 +3134,7 @@ MUTANTS += [
      [('        purged = _purge_tombstoned(committer, places)', '        purged = 0')],
      ["test_T13f_cut_between_replica_append_and_commit_replays_acknowledged_deletion"]),
     ("c16a_replay_uses_canonical_cut_as_log_position", "T13(f): keep independent position spaces", "upms/restore.py",
-     [('        report = replay(ops, restore_id, head)', '        report = replay(ops, restore_id, head if cut < head else 0)')],
+     [('        report = replay(ops, restore_id, head, before_decision=bind_copy)', '        report = replay(ops, restore_id, head if cut < head else 0, before_decision=bind_copy)')],
      ["test_T13f_cut_between_replica_append_and_commit_replays_acknowledged_deletion"]),
     ("c16a_missing_row_runs_like_startup", "T13(g)/RL-1(n): no outcome inferred from restored preconditions", "upms/restore.py",
      [('                leave(b)                        # its outcome cannot be established (SC-D442-01)',
@@ -3154,10 +3154,10 @@ MUTANTS += [
        '"restore_id": rid, "fault_class": "node_loss",')],
      ["test_X18_site_loss_promotes_survivor_and_replays_before_open"]),
     ("c16a_retained_copy_holds_new_unit", "I-154: restore deletion holds apply only to pre-restore units", "upms/deletion.py",
-     [('created_at=oldest if count == len(refs) else None', 'created_at=None')],
+     [('created_position=oldest if count == len(refs) else None', 'created_position=None')],
      ["test_BK5_I154_only_pre_restore_units_and_keys_have_restore_holds"]),
     ("c16a_retained_copy_holds_new_key", "I-154: key inventory uses the same restore boundary", "upms/keys.py",
-     [('provider_entries(conn, tenant_id, created_at=created_at)', 'provider_entries(conn, tenant_id)')],
+     [('provider_entries(conn, tenant_id, created_position=created)', 'provider_entries(conn, tenant_id)')],
      ["test_BK5_I154_only_pre_restore_units_and_keys_have_restore_holds"]),
     ("c16a_return_list_is_proof", "I-155: a matching name never verifies a returning archive", "upms/backup.py",
      [('verified = archive.verify_signed_copy(path, archive.signing_public_hex(signing))',
@@ -3192,6 +3192,65 @@ MUTANTS += [
     ("c16a_missing_replacement_unlabelled", "T13(e): distinguish a missing correction replacement", "upms/history.py",
      [('row["replacement"] = label or PRIVATE', 'row["replacement"] = PRIVATE')],
      ["test_T13f_cut_between_replica_append_and_commit_replays_acknowledged_deletion"]),
+]
+
+
+
+MUTANTS += [
+    ("c16a_r1_archive_drops_offsite_endpoint", "BK-3(iii): restore-owned entries use both enabled copies",
+     "upms/restore_command.py", [
+         ("replica_log_socket=args.replica_log, scratch=args.test", "replica_log_socket=None, scratch=args.test"),
+     ], ["test_BK3_iii_owner_attestation_is_durable_before_serve_and_replays",
+         "test_BK3_iii_offsite_lost_acknowledgments_leave_restore_closed_and_retryable"]),
+    ("c16a_r1_affirmation_erases_canonical_gap", "BK-3(iii)/D-123: a proven log leaves the canonical gap",
+     "upms/restore.py", [
+         (" unproven_interval = NULL, log_source = 'replica' WHERE restore_id = %s",
+          " gap_interval = NULL, unproven_interval = NULL, log_source = 'replica' WHERE restore_id = %s"),
+     ], ["test_BK3_iii_owner_attestation_is_durable_before_serve_and_replays"]),
+    ("c16a_r1_deadline_drops_restore_coverage", "D-123: carry the restore gap through overview deadline fallback",
+     "upms/overview.py", [
+         ("opaque, release_id, bound, delivery.sizer, restore_lines=restore_lines)",
+          "opaque, release_id, bound, delivery.sizer)"),
+     ], ["test_D123_deadline_after_reading_restore_gap_keeps_coverage"]),
+    ("c16a_r1_empty_locator_drops_restore_coverage", "D-123: mandatory restore gap fits even with zero locators",
+     "upms/overview.py", [
+         ('"enumerated": len(lines), "restore_lines": restore_lines}', '"enumerated": len(lines)}'),
+     ], ["test_D123_empty_locator_fallback_charges_mandatory_restore_coverage"]),
+    ("c16a_r1_stopped_archive_skips_guard", "BK-1/BK-11(e): stopped instances require a verified guard",
+     "upms/restore_command.py", [
+         ("            if replacing and guard is None:\n", "            if False and replacing and guard is None:\n"),
+     ], ["test_BK1_BK11e_stopped_instance_requires_live_owner_and_verified_archive"]),
+    ("c16a_r1_physical_deletes_unarchived_cluster", "T13(d): physical exchange retains the unarchived original",
+     "upms/physical_restore.py", [
+         ("command._publish(stage, cfg, replacing, identity)",
+          "command._publish(stage, cfg, replacing, identity, archived=True)"),
+     ], ["test_T13d_g_X18_earlier_physical_cut_uses_keys_and_contains_missing_outcome"]),
+    ("c16a_r1_startup_leaves_staging", "BK-5: a new daemon sweeps cutover staging",
+     "upms/daemon.py", [
+         ("                sweep_staging(cfg)\n", ""),
+     ], ["test_BK5_BK1_crashed_staging_is_custody_until_startup_sweeps_it"]),
+    ("c16a_r1_restore_start_leaves_staging", "BK-5: a new restore sweeps cutover staging",
+     "upms/restore_command.py", [
+         ('    with runtime_lock(cfg, suffix=".cutover"):\n        sweep_staging(cfg)',
+          '    with runtime_lock(cfg, suffix=".cutover"):'),
+     ], ["test_BK5_restore_start_sweeps_staging_and_keeps_retired_custody"]),
+    ("c16a_r1_staging_is_not_custody", "BK-5: unexplained cutover staging holds deletion status",
+     "upms/deletion.py", [
+         ("    if restore_staging:\n        surfaces.extend", "    if False and restore_staging:\n        surfaces.extend"),
+     ], ["test_BK5_BK1_crashed_staging_is_custody_until_startup_sweeps_it"]),
+    ("c16a_r1_redaction_replay_skips_deletion", "BK-1/X12: replay reinstates the deletion barrier before opening",
+     "upms/lifecycle.py", [
+         ("    def _restore_deletion(self, txn, entry):\n", "    def _restore_deletion(self, txn, entry):\n        return\n"),
+     ], ["test_BK1_X12_proven_pre_redaction_cut_purges_original_and_labels_missing_replacement"]),
+    ("c16a_r1_continuity_uses_stale_offer", "BK-3(ii): recheck markers before logging the owner's attestation",
+     "upms/restore.py", [
+         ("        fresh = refresh_continuity(cfg, conn, row[0])", "        fresh = row[0]"),
+     ], ["test_BK3_ii_new_marker_invalidates_the_offered_candidate_before_commit"]),
+    ("c16a_r1_restore_reader_never_sweeps", "BK-11(g): restore config snapshots are swept under their lock",
+     "upms/backup_worker.py", [
+         ("        backup._sweep_snapshots(args.config, namespace)",
+          "        if not args.restore_reader:\n            backup._sweep_snapshots(args.config, namespace)"),
+     ], ["test_BK5_BK1_verified_remote_return_and_remote_scratch_read"]),
 ]
 
 

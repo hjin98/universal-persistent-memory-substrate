@@ -63,7 +63,9 @@ _RESTORE_CHECKS = {
                        "pg_verify_manifest"}) | _PG_RECOVERY_REASONS,
     "replay": frozenset({"source_discovery", "stage_log", "backup_inventory", "logged_replay"}),
     "cutover": frozenset({"new_credentials", "replacement_exchange", "replacement_marker",
-                          "live_confirmation_required", "live_database_running",
+                          "live_confirmation_required", "live_database_running", "live_instance_unreadable",
+                          "retained_replacement", "restore_staging_unsafe", "restore_staging_cleanup",
+                          "restore_staging_running",
                           "outstanding_send", "archive_target_inside_replacement",
                           "active_requests", "replacing_instance"}),
 }

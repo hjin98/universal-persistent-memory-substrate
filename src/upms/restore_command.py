@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -306,10 +307,19 @@ def _transfer(cfg, work, needed):
         yield None
         return
     location = os.path.join(cfg.owner_dir, "backup", "rclone.conf")
-    # Backup's process owns provider credentials and the transport, as on the serving path.
-    with open(os.path.join(work, "transfer.lock"), "a+b") as lock:
-        with backup_worker.start(location, cfg.tenant, lock.fileno(), restore_reader=True) as session:
+    # All readers of this provider configuration share the snapshot namespace.
+    # A dead parent leaves the lock with the worker until the transfer has stopped.
+    private = Path(location).parent
+    lock_path = Path(work) / "transfer.lock"
+    if not private.is_symlink() and private.is_dir():
+        lock_path = private / (".restore-reader-" + cfg.tenant)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with backup_worker.start(location, cfg.tenant, fd, restore_reader=True) as session:
             yield session
+    finally:
+        os.close(fd)
 
 
 def _archive_source(cfg, name, kit, work):
@@ -400,7 +410,8 @@ def _stage_archive(cfg, stage, validated, work, args, hook, *, in_place, gap_end
                     credentials=credentials.CredentialPlaces(stage.owner_dir, stage.service_dir),
                     surviving_log=local, surviving_log_in_place=in_place, replica_log=replica,
                     targets=marker_targets, fault_class="corruption" if in_place else (args.fault_class or "machine_loss"),
-                    gap_end=gap_end, hook=hook, stage_only=True, empty_cluster=True)
+                    gap_end=gap_end, replica_log_socket=args.replica_log, scratch=args.test,
+                    hook=hook, stage_only=True, empty_cluster=True)
             if args.test:
                 with checked("load", "archive_validation"):
                     report = archive.check_test_restore(validated, admin)
@@ -452,28 +463,97 @@ def _sync_directory(path):
     credentials._fsync_dir(os.fspath(path))
 
 
-def cleanup_retired(cfg):
-    """After exchange, the replacement owns the only marker authorizing this cleanup."""
-    marker = Path(cfg.data_dir) / ".restore-retired"
-    if not marker.is_file():
-        return
-    identity = marker.read_text().strip()
-    if not is_id(identity):
+def _retired(data):
+    marker = data / ".restore-retired"
+    try:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError
+            kind, sep, identity = os.read(fd, 64).decode("ascii").strip().partition(":")
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise UpmsError("restore_incomplete", reason="replacement_marker") from None
+    # Pre-repair markers did not attest that the old directory was archived.
+    if not sep:
+        kind, identity = "retain", kind
+    if kind not in ("archived", "retain") or not is_id(identity):
         raise UpmsError("restore_incomplete", reason="replacement_marker")
-    old = _published_name(cfg, identity)
-    if old.is_symlink():
-        raise UpmsError("restore_incomplete", reason="replacement_marker")
-    if old.is_dir():
+    return data.with_name(f".{data.name}.restore-{identity}"), kind
+
+
+def _staging_dirs(data):
+    if not data.parent.exists():
+        return []
+    prefix = f".{data.name}.restore-"
+    return sorted(path for path in data.parent.iterdir()
+                  if path.name.startswith(prefix) and path.name != prefix + "tests"
+                  and (path.is_symlink() or path.is_dir()))
+
+
+def restore_custody(data_dir):
+    """Staging and retained clusters are unknown custody until removed."""
+    data = Path(data_dir)
+    try:
+        paths = _staging_dirs(data)
+        retired = _retired(data) if paths else None
+    except (OSError, UpmsError):
+        return [{"kind": "restore_staging", "state": "unknown_custody"}]
+    return [{"kind": "retained_instance" if retired and path == retired[0] else "restore_staging",
+             "state": "unknown_custody"} for path in paths]
+
+
+def _remove_stage(cfg, old):
+    from .daemon import pg_running, pg_stop
+
+    if old.is_symlink() or (old / "pg").is_symlink():
+        raise UpmsError("restore_incomplete", reason="restore_staging_unsafe")
+    staging = replace(cfg, data_dir=str(old))
+    with checked("cutover", "restore_staging_cleanup"):
+        if (old / "pg").exists() and pg_running(staging, timeout=5):
+            pg_stop(staging)
+            if pg_running(staging, timeout=5):
+                raise UpmsError("restore_incomplete", reason="restore_staging_running")
         shutil.rmtree(old)
         _sync_directory(old.parent)
-    marker.unlink()
-    _sync_directory(marker.parent)
 
 
-def _publish(stage, cfg, replacing, identity):
+def cleanup_retired(cfg):
+    """Only an archive-first exchange authorizes removing the replaced cluster."""
+    data = Path(cfg.data_dir)
+    retired = _retired(data)
+    if retired is None:
+        return
+    old, kind = retired
+    if old.is_symlink() or old.exists() and not old.is_dir():
+        raise UpmsError("restore_incomplete", reason="replacement_marker")
+    if old.is_dir():
+        if kind == "retain":
+            return
+        _remove_stage(cfg, old)
+    (data / ".restore-retired").unlink()
+    _sync_directory(data)
+
+
+def sweep_staging(cfg):
+    data = Path(cfg.data_dir)
+    retired = _retired(data)
+    for path in _staging_dirs(data):
+        if retired is None or path != retired[0]:
+            _remove_stage(cfg, path)
+    cleanup_retired(cfg)
+
+
+def _publish(stage, cfg, replacing, identity, *, archived=False):
     dest = Path(cfg.data_dir)
     if replacing:
-        archive._write_file(os.path.join(stage.data_dir, ".restore-retired"), identity.encode())
+        if dest.is_symlink() or _retired(dest) is not None:
+            raise UpmsError("restore_incomplete", reason="retained_replacement")
+        kind = "archived" if archived else "retain"
+        archive._write_file(os.path.join(stage.data_dir, ".restore-retired"), f"{kind}:{identity}".encode())
         _sync_directory(stage.data_dir)
         # Atomic directory exchange on the bound Linux host; both clusters are stopped.
         libc = ctypes.CDLL(None, use_errno=True)
@@ -488,23 +568,74 @@ def _publish(stage, cfg, replacing, identity):
         cleanup_retired(cfg)
 
 
-def _stop_live(cfg, validated, args):
-    if not args.reason or not args.reason.strip():
+def _discard_stage(cfg, staging):
+    if staging.is_dir():
+        retired = _retired(Path(cfg.data_dir))
+        if retired is None or staging != retired[0]:
+            _remove_stage(cfg, staging)
+
+
+def _live_proof(args):
+    if not args.reason or not args.reason.strip() or len(args.reason) > 1024:
         raise UpmsError("plan_invalid", reason="reason_required")
-    places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
     try:
-        proof = getpass.getpass("Live owner credential: ").strip()
+        return getpass.getpass("Live owner credential: ").strip()
     except EOFError:
         raise UpmsError("forbidden", reason="reauthentication_required") from None
+
+
+def _stop_live(cfg, validated, args):
+    places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
+    proof = _live_proof(args)
     with Client.from_places(cfg.socket, places, "cli") as client:
         return client.call("restore_prepare_live", credential=proof, reason=args.reason, confirmed=True,
                            archive_id=validated.archive_id, cut=validated.manifest["cut"],
                            signing_public=validated.kit_signing_public_key)
 
 
+def _guard_stopped(cfg, source, args, hook):
+    from .daemon import Instance, pg_running, pg_start, pg_stop
+
+    proof = _live_proof(args)
+    started = False
+    instance = None
+    try:
+        with checked("cutover", "live_instance_unreadable"):
+            if not pg_running(cfg, timeout=5):
+                started = True
+                pg_start(cfg)
+            try:
+                instance = Instance(cfg)
+            except (crypto.KmsUnavailable, UpmsError):
+                raise UpmsError("restore_incomplete", reason="live_instance_unreadable") from None
+            instance.authenticator.start(instance.places)
+            try:
+                owner = restore.owner_entry(instance.authenticator, bytes.fromhex(proof),
+                                            conninfo=instance.core_conninfo, kms=instance.kms,
+                                            tenant_id=cfg.tenant)
+            except (ValueError, UpmsError):
+                raise UpmsError("forbidden", reason="reauthentication_required") from None
+            instance.start()
+            if (instance.archives is None or instance.logged is None
+                    or not instance.configuration_applied()):
+                raise UpmsError("restore_incomplete", reason="live_instance_unreadable")
+            result = guard_archive(instance, source.kit_signing_public_key, owner)
+            hook("restore.after_live_archive")
+            return result
+    finally:
+        try:
+            if instance is not None:
+                instance.close()
+                instance.store.close()
+        finally:
+            if started:
+                pg_stop(cfg)
+
+
 def _run_archive(cfg, args, work, hook):
     from .daemon import pg_running, pg_stop, runtime_lock
 
+    started_at = datetime.now(timezone.utc)
     with checked("load", "archive_validation"):
         kit = _read_kit(cfg, args)
         source = _archive_source(cfg, args.archive, kit, work)
@@ -517,43 +648,45 @@ def _run_archive(cfg, args, work, hook):
         print(json.dumps(offer, sort_keys=True), flush=True)
         if not _approved("Restore the displayed cut?"):
             return {"state": "not_confirmed"}
-    identity = new_id()
-    staging = Path(work) / "data" if args.test else _published_name(cfg, identity)
     with tempfile.TemporaryDirectory(prefix="ur-", dir=work if args.test else None) as socket:
-        stage = _scratch(str(staging), socket, cfg)
-        try:
-            if args.test:
-                return _stage_archive(cfg, stage, source, work, args, hook, in_place=False, gap_end=None)
-            with runtime_lock(cfg, suffix=".cutover"), contextlib.ExitStack() as stack:
-                try:
-                    stack.enter_context(runtime_lock(cfg))
-                    guard = None
-                except UpmsError as error:
-                    if error.fields.get("reason") != "instance_running":
-                        raise
-                    guard = _stop_live(cfg, source, args)
-                    stack.enter_context(runtime_lock(cfg, blocking=True))
-                replacing = Path(cfg.data_dir).exists()
-                if replacing and guard is None and (args.fault_class != "corruption" or pg_running(cfg)):
-                    raise UpmsError("restore_incomplete", reason="live_confirmation_required")
-                if replacing and pg_running(cfg):
-                    pg_stop(cfg)
-                    if pg_running(cfg):
-                        raise UpmsError("restore_incomplete", reason="live_database_running")
+        if args.test:
+            stage = _scratch(str(Path(work) / "data"), socket, cfg)
+            return _stage_archive(cfg, stage, source, work, args, hook, in_place=False, gap_end=None)
+        with contextlib.ExitStack() as stack:
+            if Path(cfg.data_dir).is_symlink() or _retired(Path(cfg.data_dir)) is not None:
+                raise UpmsError("restore_incomplete", reason="retained_replacement")
+            try:
+                stack.enter_context(runtime_lock(cfg))
+                guard = None
+            except UpmsError as error:
+                if error.fields.get("reason") != "instance_running":
+                    raise
+                guard = _stop_live(cfg, source, args)
+                stack.enter_context(runtime_lock(cfg, blocking=True))
+            replacing = Path(cfg.data_dir).exists()
+            if replacing and guard is None:
+                guard = _guard_stopped(cfg, source, args, hook)
+            if replacing and pg_running(cfg):
+                pg_stop(cfg)
+                if pg_running(cfg):
+                    raise UpmsError("restore_incomplete", reason="live_database_running")
+
+            identity = new_id()
+            staging = _published_name(cfg, identity)
+            stage = _scratch(str(staging), socket, cfg)
+            try:
                 result = _stage_archive(cfg, stage, source, work, args, hook, in_place=replacing,
-                                        gap_end=(datetime.fromisoformat(guard["cut_at"]) if guard
-                                                 else datetime.now(timezone.utc) if replacing else None))
+                                        gap_end=(datetime.fromisoformat(guard["cut_at"]) if guard else started_at))
+                hook("restore.before_exchange")
                 with checked("cutover", "new_credentials"):
                     _provision_pending(stage, cfg, result["restore_id"])
                 with checked("cutover", "replacement_exchange"):
-                    _publish(stage, cfg, replacing, identity)
+                    _publish(stage, cfg, replacing, identity, archived=guard is not None)
                 if guard is not None:
                     result["local_archive"] = guard
                 return result
-        finally:
-            marker = Path(cfg.data_dir) / ".restore-retired"
-            if staging.is_dir() and not (marker.is_file() and marker.read_text().strip() == identity):
-                shutil.rmtree(staging)
+            finally:
+                _discard_stage(cfg, staging)
 
 
 def add_arguments(parser):
@@ -599,6 +732,22 @@ def _test_work(cfg):
         os.close(fd)
 
 
+
+@contextlib.contextmanager
+def _restore_work(cfg, scratch):
+    from .daemon import runtime_lock
+
+    with runtime_lock(cfg, suffix=".cutover"):
+        sweep_staging(cfg)
+        if not scratch:
+            data = Path(cfg.data_dir)
+            with tempfile.TemporaryDirectory(prefix=f".{data.name}.restore-work-", dir=data.parent) as work:
+                yield work
+            return
+    with _test_work(cfg) as work:
+        yield work
+
+
 def main(cfg, argv):
     parser = argparse.ArgumentParser(prog="upms restore")
     add_arguments(parser)
@@ -609,7 +758,7 @@ def main(cfg, argv):
                                     log=lambda name: _log("failpoint", name=name)).hit
     try:
         with (checked("prepare", "working_directory"),
-              (_test_work(cfg) if args.test else tempfile.TemporaryDirectory(prefix="upms-restore-")) as work):
+              _restore_work(cfg, args.test) as work):
             if args.archive and args.kit and args.source is None and args.fault_class in (None, "machine_loss", "corruption"):
                 result = _run_archive(cfg, args, work, hook)
             elif args.fault_class in ("node_loss", "site_loss", "corruption") and not args.test:

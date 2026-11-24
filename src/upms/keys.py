@@ -246,12 +246,12 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
 
     def fn(txn: Txn) -> dict:
         conn = txn.conn
-        row = conn.execute("SELECT scope_id, state, commit_position, retired_position, committed_at"
+        row = conn.execute("SELECT scope_id, state, commit_position, retired_position"
                            " FROM canonical.scope_key_version WHERE scope_key_ref = %s AND tenant_id = %s"
                            " FOR UPDATE", (scope_key_ref, tenant)).fetchone()
         if row is None:
             raise UpmsError("not_found_or_unauthorized")
-        scope_id, state, created, retired, created_at = row
+        scope_id, state, created, retired = row
         out: dict = {"scope_key_ref": scope_key_ref, "scope_id": scope_id}
         if state in ("destroyed", "abandoned"):
             return {**out, "state": state, "already": True}
@@ -276,7 +276,7 @@ def destroy_scope_key(committer: Committer, scope_key_ref: str) -> dict:
         staged = _staging_holding(conn, tenant, created, retired)
         if staged:
             reasons.append("archive_staging")
-        if reconcile.holds_keys(conn, tenant, created_at):
+        if reconcile.holds_keys(conn, tenant, created):
             reasons.append("unresolved_archive_copies")
         held = _archive_copies_holding(conn, tenant, created, retired)
         if held:
@@ -301,12 +301,12 @@ def reclaim_scope_wrappers(committer: Committer) -> None:
         if archive.pinned(conn, tenant):
             return
         ready = []
-        for ref, created, retired, created_at in conn.execute(
-                "SELECT scope_key_ref, commit_position, retired_position, committed_at FROM canonical.scope_key_version"
+        for ref, created, retired in conn.execute(
+                "SELECT scope_key_ref, commit_position, retired_position FROM canonical.scope_key_version"
                 " WHERE tenant_id = %s AND state = 'retired' ORDER BY version", (tenant,)):
             if not (_archive_copies_holding(conn, tenant, created, retired)
                     or _staging_holding(conn, tenant, created, retired)
-                    or reconcile.holds_keys(conn, tenant, created_at)):
+                    or reconcile.holds_keys(conn, tenant, created)):
                 ready.append(ref)
     for ref in ready:
         destroy_scope_key(committer, ref)
@@ -396,14 +396,13 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     - ``backup``: physical bases, archived WAL and matching key snapshots whose
       coverage may retain the version.
     """
-    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind,"
-                       " committed_at"
+    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind"
                        " FROM canonical.key_inventory"
                        " WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
                        (tenant_id, key_id, key_version)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
-    created, current_ref, history, state, destroyed, subject, key_kind, created_at = row
+    created, current_ref, history, state, destroyed, subject, key_kind = row
     vs = {r[0]: r[1:] for r in conn.execute(
         "SELECT scope_key_ref, scope_id, state, commit_position, destroyed_position"
         " FROM canonical.scope_key_version WHERE tenant_id = %s", (tenant_id,)).fetchall()}
@@ -470,7 +469,7 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
         out.append(copy)
     out.extend(item for item in reconcile.source_copies(conn, tenant_id, created, destroyed)
                if item["may_exist"])
-    for record in reconcile.provider_entries(conn, tenant_id, created_at=created_at):
+    for record in reconcile.provider_entries(conn, tenant_id, created_position=created):
         if record["state"] == "open":
             out.append({"kind": "unresolved_copy", "restore_id": record["restore_id"], "state": "open"})
         for copy in record["residual_entries"]:
@@ -531,12 +530,12 @@ def destroy_retired(txn):
         return
     candidates = conn.execute(
         "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position,"
-        " scope_key_ref, destroyed_position, committed_at"
+        " scope_key_ref, destroyed_position"
         " FROM canonical.key_inventory WHERE tenant_id = %s AND state IN ('retired','destroy_pending')"
         " ORDER BY key_id, key_version", (tenant,)).fetchall()
     window = custody_window(conn, tenant) if candidates else None
-    for key, version, kind, subject, created, unused, wrapper, destroyed, created_at in candidates:
-        if reconcile.holds_keys(conn, tenant, created_at):
+    for key, version, kind, subject, created, unused, wrapper, destroyed in candidates:
+        if reconcile.holds_keys(conn, tenant, created):
             continue
         if kind == "unit_data":
             if unused is None:

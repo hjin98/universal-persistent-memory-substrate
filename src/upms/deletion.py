@@ -748,10 +748,10 @@ def _copies(conn, tenant, row):
             item["exit_notice"] = reconcile.POLICY_NOTICE
         backups.append(item)
     refs = [unit["ref"] for unit in row["units"]]
-    count, oldest = conn.execute("SELECT count(*), min(committed_at) FROM canonical.record"
+    count, oldest = conn.execute("SELECT count(*), min(commit_position) FROM canonical.record"
                                  " WHERE tenant_id = %s AND revision_id = ANY(%s)", (tenant, refs)).fetchone()
     # A replayed deletion can name a missing revision. Its absent row cannot prove a new unit.
-    restore_holds = reconcile.provider_entries(conn, tenant, created_at=oldest if count == len(refs) else None)
+    restore_holds = reconcile.provider_entries(conn, tenant, created_position=oldest if count == len(refs) else None)
     for entry in restore_holds:
         for item in entry["residual_entries"]:
             copy = {**item, "kind": "archive_residual", "restore_id": entry["restore_id"]}
@@ -783,11 +783,11 @@ def _archives_written(conn, tenant, row, backups):
         " AND backup_position >= %s LIMIT 1", (tenant, created)).fetchone() is not None
 
 
-def copy_state(conn, tenant, row):
+def copy_state(conn, tenant, row, *, restore_staging=False):
     if row["state"] == "complete":
         return "complete"
     backups, unresolved, staging = _copies(conn, tenant, row)
-    if unresolved or staging or any(item["may_exist"] for item in backups):
+    if unresolved or staging or restore_staging or any(item["may_exist"] for item in backups):
         return row["state"]
     if row["state"] == "purged_live":
         return "managed_complete"
@@ -797,7 +797,7 @@ def copy_state(conn, tenant, row):
     return "managed_complete"
 
 
-def _status(conn, tenant, caller, row):
+def _status(conn, tenant, caller, row, *, restore_staging=()):
     backups, unresolved, staging = _copies(conn, tenant, row)
     refs = [u["ref"] for u in row["units"]]
     receipts = [{"release_id": ref, "session_id": session, "state": state, "released_at": _utc(at)}
@@ -833,9 +833,11 @@ def _status(conn, tenant, caller, row):
     if not any(item["surface"] == "logs" for item in surfaces):
         surfaces.append({"surface": "logs", "state": "content_free"})
     surfaces.append({"surface": "A", "state": "not_enabled"})
-    outside = _archives_written(conn, tenant, row, backups) or unresolved or staging
+    if restore_staging:
+        surfaces.extend({"surface": entry["kind"], "state": entry["state"]} for entry in restore_staging)
+    outside = _archives_written(conn, tenant, row, backups) or unresolved or staging or restore_staging
     recorded_state = state = row["state"]
-    copies_may_exist = bool(unresolved or staging or any(copy["may_exist"] for copy in backups))
+    copies_may_exist = bool(unresolved or staging or restore_staging or any(copy["may_exist"] for copy in backups))
     if state in ("managed_complete", "complete") and copies_may_exist:
         state = "purged_live"
     return {"deletion_id": row["deletion_id"], "state": state, "execute_at": _utc(row["execute_at"]),
@@ -849,6 +851,8 @@ def _status(conn, tenant, caller, row):
 
 
 def status_page(delivery, server_key, caller, home, connection_id, process_id, args):
+    from .restore_command import restore_custody
+
     committer = delivery.committer
     tenant = committer.tenant_id
     identity = args.get("deletion_id")
@@ -877,7 +881,8 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
     def projection(conn):
         current = _row(conn, tenant, identity)
         _status_access(conn, tenant, caller, current)
-        return _status(conn, tenant, caller, current)
+        custody = restore_custody(committer.data_dir) if committer.data_dir else ()
+        return _status(conn, tenant, caller, current, restore_staging=custody)
 
     def build(bound, release_id):
         with reads.read_snapshot(committer.conninfo) as conn:

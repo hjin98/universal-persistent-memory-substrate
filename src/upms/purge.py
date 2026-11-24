@@ -417,23 +417,27 @@ class Controller:
 
     def _completion(self):
         from .reads import read_snapshot
+        from .restore_command import restore_custody
 
         tenant = self.committer.tenant_id
+        data_dir = self.committer.data_dir
         with read_snapshot(self.committer.conninfo) as conn:
             ids = [ref for ref, in conn.execute(
                 "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
                 " AND state IN ('purged_live', 'managed_complete') ORDER BY barrier_at, deletion_id", (tenant,))]
+            custody = bool(ids and data_dir and restore_custody(data_dir))
             ready = {}
             for ref in ids:
                 row = deletion._row(conn, tenant, ref)
-                state = deletion.copy_state(conn, tenant, row)
+                state = deletion.copy_state(conn, tenant, row, restore_staging=custody)
                 if state != row["state"]:
                     ready[ref] = state
         if ready:
             def publish(txn):
                 for ref in ready:
                     row = deletion._row(txn.conn, txn.tenant_id, ref)
-                    state = deletion.copy_state(txn.conn, txn.tenant_id, row)
+                    state = deletion.copy_state(txn.conn, txn.tenant_id, row,
+                                                restore_staging=bool(data_dir and restore_custody(data_dir)))
                     txn.conn.execute("UPDATE canonical.deletion SET state = %s WHERE tenant_id = %s AND deletion_id = %s",
                                      (state, txn.tenant_id, ref))
             self.committer.internal(publish)

@@ -307,7 +307,8 @@ def _restore_owner(client, args):
         raise UpmsError("plan_invalid", reason="restore_subject_and_reason")
     if args.action in ("acknowledge-unproven", "attest-continuity"):
         status = client.call("status")
-        if status.get("restore_unproven", {}).get("restore_id") != args.subject:
+        waiting = status.get("restore_unproven") or status.get("restore_incomplete", {})
+        if waiting.get("restore_id") != args.subject:
             raise UpmsError("plan_invalid", reason="no_unproven_restore")
         if args.action == "acknowledge-unproven":
             warning = status.get("acknowledgment_warning")

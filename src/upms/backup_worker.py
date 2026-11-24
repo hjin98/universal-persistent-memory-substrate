@@ -234,9 +234,8 @@ def main(argv=None):
         usable = False
     config, scratch = None, None
     if usable:
-        if not args.restore_reader:
-            backup._sweep_snapshots(args.config, args.tenant)
         namespace = args.tenant + "-restore" if args.restore_reader else args.tenant
+        backup._sweep_snapshots(args.config, namespace)
         config, scratch = backup._snapshot_config(args.config, namespace)
     # If upmsd dies mid-transfer, stop rclone before relinquishing its inherited
     # writer lock. A server-side write may still have left a claimed copy.

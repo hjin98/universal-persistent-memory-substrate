@@ -281,8 +281,9 @@ def run(cfg, args, work, hook):
         raise UpmsError("plan_invalid", reason="replica_recovery_inputs")
     identity = new_id()
     staging = command._published_name(cfg, identity)
-    with (runtime_lock(cfg, suffix=".cutover"), runtime_lock(cfg),
-          tempfile.TemporaryDirectory(prefix="ur-") as socket):
+    with runtime_lock(cfg), tempfile.TemporaryDirectory(prefix="ur-") as socket:
+        if command._retired(Path(cfg.data_dir)) is not None:
+            raise UpmsError("restore_incomplete", reason="retained_replacement")
         replacing = Path(cfg.data_dir).exists()
         if replacing and (fault != "corruption" or pg_running(cfg)):
             raise UpmsError("restore_incomplete", step="prepare", reason="physical_destination")
@@ -313,6 +314,7 @@ def run(cfg, args, work, hook):
             finally:
                 if isinstance(payload_root, ObjectStore):
                     payload_root.close()
+            hook("restore.before_exchange")
             with command.checked("cutover", "new_credentials"):
                 if result["credentials_replaced"]:
                     command._provision_pending(stage, cfg, result["restore_id"])
@@ -322,9 +324,7 @@ def run(cfg, args, work, hook):
                 command._publish(stage, cfg, replacing, identity)
             return result
         finally:
-            marker = Path(cfg.data_dir) / ".restore-retired"
-            if staging.is_dir() and not (marker.is_file() and marker.read_text().strip() == identity):
-                shutil.rmtree(staging)
+            command._discard_stage(cfg, staging)
 
 
 def _connect_recovered(stage, admin):

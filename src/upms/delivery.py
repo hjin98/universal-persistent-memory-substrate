@@ -64,7 +64,7 @@ class Failpoints:
              "replica.before_canonical", "replica.before_decision", "replica.after_switch_commit",
              "purge.before_mirror", "restore.mid_load", "restore.after_load", "restore.after_proof",
              "restore.mid_credential_rename", "restore.hold_startup_rename", "restore.after_replay",
-             "restore.after_record", "restore.after_continuity_record", "restore.after_live_archive")
+             "restore.before_exchange", "restore.after_record", "restore.after_purge", "restore.after_continuity_record", "restore.after_live_archive")
 
     def __init__(self, armed: dict[str, str] | None = None, log: Callable[[str], None] | None = None) -> None:
         self.armed = dict(armed or {})

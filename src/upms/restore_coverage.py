@@ -8,8 +8,12 @@ def gap_lines(conn, tenant):
             "SELECT restore_id, lower(gap_interval), upper(gap_interval) FROM canonical.restore_record"
             " WHERE tenant_id = %s AND gap_interval IS NOT NULL AND NOT isempty(gap_interval)"
             " ORDER BY commit_position, restore_id", (tenant,)):
-        start, end = (t.astimezone(timezone.utc).isoformat() for t in (lower, upper))
-        lines.append(f"records committed between {start} and {end} may be missing (restore {identity})")
+        start = lower.astimezone(timezone.utc).isoformat()
+        if upper is None:
+            lines.append(f"records committed after {start} may be missing; gap end unknown (restore {identity})")
+        else:
+            end = upper.astimezone(timezone.utc).isoformat()
+            lines.append(f"records committed between {start} and {end} may be missing (restore {identity})")
     return lines
 
 

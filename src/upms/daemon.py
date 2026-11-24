@@ -123,7 +123,8 @@ class Instance:
         log_key = self.kms.get_secret(LOG_KEY_SECRET)
         if log_key is None:
             raise UpmsError("unauthenticated")          # an instance without its log key is not ours
-        self.committer = Committer(self.core_conninfo, cfg.tenant, self.kms, derive_request_key(log_key))
+        self.committer = Committer(self.core_conninfo, cfg.tenant, self.kms, derive_request_key(log_key),
+                                   data_dir=cfg.data_dir)
         self.replica = self.committer.replica = replica
         self.committer.replica_protection = self.protection if replica is not None else None
         self._log_key = log_key
@@ -174,9 +175,20 @@ class Instance:
             if state == "closed_unproven":
                 self.restore_pending = rid
                 return
-            recovery._complete(core_conninfo=self.core_conninfo,
-                               places=recovery.Places(self.cfg.data_dir, self.cfg.key_store),
-                               restore_id=rid, hook=self.failpoints.hit)
+            try:
+                recovery._complete(core_conninfo=self.core_conninfo,
+                                   places=recovery.Places(self.cfg.data_dir, self.cfg.key_store),
+                                   restore_id=rid, hook=self.failpoints.hit)
+            except UpmsError as error:
+                if error.code != "recovery_log_unavailable":
+                    raise
+                _log("restore_replay_pending", code=restore_diagnostic(error))
+                self.restore_pending = rid
+                return
+            except CopyUnavailable as error:
+                _log("restore_replay_pending", code=restore_diagnostic(log_refusal(error)))
+                self.restore_pending = rid
+                return
         self.committer.acquire()
         if pending is None:
             self.authenticator.start(self.places, hook=self.failpoints.hit)
@@ -277,14 +289,20 @@ class Instance:
                             conn, self.cfg.tenant, self.logged.log, self.kms) == "core_synchronized")
 
     def protection(self, conn, now=None):
+        from .restore_command import restore_custody
+
         core = None if self.replica is None else self.replica.status(conn, self.cfg.tenant, self.logged.log, self.kms)
+        synchronized = False
         if self.replica is not None and self.replica.mirror is not None and core == "core_synchronized":
             synchronized = mirror.current(conn, self.cfg.tenant, self.replica.mirror)
-            return backup.protection(conn, self.cfg.tenant, now=now, replica_core=core if synchronized else "resynchronizing",
-                                     replica_synchronized=synchronized)
-        if now is not None:
-            return backup.protection(conn, self.cfg.tenant, now=now, replica_core=core)
-        return backup.protection(conn, self.cfg.tenant, replica_core=core)
+            if not synchronized:
+                core = "resynchronizing"
+        result = backup.protection(conn, self.cfg.tenant, now=now, replica_core=core,
+                                   replica_synchronized=synchronized)
+        custody = restore_custody(self.cfg.data_dir)
+        if custody:
+            result["restore_custody"] = custody
+        return result
 
     def configuration_applied(self) -> bool:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
@@ -1863,10 +1881,13 @@ def main(argv: list[str] | None = None) -> int:
         from .restore_command import main as restore_main
 
         return restore_main(cfg, args.restore_job)
+    from .restore_command import sweep_staging
+
     try:
         with ExitStack() as running:
             with runtime_lock(cfg, suffix=".cutover"):
                 running.enter_context(runtime_lock(cfg))
+                sweep_staging(cfg)
             return _run_instance(cfg, args)
     except (LogError, CopyUnavailable) as error:
         print(f"upmsd: startup_refused code={restore_diagnostic(log_refusal(error))}", file=sys.stderr, flush=True)
@@ -1877,9 +1898,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_instance(cfg, args):
-    from .restore_command import cleanup_retired
-
-    cleanup_retired(cfg)
     started_pg = False
     try:
         # A cluster this run starts, or tried to start, is asked to stop on every exit: a start

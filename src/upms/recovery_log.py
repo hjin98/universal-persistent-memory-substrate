@@ -416,10 +416,10 @@ class RecoveryLog:
         except (CopyUnavailable, OSError):
             self._offsite_head = 0
 
-    def configure_offsite(self, copy: LogCopy | None) -> None:
+    def configure_offsite(self, copy: LogCopy | None, *, verified_head: int = 0) -> None:
         with self._lock:
             self.offsite = copy
-            self._offsite_head = 0 if copy is not None else self._head
+            self._offsite_head = verified_head if copy is not None else self._head
 
     def reconcile_offsite(self, copy: LogCopy) -> None:
         with self._lock:
