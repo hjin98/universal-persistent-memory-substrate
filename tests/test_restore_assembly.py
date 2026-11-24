@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -191,6 +191,84 @@ class RestoreLogic(unittest.TestCase):
                     self.assertIn("recovery_target_action = 'promote'", settings)
                     self.assertIn("-c hot_standby=off", options)
                     self.assertTrue((Path(root) / "recovery.signal").is_file())
+
+    def test_physical_cut_waits_for_replay_before_opening_migration_connection(self):
+        from types import SimpleNamespace
+
+        class AtMigration(Exception):
+            pass
+
+        stage = SimpleNamespace(pg_bin="/fixture")
+        admin = "fixture"
+        phases = [subprocess.CompletedProcess([], 2, b""),
+                  subprocess.CompletedProcess([], 0, b"t\n"),
+                  subprocess.CompletedProcess([], 0, b"f\n")]
+        with (patch.object(restore_command, "cluster", return_value=nullcontext(admin)),
+              patch.object(daemon, "pg_running", return_value=True),
+              patch.object(restore_command.subprocess, "run", side_effect=phases) as probe,
+              patch.object(restore_command.time, "sleep"),
+              patch.object(physical_restore, "_connect_recovered") as open_for_migration,
+              patch.object(physical_restore, "_migrate_recovered", side_effect=AtMigration) as migrate):
+            connection = object()
+
+            def connect_after_replay(cfg, dsn):
+                self.assertIs(cfg, stage)
+                self.assertEqual(dsn, admin)
+                self.assertEqual(probe.call_count, 3, "migration connected before confirmed WAL replay")
+                return nullcontext(connection)
+
+            open_for_migration.side_effect = connect_after_replay
+            with self.assertRaises(AtMigration):
+                physical_restore._finish(stage, None, None, None, None, None, {"cut": 1}, None, "", None)
+            migrate.assert_called_once_with(stage, connection)
+            for call in probe.call_args_list:
+                self.assertEqual(call.args[0][-1], "SELECT pg_catalog.pg_is_in_recovery()")
+                self.assertEqual(call.kwargs["stderr"], subprocess.DEVNULL)
+                self.assertLessEqual(call.kwargs["timeout"], 2)
+
+    def test_physical_replay_timeout_reports_the_paused_target(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as root:
+            stage = SimpleNamespace(pg_bin="/fixture", data_dir=root)
+            (Path(root) / "pg.log").write_text(
+                "LOG: recovery has paused\nLOG: database system is ready to accept read-only connections\n")
+            elapsed = 0.0
+
+            def advance(delay):
+                nonlocal elapsed
+                elapsed += delay
+
+            reading = subprocess.CompletedProcess([], 0, b"t\n")
+            with (patch.object(daemon, "pg_running", return_value=True),
+                  patch.object(restore_command.subprocess, "run", return_value=reading) as probe,
+                  patch.object(restore_command.time, "monotonic", side_effect=lambda: elapsed),
+                  patch.object(restore_command.time, "sleep", side_effect=advance),
+                  self.assertRaises(UpmsError) as deadline):
+                restore_command.wait_for_recovery(stage, "fixture", timeout=0.5)
+            self.assertEqual(elapsed, 0.5)
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(restore_diagnostic(deadline.exception),
+                             "restore_incomplete step=load reason=recovery_wait_timeout recovery=recovery_target_paused")
+
+    def test_physical_replay_exits_early_and_classifies_the_startup_failure(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as root:
+            stage = SimpleNamespace(pg_bin="/fixture", data_dir=root)
+            (Path(root) / "pg.log").write_text(
+                "FATAL: recovery target timeline 18 does not exist\nDETAIL: fixture private details\n")
+            refused = subprocess.CompletedProcess([], 2, b"")
+            with (patch.object(daemon, "pg_running", side_effect=[True, False]) as running,
+                  patch.object(restore_command.subprocess, "run", return_value=refused) as probe,
+                  patch.object(restore_command.time, "sleep") as pause,
+                  self.assertRaises(UpmsError) as stopped):
+                restore_command.wait_for_recovery(stage, "fixture")
+            self.assertEqual(running.call_count, 2)
+            probe.assert_called_once()
+            pause.assert_called_once()
+            self.assertEqual(restore_diagnostic(stopped.exception),
+                             "restore_incomplete step=load reason=server_not_running recovery=timeline_mismatch")
 
     def test_physical_base_verifier_reports_file_set_check_without_paths(self):
         from types import SimpleNamespace

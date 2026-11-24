@@ -348,6 +348,8 @@ def _finish(stage, cfg, args, source_keys, payload_root, snapshot, cut, work, op
     with command.cluster(stage, fresh=False, extra_options=options) as admin:
         if cut is None:
             command.pg(stage, "pg_ctl", "-D", stage.pg_data, "-w", "promote")
+        else:
+            command.wait_for_recovery(stage, admin)
         with _connect_recovered(stage, admin) as conn:
             _migrate_recovered(stage, conn)
             with command.checked("load", "canonical_cut"):

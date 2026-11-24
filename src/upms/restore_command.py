@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 import psycopg
 
@@ -78,6 +79,7 @@ def peer_configuration(cfg, user):
 # their mapped names leave the job, never the PostgreSQL log or its paths.
 _PG_START_FAILURES = (
     (rb"recovery ended before configured recovery target was reached", "recovery_target_not_reached"),
+    (rb"^recovery has paused\s*$", "recovery_target_paused"),
     (rb"requested WAL segment .* (?:has already been removed|could not be restored)", "wal_segment_missing"),
     (rb"could not (?:open|restore) (?:file|WAL segment) .*\b[0-9A-F]{24}\b.*"
      rb"(?:No such file or directory|not found)", "wal_segment_missing"),
@@ -86,7 +88,6 @@ _PG_START_FAILURES = (
     (rb"WAL ends before end of online backup", "wal_backup_end_missing"),
     (rb"could not locate a valid checkpoint record", "wal_checkpoint_missing"),
     (rb"has invalid permissions", "pg_data_permissions"),
-    (rb"database system is ready to accept read-only connections", "read_only_after_recovery"),
 )
 _START_LOG_LIMIT = 64 << 10
 _PG_LOG_LABEL = re.compile(rb"\b(FATAL|PANIC|ERROR|LOG|STATEMENT|DETAIL|HINT|CONTEXT):")
@@ -106,6 +107,9 @@ def _pg_start_check(cfg, *, fallback="pg_start"):
                     break
                 if message.startswith(b"database system is shut down"):
                     fallback = "server_not_running"
+                if (message.startswith(b"database system is ready to accept read-only connections")
+                        and fallback in (None, "pg_start")):
+                    fallback = "read_only_after_recovery"
                 for pattern, reason in _PG_START_FAILURES:
                     if re.search(pattern, message):
                         return reason
@@ -144,6 +148,40 @@ def cluster(cfg, *, fresh, extra_options=""):
     else:
         with checked("load", "pg_stop"):
             pg_stop(cfg)
+
+
+_RECOVERY_WAIT_SECONDS = 120
+_RECOVERY_POLL_SECONDS = 0.25
+_PG_PROBE_SECONDS = 2
+
+
+def wait_for_recovery(cfg, admin, *, timeout=_RECOVERY_WAIT_SECONDS):
+    """Wait for SQL readiness after pg_ctl accepts the recovering postmaster."""
+    from .daemon import pg_running
+
+    deadline = time.monotonic() + timeout
+    reason = "recovery_wait_timeout"
+    probe = [os.path.join(cfg.pg_bin, "psql"), "-X", "-w", "-Atq", "--dbname", admin,
+             "--command", "SELECT pg_catalog.pg_is_in_recovery()"]
+    with checked("load", "recovery_probe", recovering=cfg):
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                if not pg_running(cfg, timeout=min(_PG_PROBE_SECONDS, remaining)):
+                    reason = "server_not_running"
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                result = subprocess.run(probe, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, timeout=min(_PG_PROBE_SECONDS, remaining))
+                if result.returncode == 0 and result.stdout.strip() == b"f":
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(max(0, min(_RECOVERY_POLL_SECONDS, deadline - time.monotonic())))
+
+    diagnosis = _pg_start_check(cfg, fallback=None)
+    raise UpmsError("restore_incomplete", step="load", reason=reason, recovery=diagnosis)
 
 
 def guard_archive(instance, signing_public, owner):

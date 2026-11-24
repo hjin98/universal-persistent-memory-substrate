@@ -46,7 +46,8 @@ class UpmsError(Exception):
 # message, subprocess command line or peer-supplied identifier is never printed.
 _PG_RECOVERY_REASONS = frozenset({
     "recovery_target_not_reached", "wal_segment_missing", "timeline_mismatch", "server_not_running",
-    "read_only_after_recovery", "wal_backup_end_missing", "wal_checkpoint_missing", "pg_data_permissions",
+    "read_only_after_recovery", "recovery_target_paused", "wal_backup_end_missing", "wal_checkpoint_missing",
+    "pg_data_permissions",
 })
 _RESTORE_CHECKS = {
     "prepare": frozenset({"working_directory", "instance_running", "physical_destination",
@@ -55,6 +56,7 @@ _RESTORE_CHECKS = {
     "load": frozenset({"initdb", "pg_verifybackup", "pg_start", "pg_promote", "pg_stop",
                        "postgresql_recovery_settings", "peer_configuration", "database_create",
                        "migration_error", "connection_refused", "database_connection", "canonical_cut",
+                       "recovery_probe", "recovery_wait_timeout",
                        "invalidate_serving", "record_loading", "payloads_and_keys",
                        "credentials", "archive_load", "archive_validation", "load_interrupted",
                        "pg_verify_checksum", "pg_verify_file_set", "pg_verify_file_size",

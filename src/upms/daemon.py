@@ -1728,9 +1728,9 @@ class Daemon:
 
 # ------------------------------------------------------------------ PostgreSQL
 
-def pg_running(cfg: config.Config) -> bool:
+def pg_running(cfg: config.Config, *, timeout: float | None = None) -> bool:
     r = subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "status"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
     return r.returncode == 0
 
 

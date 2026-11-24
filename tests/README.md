@@ -310,6 +310,8 @@ The second Unix-run repair checks typed restore and log diagnostics with local f
 
 The third Unix-run repair adds an offline V-16 publication check that withholds the final segment across a WAL boundary. The real writer fixture checks the boundary using PostgreSQL's WAL filename. Restore fixtures distinguish connection refusal, read-only recovery and migration failure and verify the stop-before-record option for new cuts. The three physical replay trajectories still require PostgreSQL execution.
 
+The fourth Unix-run repair tests delayed physical replay through restore orchestration. The fixture models an initial connection refusal, successful connection while still in recovery, and successful connection after replay. It also exercises the recovery deadline and an early postmaster exit with content-free diagnostics.
+
 Run the new host fixtures with `UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/python -m tests tests.test_restore_assembly`. Add `UPMS_PG_TCP=1` for the source test clusters over TCP. Select the hand mutants with `UPMS_MUTANT_PREFIX=c16a_` and include `tests.test_restore_assembly`. Their intended host tests and the primary control have not been executed by the implementation author. Existing mutants whose anchors moved keep their original intended mutations.
 
 | Case | Remaining evidence or dependency |
