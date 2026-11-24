@@ -1589,6 +1589,7 @@ class Writer:
                 recovery_public_key=cfg["recovery_public_key"], staging_root=self.staging_root,
                 pg_bin=self.pg_bin, admission=self.admission,
                 prefix_deadline_s=self.prefix_deadline_s, poll_s=self.poll_s,
+                protection_view=getattr(self.ops.committer, "replica_protection", None),
                 hook=self.hook, archive_id=archive_id, created=created,
                 pin_seconds=self.pin_seconds, build_seconds=self.build_seconds)
         except UpmsError as e:

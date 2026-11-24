@@ -72,6 +72,7 @@ from psycopg.types.json import Jsonb
 from dataclasses import dataclass
 
 from . import authz, canonical, checkpoint, crypto, lang, rendering
+from . import mirror
 from .committer import TERMINAL, CommitResult, Committer, Txn
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -207,6 +208,9 @@ def ensure_published(committer: Committer, store: ObjectStore, revision_id: str)
         if row is None:
             raise UpmsError("payload_unavailable", reason="no_event")
         _publish_ref(store, row[0])
+        secondary = mirror.pending_copy(committer)
+        if secondary is not None:
+            mirror.publish(secondary, *parse_payload_ref(row[0]))
 
 
 def _publish_ref(store: ObjectStore, ref: str) -> None:
@@ -236,18 +240,35 @@ def _publish_ref(store: ObjectStore, ref: str) -> None:
 def recover_publishes(committer: Committer, store: ObjectStore) -> dict[str, str]:
     """Recover committed objects before expiring stages. Return unrecovered refs for repair."""
     repair = {}
-    with psycopg.connect(committer.conninfo, autocommit=True) as conn:
-        for revision, ref in conn.execute(
-                "SELECT e.revision_id, e.payload_ref FROM canonical.event e"
-                " JOIN canonical.record r USING (tenant_id, revision_id) WHERE e.tenant_id = %s"
-                " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
-                " AND t.logical_or_revision_id IN (e.revision_id, r.logical_id))", (committer.tenant_id,)):
+    with psycopg.connect(committer.conninfo, autocommit=True) as conn, committer._commit_lock:
+        secondary = mirror.pending_copy(committer)
+        for revision, ref in mirror.live_references(conn, committer.tenant_id):
             try:
                 _publish_ref(store, ref)
             except UpmsError as error:
                 if error.code != "payload_unavailable":
                     raise
-                repair[revision] = ref
+                if secondary is None:
+                    repair[revision] = ref
+                    continue
+                try:
+                    unit, digest, run = parse_payload_ref(ref)
+                    mirror.publish(secondary, unit, digest, run)
+                    mirror.copy(secondary, store, unit, digest, run)
+                except (OSError, ObjectUnavailable, ObjectConflict, UpmsError):
+                    repair[revision] = ref
+                    continue
+            if secondary is not None:
+                try:
+                    unit, digest, run = parse_payload_ref(ref)
+                    # Complete any committed stage before copying from the primary.
+                    try:
+                        mirror.publish(secondary, unit, digest, run)
+                    except UpmsError:
+                        mirror.copy(store, secondary, unit, digest, run)
+                except (OSError, ObjectUnavailable, ObjectConflict):
+                    # An available primary remains readable; status still checks the mirror.
+                    pass
     expire_uncommitted(committer, store)
     return repair
 
@@ -265,6 +286,9 @@ def expire_uncommitted(committer: Committer, store: ObjectStore) -> None:
             return row is not None and parse_payload_ref(row[0])[2] == run
 
         store.expire_staged(protected)
+        secondary = mirror.pending_copy(committer)
+        if secondary is not None:
+            secondary.expire_staged(protected)
 
 
 @dataclass(frozen=True)
@@ -663,6 +687,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             store.require_staged(staged)
         except ObjectUnavailable:
             raise UpmsError("payload_unavailable", reason="stage") from None
+        mirror.stage(store, mirror.pending_copy(committer), staged)
         payload_ref = f"{rev}:{staged.digest}:{run_id}"
         payload_spans = spans
         if checkpoint_task is not None:

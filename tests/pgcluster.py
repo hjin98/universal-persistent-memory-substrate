@@ -17,11 +17,13 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 
 import psycopg
 from psycopg.conninfo import make_conninfo
 
+from upms import __file__ as upms_file
 from upms.replica import STANDBY_NAME, STANDBY_SETTING
 
 
@@ -32,7 +34,7 @@ def _free_port() -> int:
 
 
 class Cluster:
-    def __init__(self, *, primary_for_replica=False) -> None:
+    def __init__(self, *, primary_for_replica=False, archive_wal=False) -> None:
         self.bin = os.environ.get("UPMS_PG_BIN") or os.path.dirname(shutil.which("pg_ctl") or "")
         if not self.bin or not os.path.exists(os.path.join(self.bin, "initdb")):
             raise RuntimeError("set UPMS_PG_BIN to the PostgreSQL 16 bin directory")
@@ -44,6 +46,9 @@ class Cluster:
         self.tcp = os.environ.get("UPMS_PG_TCP") == "1"
         self.port = _free_port() if self.tcp else 5432
         self.primary_for_replica = primary_for_replica
+        self.wal_spool = os.path.join(self.root, "wal-spool") if archive_wal else None
+        if self.wal_spool is not None:
+            os.mkdir(self.wal_spool, 0o700)
 
     def _run(self, *args: str) -> None:
         subprocess.run([os.path.join(self.bin, args[0]), *args[1:]], check=True,
@@ -74,6 +79,13 @@ class Cluster:
             # Only the committer's protected transactions opt into the sync
             # standby. Test setup and control writes need to run before it exists.
             settings.extend(("synchronous_commit=local", f"synchronous_standby_names={STANDBY_SETTING}"))
+        if self.wal_spool is not None:
+            # pg_ctl and archive_command each parse one shell command. Quote
+            # the resource paths independently from PostgreSQL's substitutions.
+            source = os.path.dirname(os.path.dirname(upms_file))
+            command = (f"PYTHONPATH={shlex.quote(source)} {shlex.quote(sys.executable)} -B "
+                       f"-m upms.replica_backup '%p' '%f' {shlex.quote(self.wal_spool)}")
+            settings.extend(("archive_mode=on", "archive_timeout=60s", f"archive_command={command}"))
         opts = shlex.join([word for setting in settings for word in ("-c", setting)])
         try:
             self._run("pg_ctl", "-D", self.data, "-w", "-l", os.path.join(self.root, "log"),

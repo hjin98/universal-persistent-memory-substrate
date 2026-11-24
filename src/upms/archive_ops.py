@@ -329,8 +329,13 @@ class ArchiveOperations:
                 item["exit_basis"] = None
             copies.append(item)
         with writer._conn() as conn:
-            return {"copies": copies, "scans": scans, "restore_sources": reconcile.source_copies(conn, writer.tenant_id),
-                    "reconciliation": reconcile.provider_entries(conn, writer.tenant_id)}
+            result = {"copies": copies, "scans": scans,
+                      "restore_sources": reconcile.source_copies(conn, writer.tenant_id),
+                      "reconciliation": reconcile.provider_entries(conn, writer.tenant_id)}
+            replica = getattr(self.instance, "replica", None)
+            if replica is not None and replica.backups is not None:
+                result["replica_copies"] = replica.backups.inventory(conn, writer.tenant_id)
+            return result
 
     def rotate(self, scope, *, due_only=False):
         with self.rotation:

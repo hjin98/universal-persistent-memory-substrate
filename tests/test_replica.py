@@ -1,4 +1,4 @@
-"""Increment 15a branches under F-MODE replica, on an isolated physical standby."""
+"""Increment 15 branches under F-MODE replica, on isolated physical standbys."""
 from __future__ import annotations
 
 import hashlib
@@ -17,8 +17,10 @@ import psycopg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from upms import archive, archive_ops, backup, backup_worker, canonical, config, credentials, crypto, daemon, delivery, refsize
-from upms import disable_marker, recovery_log as rl, replica, replica_log
+from upms import deletion, disable_marker, mirror, recovery_log as rl, replica, replica_backup, replica_log
+from upms.errors import UpmsError
 from upms.ids import new_id
+from upms.objectstore import ObjectStore, ObjectUnavailable
 from upms.restore import LOG_KEY_SECRET
 
 from .base import ReplicaDbCase
@@ -167,6 +169,8 @@ class ReplicaLogLogic(unittest.TestCase):
 
 
 class ReplicaFixture(ReplicaDbCase):
+    mirror_enabled = False
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="urp")
         self.addCleanup(scratch.cleanup)
@@ -182,6 +186,10 @@ class ReplicaFixture(ReplicaDbCase):
         secondary_path = os.path.join(self.secondary.root, self.tenant + ".keys")
         self.second_kms = crypto.LocalKeyStore(secondary_path)
         self.addCleanup(Path(secondary_path).unlink, missing_ok=True)
+        self.mirror = None
+        if self.mirror_enabled:
+            self.mirror = ObjectStore(os.path.join(self.secondary.root, self.tenant + ".payloads"))
+            self.addCleanup(self.mirror.close)
         self.inst = None
         self.addCleanup(self.close_instance)
         self.start_instance(provision=True)
@@ -194,7 +202,7 @@ class ReplicaFixture(ReplicaDbCase):
     def start_instance(self, *, provision=False, point=None):
         self.close_instance()
         core = replica.Core(replica.Standby(self.secondary_dsn),
-                            replica_log.LogClient(self.service.endpoint), self.second_kms)
+                            replica_log.LogClient(self.service.endpoint), self.second_kms, mirror=self.mirror)
         failures = delivery.Failpoints({point: "fail"} if point is not None else {})
         self.inst = daemon.Instance(self.cfg, core_conninfo=self.core_dsn, kms=self.kms,
                                     sizer=refsize.StandInTokens(), replica=core, failpoints=failures)
@@ -618,10 +626,11 @@ class ReplicaCases(ReplicaFixture):
         self.inst.retry_replica()
         self.assertIn("result", self.capture())
         self.service.start()
-        with self.assertRaises(rl.PositionConflict):
-            self.set_replica(True)
+        refused = self.set_replica(True)
+        self.assertEqual(refused, {"id": 1, "error": "recovery_log_unavailable", "reason": "log_conflict"})
         self.assertTrue(self.inst.replica.log_conflicted)
-        self.assertEqual(self.capture()["error"], "recovery_log_unavailable")
+        self.assertEqual(self.call("backup_status")["result"]["replica_core"], "log_conflict")
+        self.assertEqual(self.capture(), refused)
         with self.assertRaises(rl.PositionConflict):
             self.inst.retry_replica()
         self.assertEqual(self.inst.replica.log_copy.frames(), remote_frames)
@@ -658,6 +667,9 @@ class ReplicaCases(ReplicaFixture):
         self.assertEqual(expected[0], expected[1])
 
     def test_V4_X18_new_scope_key_is_secondary_durable_before_first_wrap(self):
+        store = ObjectStore(str(Path(self.secondary.root) / (self.tenant + ".v4-payloads")))
+        self.addCleanup(store.close)
+        self.inst.replica.mirror = store
         self.enable()
         scope = self.cli._home_scope()
         old = self.sql("SELECT scope_key_ref FROM canonical.scope WHERE scope_id = %s", (scope,))[0][0]
@@ -682,7 +694,9 @@ class ReplicaCases(ReplicaFixture):
         self.assertTrue(self.second_kms.has_scope_key(new))
         self.assertEqual(self.second_kms.get_secret(LOG_KEY_SECRET), self.kms.get_secret(LOG_KEY_SECRET))
         self.assertEqual(credentials.server_key(self.second_kms), credentials.server_key(self.kms))
-        self.assertIn("result", self.capture())
+        capture = self.capture()
+        self.assertIn("result", capture)
+        self.assertTrue(store.exists(capture["result"]["result"]["revision_id"]))
 
 
 @unittest.skipUnless(UNIX, "the independent log-copy endpoint needs Unix sockets")
@@ -707,6 +721,17 @@ class ReplicaArchiveCase(ReplicaFixture):
         self.assertFalse(protection["replica_synchronized"])
         self.assertEqual(protection["would_lose"]["row"], "none")
         self.assertIn("no_verified_off_machine_copy", protection["warnings"])
+
+        store = ObjectStore(str(Path(self.secondary.root) / (self.tenant + ".archive-payloads")))
+        self.addCleanup(store.close)
+        self.inst.replica.mirror = store
+        self.inst.retry_replica()
+        self.assertEqual([row["state"] for row in self.call("backup_run")["result"]["outcomes"]],
+                         ["current", "current"])
+        (name,) = local.glob("*.upmsarc")
+        verified = archive.validate(str(name), kit, os.path.join(scratch.name, "replica-validated"),
+                                    pg_bin=self.cfg.pg_bin)
+        self.assertEqual(verified.manifest["protection"]["would_lose"]["row"], "replica")
 
         self.assertIn("result", self.set_replica(False))
         self.inst.archives.publish_disable_markers()
@@ -822,6 +847,8 @@ class ReplicaKmsLogic(unittest.TestCase):
 
 @unittest.skipUnless(UNIX, "the independent log-copy endpoint needs Unix sockets")
 class ReplicaNodeLoss(ReplicaFixture):
+    mirror_enabled = True
+
     def test_T13c_X18_promoted_standby_has_canonical_result_and_rotated_key(self):
         self.enable()
         scope = self.cli._home_scope()
@@ -838,6 +865,7 @@ class ReplicaNodeLoss(ReplicaFixture):
         self.primary.halt()
         Path(self.cfg.key_store).unlink()
         Path(self.cfg.local_log).unlink()
+        shutil.rmtree(self.cfg.objects)
         self.secondary._run("pg_ctl", "-D", self.secondary.data, "-w", "promote")
         restored_key = self.second_kms.get_secret(LOG_KEY_SECRET)
         secondary_log = replica_log.LogClient(self.service.endpoint)
@@ -848,3 +876,385 @@ class ReplicaNodeLoss(ReplicaFixture):
         with psycopg.connect(self.secondary_dsn, autocommit=True) as conn:
             self.assertEqual(conn.execute("SELECT pg_is_in_recovery()").fetchone(), (False,))
             self.assertEqual(promoted.open_result(conn, row[2]), result)
+            revision = result["revision_id"]
+            ref, = conn.execute("SELECT payload_ref FROM canonical.event WHERE revision_id = %s",
+                                (revision,)).fetchone()
+            from upms.capture import parse_payload_ref
+            unit, digest, _ = parse_payload_ref(ref)
+            key_id, version, wrapped, scope = conn.execute(
+                "SELECT key_id, key_version, wrapped_key, scope_key_ref FROM canonical.key_inventory"
+                " WHERE subject_ref = %s AND key_kind = 'unit_data'", (unit,)).fetchone()
+            key = promoted.unwrap(key_id, version, unit, bytes(wrapped), scope)
+            self.assertEqual(crypto.open_sealed(key, self.tenant, unit, "payload", self.mirror.get(unit, digest)),
+                             b"Synthetic durability fixture.")
+
+
+class ReplicaDeletionFixture(ReplicaFixture):
+    mirror_enabled = True
+
+    def send(self, op, *, conn=None, **args):
+        conn = conn or self.cli
+        response = self.call(op, conn=conn, **args)
+        self.assertIn("result", response)
+        out = response["result"]
+        right = out.get("right_id")
+        if right is not None:
+            self.assertIn("result", self.call("begin_send", conn=conn, right_id=right))
+            self.assertIn("result", self.call("end_send", conn=conn, right_id=right))
+        return out
+
+    def deletion_preview(self, revision):
+        self.assertIn("result", self.capture())  # keep a live revision outside the target set
+        args = {"targets": [revision], "request_id": new_id()}
+        for _ in range(32):
+            page = json.loads(self.send("delete_preview", **args)["result"])
+            if "confirmation_token" in page:
+                return page
+            args["continuation_token"] = page["continuation_token"]
+        self.fail("preview did not complete")
+
+    def confirm_preview(self, page):
+        receipt = json.loads(self.send("delete_confirm", request_id=new_id(),
+                                       confirmation_token=page["confirmation_token"])["envelope"])
+        self.assertIsNone(receipt["error"])
+        return receipt["result"]["deletion_id"]
+
+    def delete(self, revision):
+        return self.confirm_preview(self.deletion_preview(revision))
+
+    def status(self, identity):
+        args = {"deletion_id": identity}
+        out = {"backups": [], "surfaces": [], "releases": []}
+        for _ in range(32):
+            page = json.loads(self.send("deletion_status", **args)["result"])
+            for field in out:
+                if isinstance(out[field], list):
+                    out[field].extend(page[field])
+            out["state"] = page["state"]
+            out["retained_exceptions"] = page["retained_exceptions"]
+            if page["continuation_token"] is None:
+                return out
+            args["continuation_token"] = page["continuation_token"]
+        self.fail("deletion status did not complete")
+
+    def purge_to(self, identity, state):
+        for _ in range(16):
+            if self.status(identity)["state"] == state:
+                return
+            self.inst.purge.tick()
+        self.fail(f"purge did not reach {state}")
+
+@unittest.skipUnless(UNIX, "replica mirror tests require the log-copy Unix socket; PostgreSQL may use TCP or Unix")
+class ReplicaMirrorCases(ReplicaDeletionFixture):
+    def test_C2_mirror_stage_is_required_and_recovers_missing_primary(self):
+        self.enable()
+        request = new_id()
+        with patch.object(self.mirror, "stage", side_effect=OSError):
+            self.assertEqual(self.capture(request)["error"], "replica_unavailable")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.event WHERE tenant_id = %s", (self.tenant,)), [(0,)])
+        revision = self.capture(request)["result"]["result"]["revision_id"]
+        self.assertTrue(self.mirror.exists(revision))
+        self.inst.store.remove(revision)
+        self.start_instance()
+        self.assertTrue(self.inst.store.exists(revision))
+        self.assertEqual(self.inst.payload_repairs, {})
+        self.assertIn("Synthetic durability fixture.", self.send(
+            "expand", conn=self.mcp_session(), revision=revision, detail="full")["content"])
+        self.inst.store.remove(revision)
+        self.mirror.remove(revision)
+        self.start_instance()
+        self.assertIn(revision, self.inst.payload_repairs)
+        self.assertEqual(json.loads(self.send("expand", conn=self.mcp_session(), revision=revision,
+                                              detail="full")["envelope"])["error"]["error"], "payload_unavailable")
+
+    def test_BK6_healthy_replica_with_no_archives_has_no_L0_warning(self):
+        revision = self.capture()["result"]["result"]["revision_id"]
+        self.enable()
+        self.assertFalse(self.call("backup_status")["result"]["replica_synchronized"])
+        self.inst.retry_replica()
+        state = self.call("backup_status")["result"]
+        self.assertEqual(state["would_lose"]["row"], "replica")
+        self.assertEqual(state["targets"], [])
+        self.assertEqual(state["warnings"], [])
+        conn = self.mcp_session()
+        self.assertNotIn("see upms backup status", self.send("get_overview", conn=conn)["content"] or "")
+        self.mirror.remove(revision)
+        self.assertFalse(self.call("backup_status")["result"]["replica_synchronized"])
+        self.assertIn("see upms backup status", self.send("get_overview", conn=conn)["content"] or "")
+
+    def test_PURGE_M_D2_status_waits_for_mirror_and_standby(self):
+        self.enable()
+        scope = self.mcp_session()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        self.send("expand", conn=scope, revision=revision, detail="full")
+        self.mirror.stage(new_id(), revision, b"fixture abandoned ciphertext")
+        identity = self.delete(revision)
+        self.inst.purge.tick()  # serving_blocked -> purging
+        with patch.object(self.mirror, "remove", side_effect=OSError):
+            self.inst.purge.tick()
+            held = self.status(identity)
+            self.assertEqual(held["state"], "purge_failed")
+            self.assertIn(("mirror", "failed"), [(s["surface"], s["state"]) for s in held["surfaces"]])
+            self.assertTrue(self.mirror.exists(revision))
+            self.assertGreater(self.call("status")["result"]["purge_debt"]["mirror_objects"], 0)
+        standby = self.secondary.conninfo(self.dbname)
+        self.addCleanup(self.sql, "SELECT pg_wal_replay_resume()", dsn=standby)
+
+        def pause(point):
+            if point == "purge.before_mirror":
+                self.sql("SELECT pg_wal_replay_pause()", dsn=standby)
+
+        with patch.object(self.inst.purge, "hook", side_effect=pause), self.assertRaises(UpmsError) as error:
+            self.inst.purge.tick()
+        self.assertEqual(error.exception.code, "replica_unavailable")
+        held = self.sql("SELECT state, surfaces FROM canonical.deletion WHERE deletion_id = %s", (identity,))[0]
+        self.assertEqual(held[0], "purging")
+        self.assertIn(("standby", "pending"), [(s["surface"], s["state"]) for s in held[1]])
+        self.sql("SELECT pg_wal_replay_resume()", dsn=standby)
+        self.wait_standby()
+        self.assertIn(("standby", "pending"), [(s["surface"], s["state"]) for s in self.status(identity)["surfaces"]])
+        self.purge_to(identity, "complete")
+        completed = self.status(identity)
+        self.assertTrue(completed["releases"])
+        self.assertTrue(completed["retained_exceptions"])
+        self.assertFalse(self.mirror.has_staged({revision}))
+        for name in ("mirror", "mirror_staging", "standby"):
+            self.assertIn((name, "complete"), [(s["surface"], s["state"]) for s in completed["surfaces"]])
+
+    def test_BK5_r1_disabled_secondary_leaves_by_verified_resynchronization(self):
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        self.assertIn("result", self.set_replica(False))
+        identity = self.delete(revision)
+        self.purge_to(identity, "purged_live")
+        self.assertTrue(self.mirror.exists(revision))
+        self.assertEqual(sum(c["may_exist"] for c in self.status(identity)["backups"]
+                             if c["kind"] == "secondary"), 3)
+        self.enable()
+        self.inst.retry_replica()
+        self.assertFalse(self.mirror.exists(revision))
+        self.assertEqual({c["exit_basis"] for c in self.status(identity)["backups"]
+                          if c["kind"] == "secondary"}, {"verified_removal"})
+        self.purge_to(identity, "complete")
+
+    def test_BK5_r2_disabled_secondary_leaves_only_by_owner_attestation(self):
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        self.assertIn("result", self.set_replica(False))
+        identity = self.delete(revision)
+        self.purge_to(identity, "purged_live")
+        self.halt_standby()
+        copies = [c for c in self.status(identity)["backups"] if c["kind"] == "secondary"]
+        self.assertEqual(len(copies), 3)
+        for copy in copies:
+            self.assertTrue(copy["may_exist"])
+            self.send("deletion_attest", request_id=new_id(), kind="attest_copy", deletion_id=identity,
+                      copy=copy["copy"], credential=self.secrets["owner"], reason="fixture destruction")
+        self.assertEqual({c["exit_basis"] for c in self.status(identity)["backups"]
+                          if c["kind"] == "secondary"}, {"attested"})
+        self.purge_to(identity, "complete")
+
+
+class ReplicaContinuityLogic(unittest.TestCase):
+    # Files and crypto only. No PostgreSQL or Unix socket required.
+    def test_BK3_ii_iii_replica_head_requires_both_witnesses(self):
+        from upms.restore import prove_replica_head
+
+        key = b"L" * 32
+        when = "2026-11-23T14:30:00+00:00"
+        head = rl.frame(key, {"kind": "commit", "decides": 1, "position": 1,
+                              "previous_digest": rl.GENESIS, "time": when})
+        public = archive.signing_public_hex(bytes(32))
+        with tempfile.TemporaryDirectory() as root:
+            target = backup.LocalTarget("fixture", root)
+            asserted, basis = prove_replica_head(key, head.framed, instance="fixture", signing_public=public,
+                                                 targets=[target], attest=lambda _: True)
+            self.assertTrue(asserted.proven)
+            self.assertEqual(basis["time"], when)
+            self.assertIn("without containment", basis["warning"])
+            declined, _ = prove_replica_head(key, head.framed, instance="fixture", signing_public=public,
+                                              targets=[target], attest=lambda _: None)
+            self.assertFalse(declined.proven)
+            with patch.object(target, "names", side_effect=OSError):
+                offline, basis = prove_replica_head(key, head.framed, instance="fixture", signing_public=public,
+                                                    targets=[target], attest=lambda _: False)
+            self.assertFalse(offline.proven)
+            self.assertEqual(basis["unreachable"], ["fixture"])
+            name, raw = disable_marker.encode("fixture", 2, when, bytes(32))
+            (Path(root) / name).write_bytes(raw)
+            stale, basis = prove_replica_head(key, head.framed, instance="fixture", signing_public=public,
+                                              targets=[target], attest=lambda _: True)
+            self.assertFalse(stale.proven)
+            self.assertEqual(basis["markers"][0]["position"], 2)
+
+    def test_BK6_configuration_pending_refuses_the_old_mode(self):
+        from contextlib import nullcontext
+
+        core = replica.Core(None, None, None)
+        core.configuration_pending = True
+        conn = SimpleNamespace(transaction=nullcontext, execute=lambda _statement: None)
+        with self.assertRaises(UpmsError) as failure:
+            with core.transaction(conn, "fixture"):
+                self.fail("a commit began while its mode was unconfirmed")
+        self.assertEqual(failure.exception.code, "replica_unavailable")
+
+    def test_BK6_log_conflict_status_overrides_the_mode(self):
+        core = replica.Core(None, None, None)
+        core.log_conflicted = True
+        self.assertEqual(core.status(None, "fixture", None, None), "log_conflict")
+
+    def test_V16_wal_interval_and_daily_7_day_retention(self):
+        from datetime import datetime, timedelta, timezone
+
+        at = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
+        self.assertTrue(replica_backup.day_due(at, at + timedelta(days=1)))
+        self.assertFalse(replica_backup.day_due(at, at + timedelta(hours=1)))
+        self.assertEqual(replica_backup.RETENTION, timedelta(days=7))
+        self.assertEqual(replica_backup.wal_names(1, "0/FF000000", "1/1000000", 1 << 24),
+                         ["0000000100000000000000FF", "000000010000000100000000",
+                          "000000010000000100000001"])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            segments = ("000000010000000000000001", "000000010000000000000002")
+            (path / (segments[0] + ".age")).touch()
+            self.assertFalse(replica_backup.cut_wal_is_present(path, segments))
+            (path / (segments[1] + ".age")).touch()
+            self.assertTrue(replica_backup.cut_wal_is_present(path, segments))
+
+    def test_V16_spool_durability_collision_and_secondary_uses_encryption(self):
+        import pyrage
+        from pyrage import x25519
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            name = "000000010000000000000001"
+            source = root / "segment"
+            raw = b"fixture WAL bytes"
+            source.write_bytes(raw)
+            replica_backup.spool(source, name, root)
+            replica_backup.spool(source, name, root)
+            self.assertEqual((root / name).read_bytes(), raw)
+            source.write_bytes(b"conflicting WAL")
+            with self.assertRaises(UpmsError):
+                replica_backup.spool(source, name, root)
+            identity = x25519.Identity.generate()
+            sealed = root / "sealed"
+            replica_backup._seal(root / name, sealed, identity.to_public())
+            self.assertEqual(pyrage.decrypt(sealed.read_bytes(), [identity]), raw)
+            self.assertNotIn(raw, sealed.read_bytes())
+
+    def test_C2_V29_mirror_rechecks_staged_bytes_before_publication(self):
+        with tempfile.TemporaryDirectory() as root:
+            primary = ObjectStore(str(Path(root) / "primary"))
+            secondary = ObjectStore(str(Path(root) / "secondary"))
+            self.addCleanup(primary.close)
+            self.addCleanup(secondary.close)
+            staged = primary.stage(new_id(), new_id(), b"fixture ciphertext")
+            mirror.stage(primary, secondary, staged)
+            self.assertFalse(secondary.exists(staged.unit))
+            with patch.object(secondary, "publish", side_effect=OSError), self.assertRaises(UpmsError) as held:
+                mirror.publish(secondary, staged.unit, staged.digest, staged.run_id)
+            self.assertEqual(held.exception.code, "replica_unavailable")
+            mirror.publish(secondary, staged.unit, staged.digest, staged.run_id)
+            self.assertEqual(secondary.get(staged.unit, staged.digest), b"fixture ciphertext")
+
+
+@unittest.skipUnless(UNIX, "replica backup test requires the log-copy Unix socket; PostgreSQL may use TCP or Unix")
+class ReplicaBackups(ReplicaDeletionFixture):
+    archive_wal = True
+
+    # This fixture owns its database. Do not inherit the multi-method mirror cases.
+    def test_V16_T84_matched_physical_cut_and_rotation(self):
+        from datetime import timedelta
+        from io import BytesIO
+        import tarfile
+        from pyrage import x25519
+        import pyrage
+
+        self.assertEqual(self.sql("SELECT tenant_id FROM upms_meta.tenant"), [(self.tenant,)])
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        start = replica_backup.now()
+        at = start
+        repository = replica_backup.Repository(
+            root=Path(self.secondary.root) / "backups", spool_dir=self.primary.wal_spool,
+            replication_dsn=self.primary.conninfo(self.dbname, "upms_backup"), clock=lambda: at)
+        self.inst.replica.backups = repository
+        primary_wal = Path(self.primary.data) / "pg_wal"
+
+        def finish_cut():
+            repository.tick(self.inst)
+            pending = Path(self.cfg.data_dir) / "replica-backup" / "pending"
+            if pending.exists():
+                index = json.loads((pending / "index.json").read_bytes())
+                self.assertFalse((repository.root / index["id"]).exists())
+                self.assertEqual(self.sql(
+                    "SELECT count(*) FROM canonical.backup_inventory WHERE state = 'staged'"
+                    " AND split_part(location, '/', 1) = %s", (index["id"],)), [(3,)])
+                self.sql("SELECT pg_switch_wal()")
+                # Supply the already closed segments deterministically. The
+                # fixture also configures the real archive_command at 60 s.
+                for name in index["wal"]:
+                    if (repository.root / (name + ".age")).is_file() or (repository.spool / name).is_file():
+                        continue
+                    replica_backup.spool(primary_wal / name, name, repository.spool)
+                repository.tick(self.inst)
+            self.assertFalse(pending.exists())
+
+        finish_cut()
+        rows = self.sql("SELECT kind, location, lower(covered_positions), upper(covered_positions)"
+                        " FROM canonical.backup_inventory WHERE kind <> 'wal_segment' AND state = 'current'")
+        self.assertEqual({r[0] for r in rows}, set(replica_backup.KINDS))
+        self.assertEqual(len({r[2:] for r in rows}), 1)
+        self.assertEqual(len({Path(r[1]).parent for r in rows}), 1)
+        listed = self.call("backup_inventory")["result"]["replica_copies"]
+        self.assertEqual({item["kind"] for item in listed}, set(replica_backup.KINDS) | {"wal_segment"})
+        physical_key = x25519.Identity.from_str(self.second_kms.get_secret(replica_backup.SECRET).decode("ascii"))
+        keys_row = next(row for row in rows if row[0] == "key_inventory_snapshot")
+        decoded = json.loads(pyrage.decrypt((repository.root / keys_row[1]).read_bytes(), [physical_key]))
+        self.assertTrue(any(row["subject_ref"] == revision for row in decoded["inventory"]))
+        payload_row = next(row for row in rows if row[0] == "payload_snapshot")
+        sealed = pyrage.decrypt((repository.root / payload_row[1]).read_bytes(), [physical_key])
+        ref = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (revision,))[0][0]
+        _, digest, _ = ref.split(":")
+        with tarfile.open(fileobj=BytesIO(sealed)) as payloads:
+            self.assertEqual(payloads.extractfile(revision).read(), self.mirror.get(revision, digest))
+        self.assertEqual(self.sql("SHOW archive_timeout"), [("1min",)])
+        preview = self.deletion_preview(revision)
+        self.assertEqual(preview["notice"], "records you cannot see may depend on this")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion"), [(0,)])
+        finish = deletion.finish
+        observed = []
+
+        def inspect_requested(ops, identity, **kw):
+            observed.extend(state for state, in self.sql(
+                "SELECT state FROM canonical.deletion WHERE deletion_id = %s", (identity,)))
+            return finish(ops, identity, **kw)
+
+        with patch.object(deletion, "finish", side_effect=inspect_requested):
+            identity = self.confirm_preview(preview)
+        self.assertEqual(observed, ["requested"])
+        self.assertEqual(self.status(identity)["state"], "serving_blocked")
+        self.inst.purge.tick()
+        self.assertEqual(self.status(identity)["state"], "purging")
+        self.purge_to(identity, "purged_live")
+        copies = self.status(identity)["backups"]
+        self.assertTrue(copies)
+        self.assertTrue(all(c["rotation_due"] is not None for c in copies))
+        at = start + timedelta(days=7)
+        repository._rotate(self.inst, at)
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.backup_inventory WHERE exit_basis IS NULL"), [(0,)])
+        self.purge_to(identity, "complete")
+        self.assertEqual(self.sql("SELECT DISTINCT state FROM canonical.key_inventory WHERE subject_ref = %s"
+                                  " AND key_kind = 'unit_data'", (revision,)), [("destroyed",)])
+        for day in range(8):
+            at = start + timedelta(days=8 + day)
+            finish_cut()
+            if day == 0:
+                finish_cut()  # within the same UTC day, do not take another base
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.backup_inventory WHERE kind = 'base'"), [(9,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.backup_inventory WHERE exit_basis IS NULL"
+                                  " AND rotation_due <= %s", (at,)), [(0,)])
+        self.assertTrue(all(kinds == 3 for kinds, in self.sql(
+            "SELECT count(DISTINCT kind) FROM canonical.backup_inventory WHERE kind <> 'wal_segment'"
+            " GROUP BY split_part(location, '/', 1), covered_positions")))

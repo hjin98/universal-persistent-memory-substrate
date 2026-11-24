@@ -140,6 +140,11 @@ class ObjectStore:
         self.staging = os.path.join(root, "staging")
         self.objects = os.path.join(root, "objects")
 
+    def check_available(self) -> None:
+        for path, fd in ((self.staging, self._staging), (self.objects, self._objects)):
+            if not os.path.samestat(os.stat(path, follow_symlinks=False), os.fstat(fd)):
+                raise OSError("the bound object store has changed")
+
     def close(self) -> None:
         os.close(self._staging)
         os.close(self._objects)
@@ -198,6 +203,26 @@ class ObjectStore:
                 if _digest(data) == digest:
                     return Staged(run_id, unit, int(m["expiry"]), digest, len(data))
         return None
+
+    def read_staged(self, staged: Staged) -> bytes:
+        _check_ids(staged.run_id, staged.unit)
+        data = _read_regular(self._staging, staged.name)
+        if len(data) != staged.size or _digest(data) != staged.digest:
+            raise ObjectUnavailable(staged.unit, "staged_object_changed")
+        return data
+
+    def sync_staged(self, staged: Staged) -> None:
+        fd = os.open(staged.name, os.O_RDONLY | _NOFOLLOW, dir_fd=self._staging)
+        try:
+            self.read_staged(staged)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(self._staging)
+
+    def has_staged(self, units: set[str]) -> bool:
+        return any(match["unit"] in units for name in os.listdir(self._staging)
+                   if (match := _STAGED.fullmatch(name)))
 
     def require_staged(self, staged: Staged) -> None:
         """An unpublished unit cannot commit after its staging name has expired."""

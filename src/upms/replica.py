@@ -69,10 +69,12 @@ class Core:
     and an owner-private second key store on the local test host.
     """
 
-    def __init__(self, standby, log_copy, secondary_kms):
+    def __init__(self, standby, log_copy, secondary_kms, *, mirror=None, backups=None):
         self.standby = standby
         self.log_copy = log_copy
         self.secondary_kms = secondary_kms
+        self.mirror = mirror
+        self.backups = backups
         self.active = False
         self.kms_ready = False
         self.startup_pending = False
@@ -105,6 +107,11 @@ class Core:
 
         if self.startup_pending or not self.kms_ready:
             raise UpmsError("replica_unavailable")
+        if self.mirror is not None:
+            try:
+                self.mirror.check_available()
+            except OSError:
+                raise UpmsError("replica_unavailable") from None
         if conn.execute("SHOW synchronous_standby_names").fetchone() != (STANDBY_SETTING,):
             raise UpmsError("replica_unavailable")
         with self.standby.connect() as secondary:
@@ -134,6 +141,8 @@ class Core:
                 self.standby.confirm(secondary, conn, tenant)
 
     def status(self, conn, tenant, log, kms):
+        if self.log_conflicted:
+            return "log_conflict"
         if not self.active:
             return "disabled"
         if (self.startup_pending or self.startup_replay or self.configuration_pending

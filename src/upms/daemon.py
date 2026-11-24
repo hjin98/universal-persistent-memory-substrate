@@ -67,6 +67,7 @@ from dataclasses import dataclass, field
 import psycopg
 
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
+from . import mirror
 from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, purge, release, sessions
 from . import reconcile as archive_reconcile
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
@@ -78,7 +79,7 @@ from .logged import LoggedOperations
 from .objectstore import ObjectStore, ObjectUnavailable, STAGING_EXPIRY_SECONDS
 from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, request_id, write_frame
-from .recovery_log import CopyUnavailable, FileLogCopy, LogError, RecoveryLog, read_frames, reconcile
+from .recovery_log import CopyUnavailable, FileLogCopy, LogError, PositionConflict, RecoveryLog, read_frames, reconcile
 from .restore import LOG_KEY_SECRET, handlers, status as restore_status
 
 TRANSMITTERS = ("cli", "mcp")
@@ -107,6 +108,7 @@ class Instance:
             raise UpmsError("unauthenticated")          # an instance without its log key is not ours
         self.committer = Committer(self.core_conninfo, cfg.tenant, self.kms, derive_request_key(log_key))
         self.replica = self.committer.replica = replica
+        self.committer.replica_protection = self.protection if replica is not None else None
         self._log_key = log_key
         self.logged: LoggedOperations | None = None
         self.purge: purge.Controller | None = None
@@ -208,9 +210,22 @@ class Instance:
             self.complete_key_destructions()
             self.recover_payloads()
         self.replica.startup_replay = False
+        if mirror.pending_copy(self.committer) is not None:
+            with self.committer._commit_lock, psycopg.connect(self.core_conninfo, autocommit=True) as conn:
+                secondary = mirror.pending_copy(self.committer)
+                if secondary is not None and not mirror.current(conn, self.cfg.tenant, secondary):
+                    self.payload_repairs = capture.recover_publishes(self.committer, self.store)
+                    mirror.purge(secondary, mirror.tombstones(conn, self.cfg.tenant))
+            purge.resynchronized(self.committer)
 
-    def protection(self, conn):
+    def protection(self, conn, now=None):
         core = None if self.replica is None else self.replica.status(conn, self.cfg.tenant, self.logged.log, self.kms)
+        if self.replica is not None and self.replica.mirror is not None and core == "core_synchronized":
+            synchronized = mirror.current(conn, self.cfg.tenant, self.replica.mirror)
+            return backup.protection(conn, self.cfg.tenant, now=now, replica_core=core if synchronized else "resynchronizing",
+                                     replica_synchronized=synchronized)
+        if now is not None:
+            return backup.protection(conn, self.cfg.tenant, now=now, replica_core=core)
         return backup.protection(conn, self.cfg.tenant, replica_core=core)
 
     def configuration_applied(self) -> bool:
@@ -358,8 +373,12 @@ class Connection:
             replica = self.daemon.instance.replica
             if replica is not None and replica.startup_replay and op not in (
                     "ping", "status", "backup_status", "backup_config_set"):
+                if replica.log_conflicted:
+                    raise PositionConflict("replica log requires recovery")
                 raise UpmsError("recovery_log_unavailable", pending=True)
             return {"id": rid, "result": fn(self, args)}
+        except PositionConflict:
+            return {"id": rid, "error": "recovery_log_unavailable", "reason": "log_conflict"}
         except UpmsError as e:
             return {"id": rid, **e.to_dict()}
 
@@ -1309,6 +1328,8 @@ class Daemon:
             threading.Thread(target=self._rotate_keys, daemon=True).start()
         if self.instance.replica is not None:
             threading.Thread(target=self._retry_replica, daemon=True).start()
+            if self.instance.replica.backups is not None:
+                threading.Thread(target=self._replica_backups, daemon=True).start()
         while not self._stop.is_set():
             try:
                 sock, _ = self._listener.accept()
@@ -1365,6 +1386,16 @@ class Daemon:
                     self.instance.archives.tick()
                 except Exception as error:
                     _log("archive_retry", kind=type(error).__name__)
+            self._stop.wait(15)
+
+    def _replica_backups(self):
+        replica = self.instance.replica
+        while not self._stop.is_set():
+            if self.configured() and not replica.startup_replay:
+                try:
+                    replica.backups.tick(self.instance)
+                except Exception as error:
+                    _log("replica_backup_retry", kind=type(error).__name__)
             self._stop.wait(15)
 
     def _rotate_keys(self):
@@ -1537,7 +1568,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quota-bytes", type=int, default=64 << 30)
     ap.add_argument("--test-replica", nargs=3, metavar=("PG_SOCKET", "LOG_SOCKET", "KMS_FILE"),
                     help="bind the local second-cluster fixture to an already configured primary")
+    ap.add_argument("--test-replica-mirror", help="bind the fixture's secondary ciphertext directory")
+    ap.add_argument("--test-replica-backups", nargs=2, metavar=("SECONDARY_DIR", "PRIMARY_WAL_SPOOL"),
+                    help="bind the fixture's encrypted physical backup and completed-WAL paths")
     args = ap.parse_args(argv)
+    if args.test_replica_mirror and not args.test_replica:
+        ap.error("--test-replica-mirror requires --test-replica")
+    if args.test_replica_backups and not args.test_replica_mirror:
+        ap.error("--test-replica-backups requires --test-replica-mirror")
     try:
         disable_dumps()
     except (OSError, RuntimeError, ValueError, AttributeError):
@@ -1583,7 +1621,16 @@ def main(argv: list[str] | None = None) -> int:
 
             pg_socket, log_socket, kms_file = args.test_replica
             conninfo = make_conninfo(host=pg_socket, dbname=cfg.database, user="upms_core")
-            replica = Core(Standby(conninfo), LogClient(log_socket), crypto.LocalKeyStore(kms_file, create=False))
+            backups = None
+            if args.test_replica_backups:
+                from .replica_backup import Repository
+
+                root, spool_dir = args.test_replica_backups
+                replication_dsn = make_conninfo(host=cfg.pg_socket_dir, dbname=cfg.database, user="upms_backup")
+                backups = Repository(root=root, spool_dir=spool_dir, replication_dsn=replication_dsn)
+            replica = Core(Standby(conninfo), LogClient(log_socket), crypto.LocalKeyStore(kms_file, create=False),
+                           mirror=ObjectStore(args.test_replica_mirror) if args.test_replica_mirror else None,
+                           backups=backups)
         inst = Instance(cfg, failpoints=fp, sizer=sizer, replica=replica)
         try:
             inst.start()

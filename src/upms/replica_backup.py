@@ -1,0 +1,393 @@
+"""Physical replica backups and encrypted WAL, for a bound secondary repository.
+
+PostgreSQL's archive_command stages completed segments on the primary. Only
+encrypted objects cross to the secondary repository. A base's end LSN and
+the later canonical snapshot's LSN delimit the required archived WAL.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+import psycopg
+from psycopg.types.range import Range
+import pyrage
+from pyrage import x25519
+
+from . import archive, canonical, mirror
+from .capture import parse_payload_ref
+from .errors import UpmsError
+from .ids import is_id, new_id
+
+RETENTION = dt.timedelta(days=7)
+SECRET = "upms/physical_backup_key"
+WAL_NAME = re.compile(r"[A-F0-9]{24}")
+KINDS = ("base", "payload_snapshot", "key_inventory_snapshot")
+NAMES = ("base.age", "payloads.age", "keys.age")
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def day_due(last, at):
+    return last is None or last.astimezone(dt.timezone.utc).date() < at.astimezone(dt.timezone.utc).date()
+
+
+def lsn_bytes(value):
+    high, low = value.split("/")
+    return (int(high, 16) << 32) | int(low, 16)
+
+
+def wal_names(timeline, start, end, segment_bytes):
+    """Cover the interval after the base's streamed WAL through the cut."""
+    first, last = lsn_bytes(start), lsn_bytes(end)
+    if first > last:
+        raise ValueError("the backup ends after its bound cut")
+    per_log = (1 << 32) // segment_bytes
+    return [f"{timeline:08X}{number // per_log:08X}{number % per_log:08X}"
+            for number in range(first // segment_bytes, last // segment_bytes + 1)]
+
+
+def cut_wal_is_present(root, segments):
+    return all((root / (name + ".age")).is_file() for name in segments)
+
+
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _publish(source, dest):
+    """Atomically install immutable bytes and verify an earlier attempt on retry."""
+    if not dest.is_file():
+        with tempfile.NamedTemporaryFile(dir=dest.parent) as output, source.open("rb") as file:
+            shutil.copyfileobj(file, output, 1 << 20)
+            output.flush()
+            os.fsync(output.fileno())
+            try:
+                os.link(output.name, dest)
+            except FileExistsError:
+                pass
+    if _digest(source) != _digest(dest):
+        raise UpmsError("archive_failed", reason="verification_failed", part="physical_backup")
+    with dest.open("rb") as file:
+        os.fsync(file.fileno())
+    _sync_dir(dest.parent)
+
+
+def spool(segment, filename, directory):
+    """The primary's archive command. PostgreSQL retains WAL until this succeeds."""
+    if not WAL_NAME.fullmatch(filename):
+        # Timeline changes need their own recovery boundary; do not claim a
+        # history file or a nonstandard segment was archived.
+        raise ValueError("unsupported WAL archive name")
+    _publish(Path(segment), Path(directory) / filename)
+
+
+def _seal(source, dest, recipient):
+    with source.open("rb") as file, dest.open("wb") as output:
+        pyrage.encrypt_io(file, output, [recipient])
+        output.flush()
+        os.fsync(output.fileno())
+
+
+class Repository:
+    def __init__(self, *, root, spool_dir, replication_dsn, clock=now):
+        self.root = Path(root)
+        self.spool = Path(spool_dir)
+        self.replication_dsn = replication_dsn
+        self.clock = clock
+
+    def tick(self, instance):
+        replica = instance.replica
+        if not replica.active or replica.mirror is None or not replica.kms_ready:
+            return
+        tenant = instance.cfg.tenant
+        with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
+            settings = dict(conn.execute(
+                "SELECT name, setting FROM pg_settings WHERE name IN ('archive_mode', 'archive_timeout')"))
+            if settings != {"archive_mode": "on", "archive_timeout": "60"}:
+                raise UpmsError("archive_failed", reason="incomplete", part="wal_configuration")
+            last_due = conn.execute(
+                "SELECT max(rotation_due) FROM canonical.backup_inventory"
+                " WHERE tenant_id = %s AND kind = 'base' AND current_at IS NOT NULL",
+                (tenant,)).fetchone()[0]
+
+        at = self.clock().astimezone(dt.timezone.utc)
+        last = None if last_due is None else last_due.astimezone(dt.timezone.utc) - RETENTION
+        work = Path(instance.cfg.data_dir) / "replica-backup"
+        work.mkdir(mode=0o700, exist_ok=True)
+        _sync_dir(work.parent)
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        _sync_dir(self.root.parent)
+        for child in work.glob("building-*"):
+            if is_id(child.name.removeprefix("building-")) and child.is_dir():
+                shutil.rmtree(child)
+        _sync_dir(work)
+        key = instance.kms.get_secret(SECRET)
+        if key is None:
+            # Serialize the first encryption-key creation with replica disable.
+            with instance.committer._commit_lock:
+                if not replica.active:
+                    return
+                key = instance.kms.get_secret(SECRET)
+                if key is None:
+                    key = str(x25519.Identity.generate()).encode("ascii")
+                    instance.kms.put_secret(SECRET, key)
+        recipient = x25519.Identity.from_str(key.decode("ascii")).to_public()
+        pending = work / "pending"
+        with instance.committer._commit_lock:
+            if not replica.active:
+                return
+            if pending.is_dir():
+                index = json.loads((pending / "index.json").read_bytes())
+                if dt.datetime.fromisoformat(index["due"]) <= at:
+                    shutil.rmtree(pending)
+                    _sync_dir(work)
+            self._rotate(instance, at)
+            self._send_wal(instance, work, recipient, at)
+        if not pending.is_dir() and day_due(last, at):
+            self._build(instance, work, pending, recipient, at)
+        with instance.committer._commit_lock:
+            if replica.active and pending.is_dir():
+                self._finish(instance, pending)
+
+    def _build(self, instance, work, pending, recipient, at):
+        tenant = instance.cfg.tenant
+        identity = new_id()
+        due = at + RETENTION
+        scratch = work / ("building-" + identity)
+        with instance.committer._commit_lock:
+            if not instance.replica.active:
+                return
+
+            def stage(txn):
+                # A physical base copies pages while PostgreSQL is still
+                # accepting commits. Its custody holds start before that copy.
+                for kind, name in zip(KINDS, NAMES):
+                    self._inventory(txn, kind, f"{identity}/{name}", Range(None, None), at, due, state="staged")
+            instance.committer.internal(stage)
+        scratch.mkdir(mode=0o700)
+        _sync_dir(work)
+        try:
+            base, files, ready = (scratch / name for name in ("base", "files", "ready"))
+            files.mkdir()
+            ready.mkdir(mode=0o700)
+            admission = archive.Admission(instance.cfg.data_dir)
+            with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
+                if conn.execute("SELECT count(*) FROM upms_meta.tenant").fetchone() != (1,):
+                    raise UpmsError("archive_failed", reason="incomplete", part="tenant")
+                estimate = conn.execute(
+                    "SELECT coalesce(sum(pg_database_size(oid)), 0) FROM pg_database WHERE datallowconn").fetchone()[0]
+            admission.require(int(estimate))
+            pg_bin = instance.cfg.pg_bin
+            def pg(args):
+                if subprocess.run([str(Path(pg_bin) / "pg_basebackup"), *args],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=3600, check=False).returncode:
+                    raise UpmsError("archive_failed", reason="incomplete", part="base")
+            pg(["-d", self.replication_dsn, "-D", str(base), "--format=tar", "--gzip",
+                "--checkpoint=fast", "--wal-method=stream", "--no-password"])
+            ranges = json.loads((base / "backup_manifest").read_bytes())["WAL-Ranges"]
+            if len(ranges) != 1:
+                raise UpmsError("archive_failed", reason="incomplete", part="wal_timeline")
+
+            with instance.committer._commit_lock, psycopg.connect(instance.core_conninfo) as conn:
+                if not instance.replica.active:
+                    return
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                if conn.execute("SELECT count(*) FROM upms_meta.tenant").fetchone() != (1,):
+                    raise UpmsError("archive_failed", reason="incomplete", part="tenant")
+                cut, cut_at, end, segment_bytes = conn.execute(
+                    "SELECT last_position, clock_timestamp(), pg_current_wal_insert_lsn()::text,"
+                    " pg_size_bytes(current_setting('wal_segment_size')) FROM upms_meta.tenant"
+                    " WHERE tenant_id = %s", (tenant,)).fetchone()
+                segment = ranges[0]
+                needed = wal_names(segment["Timeline"], segment["End-LSN"], end, segment_bytes)
+                with tarfile.open(files / "payloads.tar", "w") as tar:
+                    for _, ref in mirror.live_references(conn, tenant):
+                        unit, digest, _ = parse_payload_ref(ref)
+                        ciphertext = instance.store.get(unit, digest)
+                        admission.require(len(ciphertext))
+                        staged = scratch / unit
+                        staged.write_bytes(ciphertext)
+                        tar.add(staged, arcname=unit)
+                        staged.unlink()
+                inventory = conn.execute(
+                    "SELECT array_agg(DISTINCT scope_key_ref), coalesce(jsonb_agg(to_jsonb(k)), '[]')"
+                    " FROM canonical.key_inventory k WHERE tenant_id = %s AND state <> 'destroyed'",
+                    (tenant,)).fetchone()
+                scopes = {ref for ref, in conn.execute(
+                    "SELECT scope_key_ref FROM canonical.scope WHERE tenant_id = %s", (tenant,))}
+                wrapped = instance.kms.export_scope_keys(sorted(scopes | set(inventory[0] or [])))
+                data = canonical.dumps({"scope_keys": wrapped, "inventory": inventory[1]})
+                admission.require(len(data))
+                archive._write_file(str(ready / "keys.age"), pyrage.encrypt(data, [recipient]))
+
+            with tarfile.open(files / "base.tar", "w") as tar:
+                for entry in sorted(base.iterdir()):
+                    admission.require(entry.stat().st_size)
+                    tar.add(entry, arcname=entry.name)
+            for filename, encrypted in zip(("base.tar", "payloads.tar"), NAMES[:2]):
+                source = files / filename
+                admission.require(source.stat().st_size)
+                _seal(source, ready / encrypted, recipient)
+            index = {"id": identity, "cut": cut, "cut_at": cut_at.astimezone(dt.timezone.utc).isoformat(),
+                     "lsn": end, "wal": needed, "due": due.isoformat()}
+            (files / "cut.json").write_bytes(canonical.dumps(index))
+            _seal(files / "cut.json", ready / "cut.age", recipient)
+            archive._write_file(str(ready / "index.json"), canonical.dumps(index))
+            _sync_dir(ready)
+            os.rename(ready, pending)
+            _sync_dir(work)
+        finally:
+            shutil.rmtree(scratch)
+            _sync_dir(work)
+
+    def _send_wal(self, instance, work, recipient, at):
+        for segment in sorted(self.spool.iterdir()):
+            if not WAL_NAME.fullmatch(segment.name):
+                continue
+            dest = self.root / (segment.name + ".age")
+            with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
+                found = conn.execute(
+                    "SELECT state, exit_basis FROM canonical.backup_inventory WHERE tenant_id = %s"
+                    " AND kind = 'wal_segment' AND location = %s AND target = 'secondary'",
+                    (instance.cfg.tenant, dest.name)).fetchone()
+            if found == ("current", None) and not dest.is_file():
+                raise UpmsError("archive_failed", reason="incomplete", part="wal_copy")
+            staged = work / dest.name
+            if found is None:
+                def record(txn):
+                    self._inventory(txn, "wal_segment", dest.name, Range(0, txn.position + 1),
+                                    at, at + RETENTION, state="staged")
+                instance.committer.internal(record)
+            if found is None or found == ("staged", None):
+                # Retain an encrypted staging file across an uncertain publish.
+                # Encrypting the same segment again produces different bytes.
+                if not staged.is_file():
+                    with tempfile.TemporaryDirectory(dir=work) as folder:
+                        candidate = Path(folder) / "sealed"
+                        _seal(segment, candidate, recipient)
+                        os.replace(candidate, staged)
+                        _sync_dir(work)
+                _publish(staged, dest)
+                instance.committer.internal(lambda txn: txn.conn.execute(
+                    "UPDATE canonical.backup_inventory SET state = 'current', state_at = %s, current_at = %s"
+                    " WHERE tenant_id = %s AND location = %s AND target = 'secondary' AND state = 'staged'",
+                    (txn.committed_at, txn.committed_at, txn.tenant_id, dest.name)))
+            staged.unlink(missing_ok=True)
+            segment.unlink()
+            _sync_dir(self.spool)
+        _sync_dir(work)
+
+    def _finish(self, instance, pending):
+        index = json.loads((pending / "index.json").read_bytes())
+        if not is_id(index["id"]) or any(not WAL_NAME.fullmatch(wal) for wal in index["wal"]):
+            raise UpmsError("archive_failed", reason="verification_failed", part="recovery_cut")
+        identity = index["id"]
+
+        locations = [f"{identity}/{name}" for name in NAMES]
+        with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
+            rows = dict(conn.execute("SELECT location, state FROM canonical.backup_inventory WHERE tenant_id = %s"
+                                     " AND location = ANY(%s) AND target = 'secondary'",
+                                     (instance.cfg.tenant, locations)))
+        if set(rows) != set(locations) or set(rows.values()) not in ({"staged"}, {"current"}):
+            raise UpmsError("archive_failed", reason="verification_failed", part="backup_inventory")
+        if not cut_wal_is_present(self.root, index["wal"]):
+            return
+        dest = self.root / identity
+        dest.mkdir(mode=0o700, exist_ok=True)
+        _sync_dir(dest.parent)
+        for name in (*NAMES, "cut.age"):
+            _publish(pending / name, dest / name)
+        if set(rows.values()) == {"staged"}:
+            cut = index["cut"]
+
+            def finish(txn):
+                txn.conn.execute(
+                    "UPDATE canonical.backup_inventory SET state = 'current', state_at = %s, current_at = %s,"
+                    " covered_positions = %s, cut_at = %s WHERE tenant_id = %s AND location = ANY(%s)"
+                    " AND state = 'staged' AND target = 'secondary'",
+                    (txn.committed_at, txn.committed_at, Range(cut, cut + 1),
+                     dt.datetime.fromisoformat(index["cut_at"]), txn.tenant_id, locations))
+            instance.committer.internal(finish)
+        shutil.rmtree(pending)
+        _sync_dir(pending.parent)
+
+    @staticmethod
+    def _inventory(txn, kind, path, positions, cut_at, due, *, state="current"):
+        txn.insert("backup_inventory", {"backup_id": new_id(), "kind": kind, "location": path, "target": "secondary",
+                                        "covered_positions": positions, "rotation_due": due, "cut_at": cut_at,
+                                        "state": state, "state_at": txn.committed_at, "may_exist": True,
+                                        "current_at": txn.committed_at if state == "current" else None})
+
+    @staticmethod
+    def inventory(conn, tenant):
+        return [{"backup_id": identity, "kind": kind, "location": location, "state": state,
+                 "covered_positions": [positions.lower, positions.upper], "exit_basis": basis,
+                 "rotation_due": due.astimezone(dt.timezone.utc).isoformat()}
+                for identity, kind, location, state, positions, basis, due in conn.execute(
+                    "SELECT backup_id, kind, location, state, covered_positions, exit_basis, rotation_due"
+                    " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
+                    " AND target = 'secondary' ORDER BY rotation_due, kind, location", (tenant,))]
+
+    def _rotate(self, instance, at):
+        with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
+            due = conn.execute(
+                "SELECT backup_id, location, kind FROM canonical.backup_inventory WHERE tenant_id = %s"
+                " AND kind <> 'archive' AND target = 'secondary'"
+                " AND exit_basis IS NULL AND rotation_due <= %s", (instance.cfg.tenant, at)).fetchall()
+        identities = []
+        for identity, location, kind in due:
+            path = Path(location)
+            if kind == "wal_segment" and len(path.parts) == 1 and WAL_NAME.fullmatch(path.stem) and path.suffix == ".age":
+                (self.root / path).unlink(missing_ok=True)
+            elif kind in KINDS and len(path.parts) == 2 and is_id(path.parts[0]) and path.name in NAMES:
+                bundle = self.root / path.parts[0]
+                if bundle.exists():
+                    shutil.rmtree(bundle)
+            else:
+                continue
+            identities.append(identity)
+        if identities:
+            _sync_dir(self.root)
+            instance.committer.internal(lambda txn: txn.conn.execute(
+                "UPDATE canonical.backup_inventory SET state = 'removed', may_exist = false,"
+                " exit_basis = 'verified_removal', state_at = %s WHERE tenant_id = %s AND backup_id = ANY(%s)",
+                (txn.committed_at, txn.tenant_id, identities)))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("segment")
+    parser.add_argument("filename")
+    parser.add_argument("directory")
+    args = parser.parse_args()
+    try:
+        spool(args.segment, args.filename, args.directory)
+    except (OSError, ValueError, UpmsError):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

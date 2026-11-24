@@ -373,7 +373,7 @@ PIN_MARGIN_SECONDS = 300            # a build aborts this long before its pin wo
 def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, kms,
           log: rl.RecoveryLog, log_key: bytes, recovery_public_key: str, staging_root: str,
           pg_bin: str, admission: Admission, prefix_deadline_s: float = PREFIX_DEADLINE_SECONDS,
-          poll_s: float = 0.2,
+          poll_s: float = 0.2, protection_view=None,
           hook: Callable[[str], None] = lambda point: None,
           clock: Callable[[], float] = time.monotonic,
           archive_id: str | None = None, created: _dt.datetime | None = None,
@@ -420,7 +420,7 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
                            kms=kms, log=log, log_key=log_key, signing_private=signing_private,
                            recovery_public_key=recovery_public_key, workdir=workdir, pg_bin=pg_bin,
                            prefix_deadline_s=prefix_deadline_s, poll_s=poll_s,
-                           hook=hook, clock=clock,
+                           hook=hook, clock=clock, protection_view=protection_view,
                            archive_id=archive_id, created=created, name=name, meta=meta, pin_key=key,
                            admission=admission, deadline=deadline)
         except BaseException:
@@ -458,7 +458,7 @@ def _encrypt_bytes(data: bytes, recipient: str) -> bytes:
 
 def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_private,
            recovery_public_key, workdir, pg_bin, prefix_deadline_s, poll_s, hook,
-           clock, archive_id, created, name, meta, admission, deadline, pin_key=None) -> Built:
+           clock, archive_id, created, name, meta, admission, deadline, pin_key=None, protection_view=None) -> Built:
     from .backup import protection
 
     parts = os.path.join(workdir, "parts")
@@ -532,7 +532,10 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
                       "SELECT revision_no, replica_enabled, targets, recovery_public_key,"
                       " signing_public_key FROM canonical.backup_config WHERE tenant_id = %s"
                       " ORDER BY revision_no", (tenant_id,))]
-        protection_at_cut = protection(snap, tenant_id, now=cut_at)
+        if protection_view is None:
+            protection_at_cut = protection(snap, tenant_id, now=cut_at)
+        else:
+            protection_at_cut = protection_view(snap, now=cut_at)
         snap.execute("COMMIT")
     # The key part is encrypted to the recovery key before it is written: no unwrapped key is
     # ever on disk, even if the process dies before the archive is sealed (F-I5B-03).

@@ -60,9 +60,11 @@ class DbCase(unittest.TestCase):
 class ReplicaDbCase(DbCase):
     """An isolated primary and physical standby, discarded even after fixture failure."""
 
+    archive_wal = False
+
     @classmethod
     def setUpClass(cls):
-        primary = Cluster(primary_for_replica=True)
+        primary = Cluster(primary_for_replica=True, archive_wal=cls.archive_wal)
         cls.addClassCleanup(primary.stop)
         cls.primary = primary.start()
         cls.dbname = primary.create_database("t_" + new_id()[:12])

@@ -382,7 +382,10 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 else:
                     as_of = snapshot_time
                 if level == "L0" and revision is None:
-                    warning = backup.protection(scan, tenant, now=when)["l0_line"]
+                    if getattr(committer, "replica_protection", None) is not None:
+                        warning = committer.replica_protection(scan, now=when)["l0_line"]
+                    else:
+                        warning = backup.protection(scan, tenant, now=when)["l0_line"]
                     if warning:
                         lines.append(state.line("Backup", home_scope, {"kind": "backup_warning", "status": warning},
                                                 [], identity="backup"))

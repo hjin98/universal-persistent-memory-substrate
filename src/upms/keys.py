@@ -30,6 +30,8 @@ archive copy holding it may still exist.
 """
 from __future__ import annotations
 
+import datetime as _dt
+
 from typing import Callable
 
 import psycopg
@@ -389,7 +391,9 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     - ``archive``: an archive copy that may still exist and was cut after the key version was
       created, with its ``state`` and the scope-key version its key part wraps it under.
 
-    The pilot has no replica (profile §3.5), so no ``replica`` copy occurs.
+    - ``replica``: the standby may hold the wrapped version across a disable.
+    - ``backup``: physical bases, archived WAL and matching key snapshots whose
+      coverage may retain the version.
     """
     row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position FROM canonical.key_inventory"
                        " WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
@@ -437,6 +441,23 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
         out.append({"kind": "archive", "backup_id": r[0], "archive_id": r[1], "target_id": r[2],
                     "name": r[3], "cut": r[4], "state": r[5], "wrapper": wrapper,
                     "closure": r[6] or {"closure": "unknown"}})
+    configured, disabled_at = conn.execute(
+        "SELECT (SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = %s"
+        " ORDER BY revision_no DESC LIMIT 1), max(commit_position) FILTER (WHERE was AND NOT replica_enabled)"
+        " FROM (SELECT replica_enabled, commit_position, lag(replica_enabled) OVER (ORDER BY revision_no) AS was"
+        " FROM canonical.backup_config WHERE tenant_id = %s) revisions", (tenant_id, tenant_id)).fetchone()
+    if configured and destroyed is None or (disabled_at is not None and created <= disabled_at
+                                            and (destroyed is None or disabled_at < destroyed)):
+        out.append({"kind": "replica", "identity": "standby",
+                    "state": "enabled" if configured else "disabled", "recoverable": None})
+    for identity, kind, cut, state, due in conn.execute(
+            "SELECT backup_id, kind, lower(covered_positions), state, rotation_due"
+            " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
+            " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
+            " AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)"
+            " ORDER BY backup_id", (tenant_id, created, destroyed, destroyed)):
+        out.append({"kind": "backup", "backup_id": identity, "copy_kind": kind, "cut": cut, "state": state,
+                    "rotation_due": None if due is None else due.astimezone(_dt.timezone.utc).isoformat()})
     out.extend(item for item in reconcile.source_copies(conn, tenant_id, created, destroyed)
                if item["may_exist"])
     for record in reconcile.provider_entries(conn, tenant_id):
@@ -492,6 +513,15 @@ def destroy_retired(txn):
         elif _derived_in_use(conn, tenant, kind, subject, version):
             continue
         attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
+        if kind == "unit_data":
+            from .deletion import _row, secondary_copies
+
+            deletions = conn.execute(
+                "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s AND units @> %s",
+                (tenant, Jsonb([{"ref": subject}]))).fetchall()
+            if any(copy["may_exist"] for identity, in deletions
+                   for copy in secondary_copies(conn, tenant, _row(conn, tenant, identity))):
+                continue
         # Cuts after live retirement still carry the wrapped key until destruction.
         if (_staging_holding(conn, tenant, created, destroyed)
                 or _archive_copies_holding(conn, tenant, created, destroyed)):

@@ -9,6 +9,7 @@ from cryptography.exceptions import InvalidTag
 from psycopg.types.json import Jsonb
 
 from . import archive, crypto, deletion, e2, index, keys, lexical
+from . import mirror
 from .errors import UpmsError
 from .ids import new_id
 from .index_jobs import table, worker_lock
@@ -48,7 +49,12 @@ def debt(conn, tenant):
                   coalesce((SELECT sum(size) FROM bodies JOIN segments ON segments.id = bodies.segment_id), 0),
                   (SELECT count(*) FROM bodies JOIN segments ON segments.id = bodies.segment_id)""",
         (tenant, list(LIVE_STATES), tenant, tenant, tenant)).fetchone()
-    return {"bytes": int(bytes_), "segments": segments, "mirror_objects": 0}
+    waiting = conn.execute(
+        "SELECT count(*) FROM canonical.deletion d CROSS JOIN LATERAL jsonb_array_elements(d.units) unit"
+        " WHERE d.tenant_id = %s AND d.state = ANY(%s) AND d.purged_position IS NULL"
+        " AND (SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = d.tenant_id"
+        "      ORDER BY revision_no DESC LIMIT 1)", (tenant, list(LIVE_STATES))).fetchone()[0]
+    return {"bytes": int(bytes_), "segments": segments, "mirror_objects": waiting}
 
 
 def rewrite_postings(postings, surviving):
@@ -170,7 +176,18 @@ def _step(txn, jobs, store, row, hook):
     # No cleanup may claim replica completion before the mirror/replay owners exist.
     config = conn.execute("SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = %s"
                           " ORDER BY revision_no DESC LIMIT 1", (tenant,)).fetchone()
-    if config == (True,):
+    secondary = mirror.pending_copy(txn._committer)
+    if config == (True,) and secondary is None:
+        return
+    if row["purged_position"] is not None:
+        # The committer's transaction admission has checked replay of the
+        # earlier purge commit. Publish that evidence in a separate commit.
+        surfaces = [s for s in row["surfaces"] if s["surface"] != "standby"]
+        if secondary is not None:
+            surfaces.append({"surface": "standby", "state": "complete",
+                             "position": row["purged_position"], "committed_at": deletion._utc(txn.committed_at)})
+        conn.execute("UPDATE canonical.deletion SET state = 'purged_live', surfaces = %s"
+                     " WHERE tenant_id = %s AND deletion_id = %s", (Jsonb(surfaces), tenant, identity))
         return
     scopes = set(row["barrier_cutoff"])
     for scope in sorted(scopes):
@@ -197,6 +214,12 @@ def _step(txn, jobs, store, row, hook):
         conn.execute(f"DELETE FROM {table(tier, 'body')} b WHERE b.tenant_id = %s AND b.scope_id = ANY(%s)"
                      " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.tenant_id = b.tenant_id"
                      " AND s.segment_id = b.segment_id AND s.state = 'published')", (tenant, sorted(scopes)))
+    if secondary is not None:
+        try:
+            hook("purge.before_mirror")
+            mirror.purge(secondary, set(refs))
+        except (OSError, ObjectUnavailable) as error:
+            raise UpmsError("payload_unavailable", reason="mirror") from error
     store.remove_staged(set(refs))
     for ref in refs:
         store.remove(ref)
@@ -208,8 +231,50 @@ def _step(txn, jobs, store, row, hook):
                          "committed_at": deletion._utc(txn.committed_at)})
     surfaces += [{"surface": "keys", "state": "destroy_pending"},
                  {"surface": "logs", "state": "content_free"}]
-    conn.execute("UPDATE canonical.deletion SET state = 'purged_live', purged_position = %s, surfaces = %s"
-                 " WHERE tenant_id = %s AND deletion_id = %s", (txn.position, Jsonb(surfaces), tenant, identity))
+    state = "purged_live"
+    if secondary is not None:
+        at = deletion._utc(txn.committed_at)
+        surfaces = [s for s in surfaces if s["surface"] not in deletion.REPLICA_SURFACES]
+        surfaces.extend({"surface": name, "state": "complete", "committed_at": at}
+                        for name in ("mirror", "mirror_staging"))
+        surfaces.append({"surface": "standby", "state": "pending", "position": txn.position})
+        state = "purging"
+    conn.execute("UPDATE canonical.deletion SET state = %s, purged_position = %s, surfaces = %s"
+                 " WHERE tenant_id = %s AND deletion_id = %s", (state, txn.position, Jsonb(surfaces), tenant, identity))
+
+
+def resynchronized(committer):
+    """Record exits for disabled copies after mirror purge and standby replay."""
+    secondary = mirror.pending_copy(committer)
+    if secondary is None:
+        return
+    tenant = committer.tenant_id
+    with psycopg.connect(committer.conninfo, autocommit=True) as conn:
+        ids = [ref for ref, in conn.execute(
+            "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
+            " AND purged_position IS NOT NULL AND state = 'purged_live'", (tenant,))]
+        pending = [identity for identity in ids if any(
+            item["may_exist"] for item in deletion.secondary_copies(
+                conn, tenant, deletion._row(conn, tenant, identity)))]
+    if not pending:
+        return
+
+    def record(txn):
+        active = mirror.pending_copy(committer)
+        if active is None:
+            return
+        for identity in pending:
+            row = deletion._row(txn.conn, tenant, identity)
+            units = {unit["ref"] for unit in row["units"]}
+            if active.has_staged(units) or any(active.exists(unit) for unit in units):
+                continue
+            surfaces = [s for s in row["surfaces"] if s["surface"] not in deletion.REPLICA_SURFACES]
+            surfaces.extend({"surface": name, "state": "complete", "position": row["purged_position"],
+                             "committed_at": deletion._utc(txn.committed_at)} for name in deletion.REPLICA_SURFACES)
+            txn.conn.execute("UPDATE canonical.deletion SET surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
+                             (Jsonb(surfaces), tenant, identity))
+
+    committer.internal(record)
 
 
 class Controller:
@@ -300,11 +365,12 @@ class Controller:
         except (crypto.KmsUnavailable, InvalidTag, ObjectUnavailable, OSError, ValueError, UpmsError) as error:
             if isinstance(error, UpmsError) and error.code != "payload_unavailable":
                 raise
-            reason = ("kms" if isinstance(error, crypto.KmsUnavailable)
-                      or getattr(error, "fields", {}).get("reason") == "kms" else "live_surface")
+            detail = getattr(error, "fields", {}).get("reason")
+            reason = ("kms" if isinstance(error, crypto.KmsUnavailable) or detail == "kms"
+                      else "mirror" if detail == "mirror" else "live_surface")
             def failed(txn):
                 row = deletion._row(txn.conn, txn.tenant_id, identity)
-                surface = "keys" if reason == "kms" else "payload"
+                surface = {"kms": "keys", "mirror": "mirror"}.get(reason, "payload")
                 if row["rewrite_segments"]:
                     found = txn.conn.execute("SELECT tier FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s",
                                              (txn.tenant_id, row["rewrite_segments"][0])).fetchone()
@@ -312,6 +378,8 @@ class Controller:
                         surface = found[0]
                 evidence = [{**s, "state": "failed", "reason": reason} if s["surface"] == surface else s
                             for s in row["surfaces"]]
+                if reason == "mirror" and not any(s["surface"] == "mirror" for s in evidence):
+                    evidence.append({"surface": "mirror", "state": "failed", "reason": reason})
                 txn.conn.execute("UPDATE canonical.deletion SET state = 'purge_failed', reason_class = %s,"
                                  " surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
                                  (reason, Jsonb(evidence), txn.tenant_id, identity))

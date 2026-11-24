@@ -9,6 +9,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from . import authz, canonical, capture, checkpoint, coordination, crypto, reads, release, rendering
+from . import mirror
 from .errors import UpmsError
 from .objectstore import ObjectUnavailable
 from .ids import is_id, new_id
@@ -406,6 +407,7 @@ class Barrier:
         run = new_id()
         sealed = crypto.seal(key, txn.tenant_id, revision, "payload", raw)
         staged = self.store.stage(run, revision, sealed)
+        mirror.stage(self.store, mirror.pending_copy(txn._committer), staged)
         try:
             self.store.require_staged(staged)
         except ObjectUnavailable:

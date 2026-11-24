@@ -599,6 +599,39 @@ def seal_pending_receipt(committer, result_id):
     committer.internal(seal)
 
 
+REPLICA_SURFACES = ("mirror", "mirror_staging", "standby")
+
+
+def _secondary_id(deletion_id, surface):
+    import base64
+    import hashlib
+
+    digest = hashlib.sha256(f"upms/secondary-copy/{deletion_id}/{surface}".encode()).digest()
+    return base64.b32encode(digest[:16]).decode("ascii").rstrip("=").lower()
+
+
+def secondary_copies(conn, tenant, row):
+    """A disable leaves custody behind until the corresponding verified purge or attestation."""
+    prior = conn.execute(
+        "SELECT max(commit_position) FROM ("
+        " SELECT commit_position, replica_enabled, lag(replica_enabled) OVER (ORDER BY revision_no) AS was"
+        " FROM canonical.backup_config WHERE tenant_id = %s) revisions"
+        " WHERE NOT replica_enabled AND was", (tenant,)).fetchone()[0]
+    if prior is None or not any(unit["created"] <= prior for unit in row["units"]):
+        return []
+    surfaces = {s["surface"]: s for s in row["surfaces"]}
+    attested = {a.get("copy") for a in row["attestations"] if a["kind"] == "attest_copy"}
+    out = []
+    for name in REPLICA_SURFACES:
+        identity = _secondary_id(row["deletion_id"], name)
+        verified = surfaces.get(name, {}).get("state") == "complete"
+        basis = "verified_removal" if verified else "attested" if identity in attested else None
+        out.append({"copy": identity, "kind": "secondary", "target": name, "may_exist": basis is None,
+                    "state": "removed" if verified else "attested_destroyed" if basis else "unreachable",
+                    "exit_basis": basis, "rotation_due": None})
+    return out
+
+
 def _copies(conn, tenant, row):
     created = min((unit["created"] for unit in row["units"]), default=row["commit_position"])
     copy_until = row["purged_position"]
@@ -643,6 +676,7 @@ def _copies(conn, tenant, row):
                 copy["exit_notice"] = reconcile.POLICY_NOTICE
             backups.append(copy)
     backups.extend(reconcile.source_copies(conn, tenant, created, copy_until))
+    backups.extend(secondary_copies(conn, tenant, row))
     unresolved = [ref for ref, in conn.execute(
         "SELECT restore_id FROM canonical.unresolved_copy WHERE tenant_id = %s AND state = 'open'"
         " ORDER BY restore_id", (tenant,))]
@@ -699,8 +733,13 @@ def _status(conn, tenant, caller, row):
                 surface["state"] = "destroyed"
     config = conn.execute("SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = %s"
                           " ORDER BY revision_no DESC LIMIT 1", (tenant,)).fetchone()
+    observed = {s["surface"] for s in surfaces}
+    for copy in backups:
+        if copy["kind"] == "secondary" and copy["target"] not in observed:
+            surfaces.append({"surface": copy["target"], "state": "listed_copy", "copy": copy["copy"]})
+            observed.add(copy["target"])
     if config == (True,):
-        surfaces += [{"surface": name, "state": "pending"} for name in ("mirror", "mirror_staging", "standby")]
+        surfaces += [{"surface": name, "state": "pending"} for name in REPLICA_SURFACES if name not in observed]
     if not any(item["surface"] == "result_records" for item in surfaces) and row["barrier_at"] is not None:
         state = "complete" if row["purged_position"] is not None else "pending"
         surfaces.append({"surface": "result_records", "state": state})

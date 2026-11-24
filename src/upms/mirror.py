@@ -1,0 +1,88 @@
+"""Payload operations on the bound secondary store."""
+from __future__ import annotations
+
+from .errors import UpmsError
+from .objectstore import ObjectConflict, ObjectUnavailable
+
+
+def pending_copy(committer):
+    """The secondary payload store for the current committed mode."""
+    replica = committer.replica
+    return replica.mirror if replica is not None and replica.active else None
+
+
+def stage(store, secondary, staged):
+    if secondary is None:
+        return
+    try:
+        secondary.check_available()
+        try:
+            secondary.make_durable(staged.unit, staged.digest)
+        except ObjectUnavailable:
+            found = secondary.find_staged(staged.run_id, staged.unit, staged.digest)
+            if found is None:
+                secondary.stage(staged.run_id, staged.unit, store.read_staged(staged))
+            else:
+                secondary.sync_staged(found)
+    except (OSError, ObjectUnavailable, ObjectConflict):
+        raise UpmsError("replica_unavailable") from None
+
+
+def publish(secondary, unit, digest, run):
+    try:
+        secondary.check_available()
+        try:
+            secondary.make_durable(unit, digest)
+        except ObjectUnavailable:
+            staged = secondary.find_staged(run, unit, digest)
+            if staged is None:
+                raise
+            secondary.publish(staged)
+    except (OSError, ObjectUnavailable, ObjectConflict):
+        raise UpmsError("replica_unavailable") from None
+
+
+def copy(source, destination, unit, digest, run):
+    """Copy only ciphertext verified under the canonical payload reference."""
+    source.check_available()
+    destination.check_available()
+    try:
+        destination.make_durable(unit, digest)
+    except ObjectUnavailable:
+        destination.publish(destination.stage(run, unit, source.get(unit, digest)))
+
+
+def live_references(conn, tenant):
+    return conn.execute(
+        "SELECT e.revision_id, e.payload_ref FROM canonical.event e"
+        " JOIN canonical.record r USING (tenant_id, revision_id) WHERE e.tenant_id = %s"
+        " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = e.tenant_id"
+        " AND t.logical_or_revision_id IN (e.revision_id, r.logical_id))", (tenant,))
+
+
+def tombstones(conn, tenant):
+    return {ref for ref, in conn.execute(
+        "SELECT logical_or_revision_id FROM canonical.tombstone WHERE tenant_id = %s", (tenant,))}
+
+
+def purge(store, units):
+    store.check_available()
+    store.remove_staged(units)
+    for unit in sorted(units):
+        store.remove(unit)
+
+
+def current(conn, tenant, secondary):
+    if secondary is None:
+        return False
+    from .capture import parse_payload_ref
+
+    try:
+        secondary.check_available()
+        for _, ref in live_references(conn, tenant):
+            unit, digest, _ = parse_payload_ref(ref)
+            secondary.make_durable(unit, digest)
+        deleted = tombstones(conn, tenant)
+        return not secondary.has_staged(deleted) and not any(secondary.exists(unit) for unit in deleted)
+    except (OSError, ObjectUnavailable, ObjectConflict):
+        return False

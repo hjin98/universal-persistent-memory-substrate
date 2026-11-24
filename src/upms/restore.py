@@ -254,6 +254,43 @@ def prove(log_key: bytes, archive_log: bytes, surviving: bytes | None, in_place:
     return Proof(False, "archive", [e.framed for e in a], heads)
 
 
+def prove_replica_head(log_key, raw, *, instance, signing_public, targets, attest):
+    """Evaluate the two witnesses for the replica head before the restore's serve gate.
+
+    The supplied attestation callback belongs to the owner-direct restore
+    route. This routine returns the observed basis for the restore record.
+    """
+    from . import disable_marker
+
+    chain = _chain(log_key, raw, torn_tail_allowed=False)
+    head = chain[-1] if chain else None
+    position = len(chain)
+    markers, unreachable = [], []
+    for target in targets:
+        try:
+            for name in target.names():
+                if name.endswith(disable_marker.STAGING_SUFFIX) or not disable_marker.name_matches(name, instance):
+                    continue
+                markers.append(disable_marker.verify(instance, name, target.head(name, 4096), signing_public))
+        except OSError:
+            unreachable.append(target.target_id)
+        except UpmsError as error:
+            if error.code != "archive_failed":
+                raise
+            unreachable.append(target.target_id)
+        except ValueError:
+            raise DamagedLog("a reachable replica disable marker failed verification") from None
+    basis = {"position": position, "time": head.body["time"] if head is not None else None,
+             "markers": sorted(markers, key=lambda marker: marker["position"]), "unreachable": unreachable,
+             "warning": "A mistaken attestation can open an incomplete log without containment. "
+                        "Answer unknown if continuity cannot be attested."}
+    unobstructed = head is not None and not any(marker["position"] > position for marker in markers)
+    confirmed = unobstructed and attest(basis) is True
+    basis["attestation"] = "yes" if confirmed else "unknown"
+    return Proof(confirmed, "replica" if confirmed else "replica_unproven",
+                 [entry.framed for entry in chain], {"replica": position}), basis
+
+
 def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data_dir: str, pg_bin: str,
           confirm: Callable[[dict], bool], credentials: creds.CredentialPlaces,
           surviving_log: str | None = None, surviving_log_in_place: bool = False,
