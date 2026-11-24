@@ -16,7 +16,7 @@ import tempfile
 import threading
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from dataclasses import replace
 
 import psycopg
@@ -74,6 +74,12 @@ class RestoreLogic(unittest.TestCase):
             staged_before_cut = item | {"due": "2026-11-26T23:59:58+00:00"}
             path.write_text(json.dumps(staged_before_cut))
             self.assertEqual(physical_restore._read_cut(path, identity), staged_before_cut)
+            with_marker = item | {"wal_end": "0/40"}
+            path.write_text(json.dumps(with_marker))
+            self.assertEqual(physical_restore._read_cut(path, identity), with_marker)
+            path.write_text(json.dumps(with_marker | {"wal_end": item["lsn"]}))
+            with self.assertRaises(UpmsError):
+                physical_restore._read_cut(path, identity)
             for field, invalid in (("wal", ["../other"]), ("id", new_id()), ("cut_at", "2026-11-20T00:00:00"),
                                    ("due", "2026-11-27T00:00:01+00:00")):
                 with self.subTest(field=field):
@@ -109,19 +115,82 @@ class RestoreLogic(unittest.TestCase):
         untrusted = UpmsError("recovery_log_unavailable", copy="fixture private endpoint", reason="unreachable")
         self.assertEqual(restore_diagnostic(untrusted), "recovery_log_unavailable")
 
-    def test_physical_start_diagnostic_reports_recovery_target_check_without_log_text(self):
+    def test_physical_start_diagnostic_reports_recovery_check_without_log_text(self):
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as root:
             cfg = SimpleNamespace(data_dir=root)
-            (Path(root) / "pg.log").write_text(
-                "FATAL: recovery ended before configured recovery target was reached\n"
-                "DETAIL: fixture private details\n")
-            self.assertEqual(restore_command._pg_start_check(cfg), "wal_target_unreached")
-            (Path(root) / "pg.log").write_text(
-                "STATEMENT: FATAL: recovery ended before configured recovery target was reached\n")
+            log = Path(root) / "pg.log"
+            cases = {
+                "FATAL: recovery ended before configured recovery target was reached": "recovery_target_not_reached",
+                'ERROR: could not open file "fixture/000000010000000000000001": No such file or directory':
+                    "wal_segment_missing",
+                "FATAL: requested timeline 18 is not a child of this server's history": "timeline_mismatch",
+                "LOG: database system is shut down": "server_not_running",
+                "LOG: database system is ready to accept read-only connections": "read_only_after_recovery",
+                "STATEMENT: FATAL: recovery ended before configured recovery target was reached": "pg_start",
+            }
+            for line, reason in cases.items():
+                with self.subTest(reason=reason):
+                    log.write_text(line + "\nDETAIL: fixture private details\n")
+                    self.assertEqual(restore_command._pg_start_check(cfg), reason)
+            log.write_text("FATAL: recovery ended before configured recovery target was reached\n"
+                           "LOG: database system is ready to accept connections\n")
             self.assertEqual(restore_command._pg_start_check(cfg), "pg_start")
 
+    def test_physical_connection_failure_is_classified_separately_from_migration(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as root:
+            stage = SimpleNamespace(data_dir=root, pg_data=root)
+            (Path(root) / "pg.log").write_text(
+                "FATAL: recovery ended before configured recovery target was reached\n")
+            with (patch.object(psycopg, "connect", side_effect=psycopg.OperationalError("fixture private endpoint")),
+                  self.assertRaises(UpmsError) as connection):
+                physical_restore._connect_recovered(stage, "fixture")
+            self.assertEqual(restore_diagnostic(connection.exception),
+                             "restore_incomplete step=load reason=connection_refused "
+                             "recovery=recovery_target_not_reached")
+
+            (Path(root) / "pg.log").unlink()
+            with (patch.object(psycopg, "connect", side_effect=psycopg.OperationalError("fixture private endpoint")),
+                  self.assertRaises(UpmsError) as stopped):
+                physical_restore._connect_recovered(stage, "fixture")
+            self.assertEqual(restore_diagnostic(stopped.exception),
+                             "restore_incomplete step=load reason=connection_refused recovery=server_not_running")
+
+            conn = Mock()
+            with patch.object(physical_restore.migrate, "migrate_connection") as migrate_connection:
+                for state in ((True, True), (False, True)):
+                    conn.execute.return_value.fetchone.return_value = state
+                    with self.assertRaises(UpmsError) as read_only:
+                        physical_restore._migrate_recovered(stage, conn)
+                    self.assertEqual(restore_diagnostic(read_only.exception),
+                                     "restore_incomplete step=load reason=read_only_after_recovery")
+                    migrate_connection.assert_not_called()
+
+                conn.execute.return_value.fetchone.return_value = (False, False)
+                migrate_connection.side_effect = ValueError("fixture private migration detail")
+                with self.assertRaises(UpmsError) as migration:
+                    physical_restore._migrate_recovered(stage, conn)
+                self.assertEqual(restore_diagnostic(migration.exception),
+                                 "restore_incomplete step=load reason=migration_error")
+                migrate_connection.assert_called_once_with(conn)
+
+    def test_new_physical_cut_stops_before_the_archived_boundary_record(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as root:
+            stage = SimpleNamespace(pg_data=root)
+            for descriptor, inclusive in (({"lsn": "0/A"}, "on"), ({"lsn": "0/A", "wal_end": "0/40"}, "off")):
+                with self.subTest(inclusive=inclusive):
+                    options = physical_restore._physical_options(stage, descriptor, Path(root) / "wal", 1)
+                    settings = (Path(root) / "postgresql.auto.conf").read_text()
+                    self.assertIn("recovery_target_lsn = '0/A'", settings)
+                    self.assertIn(f"recovery_target_inclusive = '{inclusive}'", settings)
+                    self.assertIn("recovery_target_action = 'promote'", settings)
+                    self.assertIn("-c hot_standby=off", options)
+                    self.assertTrue((Path(root) / "recovery.signal").is_file())
 
     def test_physical_base_verifier_reports_file_set_check_without_paths(self):
         from types import SimpleNamespace

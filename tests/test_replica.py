@@ -1007,6 +1007,9 @@ class ReplicaDeletionFixture(ReplicaFixture):
             self.assertEqual(self.sql(
                 "SELECT count(*) FROM canonical.backup_inventory WHERE state = 'staged'"
                 " AND split_part(location, '/', 1) = %s", (index["id"],)), [(3,)])
+            self.assertGreater(replica_backup.lsn_bytes(index["wal_end"]), replica_backup.lsn_bytes(index["lsn"]))
+            last, = self.sql("SELECT pg_walfile_name(%s::pg_lsn)", (index["wal_end"],))[0]
+            self.assertEqual(index["wal"][-1], last)
             self.sql("SELECT pg_switch_wal()")
             for name in index["wal"]:
                 if not (repository.root / (name + ".age")).is_file():
@@ -1707,6 +1710,44 @@ replica_backup._publish(Path(sys.argv[1]), Path(sys.argv[2]))
             self.assertFalse(replica_backup.cut_wal_is_present(path, segments))
             (path / (segments[1] + ".age")).touch()
             self.assertTrue(replica_backup.cut_wal_is_present(path, segments))
+
+    def test_V16_cut_publication_waits_for_wal_after_the_insert_frontier(self):
+        segment_size = 1 << 24
+        segments = replica_backup.wal_names(1, "0/FF0000", "0/1000040", segment_size, end_exclusive=True)
+        self.assertEqual(segments, ["000000010000000000000000", "000000010000000000000001"])
+        self.assertEqual(replica_backup.wal_names(1, "0/FF0000", "0/1000000", segment_size,
+                                                end_exclusive=True), segments[:1])
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            repo = replica_backup.Repository(root=root / "repo", spool_dir=root / "spool", replication_dsn=None)
+            repo.root.mkdir()
+            pending = root / "pending"
+            pending.mkdir()
+            identity = new_id()
+            (pending / "index.json").write_text(json.dumps({
+                "id": identity, "lsn": "0/FFFFF8", "wal_end": "0/1000040",
+                "wal": segments, "cut": 1, "cut_at": "2026-11-23T12:00:00+00:00",
+            }))
+            for name in (*replica_backup.NAMES, "cut.age"):
+                (pending / name).write_bytes(b"fixture ciphertext")
+            rows = [(f"{identity}/{name}", "staged") for name in replica_backup.NAMES]
+            connection = Mock()
+            connection.execute.return_value = rows
+            instance = SimpleNamespace(core_conninfo="fixture", cfg=SimpleNamespace(tenant="fixture"),
+                                       committer=Mock())
+
+            from contextlib import nullcontext
+            with patch.object(replica_backup.psycopg, "connect", return_value=nullcontext(connection)):
+                (repo.root / (segments[0] + ".age")).touch()
+                repo._finish(instance, pending)
+                self.assertTrue(pending.is_dir())
+                self.assertFalse((repo.root / identity).exists())
+                instance.committer.internal.assert_not_called()
+                (repo.root / (segments[1] + ".age")).touch()
+                repo._finish(instance, pending)
+                instance.committer.internal.assert_called_once()
+                self.assertTrue((repo.root / identity / "cut.age").is_file())
+                self.assertFalse(pending.exists())
 
     def test_V16_spool_durability_collision_and_secondary_uses_encryption(self):
         import pyrage

@@ -44,18 +44,21 @@ class UpmsError(Exception):
 
 # These are the public, payload-free fields for restore failures. A database
 # message, subprocess command line or peer-supplied identifier is never printed.
+_PG_RECOVERY_REASONS = frozenset({
+    "recovery_target_not_reached", "wal_segment_missing", "timeline_mismatch", "server_not_running",
+    "read_only_after_recovery", "wal_backup_end_missing", "wal_checkpoint_missing", "pg_data_permissions",
+})
 _RESTORE_CHECKS = {
     "prepare": frozenset({"working_directory", "instance_running", "physical_destination",
                           "halted_standby_required", "physical_bundle", "standby_copy",
                           "test_restore_directory", "test_restore_running"}),
     "load": frozenset({"initdb", "pg_verifybackup", "pg_start", "pg_promote", "pg_stop",
                        "postgresql_recovery_settings", "peer_configuration", "database_create",
-                       "database_migration", "database_connection", "canonical_cut",
+                       "migration_error", "connection_refused", "database_connection", "canonical_cut",
                        "invalidate_serving", "record_loading", "payloads_and_keys",
                        "credentials", "archive_load", "archive_validation", "load_interrupted",
-                       "wal_target_unreached", "wal_backup_end_missing", "wal_checkpoint_missing",
-                       "pg_data_permissions", "pg_verify_checksum", "pg_verify_file_set",
-                       "pg_verify_file_size", "pg_verify_manifest"}),
+                       "pg_verify_checksum", "pg_verify_file_set", "pg_verify_file_size",
+                       "pg_verify_manifest"}) | _PG_RECOVERY_REASONS,
     "replay": frozenset({"source_discovery", "stage_log", "backup_inventory", "logged_replay"}),
     "cutover": frozenset({"new_credentials", "replacement_exchange", "replacement_marker",
                           "live_confirmation_required", "live_database_running",
@@ -80,7 +83,9 @@ def restore_diagnostic(error: UpmsError) -> str:
             sqlstate = error.fields.get("sqlstate")
             status = (f" sqlstate={sqlstate}" if isinstance(sqlstate, str)
                       and re.fullmatch(r"[A-Z0-9]{5}", sqlstate) else "")
-            return f"{error.code} step={step} reason={reason}{status}"
+            recovery = error.fields.get("recovery")
+            detail = f" recovery={recovery}" if isinstance(recovery, str) and recovery in _PG_RECOVERY_REASONS else ""
+            return f"{error.code} step={step} reason={reason}{detail}{status}"
     elif error.code == "recovery_log_unavailable":
         copy = error.fields.get("copy")
         if copy is None and reason == "log_conflict":

@@ -63,11 +63,15 @@ def _extract(source, dest):
 def _read_cut(path, identity):
     try:
         cut = json.loads(path.read_bytes())
-        if (not isinstance(cut, dict) or set(cut) != {"id", "cut", "cut_at", "lsn", "wal", "due"}
+        fields = {"id", "cut", "cut_at", "lsn", "wal", "due"}
+        if (not isinstance(cut, dict) or set(cut) not in (fields, fields | {"wal_end"})
                 or cut["id"] != identity or type(cut["cut"]) is not int or cut["cut"] < 0
-                or re.fullmatch(r"[0-9A-F]+/[0-9A-F]+", cut["lsn"]) is None or not isinstance(cut["wal"], list)
+                or re.fullmatch(r"[0-9A-F]{1,8}/[0-9A-F]{1,8}", cut["lsn"]) is None or not isinstance(cut["wal"], list)
                 or any(replica_backup.WAL_NAME.fullmatch(n) is None for n in cut["wal"])
                 or cut["wal"] != sorted(set(cut["wal"]))):
+            raise ValueError
+        if "wal_end" in cut and (re.fullmatch(r"[0-9A-F]{1,8}/[0-9A-F]{1,8}", cut["wal_end"]) is None
+                                 or replica_backup.lsn_bytes(cut["wal_end"]) <= replica_backup.lsn_bytes(cut["lsn"])):
             raise ValueError
         at, due = (datetime.fromisoformat(cut[k]) for k in ("cut_at", "due"))
         # The writer starts retention with custody, before it takes the matched cut.
@@ -115,9 +119,11 @@ def _physical_cut(stage, repository, identity, kms, work):
     if embedded is None:
         raise bad("wal_copy")
     segment_size = embedded.stat().st_size
+    wal_end = cut.get("wal_end", cut["lsn"])
     if (segment_size < 1 << 20 or segment_size > 1 << 30 or segment_size & (segment_size - 1)
-            or replica_backup.wal_names(wal_range["Timeline"], wal_range["End-LSN"], cut["lsn"],
-                                        segment_size) != cut["wal"]):
+            or replica_backup.lsn_bytes(cut["lsn"]) < replica_backup.lsn_bytes(wal_range["End-LSN"])
+            or replica_backup.wal_names(wal_range["Timeline"], wal_range["End-LSN"], wal_end, segment_size,
+                                        end_exclusive="wal_end" in cut) != cut["wal"]):
         raise bad("wal_copy")
     spool = work / "wal"
     spool.mkdir(mode=0o700)
@@ -135,8 +141,11 @@ def _physical_options(cfg, cut, spool, timeline):
     # Only the job-owned directory can supply WAL. The archive command from the
     # original primary is never allowed to write during recovery.
     command_line = f"cp -- {shlex.quote(str(spool))}/%f %p"
+    # New cuts provide a complete record at or beyond the frontier. Stop
+    # before the first such record. Keep the older descriptor's replay mode.
     settings = {"restore_command": command_line, "recovery_target_lsn": cut["lsn"],
-                "recovery_target_timeline": str(timeline), "recovery_target_inclusive": "on",
+                "recovery_target_timeline": str(timeline),
+                "recovery_target_inclusive": "off" if "wal_end" in cut else "on",
                 "recovery_target_action": "promote", "archive_mode": "off",
                 "synchronous_standby_names": "", "primary_conninfo": "", "primary_slot_name": ""}
     (data / "postgresql.auto.conf").write_text("".join(
@@ -318,14 +327,29 @@ def run(cfg, args, work, hook):
                 shutil.rmtree(staging)
 
 
+def _connect_recovered(stage, admin):
+    with command.checked("load", "connection_refused", recovering=stage):
+        return psycopg.connect(admin, autocommit=True)
+
+
+def _migrate_recovered(stage, conn):
+    with command.checked("load", "database_connection", recovering=stage):
+        recovering, read_only = conn.execute(
+            "SELECT pg_is_in_recovery(), current_setting('transaction_read_only') = 'on'"
+        ).fetchone()
+        if recovering or read_only:
+            raise UpmsError("restore_incomplete", step="load", reason="read_only_after_recovery")
+    with command.checked("load", "migration_error", recovering=stage):
+        migrate.migrate_connection(conn)
+
+
 def _finish(stage, cfg, args, source_keys, payload_root, snapshot, cut, work, options, hook):
     rid = new_id()
     with command.cluster(stage, fresh=False, extra_options=options) as admin:
         if cut is None:
             command.pg(stage, "pg_ctl", "-D", stage.pg_data, "-w", "promote")
-        with command.checked("load", "database_migration"):
-            migrate.migrate(admin)
-        with command.checked("load", "database_connection"), psycopg.connect(admin, autocommit=True) as conn:
+        with _connect_recovered(stage, admin) as conn:
+            _migrate_recovered(stage, conn)
             with command.checked("load", "canonical_cut"):
                 if conn.execute("SELECT count(*) FROM upms_meta.tenant").fetchone() != (1,):
                     raise bad("tenant")

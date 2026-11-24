@@ -308,6 +308,8 @@ The first Unix-run repair adds `test_X18_without_replacement_standby_keeps_repli
 
 The second Unix-run repair checks typed restore and log diagnostics with local fault fixtures. The BK-6 frame-boundary test now disables the replica with no background retry thread and checks that the next capture succeeds. BK-3 (iii) and RL-1 (k/l) assert archive mode after the owner's disable. RL-1 (m) promotion observes degraded replica mode and tests the terminal receipt after local-only recovery. The physical cut cases still need a PostgreSQL run with the stage-specific diagnostics.
 
+The third Unix-run repair adds an offline V-16 publication check that withholds the final segment across a WAL boundary. The real writer fixture checks the boundary using PostgreSQL's WAL filename. Restore fixtures distinguish connection refusal, read-only recovery and migration failure and verify the stop-before-record option for new cuts. The three physical replay trajectories still require PostgreSQL execution.
+
 Run the new host fixtures with `UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/python -m tests tests.test_restore_assembly`. Add `UPMS_PG_TCP=1` for the source test clusters over TCP. Select the hand mutants with `UPMS_MUTANT_PREFIX=c16a_` and include `tests.test_restore_assembly`. Their intended host tests and the primary control have not been executed by the implementation author. Existing mutants whose anchors moved keep their original intended mutations.
 
 | Case | Remaining evidence or dependency |

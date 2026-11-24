@@ -25,13 +25,20 @@ from .ids import is_id, new_id
 
 
 @contextlib.contextmanager
-def checked(step, reason):
+def checked(step, reason, *, recovering=None):
     try:
         yield
     except (OSError, ValueError, psycopg.Error, subprocess.SubprocessError, delivery._Injected) as error:
         fields = {"step": step, "reason": reason}
         if isinstance(error, psycopg.Error) and error.sqlstate is not None:
             fields["sqlstate"] = error.sqlstate
+        if recovering is not None:
+            diagnosis = _pg_start_check(recovering, fallback=None)
+            if (diagnosis is None and reason == "connection_refused"
+                    and not (Path(recovering.pg_data) / "postmaster.pid").exists()):
+                diagnosis = "server_not_running"
+            if diagnosis is not None:
+                fields["recovery"] = diagnosis
         raise UpmsError("restore_incomplete", **fields) from None
 
 
@@ -70,30 +77,42 @@ def peer_configuration(cfg, user):
 # These PostgreSQL messages identify failures of the recovery checks. Only
 # their mapped names leave the job, never the PostgreSQL log or its paths.
 _PG_START_FAILURES = (
-    (b"recovery ended before configured recovery target was reached", "wal_target_unreached"),
-    (b"WAL ends before end of online backup", "wal_backup_end_missing"),
-    (b"could not locate a valid checkpoint record", "wal_checkpoint_missing"),
-    (b"has invalid permissions", "pg_data_permissions"),
+    (rb"recovery ended before configured recovery target was reached", "recovery_target_not_reached"),
+    (rb"requested WAL segment .* (?:has already been removed|could not be restored)", "wal_segment_missing"),
+    (rb"could not (?:open|restore) (?:file|WAL segment) .*\b[0-9A-F]{24}\b.*"
+     rb"(?:No such file or directory|not found)", "wal_segment_missing"),
+    (rb"(?:requested timeline .* (?:not in this server's history|not a child|does not contain)"
+     rb"|recovery target timeline .* does not exist|belongs to a different timeline)", "timeline_mismatch"),
+    (rb"WAL ends before end of online backup", "wal_backup_end_missing"),
+    (rb"could not locate a valid checkpoint record", "wal_checkpoint_missing"),
+    (rb"has invalid permissions", "pg_data_permissions"),
+    (rb"database system is ready to accept read-only connections", "read_only_after_recovery"),
 )
 _START_LOG_LIMIT = 64 << 10
+_PG_LOG_LABEL = re.compile(rb"\b(FATAL|PANIC|ERROR|LOG|STATEMENT|DETAIL|HINT|CONTEXT):")
 
 
-def _pg_start_check(cfg):
+def _pg_start_check(cfg, *, fallback="pg_start"):
     path = Path(cfg.data_dir) / "pg.log"
     try:
         with path.open("rb") as log:
             log.seek(max(0, path.stat().st_size - _START_LOG_LIMIT))
             for line in reversed(log.read(_START_LOG_LIMIT).splitlines()):
-                label = re.search(rb"\b(FATAL|PANIC|STATEMENT|DETAIL|HINT|CONTEXT):", line)
-                if label is None or label[1] not in (b"FATAL", b"PANIC"):
+                label = _PG_LOG_LABEL.search(line)
+                if label is None or label[1] not in (b"FATAL", b"PANIC", b"ERROR", b"LOG"):
                     continue
-                for phrase, reason in _PG_START_FAILURES:
-                    if phrase in line:
+                message = line[label.end():].lstrip()
+                if message.startswith(b"database system is ready to accept connections"):
+                    break
+                if message.startswith(b"database system is shut down"):
+                    fallback = "server_not_running"
+                for pattern, reason in _PG_START_FAILURES:
+                    if re.search(pattern, message):
                         return reason
-                break
     except OSError:
         pass
-    return "pg_start"
+    return fallback
+
 
 @contextlib.contextmanager
 def cluster(cfg, *, fresh, extra_options=""):

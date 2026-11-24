@@ -53,9 +53,11 @@ def lsn_bytes(value):
     return (int(high, 16) << 32) | int(low, 16)
 
 
-def wal_names(timeline, start, end, segment_bytes):
-    """Cover the interval after the base's streamed WAL through the cut."""
+def wal_names(timeline, start, end, segment_bytes, *, end_exclusive=False):
+    """Cover the WAL after the streamed base through the cut's final required byte."""
     first, last = lsn_bytes(start), lsn_bytes(end)
+    if end_exclusive:
+        last -= 1
     if first > last:
         raise ValueError("the backup ends after its bound cut")
     per_log = (1 << 32) // segment_bytes
@@ -402,8 +404,20 @@ class Repository:
                     "SELECT last_position, clock_timestamp(), pg_current_wal_insert_lsn()::text,"
                     " pg_size_bytes(current_setting('wal_segment_size')) FROM upms_meta.tenant"
                     " WHERE tenant_id = %s", (tenant,)).fetchone()
+                # PostgreSQL stops at a record start, whereas end is the insert
+                # frontier. Materialize a payload-free record while the canonical
+                # commit fence holds so archive recovery can reach that frontier.
+                wal_end, last_segment = conn.execute(
+                    "SELECT lsn::text, pg_catalog.pg_walfile_name(lsn)"
+                    " FROM pg_catalog.pg_logical_emit_message(false, 'upms_recovery_cut', ''::text) AS marker(lsn)"
+                ).fetchone()
+                if lsn_bytes(wal_end) <= lsn_bytes(end):
+                    raise UpmsError("archive_failed", reason="incomplete", part="wal_copy")
                 segment = ranges[0]
-                needed = wal_names(segment["Timeline"], segment["End-LSN"], end, segment_bytes)
+                needed = wal_names(segment["Timeline"], segment["End-LSN"], wal_end,
+                                   segment_bytes, end_exclusive=True)
+                if needed[-1] != last_segment:
+                    raise UpmsError("archive_failed", reason="incomplete", part="wal_timeline")
                 with tarfile.open(files / "payloads.tar", "w") as tar:
                     for _, ref in mirror.live_references(conn, tenant):
                         unit, digest, _ = parse_payload_ref(ref)
@@ -433,7 +447,7 @@ class Repository:
                 admission.require(source.stat().st_size)
                 _seal(source, ready / encrypted, recipient)
             index = {"id": identity, "cut": cut, "cut_at": cut_at.astimezone(dt.timezone.utc).isoformat(),
-                     "lsn": end, "wal": needed, "due": due.isoformat()}
+                     "lsn": end, "wal_end": wal_end, "wal": needed, "due": due.isoformat()}
             (files / "cut.json").write_bytes(canonical.dumps(index))
             _seal(files / "cut.json", ready / "cut.age", recipient)
             archive._write_file(str(ready / "index.json"), canonical.dumps(index))

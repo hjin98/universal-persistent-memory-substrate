@@ -143,56 +143,61 @@ def require_current(conn: psycopg.Connection,
 
 def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS) -> Report:
     """Apply every pending migration in order; resume an interrupted batched one."""
-    report = Report()
     with psycopg.connect(conninfo, autocommit=True) as conn:
-        conn.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))
-        try:
-            with conn.transaction():
-                conn.execute(_BOOTSTRAP)
-            recorded = _recorded(conn)
-            _check_known(recorded, migrations)
-            for m in migrations:
-                state = recorded.get(m.version)
-                if state and state[1] == "applied":
-                    continue
-                if m.kind == "ddl":
+        return migrate_connection(conn, migrations)
+
+
+def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ...] = MIGRATIONS) -> Report:
+    """Apply migrations on the caller's writable, autocommit admin connection."""
+    report = Report()
+    conn.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))
+    try:
+        with conn.transaction():
+            conn.execute(_BOOTSTRAP)
+        recorded = _recorded(conn)
+        _check_known(recorded, migrations)
+        for m in migrations:
+            state = recorded.get(m.version)
+            if state and state[1] == "applied":
+                continue
+            if m.kind == "ddl":
+                with conn.transaction():
+                    conn.execute(m.definition().decode("utf-8"))
+                    conn.execute(
+                        "INSERT INTO upms_migration.record (version, name, digest, state, finished_at)"
+                        " VALUES (%s, %s, %s, 'applied', clock_timestamp())",
+                        (m.version, m.name, m.digest()))
+                report.applied.append(m.version)
+            elif m.kind == "batched":
+                cursor = None
+                if state is None:
                     with conn.transaction():
-                        conn.execute(m.definition().decode("utf-8"))
                         conn.execute(
-                            "INSERT INTO upms_migration.record (version, name, digest, state, finished_at)"
-                            " VALUES (%s, %s, %s, 'applied', clock_timestamp())",
+                            "INSERT INTO upms_migration.record (version, name, digest, state)"
+                            " VALUES (%s, %s, %s, 'running')",
                             (m.version, m.name, m.digest()))
-                    report.applied.append(m.version)
-                elif m.kind == "batched":
-                    cursor = None
-                    if state is None:
-                        with conn.transaction():
-                            conn.execute(
-                                "INSERT INTO upms_migration.record (version, name, digest, state)"
-                                " VALUES (%s, %s, %s, 'running')",
-                                (m.version, m.name, m.digest()))
-                    else:
-                        cursor = state[2]
-                        report.resumed.append(m.version)
-                    while True:
-                        with conn.transaction():
-                            nxt = m.batch(conn, cursor)
-                            if nxt is None:
-                                conn.execute(
-                                    "UPDATE upms_migration.record SET state = 'applied', cursor = NULL,"
-                                    " finished_at = clock_timestamp() WHERE version = %s",
-                                    (m.version,))
-                            else:
-                                conn.execute(
-                                    "UPDATE upms_migration.record SET cursor = %s WHERE version = %s",
-                                    (Jsonb(nxt), m.version))
-                        if nxt is None:
-                            break
-                        cursor = nxt
-                    report.applied.append(m.version)
                 else:
-                    raise ValueError(f"unknown migration kind {m.kind!r}")
-            report.version = current_version(conn, migrations)
-        finally:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+                    cursor = state[2]
+                    report.resumed.append(m.version)
+                while True:
+                    with conn.transaction():
+                        nxt = m.batch(conn, cursor)
+                        if nxt is None:
+                            conn.execute(
+                                "UPDATE upms_migration.record SET state = 'applied', cursor = NULL,"
+                                " finished_at = clock_timestamp() WHERE version = %s",
+                                (m.version,))
+                        else:
+                            conn.execute(
+                                "UPDATE upms_migration.record SET cursor = %s WHERE version = %s",
+                                (Jsonb(nxt), m.version))
+                    if nxt is None:
+                        break
+                    cursor = nxt
+                report.applied.append(m.version)
+            else:
+                raise ValueError(f"unknown migration kind {m.kind!r}")
+        report.version = current_version(conn, migrations)
+    finally:
+        conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
     return report
