@@ -1035,6 +1035,61 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
         self.assertEqual(state, "destroyed")
         self.assertFalse(any(copy["kind"] == "replica" for copy in copies))
 
+    def test_BK5_side_effect_result_key_retires_after_verified_resynchronization(self):
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        self.deletion_preview(revision)
+        (result_id,), = self.sql("SELECT result_id FROM canonical.result_record WHERE tenant_id = %s"
+                                 " AND operation = 'delete_preview' AND related_revisions ? %s",
+                                 (self.tenant, revision))
+        self.assertIn("result", self.set_replica(False))
+        self.enable()
+        self.inst.retry_replica()
+        (verified,), = self.sql("SELECT verified_position FROM upms_meta.replica_resync WHERE tenant_id = %s",
+                                (self.tenant,))
+        identity = self.delete(revision)
+        self.purge_to(identity, "complete")
+        (unused, destroyed), = self.sql("SELECT unused_position, destroyed_position FROM canonical.key_inventory"
+                                       " WHERE subject_ref = %s AND key_kind = 'unit_data'", (result_id,))
+        self.assertGreater(unused, verified)
+        self.assertGreater(destroyed, unused)
+        state, copies = self.key_copies(result_id)
+        self.assertEqual(state, "destroyed")
+        self.assertFalse(any(copy["kind"] == "replica" for copy in copies))
+        with self.inst.replica.standby.connect() as secondary:
+            self.assertEqual(secondary.execute("SELECT state FROM canonical.key_inventory WHERE subject_ref = %s"
+                                               " AND key_kind = 'unit_data'", (result_id,)).fetchone(), ("destroyed",))
+
+    def test_BK5_physical_residual_attestation_can_exit_unreachable_or_disabled_secondary(self):
+        self.enable()
+        repository = self.physical_repository()
+        repository.root.mkdir()
+        (repository.root / "unknown").write_bytes(b"fixture secondary residue")
+        first = self.delete(self.capture()["result"]["result"]["revision_id"])
+        self.purge_to(first, "purged_live")
+
+        def residual(identity):
+            copy, = [c for c in self.status(identity)["backups"] if c["kind"] == "physical_residual"]
+            self.assertEqual(copy["target"], "secondary")
+            return copy
+
+        def attest(identity):
+            out = self.send("deletion_attest", request_id=new_id(), kind="attest_copy", deletion_id=identity,
+                            copy=residual(identity)["copy"], credential=self.secrets["owner"], reason="fixture destruction")
+            return json.loads(out["envelope"])["error"]
+
+        self.assertEqual(attest(first), {"error": "forbidden", "reason": "managed_copy"})
+        with patch.object(replica_backup, "_secondary_artifacts", side_effect=OSError("fixture unavailable")):
+            self.assertIsNone(attest(first))
+            self.purge_to(first, "complete")
+        self.assertEqual(residual(first)["exit_basis"], "attested")
+        second = self.delete(self.capture()["result"]["result"]["revision_id"])
+        self.purge_to(second, "purged_live")
+        self.assertTrue(residual(second)["may_exist"])
+        self.assertIn("result", self.set_replica(False))
+        self.assertIsNone(attest(second))
+        self.assertEqual(residual(second)["exit_basis"], "attested")
+
     def test_BK6_pending_deletion_keeps_replica_protection(self):
         self.enable()
         revision = self.capture()["result"]["result"]["revision_id"]
@@ -1056,8 +1111,12 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
             self.assertTrue(residue.is_file())
             residues.append(residue)
         identity = self.delete(revision)
-        self.purge_to(identity, "purged_live")
+        # In the same tick that verifies standby replay, completion can advance
+        # an unheld deletion straight through purged_live to managed_complete.
+        self.purge_to(identity, "complete")
         self.assertFalse(any(residue.exists() for residue in residues))
+        for store in (self.inst.store, self.mirror):
+            self.assertFalse(store.has_copy({revision}))
 
     def test_BK5_r2_post_disable_streamed_unit_holds_its_key(self):
         self.enable()
@@ -1201,6 +1260,63 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
 
 class ReplicaContinuityLogic(unittest.TestCase):
     # Files and crypto only. No PostgreSQL or Unix socket required.
+    def test_BK5_result_key_retirement_requires_resync_after_disable(self):
+        for verified in (None, 30):
+            with self.subTest(verified=verified):
+                conn = Mock()
+                conn.execute.side_effect = [
+                    Mock(fetchall=lambda: [("key", 1, "unit_data", "result", 10, 40, "scope-key", None)]),
+                    Mock(fetchone=lambda: None),
+                    Mock(),
+                ]
+                txn = SimpleNamespace(conn=conn, tenant_id="fixture", position=41, _committer=Mock())
+                with (patch.object(replica, "custody_window", return_value=(20, verified, 1)),
+                      patch.object(deletion, "unit_secondary_copies", return_value=[]),
+                      patch.object(keys.archive, "pinned", return_value=False),
+                      patch.object(keys.reconcile, "holds_keys", return_value=False),
+                      patch.object(keys, "_attested_unit_copies", return_value=set()),
+                      patch.object(keys, "_staging_holding", return_value=False),
+                      patch.object(keys, "_archive_copies_holding", return_value=False)):
+                    keys.destroy_retired(txn)
+                destroyed = [c for c in conn.execute.call_args_list if "SET wrapped_key" in c.args[0]]
+                self.assertEqual(len(destroyed), int(verified is not None))
+
+    def test_T84_secondary_listing_error_preserves_holds_and_allows_custody(self):
+        import errno
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            secondary, spool = root / "secondary", root / "spool"
+            secondary.mkdir()
+            spool.mkdir()
+            bundle = secondary / new_id()
+            bundle.mkdir()
+            at = replica_backup.now()
+            repo = replica_backup.Repository(root=secondary, spool_dir=spool, replication_dsn=None, clock=lambda: at)
+            committer = SimpleNamespace(_commit_lock=threading.RLock())
+            iterdir = Path.iterdir
+            for unreadable in (secondary, bundle):
+                with self.subTest(nested=unreadable == bundle):
+                    def listing(path):
+                        if path == unreadable:
+                            raise OSError(errno.EIO, "fixture listing unavailable")
+                        return iterdir(path)
+
+                    with patch.object(Path, "iterdir", listing), patch.object(repo, "_catalog") as catalog:
+                        with repo.spool_custody(committer):
+                            catalog.assert_called_once_with(committer, "primary_spool", {}, False, [spool])
+                            self.assertFalse(repo.target_reachable("secondary"))
+                    self.assertEqual(repo.last_failure, {"kind": "OSError", "at": at.isoformat()})
+
+    def test_T84_secondary_ignores_only_empty_root_lost_found(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            lost_found = path / "lost+found"
+            lost_found.mkdir()
+            self.assertEqual(replica_backup._secondary_artifacts(path.iterdir()), ({}, False, [lost_found]))
+            (lost_found / "recovered").touch()
+            self.assertEqual(replica_backup._secondary_artifacts(path.iterdir()), ({}, True, []))
+
     def test_BK5_effective_status_holds_all_copy_kinds_without_reversing_recorded_state(self):
         row = {"state": "managed_complete", "units": [], "surfaces": [], "barrier_at": None,
                "barrier_ack_at": None, "deletion_id": "fixture", "execute_at": None, "reason_class": None,

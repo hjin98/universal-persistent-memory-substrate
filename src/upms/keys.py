@@ -395,13 +395,13 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     - ``backup``: physical bases, archived WAL and matching key snapshots whose
       coverage may retain the version.
     """
-    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, unused_position"
+    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref"
                        " FROM canonical.key_inventory"
                        " WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
                        (tenant_id, key_id, key_version)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
-    created, current_ref, history, state, destroyed, subject, unused = row
+    created, current_ref, history, state, destroyed, subject = row
     vs = {r[0]: r[1:] for r in conn.execute(
         "SELECT scope_key_ref, scope_id, state, commit_position, destroyed_position"
         " FROM canonical.scope_key_version WHERE tenant_id = %s", (tenant_id,)).fetchall()}
@@ -449,7 +449,7 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
                               " ORDER BY revision_no DESC LIMIT 1", (tenant_id,)).fetchone() == (True,)
     window = custody_window(conn, tenant_id)
     copies = unit_secondary_copies(conn, tenant_id, subject, window=window)
-    if (configured and destroyed is None) or _disabled_standby_hold(window, created, unused, destroyed, copies):
+    if (configured and destroyed is None) or _disabled_standby_hold(window, created, destroyed, copies):
         out.append({"kind": "replica", "identity": "standby",
                     "state": "enabled" if configured else "disabled", "recoverable": None})
     for identity, kind, target, coverage, state, due in conn.execute(
@@ -500,7 +500,7 @@ def _attested_unit_copies(conn, tenant, subject):
         (tenant, subject))}
 
 
-def _disabled_standby_hold(window, created, unused, destroyed, copies):
+def _disabled_standby_hold(window, created, destroyed, copies):
     from .replica import disabled_standby_may_hold
 
     disabled_at, verified_at, _ = window
@@ -510,9 +510,9 @@ def _disabled_standby_hold(window, created, unused, destroyed, copies):
     standby = [copy for copy in copies if copy["target"] == "standby"]
     if standby:
         return any(copy["may_exist"] for copy in standby)
-    # A side-effect retirement (for example a sealed result) has no deletion
-    # copy of its own. Its purge position must have reached the standby.
-    return verified_at is None or unused is None or unused >= verified_at
+    # Once resynchronization is verified, subsequent retirement and destruction
+    # commits replay synchronously. A later disable starts a new custody window.
+    return verified_at is None
 
 
 def destroy_retired(txn):
@@ -538,7 +538,7 @@ def destroy_retired(txn):
         attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
         if kind == "unit_data":
             copies = unit_secondary_copies(conn, tenant, subject, window=window)
-            if any(copy["may_exist"] for copy in copies) or _disabled_standby_hold(window, created, unused, destroyed, copies):
+            if any(copy["may_exist"] for copy in copies) or _disabled_standby_hold(window, created, destroyed, copies):
                 continue
         # Cuts after live retirement still carry the wrapped key until destruction.
         if (_staging_holding(conn, tenant, created, destroyed)

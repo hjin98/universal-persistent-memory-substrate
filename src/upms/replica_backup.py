@@ -143,6 +143,9 @@ def _secondary_artifacts(entries):
     unidentified = False
     kinds = dict(zip(NAMES, KINDS)) | {"cut.age": "base"}
     for entry in entries:
+        if entry.name == "lost+found" and not entry.is_symlink() and entry.is_dir() and not any(entry.iterdir()):
+            directories.append(entry)
+            continue
         if not entry.is_symlink() and entry.is_dir() and is_id(entry.name):
             directories.append(entry)
             for member in entry.iterdir():
@@ -217,8 +220,11 @@ class Repository:
         try:
             self._tick(instance)
         except Exception as error:
-            self.last_failure = {"kind": type(error).__name__, "at": self.clock().astimezone(dt.timezone.utc).isoformat()}
+            self._record_failure(error)
             raise
+
+    def _record_failure(self, error):
+        self.last_failure = {"kind": type(error).__name__, "at": self.clock().astimezone(dt.timezone.utc).isoformat()}
 
     @contextmanager
     def spool_custody(self, committer):
@@ -234,11 +240,21 @@ class Repository:
 
     def _catalog_secondary(self, committer):
         try:
-            entries = list(self.root.iterdir())
-        except FileNotFoundError:
-            return  # An absent repository cannot establish an exit for a prior copy.
-        artifacts, unidentified, directories = _secondary_artifacts(entries)
-        self._catalog(committer, "secondary", artifacts, unidentified, [*directories, self.root])
+            artifacts, unidentified, directories = _secondary_artifacts(self.root.iterdir())
+            self._catalog(committer, "secondary", artifacts, unidentified, [*directories, self.root])
+        except OSError as error:
+            self._record_failure(error)
+            # An unavailable repository cannot establish an exit for a prior copy.
+
+    def target_reachable(self, target):
+        try:
+            if target == "secondary":
+                _secondary_artifacts(self.root.iterdir())
+            else:
+                _spool_artifacts(self.spool.iterdir())
+        except OSError:
+            return False
+        return True
 
     def _catalog(self, committer, target, artifacts, unidentified, directories):
         with psycopg.connect(committer.conninfo, autocommit=True) as conn:

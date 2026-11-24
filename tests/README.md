@@ -259,3 +259,14 @@ The added replica host cases need two PostgreSQL clusters over TCP or Unix and a
 | N-2 | `test_BK5_side_effect_result_key_follows_disabled_standby_custody` verifies replay of a sealed preview result before standby loss, then checks its listed standby and pending key until verified resynchronization. Mutant `c15b_r2_side_effect_key_loses_standby_hold`. |
 
 The BK-5 host regressions use two PostgreSQL clusters over TCP or Unix and a Unix log-copy socket. Select the seven round-two mutants with `UPMS_MUTANT_PREFIX=c15b_r2_`.
+
+#### Increment 15b round-three repairs
+
+| Finding | Test and intended mutants |
+| --- | --- |
+| F-15BR3-A01 / R3-1 | `test_BK5_side_effect_result_key_retires_after_verified_resynchronization` verifies the replica before purging the unit, then checks retirement and destruction of its preview result key and replay of the destruction. `test_BK5_result_key_retirement_requires_resync_after_disable` exercises the retirement path on both sides of the verification boundary with database doubles. `c15b_r3_later_result_retirement_keeps_hold` restores the stale hold. The offline test also detects `c15b_r2_side_effect_key_loses_standby_hold` through its unverified branch. |
+| R3-2 | `test_BK5_physical_residual_attestation_can_exit_unreachable_or_disabled_secondary` checks both exits, the refusal while healthy and the per-deletion scope of the attestation. `test_T84_secondary_ignores_only_empty_root_lost_found` checks the empty directory and the hold for a recovered file. |
+| R3-3 | `test_T84_secondary_listing_error_preserves_holds_and_allows_custody` injects `EIO` at the secondary root and inside a bundle, checks failure status and proceeds with primary spool custody. |
+| Unix PURGE-M failure | `test_PURGE_M_removes_young_publication_residue_on_both_nodes` waits for `complete`, since a tick can advance past `purged_live` before the fixture reads status. It still checks removal of both young temporaries. The existing `c15b_r1_purge_leaves_publication_temps` mutant covers residue cleanup. |
+
+The BK-5 and PURGE-M host cases use two PostgreSQL clusters over TCP or Unix and require a Unix log-copy socket. The `ReplicaContinuityLogic` cases run offline.

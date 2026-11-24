@@ -610,6 +610,16 @@ def _secondary_id(deletion_id, surface):
     return base64.b32encode(digest[:16]).decode("ascii").rstrip("=").lower()
 
 
+def _physical_residual_attestable(committer, target):
+    replica = committer.replica
+    repository = replica.backups if replica is not None else None
+    if target not in ("secondary", "primary_spool"):
+        return False
+    if repository is None or (target == "secondary" and not replica.active):
+        return True
+    return not repository.target_reachable(target)
+
+
 def secondary_copies(conn, tenant, row, *, window=None):
     """A disable leaves custody behind until the corresponding verified purge or attestation."""
     from .replica import custody_window, disabled_standby_may_hold
@@ -907,7 +917,7 @@ class Attestation:
             held = next((c for c in copies if c["copy"] == state["copy"]), None)
             if held is None:
                 raise _absent()
-            if held["kind"] == "physical_residual":
+            if held["kind"] == "physical_residual" and not _physical_residual_attestable(txn._committer, held["target"]):
                 raise UpmsError("forbidden", reason="managed_copy")
             if (held["kind"] == "archive"
                     and held["state"] not in ("unreachable", "provider_held", "attested_destroyed")
