@@ -957,10 +957,12 @@ class ReplicaDeletionFixture(ReplicaFixture):
 
     def physical_repository(self, clock=replica_backup.now):
         # Explicitly fed segments give the fixed-copy T84 phase a closed inventory.
-        spool = Path(self.primary.root) / "controlled-spool"
-        spool.mkdir()
+        # Each call gets its own spool and repository: tests in one class share the clusters'
+        # roots, and a second call must not collide with, or inherit, an earlier test's files.
+        spool = Path(tempfile.mkdtemp(prefix="controlled-spool-", dir=self.primary.root))
+        backups = Path(tempfile.mkdtemp(prefix="backups-", dir=self.secondary.root)) / "repository"
         repository = replica_backup.Repository(
-            root=Path(self.secondary.root) / "backups", spool_dir=spool,
+            root=backups, spool_dir=spool,
             replication_dsn=self.primary.conninfo(self.dbname, "upms_backup"), clock=clock)
         self.inst.replica.backups = repository
         return repository
