@@ -391,20 +391,54 @@ class ObjectStore:
                 except FileNotFoundError:
                     pass
         os.fsync(self._staging)
+        if self.has_staged(units):
+            raise OSError("purged payload staging remains")
+
+    @staticmethod
+    def _publication_temps(shard, unit):
+        return [name for name in os.listdir(shard) if name.startswith(f".tmp.{unit}.")]
+
+    @staticmethod
+    def _has_committed(shard, unit):
+        try:
+            os.stat(unit, dir_fd=shard, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def has_copy(self, units: set[str]) -> bool:
+        """Check committed objects, run staging and interrupted publication files."""
+        self.check_available()
+        if self.has_staged(units):
+            return True
+        for unit in units:
+            _check_ids(unit)
+            shard = self._shard(unit, create=False)
+            if shard is not None:
+                try:
+                    if self._has_committed(shard, unit) or self._publication_temps(shard, unit):
+                        return True
+                finally:
+                    os.close(shard)
+        return False
 
     def remove(self, unit: str) -> bool:
-        """Remove a committed object (purge, §12); returns whether it existed."""
+        """Remove a committed object and its publication temporaries under purge exclusion."""
         _check_ids(unit)
         shard = self._shard(unit, create=False)
         if shard is None:
+            os.fsync(self._objects)
             return False
         try:
-            os.unlink(unit, dir_fd=shard)
-        except FileNotFoundError:
+            existed = self._has_committed(shard, unit)
+            for name in [unit, *self._publication_temps(shard, unit)]:
+                try:
+                    os.unlink(name, dir_fd=shard)
+                except FileNotFoundError:
+                    pass
             os.fsync(shard)
-            return False
-        else:
-            os.fsync(shard)
-            return True
+            if self._has_committed(shard, unit) or self._publication_temps(shard, unit):
+                raise OSError("purged payload publication remains")
+            return existed
         finally:
             os.close(shard)

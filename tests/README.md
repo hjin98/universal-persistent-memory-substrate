@@ -234,3 +234,18 @@ The 27 `c15a_` entries in `review_mutants.py` give intended methods. The 8 round
 | BK-6, N-1/N-3, SC-I15A-01 | `test_BK6_configuration_pending_refuses_the_old_mode`, `test_BK6_log_conflict_status_overrides_the_mode`, `test_BK6_frame_boundary_media_loss_stops_serving_on_position_conflict` | Pending admission refusal and structured conflict in status and RPCs. `c15b_ack_old_mode`, `c15b_hide_log_conflict`. |
 
 At 16, assemble restore into a serving instance, BK-3 head selection and durable attestation, RL-1's restore branches, T13(d/f/g), the rest of X18's fault-class recovery, and the assembled no-resurrection and status checks. X26's archive-key authorization remains SC-I12C-01. The workplan §4.1 adopted-value and qualification exceptions stay at 18 and 20. P-2, P-3 and P-10 stay unrun under the archive pilot binding.
+
+#### Increment 15b round-one repairs
+
+| Finding | Test and intended mutant |
+| --- | --- |
+| C01 / A02 | BK-5(r2) forces asynchronous replay of a post-disable capture, stops the standby, then checks its listed copy and pending key until attestation. The offline custody test checks the verified-resync boundary. `c15b_r1_post_disable_standby_unlisted`. |
+| A01 | PURGE-M leaves young publication files on both stores before purge. The offline object-store test checks that cleanup is unit-scoped within the same shard. `c15b_r1_purge_leaves_publication_temps`. |
+| C06 / A03 | T84 closes a real WAL segment, keeps it in the bound primary spool while disabled, and checks the deletion and key holds without shipment. `c15b_r1_uncatalogued_wal_spool`. |
+| A04 | T84 checks that a later physical base lists custody of an already purged unit. V-16 checks the common recovery cut and distinct base and logical-snapshot ranges. `c15b_r1_logical_interval_for_physical_base`. |
+| C03 / C04 | BK-6 retains the synchronized protection row with a pending mirror deletion. The offline CLI test requires a mirror or the explicit `--test-replica-core-only` flag. `c15b_r1_pending_purge_withdraws_replica`, `c15b_r1_replica_flag_omits_mirror`. |
+| C05 | BK-3 rejects affirmative continuity when the signed marker equals the head. `c15b_r1_marker_at_head_ignored`. |
+| C07 | The historical-base test rotates the last current cut, injects a build failure and checks both status RPCs. `c15b_r1_physical_backup_failure_hidden`. |
+| T02(c) / X15 | `SocketBarrier.test_T02c_X15_owner_exit_aborts_after_partial_write` waits for the committed replacement by inspecting canonical rows. The history poll could itself be fenced at `begin_send`. The partial-write, still-pending mutation, owner exit, abort and exposure assertions remain. The other socket and release barrier polls inspect a failpoint or database state. |
+
+The added replica host cases need two PostgreSQL clusters over TCP or Unix and a Unix log-copy socket. The physical backup tests each own a single-tenant database. T84 feeds closed WAL segments into its bound spool to keep the fixed-copy phase finite. The offline cases in `ReplicaContinuityLogic` require neither PostgreSQL nor a socket. V-16 checks `archive_timeout` by configuration. Delivery timing and restore from a physical cut remain unrun.

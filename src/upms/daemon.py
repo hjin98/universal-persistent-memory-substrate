@@ -213,10 +213,16 @@ class Instance:
         if mirror.pending_copy(self.committer) is not None:
             with self.committer._commit_lock, psycopg.connect(self.core_conninfo, autocommit=True) as conn:
                 secondary = mirror.pending_copy(self.committer)
-                if secondary is not None and not mirror.current(conn, self.cfg.tenant, secondary):
+                if secondary is None:
+                    return
+                current = mirror.current(conn, self.cfg.tenant, secondary)
+                if not current:
                     self.payload_repairs = capture.recover_publishes(self.committer, self.store)
                     mirror.purge(secondary, mirror.tombstones(conn, self.cfg.tenant))
-            purge.resynchronized(self.committer)
+                    current = mirror.current(conn, self.cfg.tenant, secondary)
+                if current:
+                    purge.resynchronized(self.committer, verify=lambda: self.replica.status(
+                        conn, self.cfg.tenant, self.logged.log, self.kms) == "core_synchronized")
 
     def protection(self, conn, now=None):
         core = None if self.replica is None else self.replica.status(conn, self.cfg.tenant, self.logged.log, self.kms)
@@ -395,6 +401,8 @@ class Connection:
             result = restore_status(conn, tenant, inst.logged)
             result["purge_debt"] = purge.debt(conn, tenant)
             result["protection"] = inst.protection(conn)
+            if inst.replica is not None and inst.replica.backups is not None:
+                result["physical_backup"] = inst.replica.backups.status(conn, tenant)
             result["scope_key_rotation"] = archive_ops.rotation_status(conn, tenant)
             result["scheduled_deletions"] = deletion.scheduled(conn, tenant)
             result["integration_defects"] = {"missing_declarations": conn.execute(
@@ -428,6 +436,8 @@ class Connection:
             raise UpmsError("plan_invalid", reason="argument")
         with reads.read_snapshot(inst.core_conninfo) as conn:
             status = inst.protection(conn)
+            if inst.replica is not None and inst.replica.backups is not None:
+                status["physical_backup"] = inst.replica.backups.status(conn, inst.cfg.tenant)
             status["triggers"] = archive_ops.trigger_status(conn, inst.cfg.tenant, backup._now())
             status["scheduled_retry"] = inst.archives.retry_status()
             status["reconciliation"] = archive_reconcile.provider_entries(conn, inst.cfg.tenant)
@@ -1569,11 +1579,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--test-replica", nargs=3, metavar=("PG_SOCKET", "LOG_SOCKET", "KMS_FILE"),
                     help="bind the local second-cluster fixture to an already configured primary")
     ap.add_argument("--test-replica-mirror", help="bind the fixture's secondary ciphertext directory")
+    ap.add_argument("--test-replica-core-only", action="store_true", help="select the 15a core-only fixture")
     ap.add_argument("--test-replica-backups", nargs=2, metavar=("SECONDARY_DIR", "PRIMARY_WAL_SPOOL"),
                     help="bind the fixture's encrypted physical backup and completed-WAL paths")
     args = ap.parse_args(argv)
     if args.test_replica_mirror and not args.test_replica:
         ap.error("--test-replica-mirror requires --test-replica")
+    if args.test_replica_core_only and (not args.test_replica or args.test_replica_mirror):
+        ap.error("--test-replica-core-only requires --test-replica without a mirror")
+    if args.test_replica and not (args.test_replica_mirror or args.test_replica_core_only):
+        ap.error("--test-replica requires --test-replica-mirror or --test-replica-core-only")
     if args.test_replica_backups and not args.test_replica_mirror:
         ap.error("--test-replica-backups requires --test-replica-mirror")
     try:

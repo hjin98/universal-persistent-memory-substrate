@@ -36,6 +36,7 @@ class AppliedSchema(DbCase):
         tables = {r[0] for r in self.sql(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'canonical'")}
         self.assertEqual(tables, SPEC_TABLES | SUPPORT_TABLES)
+        self.assertEqual(self.sql("SELECT to_regclass('upms_meta.replica_resync') IS NOT NULL"), [(True,)])
 
     def test_deletion_metadata_is_core_private_and_ingestion_has_no_content_hash(self):
         for column in ("deletion_binding", "deletion_receipt", "related_revisions"):

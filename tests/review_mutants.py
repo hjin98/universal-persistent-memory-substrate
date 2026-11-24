@@ -2919,13 +2919,16 @@ MUTANTS += [
      ["test_BK5_r1_disabled_secondary_leaves_by_verified_resynchronization",
       "test_BK5_r2_disabled_secondary_leaves_only_by_owner_attestation"]),
     ("c15b_no_resync_exit", "BK-5(r1): verified resynchronization exits listed copies", "upms/daemon.py",
-     [("            purge.resynchronized(self.committer)\n", "")],
+     [("""                if current:
+                    purge.resynchronized(self.committer, verify=lambda: self.replica.status(
+                        conn, self.cfg.tenant, self.logged.log, self.kms) == "core_synchronized")
+""", "")],
      ["test_BK5_r1_disabled_secondary_leaves_by_verified_resynchronization"]),
     ("c15b_no_secondary_attested_exit", "BK-5(r2): authenticated attestation exits a lost copy", "upms/deletion.py",
      [("else \"attested\" if identity in attested else None", "else None")],
      ["test_BK5_r2_disabled_secondary_leaves_only_by_owner_attestation"]),
     ("c15b_continuity_ignores_marker", "BK-3(ii): newer signed markers override an attestation", "upms/restore.py",
-     [("    unobstructed = head is not None and not any(marker[\"position\"] > position for marker in markers)",
+     [("    unobstructed = head is not None and not any(marker[\"position\"] >= position for marker in markers)",
        "    unobstructed = head is not None")],
      ["test_BK3_ii_iii_replica_head_requires_both_witnesses"]),
     ("c15b_continuity_assumes_attestation", "BK-3(ii/iii): a head alone does not prove continuity", "upms/restore.py",
@@ -2959,6 +2962,38 @@ MUTANTS += [
      [("            return \"log_conflict\"\n", "            return \"resynchronizing\"\n")],
      ["test_BK6_log_conflict_status_overrides_the_mode",
       "test_BK6_frame_boundary_media_loss_stops_serving_on_position_conflict"]),
+]
+
+
+MUTANTS += [
+    ("c15b_r1_post_disable_standby_unlisted", "BK-5(r2): post-disable streaming remains custody until verified resync",
+     "upms/replica.py", [("(created <= disabled_at or verified_at is None or created < verified_at)", "created <= disabled_at")],
+     ["test_BK5_disabled_custody_ends_at_verified_resynchronization",
+      "test_BK5_r2_post_disable_streamed_unit_holds_its_key"]),
+    ("c15b_r1_purge_leaves_publication_temps", "PURGE-M: remove the unit's interrupted publication files",
+     "upms/objectstore.py", [("            for name in [unit, *self._publication_temps(shard, unit)]:",
+                             "            for name in [unit]:")],
+     ["test_PURGE_M_removes_young_publication_residue_on_both_nodes", "test_PURGE_M_publication_residue_is_unit_scoped"]),
+    ("c15b_r1_uncatalogued_wal_spool", "T84: primary spool custody blocks completion without shipment",
+     "upms/replica_backup.py", [("            self._catalog_spool(committer)\n", "            pass\n")],
+     ["test_T84_unshipped_wal_holds_deletion_and_wrapped_key_while_disabled"]),
+    ("c15b_r1_logical_interval_for_physical_base", "T84: a physical base can contain pre-cut tuple versions",
+     "upms/replica_backup.py", [("Range(0, cut + 1), Range(cut, cut + 1)", "Range(cut, cut + 1), Range(cut, cut + 1)")],
+     ["test_T84_post_purge_physical_base_still_lists_historical_custody", "test_V16_T84_matched_physical_cut_and_rotation"]),
+    ("c15b_r1_pending_purge_withdraws_replica", "BK-6: live purge debt does not invalidate protection",
+     "upms/mirror.py", [(" AND d.state = ANY(%s))", " AND d.state = ANY(%s) AND false)")],
+     ["test_BK6_pending_deletion_keeps_replica_protection"]),
+    ("c15b_r1_replica_flag_omits_mirror", "BK-6: a replica binding has a mirror or is explicitly core-only",
+     "upms/daemon.py", [("    if args.test_replica and not (args.test_replica_mirror or args.test_replica_core_only):\n"
+                         "        ap.error(\"--test-replica requires --test-replica-mirror or --test-replica-core-only\")\n", "")],
+     ["test_BK6_replica_cli_requires_mirror_or_explicit_core_fixture"]),
+    ("c15b_r1_marker_at_head_ignored", "BK-3: a disable marker equal to the head obstructs continuity",
+     "upms/restore.py", [("marker[\"position\"] >= position", "marker[\"position\"] > position")],
+     ["test_BK3_disable_marker_at_head_obstructs_continuity"]),
+    ("c15b_r1_physical_backup_failure_hidden", "V-16: report failures after the last current cut rotates",
+     "upms/replica_backup.py", [("return {\"current_cut\": cut, \"last_failure\": self.last_failure}",
+                                 "return {\"current_cut\": cut, \"last_failure\": None}")],
+     ["test_T84_post_purge_physical_base_still_lists_historical_custody"]),
 ]
 
 

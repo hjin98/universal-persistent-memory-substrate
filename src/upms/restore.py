@@ -284,7 +284,7 @@ def prove_replica_head(log_key, raw, *, instance, signing_public, targets, attes
              "markers": sorted(markers, key=lambda marker: marker["position"]), "unreachable": unreachable,
              "warning": "A mistaken attestation can open an incomplete log without containment. "
                         "Answer unknown if continuity cannot be attested."}
-    unobstructed = head is not None and not any(marker["position"] > position for marker in markers)
+    unobstructed = head is not None and not any(marker["position"] >= position for marker in markers)
     confirmed = unobstructed and attest(basis) is True
     basis["attestation"] = "yes" if confirmed else "unknown"
     return Proof(confirmed, "replica" if confirmed else "replica_unproven",

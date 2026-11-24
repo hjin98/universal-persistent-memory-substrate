@@ -610,19 +610,18 @@ def _secondary_id(deletion_id, surface):
     return base64.b32encode(digest[:16]).decode("ascii").rstrip("=").lower()
 
 
-def secondary_copies(conn, tenant, row):
+def secondary_copies(conn, tenant, row, *, window=None):
     """A disable leaves custody behind until the corresponding verified purge or attestation."""
-    prior = conn.execute(
-        "SELECT max(commit_position) FROM ("
-        " SELECT commit_position, replica_enabled, lag(replica_enabled) OVER (ORDER BY revision_no) AS was"
-        " FROM canonical.backup_config WHERE tenant_id = %s) revisions"
-        " WHERE NOT replica_enabled AND was", (tenant,)).fetchone()[0]
-    if prior is None or not any(unit["created"] <= prior for unit in row["units"]):
+    from .replica import custody_window, disabled_standby_may_hold
+
+    prior, verified_at = custody_window(conn, tenant) if window is None else window
+    if not any(disabled_standby_may_hold(unit["created"], prior, verified_at) for unit in row["units"]):
         return []
+    names = REPLICA_SURFACES if any(unit["created"] <= prior for unit in row["units"]) else ("standby",)
     surfaces = {s["surface"]: s for s in row["surfaces"]}
     attested = {a.get("copy") for a in row["attestations"] if a["kind"] == "attest_copy"}
     out = []
-    for name in REPLICA_SURFACES:
+    for name in names:
         identity = _secondary_id(row["deletion_id"], name)
         verified = surfaces.get(name, {}).get("state") == "complete"
         basis = "verified_removal" if verified else "attested" if identity in attested else None
@@ -630,6 +629,18 @@ def secondary_copies(conn, tenant, row):
                     "state": "removed" if verified else "attested_destroyed" if basis else "unreachable",
                     "exit_basis": basis, "rotation_due": None})
     return out
+
+
+def unit_secondary_copies(conn, tenant, subject, *, window=None):
+    from .replica import custody_window
+
+    window = custody_window(conn, tenant) if window is None else window
+    if window[0] is None:
+        return []
+    ids = conn.execute("SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s AND units @> %s",
+                       (tenant, Jsonb([{"ref": subject}]))).fetchall()
+    return [copy for identity, in ids
+            for copy in secondary_copies(conn, tenant, _row(conn, tenant, identity), window=window)]
 
 
 def _copies(conn, tenant, row):
@@ -747,7 +758,11 @@ def _status(conn, tenant, caller, row):
         surfaces.append({"surface": "logs", "state": "content_free"})
     surfaces.append({"surface": "A", "state": "not_enabled"})
     outside = _archives_written(conn, tenant, row, backups) or unresolved or staging
-    return {"deletion_id": row["deletion_id"], "state": row["state"], "execute_at": _utc(row["execute_at"]),
+    state = row["state"]
+    if state in ("managed_complete", "complete") and any(
+            c["kind"] in ("base", "wal_segment") and c["may_exist"] for c in backups):
+        state = "purged_live"
+    return {"deletion_id": row["deletion_id"], "state": state, "execute_at": _utc(row["execute_at"]),
             "serving_blocked_at": _utc(row["barrier_ack_at"]),
             "reason": row["reason_class"], "missed_target": row["missed_target"],
             "retained_exceptions": row["retained_exceptions"],

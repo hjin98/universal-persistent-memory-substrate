@@ -1,6 +1,7 @@
 """Durable deletion work, independent of indexing and segment merging."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 
@@ -243,20 +244,26 @@ def _step(txn, jobs, store, row, hook):
                  " WHERE tenant_id = %s AND deletion_id = %s", (state, txn.position, Jsonb(surfaces), tenant, identity))
 
 
-def resynchronized(committer):
+def resynchronized(committer, *, verify):
     """Record exits for disabled copies after mirror purge and standby replay."""
     secondary = mirror.pending_copy(committer)
     if secondary is None:
         return
+    from .replica import custody_window
+
     tenant = committer.tenant_id
     with psycopg.connect(committer.conninfo, autocommit=True) as conn:
+        disabled_at, verified_at = custody_window(conn, tenant)
         ids = [ref for ref, in conn.execute(
             "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
             " AND purged_position IS NOT NULL AND state = 'purged_live'", (tenant,))]
         pending = [identity for identity in ids if any(
             item["may_exist"] for item in deletion.secondary_copies(
                 conn, tenant, deletion._row(conn, tenant, identity)))]
-    if not pending:
+    mark_verified = disabled_at is not None and verified_at is None
+    if not pending and not mark_verified:
+        return
+    if not verify():
         return
 
     def record(txn):
@@ -266,13 +273,20 @@ def resynchronized(committer):
         for identity in pending:
             row = deletion._row(txn.conn, tenant, identity)
             units = {unit["ref"] for unit in row["units"]}
-            if active.has_staged(units) or any(active.exists(unit) for unit in units):
+            if active.has_copy(units):
                 continue
             surfaces = [s for s in row["surfaces"] if s["surface"] not in deletion.REPLICA_SURFACES]
             surfaces.extend({"surface": name, "state": "complete", "position": row["purged_position"],
                              "committed_at": deletion._utc(txn.committed_at)} for name in deletion.REPLICA_SURFACES)
             txn.conn.execute("UPDATE canonical.deletion SET surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
                              (Jsonb(surfaces), tenant, identity))
+        if mark_verified:
+            txn.conn.execute(
+                "INSERT INTO upms_meta.replica_resync (tenant_id, disable_position, verified_position)"
+                " VALUES (%s, %s, %s) ON CONFLICT (tenant_id) DO UPDATE SET"
+                " disable_position = EXCLUDED.disable_position, verified_position = EXCLUDED.verified_position"
+                " WHERE replica_resync.disable_position < EXCLUDED.disable_position",
+                (tenant, disabled_at, txn.position))
 
     committer.internal(record)
 
@@ -309,10 +323,18 @@ class Controller:
                     (reason, tenant, ref)))
         if pending is not None:
             self._live(*pending)
+        replica = self.committer.replica
+        backups = replica.backups if replica is not None else None
+        with backups.spool_custody(self.committer) if backups is not None else nullcontext():
+            self._retire()
+
+    def _retire(self):
+        from .reads import read_snapshot
+
         with read_snapshot(self.committer.conninfo) as conn:
             pending_keys = conn.execute(
                 "SELECT 1 FROM canonical.key_inventory WHERE tenant_id = %s"
-                " AND state IN ('retired','destroy_pending') LIMIT 1", (tenant,)).fetchone()
+                " AND state IN ('retired','destroy_pending') LIMIT 1", (self.committer.tenant_id,)).fetchone()
         if pending_keys:
             try:
                 self.committer.internal(keys.destroy_retired)

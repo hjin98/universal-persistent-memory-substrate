@@ -61,8 +61,12 @@ def live_references(conn, tenant):
 
 
 def tombstones(conn, tenant):
+    from .purge import LIVE_STATES
+
     return {ref for ref, in conn.execute(
-        "SELECT logical_or_revision_id FROM canonical.tombstone WHERE tenant_id = %s", (tenant,))}
+        "SELECT t.logical_or_revision_id FROM canonical.tombstone t WHERE t.tenant_id = %s"
+        " AND NOT EXISTS (SELECT 1 FROM canonical.deletion d WHERE d.tenant_id = t.tenant_id"
+        " AND d.deletion_id = t.request_id AND d.state = ANY(%s))", (tenant, list(LIVE_STATES)))}
 
 
 def purge(store, units):
@@ -83,6 +87,6 @@ def current(conn, tenant, secondary):
             unit, digest, _ = parse_payload_ref(ref)
             secondary.make_durable(unit, digest)
         deleted = tombstones(conn, tenant)
-        return not secondary.has_staged(deleted) and not any(secondary.exists(unit) for unit in deleted)
+        return not secondary.has_copy(deleted)
     except (OSError, ObjectUnavailable, ObjectConflict):
         return False

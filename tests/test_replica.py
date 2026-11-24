@@ -17,7 +17,7 @@ import psycopg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from upms import archive, archive_ops, backup, backup_worker, canonical, config, credentials, crypto, daemon, delivery, refsize
-from upms import deletion, disable_marker, mirror, recovery_log as rl, replica, replica_backup, replica_log
+from upms import deletion, disable_marker, keys, mirror, recovery_log as rl, replica, replica_backup, replica_log
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.objectstore import ObjectStore, ObjectUnavailable
@@ -944,8 +944,92 @@ class ReplicaDeletionFixture(ReplicaFixture):
             self.inst.purge.tick()
         self.fail(f"purge did not reach {state}")
 
+    def key_copies(self, revision):
+        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+            key, version, state = conn.execute(
+                "SELECT key_id, key_version, state FROM canonical.key_inventory WHERE tenant_id = %s"
+                " AND subject_ref = %s AND key_kind = 'unit_data'", (self.tenant, revision)).fetchone()
+            return state, keys.inventory_copies(conn, self.tenant, key, version)
+
+    def physical_repository(self, clock=replica_backup.now):
+        # Explicitly fed segments give the fixed-copy T84 phase a closed inventory.
+        spool = Path(self.primary.root) / "controlled-spool"
+        spool.mkdir()
+        repository = replica_backup.Repository(
+            root=Path(self.secondary.root) / "backups", spool_dir=spool,
+            replication_dsn=self.primary.conninfo(self.dbname, "upms_backup"), clock=clock)
+        self.inst.replica.backups = repository
+        return repository
+
+    def finish_physical_cut(self, repository):
+        repository.tick(self.inst)
+        pending = Path(self.cfg.data_dir) / "replica-backup" / "pending"
+        if pending.exists():
+            index = json.loads((pending / "index.json").read_bytes())
+            self.assertFalse((repository.root / index["id"]).exists())
+            self.assertEqual(self.sql(
+                "SELECT count(*) FROM canonical.backup_inventory WHERE state = 'staged'"
+                " AND split_part(location, '/', 1) = %s", (index["id"],)), [(3,)])
+            self.sql("SELECT pg_switch_wal()")
+            for name in index["wal"]:
+                if not (repository.root / (name + ".age")).is_file():
+                    replica_backup.spool(Path(self.primary.data) / "pg_wal" / name, name, repository.spool)
+            repository.tick(self.inst)
+        self.assertFalse(pending.exists())
+
 @unittest.skipUnless(UNIX, "replica mirror tests require the log-copy Unix socket; PostgreSQL may use TCP or Unix")
 class ReplicaMirrorCases(ReplicaDeletionFixture):
+    def test_BK6_pending_deletion_keeps_replica_protection(self):
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        identity = self.delete(revision)
+        self.assertEqual(self.status(identity)["state"], "serving_blocked")
+        self.assertTrue(self.mirror.exists(revision))
+        self.assertGreater(self.call("status")["result"]["purge_debt"]["mirror_objects"], 0)
+        self.assertEqual(self.call("backup_status")["result"]["would_lose"]["row"], "replica")
+
+    def test_PURGE_M_removes_young_publication_residue_on_both_nodes(self):
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        residues = []
+        for store in (self.inst.store, self.mirror):
+            committed = Path(store._committed_path(revision))
+            residue = committed.with_name(f".tmp.{revision}.0123456789abcdef")
+            residue.write_bytes(committed.read_bytes())
+            store.expire_staged()
+            self.assertTrue(residue.is_file())
+            residues.append(residue)
+        identity = self.delete(revision)
+        self.purge_to(identity, "purged_live")
+        self.assertFalse(any(residue.exists() for residue in residues))
+
+    def test_BK5_r2_post_disable_streamed_unit_holds_its_key(self):
+        self.enable()
+        self.assertIn("result", self.set_replica(False))
+        revision = self.capture()["result"]["result"]["revision_id"]
+        standby = self.inst.replica.standby
+        with standby.connect() as secondary, psycopg.connect(self.core_dsn, autocommit=True) as primary:
+            standby.confirm(secondary, primary, self.tenant)  # must wait even though the replica is disabled
+            self.assertEqual(secondary.execute("SELECT 1 FROM canonical.event WHERE revision_id = %s",
+                                               (revision,)).fetchone(), (1,))
+        self.assertFalse(self.mirror.exists(revision))
+        self.halt_standby()
+        identity = self.delete(revision)
+        self.purge_to(identity, "purged_live")
+        self.inst.purge.tick()
+        self.assertEqual(self.status(identity)["state"], "purged_live")
+        copy, = [c for c in self.status(identity)["backups"] if c["kind"] == "secondary"]
+        self.assertEqual((copy["target"], copy["may_exist"]), ("standby", True))
+        state, copies = self.key_copies(revision)
+        self.assertEqual(state, "destroy_pending")
+        self.assertTrue(any(c["kind"] == "replica" for c in copies))
+        self.send("deletion_attest", request_id=new_id(), kind="attest_copy", deletion_id=identity,
+                  copy=copy["copy"], credential=self.secrets["owner"], reason="fixture destruction")
+        self.purge_to(identity, "complete")
+        state, copies = self.key_copies(revision)
+        self.assertEqual(state, "destroyed")
+        self.assertFalse(any(c["kind"] == "replica" for c in copies))
+
     def test_C2_mirror_stage_is_required_and_recovers_missing_primary(self):
         self.enable()
         request = new_id()
@@ -1028,11 +1112,15 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
         identity = self.delete(revision)
         self.purge_to(identity, "purged_live")
         self.assertTrue(self.mirror.exists(revision))
+        committed = Path(self.mirror._committed_path(revision))
+        residue = committed.with_name(f".tmp.{revision}.0123456789abcdef")
+        residue.write_bytes(committed.read_bytes())
         self.assertEqual(sum(c["may_exist"] for c in self.status(identity)["backups"]
                              if c["kind"] == "secondary"), 3)
         self.enable()
         self.inst.retry_replica()
         self.assertFalse(self.mirror.exists(revision))
+        self.assertFalse(residue.exists())
         self.assertEqual({c["exit_basis"] for c in self.status(identity)["backups"]
                           if c["kind"] == "secondary"}, {"verified_removal"})
         self.purge_to(identity, "complete")
@@ -1057,6 +1145,63 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
 
 class ReplicaContinuityLogic(unittest.TestCase):
     # Files and crypto only. No PostgreSQL or Unix socket required.
+    def test_BK5_disabled_custody_ends_at_verified_resynchronization(self):
+        holds = replica.disabled_standby_may_hold
+        self.assertFalse(holds(4, None, None))
+        self.assertTrue(holds(4, 5, 10))
+        self.assertTrue(holds(6, 5, None))
+        self.assertTrue(holds(6, 5, 10))
+        self.assertFalse(holds(10, 5, 10))
+
+    def test_PURGE_M_publication_residue_is_unit_scoped(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = ObjectStore(str(Path(root) / "payloads"))
+            self.addCleanup(store.close)
+            unit = new_id()
+            other = unit[:2] + new_id()[2:]
+            store.publish(store.stage(new_id(), unit, b"fixture ciphertext"))
+            committed = Path(store._committed_path(unit))
+            residue = committed.with_name(f".tmp.{unit}.0123456789abcdef")
+            unrelated = committed.with_name(f".tmp.{other}.0123456789abcdef")
+            residue.write_bytes(b"fixture ciphertext")
+            unrelated.write_bytes(b"unrelated fixture ciphertext")
+            store.expire_staged()
+            self.assertTrue(residue.exists())
+            self.assertTrue(store.remove(unit))
+            self.assertFalse(store.has_copy({unit}))
+            self.assertTrue(unrelated.is_file())
+
+    def test_BK6_replica_cli_requires_mirror_or_explicit_core_fixture(self):
+        from contextlib import redirect_stderr
+
+        args = ["--config", "fixture", "--test-replica", "pg", "log", "kms"]
+        message = io.StringIO()
+        with patch.object(daemon, "disable_dumps", side_effect=RuntimeError) as startup:
+            with redirect_stderr(message), self.assertRaises(SystemExit) as refused:
+                daemon.main(args)
+            startup.assert_not_called()
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn("requires --test-replica-mirror", message.getvalue())
+        with patch.object(daemon, "disable_dumps", side_effect=RuntimeError) as accepted, patch.object(daemon, "_log"):
+            self.assertEqual(daemon.main([*args, "--test-replica-core-only"]), 2)
+        accepted.assert_called_once()
+
+    def test_BK3_disable_marker_at_head_obstructs_continuity(self):
+        from upms.restore import prove_replica_head
+
+        key, signing = b"L" * 32, bytes(32)
+        when = "2026-11-23T14:30:00+00:00"
+        head = rl.frame(key, {"kind": "commit", "decides": 1, "position": 1,
+                              "previous_digest": rl.GENESIS, "time": when})
+        with tempfile.TemporaryDirectory() as root:
+            name, raw = disable_marker.encode("fixture", 1, when, signing)
+            (Path(root) / name).write_bytes(raw)
+            decision, basis = prove_replica_head(key, head.framed, instance="fixture",
+                                                 signing_public=archive.signing_public_hex(signing),
+                                                 targets=[backup.LocalTarget("fixture", root)], attest=lambda _: True)
+        self.assertFalse(decision.proven)
+        self.assertEqual(basis["position"], basis["markers"][0]["position"])
+
     def test_BK3_ii_iii_replica_head_requires_both_witnesses(self):
         from upms.restore import prove_replica_head
 
@@ -1176,36 +1321,18 @@ class ReplicaBackups(ReplicaDeletionFixture):
         revision = self.capture()["result"]["result"]["revision_id"]
         start = replica_backup.now()
         at = start
-        repository = replica_backup.Repository(
-            root=Path(self.secondary.root) / "backups", spool_dir=self.primary.wal_spool,
-            replication_dsn=self.primary.conninfo(self.dbname, "upms_backup"), clock=lambda: at)
-        self.inst.replica.backups = repository
-        primary_wal = Path(self.primary.data) / "pg_wal"
+        repository = self.physical_repository(clock=lambda: at)
 
         def finish_cut():
-            repository.tick(self.inst)
-            pending = Path(self.cfg.data_dir) / "replica-backup" / "pending"
-            if pending.exists():
-                index = json.loads((pending / "index.json").read_bytes())
-                self.assertFalse((repository.root / index["id"]).exists())
-                self.assertEqual(self.sql(
-                    "SELECT count(*) FROM canonical.backup_inventory WHERE state = 'staged'"
-                    " AND split_part(location, '/', 1) = %s", (index["id"],)), [(3,)])
-                self.sql("SELECT pg_switch_wal()")
-                # Supply the already closed segments deterministically. The
-                # fixture also configures the real archive_command at 60 s.
-                for name in index["wal"]:
-                    if (repository.root / (name + ".age")).is_file() or (repository.spool / name).is_file():
-                        continue
-                    replica_backup.spool(primary_wal / name, name, repository.spool)
-                repository.tick(self.inst)
-            self.assertFalse(pending.exists())
+            self.finish_physical_cut(repository)
 
         finish_cut()
         rows = self.sql("SELECT kind, location, lower(covered_positions), upper(covered_positions)"
                         " FROM canonical.backup_inventory WHERE kind <> 'wal_segment' AND state = 'current'")
         self.assertEqual({r[0] for r in rows}, set(replica_backup.KINDS))
-        self.assertEqual(len({r[2:] for r in rows}), 1)
+        cut, = {r[3] - 1 for r in rows}
+        self.assertEqual({kind: low for kind, _, low, _ in rows},
+                         {"base": 0, "payload_snapshot": cut, "key_inventory_snapshot": cut})
         self.assertEqual(len({Path(r[1]).parent for r in rows}), 1)
         listed = self.call("backup_inventory")["result"]["replica_copies"]
         self.assertEqual({item["kind"] for item in listed}, set(replica_backup.KINDS) | {"wal_segment"})
@@ -1257,4 +1384,65 @@ class ReplicaBackups(ReplicaDeletionFixture):
                                   " AND rotation_due <= %s", (at,)), [(0,)])
         self.assertTrue(all(kinds == 3 for kinds, in self.sql(
             "SELECT count(DISTINCT kind) FROM canonical.backup_inventory WHERE kind <> 'wal_segment'"
-            " GROUP BY split_part(location, '/', 1), covered_positions")))
+            " GROUP BY split_part(location, '/', 1), upper(covered_positions)")))
+
+
+@unittest.skipUnless(UNIX, "WAL custody needs the log-copy Unix socket; PostgreSQL may use TCP or Unix")
+class ReplicaSpoolCustody(ReplicaDeletionFixture):
+    archive_wal = True
+
+    def test_T84_unshipped_wal_holds_deletion_and_wrapped_key_while_disabled(self):
+        repository = self.physical_repository()
+        self.assertFalse(self.inst.replica.active)
+        revision = self.capture()["result"]["result"]["revision_id"]
+        (segment,), = self.sql("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
+        self.sql("SELECT pg_switch_wal()")
+        replica_backup.spool(Path(self.primary.data) / "pg_wal" / segment, segment, repository.spool)
+        repository.tick(self.inst)
+        (entry,) = self.call("backup_inventory")["result"]["replica_copies"]
+        self.assertEqual((entry["kind"], entry["target"], entry["state"], entry["covered_positions"][0]),
+                         ("wal_segment", "primary_spool", "staged", 0))
+        self.assertTrue((repository.spool / segment).is_file())
+        self.assertFalse(repository.root.exists())
+        identity = self.delete(revision)
+        self.purge_to(identity, "purged_live")
+        self.inst.purge.tick()
+        status = self.status(identity)
+        self.assertEqual(status["state"], "purged_live")
+        self.assertTrue(any(c["copy"] == entry["backup_id"] and c["may_exist"] for c in status["backups"]))
+        state, copies = self.key_copies(revision)
+        self.assertEqual(state, "destroy_pending")
+        self.assertTrue(any(c.get("backup_id") == entry["backup_id"] for c in copies))
+
+
+@unittest.skipUnless(UNIX, "physical custody needs the log-copy Unix socket; PostgreSQL may use TCP or Unix")
+class ReplicaHistoricalBase(ReplicaDeletionFixture):
+    archive_wal = True
+
+    def test_T84_post_purge_physical_base_still_lists_historical_custody(self):
+        self.enable()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        identity = self.delete(revision)
+        self.purge_to(identity, "complete")
+        self.assertEqual(self.key_copies(revision)[0], "destroyed")
+        repository = self.physical_repository()
+        self.finish_physical_cut(repository)
+        backup_status = self.call("backup_status")["result"]["physical_backup"]
+        self.assertIsNotNone(backup_status["current_cut"])
+        status = self.status(identity)
+        self.assertEqual(status["state"], "purged_live")
+        (base,) = [c for c in status["backups"] if c["kind"] == "base" and c["may_exist"]]
+        self.assertTrue(any(c.get("backup_id") == base["copy"] for c in self.key_copies(revision)[1]))
+
+        # After retention, a failed new build must expose the missing cut and failure on both surfaces.
+        from datetime import timedelta
+
+        expires = repository.clock() + timedelta(days=8)
+        repository.clock = lambda: expires
+        with patch.object(repository, "_build", side_effect=OSError("fixture backup failure")):
+            with self.assertRaises(OSError):
+                repository.tick(self.inst)
+        for op in ("status", "backup_status"):
+            physical = self.call(op)["result"]["physical_backup"]
+            self.assertIsNone(physical["current_cut"])
+            self.assertEqual(physical["last_failure"]["kind"], "OSError")

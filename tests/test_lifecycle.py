@@ -822,7 +822,10 @@ os._exit(0)
                             self.wait_until(lambda: self.sql("SELECT 1 FROM canonical.tombstone"
                                                              " WHERE logical_or_revision_id = %s", (target,)))
                         else:
-                            self.wait_until(lambda: len(self.revisions(target)) > 1)
+                            # The barrier can revoke a concurrent history reader's send right.
+                            # Observe the committed replacement without releasing any content.
+                            self.wait_until(lambda: self.sql("SELECT 1 FROM canonical.record WHERE tenant_id = %s"
+                                                             " AND prior_revision = %s", (self.tenant, target)))
                         self.assertFalse(mutation.done())
                     finally:
                         child.kill()

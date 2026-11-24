@@ -15,6 +15,20 @@ STANDBY_SETTING = f"FIRST 1 ({STANDBY_NAME})"
 STANDBY_WAIT = 2.0
 
 
+def custody_window(conn, tenant):
+    """Latest disable and the first verified resynchronization that followed it."""
+    return conn.execute(
+        "WITH latest_disable AS (SELECT max(commit_position) AS position FROM ("
+        " SELECT commit_position, replica_enabled, lag(replica_enabled) OVER (ORDER BY revision_no) AS was"
+        " FROM canonical.backup_config WHERE tenant_id = %s) revisions WHERE NOT replica_enabled AND was)"
+        " SELECT position, verified_position FROM latest_disable LEFT JOIN upms_meta.replica_resync"
+        " ON tenant_id = %s AND disable_position = position", (tenant, tenant)).fetchone()
+
+
+def disabled_standby_may_hold(created, disabled_at, verified_at):
+    return disabled_at is not None and (created <= disabled_at or verified_at is None or created < verified_at)
+
+
 class Standby:
     """Confirm replay of the primary's fenced commit on the bound standby.
 
