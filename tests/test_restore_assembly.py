@@ -910,7 +910,14 @@ class ReplicaRecoveryCommands(ProcessFixture, ReplicaDeletionFixture):
         self.assertFalse(client.call("backup_status")["configuration"]["replica_enabled"])
 
 
-class ReplicaArchiveContinuity(ReplicaRecoveryCommands):
+class ReplicaArchiveContinuityBase(ReplicaRecoveryCommands):
+    # Each test loses the class's primary cluster, so each runs in its own class.
+    def inst_kms(self):
+        from upms.crypto import LocalKeyStore
+        return LocalKeyStore(self.product_cfg.key_store, create=False)
+
+
+class ReplicaArchiveContinuity(ReplicaArchiveContinuityBase):
     def test_BK3_iii_owner_attestation_is_durable_before_serve_and_replays(self):
         self.enable()
         retained = self.capture()["result"]["result"]["revision_id"]
@@ -975,6 +982,8 @@ class ReplicaArchiveContinuity(ReplicaRecoveryCommands):
         self.assertEqual(self.sql_target("SELECT basis->>'attestation' FROM canonical.restore_continuity"
                                          " WHERE restore_id = %s", (rid,)), [("yes",)])
 
+
+class ReplicaArchiveContinuityLostAck(ReplicaArchiveContinuityBase):
     def test_BK3_iii_offsite_lost_acknowledgments_leave_restore_closed_and_retryable(self):
         self.enable()
         source, kit = self.make_archive()
@@ -1011,6 +1020,8 @@ class ReplicaArchiveContinuity(ReplicaRecoveryCommands):
         finally:
             self.service.after_append = lambda: None
 
+
+class ReplicaArchiveContinuityRefresh(ReplicaArchiveContinuityBase):
     def test_BK3_ii_new_marker_invalidates_the_offered_candidate_before_commit(self):
         self.enable()
         source, kit = self.make_archive()
@@ -1032,10 +1043,6 @@ class ReplicaArchiveContinuity(ReplicaRecoveryCommands):
             self.assertFalse(status["continuity_candidate"]["eligible"])
             self.assertNotEqual(status["continuity_candidate"]["candidate_digest"], candidate["candidate_digest"])
         self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.restore_continuity"), [(0,)])
-
-    def inst_kms(self):
-        from upms.crypto import LocalKeyStore
-        return LocalKeyStore(self.product_cfg.key_store, create=False)
 
 
 class ReplicaArchiveStale(ReplicaRecoveryCommands):
