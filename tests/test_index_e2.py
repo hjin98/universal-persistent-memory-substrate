@@ -392,6 +392,18 @@ class RenderingSourceClasses(Integration):
                                   (revision,)), [(["M", "R"],)])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.release WHERE entry_kind <> 'size_only'"), [(0,)])
 
+    def test_T163_inherits_released_classes_beyond_the_copied_span(self):
+        # D4 §8.1: a rendering written in a session carries the classes of everything released
+        # to that session, not only those of the span it copies. The released record's class (A)
+        # is absent from the copied span (R), so only the release union can supply it.
+        other = self.put("An unrelated note.")
+        self.expand(revision=other)
+        source = self.direct("He fixed it yesterday.")
+        env = self.add_render(source)
+        self.assertEqual(env["result"]["source_classes"], ["A", "M", "R"])
+        self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s",
+                                  (env["result"]["revision_id"],)), [(["A", "M", "R"],)])
+
 class RenderingExpansion(Integration):
     def test_T163_expand_refuses_readable_rendering_like_unreadable_revision(self):
         source = self.put("He fixed it yesterday.")

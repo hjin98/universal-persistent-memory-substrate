@@ -1303,7 +1303,7 @@ MUTANTS += [
      "upms/capture.py",
      [('if source.model_derived:\n            record_classes =',
        'if source.model_derived and edit is None:\n            record_classes =')],
-     ["test_T163_MCP_accounted_capture_classes_lineage_and_encryption"]),
+     ["test_T163_inherits_released_classes_beyond_the_copied_span"]),
     ("c10a_rendering_marks_dropped", "D4 §8.1: marks add R and X", "upms/capture.py",
      [('input_modes = _note_runs(text, input_modes or [])', 'input_modes = _note_runs(text, [])')],
      ["test_T163_MCP_accounted_capture_classes_lineage_and_encryption"]),
