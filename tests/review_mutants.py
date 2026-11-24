@@ -3032,10 +3032,10 @@ MUTANTS += [
      ["test_BK5_pre_enable_deletion_keeps_recorded_state_and_exits_only_standby"]),
     ("c15b_r3_later_result_retirement_keeps_hold", "BK-5: verified resynchronization ends the old result key hold",
      "upms/keys.py", [
-         ('SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref"',
-          'SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, unused_position"'),
-         ("created, current_ref, history, state, destroyed, subject = row",
-          "created, current_ref, history, state, destroyed, subject, unused = row"),
+         ('SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind"',
+          'SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind, unused_position"'),
+         ("created, current_ref, history, state, destroyed, subject, key_kind = row",
+          "created, current_ref, history, state, destroyed, subject, key_kind, unused = row"),
          ("_disabled_standby_hold(window, created, destroyed, copies):\n        out.append",
           "_disabled_standby_hold(window, created, unused, destroyed, copies):\n        out.append"),
          ("def _disabled_standby_hold(window, created, destroyed, copies):",
@@ -3046,6 +3046,25 @@ MUTANTS += [
           "_disabled_standby_hold(window, created, unused, destroyed, copies):\n                continue"),
      ], ["test_BK5_side_effect_result_key_retires_after_verified_resynchronization",
          "test_BK5_result_key_retirement_requires_resync_after_disable"]),
+    ("c15b_r4_secondary_scan_error_omits_hold", "T84: incomplete secondary enumeration records unknown custody",
+     "upms/replica_backup.py", [('            self._catalog(committer, "secondary", artifacts, True, [])\n',
+                                "            return\n")],
+     ["test_T84_incomplete_secondary_scan_holds_uncatalogued_custody",
+      "test_T84_secondary_listing_error_preserves_holds_and_allows_custody",
+      "test_T84_incomplete_secondary_scan_blocks_custody_if_hold_write_fails"]),
+    ("c15b_r4_secondary_scan_error_aborts_custody", "T84: listing failure permits custody checks once the hold exists",
+     "upms/replica_backup.py", [('            self._catalog(committer, "secondary", artifacts, True, [])\n',
+                                '            self._catalog(committer, "secondary", artifacts, True, [])\n'
+                                "            raise\n")],
+     ["test_T84_secondary_listing_error_preserves_holds_and_allows_custody"]),
+    ("c15b_r4_reachable_residual_attestation_allowed", "BK-5: a reachable managed residual cannot be attested",
+     "upms/deletion.py", [("    return not repository.target_reachable(target)", "    return True")],
+     ["test_BK5_physical_residual_attestation_can_exit_unreachable_or_disabled_secondary",
+      "test_BK5_physical_residual_attestation_requires_unreachable_or_disabled_target"]),
+    ("c15b_r4_empty_lost_found_holds_custody", "T84: an empty root lost+found holds no backup bytes",
+     "upms/replica_backup.py", [('        if entry.name == "lost+found" and not entry.is_symlink() and entry.is_dir()'
+                                " and not any(entry.iterdir()):\n            directories.append(entry)\n            continue\n", "")],
+     ["test_T84_secondary_ignores_only_empty_root_lost_found"]),
 ]
 
 

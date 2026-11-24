@@ -395,13 +395,13 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     - ``backup``: physical bases, archived WAL and matching key snapshots whose
       coverage may retain the version.
     """
-    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref"
+    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind"
                        " FROM canonical.key_inventory"
                        " WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
                        (tenant_id, key_id, key_version)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
-    created, current_ref, history, state, destroyed, subject = row
+    created, current_ref, history, state, destroyed, subject, key_kind = row
     vs = {r[0]: r[1:] for r in conn.execute(
         "SELECT scope_key_ref, scope_id, state, commit_position, destroyed_position"
         " FROM canonical.scope_key_version WHERE tenant_id = %s", (tenant_id,)).fetchall()}
@@ -452,6 +452,7 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     if (configured and destroyed is None) or _disabled_standby_hold(window, created, destroyed, copies):
         out.append({"kind": "replica", "identity": "standby",
                     "state": "enabled" if configured else "disabled", "recoverable": None})
+    attested = _attested_unit_copies(conn, tenant_id, subject) if key_kind == "unit_data" else set()
     for identity, kind, target, coverage, state, due in conn.execute(
             "SELECT backup_id, kind, target, covered_positions, state, rotation_due"
             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
@@ -459,9 +460,12 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
             " AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)"
             " ORDER BY backup_id", (tenant_id, created, destroyed, destroyed)):
         cut = coverage.upper - 1 if kind == "base" and target == "secondary" and coverage.upper is not None else coverage.lower
-        out.append({"kind": "backup", "backup_id": identity, "copy_kind": kind, "target": target,
-                    "covered_positions": [coverage.lower, coverage.upper], "cut": cut, "state": state,
-                    "rotation_due": None if due is None else due.astimezone(_dt.timezone.utc).isoformat()})
+        copy = {"kind": "backup", "backup_id": identity, "copy_kind": kind, "target": target,
+                "covered_positions": [coverage.lower, coverage.upper], "cut": cut, "state": state,
+                "rotation_due": None if due is None else due.astimezone(_dt.timezone.utc).isoformat()}
+        if identity in attested:
+            copy.update(state="attested_destroyed", exit_basis="attested", may_exist=False)
+        out.append(copy)
     out.extend(item for item in reconcile.source_copies(conn, tenant_id, created, destroyed)
                if item["may_exist"])
     for record in reconcile.provider_entries(conn, tenant_id):

@@ -138,8 +138,8 @@ def _spool_artifacts(entries):
     return artifacts, unidentified
 
 
-def _secondary_artifacts(entries):
-    artifacts, directories = {}, []
+def _secondary_artifacts(entries, artifacts):
+    directories = []
     unidentified = False
     kinds = dict(zip(NAMES, KINDS)) | {"cut.age": "base"}
     for entry in entries:
@@ -161,7 +161,7 @@ def _secondary_artifacts(entries):
             artifacts[name] = "wal_segment"
         else:
             unidentified = True
-    return artifacts, unidentified, directories
+    return unidentified, directories
 
 
 def spool(segment, filename, directory):
@@ -229,9 +229,14 @@ class Repository:
     @contextmanager
     def spool_custody(self, committer):
         """Reconcile durable names before permitting a custody-dependent commit."""
+        with self._primary_spool_custody(committer):
+            self._catalog_secondary(committer)
+            yield
+
+    @contextmanager
+    def _primary_spool_custody(self, committer):
         with committer._commit_lock, _spool_lock(self.spool):
             self._catalog_spool(committer)
-            self._catalog_secondary(committer)
             yield
 
     def _catalog_spool(self, committer):
@@ -239,17 +244,20 @@ class Repository:
         self._catalog(committer, "primary_spool", artifacts, unidentified, [self.spool])
 
     def _catalog_secondary(self, committer):
+        artifacts = {}
         try:
-            artifacts, unidentified, directories = _secondary_artifacts(self.root.iterdir())
+            unidentified, directories = _secondary_artifacts(self.root.iterdir(), artifacts)
             self._catalog(committer, "secondary", artifacts, unidentified, [*directories, self.root])
         except OSError as error:
             self._record_failure(error)
-            # An unavailable repository cannot establish an exit for a prior copy.
+            # Keep partial discoveries and cover the unexamined custody before
+            # yielding to retirement or completion. A failed write propagates.
+            self._catalog(committer, "secondary", artifacts, True, [])
 
     def target_reachable(self, target):
         try:
             if target == "secondary":
-                _secondary_artifacts(self.root.iterdir())
+                _secondary_artifacts(self.root.iterdir(), {})
             else:
                 _spool_artifacts(self.spool.iterdir())
         except OSError:
@@ -291,10 +299,11 @@ class Repository:
         replica = instance.replica
         work = Path(instance.cfg.data_dir) / "replica-backup"
         at = self.clock().astimezone(dt.timezone.utc)
-        with self.spool_custody(instance.committer):
+        with self._primary_spool_custody(instance.committer):
             self._rotate_spool(instance.committer, work, at)
-        if not replica.active or replica.mirror is None or not replica.kms_ready:
-            return
+            if not replica.active or replica.mirror is None or not replica.kms_ready:
+                self._catalog_secondary(instance.committer)
+                return
         tenant = instance.cfg.tenant
         with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
             settings = dict(conn.execute(

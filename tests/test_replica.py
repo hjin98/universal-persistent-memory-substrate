@@ -1065,7 +1065,9 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
         repository = self.physical_repository()
         repository.root.mkdir()
         (repository.root / "unknown").write_bytes(b"fixture secondary residue")
-        first = self.delete(self.capture()["result"]["result"]["revision_id"])
+        revision = self.capture()["result"]["result"]["revision_id"]
+        unaffected = self.capture()["result"]["result"]["revision_id"]
+        first = self.delete(revision)
         self.purge_to(first, "purged_live")
 
         def residual(identity):
@@ -1078,17 +1080,79 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
                             copy=residual(identity)["copy"], credential=self.secrets["owner"], reason="fixture destruction")
             return json.loads(out["envelope"])["error"]
 
+        physical_id = residual(first)["copy"]
+
+        def physical_key_copy(unit):
+            match, = [copy for copy in self.key_copies(unit)[1] if copy.get("backup_id") == physical_id]
+            return match
+
+        self.assertEqual(physical_key_copy(revision)["state"], "staged")
         self.assertEqual(attest(first), {"error": "forbidden", "reason": "managed_copy"})
         with patch.object(replica_backup, "_secondary_artifacts", side_effect=OSError("fixture unavailable")):
             self.assertIsNone(attest(first))
             self.purge_to(first, "complete")
         self.assertEqual(residual(first)["exit_basis"], "attested")
-        second = self.delete(self.capture()["result"]["result"]["revision_id"])
+        attested = physical_key_copy(revision)
+        self.assertEqual((attested["state"], attested["exit_basis"], attested["may_exist"]),
+                         ("attested_destroyed", "attested", False))
+        self.assertEqual(self.key_copies(revision)[0], "destroyed")
+        self.assertEqual(physical_key_copy(unaffected)["state"], "staged")
+        self.assertEqual(self.sql("SELECT may_exist, exit_basis FROM canonical.backup_inventory WHERE backup_id = %s",
+                                  (physical_id,)), [(True, None)])
+        second = self.delete(unaffected)
         self.purge_to(second, "purged_live")
         self.assertTrue(residual(second)["may_exist"])
         self.assertIn("result", self.set_replica(False))
         self.assertIsNone(attest(second))
         self.assertEqual(residual(second)["exit_basis"], "attested")
+
+    def test_T84_incomplete_secondary_scan_holds_uncatalogued_custody(self):
+        import errno
+
+        self.enable()
+        repository = self.physical_repository()
+        repository.root.mkdir()
+        lost_found = repository.root / "lost+found"
+        lost_found.mkdir()
+        fragment = lost_found / "recovered"
+        fragment.write_bytes(b"fixture recovered bytes")
+        bundle = repository.root / new_id()
+        bundle.mkdir()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        identity = self.delete(revision)
+        self.assertEqual(self.call("backup_inventory")["result"]["replica_copies"], [])
+        iterdir = Path.iterdir
+
+        def listing(path):
+            if path == repository.root:
+                return iter((lost_found, bundle))
+            if path == bundle:
+                raise OSError(errno.EIO, "fixture nested listing unavailable")
+            return iterdir(path)
+
+        with patch.object(Path, "iterdir", listing):
+            self.purge_to(identity, "purged_live")
+            self.inst.purge.tick()
+            self.inst.purge.tick()
+            status = self.status(identity)
+            self.assertEqual((status["state"], status["recorded_state"]), ("purged_live", "purged_live"))
+            hold, = [c for c in status["backups"] if c["kind"] == "physical_residual"]
+            self.assertTrue(hold["may_exist"])
+            self.assertEqual(hold["target"], "secondary")
+            entry, = self.call("backup_inventory")["result"]["replica_copies"]
+            self.assertEqual((entry["backup_id"], entry["covered_positions"], entry["exit_basis"]),
+                             (hold["copy"], [None, None], None))
+            state, copies = self.key_copies(revision)
+            self.assertEqual(state, "destroy_pending")
+            self.assertTrue(any(c.get("backup_id") == hold["copy"] for c in copies))
+
+        self.inst.purge.tick()  # A readable scan still sees the recovered fragment.
+        self.assertEqual(self.status(identity)["state"], "purged_live")
+        fragment.unlink()
+        self.purge_to(identity, "complete")
+        self.assertEqual(self.key_copies(revision)[0], "destroyed")
+        self.assertEqual(self.call("backup_inventory")["result"]["replica_copies"][0]["exit_basis"],
+                         "verified_removal")
 
     def test_BK6_pending_deletion_keeps_replica_protection(self):
         self.enable()
@@ -1260,6 +1324,20 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
 
 class ReplicaContinuityLogic(unittest.TestCase):
     # Files and crypto only. No PostgreSQL or Unix socket required.
+    def test_BK5_physical_residual_attestation_requires_unreachable_or_disabled_target(self):
+        repository = Mock()
+        repository.target_reachable.return_value = True
+        binding = SimpleNamespace(active=True, backups=repository)
+        committer = SimpleNamespace(replica=binding)
+        self.assertFalse(deletion._physical_residual_attestable(committer, "secondary"))
+        self.assertFalse(deletion._physical_residual_attestable(committer, "primary_spool"))
+        binding.active = False
+        self.assertTrue(deletion._physical_residual_attestable(committer, "secondary"))
+        self.assertFalse(deletion._physical_residual_attestable(committer, "primary_spool"))
+        binding.active = True
+        repository.target_reachable.return_value = False
+        self.assertTrue(deletion._physical_residual_attestable(committer, "secondary"))
+
     def test_BK5_result_key_retirement_requires_resync_after_disable(self):
         for verified in (None, 30):
             with self.subTest(verified=verified):
@@ -1283,39 +1361,86 @@ class ReplicaContinuityLogic(unittest.TestCase):
 
     def test_T84_secondary_listing_error_preserves_holds_and_allows_custody(self):
         import errno
+        from contextlib import nullcontext
 
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             secondary, spool = root / "secondary", root / "spool"
             secondary.mkdir()
             spool.mkdir()
+            wal = secondary / "000000010000000000000001.age"
+            wal.touch()
             bundle = secondary / new_id()
             bundle.mkdir()
             at = replica_backup.now()
             repo = replica_backup.Repository(root=secondary, spool_dir=spool, replication_dsn=None, clock=lambda: at)
-            committer = SimpleNamespace(_commit_lock=threading.RLock())
             iterdir = Path.iterdir
             for unreadable in (secondary, bundle):
                 with self.subTest(nested=unreadable == bundle):
+                    txn = SimpleNamespace(tenant_id="fixture", position=8, committed_at=at, insert=Mock())
+                    committer = SimpleNamespace(conninfo=None, tenant_id=txn.tenant_id, _commit_lock=threading.RLock(),
+                                                internal=lambda fn: fn(txn))
+                    conn = Mock()
+                    conn.execute.return_value = []
+
                     def listing(path):
                         if path == unreadable:
                             raise OSError(errno.EIO, "fixture listing unavailable")
+                        if path == secondary:
+                            return iter((wal, bundle))
                         return iterdir(path)
 
-                    with patch.object(Path, "iterdir", listing), patch.object(repo, "_catalog") as catalog:
+                    with (patch.object(Path, "iterdir", listing),
+                          patch.object(replica_backup.psycopg, "connect", return_value=nullcontext(conn))):
                         with repo.spool_custody(committer):
-                            catalog.assert_called_once_with(committer, "primary_spool", {}, False, [spool])
+                            self.assertEqual([c.args[1][1] for c in conn.execute.call_args_list],
+                                             ["primary_spool", "secondary"])
+                            records = {c.args[1]["location"]: c.args[1] for c in txn.insert.call_args_list}
+                            expected = {replica_backup.UNIDENTIFIED}
+                            if unreadable == bundle:
+                                expected.add(wal.name)
+                            self.assertEqual(set(records), expected)
+                            residual = records[replica_backup.UNIDENTIFIED]
+                            self.assertEqual((residual["kind"], residual["target"], residual["rotation_due"]),
+                                             ("physical_residual", "secondary", None))
+                            self.assertTrue(residual["may_exist"])
+                            self.assertEqual((residual["covered_positions"].lower, residual["covered_positions"].upper),
+                                             (None, None))
                             self.assertFalse(repo.target_reachable("secondary"))
                     self.assertEqual(repo.last_failure, {"kind": "OSError", "at": at.isoformat()})
+
+    def test_T84_incomplete_secondary_scan_blocks_custody_if_hold_write_fails(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            repo = replica_backup.Repository(root=root / "missing-secondary", spool_dir=root, replication_dsn=None)
+            committer = SimpleNamespace(conninfo=None, tenant_id="fixture", _commit_lock=threading.RLock(),
+                                        internal=Mock(side_effect=psycopg.OperationalError("fixture write failure")))
+            conn = Mock()
+            conn.execute.return_value = []
+            instance = SimpleNamespace(replica=SimpleNamespace(active=False), committer=committer,
+                                       cfg=SimpleNamespace(data_dir=root))
+            with (patch.object(replica_backup.psycopg, "connect", return_value=nullcontext(conn)),
+                  patch.object(repo, "_rotate_spool") as rotate):
+                with self.assertRaises(psycopg.OperationalError):
+                    with repo.spool_custody(committer):
+                        self.fail("custody guard yielded without a recorded hold")
+                rotate.assert_not_called()
+                committer.internal.assert_called_once()
+                with self.assertRaises(psycopg.OperationalError):
+                    repo.tick(instance)
+                rotate.assert_called_once()
+                self.assertEqual(committer.internal.call_count, 2)
 
     def test_T84_secondary_ignores_only_empty_root_lost_found(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)
             lost_found = path / "lost+found"
             lost_found.mkdir()
-            self.assertEqual(replica_backup._secondary_artifacts(path.iterdir()), ({}, False, [lost_found]))
+            self.assertEqual(replica_backup._secondary_artifacts(path.iterdir(), {}), (False, [lost_found]))
             (lost_found / "recovered").touch()
-            self.assertEqual(replica_backup._secondary_artifacts(path.iterdir()), ({}, True, []))
+            self.assertEqual(replica_backup._secondary_artifacts(path.iterdir(), {}), (True, []))
 
     def test_BK5_effective_status_holds_all_copy_kinds_without_reversing_recorded_state(self):
         row = {"state": "managed_complete", "units": [], "surfaces": [], "barrier_at": None,
@@ -1676,6 +1801,7 @@ class ReplicaSpoolCustody(ReplicaDeletionFixture):
 
     def test_T84_unshipped_wal_holds_deletion_and_wrapped_key_while_disabled(self):
         repository = self.physical_repository()
+        repository.root.mkdir()  # Isolate the spool hold with a readable, empty secondary.
         self.assertFalse(self.inst.replica.active)
         revision = self.capture()["result"]["result"]["revision_id"]
         (segment,), = self.sql("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
@@ -1686,7 +1812,7 @@ class ReplicaSpoolCustody(ReplicaDeletionFixture):
         self.assertEqual((entry["kind"], entry["target"], entry["state"], entry["covered_positions"][0]),
                          ("wal_segment", "primary_spool", "staged", 0))
         self.assertTrue((repository.spool / segment).is_file())
-        self.assertFalse(repository.root.exists())
+        self.assertEqual(list(repository.root.iterdir()), [])
         identity = self.delete(revision)
         self.purge_to(identity, "purged_live")
         self.inst.purge.tick()

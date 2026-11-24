@@ -270,3 +270,13 @@ The BK-5 host regressions use two PostgreSQL clusters over TCP or Unix and a Uni
 | Unix PURGE-M failure | `test_PURGE_M_removes_young_publication_residue_on_both_nodes` waits for `complete`, since a tick can advance past `purged_live` before the fixture reads status. It still checks removal of both young temporaries. The existing `c15b_r1_purge_leaves_publication_temps` mutant covers residue cleanup. |
 
 The BK-5 and PURGE-M host cases use two PostgreSQL clusters over TCP or Unix and require a Unix log-copy socket. The `ReplicaContinuityLogic` cases run offline.
+
+#### Increment 15b round-four repairs
+
+| Finding | Test and intended mutants |
+| --- | --- |
+| F-15BR4-A01 | `test_T84_incomplete_secondary_scan_holds_uncatalogued_custody` puts recovered bytes before a nested `EIO`, then checks the canonical residual, pending key and deletion through the real catalogue and purge controller. A readable scan preserves the hold until the bytes are removed. The offline `test_T84_secondary_listing_error_preserves_holds_and_allows_custody` checks the catalogue writes at the database boundary, including recognized artifacts found before failure. `test_T84_incomplete_secondary_scan_blocks_custody_if_hold_write_fails` checks that the custody guard stays closed and the backup tick can attempt primary rotation first. Mutant `c15b_r4_secondary_scan_error_omits_hold`. |
+| F-15BR4-A02 / R3-2 | `test_BK5_physical_residual_attestation_can_exit_unreachable_or_disabled_secondary` now checks the attested exit on the deleted unit's key, the surviving global row and the unaffected unit's hold. It and the offline `test_BK5_physical_residual_attestation_requires_unreachable_or_disabled_target` target `c15b_r4_reachable_residual_attestation_allowed`. |
+| R3-3 / `lost+found` | `test_T84_secondary_listing_error_preserves_holds_and_allows_custody` also targets `c15b_r4_secondary_scan_error_aborts_custody`. `test_T84_secondary_ignores_only_empty_root_lost_found` targets `c15b_r4_empty_lost_found_holds_custody`. |
+
+The T84 incomplete-scan and BK-5 attestation host tests use two PostgreSQL clusters over TCP or Unix and require the Unix log-copy socket. Select the four mutants with `UPMS_MUTANT_PREFIX=c15b_r4_`.
