@@ -153,7 +153,7 @@ class Attestations:
 
     def authorize(self, conn, principal, state):
         kind = state["kind"]
-        if kind in ("reconcile", "residual") or state.get("basis") == "expired_by_provider_policy":
+        if kind == "residual" or state.get("basis") == "expired_by_provider_policy":
             backup.ArchiveCopy(self.tenant).authorize(conn, principal, state)
         elif principal != backup._owner(conn, self.tenant):
             raise UpmsError("forbidden")
@@ -273,21 +273,24 @@ def exited(item, basis, entry):
 
 def scan(writer, owner, restore_id, target_ids, *, none=False):
     """Persist the named set and each scan attempt before contacting its target."""
-    conn, tenant = writer._conn(), writer.tenant_id
-    if owner != backup._owner(conn, tenant):
-        raise UpmsError("forbidden")
+    tenant = writer.tenant_id
+    with writer._conn() as conn:
+        if owner != backup._owner(conn, tenant):
+            raise UpmsError("forbidden")
     with writer.locked() as lock_fd:
-        row = _row(conn, tenant, restore_id)
-        if row[1] != "open":
-            return {"restore_id": restore_id, "state": row[1]}
+        with writer._conn() as conn:
+            row = _row(conn, tenant, restore_id)
+            if row[1] != "open":
+                return {"restore_id": restore_id, "state": row[1]}
+            if not none:
+                targets = target_history(conn, tenant)
+                required = known_targets(conn, tenant, restore_id)
+                names = sorted(set(target_ids) | set(row[2]) | required)
+                if not names or set(names) - targets.keys():
+                    raise UpmsError("plan_invalid", reason="reconcile_targets")
+                active = backup.current_config(conn, tenant) or {"targets": []}
         if none:
             return _record(writer, owner, kind="reconcile_none", restore_id=restore_id)
-        targets = target_history(conn, tenant)
-        required = known_targets(conn, tenant, restore_id)
-        names = sorted(set(target_ids) | set(row[2]) | required)
-        if not names or set(names) - targets.keys():
-            raise UpmsError("plan_invalid", reason="reconcile_targets")
-        active = backup.current_config(conn, tenant) or {"targets": []}
         active_ids = {t["target_id"] for t in active["targets"]}
         cfg = {"targets": [targets[tid] for tid in sorted(active_ids | set(names))]}
         pending = [targets[tid] for tid in names
@@ -297,7 +300,7 @@ def scan(writer, owner, restore_id, target_ids, *, none=False):
             with writer.transfer_session(lock_fd, cfg["targets"]) as transfer:
                 for t in pending:
                     tid = t["target_id"]
-                    _record(writer, writer.principal, **common, scan={
+                    _record(writer, owner, **common, scan={
                         "target": tid, "listed_at": None, "outcome": "interrupted", "untracked": []})
                     writer.hook("reconcile.mid_scan")
                     try:
@@ -317,8 +320,9 @@ def scan(writer, owner, restore_id, target_ids, *, none=False):
                     if writer.check is not None:
                         writer.check()
                     writer.mark_unreachable(tid, set(listed) if observation["outcome"] == "listed" else set())
-                    _record(writer, writer.principal, **common, scan=observation)
-        _, state, _, scans, entries = _row(conn, tenant, restore_id)
+                    _record(writer, owner, **common, scan=observation)
+        with writer._conn() as conn:
+            _, state, _, scans, entries = _row(conn, tenant, restore_id)
         if set(names) != {s["target"] for s in scans if s["outcome"] == "listed"}:
             return {"restore_id": restore_id, "state": state, "scans": scans}
         for t in names:
@@ -326,7 +330,7 @@ def scan(writer, owner, restore_id, target_ids, *, none=False):
             needs_residual = targets[t]["class"] == "remote" or scan_result["untracked"]
             if needs_residual and not any(item["target"] == t for item in entries):
                 _record(writer, writer.principal, kind="residual", restore_id=restore_id, target=t)
-        return _record(writer, writer.principal, **common, scan=None)
+        return _record(writer, owner, **common, scan=None)
 
 
 def _record(writer, principal, **args):
@@ -344,7 +348,9 @@ def expire_due(writer):
         if c["state"] == "provider_held" and c["rotation_due"] is not None and c["rotation_due"] <= now:
             writer._transition(c, "expired_by_provider_policy", may_exist=False,
                                exit_basis="expired_by_provider_policy")
-    for row in provider_entries(writer._conn(), writer.tenant_id):
+    with writer._conn() as conn:
+        rows = provider_entries(conn, writer.tenant_id)
+    for row in rows:
         if row["state"] != "reconciled":
             continue
         for item in row["residual_entries"]:

@@ -348,9 +348,7 @@ MUTANTS += [
        "        current = [] if rebound else sorted((r for r in rows if r[3] is not None), key=lambda r: r[7])")],
      ["test_06_loss_is_measured_from_the_cut_and_only_surviving_copies_count"]),
     ("r5_07_recovery_before_admission", "F-I5B-07", "upms/backup.py",
-     [("        self.admission.require(archive.staging_estimate(self._conn(), self.tenant_id,\n"
-       "                                                        os.path.getsize(self.ops.log.local.path)))\n",
-       "")],
+     [("        self.admission.require(estimate)\n", "")],
      ["test_07_reserve_after_an_interrupted_run_changes_no_record",
       "test_r06_the_attempt_is_admitted_whole_before_it_starts"]),
     ("r5_08_no_build_deadline", "F-I5B-08", "upms/archive.py",
@@ -2473,8 +2471,8 @@ MUTANTS += [
      [('    if archive.pinned(conn, tenant):\n        return\n', '')],
      ["test_BK1_pin_defers_payload_purge_and_key_destruction"]),
     ("c14a_key_archive_ignored", "BK-2: archive inventory holds retired key versions", "upms/keys.py",
-     [('if _staging_holding(conn, tenant, created, destroyed) or (\n'
-       '                set(_archive_copies_holding(conn, tenant, created, destroyed)) - attested):',
+     [('if (_staging_holding(conn, tenant, created, destroyed)\n'
+       '                or _archive_copies_holding(conn, tenant, created, destroyed)):',
        'if _staging_holding(conn, tenant, created, destroyed):')],
      ["test_BK2_archive_copy_delays_keys_until_recorded_exit"]),
     ("c14a_key_wrap_retained", "ENC-1(k): destroy the stored wrapped form", "upms/keys.py",
@@ -2517,8 +2515,8 @@ MUTANTS += [
        '            if row["state"] != "scheduled":')],
      ["test_BULK1_committer_rejects_early_controller_request"]),
     ("c14a_r1_archive_stops_at_retirement", "BK-2: a post-retirement archive can retain the wrap", "upms/keys.py",
-     [('set(_archive_copies_holding(conn, tenant, created, destroyed)) - attested',
-       'set(_archive_copies_holding(conn, tenant, created, unused)) - attested')],
+     [('or _archive_copies_holding(conn, tenant, created, destroyed)',
+       'or _archive_copies_holding(conn, tenant, created, unused)')],
      ["test_BK2_post_purge_archive_holds_wrapped_key_after_first_archive_exits"]),
     ("c14a_r1_omit_checkpoint_edges", "T84: discover identity references declared by a checkpoint", "upms/capture.py",
      [('        if checkpoint_task is not None:\n'
@@ -2555,12 +2553,12 @@ MUTANTS += [
     ("c14b_known_copy_retention_absent", "BK-5: record the bound when a known copy is removed", "upms/backup.py",
      [('rotation_due=_expiry(cfg_target["retention"]))', 'rotation_due=None)')],
      ["test_BK5_single_copy_retention_is_recorded_and_expires_at_bound"]),
-    ("c14b_known_copy_never_expires", "BK-5: a stated retention has an exit", "upms/reconcile.py",
+    ("c14b_known_copy_excludes_exact_deadline", "BK-5: an ordinary copy expires exactly at its stated deadline", "upms/reconcile.py",
      [('c["rotation_due"] <= now:', 'c["rotation_due"] < now:')],
      ["test_BK5_single_copy_retention_is_recorded_and_expires_at_bound"]),
     ("c14b_reconcile_forgets_interruption", "BK-5(d): record the scan before contacting its target",
      "upms/reconcile.py",
-     [('''                    _record(writer, writer.principal, **common, scan={
+     [('''                    _record(writer, owner, **common, scan={
                         "target": tid, "listed_at": None, "outcome": "interrupted", "untracked": []})
 ''', '')],
      ["test_BK5ad_interrupted_and_unavailable_target_rescan_are_durable_and_retry"]),
@@ -2588,7 +2586,7 @@ MUTANTS += [
      [('item["copy"]: expiry(targets[item["target"]]["retention"], now)',
        'item["copy"]: expiry(targets[item["target"]]["retention"], at)')],
      ["test_BK5be_remote_residual_created_even_when_listing_empty_expires_from_reconcile"]),
-    ("c14b_residual_exit_after_deadline", "BK-5(e): due residual expires at the stated deadline",
+    ("c14b_residual_excludes_exact_deadline", "BK-5(e): a reconciled residual expires exactly at its stated deadline",
      "upms/reconcile.py",
      [('datetime.fromisoformat(due) <= now:', 'datetime.fromisoformat(due) < now:')],
      ["test_BK5be_remote_residual_created_even_when_listing_empty_expires_from_reconcile"]),
@@ -2601,7 +2599,7 @@ MUTANTS += [
 ''')],
      ["test_BK5_replayed_attestations_restore_lost_scan_and_residual_records"]),
     ("c14b_L0_backup_warning_omitted", "§14.5: deliver the warning inside the L0 budget", "upms/overview.py",
-     [('if level == "L0" and revision is None and backup.current_config(scan, tenant) is not None:', 'if False:')],
+     [('if level == "L0" and revision is None:', 'if False:')],
      ["test_BK7_L0_displays_one_budgeted_protection_warning"]),
     ("c14b_no_missed_schedule", "BK-7: run a schedule missed since the last attempt",
      "upms/archive_ops.py",
@@ -2628,14 +2626,14 @@ MUTANTS += [
      ["test_BK7_shutdown_retains_capture_until_attempt_returns"]),
     ("c14b_shutdown_timeout_is_silent", "BK-7: an elapsed shutdown attempt is recorded failed",
      "upms/archive_ops.py",
-     [('            self._record_timeout()\n', '')],
+     [('            self._record_timeout(active_writer)\n', '')],
      ["test_BK7_elapsed_shutdown_records_timeout_without_waiting_for_a_transfer"]),
     ("c14b_shutdown_pin_too_short", "BK-7: the shutdown deadline does not consume the pin margin",
      "upms/archive_ops.py",
      [('build_seconds=remaining, hook=self.hook,',
        'build_seconds=None, pin_seconds=remaining, hook=self.hook,')],
      ["test_BK7_shutdown_budget_does_not_shorten_archive_pin"]),
-    ("c14b_transfer_overwrite", "BK-2 and BK-7: the separate worker refuses an occupied name",
+    ("c14b_transfer_collision_refusal_removed", "BK-2 and BK-7: explicitly refuse an occupied name before copyto",
      "upms/backup_worker.py",
      [('''        if name in target.names():
             raise FileExistsError
@@ -2675,10 +2673,74 @@ MUTANTS += [
      [('''    "backup_run": (("cli",), Connection.op_backup_run),''',
        '''    "backup_run": (TRANSMITTERS, Connection.op_backup_run),''')],
      ["test_T84_BK5_purge_schedules_single_copy_with_retained_wrapped_form"]),
-    ("c14b_rewrite_interruption_ignored", "T168: expose the transactional rewrite interruption point",
-     "upms/purge.py",
-     [('        hook("purge.mid_rewrite")\n', '')],
+    ("c14b_deleted_postings_serve_after_rollback", "T168: exclude tombstoned spans from the surviving published segment",
+     "upms/lexical.py",
+     [(''' AND NOT EXISTS (
+   SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = s.tenant_id
+   AND t.logical_or_revision_id IN (s.revision_id, r.logical_id))
+''', '')],
      ["test_P9_T168_development_real_segment_and_interrupted_rewrite"]),
+    ("c14b_reconcile_no_reauthentication", "BK-8: require fresh owner authorization for either reconcile mode",
+     "upms/daemon.py",
+     [('    def op_backup_reconcile(self, args):\n        inst = self._backup_reauthenticate(args)',
+       '    def op_backup_reconcile(self, args):\n        inst = self._backup_owner()')],
+     ["test_BK8_reconcile_requires_direct_entry_and_logs_owner"]),
+    ("c14b_attest_copy_no_reauthentication", "BK-8: require fresh owner authorization for copy attestation",
+     "upms/daemon.py",
+     [('''        if args.get("kind") == "attest_copy":
+            self._backup_reauthenticate(args)
+            args =''','''        if args.get("kind") == "attest_copy":
+            args =''')],
+     ["test_BK5_unknown_provider_copy_waits_for_owner_and_standing_attestation"]),
+    ("c14b_reconcile_attributed_to_service", "§14.1: attribute the named set, scans, and closure to the owner",
+     "upms/reconcile.py",
+     [('if kind == "residual" or state.get("basis") == "expired_by_provider_policy":',
+       'if kind in ("reconcile", "residual") or state.get("basis") == "expired_by_provider_policy":'),
+      ('_record(writer, owner, **common, scan={', '_record(writer, writer.principal, **common, scan={'),
+      ('_record(writer, owner, **common, scan=observation)', '_record(writer, writer.principal, **common, scan=observation)'),
+      ('_record(writer, owner, **common, scan=None)', '_record(writer, writer.principal, **common, scan=None)')],
+     ["test_BK8_reconcile_requires_direct_entry_and_logs_owner",
+      "test_BK5_replayed_attestations_restore_lost_scan_and_residual_records"]),
+    ("c14b_archive_reads_committer_transaction", "BK-7: supervise against committed configuration",
+     "upms/backup.py",
+     [('return read_snapshot(self.ops.committer.conninfo)',
+       'return __import__("contextlib").nullcontext(self.ops.committer._connection())')],
+     ["test_BK7_maintenance_reads_committed_configuration_and_survives_exception"]),
+    ("c14b_maintenance_dies_on_unexpected_exception", "BK-7: keep the maintenance loop after an unexpected failure",
+     "upms/daemon.py",
+     [('except Exception as error:\n                    _log("archive_retry", kind=type(error).__name__)',
+       'except (archive_ops.Cancelled, UpmsError, OSError, psycopg.Error) as error:\n'
+       '                    _log("archive_retry", kind=type(error).__name__)')],
+     ["test_BK7_maintenance_reads_committed_configuration_and_survives_exception"]),
+    ("c14b_unconfigured_L0_warning_hidden", "§14.5: warn even before any backup configuration exists",
+     "upms/overview.py",
+     [('if level == "L0" and revision is None:',
+       'if level == "L0" and revision is None and backup.current_config(scan, tenant) is not None:')],
+     ["test_BK7_never_configured_L0_warns_and_accounts_on_paged_delivery"]),
+    ("c14b_allow_managed_copy_attestation", "BK-5: a managed archive requires verified replacement or removal",
+     "upms/deletion.py",
+     [('held["state"] not in ("unreachable", "provider_held", "attested_destroyed")',
+       'held["state"] not in ("unreachable", "provider_held", "attested_destroyed", "staged", "verified", "current")')],
+     ["test_BK5_attest_copy_refuses_managed_archive_states"]),
+    ("c14b_timeout_duplicates_completed_target", "BK-7: timeout preserves this attempt's terminal outcomes",
+     "upms/archive_ops.py",
+     [('''            for target in targets:
+                copy = copies.get(target["target_id"])
+                if copy is None:''','''            for target in targets:
+                copy = copies.get(target["target_id"])
+                if copy is not None and copy["attempt"] is not None:
+                    extra = archive.new_archive_id()
+                    writer._failed_attempt([target], archive_id=extra,
+                                           name=archive.archive_name(writer.instance, created, extra),
+                                           reason="shutdown_timeout")
+                if copy is None:''')],
+     ["test_BK7_shutdown_timeout_records_only_stalled_target"]),
+    ("c14b_unrecorded_refusal_never_backs_off", "BK-7: an unrecorded refusal delays the next automatic attempt",
+     "upms/archive_ops.py",
+     [('''                if self.scheduled_refusal is not None and now < self.scheduled_refusal[1]:
+                    return
+''', '')],
+     ["test_BK7_unrecorded_refusal_backs_off_until_clock_boundary"]),
 ]
 
 

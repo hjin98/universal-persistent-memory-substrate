@@ -14,6 +14,19 @@ from .test_coordination import CoordinationCase
 from .test_session_capture import NONE, fields
 
 
+def _all_lines(case, first, operation, **args):
+    lines, page = [], first
+    for _ in range(32):
+        lines.extend(page["lines"])
+        token = page["continuation_token"]
+        if token is None:
+            return lines
+        reply = case.send(case.mcp, operation, continuation_token=token, **args)
+        case.assertIsNone(case.envelope(reply)["error"])
+        page = json.loads(reply["result"])
+    case.fail("overview did not finish paging")
+
+
 class OverviewCases(CoordinationCase):
     def read(self, operation="get_overview", conn=None, **args):
         out = self.send(conn or self.mcp, operation, **args)
@@ -90,7 +103,8 @@ class OverviewCases(CoordinationCase):
         self.assertEqual(checkpoint["checkpoint"]["confirmed_work"][0]["status"],
                          "claimed by session:" + self.mcp.session_id)
         self.assertNotIn("watermark_position", json.dumps(body))
-        refs = {source["revision_id"] for line in body["lines"] if line["kind"] == "change" for source in line["sources"]}
+        lines = _all_lines(self, body, "get_context", task_ref=task)
+        refs = {source["revision_id"] for line in lines if line["kind"] == "change" for source in line["sources"]}
         self.assertIn(change, refs)
         self.assertNotIn(first, refs)
         cut = tokens.verify(self.inst.server_key, body["checkpoint_watermark"], kind="watermark",
@@ -241,7 +255,8 @@ class ReviewRepairs(CoordinationCase):
                                 ("get_context", {"task_ref": new_id()})):
             out = self.send(self.mcp, operation, **args)
             document = json.loads(out["result"])
-            self.assertIn(item["revision_id"], {line.get("revision_id") for line in document["lines"]})
+            lines = _all_lines(self, document, operation, **args)
+            self.assertIn(item["revision_id"], {line.get("revision_id") for line in lines})
             self.assertEqual(document["coverage"], overview.COVERAGE)
             self.assertIn(overview.COVERAGE, out["content"])
 
@@ -255,7 +270,8 @@ class ReviewRepairs(CoordinationCase):
         out = self.send(self.mcp, "get_context", task_ref=task)
         document = json.loads(out["result"])
         self.assertEqual(document["lines"][0]["revision_id"], old)
-        self.assertIn(after, [s["revision_id"] for line in document["lines"] for s in line["sources"]])
+        lines = _all_lines(self, document, "get_context", task_ref=task)
+        self.assertIn(after, [s["revision_id"] for line in lines for s in line["sources"]])
         cut = tokens.verify(self.inst.server_key, document["checkpoint_watermark"], kind="watermark",
                             tenant=self.tenant, principal=self.ids["owner"])
         self.assertEqual(self.sql("SELECT commit_position FROM canonical.event WHERE revision_id = %s", (old,)),

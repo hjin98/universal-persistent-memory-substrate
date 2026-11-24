@@ -12,11 +12,15 @@ import socket
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
 from unittest import mock
 
-from upms import archive, archive_ops, backup, backup_worker, cli, daemon, deletion, reconcile, restore
+from psycopg.types.json import Jsonb
+
+from upms import archive, archive_ops, backup, backup_worker, cli, daemon, deletion, lexical, overview, reconcile, restore
 from upms.errors import UpmsError
 from upms.ids import new_id
 
@@ -45,15 +49,36 @@ class ArchiveOpsLogic(unittest.TestCase):
         client = mock.MagicMock()
         client.__enter__.return_value = client
         identity, target = new_id(), new_id()
+        auth = {"reason": "restore custody", "credential": "fixture"}
         with mock.patch.object(cli, "disable_dumps"), mock.patch.object(cli.config, "load"), \
-                mock.patch.object(cli, "_client", return_value=client), mock.patch("sys.stdout", io.StringIO()):
+                mock.patch.object(cli, "_client", return_value=client), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stderr.isatty", return_value=True), \
+                mock.patch.object(cli.getpass, "getpass", return_value=auth["credential"]) as prompt:
+            base = ["backup", "reconcile", identity, "--reason", auth["reason"]]
             client.call.return_value = {"state": "open"}
-            self.assertEqual(cli.main(["backup", "reconcile", identity, "--targets", target]), 1)
-            client.call.assert_called_once_with("backup_reconcile", restore_id=identity, targets=[target], none=False)
+            self.assertEqual(cli.main([*base, "--targets", target]), 1)
+            client.call.assert_called_once_with("backup_reconcile", restore_id=identity,
+                                                targets=[target], none=False, **auth)
             client.reset_mock()
             client.call.return_value = {"state": "attested_none"}
-            self.assertEqual(cli.main(["backup", "reconcile", identity, "--none"]), 0)
-            client.call.assert_called_once_with("backup_reconcile", restore_id=identity, targets=[], none=True)
+            self.assertEqual(cli.main([*base, "--none"]), 0)
+            client.call.assert_called_once_with("backup_reconcile", restore_id=identity, targets=[], none=True, **auth)
+            self.assertEqual(prompt.call_count, 2)
+
+    def test_BK8_cli_attest_copy_prompts_for_owner_credential(self):
+        client = mock.MagicMock()
+        client.__enter__.return_value = client
+        client.call.return_value = {"right_id": None, "envelope": '{"error":null}'}
+        deletion_id, copy_id = new_id(), new_id()
+        with mock.patch.object(cli, "disable_dumps"), mock.patch.object(cli.config, "load"), \
+                mock.patch.object(cli, "_client", return_value=client), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stderr.isatty", return_value=True), \
+                mock.patch.object(cli.getpass, "getpass", return_value="fixture") as prompt:
+            self.assertEqual(cli.main(["deletion", "attest-copy", deletion_id, copy_id, "--reason", "custody"]), 0)
+        prompt.assert_called_once()
+        client.call.assert_called_once_with("deletion_attest", deletion_id=deletion_id, copy=copy_id,
+                                            kind="attest_copy", request_id=mock.ANY,
+                                            credential="fixture", reason="custody")
 
     def test_BK7_shutdown_retains_capture_until_attempt_returns(self):
         instance = mock.Mock()
@@ -84,7 +109,32 @@ class ArchiveOpsLogic(unittest.TestCase):
             ops.orderly_shutdown(timeout=0)
         self.assertTrue(ops.closing.is_set())
         self.assertTrue(ops.cancelled.is_set())
-        record.assert_called_once_with()
+        record.assert_called_once_with(None)
+
+    def test_BK7_unrecorded_refusal_backs_off_until_clock_boundary(self):
+        start = dt.datetime(2026, 11, 23, tzinfo=UTC)
+        for code, fields in (("archive_failed", {"reason": "disk_reserve"}), ("restore_unresolved", {})):
+            with self.subTest(code=code):
+                ops = archive_ops.ArchiveOperations(mock.Mock(), new_id(), log=mock.Mock())
+                writer = mock.Mock()
+                writer._conn.side_effect = lambda: nullcontext()
+                writer.run.side_effect = [UpmsError(code, **fields), []]
+                deadline = start + archive_ops.ARCHIVE_RETRY_DELAY
+                with mock.patch.object(ops, "writer", return_value=writer), \
+                        mock.patch.object(reconcile, "expire_due") as expire, \
+                        mock.patch.object(archive_ops, "due_targets", return_value=["target"]), \
+                        mock.patch.object(backup, "_now", return_value=start) as now:
+                    ops.tick()
+                    self.assertEqual(ops.retry_status(), {"reason": fields.get("reason", code),
+                                                          "retry_at": deadline.isoformat()})
+                    now.return_value = deadline - dt.timedelta(seconds=1)
+                    ops.tick()
+                    writer.run.assert_called_once_with(targets=["target"])
+                    now.return_value = deadline
+                    ops.tick()
+                self.assertEqual(writer.run.call_count, 2)
+                self.assertEqual(expire.call_count, 3)
+                self.assertIsNone(ops.retry_status())
 
     def test_BK7_shutdown_budget_does_not_shorten_archive_pin(self):
         instance = mock.Mock()
@@ -276,11 +326,12 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         self.assertTrue(copy["may_exist"])
         self.assertIsNone(copy["exit_basis"])
         self.assertEqual(copy["closure"], common["closure"])
-        denied = self.call(self.mcp, "deletion_attest", deletion_id=identity, request_id=new_id(),
-                           kind="attest_copy", copy=bid)
-        self.assertEqual(denied["error"], "forbidden")
-        receipt = self.envelope(self.send(direct, "deletion_attest", deletion_id=identity, request_id=new_id(),
-                                           kind="attest_copy", copy=bid))
+        args = {"deletion_id": identity, "kind": "attest_copy", "copy": bid}
+        self.assert_attestation_requires_direct_entry("deletion_attest", args)
+        receipt = self.envelope(self.send(direct, "deletion_attest", request_id=new_id(), **args, **self.owner_entry()))
+        attestation, = [entry for entry in self.attestations()
+                        if entry["replayable_state"].get("copy") == bid]
+        self.assertEqual(attestation["request_binding"]["principal"], self.ids["owner"])
         self.assertIsNone(receipt["error"], receipt)
         self.assertEqual(self.sql("SELECT state, may_exist FROM canonical.backup_inventory WHERE backup_id = %s",
                                   (bid,)), [("attested_destroyed", False)])
@@ -382,6 +433,19 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
             self.inst.purge.hook = original_hook
         self.assertTrue(self.sql("SELECT 1 FROM canonical.segment WHERE segment_id = %s AND state = 'published'",
                                  (original.identity,)))
+        for revision in (first, second):
+            expanded = self.ok(self.mcp, "expand", revision=revision, detail="full")
+            self.assertEqual(self.envelope(expanded)["error"]["error"], "not_found_or_unauthorized")
+            self.assertIsNone(expanded["content"])
+        # The rolled-back segment still contains physical postings. Evaluate through
+        # that published segment and the live span filter, with a positive control.
+        snap = self.snap({(r, 0) for r in (first, second, survivor)})
+        with snap.conn:
+            result = self.evaluate(lexical.compile_plan(lexical.Or((lexical.Term("deletion"),
+                                                                   lexical.Term("surviving"))), "en"), snap)
+        self.assertEqual(set(result.matches), {(survivor, 0)})
+        self.assertIn(original.identity, result.segments)
+        self.assertGreater(result.segments[original.identity].spans, 0)
         before = perf_counter()
         self.put("ingest between real purge ticks")
         for identity in ids:
@@ -413,31 +477,245 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         self.restart()
         direct = self.connection("cli")
         with mock.patch.object(archive_ops, "daily_slot", return_value=base - dt.timedelta(hours=1)):
-            self.inst.archives.tick()
-            self.inst.archives.tick()
+            refusal = UpmsError("archive_failed", reason="disk_reserve")
+            with mock.patch.object(backup, "_now", return_value=base) as clock:
+                with mock.patch.object(backup.Writer, "run", side_effect=refusal) as run:
+                    self.inst.archives.tick()
+                    self.inst.archives.tick()
+                run.assert_called_once_with(targets=[target["target_id"]])
+                retry_at = base + archive_ops.ARCHIVE_RETRY_DELAY
+                retry = self.ok(direct, "backup_status")["scheduled_retry"]
+                self.assertEqual(retry, {"reason": "disk_reserve", "retry_at": retry_at.isoformat()})
+                clock.return_value = retry_at
+                self.inst.archives.tick()
+                clock.return_value = retry_at + archive_ops.ARCHIVE_RETRY_DELAY
+                self.inst.archives.tick()
+        self.assertIsNone(self.ok(direct, "backup_status")["scheduled_retry"])
         inventory = self.ok(direct, "backup_inventory")["copies"]
         (current,) = [item for item in inventory if item["target_id"] == target["target_id"]]
         self.assertEqual(current["state"], "current")
         self.assertEqual(current["closure"], {"closure": "closed"})
 
+    def owner_entry(self):
+        return {"credential": self.secret["owner"].hex(), "reason": "confirm archive custody"}
+
+    def attestations(self):
+        return [entry.body for entry in self.inst.logged.log.entries() if entry.body["kind"] == "attestation"]
+
+    def assert_attestation_requires_direct_entry(self, operation, args):
+        direct = self.connection("cli")
+        auth = self.owner_entry()
+        cases = (
+            (direct, {"reason": auth["reason"]}, "forbidden", "reauthentication_required"),
+            (direct, {**auth, "credential": self.secret["cli"].hex()}, "forbidden", "reauthentication_required"),
+            (direct, {"credential": auth["credential"]}, "plan_invalid", "reason_required"),
+            (self.mcp, auth, "forbidden", "reauthentication_required"),
+        )
+        before = self.attestations()
+        for peer, fields, code, reason in cases:
+            result = self.call(peer, operation, **args, **fields)
+            self.assertEqual((result.get("error"), result.get("reason")), (code, reason))
+        self.assertEqual(self.attestations(), before)
+
+    def test_BK8_reconcile_requires_direct_entry_and_logs_owner(self):
+        target = self.local()
+        self.configure([target])
+        direct = self.connection("cli")
+
+        def unresolved(txn, identity):
+            txn.insert("restore_record", {"restore_id": identity, "fault_class": restore.FAULT_CLASS,
+                                          "backup_position": txn.position, "log_position_applied": 0,
+                                          "proof": "proven"})
+            txn.insert("unresolved_copy", {"restore_id": identity, "archive_time": txn.committed_at,
+                                           "state": "open"})
+
+        for none in (False, True):
+            identity = new_id()
+            self.inst.committer.internal(lambda txn: unresolved(txn, identity))
+            # Clean up the created rows at the end of the class' shared DB test.
+            self.addCleanup(self.sql, "DELETE FROM canonical.restore_record WHERE restore_id = %s", (identity,))
+            self.addCleanup(self.sql, "DELETE FROM canonical.unresolved_copy WHERE restore_id = %s", (identity,))
+            args = {"restore_id": identity, "none": none, "targets": [] if none else [target["target_id"]]}
+            self.assert_attestation_requires_direct_entry("backup_reconcile", args)
+            result = self.ok(direct, "backup_reconcile", **args, **self.owner_entry())
+            self.assertEqual(result["state"], "attested_none" if none else "reconciled")
+            entries = [entry for entry in self.attestations()
+                       if entry["replayable_state"].get("restore_id") == identity]
+            self.assertEqual(len(entries), 1 if none else 3)
+            self.assertEqual({e["request_binding"]["principal"] for e in entries}, {self.ids["owner"]})
+            for value in self.owner_entry().values():
+                self.assertNotIn(value, json.dumps(entries))
+
+    def test_BK5_attest_copy_refuses_managed_archive_states(self):
+        target = self.put("managed archive custody")
+        self.put("survivor")
+        cut, = self.sql("SELECT commit_position FROM canonical.record WHERE revision_id = %s", (target,))[0]
+        writer = self.inst.archives.writer()
+        direct = self.connection("cli")
+        contested = []
+        for state in ("staged", "verified", "current"):
+            created, aid = backup._now(), archive.new_archive_id()
+            name = archive.archive_name(self.tenant, created, aid)
+            common = {"archive_id": aid, "target_id": new_id(), "name": name, "cut": cut,
+                      "cut_at": created.isoformat(), "closure": {"closure": "closed"},
+                      "may_exist": True, "claimed": [name], "off_machine": False}
+            bid = writer.record(**common, state="staged", prior_state=None)
+            if state in ("verified", "current"):
+                writer.record(**common, state="verified", prior_state="staged", backup_id=bid)
+            if state == "current":
+                writer.record(**common, state="current", prior_state="verified", backup_id=bid, attempt="succeeded")
+            contested.append((bid, state))
+        identity = self.drop([target], conn=direct)["deletion_id"]
+        self.finish_purge(identity)
+        for bid, state in contested:
+            reply = self.send(direct, "deletion_attest", deletion_id=identity, request_id=new_id(),
+                              kind="attest_copy", copy=bid, **self.owner_entry())
+            self.assertEqual(self.envelope(reply)["error"], {"error": "forbidden", "reason": "managed_copy"})
+            self.assertEqual(self.sql("SELECT state, may_exist FROM canonical.backup_inventory WHERE backup_id = %s",
+                                      (bid,)), [(state, True)])
+        self.assertEqual(self.status(identity, direct)["attestations"], [])
+        self.assertEqual(self.state_of(identity), "purged_live")
+
+    def test_BK7_maintenance_reads_committed_configuration_and_survives_exception(self):
+        stable, provisional = self.local(), self.local()
+        kit = self.configure([stable])
+        inserted, scanned, rolled_back = (threading.Event() for _ in range(3))
+        observed = []
+        original = archive_ops.trigger_status
+        server = self.d
+
+        def write_open_transaction(txn):
+            txn.conn.execute(
+                "INSERT INTO canonical.backup_config"
+                " (tenant_id, revision_no, commit_position, committed_at, replica_enabled, targets,"
+                " recovery_public_key, signing_public_key)"
+                " SELECT tenant_id, revision_no + 1, %s, %s, false, %s, %s, %s"
+                " FROM canonical.backup_config WHERE tenant_id = %s ORDER BY revision_no DESC LIMIT 1",
+                (txn.position, txn.committed_at, Jsonb([backup._check_target(provisional)]),
+                 kit.recovery_recipient, kit.signing_public_key, self.tenant))
+            inserted.set()
+            if not scanned.wait(10):
+                raise AssertionError("maintenance did not read the open configuration transaction")
+            raise test_backup.Crash
+
+        def rollback():
+            try:
+                with self.assertRaises(test_backup.Crash):
+                    self.inst.committer.internal(write_open_transaction)
+            finally:
+                rolled_back.set()
+
+        errors = []
+
+        def observe(conn, tenant, now):
+            status = original(conn, tenant, now)
+            observed.append({target["target_id"] for target in status})
+            if len(observed) == 1:
+                scanned.set()
+                if not rolled_back.wait(10):
+                    raise AssertionError("configuration did not roll back")
+            elif len(observed) == 2:
+                raise RuntimeError("synthetic maintenance failure")
+            else:
+                server._stop.set()
+            return status
+
+        def log(event, **fields):
+            errors.append((event, fields))
+
+        # The wait is owned by the fixture, so the three loop iterations run without sleeps.
+        backdated = backup._now() - dt.timedelta(days=1)
+        with mock.patch.object(archive_ops, "trigger_status", side_effect=observe), \
+                mock.patch.object(archive_ops, "daily_slot", return_value=backdated), \
+                mock.patch.object(server._stop, "wait", side_effect=lambda _: server._stop.is_set()), \
+                mock.patch.object(daemon, "_log", side_effect=log), ThreadPoolExecutor(max_workers=2) as workers:
+            changed = workers.submit(rollback)
+            try:
+                self.assertTrue(inserted.wait(10))
+                maintenance = workers.submit(server._maintenance)
+                changed.result(timeout=10)
+                maintenance.result(timeout=10)
+            finally:
+                scanned.set()
+                server._stop.set()
+        server._stop.clear()
+        self.assertEqual(observed, [{stable["target_id"]}] * 3)
+        self.assertEqual(errors, [("archive_retry", {"kind": "RuntimeError"})])
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.backup_config WHERE tenant_id = %s"
+                                  " AND targets @> %s", (self.tenant, Jsonb([{"target_id": provisional["target_id"]}]))),
+                         [(0,)])
+
+    def test_BK7_shutdown_timeout_records_only_stalled_target(self):
+        first, stalled = self.local(), self.local()
+        self.configure([first, stalled])
+        ops = self.inst.archives
+        hit_deadline = threading.Event()
+        put = backup.LocalTarget.put
+
+        def start_upload(target, source, name):
+            if target.target_id == stalled["target_id"]:
+                hit_deadline.set()
+                ops.check()
+            return put(target, source, name)
+
+        def clock():
+            return archive_ops.SHUTDOWN_SECONDS + 1 if hit_deadline.is_set() else 0
+
+        try:
+            with mock.patch.object(backup.LocalTarget, "put", start_upload), \
+                    mock.patch.object(archive_ops, "monotonic", side_effect=clock):
+                ops.orderly_shutdown()
+        finally:
+            self.restart()
+        self.assertTrue(hit_deadline.is_set())
+        copies = self.inst.archives.writer().copies()
+        by_target = {t["target_id"]: [c for c in copies if c["target_id"] == t["target_id"]]
+                     for t in (first, stalled)}
+        success, = by_target[first["target_id"]]
+        timeout, = by_target[stalled["target_id"]]
+        self.assertEqual((success["state"], success["attempt"]), ("current", "succeeded"))
+        self.assertEqual((timeout["state"], timeout["attempt"], timeout["failure"]),
+                         ("failed", "failed", "shutdown_timeout"))
+        self.assertEqual(success["archive_id"], timeout["archive_id"])
+        self.assertTrue(timeout["may_exist"])
+        self.assertTrue(timeout["claimed"])
+
     def test_BK7_L0_displays_one_budgeted_protection_warning(self):
         self.configure([self.local()])
+        assert_paged_backup_warning(self)
+
+
+def assert_paged_backup_warning(case):
+    direct = case.connection("cli")
+    state = case.ok(direct, "backup_status")
+    lines, args = [], {"level": "L0", "detail": "index", "max_content": 900}
+    for n in range(32):
+        reply = case.send(direct, "get_overview", **args)
+        page = json.loads(reply["result"])
+        ledger = case.release_row(case.envelope(reply)["release_record_ref"])
+        case.assertEqual(ledger[1], case.c_ref(reply))
+        case.assertLessEqual(ledger[1], min(args["max_content"], overview.LEVEL_LIMITS["L0"]))
+        if any(item.get("kind") == "backup_warning" for item in page["lines"]):
+            case.assertIn(state["l0_line"], reply["content"])
+        lines.extend(page["lines"])
+        args["continuation_token"] = page["continuation_token"]
+        if args["continuation_token"] is None:
+            break
+    case.assertIsNone(args["continuation_token"])
+    (warning,) = [item for item in lines if item.get("kind") == "backup_warning"]
+    case.assertEqual(warning["status"], state["l0_line"])
+    case.assertEqual(warning["sources"], [])
+    return n + 1
+
+
+@unittest.skipUnless(PG_BIN, "requires PostgreSQL")
+class FreshArchiveOverview(test_lifecycle.LifecycleCase):
+    def test_BK7_never_configured_L0_warns_and_accounts_on_paged_delivery(self):
         direct = self.connection("cli")
-        state = self.ok(direct, "backup_status")
-        lines, args = [], {"level": "L0", "detail": "index"}
-        for _ in range(32):
-            reply = self.send(direct, "get_overview", **args)
-            page = json.loads(reply["result"])
-            if any(item.get("kind") == "backup_warning" for item in page["lines"]):
-                self.assertIn(state["l0_line"], reply["content"])
-            lines.extend(page["lines"])
-            args["continuation_token"] = page["continuation_token"]
-            if args["continuation_token"] is None:
-                break
-        self.assertIsNone(args["continuation_token"])
-        (warning,) = [item for item in lines if item.get("kind") == "backup_warning"]
-        self.assertEqual(warning["status"], state["l0_line"])
-        self.assertEqual(warning["sources"], [])
+        self.assertIsNone(self.ok(direct, "backup_status")["configuration"])
+        for _ in range(12):
+            self.direct("fixture capture for pages")
+        self.assertGreater(assert_paged_backup_warning(self), 1)
 
 
 @unittest.skipUnless(PG_BIN, "requires PostgreSQL")
@@ -606,3 +884,9 @@ class ReconcileAfterRestore(test_restore.RestoreCase):
         self.assertEqual({s["outcome"] for s in after["scans"]}, {"listed"})
         self.assertEqual({s["target"] for s in after["scans"]}, {added["target_id"], self.target["target_id"]})
         self.assertIn(name, [item["name"] for item in after["residual_entries"] if "name" in item])
+        positions = [e.position for e in writer.ops.log.entries() if e.body["kind"] == "attestation"
+                     and e.body["replayable_state"]["kind"] == "reconcile"]
+        owners = self.q(second["core"], "SELECT principal FROM canonical.idempotency"
+                        " WHERE tenant_id = %s AND log_position = ANY(%s) AND outcome = 'committed'",
+                        (self.tenant, positions))
+        self.assertCountEqual(owners, [(self.owner,)] * len(positions))

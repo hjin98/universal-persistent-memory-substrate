@@ -493,8 +493,8 @@ def destroy_retired(txn):
             continue
         attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
         # Cuts after live retirement still carry the wrapped key until destruction.
-        if _staging_holding(conn, tenant, created, destroyed) or (
-                set(_archive_copies_holding(conn, tenant, created, destroyed)) - attested):
+        if (_staging_holding(conn, tenant, created, destroyed)
+                or _archive_copies_holding(conn, tenant, created, destroyed)):
             continue
         if conn.execute(
                 "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"

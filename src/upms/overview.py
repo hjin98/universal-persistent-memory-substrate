@@ -381,7 +381,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                     as_of = stamp[0] if stamp else None
                 else:
                     as_of = snapshot_time
-                if level == "L0" and revision is None and backup.current_config(scan, tenant) is not None:
+                if level == "L0" and revision is None:
                     warning = backup.protection(scan, tenant, now=when)["l0_line"]
                     if warning:
                         lines.append(state.line("Backup", home_scope, {"kind": "backup_warning", "status": warning},
@@ -430,7 +430,7 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
                 latest = row
         cp_cut = latest[4] if latest is not None else None
         if operation == "get_context" and task_ref is not None:
-            lines.extend(state.checkpoints([latest] if latest else [], detail, include_closed=True))
+            lines[:0] = state.checkpoints([latest] if latest else [], detail, include_closed=True)
         else:
             lines.extend(state.checkpoints(rows, detail))
     for rev, fields, refs, scope in coordination.projection_rows(

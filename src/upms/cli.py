@@ -191,6 +191,7 @@ def _backup_args(sub):
     run.add_argument("--target")
     reconcile = backup.add_parser("reconcile")
     reconcile.add_argument("restore_id")
+    reconcile.add_argument("--reason", required=True)
     selection = reconcile.add_mutually_exclusive_group(required=True)
     selection.add_argument("--targets", nargs="+")
     selection.add_argument("--none", action="store_true")
@@ -209,6 +210,12 @@ def _backup_args(sub):
             command.add_argument("settings", help="one target as a JSON object")
 
 
+def _backup_authorization(reason):
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise UpmsError("forbidden", reason="interactive_reauthentication_required")
+    return {"credential": getpass.getpass("Owner credential: ").strip(), "reason": reason}
+
+
 def _backup(client, args):
     action = args.action
     if action in ("status", "inventory", "run", "reconcile"):
@@ -218,16 +225,14 @@ def _backup(client, args):
         elif action == "run" and args.target is not None:
             fields["target"] = args.target
         elif action == "reconcile":
-            fields = {"restore_id": args.restore_id, "targets": args.targets or [], "none": args.none}
+            fields = {**_backup_authorization(args.reason), "restore_id": args.restore_id,
+                      "targets": args.targets or [], "none": args.none}
         result = client.call("backup_" + action, **fields)
         print(json.dumps(result, sort_keys=True))
         return int(any(out["state"] != "current" for out in result.get("outcomes", []))
                    or action == "reconcile" and result["state"] == "open")
 
-    if not sys.stdin.isatty() or not sys.stderr.isatty():
-        raise UpmsError("forbidden", reason="interactive_reauthentication_required")
-    fields = {"credential": getpass.getpass("Owner credential: ").strip(), "reason": args.reason,
-              "request_id": new_id()}
+    fields = {**_backup_authorization(args.reason), "request_id": new_id()}
     current = client.call("backup_status")["configuration"] or {"revision_no": 0, "targets": []}
     fields["expected_revision"] = current["revision_no"]
     if action in ("enable", "new-recovery-key"):
@@ -303,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         attest.add_argument("deletion_id")
         if action == "attest-copy":
             attest.add_argument("copy")
+            attest.add_argument("--reason", required=True)
     for command in ("overview", "context", "history"):
         p = sub.add_parser(command)
         if command == "overview":
@@ -392,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
                 return _print_released(cl, cl.call("deletion_status", deletion_id=a.deletion_id,
                                                     fresh_preview=a.fresh_preview))
             elif a.cmd == "deletion":
-                fields = {"copy": a.copy} if a.action == "attest-copy" else {}
+                fields = {"copy": a.copy, **_backup_authorization(a.reason)} if a.action == "attest-copy" else {}
                 return _print_released(cl, cl.call("deletion_attest", deletion_id=a.deletion_id, request_id=new_id(),
                                                     kind=a.action.replace("-", "_"), **fields))
             elif a.cmd in ("overview", "context", "history"):

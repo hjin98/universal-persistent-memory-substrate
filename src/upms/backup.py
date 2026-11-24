@@ -456,8 +456,8 @@ class BackupConfig:
     Arguments: ``expected_revision`` (0 before the first), ``replica_enabled``,
     ``targets`` and the two public keys. The replayable state is the complete
     configuration with its revision number and no credential. Only the tenant's
-    human owner may commit it; re-authenticated direct entry and the stated reason
-    (reading R-25) are the command line's, which is not built yet (reading I-27).
+    human owner may commit it. The daemon checks re-authenticated direct entry
+    and a stated reason before submitting a command (R-25, I-27).
     """
 
     kind = "backup_config"
@@ -1068,18 +1068,21 @@ class Writer:
         self.transfer = transfer
         self.check = check
         self.tenant_id = ops.committer.tenant_id
+        self.record_lock = threading.Lock()
+        self.active_run = None
 
     # ------------------------------------------------------------ inventory transitions
 
     def _conn(self) -> psycopg.Connection:
-        return self.ops.committer._connection()
+        """A caller-owned committed snapshot for archive reads."""
+        from .reads import read_snapshot
+
+        return read_snapshot(self.ops.committer.conninfo)
 
     def record(self, *, archive_id: str, target_id: str, name: str, cut: int, cut_at: str, closure: dict,
                state: str, prior_state: str | None, may_exist: bool, claimed: list[str], off_machine: bool,
                backup_id: str | None = None, failure: str | None = None, exit_basis: str | None = None,
                attempt: str | None = None, rotation_due: str | None = None) -> str:
-        if self.check is not None:
-            self.check()
         args = {"archive_id": archive_id, "target_id": target_id, "name": name, "cut": cut,
                 "cut_at": cut_at, "closure": closure, "state": state, "prior_state": prior_state,
                 "may_exist": may_exist, "claimed": claimed, "off_machine": off_machine}
@@ -1087,7 +1090,10 @@ class Writer:
                      ("attempt", attempt), ("rotation_due", rotation_due)):
             if v is not None:
                 args[k] = v
-        r = self.ops.run(principal=self.principal, request_id=new_id(), operation="archive_copy", args=args)
+        with self.record_lock:
+            if self.check is not None:
+                self.check()
+            r = self.ops.run(principal=self.principal, request_id=new_id(), operation="archive_copy", args=args)
         if r.outcome != "committed":
             raise UpmsError("revision_conflict")
         return r.result["backup_id"]
@@ -1100,7 +1106,8 @@ class Writer:
         if target_id is not None:
             q += " AND target = %s"
             params.append(target_id)
-        rows = self._conn().execute(q + " ORDER BY name", params).fetchall()
+        with self._conn() as conn:
+            rows = conn.execute(q + " ORDER BY name", params).fetchall()
         return [{"backup_id": r[0], "archive_id": r[1], "target_id": r[2], "name": r[3], "cut": r[4],
                  "cut_at": r[5].astimezone(_dt.timezone.utc).isoformat(), "closure": r[6] or {"closure": "unknown"}, "state": r[7], "current_at": r[8],
                  "state_at": r[9], "may_exist": r[10], "claimed": list(r[11]), "failure": r[12],
@@ -1380,9 +1387,10 @@ class Writer:
         configuration revisions (F-I5R-02, F-I5S-02, F-I5T-04)."""
         places: dict[str, set[tuple]] = {}
         bindings: dict[str, set[tuple]] = {}
-        for (targets_,) in self._conn().execute("SELECT targets FROM canonical.backup_config"
-                                                " WHERE tenant_id = %s ORDER BY revision_no",
-                                                (self.tenant_id,)).fetchall():
+        with self._conn() as conn:
+            revisions = conn.execute("SELECT targets FROM canonical.backup_config"
+                                     " WHERE tenant_id = %s ORDER BY revision_no", (self.tenant_id,)).fetchall()
+        for (targets_,) in revisions:
             for t in targets_:
                 places.setdefault(t["target_id"], set()).add(physical_place(t, rclone_dump))
                 bindings.setdefault(t["target_id"], set()).add(_binding(t))
@@ -1504,12 +1512,18 @@ class Writer:
         **cleanup** (recovery of interrupted copies and the copy policy) and **publication**. A
         build refused at the reserve, before or during staging, has changed no record and no
         target (SC-I5S-01, D4 §14.5 "Staging"). Cleanup waits for a build that succeeds."""
-        cfg = current_config(self._conn(), self.tenant_id)
+        with self._conn() as conn:
+            cfg = current_config(conn, self.tenant_id)
         if cfg is None or not cfg["targets"]:
             raise UpmsError("plan_invalid", reason="archives_not_enabled")
         due = [t for t in cfg["targets"] if targets is None or t["target_id"] in targets]
         if not due or (targets is not None and {t["target_id"] for t in due} != set(targets)):
             raise UpmsError("plan_invalid", reason="backup_target")
+        with self.record_lock:
+            if self.check is not None:
+                self.check()
+            archive_id, created = archive.new_archive_id(), _now()
+            self.active_run = (archive_id, created, archive.archive_name(self.instance, created, archive_id), due)
         with self.transfer_session(lock_fd, cfg["targets"]) as config:
             return self._run_with(cfg, due, config)
 
@@ -1518,10 +1532,11 @@ class Writer:
         if self.transfer is not None:
             relevant = {target["target_id"] for target in targets}
             relevant.update(copy["target_id"] for copy in self.copies() if copy["may_exist"])
-            remote = any(t["target_id"] in relevant and t["class"] == "remote"
-                         for (revision,) in self._conn().execute(
-                             "SELECT targets FROM canonical.backup_config WHERE tenant_id = %s",
-                             (self.tenant_id,)) for t in revision)
+            with self._conn() as conn:
+                remote = any(t["target_id"] in relevant and t["class"] == "remote"
+                             for (revision,) in conn.execute(
+                                 "SELECT targets FROM canonical.backup_config WHERE tenant_id = %s",
+                                 (self.tenant_id,)) for t in revision)
             if remote:
                 with self.transfer(lock_fd) as session:
                     yield session
@@ -1539,11 +1554,10 @@ class Writer:
     def _run_with(self, cfg: dict, due: list[dict], config: str | None) -> list[Outcome]:
         checked = self._preflight(cfg, due, config)
         self._clear_staging()
-        self.admission.require(archive.staging_estimate(self._conn(), self.tenant_id,
-                                                        os.path.getsize(self.ops.log.local.path)))
-        archive_id = archive.new_archive_id()
-        created = _now()
-        name = archive.archive_name(self.instance, created, archive_id)
+        with self._conn() as conn:
+            estimate = archive.staging_estimate(conn, self.tenant_id, os.path.getsize(self.ops.log.local.path))
+        self.admission.require(estimate)
+        archive_id, created, name, _ = self.active_run
         # Recorded before anything is staged and removed only once staging is gone: a staged or
         # publishing archive holds the scope-key versions it may contain (reading I-68).
         staged = os.path.join(os.path.realpath(self.staging_root), archive_id)

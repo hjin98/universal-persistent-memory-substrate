@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from time import monotonic
 
@@ -15,6 +15,7 @@ from .errors import UpmsError
 SHUTDOWN_SECONDS = 120
 DELETION_ARCHIVE_DELAY = timedelta(minutes=10)
 ROTATION_INTERVAL = timedelta(days=365)
+ARCHIVE_RETRY_DELAY = timedelta(minutes=1)
 
 
 def daily_slot(now, schedule):
@@ -92,6 +93,7 @@ class ArchiveOperations:
         self.cancelled = threading.Event()
         self.transfer = None
         self.deadline = None
+        self.scheduled_refusal = None
 
     def check(self):
         if self.cancelled.is_set() or (self.deadline is not None and monotonic() >= self.deadline):
@@ -160,11 +162,27 @@ class ArchiveOperations:
                 writer = self.writer()
                 # Policy expiry never needs to contact a provider.
                 reconcile.expire_due(writer)
-                due = due_targets(writer._conn(), writer.tenant_id, backup._now())
+                now = backup._now()
+                if self.scheduled_refusal is not None and now < self.scheduled_refusal[1]:
+                    return
+                with writer._conn() as conn:
+                    due = due_targets(conn, writer.tenant_id, now)
+                self.scheduled_refusal = None
                 if due:
-                    writer.run(targets=due)
+                    try:
+                        writer.run(targets=due)
+                    except UpmsError as error:
+                        disk_reserve = error.code == "archive_failed" and error.fields.get("reason") == "disk_reserve"
+                        if not disk_reserve and error.code != "restore_unresolved":
+                            raise
+                        reason = "disk_reserve" if disk_reserve else error.code
+                        self.scheduled_refusal = (reason, backup._now() + ARCHIVE_RETRY_DELAY)
             finally:
                 self.busy.release()
+
+    def retry_status(self):
+        refusal = self.scheduled_refusal
+        return None if refusal is None else {"reason": refusal[0], "retry_at": reconcile.utc(refusal[1])}
 
     def inventory(self, *, rescan=False):
         writer = self.writer()
@@ -173,8 +191,8 @@ class ArchiveOperations:
             if not self.busy.acquire(blocking=False):
                 raise UpmsError("archive_failed", reason="target_unavailable", detail="archive_in_progress")
             try:
-                conn = writer._conn()
-                cfg = backup.current_config(conn, writer.tenant_id)
+                with writer._conn() as conn:
+                    cfg = backup.current_config(conn, writer.tenant_id)
                 if cfg and cfg["targets"]:
                     with writer.locked() as lock_fd, writer.transfer_session(lock_fd, cfg["targets"]) as transfer:
                         for t, target, failure in writer._preflight(cfg, cfg["targets"], transfer):
@@ -201,9 +219,9 @@ class ArchiveOperations:
                 item["target_removal_basis"] = item["exit_basis"]
                 item["exit_basis"] = None
             copies.append(item)
-        conn = writer._conn()
-        return {"copies": copies, "scans": scans, "restore_sources": reconcile.source_copies(conn, writer.tenant_id),
-                "reconciliation": reconcile.provider_entries(conn, writer.tenant_id)}
+        with writer._conn() as conn:
+            return {"copies": copies, "scans": scans, "restore_sources": reconcile.source_copies(conn, writer.tenant_id),
+                    "reconciliation": reconcile.provider_entries(conn, writer.tenant_id)}
 
     def rotate(self, scope, *, due_only=False):
         with self.rotation:
@@ -243,8 +261,10 @@ class ArchiveOperations:
             transfer.abort()
         finished = threading.Event()
         missed = threading.Event()
+        active_writer = None
 
         def final_archive():
+            nonlocal active_writer
             try:
                 remaining = deadline - monotonic()
                 if remaining <= 0 or not self.busy.acquire(timeout=remaining):
@@ -253,10 +273,11 @@ class ArchiveOperations:
                 try:
                     self.deadline = deadline
                     self.cancelled.clear()
-                    writer = self.writer()
-                    cfg = backup.current_config(writer._conn(), writer.tenant_id)
+                    active_writer = self.writer()
+                    with active_writer._conn() as conn:
+                        cfg = backup.current_config(conn, active_writer.tenant_id)
                     if cfg and cfg["targets"]:
-                        writer.run()
+                        active_writer.run()
                 finally:
                     self.busy.release()
             except Cancelled:
@@ -273,14 +294,28 @@ class ArchiveOperations:
             transfer = self.transfer
             if transfer is not None:
                 transfer.abort()
-            self._record_timeout()
+            self._record_timeout(active_writer)
 
-    def _record_timeout(self):
+    def _record_timeout(self, active_writer):
         writer = self.writer(controlled=False)
-        cfg = backup.current_config(writer._conn(), writer.tenant_id)
-        if cfg and cfg["targets"]:
-            created = backup._now()
-            identity = archive.new_archive_id()
-            writer._failed_attempt(cfg["targets"], archive_id=identity,
-                                   name=archive.archive_name(writer.instance, created, identity),
-                                   reason="shutdown_timeout")
+        # A final publication already admitted to the log may still be committing.
+        # Let it finish before reading its outcome. Cancellation gates later writes.
+        with active_writer.record_lock if active_writer is not None else nullcontext():
+            attempt = active_writer.active_run if active_writer is not None else None
+            if attempt is None:
+                with writer._conn() as conn:
+                    cfg = backup.current_config(conn, writer.tenant_id)
+                if not cfg or not cfg["targets"]:
+                    return
+                identity, created = archive.new_archive_id(), backup._now()
+                attempt = (identity, created, archive.archive_name(writer.instance, created, identity), cfg["targets"])
+            identity, created, name, targets = attempt
+            copies = {c["target_id"]: c for c in writer.copies() if c["archive_id"] == identity}
+            for target in targets:
+                copy = copies.get(target["target_id"])
+                if copy is None:
+                    writer._failed_attempt([target], archive_id=identity, name=name, cut_at=created.isoformat(),
+                                           reason="shutdown_timeout")
+                elif copy["attempt"] is None:
+                    writer._transition(copy, "failed", may_exist=copy["may_exist"],
+                                       failure="shutdown_timeout", attempt="failed")

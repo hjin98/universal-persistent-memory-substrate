@@ -620,7 +620,7 @@ def _copies(conn, tenant, row):
                  AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)
                ORDER BY backup_id""", (tenant, created, created, copy_until, copy_until)):
         possible_before_attest = may_exist
-        if identity in attested:
+        if kind != "archive" and identity in attested:
             state, basis, may_exist = "attested_destroyed", "attested", False
         item = {"copy": identity, "kind": kind, "target": target, "state": state, "exit_basis": basis,
                 "rotation_due": _utc(due), "may_exist": may_exist if kind == "archive" else basis is None}
@@ -847,6 +847,9 @@ class Attestation:
             held = next((c for c in copies if c["copy"] == state["copy"]), None)
             if held is None:
                 raise _absent()
+            if held["kind"] == "archive" and held["state"] not in ("unreachable", "provider_held", "attested_destroyed"):
+                reason = "managed_copy" if held["state"] in ("staged", "verified", "current") else "copy_not_attestable"
+                raise UpmsError("forbidden", reason=reason)
             if held.get("reconciliation_pending"):
                 raise UpmsError("revision_conflict", reason="reconciliation_pending")
             if held["state"] == "provider_held" and held["rotation_due"] is not None:

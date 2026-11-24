@@ -295,6 +295,8 @@ class Connection:
                 raise UpmsError("unsupported_in_slice", operation="unknown")
             allowed, fn = handler
             if self.transmitter_name not in allowed:
+                if op == "backup_reconcile" or (op == "deletion_attest" and args.get("kind") == "attest_copy"):
+                    raise UpmsError("forbidden", reason="reauthentication_required")
                 raise UpmsError("forbidden", reason="transmitter")
             if op not in ("ping", "config_apply") and not self.daemon.configured():
                 raise UpmsError("forbidden", reason="configuration_unapplied")
@@ -349,6 +351,7 @@ class Connection:
         with reads.read_snapshot(inst.core_conninfo) as conn:
             status = backup.protection(conn, inst.cfg.tenant)
             status["triggers"] = archive_ops.trigger_status(conn, inst.cfg.tenant, backup._now())
+            status["scheduled_retry"] = inst.archives.retry_status()
             status["reconciliation"] = archive_reconcile.provider_entries(conn, inst.cfg.tenant)
             cfg = backup.current_config(conn, inst.cfg.tenant)
             status["configuration"] = {"revision_no": cfg["revision_no"], "targets": cfg["targets"]} if cfg else None
@@ -371,9 +374,9 @@ class Connection:
             raise UpmsError("archive_failed", reason="target_unavailable", detail="interrupted") from None
 
     def op_backup_reconcile(self, args):
-        inst = self._backup_owner()
+        inst = self._backup_reauthenticate(args)
         restore_id, targets, none = args.get("restore_id"), args.get("targets", []), args.get("none", False)
-        if (set(args) - {"restore_id", "targets", "none"} or not is_id(restore_id)
+        if (set(args) - {"restore_id", "targets", "none", "credential", "reason"} or not is_id(restore_id)
                 or type(none) is not bool or not isinstance(targets, list)
                 or not all(is_id(t) for t in targets) or none == bool(targets)):
             raise UpmsError("plan_invalid", reason="reconcile_targets")
@@ -390,6 +393,8 @@ class Connection:
         return inst.archives.rotate(scope)
 
     def _backup_reauthenticate(self, args):
+        if self.transmitter_name != "cli" or self.session_id is not None:
+            raise UpmsError("forbidden", reason="reauthentication_required")
         inst = self._backup_owner()
         try:
             secret = bytes.fromhex(args.get("credential"))
@@ -765,6 +770,9 @@ class Connection:
         return self._deletion(args, "deletion_status")
 
     def op_deletion_attest(self, args: dict) -> dict:
+        if args.get("kind") == "attest_copy":
+            self._backup_reauthenticate(args)
+            args = {k: v for k, v in args.items() if k not in {"credential", "reason"}}
         return self._deletion(args, "deletion_attest")
 
     def _deletion(self, args, operation):
@@ -1277,7 +1285,7 @@ class Daemon:
             if self.configured():
                 try:
                     self.instance.archives.tick()
-                except (archive_ops.Cancelled, UpmsError, OSError, psycopg.Error) as error:
+                except Exception as error:
                     _log("archive_retry", kind=type(error).__name__)
             self._stop.wait(15)
 
