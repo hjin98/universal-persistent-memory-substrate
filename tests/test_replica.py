@@ -260,6 +260,25 @@ class ReplicaFixture(ReplicaDbCase):
         if not os.path.exists(os.path.join(self.secondary.data, "postmaster.pid")):
             self.secondary.resume()
 
+    def marker_targets(self):
+        local, remote = (Path(self.root) / part for part in ("archive-local", "archive-remote"))
+        local.mkdir()
+        remote.mkdir()
+        config_dir = Path(self.cfg.owner_dir) / "backup"
+        config_dir.mkdir(mode=0o700)
+        rclone_config = config_dir / "rclone.conf"
+        rclone_config.write_text("[fixture]\ntype = local\n")
+        rclone_config.chmod(0o600)
+        settings = [
+            {"target_id": new_id(), "class": "local", "policy": "single", "locator": {"path": str(local)}},
+            {"target_id": new_id(), "class": "remote", "policy": "dated", "keep_latest": 1,
+             "locator": {"remote": "fixture", "path": str(remote), "backend": "local"}},
+        ]
+        offer = backup.offer_kit(self.kms, self.tenant)
+        self.cli._kit_public = (offer.kit.recovery_recipient, offer.kit.signing_public_key, offer.code)
+        self.enable(targets=settings, confirmation=offer.code)
+        return local, remote, offer.kit
+
 
 @unittest.skipUnless(UNIX, "the independent log-copy endpoint needs Unix sockets")
 class ReplicaCases(ReplicaFixture):
@@ -607,52 +626,6 @@ class ReplicaCases(ReplicaFixture):
             self.inst.retry_replica()
         self.assertEqual(self.inst.replica.log_copy.frames(), remote_frames)
 
-    def marker_targets(self):
-        local, remote = (Path(self.root) / part for part in ("archive-local", "archive-remote"))
-        local.mkdir()
-        remote.mkdir()
-        config_dir = Path(self.cfg.owner_dir) / "backup"
-        config_dir.mkdir(mode=0o700)
-        rclone_config = config_dir / "rclone.conf"
-        rclone_config.write_text("[fixture]\ntype = local\n")
-        rclone_config.chmod(0o600)
-        settings = [
-            {"target_id": new_id(), "class": "local", "policy": "single", "locator": {"path": str(local)}},
-            {"target_id": new_id(), "class": "remote", "policy": "dated", "keep_latest": 1,
-             "locator": {"remote": "fixture", "path": str(remote), "backend": "local"}},
-        ]
-        offer = backup.offer_kit(self.kms, self.tenant)
-        self.cli._kit_public = (offer.kit.recovery_recipient, offer.kit.signing_public_key, offer.code)
-        self.enable(targets=settings, confirmation=offer.code)
-        return local, remote, offer.kit
-
-    @unittest.skipUnless(shutil.which("rclone"), "requires the F-REMOTE local backend")
-    def test_BK6_marker_targets_stay_exclusive_through_archive_rotation(self):
-        local, remote, kit = self.marker_targets()
-        outcomes = self.call("backup_run")["result"]["outcomes"]
-        self.assertEqual([row["state"] for row in outcomes], ["current", "current"])
-        (name,) = local.glob("*.upmsarc")
-        scratch = tempfile.TemporaryDirectory(dir=self.root)
-        self.addCleanup(scratch.cleanup)
-        verified = archive.validate(str(name), kit, os.path.join(scratch.name, "validated"),
-                                    pg_bin=self.cfg.pg_bin)
-        self.assertEqual(verified.manifest["effective_mode"], "replica")
-        protection = verified.manifest["protection"]
-        self.assertFalse(protection["replica_synchronized"])
-        self.assertEqual(protection["would_lose"]["row"], "none")
-        self.assertIn("no_verified_off_machine_copy", protection["warnings"])
-
-        self.assertIn("result", self.set_replica(False))
-        self.inst.archives.publish_disable_markers()
-        old_markers = {path: next(path.glob("*.upmsmark")).read_bytes() for path in (local, remote)}
-        for _ in range(2):
-            outcomes = self.call("backup_run")["result"]["outcomes"]
-            self.assertEqual([row["state"] for row in outcomes], ["current", "current"])
-        for path, marker in old_markers.items():
-            self.assertEqual([p.read_bytes() for p in path.glob("*.upmsmark")], [marker])
-            self.assertEqual(len(list(path.glob("*.upmsarc"))), 1)
-            self.assertEqual(len(list(path.iterdir())), 2)
-
     @unittest.skipUnless(shutil.which("rclone"), "requires the F-REMOTE local backend")
     def test_BK6_interrupted_marker_transfer_recovers_local_and_remote_worker(self):
         local, remote, _ = self.marker_targets()
@@ -710,6 +683,41 @@ class ReplicaCases(ReplicaFixture):
         self.assertEqual(self.second_kms.get_secret(LOG_KEY_SECRET), self.kms.get_secret(LOG_KEY_SECRET))
         self.assertEqual(credentials.server_key(self.second_kms), credentials.server_key(self.kms))
         self.assertIn("result", self.capture())
+
+
+@unittest.skipUnless(UNIX, "the independent log-copy endpoint needs Unix sockets")
+class ReplicaArchiveCase(ReplicaFixture):
+    """Keep the archive round trip in a dedicated single-tenant database (F-I7-01)."""
+
+    @unittest.skipUnless(shutil.which("rclone"), "requires the F-REMOTE local backend")
+    def test_BK6_marker_targets_stay_exclusive_through_archive_rotation(self):
+        self.assertEqual(self.sql("SELECT tenant_id FROM upms_meta.tenant"), [(self.tenant,)])
+        local, remote, kit = self.marker_targets()
+        revision = self.capture()["result"]["result"]["revision_id"]
+        outcomes = self.call("backup_run")["result"]["outcomes"]
+        self.assertEqual([row["state"] for row in outcomes], ["current", "current"])
+        (name,) = local.glob("*.upmsarc")
+        scratch = tempfile.TemporaryDirectory(dir=self.root)
+        self.addCleanup(scratch.cleanup)
+        verified = archive.validate(str(name), kit, os.path.join(scratch.name, "validated"),
+                                    pg_bin=self.cfg.pg_bin)
+        self.assertEqual(verified.manifest["effective_mode"], "replica")
+        self.assertEqual(verified.manifest["payload_units"], [revision])
+        protection = verified.manifest["protection"]
+        self.assertFalse(protection["replica_synchronized"])
+        self.assertEqual(protection["would_lose"]["row"], "none")
+        self.assertIn("no_verified_off_machine_copy", protection["warnings"])
+
+        self.assertIn("result", self.set_replica(False))
+        self.inst.archives.publish_disable_markers()
+        old_markers = {path: next(path.glob("*.upmsmark")).read_bytes() for path in (local, remote)}
+        for _ in range(2):
+            outcomes = self.call("backup_run")["result"]["outcomes"]
+            self.assertEqual([row["state"] for row in outcomes], ["current", "current"])
+        for path, marker in old_markers.items():
+            self.assertEqual([p.read_bytes() for p in path.glob("*.upmsmark")], [marker])
+            self.assertEqual(len(list(path.glob("*.upmsarc"))), 1)
+            self.assertEqual(len(list(path.iterdir())), 2)
 
 
 class ReplicaMarkerLogic(unittest.TestCase):
