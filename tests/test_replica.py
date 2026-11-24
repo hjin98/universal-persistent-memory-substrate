@@ -318,10 +318,15 @@ class ReplicaCases(ReplicaFixture):
         self.enable()
         mcp = self.mcp_session()
         existing = self.capture()["result"]["result"]["revision_id"]
+        right = self.recall(mcp, existing)["result"]["right_id"]
+        self.assertIsNotNone(right)
         request = new_id()
         update = self.backup_args(True)
         self.halt_standby()
         self.assertEqual(self.capture(request)["error"], "replica_unavailable")
+        # The send control does not account for its refusal with another release.
+        self.assertEqual(self.call("begin_send", conn=mcp, right_id=right),
+                         {"id": 1, "error": "release_unavailable"})
         self.assertEqual(self.recall(mcp, existing), {"id": 1, "error": "release_unavailable"})
         self.assertEqual(self.call("backup_config_set", **update)["error"], "replica_unavailable")
         self.service.stop()
@@ -467,6 +472,7 @@ class ReplicaCases(ReplicaFixture):
 
     def test_BK6_restart_resynchronizes_but_core_is_not_full_protection(self):
         self.enable()
+        offsite_prefix = self.inst.replica.log_copy.frames()
         self.assertIn("result", self.set_replica(False))
         self.halt_standby()
         self.service.stop()
@@ -481,9 +487,19 @@ class ReplicaCases(ReplicaFixture):
         self.assertEqual(pending["replica_core"], "resynchronizing")
         self.assertEqual(pending["would_lose"]["row"], "none")
         self.assertEqual(self.capture()["error"], "recovery_log_unavailable")
+        self.assertTrue(self.inst.replica.startup_pending,
+                        "unreachable off-site log must leave startup reconciliation pending")
         self.resume_standby()
         self.service.start()
+        local_before_retry = self.inst.logged.log.local.frames()
+        self.assertGreater(len(local_before_retry), len(offsite_prefix))
+        self.assertTrue(local_before_retry[:len(offsite_prefix)] == offsite_prefix,
+                        "local gap must extend the original off-site prefix")
+        self.assertTrue(self.inst.replica.log_copy.frames() == offsite_prefix,
+                        "the off-site log must still lack the gap before retry")
         self.inst.retry_replica()
+        self.assertTrue(self.inst.replica.log_copy.frames()[:len(local_before_retry)] == local_before_retry,
+                        "startup reconciliation must copy the complete pre-retry chain")
         ready = self.call("status")["result"]["protection"]
         self.assertEqual(ready["replica_core"], "core_synchronized")
         self.assertFalse(ready["replica_synchronized"])

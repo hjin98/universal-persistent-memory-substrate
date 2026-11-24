@@ -218,6 +218,11 @@ The 27 `c15a_` entries in `review_mutants.py` give intended methods. The 8 round
 | F-3 | `test_BK6_mode_and_protection_are_independent`, `test_BK6_restart_resynchronizes_but_core_is_not_full_protection` and `test_BK6_marker_targets_stay_exclusive_through_archive_rotation` check configured mode, warnings and loss row at status and in a verified archive manifest. Mutant `c15a_r1_mode_depends_on_synchronization`. |
 | F-4 and SC-I15A-01 | `test_RL1h_j_unreachable_copy_refuses_start_after_torn_or_missing_local_tail` checks a torn frame, an empty file and a clean cut that omits a recorded canonical position. `test_BK6_frame_boundary_media_loss_stops_serving_on_position_conflict` supplies a clean prefix that conceals an off-site pre-canonical operation. It checks the re-enable conflict, the serve gate and the preserved off-site frames. Mutants `c15a_r1_accept_missing_or_torn_log` and `c15a_r1_serve_after_position_conflict`. |
 
+| Increment 15a mutant follow-up | Strengthened oracle |
+| --- | --- |
+| `c15a_wrong_release_refusal` | RL-1(b,c) obtains a committed release right before the outage and checks the bare `release_unavailable` on `begin_send` over the owning MCP connection. The recall checks also remain. The send control exposes the refusal without a second release accounting attempt. |
+| `c15a_restart_omits_log_resync` | BK-6 checks that startup log reconciliation stays pending while the copy is unreachable. It establishes a local suffix missing from the off-site copy before retry, then verifies that all its frames reached the off-site copy. The WAL replay and protection assertions also remain. |
+
 ### Increment 15b replica branch inventory
 
 `ReplicaMirrorCases`, `ReplicaBackups`, the V-4 test in `ReplicaCases` and the promotion test in `ReplicaNodeLoss` need two PostgreSQL clusters on the selected TCP or Unix transport plus the independent Unix log socket. `ReplicaBackups` uses a dedicated single-tenant database and the real PostgreSQL archive command. `ReplicaContinuityLogic` uses files and crypto without PostgreSQL or Unix sockets. `ReplicaArchiveCase` retains the 15a dedicated single-tenant archive fixture and additionally needs rclone. Use `UPMS_MUTANT_PREFIX=c15b_` and include `tests.test_replica` for the 24 hand mutants.
