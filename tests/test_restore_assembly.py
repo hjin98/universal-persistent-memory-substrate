@@ -1013,8 +1013,10 @@ class ReplicaArchiveContinuityLostAck(ReplicaArchiveContinuityBase):
                     with self.assertRaises(UpmsError) as closed:
                         client.call("capture_direct", request_id=new_id(), text="closed fixture")
                     self.assertEqual(closed.exception.code, "restore_unproven")
-            retried = self.result(self.front("restore", "attest-continuity", rid, "--reason", "fixture",
-                                             input_text="yes\n" + self.authorization()["credential"] + "\n"))
+            # The CLI's attest-continuity requires an interactive terminal for
+            # re-authentication; retry the same request through the owner connection.
+            with self.client() as client:
+                retried = client.call("restore_attest_continuity", **arguments)
             self.assertEqual(retried["proof"], "proven")
             self.assertEqual(interrupted, [2, 4])
         finally:
