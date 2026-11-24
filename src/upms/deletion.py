@@ -614,10 +614,13 @@ def secondary_copies(conn, tenant, row, *, window=None):
     """A disable leaves custody behind until the corresponding verified purge or attestation."""
     from .replica import custody_window, disabled_standby_may_hold
 
-    prior, verified_at = custody_window(conn, tenant) if window is None else window
+    prior, verified_at, first_enable = custody_window(conn, tenant) if window is None else window
     if not any(disabled_standby_may_hold(unit["created"], prior, verified_at) for unit in row["units"]):
         return []
-    names = REPLICA_SURFACES if any(unit["created"] <= prior for unit in row["units"]) else ("standby",)
+    purged = row["purged_position"]
+    mirror_may_hold = (purged is None or purged >= first_enable) and any(
+        unit["created"] <= prior for unit in row["units"])
+    names = REPLICA_SURFACES if mirror_may_hold else ("standby",)
     surfaces = {s["surface"]: s for s in row["surfaces"]}
     attested = {a.get("copy") for a in row["attestations"] if a["kind"] == "attest_copy"}
     out = []
@@ -710,9 +713,11 @@ def _archives_written(conn, tenant, row, backups):
 
 
 def copy_state(conn, tenant, row):
+    if row["state"] == "complete":
+        return "complete"
     backups, unresolved, staging = _copies(conn, tenant, row)
     if unresolved or staging or any(item["may_exist"] for item in backups):
-        return "purged_live"
+        return row["state"]
     if row["state"] == "purged_live":
         return "managed_complete"
     if not _archives_written(conn, tenant, row, backups) or any(
@@ -758,15 +763,16 @@ def _status(conn, tenant, caller, row):
         surfaces.append({"surface": "logs", "state": "content_free"})
     surfaces.append({"surface": "A", "state": "not_enabled"})
     outside = _archives_written(conn, tenant, row, backups) or unresolved or staging
-    state = row["state"]
-    if state in ("managed_complete", "complete") and any(
-            c["kind"] in ("base", "wal_segment") and c["may_exist"] for c in backups):
+    recorded_state = state = row["state"]
+    copies_may_exist = bool(unresolved or staging or any(copy["may_exist"] for copy in backups))
+    if state in ("managed_complete", "complete") and copies_may_exist:
         state = "purged_live"
     return {"deletion_id": row["deletion_id"], "state": state, "execute_at": _utc(row["execute_at"]),
+            "recorded_state": recorded_state, "copies_may_exist": copies_may_exist,
             "serving_blocked_at": _utc(row["barrier_ack_at"]),
             "reason": row["reason_class"], "missed_target": row["missed_target"],
             "retained_exceptions": row["retained_exceptions"],
-            "outside_notice": OUTSIDE if outside and row["state"] != "complete" else None}, {
+            "outside_notice": OUTSIDE if outside and state != "complete" else None}, {
                 "surfaces": surfaces, "backups": backups, "archive_staging": staging,
                 "unresolved_copies": unresolved, "releases": receipts, "attestations": row["attestations"]}
 
@@ -901,6 +907,8 @@ class Attestation:
             held = next((c for c in copies if c["copy"] == state["copy"]), None)
             if held is None:
                 raise _absent()
+            if held["kind"] == "physical_residual":
+                raise UpmsError("forbidden", reason="managed_copy")
             if (held["kind"] == "archive"
                     and held["state"] not in ("unreachable", "provider_held", "attested_destroyed")
                     and not (held["state"] == "failed" and held["may_exist"])):

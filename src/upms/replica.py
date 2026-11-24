@@ -16,12 +16,13 @@ STANDBY_WAIT = 2.0
 
 
 def custody_window(conn, tenant):
-    """Latest disable and the first verified resynchronization that followed it."""
+    """Latest disable, its first verified resynchronization, and first enable."""
     return conn.execute(
-        "WITH latest_disable AS (SELECT max(commit_position) AS position FROM ("
+        "WITH history AS (SELECT max(commit_position) FILTER (WHERE NOT replica_enabled AND was) AS position,"
+        " min(commit_position) FILTER (WHERE replica_enabled) AS first_enable FROM ("
         " SELECT commit_position, replica_enabled, lag(replica_enabled) OVER (ORDER BY revision_no) AS was"
-        " FROM canonical.backup_config WHERE tenant_id = %s) revisions WHERE NOT replica_enabled AND was)"
-        " SELECT position, verified_position FROM latest_disable LEFT JOIN upms_meta.replica_resync"
+        " FROM canonical.backup_config WHERE tenant_id = %s) revisions)"
+        " SELECT position, verified_position, first_enable FROM history LEFT JOIN upms_meta.replica_resync"
         " ON tenant_id = %s AND disable_position = position", (tenant, tenant)).fetchone()
 
 

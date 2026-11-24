@@ -395,13 +395,13 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     - ``backup``: physical bases, archived WAL and matching key snapshots whose
       coverage may retain the version.
     """
-    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref"
+    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, unused_position"
                        " FROM canonical.key_inventory"
                        " WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
                        (tenant_id, key_id, key_version)).fetchone()
     if row is None:
         raise UpmsError("not_found_or_unauthorized")
-    created, current_ref, history, state, destroyed, subject = row
+    created, current_ref, history, state, destroyed, subject, unused = row
     vs = {r[0]: r[1:] for r in conn.execute(
         "SELECT scope_key_ref, scope_id, state, commit_position, destroyed_position"
         " FROM canonical.scope_key_version WHERE tenant_id = %s", (tenant_id,)).fetchall()}
@@ -443,18 +443,13 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
                     "name": r[3], "cut": r[4], "state": r[5], "wrapper": wrapper,
                     "closure": r[6] or {"closure": "unknown"}})
     from .deletion import unit_secondary_copies
-    from .replica import custody_window, disabled_standby_may_hold
+    from .replica import custody_window
 
     configured = conn.execute("SELECT replica_enabled FROM canonical.backup_config WHERE tenant_id = %s"
                               " ORDER BY revision_no DESC LIMIT 1", (tenant_id,)).fetchone() == (True,)
-    disabled_at, verified_at = custody_window(conn, tenant_id)
-    disabled_hold = disabled_standby_may_hold(created, disabled_at, verified_at) and (
-        destroyed is None or disabled_at < destroyed)
-    if disabled_hold:
-        copies = [copy for copy in unit_secondary_copies(conn, tenant_id, subject, window=(disabled_at, verified_at))
-                  if copy["target"] == "standby"]
-        disabled_hold = not copies or any(copy["may_exist"] for copy in copies)
-    if (configured and destroyed is None) or disabled_hold:
+    window = custody_window(conn, tenant_id)
+    copies = unit_secondary_copies(conn, tenant_id, subject, window=window)
+    if (configured and destroyed is None) or _disabled_standby_hold(window, created, unused, destroyed, copies):
         out.append({"kind": "replica", "identity": "standby",
                     "state": "enabled" if configured else "disabled", "recoverable": None})
     for identity, kind, target, coverage, state, due in conn.execute(
@@ -505,8 +500,26 @@ def _attested_unit_copies(conn, tenant, subject):
         (tenant, subject))}
 
 
+def _disabled_standby_hold(window, created, unused, destroyed, copies):
+    from .replica import disabled_standby_may_hold
+
+    disabled_at, verified_at, _ = window
+    if not disabled_standby_may_hold(created, disabled_at, verified_at) or (
+            destroyed is not None and destroyed <= disabled_at):
+        return False
+    standby = [copy for copy in copies if copy["target"] == "standby"]
+    if standby:
+        return any(copy["may_exist"] for copy in standby)
+    # A side-effect retirement (for example a sealed result) has no deletion
+    # copy of its own. Its purge position must have reached the standby.
+    return verified_at is None or unused is None or unused >= verified_at
+
+
 def destroy_retired(txn):
     """Clear wrapped forms once their live subjects and known backup copies are gone."""
+    from .deletion import unit_secondary_copies
+    from .replica import custody_window
+
     conn, tenant = txn.conn, txn.tenant_id
     if archive.pinned(conn, tenant) or reconcile.holds_keys(conn, tenant):
         return
@@ -515,6 +528,7 @@ def destroy_retired(txn):
         " scope_key_ref, destroyed_position"
         " FROM canonical.key_inventory WHERE tenant_id = %s AND state IN ('retired','destroy_pending')"
         " ORDER BY key_id, key_version", (tenant,)).fetchall()
+    window = custody_window(conn, tenant) if candidates else None
     for key, version, kind, subject, created, unused, wrapper, destroyed in candidates:
         if kind == "unit_data":
             if unused is None:
@@ -523,9 +537,8 @@ def destroy_retired(txn):
             continue
         attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
         if kind == "unit_data":
-            from .deletion import unit_secondary_copies
-
-            if any(copy["may_exist"] for copy in unit_secondary_copies(conn, tenant, subject)):
+            copies = unit_secondary_copies(conn, tenant, subject, window=window)
+            if any(copy["may_exist"] for copy in copies) or _disabled_standby_hold(window, created, unused, destroyed, copies):
                 continue
         # Cuts after live retirement still carry the wrapped key until destruction.
         if (_staging_holding(conn, tenant, created, destroyed)

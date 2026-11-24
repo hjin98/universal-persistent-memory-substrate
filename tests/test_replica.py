@@ -6,12 +6,14 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import psycopg
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -931,6 +933,8 @@ class ReplicaDeletionFixture(ReplicaFixture):
                 if isinstance(out[field], list):
                     out[field].extend(page[field])
             out["state"] = page["state"]
+            out["recorded_state"] = page["recorded_state"]
+            out["copies_may_exist"] = page["copies_may_exist"]
             out["retained_exceptions"] = page["retained_exceptions"]
             if page["continuation_token"] is None:
                 return out
@@ -979,6 +983,58 @@ class ReplicaDeletionFixture(ReplicaFixture):
 
 @unittest.skipUnless(UNIX, "replica mirror tests require the log-copy Unix socket; PostgreSQL may use TCP or Unix")
 class ReplicaMirrorCases(ReplicaDeletionFixture):
+    def test_BK5_pre_enable_deletion_keeps_recorded_state_and_exits_only_standby(self):
+        complete = self.delete(self.capture()["result"]["result"]["revision_id"])
+        self.purge_to(complete, "complete")
+        managed = self.delete(self.capture()["result"]["result"]["revision_id"])
+        self.purge_to(managed, "managed_complete")
+        self.enable()
+        self.assertIn("result", self.set_replica(False))
+        for identity, recorded in ((complete, "complete"), (managed, "managed_complete")):
+            status = self.status(identity)
+            self.assertEqual((status["state"], status["recorded_state"], status["copies_may_exist"]),
+                             ("purged_live", recorded, True))
+            self.assertEqual([(c["target"], c["may_exist"]) for c in status["backups"] if c["kind"] == "secondary"],
+                             [("standby", True)])
+        self.inst.purge.tick()
+        self.assertEqual(self.status(managed)["recorded_state"], "managed_complete")
+        self.enable()
+        self.inst.retry_replica()
+        for identity, recorded in ((complete, "complete"), (managed, "managed_complete")):
+            status = self.status(identity)
+            self.assertEqual((status["state"], status["recorded_state"], status["copies_may_exist"]),
+                             (recorded, recorded, False))
+            self.assertEqual([(c["target"], c["exit_basis"]) for c in status["backups"] if c["kind"] == "secondary"],
+                             [("standby", "verified_removal")])
+
+    def test_BK5_side_effect_result_key_follows_disabled_standby_custody(self):
+        self.enable()
+        self.assertIn("result", self.set_replica(False))
+        revision = self.capture()["result"]["result"]["revision_id"]
+        preview = self.deletion_preview(revision)
+        (result_id,), = self.sql("SELECT result_id FROM canonical.result_record WHERE tenant_id = %s"
+                                 " AND operation = 'delete_preview' AND related_revisions ? %s",
+                                 (self.tenant, revision))
+        standby = self.inst.replica.standby
+        with standby.connect() as secondary, psycopg.connect(self.core_dsn, autocommit=True) as primary:
+            standby.confirm(secondary, primary, self.tenant)
+            self.assertEqual(secondary.execute("SELECT 1 FROM canonical.result_record WHERE result_id = %s"
+                                               " AND sealed IS NOT NULL", (result_id,)).fetchone(), (1,))
+        self.halt_standby()
+        identity = self.confirm_preview(preview)
+        self.purge_to(identity, "purged_live")
+        self.inst.purge.tick()
+        state, copies = self.key_copies(result_id)
+        self.assertEqual(state, "destroy_pending")
+        self.assertTrue(any(copy["kind"] == "replica" for copy in copies))
+        self.resume_standby()
+        self.enable()
+        self.inst.retry_replica()
+        self.purge_to(identity, "complete")
+        state, copies = self.key_copies(result_id)
+        self.assertEqual(state, "destroyed")
+        self.assertFalse(any(copy["kind"] == "replica" for copy in copies))
+
     def test_BK6_pending_deletion_keeps_replica_protection(self):
         self.enable()
         revision = self.capture()["result"]["result"]["revision_id"]
@@ -1145,6 +1201,117 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
 
 class ReplicaContinuityLogic(unittest.TestCase):
     # Files and crypto only. No PostgreSQL or Unix socket required.
+    def test_BK5_effective_status_holds_all_copy_kinds_without_reversing_recorded_state(self):
+        row = {"state": "managed_complete", "units": [], "surfaces": [], "barrier_at": None,
+               "barrier_ack_at": None, "deletion_id": "fixture", "execute_at": None, "reason_class": None,
+               "missed_target": False, "retained_exceptions": [], "attestations": []}
+        for kind in ("secondary", "base", "archive", "physical_residual"):
+            with self.subTest(kind=kind):
+                conn = Mock()
+                conn.execute.side_effect = [[], SimpleNamespace(fetchall=list), SimpleNamespace(fetchone=lambda: (False,))]
+                holding = [{"copy": "fixture", "target": "standby", "kind": kind, "may_exist": True}]
+                with patch.object(deletion, "_copies", return_value=(holding, [], [])), \
+                        patch.object(deletion, "_archives_written", return_value=False):
+                    self.assertEqual(deletion.copy_state(conn, "fixture", row), "managed_complete")
+                    summary, listings = deletion._status(conn, "fixture", SimpleNamespace(principal="owner", session_id=None), row)
+                self.assertEqual((summary["state"], summary["recorded_state"], summary["copies_may_exist"]),
+                                 ("purged_live", "managed_complete", True))
+                self.assertEqual(listings["backups"], holding)
+
+    def test_T84_secondary_wal_process_death_residue_is_catalogued_and_rotated(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            secondary = root / "secondary"
+            secondary.mkdir()
+            source = root / "sealed"
+            source.write_bytes(b"fixture encrypted WAL")
+            dest = secondary / "000000010000000000000001.age"
+            code = """import os, sys
+from pathlib import Path
+from upms import replica_backup
+os.link = lambda *args: os._exit(86)
+replica_backup._publish(Path(sys.argv[1]), Path(sys.argv[2]))
+"""
+            env = dict(os.environ, PYTHONPATH=str(Path(replica_backup.__file__).resolve().parents[1]))
+            child = subprocess.run([sys.executable, "-B", "-c", code, str(source), str(dest)], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+            self.assertEqual(child.returncode, 86)
+            (residue,) = secondary.iterdir()
+            self.assertTrue(residue.name.startswith(f".tmp.{dest.name}."))
+            self.assertEqual(residue.read_bytes(), source.read_bytes())
+            self.assertFalse(dest.exists())
+
+            at = replica_backup.now()
+            repo = replica_backup.Repository(root=secondary, spool_dir=root, replication_dsn=None, clock=lambda: at)
+            txn = SimpleNamespace(tenant_id="fixture", position=8, committed_at=at, conn=Mock(), insert=Mock())
+            committer = SimpleNamespace(conninfo=None, tenant_id=txn.tenant_id, internal=lambda fn: fn(txn))
+            conn = Mock()
+            conn.execute.return_value = []
+            with patch.object(replica_backup.psycopg, "connect", side_effect=lambda *_a, **_kw: nullcontext(conn)):
+                repo._catalog_secondary(committer)
+                txn.insert.assert_called_once()
+                _, record = txn.insert.call_args.args
+                self.assertEqual((record["target"], record["kind"], record["location"], record["state"]),
+                                 ("secondary", "wal_segment", dest.name, "staged"))
+                replica_backup._publish(source, dest)
+                self.assertTrue(residue.exists())
+                conn.execute.return_value = Mock(fetchall=lambda: [(record["backup_id"], dest.name, "wal_segment")])
+
+                def verify_exit(statement, _):
+                    self.assertIn("verified_removal", statement)
+                    self.assertEqual(list(secondary.iterdir()), [])
+
+                txn.conn.execute.side_effect = verify_exit
+                repo._rotate(SimpleNamespace(core_conninfo=None, cfg=SimpleNamespace(tenant=txn.tenant_id),
+                                             committer=committer), record["rotation_due"])
+                txn.conn.execute.assert_called_once()
+
+    def test_T84_unidentified_physical_files_hold_until_absence_is_verified(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            spool, secondary = root / "spool", root / "secondary"
+            spool.mkdir()
+            secondary.mkdir()
+            (spool / "unrecognized").write_bytes(b"fixture local bytes")
+            bundle = secondary / new_id()
+            bundle.mkdir()
+            (bundle / "unrecognized").write_bytes(b"fixture secondary bytes")
+            at = replica_backup.now()
+            repo = replica_backup.Repository(root=secondary, spool_dir=spool, replication_dsn=None, clock=lambda: at)
+            txn = SimpleNamespace(tenant_id="fixture", position=8, committed_at=at, conn=Mock(), insert=Mock())
+            committer = SimpleNamespace(conninfo=None, tenant_id=txn.tenant_id, internal=lambda fn: fn(txn))
+            conn = Mock()
+            conn.execute.return_value = []
+            with patch.object(replica_backup.psycopg, "connect", side_effect=lambda *_a, **_kw: nullcontext(conn)):
+                repo._catalog_spool(committer)
+                repo._catalog_secondary(committer)
+                self.assertEqual(txn.insert.call_count, 2)
+                for call, target in zip(txn.insert.call_args_list, ("primary_spool", "secondary")):
+                    _, record = call.args
+                    self.assertEqual((record["kind"], record["target"], record["rotation_due"]),
+                                     ("physical_residual", target, None))
+                    self.assertTrue(record["may_exist"])
+                    self.assertIsNone(record["covered_positions"].upper)
+                conn.execute.return_value = [(replica_backup.UNIDENTIFIED,)]
+                repo._catalog_spool(committer)
+                repo._catalog_secondary(committer)
+                txn.conn.execute.assert_not_called()
+                self.assertTrue((spool / "unrecognized").is_file())
+                self.assertTrue((bundle / "unrecognized").is_file())
+                shutil.rmtree(secondary)
+                repo._catalog_secondary(committer)
+                txn.conn.execute.assert_not_called()
+                secondary.mkdir()
+                (spool / "unrecognized").unlink()
+                repo._catalog_spool(committer)
+                repo._catalog_secondary(committer)
+                self.assertEqual([call.args[1][-1] for call in txn.conn.execute.call_args_list],
+                                 ["primary_spool", "secondary"])
+
     def test_BK5_disabled_custody_ends_at_verified_resynchronization(self):
         holds = replica.disabled_standby_may_hold
         self.assertFalse(holds(4, None, None))

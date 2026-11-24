@@ -34,6 +34,8 @@ RETENTION = dt.timedelta(days=7)
 SECRET = "upms/physical_backup_key"
 WAL_NAME = re.compile(r"[A-F0-9]{24}")
 SPOOL_STAGE = ".partial."
+PUBLICATION_TEMP = ".tmp."
+UNIDENTIFIED = "unidentified"
 KINDS = ("base", "payload_snapshot", "key_inventory_snapshot")
 NAMES = ("base.age", "payloads.age", "keys.age")
 
@@ -81,10 +83,12 @@ def _digest(path):
 def _publish(source, dest):
     """Atomically install immutable bytes and verify an earlier attempt on retry."""
     if not dest.is_file():
-        with tempfile.NamedTemporaryFile(dir=dest.parent) as output, source.open("rb") as file:
+        with tempfile.NamedTemporaryFile(prefix=f"{PUBLICATION_TEMP}{dest.name}.", dir=dest.parent) as output, \
+                source.open("rb") as file:
             shutil.copyfileobj(file, output, 1 << 20)
             output.flush()
             os.fsync(output.fileno())
+            _sync_dir(dest.parent)
             try:
                 os.link(output.name, dest)
             except FileExistsError:
@@ -94,6 +98,67 @@ def _publish(source, dest):
     with dest.open("rb") as file:
         os.fsync(file.fileno())
     _sync_dir(dest.parent)
+
+
+def _artifact_name(name):
+    if name.startswith(PUBLICATION_TEMP):
+        artifact, dot, suffix = name.removeprefix(PUBLICATION_TEMP).rpartition(".")
+        return artifact if dot and re.fullmatch(r"[a-z0-9_]+", suffix) else None
+    return name
+
+
+def _publication_residue(dest):
+    return [entry for entry in dest.parent.iterdir()
+            if entry.name.startswith(PUBLICATION_TEMP) and _artifact_name(entry.name) == dest.name]
+
+
+def _remove_artifact(dest, *staged):
+    """Remove the identified artifact and its publication residue before a custody exit."""
+    if not os.path.lexists(dest.parent):
+        # The root caller syncs the parent of an absent bundle directory.
+        return
+    if dest.parent.is_symlink():
+        raise OSError("physical backup artifact directory is a symlink")
+    for path in (dest, *staged, *_publication_residue(dest)):
+        path.unlink(missing_ok=True)
+    _sync_dir(dest.parent)
+    if any(os.path.lexists(path) for path in (dest, *staged)) or _publication_residue(dest):
+        raise OSError("physical backup artifact remains")
+
+
+def _spool_artifacts(entries):
+    artifacts = {}
+    unidentified = False
+    for entry in entries:
+        name = _artifact_name(entry.name.removeprefix(SPOOL_STAGE))
+        if name is not None and WAL_NAME.fullmatch(name) and not entry.is_symlink() and entry.is_file():
+            artifacts[name] = "wal_segment"
+        else:
+            unidentified = True
+    return artifacts, unidentified
+
+
+def _secondary_artifacts(entries):
+    artifacts, directories = {}, []
+    unidentified = False
+    kinds = dict(zip(NAMES, KINDS)) | {"cut.age": "base"}
+    for entry in entries:
+        if not entry.is_symlink() and entry.is_dir() and is_id(entry.name):
+            directories.append(entry)
+            for member in entry.iterdir():
+                name = _artifact_name(member.name)
+                if name in kinds and not member.is_symlink() and member.is_file():
+                    artifacts[f"{entry.name}/{name if name in NAMES else 'base.age'}"] = kinds[name]
+                else:
+                    unidentified = True
+            continue
+        name = _artifact_name(entry.name)
+        if (name is not None and name.endswith(".age") and WAL_NAME.fullmatch(name.removesuffix(".age"))
+                and not entry.is_symlink() and entry.is_file()):
+            artifacts[name] = "wal_segment"
+        else:
+            unidentified = True
+    return artifacts, unidentified, directories
 
 
 def spool(segment, filename, directory):
@@ -160,25 +225,51 @@ class Repository:
         """Reconcile durable names before permitting a custody-dependent commit."""
         with committer._commit_lock, _spool_lock(self.spool):
             self._catalog_spool(committer)
+            self._catalog_secondary(committer)
             yield
 
     def _catalog_spool(self, committer):
+        artifacts, unidentified = _spool_artifacts(self.spool.iterdir())
+        self._catalog(committer, "primary_spool", artifacts, unidentified, [self.spool])
+
+    def _catalog_secondary(self, committer):
+        try:
+            entries = list(self.root.iterdir())
+        except FileNotFoundError:
+            return  # An absent repository cannot establish an exit for a prior copy.
+        artifacts, unidentified, directories = _secondary_artifacts(entries)
+        self._catalog(committer, "secondary", artifacts, unidentified, [*directories, self.root])
+
+    def _catalog(self, committer, target, artifacts, unidentified, directories):
         with psycopg.connect(committer.conninfo, autocommit=True) as conn:
             known = {name for name, in conn.execute(
                 "SELECT location FROM canonical.backup_inventory WHERE tenant_id = %s"
-                " AND kind = 'wal_segment' AND target = 'primary_spool' AND exit_basis IS NULL",
-                (committer.tenant_id,))}
-        names = {entry.name.removeprefix(SPOOL_STAGE) for entry in self.spool.iterdir()}
-        names = {name for name in names if WAL_NAME.fullmatch(name)} - known
-        if names:
-            at = self.clock().astimezone(dt.timezone.utc)
+                " AND kind <> 'archive' AND target = %s AND exit_basis IS NULL", (committer.tenant_id, target))}
+        if unidentified:
+            artifacts[UNIDENTIFIED] = "physical_residual"
+        clear_unknown = not unidentified and UNIDENTIFIED in known
+        names = artifacts.keys() - known
+        if not names and not clear_unknown:
+            return
+        if clear_unknown:
+            for directory in directories:
+                _sync_dir(directory)
+        at = self.clock().astimezone(dt.timezone.utc)
 
-            def record(txn):
-                for name in sorted(names):
-                    self._inventory(txn, "wal_segment", name, Range(0, txn.position + 1), at, at + RETENTION,
-                                    state="staged", target="primary_spool")
+        def record(txn):
+            for name in sorted(names):
+                kind = artifacts[name]
+                positions = Range(0, txn.position + 1) if kind == "wal_segment" else Range(None, None)
+                due = None if kind == "physical_residual" else at + RETENTION
+                self._inventory(txn, kind, name, positions, at, due, state="staged", target=target)
+            if clear_unknown:
+                txn.conn.execute(
+                    "UPDATE canonical.backup_inventory SET state = 'removed', may_exist = false,"
+                    " exit_basis = 'verified_removal', state_at = %s WHERE tenant_id = %s"
+                    " AND kind = 'physical_residual' AND target = %s AND exit_basis IS NULL",
+                    (txn.committed_at, txn.tenant_id, target))
 
-            committer.internal(record)
+        committer.internal(record)
 
     def _tick(self, instance):
         replica = instance.replica
@@ -336,7 +427,8 @@ class Repository:
             with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
                 found = conn.execute(
                     "SELECT state, exit_basis FROM canonical.backup_inventory WHERE tenant_id = %s"
-                    " AND kind = 'wal_segment' AND location = %s AND target = 'secondary'",
+                    " AND kind = 'wal_segment' AND location = %s AND target = 'secondary'"
+                    " ORDER BY (exit_basis IS NULL) DESC, commit_position DESC LIMIT 1",
                     (instance.cfg.tenant, dest.name)).fetchone()
             if found == ("current", None) and not dest.is_file():
                 raise UpmsError("archive_failed", reason="incomplete", part="wal_copy")
@@ -359,16 +451,13 @@ class Repository:
                     "UPDATE canonical.backup_inventory SET state = 'current', state_at = %s, current_at = %s"
                     " WHERE tenant_id = %s AND location = %s AND target = 'secondary' AND state = 'staged'",
                     (txn.committed_at, txn.committed_at, txn.tenant_id, dest.name)))
-            staged.unlink(missing_ok=True)
-            staged.with_name(staged.name + ".partial").unlink(missing_ok=True)
-            segment.unlink()
-            segment.with_name(SPOOL_STAGE + segment.name).unlink(missing_ok=True)
-            _sync_dir(self.spool)
-            _sync_dir(work)
-            self._exit_spool(instance.committer, [segment.name])
+            self._remove_spooled(instance.committer, work, [segment.name])
         _sync_dir(work)
 
-    def _exit_spool(self, committer, names):
+    def _remove_spooled(self, committer, work, names):
+        for name in names:
+            _remove_artifact(work / (name + ".age"), work / (name + ".age.partial"))
+            _remove_artifact(self.spool / name, self.spool / (SPOOL_STAGE + name))
         committer.internal(lambda txn: txn.conn.execute(
             "UPDATE canonical.backup_inventory SET state = 'removed', may_exist = false,"
             " exit_basis = 'verified_removal', state_at = %s WHERE tenant_id = %s"
@@ -381,16 +470,8 @@ class Repository:
                 "SELECT location FROM canonical.backup_inventory WHERE tenant_id = %s"
                 " AND target = 'primary_spool' AND kind = 'wal_segment' AND exit_basis IS NULL"
                 " AND rotation_due <= %s", (committer.tenant_id, at)) if WAL_NAME.fullmatch(name)]
-        for name in due:
-            (work / (name + ".age")).unlink(missing_ok=True)
-            (work / (name + ".age.partial")).unlink(missing_ok=True)
-            (self.spool / name).unlink(missing_ok=True)
-            (self.spool / (SPOOL_STAGE + name)).unlink(missing_ok=True)
         if due:
-            _sync_dir(self.spool)
-            if work.is_dir():
-                _sync_dir(work)
-            self._exit_spool(committer, due)
+            self._remove_spooled(committer, work, due)
 
     def _finish(self, instance, pending):
         index = json.loads((pending / "index.json").read_bytes())
@@ -401,7 +482,7 @@ class Repository:
         locations = [f"{identity}/{name}" for name in NAMES]
         with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
             rows = dict(conn.execute("SELECT location, state FROM canonical.backup_inventory WHERE tenant_id = %s"
-                                     " AND location = ANY(%s) AND target = 'secondary'",
+                                     " AND location = ANY(%s) AND target = 'secondary' AND exit_basis IS NULL",
                                      (instance.cfg.tenant, locations)))
         if set(rows) != set(locations) or set(rows.values()) not in ({"staged"}, {"current"}):
             raise UpmsError("archive_failed", reason="verification_failed", part="backup_inventory")
@@ -438,7 +519,7 @@ class Repository:
     def inventory(conn, tenant):
         return [{"backup_id": identity, "kind": kind, "location": location, "target": target, "state": state,
                  "covered_positions": [positions.lower, positions.upper], "exit_basis": basis,
-                 "rotation_due": due.astimezone(dt.timezone.utc).isoformat()}
+                 "rotation_due": None if due is None else due.astimezone(dt.timezone.utc).isoformat()}
                 for identity, kind, location, target, state, positions, basis, due in conn.execute(
                     "SELECT backup_id, kind, location, target, state, covered_positions, exit_basis, rotation_due"
                     " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
@@ -459,18 +540,23 @@ class Repository:
                 "SELECT backup_id, location, kind FROM canonical.backup_inventory WHERE tenant_id = %s"
                 " AND kind <> 'archive' AND target = 'secondary'"
                 " AND exit_basis IS NULL AND rotation_due <= %s", (instance.cfg.tenant, at)).fetchall()
-        identities = []
+        identities, bundles = [], set()
         for identity, location, kind in due:
             path = Path(location)
             if kind == "wal_segment" and len(path.parts) == 1 and WAL_NAME.fullmatch(path.stem) and path.suffix == ".age":
-                (self.root / path).unlink(missing_ok=True)
+                _remove_artifact(self.root / path)
             elif kind in KINDS and len(path.parts) == 2 and is_id(path.parts[0]) and path.name in NAMES:
                 bundle = self.root / path.parts[0]
-                if bundle.exists():
-                    shutil.rmtree(bundle)
+                _remove_artifact(self.root / path)
+                if kind == "base":
+                    _remove_artifact(bundle / "cut.age")
+                bundles.add(bundle)
             else:
                 continue
             identities.append(identity)
+        for bundle in bundles:
+            if bundle.is_dir() and not any(bundle.iterdir()):
+                bundle.rmdir()
         if identities:
             _sync_dir(self.root)
             instance.committer.internal(lambda txn: txn.conn.execute(

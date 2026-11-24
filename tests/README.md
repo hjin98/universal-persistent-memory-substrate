@@ -249,3 +249,13 @@ At 16, assemble restore into a serving instance, BK-3 head selection and durable
 | T02(c) / X15 | `SocketBarrier.test_T02c_X15_owner_exit_aborts_after_partial_write` waits for the committed replacement by inspecting canonical rows. The history poll could itself be fenced at `begin_send`. The partial-write, still-pending mutation, owner exit, abort and exposure assertions remain. The other socket and release barrier polls inspect a failpoint or database state. |
 
 The added replica host cases need two PostgreSQL clusters over TCP or Unix and a Unix log-copy socket. The physical backup tests each own a single-tenant database. T84 feeds closed WAL segments into its bound spool to keep the fixed-copy phase finite. The offline cases in `ReplicaContinuityLogic` require neither PostgreSQL nor a socket. V-16 checks `archive_timeout` by configuration. Delivery timing and restore from a physical cut remain unrun.
+
+#### Increment 15b round-two repairs
+
+| Finding | Test and intended mutants |
+| --- | --- |
+| F-15BR2-A01 | `test_T84_secondary_wal_process_death_residue_is_catalogued_and_rotated` exits the publisher process immediately before the final link. It inventories the surviving named file, retries publication and checks filesystem absence before the rotation records an exit. `test_T84_unidentified_physical_files_hold_until_absence_is_verified` exercises conservative holds in both directories and checks that a missing repository path cannot establish removal. Mutants `c15b_r2_physical_residue_survives_rotation` and `c15b_r2_unknown_physical_files_unlisted`. The files and process are real and the database boundary is a test double. |
+| F-15BR2-A02 / N-1 / N-3 | `test_BK5_pre_enable_deletion_keeps_recorded_state_and_exits_only_standby` exercises both recorded completion states, the effective status and flag while disabled, and verified standby-only exit. `test_BK5_effective_status_holds_all_copy_kinds_without_reversing_recorded_state` checks the projection and forward-only rule offline. Mutants `c15b_r2_status_hides_secondary_custody`, `c15b_r2_moves_recorded_state_backwards`, `c15b_r2_completed_secondary_exits_skipped` and `c15b_r2_pre_enable_deletion_lists_mirror`. Populated upgrade from the unreleased revision is outside this round under D-147. |
+| N-2 | `test_BK5_side_effect_result_key_follows_disabled_standby_custody` verifies replay of a sealed preview result before standby loss, then checks its listed standby and pending key until verified resynchronization. Mutant `c15b_r2_side_effect_key_loses_standby_hold`. |
+
+The BK-5 host regressions use two PostgreSQL clusters over TCP or Unix and a Unix log-copy socket. Select the seven round-two mutants with `UPMS_MUTANT_PREFIX=c15b_r2_`.

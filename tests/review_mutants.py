@@ -2543,7 +2543,7 @@ MUTANTS += [
      ["test_BK5_unknown_provider_copy_waits_for_owner_and_standing_attestation"]),
     ("c14b_hide_outside_notice", "BK-5: stand by the untracked-copy notice through managed completion",
      "upms/deletion.py",
-     [('OUTSIDE if outside and row["state"] != "complete" else None',
+     [('OUTSIDE if outside and state != "complete" else None',
        'OUTSIDE if outside and row["state"] not in ("managed_complete", "complete") else None')],
      ["test_BK5_unknown_provider_copy_waits_for_owner_and_standing_attestation"]),
     ("c14b_done_without_outside_attestation", "BK-5: require outside-copy attestation", "upms/deletion.py",
@@ -2994,6 +2994,41 @@ MUTANTS += [
      "upms/replica_backup.py", [("return {\"current_cut\": cut, \"last_failure\": self.last_failure}",
                                  "return {\"current_cut\": cut, \"last_failure\": None}")],
      ["test_T84_post_purge_physical_base_still_lists_historical_custody"]),
+]
+
+
+MUTANTS += [
+    ("c15b_r2_physical_residue_survives_rotation", "T84: verified exit removes secondary WAL publication residue",
+     "upms/replica_backup.py", [("for path in (dest, *staged, *_publication_residue(dest)):",
+                                "for path in (dest, *staged):")],
+     ["test_T84_secondary_wal_process_death_residue_is_catalogued_and_rotated"]),
+    ("c15b_r2_unknown_physical_files_unlisted", "T84: unrecognized physical files keep conservative custody",
+     "upms/replica_backup.py", [("        if unidentified:\n            artifacts[UNIDENTIFIED] = \"physical_residual\"",
+                                "        if False:\n            artifacts[UNIDENTIFIED] = \"physical_residual\"")],
+     ["test_T84_unidentified_physical_files_hold_until_absence_is_verified"]),
+    ("c15b_r2_status_hides_secondary_custody", "BK-5: effective completion accounts for all listed copies",
+     "upms/deletion.py", [("    if state in (\"managed_complete\", \"complete\") and copies_may_exist:",
+                           "    if state in (\"managed_complete\", \"complete\") and any(\n"
+                           "            c[\"kind\"] in (\"base\", \"wal_segment\") and c[\"may_exist\"] for c in backups):")],
+     ["test_BK5_pre_enable_deletion_keeps_recorded_state_and_exits_only_standby",
+      "test_BK5_effective_status_holds_all_copy_kinds_without_reversing_recorded_state"]),
+    ("c15b_r2_moves_recorded_state_backwards", "BK-5: additional custody does not roll back the recorded lifecycle",
+     "upms/deletion.py", [("        return row[\"state\"]\n    if row[\"state\"] == \"purged_live\":",
+                           "        return \"purged_live\"\n    if row[\"state\"] == \"purged_live\":")],
+     ["test_BK5_pre_enable_deletion_keeps_recorded_state_and_exits_only_standby",
+      "test_BK5_effective_status_holds_all_copy_kinds_without_reversing_recorded_state"]),
+    ("c15b_r2_completed_secondary_exits_skipped", "BK-5: resynchronization exits custody after recorded completion",
+     "upms/purge.py", [("AND purged_position IS NOT NULL AND state IN ('purged_live', 'managed_complete', 'complete')",
+                        "AND purged_position IS NOT NULL AND state = 'purged_live'")],
+     ["test_BK5_pre_enable_deletion_keeps_recorded_state_and_exits_only_standby"]),
+    ("c15b_r2_side_effect_key_loses_standby_hold", "BK-5: result key retirement honors reported standby custody",
+     "upms/keys.py", [("            if any(copy[\"may_exist\"] for copy in copies) or _disabled_standby_hold(window, created, unused, destroyed, copies):",
+                       "            if any(copy[\"may_exist\"] for copy in copies):")],
+     ["test_BK5_side_effect_result_key_follows_disabled_standby_custody"]),
+    ("c15b_r2_pre_enable_deletion_lists_mirror", "BK-5: mirror custody excludes units purged before the first enable",
+     "upms/deletion.py", [("    mirror_may_hold = (purged is None or purged >= first_enable) and any(",
+                           "    mirror_may_hold = any(")],
+     ["test_BK5_pre_enable_deletion_keeps_recorded_state_and_exits_only_standby"]),
 ]
 
 

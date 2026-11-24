@@ -12,4 +12,8 @@ UPDATE canonical.backup_inventory
 SET covered_positions = int8range(0, upper(covered_positions), '[)')
 WHERE kind = 'base' AND target = 'secondary' AND NOT upper_inf(covered_positions);
 
+ALTER TABLE canonical.backup_inventory DROP CONSTRAINT backup_inventory_kind_check;
+ALTER TABLE canonical.backup_inventory ADD CONSTRAINT backup_inventory_kind_check CHECK (kind IN
+  ('base', 'wal_segment', 'payload_snapshot', 'key_inventory_snapshot', 'archive', 'physical_residual'));
+
 RESET ROLE;

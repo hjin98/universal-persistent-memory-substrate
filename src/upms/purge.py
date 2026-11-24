@@ -253,13 +253,17 @@ def resynchronized(committer, *, verify):
 
     tenant = committer.tenant_id
     with psycopg.connect(committer.conninfo, autocommit=True) as conn:
-        disabled_at, verified_at = custody_window(conn, tenant)
+        window = custody_window(conn, tenant)
+        disabled_at, verified_at, _ = window
+        if disabled_at is None:
+            return
         ids = [ref for ref, in conn.execute(
             "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
-            " AND purged_position IS NOT NULL AND state = 'purged_live'", (tenant,))]
+            " AND purged_position IS NOT NULL AND state IN ('purged_live', 'managed_complete', 'complete')",
+            (tenant,))]
         pending = [identity for identity in ids if any(
             item["may_exist"] for item in deletion.secondary_copies(
-                conn, tenant, deletion._row(conn, tenant, identity)))]
+                conn, tenant, deletion._row(conn, tenant, identity), window=window))]
     mark_verified = disabled_at is not None and verified_at is None
     if not pending and not mark_verified:
         return
@@ -272,12 +276,16 @@ def resynchronized(committer, *, verify):
             return
         for identity in pending:
             row = deletion._row(txn.conn, tenant, identity)
+            names = {copy["target"] for copy in deletion.secondary_copies(txn.conn, tenant, row, window=window)
+                     if copy["may_exist"]}
             units = {unit["ref"] for unit in row["units"]}
-            if active.has_copy(units):
+            if names.intersection(("mirror", "mirror_staging")) and active.has_copy(units):
+                names.difference_update(("mirror", "mirror_staging"))
+            if not names:
                 continue
-            surfaces = [s for s in row["surfaces"] if s["surface"] not in deletion.REPLICA_SURFACES]
+            surfaces = [s for s in row["surfaces"] if s["surface"] not in names]
             surfaces.extend({"surface": name, "state": "complete", "position": row["purged_position"],
-                             "committed_at": deletion._utc(txn.committed_at)} for name in deletion.REPLICA_SURFACES)
+                             "committed_at": deletion._utc(txn.committed_at)} for name in sorted(names))
             txn.conn.execute("UPDATE canonical.deletion SET surfaces = %s WHERE tenant_id = %s AND deletion_id = %s",
                              (Jsonb(surfaces), tenant, identity))
         if mark_verified:
