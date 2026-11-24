@@ -133,21 +133,29 @@ class OverviewCases(CoordinationCase):
         caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
         committer = self.inst.committer
         budget = self.inst.delivery.allowance(caller, task)
-        legacy = release.Allowance("task:" + task, 999)
+        legacy_spend = 137
+        page_limit = overview.LEVEL_LIMITS["L0"]
+        # Leave room for a full L0 page and a positive debit after the read.
+        legacy = release.Allowance("task:" + task, legacy_spend + page_limit + 1)
 
         def charge(allowance, amount):
             held = release.hold(committer, scopes=[self.ids["scope"]], connection_id=new_id(), process_id="fixture")
             release.commit(committer, held, caller=caller, operation="expand", items=[revision],
                            allowance=allowance, sizes=release.Sizes(amount, 1, self.inst.sizer.identity))
 
-        # Grant 999 under the historical spelling and commit nonzero content against it.
-        charge(legacy, 137)
+        charge(legacy, legacy_spend)
         before, _ = self.read("get_context", task_ref=task, detail="index")
         env = self.envelope(before)
         stored = self.release_row(env["release_record_ref"])
         self.assertNotIn(task, stored[4])
-        self.assertEqual(env["bounds"]["task_remaining"], 862)
-        left = 862 - self.c_ref(before)
+        self.assertEqual(stored[4], budget.task_key)
+        charged = self.c_ref(before)
+        self.assertEqual(stored[:2], ("content", charged))
+        self.assertGreater(charged, 0)
+        self.assertLessEqual(charged, page_limit)
+        remaining = legacy.initial - legacy_spend
+        self.assertEqual(env["bounds"]["task_remaining"], remaining)
+        left = remaining - charged
         self.assertGreater(left, 0)
         with reads.read_snapshot(self.core_dsn) as conn:
             self.assertEqual(release.allowance_remaining(conn, self.tenant, self.mcp.session_id, budget), left)
@@ -156,6 +164,7 @@ class OverviewCases(CoordinationCase):
         self.assertEqual(self.envelope(spent)["status"], "budget_limited")
         self.assertEqual(self.envelope(spent)["bounds"]["task_remaining"], 0)
         self.assertIsNone(spent["content"])
+        self.assertIsNone(spent["right_id"])
 
     def test_F_I12C_R1_checkpoint_is_not_a_rendering_source(self):
         rev = self.checkpoint(fields(), declarations=NONE)["result"]["revision_id"]
