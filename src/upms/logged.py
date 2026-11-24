@@ -347,6 +347,8 @@ class LoggedOperations:
                 self._finish_pending_disable()
             if self.replica.active:
                 if self.replica.startup_pending:
+                    if self.replica.log_copy is None:
+                        raise rl.CopyUnavailable
                     self.log.reconcile_offsite(self.replica.log_copy)
                     self.reload_restore_state()
                     self.replica.startup_pending = False

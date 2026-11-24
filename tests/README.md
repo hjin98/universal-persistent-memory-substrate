@@ -306,6 +306,8 @@ The implementation is based on `621b508` under SSDP 7.2.1. Cases remain open for
 
 The first Unix-run repair adds `test_X18_without_replacement_standby_keeps_replica_enabled_but_unavailable` in `test_replica.py`. The physical metadata test also admits the producer's custody deadline that precedes seven days from the matched cut. RL-1(n) uses the actual writer's original log for restore and keeps a fixture snapshot for the ordinary restart comparison (§§14.2, 14.4).
 
+The second Unix-run repair checks typed restore and log diagnostics with local fault fixtures. The BK-6 frame-boundary test now disables the replica with no background retry thread and checks that the next capture succeeds. BK-3 (iii) and RL-1 (k/l) assert archive mode after the owner's disable. RL-1 (m) promotion observes degraded replica mode and tests the terminal receipt after local-only recovery. The physical cut cases still need a PostgreSQL run with the stage-specific diagnostics.
+
 Run the new host fixtures with `UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/python -m tests tests.test_restore_assembly`. Add `UPMS_PG_TCP=1` for the source test clusters over TCP. Select the hand mutants with `UPMS_MUTANT_PREFIX=c16a_` and include `tests.test_restore_assembly`. Their intended host tests and the primary control have not been executed by the implementation author. Existing mutants whose anchors moved keep their original intended mutations.
 
 | Case | Remaining evidence or dependency |

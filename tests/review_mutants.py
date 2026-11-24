@@ -2872,7 +2872,8 @@ MUTANTS += [
     ("c15a_r1_accept_missing_or_torn_log", "RL-1 F-4: start refuses detected loss with the copy unreachable",
      "upms/daemon.py",
      [('''                if not frames or end != len(raw) or len(frames) < recorded:
-                    raise LogError("cannot reconcile a missing or torn local log without the off-site copy") from None
+                    raise LogError("cannot reconcile a missing or torn local log without the off-site copy",
+                                   reason="invalid_local_prefix") from None
 ''', '')],
      ["test_RL1h_j_unreachable_copy_refuses_start_after_torn_or_missing_local_tail"]),
     ("c15a_r1_serve_after_position_conflict", "BK-6 SC-I15A-01: stop serving when the fork is detected",
@@ -2920,9 +2921,9 @@ MUTANTS += [
      ["test_BK5_r1_disabled_secondary_leaves_by_verified_resynchronization",
       "test_BK5_r2_disabled_secondary_leaves_only_by_owner_attestation"]),
     ("c15b_no_resync_exit", "BK-5(r1): verified resynchronization exits listed copies", "upms/daemon.py",
-     [("""                if current:
-                    purge.resynchronized(self.committer, verify=lambda: self.replica.status(
-                        conn, self.cfg.tenant, self.logged.log, self.kms) == "core_synchronized")
+     [("""                    if current:
+                        purge.resynchronized(self.committer, verify=lambda: self.replica.status(
+                            conn, self.cfg.tenant, self.logged.log, self.kms) == "core_synchronized")
 """, "")],
      ["test_BK5_r1_disabled_secondary_leaves_by_verified_resynchronization"]),
     ("c15b_no_secondary_attested_exit", "BK-5(r2): authenticated attestation exits a lost copy", "upms/deletion.py",

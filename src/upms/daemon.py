@@ -74,14 +74,15 @@ from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle
 from . import reconcile as archive_reconcile
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
-from .errors import UpmsError
+from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
 from .index_jobs import AGE_TRIGGER, MODES, SPAN_TRIGGER, VERSIONS, IndexJobs, Job
 from .logged import LoggedOperations
 from .objectstore import ObjectStore, ObjectUnavailable, STAGING_EXPIRY_SECONDS
 from .process import disable_dumps
 from .protocol import ProtocolError, read_frame, request_id, write_frame
-from .recovery_log import CopyUnavailable, FileLogCopy, LogError, PositionConflict, RecoveryLog, read_frames, reconcile
+from .recovery_log import (CopyUnavailable, FileLogCopy, LogError, PositionConflict, RecoveryLog,
+                           read_frames, reconcile, refusal as log_refusal)
 from .restore import LOG_KEY_SECRET, handlers, status as restore_status
 from . import restore as recovery
 
@@ -130,6 +131,7 @@ class Instance:
         self.purge: purge.Controller | None = None
         self.archives: archive_ops.ArchiveOperations | None = None
         self.backup_config_lock = threading.Lock()
+        self._replica_retry_lock = threading.Lock()
         self._server_key: bytes | None = None
         self.places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
         self.authenticator = credentials.Authenticator(self.core_conninfo, self.kms)
@@ -151,6 +153,7 @@ class Instance:
         self.payload_repairs: dict[str, str] = {}
         self._recover_payloads = True
         self.restore_pending = None
+        self.restored = False
 
     @property
     def server_key(self) -> bytes:
@@ -166,7 +169,7 @@ class Instance:
         if pending is not None:
             rid, state = pending
             if state == "loading":
-                raise UpmsError("restore_incomplete", restore_id=rid)
+                raise UpmsError("restore_incomplete", restore_id=rid, step="load", reason="load_interrupted")
             self.authenticator.start(self.places, hook=self.failpoints.hit)
             if state == "closed_unproven":
                 self.restore_pending = rid
@@ -183,7 +186,8 @@ class Instance:
             restored = conn.execute("SELECT restore_id FROM upms_meta.restore_state WHERE tenant_id = %s"
                                     " AND state = 'open' ORDER BY started_at DESC LIMIT 1",
                                     (self.cfg.tenant,)).fetchone()
-        if cfg and cfg["replica_enabled"] and self.replica is None and restored is not None:
+        self.restored = restored is not None
+        if cfg and cfg["replica_enabled"] and self.replica is None and self.restored:
             from .replica import Core
 
             remote = recovery.restore_remote(self.core_conninfo, self.cfg.tenant, restored[0])
@@ -196,6 +200,10 @@ class Instance:
             if self.replica is None:
                 raise UpmsError("plan_invalid", reason="replica_unconfigured")
             try:
+                if self.replica.log_copy is None:
+                    # A recovered source can prove the prefix while leaving the
+                    # replacement instance without an off-site endpoint.
+                    raise CopyUnavailable
                 reconcile(self._log_key, local, self.replica.log_copy)
                 remote = self.replica.log_copy
             except CopyUnavailable:
@@ -206,7 +214,8 @@ class Instance:
                         "SELECT coalesce(max(log_position), 0) FROM canonical.idempotency WHERE tenant_id = %s",
                         (self.cfg.tenant,)).fetchone()[0]
                 if not frames or end != len(raw) or len(frames) < recorded:
-                    raise LogError("cannot reconcile a missing or torn local log without the off-site copy") from None
+                    raise LogError("cannot reconcile a missing or torn local log without the off-site copy",
+                                   reason="invalid_local_prefix") from None
                 self.replica.startup_pending = True
         else:
             reconcile(self._log_key, local, None)
@@ -247,24 +256,25 @@ class Instance:
         self._recover_payloads = False
 
     def retry_replica(self):
-        self.logged.retry_replica()
-        if self._recover_payloads:
-            self.complete_key_destructions()
-            self.recover_payloads()
-        self.replica.startup_replay = False
-        if mirror.pending_copy(self.committer) is not None:
-            with self.committer._commit_lock, psycopg.connect(self.core_conninfo, autocommit=True) as conn:
-                secondary = mirror.pending_copy(self.committer)
-                if secondary is None:
-                    return
-                current = mirror.current(conn, self.cfg.tenant, secondary)
-                if not current:
-                    self.payload_repairs = capture.recover_publishes(self.committer, self.store)
-                    mirror.purge(secondary, mirror.tombstones(conn, self.cfg.tenant))
+        with self._replica_retry_lock:
+            self.logged.retry_replica()
+            if self._recover_payloads:
+                self.complete_key_destructions()
+                self.recover_payloads()
+            self.replica.startup_replay = False
+            if mirror.pending_copy(self.committer) is not None:
+                with self.committer._commit_lock, psycopg.connect(self.core_conninfo, autocommit=True) as conn:
+                    secondary = mirror.pending_copy(self.committer)
+                    if secondary is None:
+                        return
                     current = mirror.current(conn, self.cfg.tenant, secondary)
-                if current:
-                    purge.resynchronized(self.committer, verify=lambda: self.replica.status(
-                        conn, self.cfg.tenant, self.logged.log, self.kms) == "core_synchronized")
+                    if not current:
+                        self.payload_repairs = capture.recover_publishes(self.committer, self.store)
+                        mirror.purge(secondary, mirror.tombstones(conn, self.cfg.tenant))
+                        current = mirror.current(conn, self.cfg.tenant, secondary)
+                    if current:
+                        purge.resynchronized(self.committer, verify=lambda: self.replica.status(
+                            conn, self.cfg.tenant, self.logged.log, self.kms) == "core_synchronized")
 
     def protection(self, conn, now=None):
         core = None if self.replica is None else self.replica.status(conn, self.cfg.tenant, self.logged.log, self.kms)
@@ -405,6 +415,8 @@ class Connection:
         """One request frame's answer. ``ProtocolError`` closes the connection."""
         rid = request_id(frame)
         op, args = frame.get("op"), frame.get("args", {})
+        inst = self.daemon.instance
+        restore_operation = op in ("restore_acknowledge", "restore_attest_continuity", "restore_resolve")
         try:
             if not isinstance(op, str) or not isinstance(args, dict) or set(frame) - {"id", "op", "args"}:
                 raise UpmsError("plan_invalid", reason="frame")
@@ -429,12 +441,32 @@ class Connection:
                     and not (op == "backup_inventory" and args.get("rescan", False) is False)):
                 if replica.log_conflicted:
                     raise PositionConflict("replica log requires recovery")
+                if inst.restored:
+                    if replica.log_copy is None or replica.startup_pending:
+                        reason = "not_configured" if replica.log_copy is None else "unreachable"
+                        raise UpmsError("recovery_log_unavailable", pending=True, copy="offsite", reason=reason)
+                    if replica.active and not replica.kms_ready:
+                        reason = ("replacement_standby_required" if replica.standby is None
+                                  else "secondary_kms_unavailable")
+                        raise UpmsError("replica_unavailable", reason=reason)
+                    copy = "offsite" if inst.logged is not None and inst.logged.log.pending else "local"
+                    raise UpmsError("recovery_log_unavailable", pending=True, copy=copy, reason="copy_pending")
                 raise UpmsError("recovery_log_unavailable", pending=True)
             return {"id": rid, "result": fn(self, args)}
-        except PositionConflict:
+        except PositionConflict as error:
+            if inst.restored or restore_operation:
+                return {"id": rid, **log_refusal(error).to_dict()}
             return {"id": rid, "error": "recovery_log_unavailable", "reason": "log_conflict"}
+        except (LogError, CopyUnavailable) as error:
+            if inst.restored or restore_operation:
+                return {"id": rid, **log_refusal(error).to_dict()}
+            raise
         except UpmsError as e:
-            return {"id": rid, **e.to_dict()}
+            fields = e.to_dict()
+            if (e.code == "recovery_log_unavailable" and "copy" not in fields
+                    and (inst.restored or restore_operation)):
+                fields.update(copy="offsite", reason="unreachable")
+            return {"id": rid, **fields}
 
     # -------------------------------------------------- operations
     def op_ping(self, args: dict) -> dict:
@@ -655,6 +687,10 @@ class Connection:
             out = dict(result.result)
             if "error" in out:
                 raise UpmsError(out.pop("error"), **out)
+            if inst.replica is not None and not inst.replica.active and inst.replica.startup_replay:
+                # Complete the local-only startup pass before acknowledging the
+                # owner's disable. Immediate follow-up requests must see the new mode.
+                inst.retry_replica()
             if "confirmation" in args:
                 self._kit_public = None
             return out
@@ -1832,8 +1868,11 @@ def main(argv: list[str] | None = None) -> int:
             with runtime_lock(cfg, suffix=".cutover"):
                 running.enter_context(runtime_lock(cfg))
             return _run_instance(cfg, args)
+    except (LogError, CopyUnavailable) as error:
+        print(f"upmsd: startup_refused code={restore_diagnostic(log_refusal(error))}", file=sys.stderr, flush=True)
+        return 3
     except UpmsError as error:
-        _log("startup_refused", code=error.code)
+        print(f"upmsd: startup_refused code={restore_diagnostic(error)}", file=sys.stderr, flush=True)
         return 3
 
 

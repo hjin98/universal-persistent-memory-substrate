@@ -641,7 +641,10 @@ class ReplicaCases(ReplicaFixture):
         self.start_instance()
         self.assertEqual(self.capture()["error"], "recovery_log_unavailable")
         self.assertIn("result", self.set_replica(False))
-        self.inst.retry_replica()
+        # This fixture has no retry thread. The response must complete the
+        # local-only startup pass for the very next operation.
+        self.assertFalse(self.inst.replica.startup_replay)
+        self.assertIsNone(self.inst.logged.log.offsite)
         self.assertIn("result", self.capture())
         self.service.start()
         refused = self.set_replica(True)

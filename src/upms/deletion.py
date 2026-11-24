@@ -621,9 +621,10 @@ def finish(ops, deletion_id, *, timeout=release.BARRIER_DEADLINE_SECONDS):
     if row["barrier_ack_at"] is not None or row["state"] not in ("requested", "purge_failed"):
         return row["state"]
     decision = ops.log.resolved().get(row["log_position"])
-    if (decision is None or decision.body["kind"] != "commit"
-            or decision.position in ops.log.pending):
-        raise UpmsError("recovery_log_unavailable", pending=True)
+    if decision is None or decision.body["kind"] != "commit":
+        raise UpmsError("recovery_log_unavailable", pending=True, copy="local", reason="decision_missing")
+    if decision.position in ops.log.pending:
+        raise UpmsError("recovery_log_unavailable", pending=True, copy="offsite", reason="copy_pending")
     release.wait_for_senders(committer, row["barrier_cutoff"], deadline_seconds=timeout)
     committer.internal(lambda txn: txn.conn.execute(
         "UPDATE canonical.deletion SET state = CASE WHEN missed_target THEN 'purge_failed' ELSE 'serving_blocked' END,"

@@ -225,13 +225,13 @@ def _torn(tail: bytes) -> bool:
     return n <= rl.MAX_ENTRY_BYTES and len(tail) < 4 + n + rl.MAC_BYTES
 
 
-def _chain(log_key: bytes, raw: bytes, *, torn_tail_allowed: bool) -> list[rl.Entry]:
+def _chain(log_key: bytes, raw: bytes, *, torn_tail_allowed: bool, copy="local") -> list[rl.Entry]:
     frames, end = rl.read_frames(raw)
     chain = rl.authenticated_prefix(log_key, frames)
     if len(chain) != len(frames):
-        raise DamagedLog(f"complete frame {len(chain) + 1} does not authenticate")
+        raise DamagedLog(f"complete frame {len(chain) + 1} does not authenticate", copy=copy)
     if end != len(raw) and not (torn_tail_allowed and _torn(raw[end:])):
-        raise DamagedLog("bytes after the last complete frame are not an incomplete append")
+        raise DamagedLog("bytes after the last complete frame are not an incomplete append", copy=copy)
     return chain
 
 
@@ -245,13 +245,14 @@ def prove(log_key: bytes, archive_log: bytes, surviving: bytes | None, in_place:
     read as a shorter proof (F-R6A-06). The chains must agree at every position both hold.
     Only the live writer's surviving log in place, whose head is at least every other head
     found, proves the latest position; the archive's log never does."""
-    a = _chain(log_key, archive_log, torn_tail_allowed=False)
+    a = _chain(log_key, archive_log, torn_tail_allowed=False, copy="archive")
     if archive_last is not None and len(a) != archive_last:
-        raise DamagedLog("the archive's log does not end at its manifest's last position")
+        raise DamagedLog("the archive's log does not end at its manifest's last position",
+                         copy="archive", reason="manifest_head_mismatch")
     s = _chain(log_key, surviving, torn_tail_allowed=True) if surviving is not None else []
     for x, y in zip(a, s):
         if x.framed != y.framed:
-            raise rl.PositionConflict(x.position)
+            raise rl.PositionConflict(x.position, copy="available_sources")
     heads = {"archive": len(a)} | ({"surviving": len(s)} if surviving is not None else {})
     if surviving is not None and len(s) >= len(a):
         return Proof(in_place, "surviving_in_place" if in_place else "surviving_copy",
@@ -265,7 +266,7 @@ def prove_replica_head(log_key, raw, *, instance, signing_public, targets, attes
     The supplied attestation callback belongs to the owner-direct restore
     route. This routine returns the observed basis for the restore record.
     """
-    chain = _chain(log_key, raw, torn_tail_allowed=False)
+    chain = _chain(log_key, raw, torn_tail_allowed=False, copy="offsite")
     head = chain[-1] if chain else None
     position = len(chain)
     markers, unreachable = observed_markers(instance, signing_public, targets)
@@ -296,7 +297,8 @@ def observed_markers(instance, signing_public, targets):
                 raise
             unreachable.append(target.target_id)
         except (TypeError, ValueError):
-            raise DamagedLog("a reachable replica disable marker failed verification") from None
+            raise DamagedLog("a reachable replica disable marker failed verification",
+                             copy="offsite", reason="invalid_marker") from None
     return sorted(markers, key=lambda marker: (marker["position"], marker["time"], marker["target"])), sorted(unreachable)
 
 
@@ -313,7 +315,7 @@ def select_head(log_key, *, archive_log=b"", archive_last=None, surviving=None,
                                        signing_public=signing_public, targets=targets, attest=lambda _: False)
     for position, (left, right) in enumerate(zip(local.frames, replica.frames), 1):
         if left != right:
-            raise rl.PositionConflict(position)
+            raise rl.PositionConflict(position, copy="available_sources")
     head = basis["position"]
     marker_head = max((m["position"] for m in basis["markers"]), default=-1)
     heads = {**local.heads, **replica.heads}
@@ -531,11 +533,15 @@ def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bo
     committer = Committer(core_conninfo, tenant_id, kms, derive_request_key(log_key), restoring=restoring)
     committer.acquire()
     try:
-        local = rl.FileLogCopy.open_local(cfg.local_log if cfg else places.log)
+        try:
+            local = rl.FileLogCopy.open_local(cfg.local_log if cfg else places.log)
+            local_frames = local.frames()
+        except OSError:
+            raise UpmsError("recovery_log_unavailable", copy="local", reason="io_error") from None
         if remote is not None:
             remote.sync()
             frames = remote.frames()
-            if frames != local.frames()[:len(frames)]:
+            if frames != local_frames[:len(frames)]:
                 raise rl.PositionConflict(len(frames))
         log = rl.RecoveryLog(log_key, local, remote)
         ops = LoggedOperations(committer, log, handlers(tenant_id, committer=committer, hook=hook))
@@ -1080,7 +1086,8 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
         try:
             ops.log.flush_pending()
         except rl.CopyUnavailable:
-            raise UpmsError("recovery_log_unavailable", pending=True, request_id=nid) from None
+            raise UpmsError("recovery_log_unavailable", pending=True, request_id=nid,
+                            copy="offsite", reason="unreachable") from None
         ops._resolve_before(entry["position"])
         return ops._resolve(entry, request_id=None)
 

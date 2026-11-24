@@ -573,7 +573,12 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
                 print(r["result"]["revision_id"])
     except UpmsError as e:
-        print(f"upms: {e.code}" + "".join(f" {k}={v}" for k, v in e.fields.items()), file=sys.stderr)
+        if e.code in ("recovery_log_unavailable", "restore_incomplete"):
+            from .errors import restore_diagnostic
+
+            print(f"upms: {restore_diagnostic(e)}", file=sys.stderr)
+        else:
+            print(f"upms: {e.code}" + "".join(f" {k}={v}" for k, v in e.fields.items()), file=sys.stderr)
         return 1
     except (OSError, ConnectionError) as e:
         print(f"upms: cannot reach upmsd: {type(e).__name__}", file=sys.stderr)

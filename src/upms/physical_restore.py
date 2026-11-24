@@ -146,7 +146,7 @@ def _physical_options(cfg, cut, spool, timeline):
 
 def _promote(stage, source):
     if (source / "postmaster.pid").exists() or not (source / "standby.signal").is_file():
-        raise UpmsError("restore_incomplete", reason="halted_standby_required")
+        raise UpmsError("restore_incomplete", step="prepare", reason="halted_standby_required")
     if any(p.is_symlink() for p in source.rglob("*")):
         raise bad("physical_layout")
     shutil.copytree(source, stage.pg_data)
@@ -276,21 +276,25 @@ def run(cfg, args, work, hook):
           tempfile.TemporaryDirectory(prefix="ur-") as socket):
         replacing = Path(cfg.data_dir).exists()
         if replacing and (fault != "corruption" or pg_running(cfg)):
-            raise UpmsError("restore_incomplete", reason="physical_destination")
+            raise UpmsError("restore_incomplete", step="prepare", reason="physical_destination")
         source_keys = crypto.LocalKeyStore(args.kms, create=False)
         stage = command._scratch(str(staging), socket, cfg)
         try:
             cut = snapshot = None
             if cut_source:
-                cut, payload_tar, key_file, spool, timeline = _physical_cut(
-                    stage, args.source, args.physical_id, source_keys, work)
-                payload_root = Path(work) / "objects"
-                payload_root.mkdir(mode=0o700)
-                _extract(payload_tar, payload_root)
-                snapshot = json.loads(key_file.read_bytes())
-                options = _physical_options(stage, cut, spool, timeline)
+                with command.checked("prepare", "physical_bundle"):
+                    cut, payload_tar, key_file, spool, timeline = _physical_cut(
+                        stage, args.source, args.physical_id, source_keys, work)
+                with command.checked("load", "payloads_and_keys"):
+                    payload_root = Path(work) / "objects"
+                    payload_root.mkdir(mode=0o700)
+                    _extract(payload_tar, payload_root)
+                    snapshot = json.loads(key_file.read_bytes())
+                with command.checked("load", "postgresql_recovery_settings"):
+                    options = _physical_options(stage, cut, spool, timeline)
             else:
-                _promote(stage, Path(args.source))
+                with command.checked("prepare", "standby_copy"):
+                    _promote(stage, Path(args.source))
                 if not all(Path(args.mirror, part).is_dir() for part in ("staging", "objects")):
                     raise bad("payload_mirror")
                 payload_root = ObjectStore(args.mirror)
@@ -300,11 +304,13 @@ def run(cfg, args, work, hook):
             finally:
                 if isinstance(payload_root, ObjectStore):
                     payload_root.close()
-            if result["credentials_replaced"]:
-                command._provision_pending(stage, cfg, result["restore_id"])
-            else:
-                command._preserve_service_files(stage, cfg, args.credentials_from)
-            command._publish(stage, cfg, replacing, identity)
+            with command.checked("cutover", "new_credentials"):
+                if result["credentials_replaced"]:
+                    command._provision_pending(stage, cfg, result["restore_id"])
+                else:
+                    command._preserve_service_files(stage, cfg, args.credentials_from)
+            with command.checked("cutover", "replacement_exchange"):
+                command._publish(stage, cfg, replacing, identity)
             return result
         finally:
             marker = Path(cfg.data_dir) / ".restore-retired"
@@ -317,57 +323,74 @@ def _finish(stage, cfg, args, source_keys, payload_root, snapshot, cut, work, op
     with command.cluster(stage, fresh=False, extra_options=options) as admin:
         if cut is None:
             command.pg(stage, "pg_ctl", "-D", stage.pg_data, "-w", "promote")
-        migrate.migrate(admin)
-        with psycopg.connect(admin, autocommit=True) as conn:
-            if conn.execute("SELECT count(*) FROM upms_meta.tenant").fetchone() != (1,):
-                raise bad("tenant")
-            state = conn.execute("SELECT pg_is_in_recovery(), last_position, last_committed_at"
-                                 " FROM upms_meta.tenant WHERE tenant_id = %s", (cfg.tenant,)).fetchone()
-            if state is None or state[0] or cut is not None and state[1] != cut["cut"]:
-                raise bad("recovery_cut")
-            position, at = state[1:]
-            if cut is not None:
-                at = datetime.fromisoformat(cut["cut_at"])
-            _invalidate_serving(conn, cfg.tenant)
-            conn.execute(
-                "INSERT INTO upms_meta.restore_state (restore_id, tenant_id, cut, cut_at, state, fault_class,"
-                " replica_log_socket) VALUES (%s, %s, %s, %s, 'loading', %s, %s)",
-                (rid, cfg.tenant, position, at, args.fault_class, args.replica_log))
-            kms = _populate(conn, stage, cfg.tenant, source_keys, payload_root, snapshot)
-            replaced = _recovery_credentials(conn, stage, cfg, args, kms, rid)
-        hook("restore.mid_load")
-        key = kms.get_secret(restore.LOG_KEY_SECRET)
-        if key is None:
-            raise bad("log_key")
-        local = command._local_log(cfg.local_log) if args.fault_class == "corruption" else None
-        replica = command._replica_log(args.replica_log)
-        with psycopg.connect(stage.core_conninfo(), autocommit=True) as conn:
-            revisions = [{"targets": value} for value, in conn.execute(
-                "SELECT targets FROM canonical.backup_config WHERE tenant_id = %s ORDER BY revision_no",
-                (cfg.tenant,))]
-        settings = command._settings(key, revisions, local, replica)
-        sign = kms.get_secret(archive.SIGNING_SECRET)
-        public = archive.signing_public_hex(sign) if sign is not None else None
-        with command._transfer(cfg, work, any(t["class"] == "remote" for t in settings) and replica is not None) as tr:
-            targets = [command._MarkerTarget(target, tr) for target in settings]
-            proof, basis = restore.select_head(
-                key, surviving=local, in_place=local is not None, replica_log=replica,
-                instance=cfg.tenant, signing_public=public, targets=targets)
-        if local is None and replica is None:
-            raise UpmsError("recovery_log_unavailable", reason="restore_source_missing")
+        with command.checked("load", "database_migration"):
+            migrate.migrate(admin)
+        with command.checked("load", "database_connection"), psycopg.connect(admin, autocommit=True) as conn:
+            with command.checked("load", "canonical_cut"):
+                if conn.execute("SELECT count(*) FROM upms_meta.tenant").fetchone() != (1,):
+                    raise bad("tenant")
+                state = conn.execute("SELECT pg_is_in_recovery(), last_position, last_committed_at"
+                                     " FROM upms_meta.tenant WHERE tenant_id = %s", (cfg.tenant,)).fetchone()
+                if state is None or state[0] or cut is not None and state[1] != cut["cut"]:
+                    raise bad("recovery_cut")
+                position, at = state[1:]
+                if cut is not None:
+                    at = datetime.fromisoformat(cut["cut_at"])
+            with command.checked("load", "invalidate_serving"):
+                _invalidate_serving(conn, cfg.tenant)
+            with command.checked("load", "record_loading"):
+                conn.execute(
+                    "INSERT INTO upms_meta.restore_state (restore_id, tenant_id, cut, cut_at, state, fault_class,"
+                    " replica_log_socket) VALUES (%s, %s, %s, %s, 'loading', %s, %s)",
+                    (rid, cfg.tenant, position, at, args.fault_class, args.replica_log))
+            with command.checked("load", "payloads_and_keys"):
+                kms = _populate(conn, stage, cfg.tenant, source_keys, payload_root, snapshot)
+            with command.checked("load", "credentials"):
+                replaced = _recovery_credentials(conn, stage, cfg, args, kms, rid)
+        with command.checked("load", "load_interrupted"):
+            hook("restore.mid_load")
+        with command.checked("replay", "source_discovery"):
+            key = kms.get_secret(restore.LOG_KEY_SECRET)
+            if key is None:
+                raise bad("log_key")
+            local = command._local_log(cfg.local_log) if args.fault_class == "corruption" else None
+            replica = command._replica_log(args.replica_log)
+            if local is None and replica is None:
+                if args.fault_class != "corruption":
+                    copy, reason = "offsite", "unreachable"
+                elif args.replica_log is None:
+                    copy, reason = "local", "source_missing"
+                else:
+                    copy, reason = "local_and_offsite", "source_missing"
+                raise UpmsError("recovery_log_unavailable", copy=copy, reason=reason)
+            with psycopg.connect(stage.core_conninfo(), autocommit=True) as conn:
+                revisions = [{"targets": value} for value, in conn.execute(
+                    "SELECT targets FROM canonical.backup_config WHERE tenant_id = %s ORDER BY revision_no",
+                    (cfg.tenant,))]
+            settings = command._settings(key, revisions, local, replica)
+            sign = kms.get_secret(archive.SIGNING_SECRET)
+            public = archive.signing_public_hex(sign) if sign is not None else None
+            with command._transfer(cfg, work, any(t["class"] == "remote" for t in settings) and replica is not None) as tr:
+                targets = [command._MarkerTarget(target, tr) for target in settings]
+                proof, basis = restore.select_head(
+                    key, surviving=local, in_place=local is not None, replica_log=replica,
+                    instance=cfg.tenant, signing_public=public, targets=targets)
         gap_end = datetime.now(timezone.utc) if args.fault_class != "node_loss" else None
-        result = restore.stage_loaded(stage.core_conninfo(), restore.Places(stage.data_dir, stage.key_store),
-                                      rid, restore.utc(at), proof, basis, fault_class=args.fault_class,
-                                      gap_end=gap_end, hook=hook, stage_only=True)
+        with command.checked("replay", "stage_log"):
+            result = restore.stage_loaded(stage.core_conninfo(), restore.Places(stage.data_dir, stage.key_store),
+                                          rid, restore.utc(at), proof, basis, fault_class=args.fault_class,
+                                          gap_end=gap_end, hook=hook, stage_only=True)
         if cut is not None:
-            _inventory(stage, cut)
+            with command.checked("replay", "backup_inventory"):
+                _inventory(stage, cut)
         result["credentials_replaced"] = replaced
         if cut is not None:
             result["physical_cut"] = cut["id"]
     pg_data = Path(stage.pg_data)
     # No path into the job's temporary WAL directory survives the completed cut.
-    (pg_data / "postgresql.auto.conf").write_text("archive_mode = 'off'\nsynchronous_standby_names = ''\n")
-    (pg_data / "recovery.signal").unlink(missing_ok=True)
+    with command.checked("load", "postgresql_recovery_settings"):
+        (pg_data / "postgresql.auto.conf").write_text("archive_mode = 'off'\nsynchronous_standby_names = ''\n")
+        (pg_data / "recovery.signal").unlink(missing_ok=True)
     return result
 
 

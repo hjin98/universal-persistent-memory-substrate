@@ -16,16 +16,17 @@ import tempfile
 import threading
 from time import monotonic
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 
 import psycopg
 import upms
 
 from upms import archive, backup, bootstrap, config, credentials, daemon, delivery, disable_marker
-from upms import physical_restore, recovery_log, restore
+from upms import physical_restore, recovery_log, restore, restore_command
 from upms.cli import init
 from upms.client import Client
-from upms.errors import UpmsError
+from upms.errors import UpmsError, restore_diagnostic
 from upms.ids import new_id
 
 from .test_daemon import PG_BIN, UNIX
@@ -81,6 +82,77 @@ class RestoreLogic(unittest.TestCase):
                         physical_restore._read_cut(path, identity)
 
 
+    def test_restore_command_prints_failed_step_and_copy_without_raw_details(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        cfg = object()
+        args = ["--fault-class", "corruption", "--from", "fixture"]
+        injected = psycopg.errors.InsufficientPrivilege("fixture private SQL")
+        cases = [
+            (injected, "upms: restore_incomplete step=replay reason=backup_inventory sqlstate=42501"),
+            (restore.DamagedLog("fixture private log", copy="archive"),
+             "upms: recovery_log_unavailable copy=archive reason=invalid_chain"),
+            (recovery_log.CopyUnavailable("fixture private endpoint"),
+             "upms: recovery_log_unavailable copy=offsite reason=unreachable"),
+        ]
+
+        def fail(*_):
+            with restore_command.checked("replay", "backup_inventory"):
+                raise error
+
+        for error, expected in cases:
+            stderr = StringIO()
+            with self.subTest(expected=expected), patch.object(physical_restore, "run", fail), redirect_stderr(stderr):
+                self.assertEqual(restore_command.main(cfg, args), 1)
+            self.assertEqual(stderr.getvalue().strip(), expected)
+        untrusted = UpmsError("recovery_log_unavailable", copy="fixture private endpoint", reason="unreachable")
+        self.assertEqual(restore_diagnostic(untrusted), "recovery_log_unavailable")
+
+    def test_physical_start_diagnostic_reports_recovery_target_check_without_log_text(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as root:
+            cfg = SimpleNamespace(data_dir=root)
+            (Path(root) / "pg.log").write_text(
+                "FATAL: recovery ended before configured recovery target was reached\n"
+                "DETAIL: fixture private details\n")
+            self.assertEqual(restore_command._pg_start_check(cfg), "wal_target_unreached")
+            (Path(root) / "pg.log").write_text(
+                "STATEMENT: FATAL: recovery ended before configured recovery target was reached\n")
+            self.assertEqual(restore_command._pg_start_check(cfg), "pg_start")
+
+
+    def test_physical_base_verifier_reports_file_set_check_without_paths(self):
+        from types import SimpleNamespace
+
+        cfg = SimpleNamespace(pg_bin="/fixture")
+        failure = subprocess.CompletedProcess(
+            [], 1, stderr=b'"fixture private file" is present on disk but not in the manifest')
+        with patch.object(subprocess, "run", return_value=failure), self.assertRaises(UpmsError) as failed:
+            restore_command.pg(cfg, "pg_verifybackup", "--no-parse-wal", "/fixture/private/path")
+        self.assertEqual(restore_diagnostic(failed.exception), "restore_incomplete step=load reason=pg_verify_file_set")
+
+    def test_restored_replica_distinguishes_the_log_endpoint_from_the_standby(self):
+        from types import SimpleNamespace
+        from upms.replica import Core
+
+        replica = Core(None, None, None)
+        replica.active = replica.startup_replay = replica.startup_pending = True
+        server = daemon.Daemon(SimpleNamespace(restored=True, restore_pending=None, replica=replica))
+        server._configured = True
+        conn = daemon.Connection(server, None, transmitter_name="cli")
+        frame = {"id": 1, "op": "delete_confirm"}
+        self.assertEqual(conn.handle(frame), {"id": 1, "error": "recovery_log_unavailable", "pending": True,
+                                              "copy": "offsite", "reason": "not_configured"})
+        replica.log_copy = object()
+        self.assertEqual(conn.handle(frame), {"id": 1, "error": "recovery_log_unavailable", "pending": True,
+                                              "copy": "offsite", "reason": "unreachable"})
+        replica.startup_pending = False
+        self.assertEqual(conn.handle(frame), {"id": 1, "error": "replica_unavailable",
+                                              "reason": "replacement_standby_required"})
+
+
 class ProcessFixture:
     """The process is started once per phase. Readiness comes from upmsd's own notification."""
 
@@ -95,7 +167,7 @@ class ProcessFixture:
     @staticmethod
     def safe_diagnostic(line):
         if re.fullmatch(rb"upmsd: (?:startup_refused code|(?:internal_error|startup_error) kind)=[A-Za-z_]+"
-                        rb"(?: site=[A-Za-z_.]+:[0-9]+)?\n", line):
+                        rb"(?: (?:step|reason|copy)=[a-z_]+| site=[A-Za-z_.]+:[0-9]+)*\n", line):
             return line.decode("ascii").strip()
         return None
 
@@ -520,6 +592,7 @@ class ReplicaRecoveryCommands(ProcessFixture, ReplicaDeletionFixture):
 
     def disable_restored_replica(self, client):
         client.call("backup_config_set", **self.authorization(), replica_enabled=False, request_id=new_id())
+        self.assertFalse(client.call("backup_status")["configuration"]["replica_enabled"])
 
 
 class ReplicaArchiveContinuity(ReplicaRecoveryCommands):
@@ -554,6 +627,8 @@ class ReplicaArchiveContinuity(ReplicaRecoveryCommands):
                                input_text="yes\n" + self.authorization()["credential"] + "\n"))
         self.stop()
         self.start()
+        with self.client() as client:
+            self.assertEqual(client.call("backup_status")["mode"], "archive")
         self.assertEqual(self.sql_target("SELECT basis->>'attestation' FROM canonical.restore_continuity"
                                          " WHERE restore_id = %s", (rid,)), [("yes",)])
 
@@ -867,6 +942,14 @@ class TerminalPromotion(TerminalRestoreFixture):
         with self.client() as client:
             rid = client.call("status")["restore_unproven"]["restore_id"]
             self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
+            status = client.call("backup_status")
+            self.assertTrue(status["configuration"]["replica_enabled"])
+            self.assertEqual(status["replica_core"], "resynchronizing")
+            with self.assertRaises(UpmsError) as blocked:
+                client.call("delete_confirm", **fields)
+            self.assertEqual((blocked.exception.code, blocked.exception.fields),
+                             ("replica_unavailable", {"reason": "replacement_standby_required"}))
+            self.service.stop()
             self.disable_restored_replica(client)
             self.terminal_result(client, pending, fields)
 
@@ -922,7 +1005,14 @@ class VoidedHistoricalCut(TerminalRestoreFixture):
                                      "--kit", str(kit), input_text="yes\n"))
         self.start()
         with self.client() as client:
+            self.assertTrue(client.call("backup_status")["configuration"]["replica_enabled"])
+            with self.assertRaises(UpmsError) as blocked:
+                client.call("delete_confirm", **fields)
+            self.assertEqual((blocked.exception.code, blocked.exception.fields),
+                             ("recovery_log_unavailable",
+                              {"pending": True, "copy": "offsite", "reason": "not_configured"}))
             self.disable_restored_replica(client)
+            self.assertEqual(client.call("backup_status")["mode"], "archive")
             retry = released(client, client.call("delete_confirm", **fields))
             self.assertEqual(retry["error"], "preview_changed")
             self.assertEqual(retry["result_missing_since_restore"], out["restore_id"])

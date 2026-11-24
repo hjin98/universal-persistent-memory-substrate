@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from . import canonical
+from .errors import UpmsError
 
 MAC_BYTES = 32
 _LEN = struct.Struct(">I")
@@ -63,6 +64,11 @@ GENESIS = "0" * 64
 class LogError(Exception):
     """A log copy is inconsistent in a way reconciliation may not repair."""
 
+    def __init__(self, *args, copy="local", reason="invalid_chain"):
+        super().__init__(*args)
+        self.copy = copy
+        self.reason = reason
+
 
 class CopyUnavailable(Exception):
     """The off-site copy did not acknowledge within its deadline."""
@@ -70,6 +76,15 @@ class CopyUnavailable(Exception):
 
 class PositionConflict(LogError):
     """A copy holds different authenticated bytes at a position."""
+
+    def __init__(self, *args, copy="local_and_offsite"):
+        super().__init__(*args, copy=copy, reason="log_conflict")
+
+
+def refusal(error):
+    if isinstance(error, CopyUnavailable):
+        return UpmsError("recovery_log_unavailable", copy="offsite", reason="unreachable")
+    return UpmsError("recovery_log_unavailable", copy=error.copy, reason=error.reason)
 
 
 @dataclass(frozen=True)

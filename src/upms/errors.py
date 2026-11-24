@@ -6,6 +6,8 @@ classes only.
 """
 from __future__ import annotations
 
+import re
+
 CODES = frozenset({
     "unauthenticated", "not_found_or_unauthorized", "forbidden",
     "idempotency_conflict", "revision_conflict", "fenced",
@@ -38,3 +40,52 @@ class UpmsError(Exception):
 
     def to_dict(self) -> dict:
         return {"error": self.code, **self.fields}
+
+
+# These are the public, payload-free fields for restore failures. A database
+# message, subprocess command line or peer-supplied identifier is never printed.
+_RESTORE_CHECKS = {
+    "prepare": frozenset({"working_directory", "instance_running", "physical_destination",
+                          "halted_standby_required", "physical_bundle", "standby_copy",
+                          "test_restore_directory", "test_restore_running"}),
+    "load": frozenset({"initdb", "pg_verifybackup", "pg_start", "pg_promote", "pg_stop",
+                       "postgresql_recovery_settings", "peer_configuration", "database_create",
+                       "database_migration", "database_connection", "canonical_cut",
+                       "invalidate_serving", "record_loading", "payloads_and_keys",
+                       "credentials", "archive_load", "archive_validation", "load_interrupted",
+                       "wal_target_unreached", "wal_backup_end_missing", "wal_checkpoint_missing",
+                       "pg_data_permissions", "pg_verify_checksum", "pg_verify_file_set",
+                       "pg_verify_file_size", "pg_verify_manifest"}),
+    "replay": frozenset({"source_discovery", "stage_log", "backup_inventory", "logged_replay"}),
+    "cutover": frozenset({"new_credentials", "replacement_exchange", "replacement_marker",
+                          "live_confirmation_required", "live_database_running",
+                          "outstanding_send", "archive_target_inside_replacement",
+                          "active_requests", "replacing_instance"}),
+}
+_LOG_COPIES = frozenset({"local", "offsite", "archive", "local_and_offsite", "available_sources"})
+_LOG_REASONS = frozenset({"not_configured", "unreachable", "log_conflict", "invalid_chain",
+                          "invalid_marker", "invalid_local_prefix", "manifest_head_mismatch",
+                          "copy_pending", "decision_missing", "source_missing", "io_error"})
+
+
+def restore_diagnostic(error: UpmsError) -> str:
+    """Render only the registered values for recovery errors, including replies from upmsd."""
+    reason = error.fields.get("reason")
+    if error.code == "restore_incomplete":
+        step = error.fields.get("step")
+        # Errors also originate in the live daemon during cutover.
+        if step is None and isinstance(reason, str):
+            step = next((name for name, checks in _RESTORE_CHECKS.items() if reason in checks), None)
+        if isinstance(step, str) and isinstance(reason, str) and reason in _RESTORE_CHECKS.get(step, ()):
+            sqlstate = error.fields.get("sqlstate")
+            status = (f" sqlstate={sqlstate}" if isinstance(sqlstate, str)
+                      and re.fullmatch(r"[A-Z0-9]{5}", sqlstate) else "")
+            return f"{error.code} step={step} reason={reason}{status}"
+    elif error.code == "recovery_log_unavailable":
+        copy = error.fields.get("copy")
+        if copy is None and reason == "log_conflict":
+            copy = "local_and_offsite"
+        if (isinstance(copy, str) and copy in _LOG_COPIES and isinstance(reason, str)
+                and reason in _LOG_REASONS):
+            return f"{error.code} copy={copy} reason={reason}"
+    return error.code

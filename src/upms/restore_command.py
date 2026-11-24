@@ -11,6 +11,7 @@ import getpass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -19,15 +20,43 @@ import psycopg
 
 from . import archive, backup, backup_worker, credentials, crypto, delivery, recovery_log, restore
 from .client import Client
-from .errors import UpmsError
+from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
 
 
+@contextlib.contextmanager
+def checked(step, reason):
+    try:
+        yield
+    except (OSError, ValueError, psycopg.Error, subprocess.SubprocessError, delivery._Injected) as error:
+        fields = {"step": step, "reason": reason}
+        if isinstance(error, psycopg.Error) and error.sqlstate is not None:
+            fields["sqlstate"] = error.sqlstate
+        raise UpmsError("restore_incomplete", **fields) from None
+
+
+_VERIFY_FAILURES = (
+    (rb"checksum mismatch for file", "pg_verify_checksum"),
+    (rb"present (?:on disk but not in the manifest|in the manifest but not on disk)", "pg_verify_file_set"),
+    (rb"has size .* on disk but size .* in the manifest", "pg_verify_file_size"),
+    (rb"(?:could not parse backup manifest|manifest checksum mismatch)", "pg_verify_manifest"),
+)
+
+
 def pg(cfg, command, *args):
-    result = subprocess.run([os.path.join(cfg.pg_bin, command), *args],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-    if result.returncode:
-        raise UpmsError("restore_incomplete", reason=command)
+    reason = "pg_promote" if command == "pg_ctl" else command
+    cmd = [os.path.join(cfg.pg_bin, command), *args]
+    with checked("load", reason):
+        if command != "pg_verifybackup":
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=True)
+            return
+        # This is a short, disposable diagnostic. The verifier stops at the
+        # first error, and the path and message never reach the caller.
+        result = subprocess.run([cmd[0], "--exit-on-error", *args], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, timeout=120)
+        if result.returncode:
+            reason = next((name for pattern, name in _VERIFY_FAILURES if re.search(pattern, result.stderr)), reason)
+            raise UpmsError("restore_incomplete", step="load", reason=reason)
 
 
 def peer_configuration(cfg, user):
@@ -37,6 +66,35 @@ def peer_configuration(cfg, user):
     (pg_dir / "pg_ident.conf").write_text("".join(f"upms {user} {role}\n" for role in roles))
 
 
+
+# These PostgreSQL messages identify failures of the recovery checks. Only
+# their mapped names leave the job, never the PostgreSQL log or its paths.
+_PG_START_FAILURES = (
+    (b"recovery ended before configured recovery target was reached", "wal_target_unreached"),
+    (b"WAL ends before end of online backup", "wal_backup_end_missing"),
+    (b"could not locate a valid checkpoint record", "wal_checkpoint_missing"),
+    (b"has invalid permissions", "pg_data_permissions"),
+)
+_START_LOG_LIMIT = 64 << 10
+
+
+def _pg_start_check(cfg):
+    path = Path(cfg.data_dir) / "pg.log"
+    try:
+        with path.open("rb") as log:
+            log.seek(max(0, path.stat().st_size - _START_LOG_LIMIT))
+            for line in reversed(log.read(_START_LOG_LIMIT).splitlines()):
+                label = re.search(rb"\b(FATAL|PANIC|STATEMENT|DETAIL|HINT|CONTEXT):", line)
+                if label is None or label[1] not in (b"FATAL", b"PANIC"):
+                    continue
+                for phrase, reason in _PG_START_FAILURES:
+                    if phrase in line:
+                        return reason
+                break
+    except OSError:
+        pass
+    return "pg_start"
+
 @contextlib.contextmanager
 def cluster(cfg, *, fresh, extra_options=""):
     from .daemon import pg_start, pg_stop
@@ -45,15 +103,28 @@ def cluster(cfg, *, fresh, extra_options=""):
     if fresh:
         pg(cfg, "initdb", "-D", cfg.pg_data, "--data-checksums", "-A", "peer", "-E", "UTF8",
            "--locale=C", "-U", user)
-    peer_configuration(cfg, user)
+    with checked("load", "peer_configuration"):
+        peer_configuration(cfg, user)
     try:
-        pg_start(cfg, extra_options=extra_options)
+        with checked("load", "pg_start"):
+            try:
+                pg_start(cfg, extra_options=extra_options)
+            except subprocess.CalledProcessError:
+                raise UpmsError("restore_incomplete", step="load", reason=_pg_start_check(cfg)) from None
         if fresh:
-            with psycopg.connect(cfg.super_conninfo(user, "postgres"), autocommit=True) as conn:
+            with checked("load", "database_create"), psycopg.connect(
+                    cfg.super_conninfo(user, "postgres"), autocommit=True) as conn:
                 conn.execute(psycopg.sql.SQL("CREATE DATABASE {}").format(psycopg.sql.Identifier(cfg.database)))
         yield cfg.super_conninfo(user)
-    finally:
-        pg_stop(cfg)
+    except BaseException:
+        # Stop the cluster even if pg_ctl failed after starting it. Keep the
+        # original diagnostic if the cleanup command itself cannot run.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            pg_stop(cfg)
+        raise
+    else:
+        with checked("load", "pg_stop"):
+            pg_stop(cfg)
 
 
 def guard_archive(instance, signing_public, owner):
@@ -115,14 +186,14 @@ def guard_archive(instance, signing_public, owner):
         return {"name": copy["name"], "cut": copy["cut"], "cut_at": copy["cut_at"]}
 
 
-def _settings(log_key, revision_lists, *raw_logs):
+def _settings(log_key, revision_lists, surviving=None, replica=None):
     """Target history may reach beyond the cut in an authenticated log."""
     targets = {}
     revisions = list(revision_lists)
-    for raw in raw_logs:
+    for copy, raw in (("local", surviving), ("offsite", replica)):
         if raw is None:
             continue
-        chain = restore._chain(log_key, raw, torn_tail_allowed=True)
+        chain = restore._chain(log_key, raw, torn_tail_allowed=copy == "local", copy=copy)
         committed = {entry.body["decides"] for entry in chain if entry.body["kind"] == "commit"}
         for entry in chain:
             if entry.body["kind"] == "backup_config" and entry.position in committed:
@@ -233,6 +304,8 @@ def _local_log(path):
         return Path(path).read_bytes()
     except FileNotFoundError:
         return None
+    except OSError:
+        raise UpmsError("recovery_log_unavailable", copy="local", reason="io_error") from None
 
 
 def _replica_log(path):
@@ -263,23 +336,26 @@ def _stage_archive(cfg, stage, validated, work, args, hook, *, in_place, gap_end
     with _transfer(cfg, work, any(t["class"] == "remote" for t in targets) and replica is not None) as transfer:
         marker_targets = [_MarkerTarget(t, transfer) for t in targets]
         with cluster(stage, fresh=True) as admin:
-            result = restore.begin(
-                validated, admin_conninfo=admin, core_conninfo=stage.core_conninfo(), data_dir=stage.data_dir,
-                pg_bin=stage.pg_bin, cfg=stage, confirm=lambda _: True,
-                credentials=credentials.CredentialPlaces(stage.owner_dir, stage.service_dir),
-                surviving_log=local, surviving_log_in_place=in_place, replica_log=replica,
-                targets=marker_targets, fault_class="corruption" if in_place else (args.fault_class or "machine_loss"),
-                gap_end=gap_end, hook=hook, stage_only=True, empty_cluster=True)
+            with checked("load", "archive_load"):
+                result = restore.begin(
+                    validated, admin_conninfo=admin, core_conninfo=stage.core_conninfo(), data_dir=stage.data_dir,
+                    pg_bin=stage.pg_bin, cfg=stage, confirm=lambda _: True,
+                    credentials=credentials.CredentialPlaces(stage.owner_dir, stage.service_dir),
+                    surviving_log=local, surviving_log_in_place=in_place, replica_log=replica,
+                    targets=marker_targets, fault_class="corruption" if in_place else (args.fault_class or "machine_loss"),
+                    gap_end=gap_end, hook=hook, stage_only=True, empty_cluster=True)
             if args.test:
-                report = archive.check_test_restore(validated, admin)
-                if not report["ok"]:
-                    raise UpmsError("archive_failed", reason="verification_failed", part="test_restore")
+                with checked("load", "archive_validation"):
+                    report = archive.check_test_restore(validated, admin)
+                    if not report["ok"]:
+                        raise UpmsError("archive_failed", reason="verification_failed", part="test_restore")
                 rid = result["restore_id"]
                 with psycopg.connect(stage.core_conninfo(), autocommit=True) as conn:
                     conn.execute("UPDATE upms_meta.restore_state SET state = 'replaying' WHERE restore_id = %s", (rid,))
-                report["replay"] = restore._complete(
-                    core_conninfo=stage.core_conninfo(), places=restore.Places(stage.data_dir, stage.key_store),
-                    restore_id=rid, hook=hook, scratch=True)
+                with checked("replay", "logged_replay"):
+                    report["replay"] = restore._complete(
+                        core_conninfo=stage.core_conninfo(), places=restore.Places(stage.data_dir, stage.key_store),
+                        restore_id=rid, hook=hook, scratch=True)
                 return report
             return result
 
@@ -372,8 +448,9 @@ def _stop_live(cfg, validated, args):
 def _run_archive(cfg, args, work, hook):
     from .daemon import pg_running, pg_stop, runtime_lock
 
-    kit = _read_kit(cfg, args)
-    source = _archive_source(cfg, args.archive, kit, work)
+    with checked("load", "archive_validation"):
+        kit = _read_kit(cfg, args)
+        source = _archive_source(cfg, args.archive, kit, work)
     if source.manifest["tenant_id"] != cfg.tenant:
         raise UpmsError("archive_identity_mismatch")
     offer = {k: source.manifest[k] for k in ("archive_id", "cut", "cut_at", "created_at")}
@@ -409,8 +486,10 @@ def _run_archive(cfg, args, work, hook):
                 result = _stage_archive(cfg, stage, source, work, args, hook, in_place=replacing,
                                         gap_end=(datetime.fromisoformat(guard["cut_at"]) if guard
                                                  else datetime.now(timezone.utc) if replacing else None))
-                _provision_pending(stage, cfg, result["restore_id"])
-                _publish(stage, cfg, replacing, identity)
+                with checked("cutover", "new_credentials"):
+                    _provision_pending(stage, cfg, result["restore_id"])
+                with checked("cutover", "replacement_exchange"):
+                    _publish(stage, cfg, replacing, identity)
                 if guard is not None:
                     result["local_archive"] = guard
                 return result
@@ -472,8 +551,8 @@ def main(cfg, argv):
     hook = delivery.Failpoints.parse(os.environ.get("UPMS_TEST_FAILPOINTS"),
                                     log=lambda name: _log("failpoint", name=name)).hit
     try:
-        working = _test_work(cfg) if args.test else tempfile.TemporaryDirectory(prefix="upms-restore-")
-        with working as work:
+        with (checked("prepare", "working_directory"),
+              (_test_work(cfg) if args.test else tempfile.TemporaryDirectory(prefix="upms-restore-")) as work):
             if args.archive and args.kit and args.source is None and args.fault_class in (None, "machine_loss", "corruption"):
                 result = _run_archive(cfg, args, work, hook)
             elif args.fault_class in ("node_loss", "site_loss", "corruption") and not args.test:
@@ -491,9 +570,7 @@ def main(cfg, argv):
         if error.code == "archive_failed" and isinstance(part, str) and part in VERIFICATION_PARTS:
             print(f"upms: {error.code} part={part}", file=os.sys.stderr)
         else:
-            print(f"upms: {error.code}", file=os.sys.stderr)
-    except recovery_log.LogError:
-        print("upms: recovery_log_unavailable", file=os.sys.stderr)
-    except (OSError, ValueError, psycopg.Error, subprocess.SubprocessError, delivery._Injected):
-        print("upms: restore_incomplete", file=os.sys.stderr)
+            print(f"upms: {restore_diagnostic(error)}", file=os.sys.stderr)
+    except (recovery_log.LogError, recovery_log.CopyUnavailable) as error:
+        print(f"upms: {restore_diagnostic(recovery_log.refusal(error))}", file=os.sys.stderr)
     return 1
