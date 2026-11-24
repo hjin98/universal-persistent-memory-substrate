@@ -172,6 +172,7 @@ class ReplicaLogLogic(unittest.TestCase):
 
 class ReplicaFixture(ReplicaDbCase):
     mirror_enabled = False
+    session_binding = "conservative"
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="urp")
@@ -181,7 +182,7 @@ class ReplicaFixture(ReplicaDbCase):
         self.addCleanup(self.service.stop)
         self.service.start()
         self.tenant = "tenant-" + new_id()[:12]
-        self.cfg = make_config(self.root, self.tenant)
+        self.cfg = make_config(self.root, self.tenant, binding=self.session_binding)
         os.makedirs(os.path.dirname(self.cfg.key_store), mode=0o700)
         self.kms = crypto.LocalKeyStore(self.cfg.key_store)
         self.kms.put_secret(LOG_KEY_SECRET, os.urandom(32))

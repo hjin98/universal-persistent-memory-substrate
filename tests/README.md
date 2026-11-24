@@ -312,6 +312,8 @@ The third Unix-run repair adds an offline V-16 publication check that withholds 
 
 The fourth Unix-run repair tests delayed physical replay through restore orchestration. The fixture models an initial connection refusal, successful connection while still in recovery, and successful connection after replay. It also exercises the recovery deadline and an early postmaster exit with content-free diagnostics.
 
+T13(f) uses a synthetic `per_session` binding for both the primary and the restored daemon so one resumed session can exercise its replayed grant independently of the other (§4.3). The fixture checks that both keyed, open session rows are in the physical cut and survive the proven restore with the KMS present (§14.7). The T13(d/g) physical and RL-1(m) physical cases exercise other recovery properties and do not test session resumption.
+
 Run the new host fixtures with `UPMS_PG_BIN=ENV/bin PYTHONPATH=src:. ENV/bin/python -m tests tests.test_restore_assembly`. Add `UPMS_PG_TCP=1` for the source test clusters over TCP. Select the hand mutants with `UPMS_MUTANT_PREFIX=c16a_` and include `tests.test_restore_assembly`. Their intended host tests and the primary control have not been executed by the implementation author. Existing mutants whose anchors moved keep their original intended mutations.
 
 | Case | Remaining evidence or dependency |

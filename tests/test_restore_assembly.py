@@ -685,7 +685,7 @@ class ReplicaRecoveryCommands(ProcessFixture, ReplicaDeletionFixture):
         raw = config.render(tenant=settings["tenant"], data_dir=settings["data_dir"],
                             socket=settings["socket"], pg_socket_dir=settings["pg_socket_dir"],
                             pg_bin=settings["pg_bin"], database=self.dbname, owner_dir=settings["owner_dir"],
-                            service_dir=settings["service_dir"])
+                            service_dir=settings["service_dir"], binding=self.cfg.binding)
         self.path.write_bytes(raw)
         self.product_cfg = config.parse(raw)
         applied = config.apply(self.inst.committer, self.product_cfg, owner=self.ids["owner"],
@@ -907,6 +907,7 @@ class PromotedSiteLoss(ReplicaRecoveryCommands):
 
 class PhysicalAppendWindow(ReplicaRecoveryCommands):
     archive_wal = True
+    session_binding = "per_session"
 
     def test_T13f_cut_between_replica_append_and_commit_replays_acknowledged_deletion(self):
         self.enable()
@@ -925,6 +926,14 @@ class PhysicalAppendWindow(ReplicaRecoveryCommands):
             outcome = self.call("session_open", conn=self.connection("mcp"), request_id=new_id(),
                                 session_key=name, integration=integration)
             sessions[name] = outcome["result"]["result"]["session_id"]
+        session_ids = list(sessions.values())
+        self.assertEqual(len(set(session_ids)), 2)
+        session_state = ("SELECT session_id, commit_position,"
+                         " session_key_hmac IS NOT NULL AND ended_by_restore IS NULL"
+                         " FROM canonical.session WHERE session_id = ANY(%s)")
+        source_sessions = self.sql(session_state, (session_ids,))
+        self.assertEqual({sid: open_and_keyed for sid, _, open_and_keyed in source_sessions},
+                         {sid: True for sid in session_ids})
         for _ in range(24):
             self.assertIn("result", self.capture())
         preview = self.deletion_preview(victim)
@@ -962,6 +971,12 @@ class PhysicalAppendWindow(ReplicaRecoveryCommands):
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(len(deletion), 1)
+        (backup_position,), = self.sql(
+            "SELECT upper(covered_positions) - 1 FROM canonical.backup_inventory"
+            " WHERE tenant_id = %s AND kind = 'base' AND location = %s AND state = 'current'",
+            (self.tenant, f"{cut.name}/base.age"))
+        for _, opened_at, _ in source_sessions:
+            self.assertLessEqual(opened_at, backup_position)
         self.inst.replica.hook = lambda _: None
         permission["expected_revision"] = 2
         permission["entries"][1]["rights"] = "----"
@@ -982,10 +997,12 @@ class PhysicalAppendWindow(ReplicaRecoveryCommands):
 
         unit, _, _ = parse_payload_ref(payload)
         self.lose_primary(lose_local=False)
-        self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
-                               "--physical-id", cut.name, "--kms", self.second_kms._path,
-                               "--replica-log", self.service.endpoint))
+        report = self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
+                                       "--physical-id", cut.name, "--kms", self.second_kms._path,
+                                       "--replica-log", self.service.endpoint))
+        self.assertIs(report["credentials_replaced"], False)
         self.start()
+        self.assertCountEqual(self.sql_target(session_state, (session_ids,)), source_sessions)
         self.assertEqual(self.sql_target("SELECT request_id FROM canonical.tombstone"
                                          " WHERE logical_or_revision_id = %s", (victim,)), [(deletion[0],)])
         self.assertEqual(self.sql_target("SELECT eligible_processors, quota_bytes FROM canonical.scope_config"
@@ -1016,6 +1033,7 @@ class PhysicalAppendWindow(ReplicaRecoveryCommands):
             with self.client("mcp") as client:
                 resumed = client.call("session_open", request_id=new_id(), integration=integration, session_key=name)
                 self.assertEqual(resumed["result"]["session_id"], session)
+                self.assertTrue(resumed["result"]["resumed"])
                 reply = released(client, client.call("expand", revision=survivor))
                 if name == "narrowed":
                     self.assertEqual(reply["error"], "not_found_or_unauthorized")
