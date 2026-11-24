@@ -209,8 +209,7 @@ def _abandon(committer: Committer, ref: str) -> bool:
 
 def _archive_copies_holding(conn: psycopg.Connection, tenant: str, created: int,
                             retired: int | None) -> list[str]:
-    """Archive copies that may still exist and were cut while a version was in use: created at or
-    before the cut, and retired after it (a rotation committed at ``p`` is seen by cuts ≥ ``p``)."""
+    """Surviving archive copies whose cuts fall within the supplied version's copy interval."""
     return [r[0] for r in conn.execute(
         "SELECT backup_id FROM canonical.backup_inventory WHERE tenant_id = %s AND kind = 'archive'"
         " AND may_exist AND lower(covered_positions) >= %s AND (%s::bigint IS NULL OR lower(covered_positions) < %s)"
@@ -453,24 +452,26 @@ def destroy_retired(txn):
             (tenant,)).fetchone():
         return
     candidates = conn.execute(
-        "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position, scope_key_ref"
+        "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position,"
+        " scope_key_ref, destroyed_position"
         " FROM canonical.key_inventory WHERE tenant_id = %s AND state IN ('retired','destroy_pending')"
         " ORDER BY key_id, key_version", (tenant,)).fetchall()
-    for key, version, kind, subject, created, unused, wrapper in candidates:
+    for key, version, kind, subject, created, unused, wrapper, destroyed in candidates:
         if kind == "unit_data":
             if unused is None:
                 continue  # only the unit's completed live cleanup retires its data key
         elif _derived_in_use(conn, tenant, kind, subject, version):
             continue
         attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
-        if _staging_holding(conn, tenant, created, unused) or (
-                set(_archive_copies_holding(conn, tenant, created, unused)) - attested):
+        # Cuts after live retirement still carry the wrapped key until destruction.
+        if _staging_holding(conn, tenant, created, destroyed) or (
+                set(_archive_copies_holding(conn, tenant, created, destroyed)) - attested):
             continue
         if conn.execute(
                 "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
                 " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
                 " AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)"
-                " AND NOT (backup_id = ANY(%s)) LIMIT 1", (tenant, created, unused, unused, sorted(attested))).fetchone():
+                " AND NOT (backup_id = ANY(%s)) LIMIT 1", (tenant, created, destroyed, destroyed, sorted(attested))).fetchone():
             continue
         # If the KMS is unavailable, retain the pending state for investigation and retry.
         txn._committer.kms.has_scope_key(wrapper)

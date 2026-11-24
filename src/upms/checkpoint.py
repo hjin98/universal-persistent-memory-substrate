@@ -57,6 +57,18 @@ def prefix(fields: dict) -> bytes:
         raise UpmsError("capture_rejected", reason="invalid_utf8") from None
 
 
+def record_references(txn, revision, fields):
+    """Index local record identities from authored citations, without decoding their text later."""
+    candidates = {ref for field in REF_LISTS for ref in fields[field] if is_id(ref)}
+    candidates.update(ref for work in fields["confirmed_work"] for ref in work.get("evidence_refs", []) if is_id(ref))
+    if candidates:
+        txn.conn.execute(
+            "INSERT INTO canonical.checkpoint_reference (tenant_id, commit_position, committed_at,"
+            " child_revision, parent_ref) SELECT tenant_id, %s, %s, %s, revision_id FROM canonical.record"
+            " WHERE tenant_id = %s AND revision_id = ANY(%s) AND revision_id <> %s",
+            (txn.position, txn.committed_at, revision, txn.tenant_id, sorted(candidates), revision))
+
+
 def suffix(position: int) -> bytes:
     return b',"watermark_position":%d}' % position
 

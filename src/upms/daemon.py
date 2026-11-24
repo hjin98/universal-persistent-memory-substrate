@@ -144,7 +144,8 @@ class Instance:
         self._server_key = credentials.server_key(self.kms)
         keys.complete_destructions(self.committer)
         self.logged.resolve_unresolved()
-        self.purge = purge.Controller(self.logged, self.index_jobs, self.store)
+        self.purge = purge.Controller(self.logged, self.index_jobs, self.store,
+                                     report_error=lambda error: _log("purge_retry", kind=type(error).__name__))
         lifecycle.expire_stages(self.logged)
         self.payload_repairs = capture.recover_publishes(self.committer, self.store)
 
@@ -1119,7 +1120,7 @@ class Daemon:
         while not self._stop.wait(0.25):
             try:
                 self.instance.purge.tick()
-            except (UpmsError, OSError, psycopg.Error, crypto.KmsUnavailable) as error:
+            except Exception as error:
                 _log("purge_retry", kind=type(error).__name__)
                 if self._stop.wait(1):
                     return

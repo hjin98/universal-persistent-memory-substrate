@@ -76,8 +76,9 @@ MUTANTS = [
      [("            if row is not None:\n                return target_scope\n", "            return target_scope\n")],
      ["test_f09_refusal_for_an_absent_scope_is_stored"]),
     ("i3_10_quota_first", "F-I3-10", "upms/capture.py",
-     [("            if _ingested(c, committer, source_namespace, source_message_id) is not None:",
-       "            _quota(c, scope, len(text))\n            if _ingested(c, committer, source_namespace, source_message_id) is not None:")],
+     [("            if _ingested(c, committer, source_namespace, source_message_id, source_revision) is not None:",
+       "            _quota(c, scope, len(text))\n"
+       "            if _ingested(c, committer, source_namespace, source_message_id, source_revision) is not None:")],
      ["test_f10_duplicate_delivery_at_full_quota"]),
     ("i3_11_old_fallback_group", "F-I3-11", "upms/sessions.py",
      [("            if p is None:\n                raise UpmsError(\"not_found_or_unauthorized\")     # F-I3-11: fail closed\n            parent = p[0]",
@@ -2395,9 +2396,9 @@ MUTANTS += [
     ("c14a_preview_stale_selection", "T153: reject a changed preview at confirmation", "upms/deletion.py",
      [('            if fresh is None or fresh["digest"] != bound["digest"]:',
        '            if fresh is None:'),
-      ('            replay = {**bound, "deletion_id": deletion_id, "targets": fresh["targets"], "units": fresh["units"]}',
-       '            replay = {**bound, "digest": fresh["digest"], "deletion_id": deletion_id,'
-       ' "targets": fresh["targets"], "units": fresh["units"]}')],
+      ('            replay = {**bound, "preview_id": state["preview_id"], "deletion_id": deletion_id,',
+       '            replay = {**bound, "digest": fresh["digest"], "preview_id": state["preview_id"],\n'
+       '                      "deletion_id": deletion_id,')],
      ["test_T153_changed_target_set_paginates_fresh_preview"]),
     ("c14a_preview_unsent", "C-12.6-6: final page must have crossed the send boundary", "upms/deletion.py",
      [('    if not _sent(conn, tenant, extra.get("release")):\n        raise _absent()\n    return {"preview_id"',
@@ -2461,7 +2462,7 @@ MUTANTS += [
      [("SET missed_target = true, state = 'purge_failed'", "SET missed_target = true")],
      ["test_T168_overdue_target_is_failed_and_admission_throttles"]),
     ("c14a_ingestion_admission_off", "T168: throttle capture ahead of the live-surface deadline", "upms/purge.py",
-     [('        raise UpmsError("purge_backpressure")', '        pass')],
+     [('        raise UpmsError("capture_rejected", reason="purge_backpressure")', '        pass')],
      ["test_T168_overdue_target_is_failed_and_admission_throttles"]),
     ("c14a_kms_required_for_barrier_receipt", "KMS-1: a deletion barrier can commit during a KMS outage",
      "upms/committer.py",
@@ -2472,13 +2473,13 @@ MUTANTS += [
      [('    if archive.pinned(conn, tenant):\n        return\n', '')],
      ["test_BK1_pin_defers_payload_purge_and_key_destruction"]),
     ("c14a_key_archive_ignored", "BK-2: archive inventory holds retired key versions", "upms/keys.py",
-     [('if _staging_holding(conn, tenant, created, unused) or (\n'
-       '                set(_archive_copies_holding(conn, tenant, created, unused)) - attested):',
-       'if _staging_holding(conn, tenant, created, unused):')],
+     [('if _staging_holding(conn, tenant, created, destroyed) or (\n'
+       '                set(_archive_copies_holding(conn, tenant, created, destroyed)) - attested):',
+       'if _staging_holding(conn, tenant, created, destroyed):')],
      ["test_BK2_archive_copy_delays_keys_until_recorded_exit"]),
     ("c14a_key_wrap_retained", "ENC-1(k): destroy the stored wrapped form", "upms/keys.py",
      [("SET wrapped_key = ''::bytea, state = 'destroyed',", "SET state = 'destroyed',")],
-     ["test_ENC1k_retired_derived_versions_destroy_and_live_version_survives",
+     ["test_unused_derived_key_cleanup_clears_wraps_and_leaves_live_sentinel",
       "test_BK2_archive_copy_delays_keys_until_recorded_exit"]),
     ("c14a_no_startup_destruction", "I-64/I-67: upmsd completes interrupted destruction", "upms/daemon.py",
      [('        keys.complete_destructions(self.committer)\n', '')],
@@ -2502,7 +2503,30 @@ MUTANTS += [
     ("c14a_delete_keeps_warm_keys", "D4 §15: the barrier evicts data and derived keys", "upms/deletion.py",
      [('    for ref in {*refs, *scopes, *segments}:\n        cache.drop_subject(ref)\n', '')],
      ["test_T155_V6_CH3_debt_and_physical_E1_E2_rewrites"]),
-
+    ("c14a_r1_hidden_digest", "X11: hidden authored dependencies do not change confirmation", "upms/deletion.py",
+     [('_digest([selected, affected, visible, rights, bulk])',
+       '_digest([selected, affected, effects, visible, rights, bulk])')],
+     ["test_X11_hidden_authored_dependent_does_not_change_confirmation"]),
+    ("c14a_r1_no_commit_recheck", "T153: revalidate at the committing transaction", "upms/deletion.py",
+     [('        if fresh is None or fresh["digest"] != state["digest"]:\n'
+       '            raise UpmsError("preview_changed", fresh_preview=fresh)',
+       '        if fresh is None:\n            raise UpmsError("preview_changed", fresh_preview=fresh)')],
+     ["test_X11_commit_rechecks_after_the_operation_is_logged"]),
+    ("c14a_r1_early_execute", "BULK-1: reject execution before execute_at", "upms/deletion.py",
+     [('            if row["state"] != "scheduled" or txn.committed_at < row["execute_at"]:',
+       '            if row["state"] != "scheduled":')],
+     ["test_BULK1_committer_rejects_early_controller_request"]),
+    ("c14a_r1_archive_stops_at_retirement", "BK-2: a post-retirement archive can retain the wrap", "upms/keys.py",
+     [('set(_archive_copies_holding(conn, tenant, created, destroyed)) - attested',
+       'set(_archive_copies_holding(conn, tenant, created, unused)) - attested')],
+     ["test_BK2_post_purge_archive_holds_wrapped_key_after_first_archive_exits"]),
+    ("c14a_r1_omit_checkpoint_edges", "T84: discover identity references declared by a checkpoint", "upms/capture.py",
+     [('        if checkpoint_task is not None:\n'
+       '            checkpoint.record_references(txn, rev, fields)\n', '')],
+     ["test_T84_checkpoint_references_are_previewed_and_rechecked"]),
+    ("c14a_r1_ignore_index_dependencies", "ENC-1(k): a live segment or ready marker holds its index key", "upms/keys.py",
+     [('        elif _derived_in_use(conn, tenant, kind, subject, version):\n            continue\n', '')],
+     ["test_ENC1k_published_segment_and_ready_marker_hold_index_key"]),
 ]
 
 

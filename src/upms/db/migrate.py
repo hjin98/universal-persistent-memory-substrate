@@ -72,6 +72,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(14, "lifecycle", "ddl", sql_file="0014_lifecycle.sql"),
     Migration(15, "lifecycle_quota", "ddl", sql_file="0015_lifecycle_quota.sql"),
     Migration(16, "deletion", "ddl", sql_file="0016_deletion.sql"),
+    Migration(17, "deletion_review", "ddl", sql_file="0017_deletion_review.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 

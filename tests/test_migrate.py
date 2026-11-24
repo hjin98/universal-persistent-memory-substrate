@@ -23,7 +23,8 @@ SUPPORT_TABLES = {"principal", "session", "result_record",
                   "task_allowance",      # session task allowances (§10.10; reading I-73)
                   "session_grant",       # revision history (§4.4, §14.1)
                   "coordination_action", # attributed close and supersession attempts (§12.1)
-                  "e1_pruning_incident"}  # a detected false-negative prune (§9.3; reading I-90)
+                  "e1_pruning_incident", # a detected false-negative prune (§9.3; reading I-90)
+                  "checkpoint_reference"}  # authored citation identities (§12.6)
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
 
@@ -47,6 +48,8 @@ class AppliedSchema(DbCase):
         self.assertEqual(self.sql(
             "SELECT has_column_privilege('upms_worker', 'canonical.tombstone', 'ingestion_identity', 'SELECT')"),
             [(False,)])
+        self.assertEqual(self.sql(
+            "SELECT has_table_privilege('upms_worker', 'canonical.checkpoint_reference', 'SELECT')"), [(False,)])
 
     def test_lifecycle_stage_is_local_and_core_private(self):
         self.assertEqual(self.sql("SELECT to_regclass('upms_meta.lifecycle_stage')::text"),

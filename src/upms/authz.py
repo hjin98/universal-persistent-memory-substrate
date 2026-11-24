@@ -206,10 +206,12 @@ def _rendering_blocked(conn, caller, tenant, revision, ancestors):
                        " WHERE tenant_id = %s AND revision_id = %s", (tenant, revision)).fetchone()
     if row is None:
         return True
-    dependencies = set([row[0], *row[1]])
-    return ((caller.route != "inspection" and bool(inactive(conn, tenant, dependencies | {revision})))
-            or any(not readable(conn, caller, ref, ancestors=ancestors | {revision})
-                   for ref in dependencies))
+    source, links = row
+    parents = ancestors | {revision}
+    return ((caller.route != "inspection" and bool(inactive(conn, tenant, {revision, source, *links})))
+            or not readable(conn, caller, source, ancestors=parents)
+            or any(not readable(conn, caller, ref, ancestors=parents) and not deleted_link(conn, caller, ref)
+                   for ref in links))
 
 
 def containment(conn: psycopg.Connection, caller: Caller, scope_id: str) -> str | None:

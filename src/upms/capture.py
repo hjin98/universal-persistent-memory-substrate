@@ -294,29 +294,30 @@ def ingestion_identity(committer, namespace, message_id, source_revision=None):
                        canonical.dumps(["deleted-ingestion-v1", namespace, message_id, source_revision]), "sha256")
 
 
-def _ingested(conn, committer, namespace: str, message_id: str | None):
+def _ingested(conn, committer, namespace: str, message_id: str | None, source_revision: str | None = None):
     if message_id is None:
         return None
     retired = conn.execute(
         "SELECT logical_or_revision_id FROM canonical.tombstone WHERE tenant_id = %s AND ingestion_identity = %s",
-        (committer.tenant_id, ingestion_identity(committer, namespace, message_id))).fetchone()
+        (committer.tenant_id, ingestion_identity(committer, namespace, message_id, source_revision))).fetchone()
     if retired is not None:
         return retired[0], None
     return conn.execute(
         "SELECT revision_id, content_hmac FROM canonical.event WHERE tenant_id = %s"
-        " AND source_namespace = %s AND source_message_id = %s AND source_revision IS NULL",
-        (committer.tenant_id, namespace, message_id)).fetchone()
+        " AND source_namespace = %s AND source_message_id = %s AND source_revision IS NOT DISTINCT FROM %s",
+        (committer.tenant_id, namespace, message_id, source_revision)).fetchone()
 
 
 def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, request_id: str,
                    scope: str, text: bytes, input_modes: list[ClassRun] | None = None,
                    source_namespace: str = "upms-cli", source_message_id: str | None = None,
                    declarations: list[dict] | None = None, time_zone: str | None = None,
-                   hook: Callable[[str], None] | None = None) -> CommitResult:
+                   source_revision: str | None = None, hook: Callable[[str], None] | None = None) -> CommitResult:
     source = Source("capture_direct", "direct_entry", "cli", authz.Caller(principal), ("A", "R"), "R", False)
     return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
                     input_modes=input_modes, source_namespace=source_namespace,
-                    source_message_id=source_message_id, declarations=declarations, time_zone=time_zone, hook=hook)
+                    source_message_id=source_message_id, source_revision=source_revision,
+                    declarations=declarations, time_zone=time_zone, hook=hook)
 
 
 def save_note(committer: Committer, store: ObjectStore, *, principal: str, session_id: str,
@@ -386,7 +387,7 @@ def parse_frame(frame: object) -> dict:
 def capture_turn(committer: Committer, store: ObjectStore, *, principal: str, session_id: str,
                  transmitter: str, role: str, request_id: str, scope: str, text: bytes, marks: list[ClassRun],
                  declarations: list[dict] | None, frame: dict, source_message_id: str | None = None,
-                 hook: Callable[[str], None] | None = None) -> CommitResult:
+                 source_revision: str | None = None, hook: Callable[[str], None] | None = None) -> CommitResult:
     if role not in ("user", "agent", "tool") or (marks and role != "agent"):
         raise UpmsError("capture_rejected", reason="turn_role")
     cls = {"user": "R", "agent": "M", "tool": "X"}[role]
@@ -395,7 +396,7 @@ def capture_turn(committer: Committer, store: ObjectStore, *, principal: str, se
     return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
                     input_modes=_note_runs(text, marks) if role == "agent" and marks else None,
                     source_namespace="upms-session:" + session_id, source_message_id=source_message_id,
-                    declarations=declarations, time_zone=None, frame=parse_frame(frame), hook=hook)
+                    source_revision=source_revision, declarations=declarations, time_zone=None, frame=parse_frame(frame), hook=hook)
 
 
 def _note_runs(text: bytes, marks: list[ClassRun]) -> list[ClassRun]:
@@ -435,7 +436,7 @@ def released_classes(conn, tenant: str, session_id: str, position: int) -> set[s
 def _capture(committer: Committer, store: ObjectStore, source: Source, *, request_id: str, scope: str,
              text: bytes, input_modes: list[ClassRun] | None, source_namespace: str,
              source_message_id: str | None, declarations: list[dict] | None,
-             time_zone: str | None, edit: rendering.Edit | None = None,
+             time_zone: str | None, source_revision: str | None = None, edit: rendering.Edit | None = None,
              checkpoint_args: dict | None = None, frame: dict | None = None,
              hook: Callable[[str], None] | None = None) -> CommitResult:
     caller = source.caller
@@ -445,6 +446,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                else [[r.byte_start, r.byte_end, r.source_class] for r in input_modes],
                "source_namespace": source_namespace, "source_message_id": source_message_id,
                "declarations": declarations or [], "time_zone": time_zone}
+    if source_revision is not None:
+        logical["source_revision"] = source_revision
     if source.session_id is not None:
         logical["session"] = source.session_id
     if edit is not None:
@@ -495,7 +498,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
 
     def duplicate(txn: Txn) -> dict | None:
         """The ingestion-identity check, run before any quota is charged (F-I3-10)."""
-        prior = _ingested(txn.conn, committer, source_namespace, source_message_id)
+        prior = _ingested(txn.conn, committer, source_namespace, source_message_id, source_revision)
         if prior is None:
             return None
         if prior[1] is not None and hmac.compare_digest(bytes(prior[1]), equality):
@@ -551,7 +554,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             _authorize(c, caller, scope, committer.tenant_id)
             if source.session_id is not None:
                 _session_is_callers(c, caller, committer.tenant_id)
-            if _ingested(c, committer, source_namespace, source_message_id) is not None:
+            if _ingested(c, committer, source_namespace, source_message_id, source_revision) is not None:
                 # Resolved inside the commit, before quota (equal bytes: the same event).
                 return finish(commit(lambda txn: duplicate(txn) or _never_new(txn)))
             from .purge import admission
@@ -685,7 +688,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         event = {
             "revision_id": rev, "channel": source.channel, "witness_principal": principal,
             "transmitter_identity": source.transmitter, "source_namespace": source_namespace,
-            "source_message_id": source_message_id, "observed_at": txn.committed_at,
+            "source_message_id": source_message_id, "source_revision": source_revision,
+            "observed_at": txn.committed_at,
             "observed_precision": "exact", "payload_ref": payload_ref, "payload_bytes": len(payload),
             "content_hmac": equality, "session_id": source.session_id,
             "declarations_state": ("present" if declarations else
@@ -693,6 +697,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         if checkpoint_task is not None:
             event["checkpoint_task_key"] = checkpoint.task_key(committer, scope, checkpoint_task)
         txn.insert("event", event)
+        if checkpoint_task is not None:
+            checkpoint.record_references(txn, rev, fields)
         for no, (a, b, cls, t) in enumerate(payload_spans):
             txn.insert("span", {"revision_id": rev, "span_no": no, "byte_start": a, "byte_end": b,
                                 "source_class": cls, "language": t.language, "script": t.script,

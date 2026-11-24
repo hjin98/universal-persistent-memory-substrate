@@ -294,6 +294,12 @@ def _evidence(conn, committer, caller, revision, visible):
                 if any(authz.deleted_link(conn, caller, ref) for ref in affected):
                     endpoint = "input deleted"
         rows.append(({"kind": kind, "direction": direction, "endpoint": endpoint}, refs))
+    for link, in conn.execute(
+            "SELECT DISTINCT link.ref FROM canonical.rendering ren,"
+            " jsonb_array_elements_text(ren.edit_link_refs) link(ref)"
+            " WHERE ren.tenant_id = %s AND ren.revision_id = %s ORDER BY link.ref", (tenant, revision)):
+        refs = set()
+        rows.append(({"kind": "rendering_link", "endpoint": visible(link, refs)}, refs))
     for ref, span in conn.execute("SELECT revision_id, of_span FROM canonical.rendering WHERE tenant_id = %s"
                                   " AND of_revision = %s ORDER BY revision_id", (tenant, revision)):
         refs = set()

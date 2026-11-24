@@ -12,14 +12,17 @@ import psycopg
 
 from psycopg.types.range import Range
 
-from upms import archive, authz, capture, cli, crypto, deletion, delivery, e2, index, keys, mcp, purge
+from upms import archive, authz, backup, capture, cli, crypto, deletion, delivery, e2, index, keys, mcp, purge
 from upms import reads, refsize, release, restore
+from upms.errors import UpmsError
 from upms.ids import new_id
+from upms.index_jobs import IndexJobs
 from upms.logged import LoggedOperations
 from upms.objectstore import ObjectStore
 
 from .test_index import ServingCase
 from .test_lifecycle import LifecycleCase
+from .test_session_capture import fields
 from . import test_restore
 
 
@@ -82,6 +85,19 @@ class DeletionCase(LifecycleCase, ServingCase):
         conn = conn or self.connection("cli")
         return self.send(conn, "delete_confirm", confirmation_token=token, request_id=request or new_id(),
                          **context)
+
+    def refreshed_preview(self, token, conn=None):
+        request, items, args = new_id(), [], {}
+        for _ in range(32):
+            reply = self.confirm(token, conn, request, **args)
+            self.assertEqual(self.envelope(reply)["error"], {"error": "preview_changed"})
+            page = json.loads(reply["result"])
+            items.extend(page["items"])
+            if "confirmation_token" in page:
+                self.assertEqual(len(items), page["total"])
+                return page["confirmation_token"], items
+            args["continuation_token"] = page["continuation_token"]
+        self.fail("fresh preview did not finish paging")
 
     def drop(self, targets, conn=None):
         token, _, _ = self.preview(targets, conn)
@@ -152,6 +168,201 @@ class DeletionCase(LifecycleCase, ServingCase):
         confirmed = self.envelope(self.confirm(token, self.mcp))["result"]
         self.assertEqual(confirmed["status"], "serving_blocked")
         self.finish_purge(confirmed["deletion_id"])
+
+    def test_X11_narrowed_grant_refuses_confirmation(self):
+        target = self.own("grant narrowing subject")
+        self.direct("retained readable record")
+        self.assertEqual(self.revise(write_others=True)["result"]["outcome"], "committed")
+        token, visible, _ = self.preview([target], self.mcp)
+        self.assertEqual(self.revise(current=1, write_others=False)["result"]["outcome"], "committed")
+        _, items = self.refreshed_preview(token, self.mcp)
+        self.assertEqual(items, visible)
+
+    def test_X11_visible_authored_dependent_refuses_confirmation(self):
+        target = self.direct("visible dependency subject")
+        self.direct("retained readable record")
+        token, _, _ = self.preview([target])
+        dependent = self.own("visible dependent", declarations=[
+            {"kind": "referent", "mention": "source", "referent_ref": target}])
+        _, items = self.refreshed_preview(token)
+        self.assertIn(dependent, {row["revision_id"] for row in items})
+
+    def test_X11_hidden_authored_dependent_does_not_change_confirmation(self):
+        target = self.direct("hidden dependency subject")
+        self.direct("retained readable record")
+        token, visible, _ = self.preview([target])
+        dependent = self.own("hidden dependent", declarations=[
+            {"kind": "referent", "mention": "source", "referent_ref": target}])
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['hidden_fixture'] WHERE revision_id = %s",
+                 (dependent,))
+        _, fresh_rows, _ = self.preview([target])
+        self.assertEqual(fresh_rows, visible)
+        reply = self.envelope(self.confirm(token))
+        self.assertIsNone(reply["error"], reply)
+        self.assertEqual(reply["result"]["status"], "serving_blocked")
+        self.finish_purge(reply["result"]["deletion_id"])
+        self.assertTrue(self.inst.store.exists(dependent))
+
+    def test_X11_commit_rechecks_after_the_operation_is_logged(self):
+        target = self.direct("commit-time dependency subject")
+        self.direct("retained readable record")
+        token, _, _ = self.preview([target])
+        log = self.inst.logged.log
+        flush = log.flush_pending
+        dependents = []
+
+        def after_prepare():
+            if not dependents:
+                self.assertEqual(log.entries()[-1].body["kind"], "deletion_barrier")
+                dependents.append(self.own("authored while the confirm was pending", declarations=[
+                    {"kind": "referent", "mention": "source", "referent_ref": target}]))
+            return flush()
+
+        with mock.patch.object(log, "flush_pending", side_effect=after_prepare):
+            _, items = self.refreshed_preview(token)
+        self.assertIn(dependents[0], {item["revision_id"] for item in items})
+        self.assertEqual(self.sql("SELECT 1 FROM canonical.tombstone WHERE logical_or_revision_id = %s",
+                                  (target,)), [])
+
+    def test_T84_checkpoint_references_are_previewed_and_rechecked(self):
+        decision, obligation, artifact, evidence = targets = [
+            self.direct(f"checkpoint {kind} subject") for kind in ("decision", "obligation", "artifact", "evidence")]
+        self.direct("retained readable record")
+        direct = self.connection("cli")
+        before, preview_rows, _ = self.preview(targets, direct)
+        self.assertEqual({row["revision_id"] for row in preview_rows}, set(targets))
+
+        values = fields()
+        values.update(confirmed_work=[{"text": "supported work", "evidence_refs": [evidence]}],
+                      decision_refs=[decision], obligation_refs=[obligation], artifact_refs=[artifact])
+        saved = self.checkpoint(values, conn=direct)
+        self.assertIsNone(saved["error"], saved)
+        checkpoint_id = saved["result"]["revision_id"]
+        self.assertEqual({ref for ref, in self.sql("SELECT parent_ref FROM canonical.checkpoint_reference"
+                                                  " WHERE child_revision = %s", (checkpoint_id,))}, set(targets))
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.declaration WHERE revision_id = %s",
+                                  (checkpoint_id,)), [(0,)])
+
+        latest, current_rows, _ = self.preview(targets, direct)
+        self.assertIn({"effect": "authored_descendant", "revision_id": checkpoint_id,
+                       "kind_or_label": "input deleted"}, current_rows)
+        _, items = self.refreshed_preview(before, direct)
+        self.assertEqual(items, current_rows)
+        deletion_id = self.envelope(self.confirm(latest, direct))["result"]["deletion_id"]
+        self.finish_purge(deletion_id)
+        lines = self.hub("get_context", task_ref=values["task_ref"])
+        projection = next(line["checkpoint"] for line in lines if line.get("revision_id") == checkpoint_id)
+        for field in ("decision_refs", "obligation_refs", "artifact_refs"):
+            self.assertEqual(projection[field], ["input deleted"])
+        self.assertEqual(projection["confirmed_work"][0]["evidence_refs"], ["input deleted"])
+        self.assertTrue(self.inst.store.exists(checkpoint_id))
+
+    def test_CH3_link_only_rendering_is_preserved_and_marks_deleted_input(self):
+        target, source = self.own("link destination"), self.own("a different rendered source")
+        rendered = self.applied_rendering(source, link=target)
+        token, visible, _ = self.preview([target], self.mcp)
+        self.assertIn({"effect": "authored_descendant", "revision_id": rendered, "kind_or_label": "input deleted"},
+                      visible)
+        receipt = self.envelope(self.confirm(token, self.mcp))["result"]
+        self.finish_purge(receipt["deletion_id"])
+        self.assertTrue(self.inst.store.exists(rendered))
+        self.assertEqual(self.sql("SELECT 1 FROM serving.rendering_retired WHERE revision_id = %s", (rendered,)), [])
+        args, evidence = {"item": rendered}, []
+        for _ in range(32):
+            page = self.send(self.mcp, "get_evidence", **args)
+            self.assertIsNone(self.envelope(page)["error"])
+            evidence.extend(json.loads(page["result"])["evidence"])
+            next_calls = self.envelope(page)["next_calls"]
+            if not next_calls:
+                break
+            args = next_calls[0]["args"]
+        else:
+            self.fail("rendering evidence did not finish paging")
+        self.assertIn({"kind": "rendering_link", "endpoint": "input deleted"}, evidence)
+
+    def test_CH3_hidden_copy_changes_confirmation_without_showing_its_identity(self):
+        target = self.direct("hidden copied source")
+        self.direct("retained readable record")
+        direct = self.connection("cli")
+        token, visible, _ = self.preview([target], direct)
+        rendered = self.applied_rendering(target)
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['hidden_fixture'] WHERE revision_id = %s",
+                 (rendered,))
+        fresh, items = self.refreshed_preview(token, direct)
+        self.assertEqual(items, visible)
+        receipt = self.envelope(self.confirm(fresh, direct))["result"]
+        self.finish_purge(receipt["deletion_id"])
+        self.assertFalse(self.inst.store.exists(rendered))
+
+    def test_BULK1_whole_scope_counts_readable_population(self):
+        # Lock every earlier fixture record behind the same unbound tag for
+        # this test, then restore their actual tags before the next test.
+        target = self.own("only readable member fixture")
+        prior = self.sql("SELECT revision_id, restriction_tags FROM canonical.record WHERE tenant_id = %s"
+                         " AND revision_id <> %s AND kind = ANY(%s)", (self.tenant, target, list(deletion.KINDS)))
+        self.addCleanup(self.restore_tags, prior)
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['hidden_fixture']"
+                 " WHERE revision_id = ANY(%s)", ([ref for ref, _ in prior],))
+        receipt = self.drop([target], self.mcp)
+        self.assertEqual(receipt["status"], "scheduled")
+        cancelled = self.envelope(self.send(self.mcp, "cancel_deletion", request_id=new_id(),
+                                            deletion_id=receipt["deletion_id"]))
+        self.assertEqual(cancelled["result"]["status"], "cancelled")
+
+    def restore_tags(self, rows):
+        with psycopg.connect(self.super_dsn) as conn:
+            with conn.cursor() as cur:
+                cur.executemany("UPDATE canonical.record SET restriction_tags = %s WHERE revision_id = %s",
+                                [(tags, ref) for ref, tags in rows])
+
+    def test_BULK1_one_deletion_per_preview_result(self):
+        target = self.direct("one preview generates one schedule")
+        plan = {"plan": {"logical_id": self.logical(target)}}
+        direct = self.connection("cli")
+        token, _, _ = self.preview(plan, direct)
+        first = self.envelope(self.confirm(token, direct))["result"]
+        again = self.envelope(self.confirm(token, direct))["result"]
+        self.assertEqual(first["status"], "scheduled")
+        self.assertEqual(again["deletion_id"], first["deletion_id"])
+        self.assertEqual(again["execute_at"], first["execute_at"])
+        self.send(direct, "cancel_deletion", request_id=new_id(), deletion_id=first["deletion_id"])
+        third = self.envelope(self.confirm(token, direct))["result"]
+        self.assertEqual((third["deletion_id"], third["status"]), (first["deletion_id"], "cancelled"))
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion WHERE target_revisions ? %s",
+                                  (target,)), [(1,)])
+
+    def test_BULK1_committer_rejects_early_controller_request(self):
+        target = self.direct("future schedule")
+        scheduled = self.drop({"plan": {"logical_id": self.logical(target)}})
+        identity = scheduled["deletion_id"]
+        outcome = self.inst.logged.run(principal=self.ids["owner"], request_id=new_id(),
+                                       operation="deletion_barrier",
+                                       args={"deletion_id": identity, "actor_session": None})
+        self.assertEqual(outcome.result, {"error": "revision_conflict"})
+        self.assertEqual(self.state_of(identity), "scheduled")
+        self.assertTrue(self.inst.store.exists(target))
+        self.send(self.connection("cli"), "cancel_deletion", deletion_id=identity, request_id=new_id())
+
+    def test_T168_due_failure_is_recorded_and_other_schedule_executes(self):
+        first, second = self.direct("first due item"), self.direct("second due item")
+        first_id, second_id = [self.drop({"plan": {"logical_id": self.logical(ref)}})["deletion_id"]
+                               for ref in (first, second)]
+        self.due(first_id)
+        self.due(second_id)
+        execute = self.inst.purge._execute
+
+        def blocked(identity):
+            if identity == first_id:
+                raise UpmsError("restore_unresolved")
+            execute(identity)
+
+        with mock.patch.object(self.inst.purge, "_execute", side_effect=blocked):
+            self.inst.purge.tick()
+        self.assertEqual(self.state_of(first_id), "scheduled")
+        self.assertEqual(self.status(first_id)["reason"], "restore_unresolved")
+        self.assertEqual(self.state_of(second_id), "requested")
+        self.finish_purge(first_id)
+        self.finish_purge(second_id)
 
     def test_BULK1_scheduled_restart_cancellation_changed_and_due(self):
         a, b, c = [self.direct(s) for s in ("stay one", "stay two", "stay three")]
@@ -370,11 +581,16 @@ class DeletionCase(LifecycleCase, ServingCase):
         self.sql("UPDATE canonical.deletion SET barrier_at = clock_timestamp() - interval '23 hours 30 minutes'"
                  " WHERE deletion_id = %s", (identity,))
         reply = self.call(self.connection("cli"), "capture_direct", request_id=new_id(), text="deferred")
-        self.assertEqual(reply["error"], "purge_backpressure")
+        self.assertEqual(reply["result"]["result"], {"error": "capture_rejected", "reason": "purge_backpressure"})
+        self.sql("UPDATE canonical.deletion SET state = 'purge_failed' WHERE deletion_id = %s", (identity,))
+        self.assertIsNotNone(self.direct("failed purge within the deadline"))
+        self.sql("UPDATE canonical.deletion SET state = 'serving_blocked' WHERE deletion_id = %s", (identity,))
         self.sql("UPDATE canonical.deletion SET barrier_at = clock_timestamp() - interval '25 hours'"
                  " WHERE deletion_id = %s", (identity,))
+        self.assertIsNotNone(self.direct("past deadline capture"))
         self.inst.purge.tick()
         self.assertEqual(self.state_of(identity), "purge_failed")
+        self.assertIsNotNone(self.direct("capture with failed purge"))
         self.assertTrue(self.status(identity)["missed_target"])
         self.assertEqual(self.envelope(self.expand(revision=target))["error"]["error"],
                          "not_found_or_unauthorized")
@@ -502,7 +718,7 @@ class DeletionCase(LifecycleCase, ServingCase):
         self.assertNotIn(marker, serialized)
         self.assertNotIn(message_id, serialized)
 
-    def test_ENC1k_retired_derived_versions_destroy_and_live_version_survives(self):
+    def test_unused_derived_key_cleanup_clears_wraps_and_leaves_live_sentinel(self):
         scope = self.ids["scope"]
         variants = [("scope_index", scope, 42), ("scope_hub", scope, 1), ("segment", new_id(), 1)]
         allocated = {kind: new_id() for kind, _, _ in variants}
@@ -526,28 +742,84 @@ class DeletionCase(LifecycleCase, ServingCase):
                          [("live",)])
 
 
+    def test_ENC1k_published_segment_and_ready_marker_hold_index_key(self):
+        self.put("index-key guard words")
+        segment = self.build()
+        self.assertIsNotNone(segment)
+        match = (self.tenant, segment.scope, segment.key_version)
+        key_filter = (" WHERE tenant_id = %s AND key_kind = 'scope_index'"
+                      " AND subject_ref = %s AND key_version = %s")
+        wrapped, = self.sql("SELECT wrapped_key FROM canonical.key_inventory" + key_filter, match)[0]
+        self.addCleanup(self.sql, "UPDATE canonical.key_inventory SET state = 'live', wrapped_key = %s,"
+                        " destroyed_position = NULL" + key_filter, (wrapped, *match))
+        self.sql("UPDATE canonical.key_inventory SET state = 'retired'" + key_filter, match)
+        key_check, = self.sql("DELETE FROM serving.e1_ready WHERE tenant_id = %s AND scope_id = %s"
+                             " AND key_version = %s RETURNING key_check", match)[0]
+        restore_marker = ("INSERT INTO serving.e1_ready (tenant_id, scope_id, key_version, key_check)"
+                          " VALUES (%s, %s, %s, %s) ON CONFLICT (tenant_id, scope_id) DO NOTHING")
+        self.addCleanup(self.sql, restore_marker, (*match, key_check))
+
+        def assert_key_held():
+            def probe(txn):
+                keys.destroy_retired(txn)
+                self.assertEqual(txn.conn.execute(
+                    "SELECT state, length(wrapped_key) > 0 FROM canonical.key_inventory" + key_filter,
+                    match).fetchone(), ("retired", True))
+            self.inst.committer.internal(probe)
+
+        assert_key_held()  # The published segment is sufficient by itself.
+        self.addCleanup(self.sql, "UPDATE canonical.segment SET state = 'published' WHERE segment_id = %s",
+                        (segment.identity,))
+        self.sql("UPDATE canonical.segment SET state = 'retired' WHERE segment_id = %s", (segment.identity,))
+        self.sql(restore_marker, (*match, key_check))
+        assert_key_held()  # The real ready marker is sufficient by itself.
+
+    def test_I131_ingestion_tombstone_distinguishes_source_revisions(self):
+        self.direct("retained next to versioned source")
+        source = {"principal": self.ids["owner"], "scope": self.ids["scope"],
+                  "source_message_id": new_id(), "text": b"versioned source fixture"}
+
+        def deliver(version):
+            return capture.capture_direct(self.inst.committer, self.inst.store, request_id=new_id(),
+                                          source_revision=version, **source)
+
+        first = deliver("a").result["revision_id"]
+        self.assertEqual(deliver("a").result["revision_id"], first)
+        deletion_id = self.drop([first])["deletion_id"]
+        self.finish_purge(deletion_id)
+        self.assertEqual(deliver("a").result, {"error": "capture_rejected", "reason": "ingestion_identity_conflict"})
+        other = deliver("b")
+        self.assertEqual(other.outcome, "committed")
+        self.assertNotEqual(other.result["revision_id"], first)
+
+
 @unittest.skipUnless(test_restore.PG_BIN, "requires the PostgreSQL archive fixture")
 class ReplayDeletion(test_restore.RestoreCase):
+    def archive_deletion(self, target):
+        ops = LoggedOperations(self.committer, self.log,
+                               restore.handlers(self.tenant, committer=self.committer, store=self.store))
+        scope = self.ids["scope"]
+        caller = authz.Caller(self.owner)
+        draft = deletion.preview(self.committer, caller, scope, new_id(), {"targets": [target]})
+        out = deletion.preview_page(delivery.Delivery(self.committer, refsize.StandInTokens()), os.urandom(32),
+                                    caller, scope, new_id(), str(os.getpid()), {}, "delete_preview",
+                                    draft.result_id, draft.result["preview"])
+        release.begin_send(self.committer, out.right_id)
+        release.end_send(self.committer, out.right_id)
+        confirmed = ops.run(principal=self.owner, request_id=new_id(), operation="deletion_barrier",
+                            args={"preview_id": draft.result_id, "scope_id": scope, "actor_session": None})
+        self.assertEqual(confirmed.outcome, "committed")
+        identity = confirmed.result["deletion_id"]
+        deletion.finish(ops, identity)
+        return ops, identity
+
     def test_BK1_I131_replay_blocks_ingestion_even_when_original_is_after_cut(self):
         path = self.archive_cls()
-        self.ops = LoggedOperations(self.committer, self.log,
-                                    restore.handlers(self.tenant, committer=self.committer, store=self.store))
         original = {"principal": self.owner, "scope": self.ids["scope"],
                     "source_message_id": new_id(), "text": b"post-cut transient payload"}
         captured = capture.capture_direct(self.committer, self.store, request_id=new_id(), **original)
         target = captured.result["revision_id"]
-        caller = authz.Caller(self.owner)
-        draft = deletion.preview(self.committer, caller, original["scope"], new_id(), {"targets": [target]})
-        out = deletion.preview_page(delivery.Delivery(self.committer, refsize.StandInTokens()), os.urandom(32),
-                                    caller, original["scope"], new_id(), str(os.getpid()), {}, "delete_preview",
-                                    draft.result_id, draft.result["preview"])
-        release.begin_send(self.committer, out.right_id)
-        release.end_send(self.committer, out.right_id)
-        confirmed = self.ops.run(principal=self.owner, request_id=new_id(), operation="deletion_barrier",
-                                 args={"preview_id": draft.result_id, "scope_id": original["scope"],
-                                       "actor_session": None})
-        self.assertEqual(confirmed.outcome, "committed")
-        deletion.finish(self.ops, confirmed.result["deletion_id"])
+        self.archive_deletion(target)
         frames = b"".join(self.log.local.frames())
         loaded = self.restore(path, surviving=frames)
         committer, _, _, _ = self.opened(loaded)
@@ -558,3 +830,52 @@ class ReplayDeletion(test_restore.RestoreCase):
                                               " WHERE logical_or_revision_id = %s", (target,)), [(1,)])
         observed = capture.capture_direct(committer, store, request_id=new_id(), **original)
         self.assertEqual(observed.result, {"error": "capture_rejected", "reason": "ingestion_identity_conflict"})
+
+    def test_BK2_post_purge_archive_holds_wrapped_key_after_first_archive_exits(self):
+        captured = capture.capture_direct(self.committer, self.store, principal=self.owner, request_id=new_id(),
+                                          scope=self.ids["scope"], text=b"two archive deletion fixture")
+        target = captured.result["revision_id"]
+        first = self.archive_cls()
+        ops, identity = self.archive_deletion(target)
+        controller = purge.Controller(ops, IndexJobs(self.committer, self.store), self.store)
+
+        for _ in range(10):
+            controller.tick()
+            state, = self.q(self.super_dsn, "SELECT state FROM canonical.deletion WHERE deletion_id = %s",
+                            (identity,))[0]
+            if state == "purged_live":
+                break
+        self.assertEqual(state, "purged_live")
+        self.assertFalse(self.store.exists(target))
+        get_key = ("SELECT key_id, key_version, wrapped_key, scope_key_ref, unused_position, state"
+                   " FROM canonical.key_inventory WHERE key_kind = 'unit_data' AND subject_ref = %s")
+        key, version, wrapped, wrapper, unused, state = self.q(self.super_dsn, get_key, (target,))[0]
+        self.assertEqual(state, "destroy_pending")
+
+        second = self.archive_cls()
+        verified = self.validated(second)
+        dump = verified.part("db/canonical.dump")
+        self.assertGreater(verified.manifest["cut"], unused)
+        self.assertNotIn(target, archive.snapshot_payload_units(test_restore.PG_BIN, dump))
+        archived_keys = archive._copy_column(test_restore.PG_BIN, dump, "key_inventory",
+                                             ["key_id", "key_version", "wrapped_key", "scope_key_ref"])
+        self.assertTrue(any((ref, int(v), scope_key) == (key, version, wrapper)
+                            and material.lstrip("\\") == "x" + bytes(wrapped).hex()
+                            for ref, v, material, scope_key in archived_keys))
+        self.assertTrue(wrapper in verified.keys()["scope_keys"], "the later archive should contain the wrapping key")
+
+        destination = backup.LocalTarget(self.target["target_id"], self.target["locator"]["path"])
+        writer = self.writer()
+        removed = writer._apply_policy({**self.target, "keep_latest": 1}, destination)
+        self.assertIn(os.path.basename(first), removed)
+        self.assertIn((os.path.basename(second), "current"), self.state_of(self.target["target_id"]))
+        self.assertTrue(os.path.isfile(second))
+        controller.tick()
+        self.assertEqual(self.q(self.super_dsn, get_key, (target,))[0][-1], "destroy_pending")
+        with reads.read_snapshot(self.core_dsn) as conn:
+            row = deletion._row(conn, self.tenant, identity)
+            state, details = deletion._status(conn, self.tenant, authz.Caller(self.owner), row)
+        second_copy, = (copy for copy in writer.copies(self.target["target_id"])
+                        if copy["name"] == os.path.basename(second))
+        self.assertEqual(state["state"], "purged_live")
+        self.assertIn(second_copy["backup_id"], {copy["copy"] for copy in details["backups"] if copy["may_exist"]})

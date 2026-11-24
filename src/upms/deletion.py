@@ -19,7 +19,7 @@ LIVE_TARGET = timedelta(hours=24)
 NOTICE = "records you cannot see may depend on this"
 OUTSIDE = "copies of archives made outside UPMS's targets may still hold it"
 KINDS = ("event", "coordination", "key_registry_entry", "rendering")
-AUTHORED = ("event", "coordination")
+AUTHORED = ("event", "coordination", "rendering")
 RETAINED = ["tombstone", "opaque ancestry edges", "release and processing records", "receipts"]
 
 
@@ -76,10 +76,10 @@ def units(conn, committer, seeds):
     while frontier:
         added = {row[0] for row in conn.execute(
             "SELECT ren.revision_id FROM canonical.rendering ren WHERE ren.tenant_id = %s"
-            " AND (ren.of_revision = ANY(%s) OR ren.edit_link_refs ?| %s"
+            " AND (ren.of_revision = ANY(%s)"
             " OR EXISTS (SELECT 1 FROM canonical.ancestry_edge a WHERE a.tenant_id = ren.tenant_id"
-            " AND a.child_revision = ren.revision_id AND a.parent_ref = ANY(%s)))",
-            (tenant, list(frontier), list(frontier), list(frontier)))} - refs
+            " AND a.child_revision = ren.revision_id AND a.edge_kind = 'renders' AND a.parent_ref = ANY(%s)))",
+            (tenant, sorted(frontier), sorted(frontier)))} - refs
         refs.update(added)
         frontier = added
     out = []
@@ -119,6 +119,12 @@ def _descendants(conn, tenant, refs):
                OR EXISTS (SELECT 1 FROM canonical.declaration d
                  WHERE d.tenant_id = r.tenant_id AND d.revision_id = r.revision_id
                    AND d.referent_ref = ANY(%s))
+               OR EXISTS (SELECT 1 FROM canonical.checkpoint_reference cr
+                 WHERE cr.tenant_id = r.tenant_id AND cr.child_revision = r.revision_id
+                   AND cr.parent_ref = ANY(%s))
+               OR EXISTS (SELECT 1 FROM canonical.rendering ren
+                 WHERE ren.tenant_id = r.tenant_id AND ren.revision_id = r.revision_id
+                   AND ren.edit_link_refs ?| %s)
                OR EXISTS (SELECT 1 FROM canonical.coordination c
                  WHERE c.tenant_id = r.tenant_id AND c.revision_id = r.revision_id AND c.key_ref = ANY(%s)))
            UNION
@@ -127,7 +133,7 @@ def _descendants(conn, tenant, refs):
              WHERE c.tenant_id = %s AND c.basis_records ?| %s
                AND NOT (c.revision_id = ANY(%s))
            ORDER BY 1, 3""",
-        (tenant, refs, tenant, list(AUTHORED), refs, refs, refs, refs, refs, tenant, refs, refs)).fetchall()
+        (tenant, refs, tenant, list(AUTHORED), refs, refs, refs, refs, refs, refs, refs, tenant, refs, refs)).fetchall()
 
 
 def _admit(conn, tenant, caller, scope):
@@ -142,7 +148,7 @@ def _admit(conn, tenant, caller, scope):
 
 
 def snapshot(conn, committer, caller, home, selection):
-    """Capture targets, visible effects, and the authorization revisions needed to confirm."""
+    """Capture targets, visible effects, and the caller's rights needed to confirm."""
     tenant = committer.tenant_id
     scope = selection.get("scope", home)
     _admit(conn, tenant, caller, scope)
@@ -171,16 +177,21 @@ def snapshot(conn, committer, caller, home, selection):
                    if u["ref"] not in selected and authz.readable(conn, caller, u["ref"]))
     visible.extend((role, ref, s, "input deleted") for ref, s, role in effects
                    if authz.readable(conn, caller, ref))
-    scopes = sorted({scope, *(u["scope"] for u in affected), *(r[1] for r in effects)})
+    scopes = sorted({scope, *(row[2] for row in visible)})
     rights = []
     for s in scopes:
-        permission = authz._scope_evaluation(conn, caller.principal, s)
-        grant = authz.grant_selection(conn, caller.session_id, s, caller.principal) if caller.session_id else None
-        rights.append([s, permission[1] if permission else None, grant])
-    bulk = is_bulk(selection, set(selected), set(metadata))
+        permission = authz.scope_rights(conn, caller.principal, s)
+        grant = authz.session_grant(conn, caller.session_id, s, caller.principal) if caller.session_id else None
+        rights.append([s, sorted(permission) if permission is not None else None, grant])
+    targets = set(selected)
+    bulk = is_bulk(selection, targets, set(metadata))
+    if not bulk:
+        # All selected targets passed the read check. One other readable record
+        # is enough to rule out a whole-scope deletion.
+        bulk = not any(authz.readable(conn, caller, ref) for ref in metadata if ref not in targets)
     return {"scope": scope, "selection": selection, "targets": selected, "units": affected, "bulk": bulk,
             "visible": [list(item) for item in visible],
-            "digest": _digest([selected, affected, effects, visible, rights, bulk])}
+            "digest": _digest([selected, affected, visible, rights, bulk])}
 
 
 def preview(committer, caller, home, request_id, args):
@@ -326,7 +337,7 @@ def _new_request(txn, state, deletion_id, principal, position, scheduled, execut
                             "state": "scheduled" if scheduled else "requested", "units": state["units"],
                             "target_revisions": state["targets"], "target_set_digest": bytes.fromhex(_digest(state["targets"])),
                             "effect_digest": state["digest"], "retained_exceptions": RETAINED,
-                            "log_position": position})
+                            "log_position": position, "preview_ref": state.get("preview_id")})
 
 
 def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
@@ -363,7 +374,8 @@ def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
                 ("payload", "staging", "canonical_fields", "E1", "E2", "caches", "hubs", "keys")]
     txn.conn.execute(
         "UPDATE canonical.deletion SET state = 'requested', units = %s, barrier_position = %s,"
-        " barrier_at = %s, barrier_cutoff = %s, log_position = %s, surfaces = %s, rewrite_segments = %s"
+        " barrier_at = %s, barrier_cutoff = %s, log_position = %s, surfaces = %s, rewrite_segments = %s,"
+        " reason_class = NULL"
         " WHERE deletion_id = %s",
         (Jsonb(targets), txn.position, at or txn.committed_at, Jsonb(cutoff), position, Jsonb(surfaces),
          Jsonb(segments), deletion_id))
@@ -398,6 +410,23 @@ def _fresh(conn, committer, caller, row):
         return None
 
 
+def _confirmed(conn, tenant, preview_id):
+    return conn.execute(
+        "SELECT deletion_id, principal, actor_session, scope_id, bulk, state, execute_at"
+        " FROM canonical.deletion WHERE tenant_id = %s AND preview_ref = %s",
+        (tenant, preview_id)).fetchone()
+
+
+def _confirmation_receipt(row):
+    deletion_id, _, _, _, bulk, state, execute_at = row
+    # An immediate confirmation goes through the existing fence and receipt
+    # completion path, even when its first acknowledgement was interrupted.
+    receipt = {"deletion_id": deletion_id, "status": state if bulk else "requested"}
+    if bulk:
+        receipt["execute_at"] = _utc(execute_at)
+    return receipt
+
+
 class Operation:
     """Replay uses opaque target identities from the operation, never a rerun of its selector."""
 
@@ -418,6 +447,14 @@ class Operation:
         tenant = self.committer.tenant_id
         caller = _caller(principal, state.get("actor_session"))
         if "preview_id" in state:
+            existing = _confirmed(conn, tenant, state["preview_id"])
+            if existing is not None:
+                if existing[1:5] != (principal, caller.session_id, state["scope_id"],
+                                     self.kind == "deletion_schedule"):
+                    raise _absent()
+                replay = {"preview_id": state["preview_id"], "deletion_id": existing[0],
+                          "principal": principal, "actor_session": caller.session_id, "scope_id": existing[3]}
+                return Prepared(replay, [], [], {}, existing[3])
             record = conn.execute("SELECT deletion_binding FROM canonical.result_record"
                                   " WHERE tenant_id = %s AND result_id = %s",
                                   (tenant, state["preview_id"])).fetchone()
@@ -431,7 +468,8 @@ class Operation:
             if fresh is None or fresh["digest"] != bound["digest"]:
                 raise UpmsError("preview_changed", fresh_preview=fresh)
             deletion_id = new_id()
-            replay = {**bound, "deletion_id": deletion_id, "targets": fresh["targets"], "units": fresh["units"]}
+            replay = {**bound, "preview_id": state["preview_id"], "deletion_id": deletion_id,
+                      "targets": fresh["targets"], "units": fresh["units"]}
             if self.kind == "deletion_schedule":
                 now, = conn.execute("SELECT clock_timestamp()").fetchone()
                 replay["execute_at"] = _utc(now + DELAY)
@@ -473,7 +511,13 @@ class Operation:
             if changed:
                 result.update(reason="preview_changed", fresh_preview=fresh)
             return result
-        if not entry["allocated_ids"]:
+        if "preview_id" in state:
+            existing = _confirmed(txn.conn, txn.tenant_id, state["preview_id"])
+            if existing is not None:
+                return _confirmation_receipt(existing)
+            if not entry["allocated_ids"]:
+                raise _absent()
+        elif not entry["allocated_ids"]:
             row = _row(txn.conn, txn.tenant_id, deletion_id)
             if row["state"] != "scheduled" or txn.committed_at < row["execute_at"]:
                 raise UpmsError("revision_conflict")
@@ -497,6 +541,9 @@ class Operation:
         deletion_id, principal = state["deletion_id"], state["principal"]
         if self.kind == "deletion_cancel":
             self._cancel(txn, entry, state.get("reason_class") or "requested")
+            return
+        if "preview_id" in state and (
+                not entry["allocated_ids"] or _confirmed(txn.conn, txn.tenant_id, state["preview_id"]) is not None):
             return
         row = txn.conn.execute("SELECT barrier_position, state FROM canonical.deletion WHERE tenant_id = %s"
                                " AND deletion_id = %s", (txn.tenant_id, deletion_id)).fetchone()
@@ -553,7 +600,15 @@ def seal_pending_receipt(committer, result_id):
 
 def _copies(conn, tenant, row):
     created = min((unit["created"] for unit in row["units"]), default=row["commit_position"])
-    purged = row["purged_position"]
+    copy_until = row["purged_position"]
+    if copy_until is not None:
+        # A post-purge cut can carry a key even after the payload has left live storage.
+        count, pending, destroyed = conn.execute(
+            "SELECT count(*), bool_or(destroyed_position IS NULL), max(destroyed_position)"
+            " FROM canonical.key_inventory WHERE tenant_id = %s AND key_kind = 'unit_data'"
+            " AND subject_ref = ANY(%s)", (tenant, [unit["ref"] for unit in row["units"]])).fetchone()
+        if count:
+            copy_until = None if pending else max(copy_until, destroyed)
     attested = {a.get("copy") for a in row["attestations"] if a["kind"] == "attest_copy"}
     backups = []
     for identity, kind, target, state, basis, due, may_exist in conn.execute(
@@ -562,7 +617,7 @@ def _copies(conn, tenant, row):
                  AND ((kind = 'archive' AND lower(covered_positions) >= %s)
                     OR (kind <> 'archive' AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)))
                  AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)
-               ORDER BY backup_id""", (tenant, created, created, purged, purged)):
+               ORDER BY backup_id""", (tenant, created, created, copy_until, copy_until)):
         basis = "attested" if identity in attested else basis
         backups.append({"copy": identity, "kind": kind, "target": target, "state": state, "exit_basis": basis,
                         "rotation_due": _utc(due), "may_exist": may_exist is not False and basis is None})
@@ -572,7 +627,7 @@ def _copies(conn, tenant, row):
     staging = [ref for ref, in conn.execute(
         "SELECT archive_id FROM upms_meta.archive_staging WHERE tenant_id = %s"
         " AND (cut IS NULL OR (cut >= %s AND (%s::bigint IS NULL OR cut < %s))) ORDER BY archive_id",
-        (tenant, created, purged, purged))]
+        (tenant, created, copy_until, copy_until))]
     return backups, unresolved, staging
 
 

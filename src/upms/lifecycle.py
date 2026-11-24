@@ -420,6 +420,8 @@ class Barrier:
                              if cp is not None else None,
                              "redaction_offsets": data.get("offsets"),
                              "payload_ref": f"{revision}:{staged.digest}:{run}", "payload_bytes": len(raw)})
+        if cp is not None:
+            checkpoint.record_references(txn, revision, cp)
         if copied:
             _copy_spans(txn, target, revision, data["offsets"])
             txn.insert("ancestry_edge", {"child_revision": revision, "parent_ref": target, "edge_kind": "redaction_of"})

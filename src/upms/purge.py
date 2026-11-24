@@ -22,9 +22,12 @@ ADMISSION_MARGIN = timedelta(hours=1)
 def admission(conn, tenant):
     if conn.execute(
             "SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = ANY(%s)"
-            " AND barrier_at + %s <= clock_timestamp() LIMIT 1",
-            (tenant, list(LIVE_STATES), deletion.LIVE_TARGET - ADMISSION_MARGIN)).fetchone():
-        raise UpmsError("purge_backpressure")
+            " AND state <> 'purge_failed'"
+            " AND barrier_at + %s <= statement_timestamp()"
+            " AND barrier_at + %s > statement_timestamp() LIMIT 1",
+            (tenant, list(LIVE_STATES), deletion.LIVE_TARGET - ADMISSION_MARGIN,
+             deletion.LIVE_TARGET)).fetchone():
+        raise UpmsError("capture_rejected", reason="purge_backpressure")
 
 
 def debt(conn, tenant):
@@ -206,8 +209,9 @@ def _step(txn, jobs, store, row):
 
 
 class Controller:
-    def __init__(self, ops, jobs, store):
+    def __init__(self, ops, jobs, store, *, report_error=None):
         self.ops, self.committer, self.jobs, self.store = ops, ops.committer, jobs, store
+        self.report_error = report_error
 
     def tick(self):
         """Process schedules and at most one catalogued segment per tick."""
@@ -217,13 +221,22 @@ class Controller:
         with read_snapshot(self.committer.conninfo) as conn:
             due = [ref for ref, in conn.execute(
                 "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s AND state = 'scheduled'"
-                " AND execute_at <= clock_timestamp() ORDER BY execute_at, deletion_id LIMIT 1", (tenant,))]
+                " AND execute_at <= clock_timestamp() ORDER BY execute_at, deletion_id", (tenant,))]
             pending = conn.execute(
                 "SELECT deletion_id, state, barrier_ack_at FROM canonical.deletion"
                 " WHERE tenant_id = %s AND state = ANY(%s)"
                 " ORDER BY (state = 'purge_failed'), barrier_at, deletion_id LIMIT 1", (tenant, list(LIVE_STATES))).fetchone()
         for ref in due:
-            self._execute(ref)
+            try:
+                self._execute(ref)
+            except Exception as error:
+                reason = error.code if isinstance(error, UpmsError) else "controller_error"
+                if self.report_error is not None:
+                    self.report_error(error)
+                self.committer.internal(lambda txn: txn.conn.execute(
+                    "UPDATE canonical.deletion SET reason_class = %s"
+                    " WHERE tenant_id = %s AND deletion_id = %s AND state = 'scheduled'",
+                    (reason, tenant, ref)))
         if pending is not None:
             self._live(*pending)
         with read_snapshot(self.committer.conninfo) as conn:
