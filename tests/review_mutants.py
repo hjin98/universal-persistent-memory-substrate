@@ -1681,7 +1681,7 @@ MUTANTS += [
     ("c12_lost_payload_invented", "C-2: a missing object returns payload_unavailable", "upms/reads.py",
      [('        raise UpmsError("payload_unavailable", reason="object") from None',
        '        return b"substitute text"')],
-     ["test_C2_lost_committed_payload_is_unavailable_and_listed_for_repair"]),
+     ["test_C2_loss_after_on_demand_publication_returns_object_unavailable"]),
     ("c12_grant_ignores_writer", "GRANT-1: default write only on own-session records", "upms/authz.py",
      [('grant.get("write_own" if own else "write_others")', 'grant.get("write_own")')],
      ["test_GRANT1_V21_default_own_only_and_explain_names_grant"]),

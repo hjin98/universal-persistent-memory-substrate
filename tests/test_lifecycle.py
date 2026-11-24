@@ -703,8 +703,28 @@ class ReleaseBarrier(BarrierFixture):
         self.assertEqual(self.call(self.mcp, "begin_send", right_id=held["right_id"])["error"], "release_unavailable")
 
 
-@unittest.skipUnless(skeleton.UNIX and hasattr(os, "pidfd_open"),
-                     "requires Unix sockets and a kernel-bound peer process handle")
+def _bound_peer_handle() -> bool:
+    """Whether this host gives ``upmsd`` a kernel-bound peer handle (``SO_PEERPIDFD``, I-81).
+
+    The barrier tests need the bound handle: only its exit aborts an ``uncertain`` right. The
+    earlier condition, ``hasattr(os, "pidfd_open")``, tested the unbound fallback instead, so a
+    Python built without ``pidfd_open`` skipped these tests on a kernel that supports the
+    bound handle (found by the 12-to-14a mutant run, ``c13b_uncertain_nonblocking``)."""
+    if not skeleton.UNIX:
+        return False
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        handle = daemon.ProcessHandle.of(a, os.getpid())
+        if handle is None:
+            return False
+        handle.close()
+        return handle.bound
+    finally:
+        a.close()
+        b.close()
+
+
+@unittest.skipUnless(_bound_peer_handle(), "requires Unix sockets and a kernel-bound peer process handle")
 class SocketBarrier(BarrierFixture):
     # The child is deliberately adversarial: control loss does not close its
     # output stream. It writes only bytes handed over on a real release right.

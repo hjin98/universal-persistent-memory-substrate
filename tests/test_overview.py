@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -90,9 +91,21 @@ class OverviewCases(CoordinationCase):
         self.assertNotIn(first, {line.get("revision_id") for line in after["lines"]})
         self.assertIn(change, {line.get("revision_id") for line in after["lines"]})
 
+        # Inspection can read the superseded record. Exercise the independent
+        # source guard used by the projection without proactive authorization.
+        reader = authz.Caller(self.ids["owner"], self.mcp.session_id, "inspection")
+        with reads.read_snapshot(self.core_dsn) as conn:
+            state = overview.Projection(overview.Scan(conn, time.monotonic() + 5), self.inst.committer,
+                                        self.inst.store, reader, [self.ids["scope"]],
+                                        datetime.now(timezone.utc), proactive=False)
+            self.assertTrue(state.inspect(first))
+            self.assertFalse(state.usable(first))
+            self.assertTrue(state.usable(change))
+
     def test_COORD1_latest_checkpoint_changes_and_opaque_watermark(self):
         task = new_id()
         first = self.checkpoint(fields(task), declarations=NONE)["result"]["revision_id"]
+        before = self.direct("ordinary change before the latest checkpoint")
         revised = {**fields(task), "objective": "latest objective"}
         second = self.checkpoint(revised, declarations=NONE)["result"]["revision_id"]
         change = self.direct("after checkpoint")
@@ -103,10 +116,21 @@ class OverviewCases(CoordinationCase):
         self.assertEqual(checkpoint["checkpoint"]["confirmed_work"][0]["status"],
                          "claimed by session:" + self.mcp.session_id)
         self.assertNotIn("watermark_position", json.dumps(body))
-        lines = _all_lines(self, body, "get_context", task_ref=task)
+        page, lines = body, list(body["lines"])
+        for _ in range(32):
+            self.assertFalse(page["partial"])
+            if page["continuation_token"] is None:
+                break
+            _, page = self.read("get_context", task_ref=task, continuation_token=page["continuation_token"])
+            lines.extend(page["lines"])
+        else:
+            self.fail("task continuation did not finish paging")
+        self.assertEqual(len(lines), body["total"])
         refs = {source["revision_id"] for line in lines if line["kind"] == "change" for source in line["sources"]}
         self.assertIn(change, refs)
         self.assertNotIn(first, refs)
+        self.assertNotIn(before, refs)
+        self.assertNotIn(second, refs)
         cut = tokens.verify(self.inst.server_key, body["checkpoint_watermark"], kind="watermark",
                             tenant=self.tenant, principal=self.ids["owner"])
         self.assertEqual(self.sql("SELECT commit_position FROM canonical.event WHERE revision_id = %s", (second,)),

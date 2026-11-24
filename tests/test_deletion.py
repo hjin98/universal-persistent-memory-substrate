@@ -130,6 +130,18 @@ class DeletionCase(LifecycleCase, ServingCase):
             args["continuation_token"] = page["continuation_token"]
         self.fail("status did not finish paging")
 
+    def evidence_pages(self, revision):
+        args, pages = {"item": revision}, []
+        for _ in range(32):
+            reply = self.send(self.mcp, "get_evidence", **args)
+            envelope = self.envelope(reply)
+            self.assertIsNone(envelope["error"])
+            pages.append(json.loads(reply["result"]))
+            if envelope["counts"]["remaining"] == 0:
+                return pages
+            args = envelope["next_calls"][0]["args"]
+        self.fail("evidence did not finish paging")
+
     def test_T153_changed_target_set_paginates_fresh_preview(self):
         previous = self.sql("SELECT count(*) FROM canonical.deletion WHERE tenant_id = %s", (self.tenant,))
         tag = "fixture_deletion_tag"
@@ -267,17 +279,7 @@ class DeletionCase(LifecycleCase, ServingCase):
         self.finish_purge(receipt["deletion_id"])
         self.assertTrue(self.inst.store.exists(rendered))
         self.assertEqual(self.sql("SELECT 1 FROM serving.rendering_retired WHERE revision_id = %s", (rendered,)), [])
-        args, evidence = {"item": rendered}, []
-        for _ in range(32):
-            page = self.send(self.mcp, "get_evidence", **args)
-            self.assertIsNone(self.envelope(page)["error"])
-            evidence.extend(json.loads(page["result"])["evidence"])
-            next_calls = self.envelope(page)["next_calls"]
-            if not next_calls:
-                break
-            args = next_calls[0]["args"]
-        else:
-            self.fail("rendering evidence did not finish paging")
+        evidence = [row for page in self.evidence_pages(rendered) for row in page["evidence"]]
         self.assertIn({"kind": "rendering_link", "endpoint": "input deleted"}, evidence)
 
     def test_CH3_hidden_copy_changes_confirmation_without_showing_its_identity(self):
@@ -486,9 +488,12 @@ class DeletionCase(LifecycleCase, ServingCase):
         identity = self.envelope(self.confirm(token))["result"]["deletion_id"]
         self.finish_purge(identity)
         self.assertIn("a surviving authored inference", self.expand(revision=note, detail="full")["content"])
-        evidence = self.inspect("get_evidence", item=note)
+        evidence = self.evidence_pages(note)
         self.assertIn("input deleted", json.dumps(evidence))
         self.assertNotIn(source, json.dumps(evidence))
+        declarations = [row for page in evidence for row in page["evidence"] if row["kind"] == "declaration"]
+        self.assertEqual(declarations, [{"kind": "declaration", "declaration_kind": "referent",
+                                        "referent": "input deleted"}])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.declaration WHERE revision_id = %s", (note,)),
                          [(1,)])
 

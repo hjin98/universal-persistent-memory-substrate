@@ -280,6 +280,7 @@ class Checkpoints(CaptureCase):
             row = self.release_row(env["release_record_ref"])
             self.assertEqual(row[:3], ("size_only", 0, env["sizes"]["envelope_ref"]))
             self.assertNotIn(v["task_ref"], row[4])
+            self.assertEqual(row[4], "default", "the authored task must not select a release accounting bucket")
         self.assertEqual(answers[0]["revision_id"], answers[1]["revision_id"])
         self.assertTrue(answers[1]["replayed"])
 
@@ -441,6 +442,28 @@ class Recovery(CaptureCase):
         response = self.expand(revision=revision)
         self.assertEqual(self.envelope(response)["error"]["error"], "payload_unavailable")
         self.assertIsNone(response["content"])
+
+    def test_C2_loss_after_on_demand_publication_returns_object_unavailable(self):
+        revision = self.direct("original committed payload")
+        ref, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (revision,))[0]
+        unit, digest, run = capture.parse_payload_ref(ref)
+        store = self.inst.store
+        store.stage(run, unit, store.get(unit, digest))
+        self.assertTrue(store.remove(unit))
+        publish = reads._publish_ref
+
+        def lose_after_publication(object_store, payload_ref):
+            publish(object_store, payload_ref)
+            self.assertTrue(object_store.exists(unit))
+            self.assertTrue(object_store.remove(unit))
+
+        # The staged copy can be published, then lost before the reader retries.
+        with mock.patch.object(reads, "_publish_ref", side_effect=lose_after_publication) as recover:
+            response = self.expand(revision=revision, detail="full")
+        recover.assert_called_once_with(store, ref)
+        self.assertEqual(self.envelope(response)["error"], {"error": "payload_unavailable", "reason": "object"})
+        self.assertIsNone(response["content"])
+        self.assertIsNone(response["result"])
 
     def test_C2_startup_preserves_good_expired_stage_beside_conflicting_object(self):
         revision = self.direct("the only valid ciphertext must survive")
