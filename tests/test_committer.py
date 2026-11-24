@@ -381,12 +381,13 @@ class RecordKinds(TenantCase):
                               "source_class": "A", "language": "en"})
             t.insert("rendering", {"revision_id": rec("rendering"), "of_revision": ev, "of_span": 0,
                                    "sealed": t.seal(made["rendering"], scope, "rendering", {})})
-            t.insert("coordination", {"revision_id": rec("coordination"), "coord_kind": "blocker",
-                                      "key_ref": "k", "author": owner, "scope": scope, "status": "open",
-                                      "sealed": t.seal(made["coordination"], scope, "coordination", {})})
-            t.insert("key_registry_entry", {"key_id": new_id(), "revision_id": rec("key_registry_entry"),
+            key_id = new_id()          # a coordination key must name a registry entry (13a)
+            t.insert("key_registry_entry", {"key_id": key_id, "revision_id": rec("key_registry_entry"),
                                             "scope": scope, "identifier_hmac": b"h" * 16,
                                             "sealed": t.seal(made["key_registry_entry"], scope, "k", {})})
+            t.insert("coordination", {"revision_id": rec("coordination"), "coord_kind": "blocker",
+                                      "key_ref": key_id, "author": owner, "scope": scope, "status": "open",
+                                      "sealed": t.seal(made["coordination"], scope, "coordination", {})})
             t.insert("control", {"revision_id": rec("control"), "control_kind": "suppression",
                                  "target_refs": [ev], "state": "applied"})
             m = new_id()
