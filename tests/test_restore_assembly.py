@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import re
 import selectors
 import shutil
 import signal
@@ -68,7 +70,11 @@ class RestoreLogic(unittest.TestCase):
             path = Path(root) / "cut"
             path.write_text(json.dumps(item))
             self.assertEqual(physical_restore._read_cut(path, identity), item)
-            for field, invalid in (("wal", ["../other"]), ("id", new_id()), ("cut_at", "2026-11-20T00:00:00")):
+            staged_before_cut = item | {"due": "2026-11-26T23:59:58+00:00"}
+            path.write_text(json.dumps(staged_before_cut))
+            self.assertEqual(physical_restore._read_cut(path, identity), staged_before_cut)
+            for field, invalid in (("wal", ["../other"]), ("id", new_id()), ("cut_at", "2026-11-20T00:00:00"),
+                                   ("due", "2026-11-27T00:00:01+00:00")):
                 with self.subTest(field=field):
                     path.write_text(json.dumps(item | {field: invalid}))
                     with self.assertRaises(UpmsError):
@@ -86,8 +92,16 @@ class ProcessFixture:
                                      stderr=subprocess.PIPE, env=self.child_env(), bufsize=0, start_new_session=True)
         self.await_line(self.proc, (b"upmsd: serving", b"upmsd: restore_waiting"))
 
+    @staticmethod
+    def safe_diagnostic(line):
+        if re.fullmatch(rb"upmsd: (?:startup_refused code|(?:internal_error|startup_error) kind)=[A-Za-z_]+"
+                        rb"(?: site=[A-Za-z_.]+:[0-9]+)?\n", line):
+            return line.decode("ascii").strip()
+        return None
+
     def await_line(self, process, expected):
         deadline = monotonic() + 30
+        diagnostic = None
         with selectors.DefaultSelector() as ready:
             ready.register(process.stderr, selectors.EVENT_READ)
             while (remaining := deadline - monotonic()) > 0 and ready.select(remaining):
@@ -96,7 +110,9 @@ class ProcessFixture:
                     return
                 if not line:
                     break
-        self.fail("restore process did not reach its observed checkpoint")
+                diagnostic = self.safe_diagnostic(line) or diagnostic
+        self.fail(f"restore process did not reach its observed checkpoint "
+                  f"(exit={process.poll()}, {diagnostic or 'no startup diagnostic'})")
 
     def stop(self):
         proc = getattr(self, "proc", None)
@@ -124,8 +140,25 @@ class ProcessFixture:
     def places(self):
         return credentials.CredentialPlaces(self.product_cfg.owner_dir, self.product_cfg.service_dir)
 
+    @contextmanager
     def client(self, service="cli"):
-        return Client.from_places(self.product_cfg.socket, self.places(), service).connect()
+        try:
+            with Client.from_places(self.product_cfg.socket, self.places(), service) as client:
+                yield client
+        except ConnectionError:
+            # The daemon reports the exception before closing the socket. Read any
+            # ready diagnostics without waiting on the still-running process.
+            diagnostic = None
+            with selectors.DefaultSelector() as ready:
+                ready.register(self.proc.stderr, selectors.EVENT_READ)
+                while ready.select(0):
+                    line = self.proc.stderr.readline()
+                    if not line:
+                        break
+                    diagnostic = self.safe_diagnostic(line) or diagnostic
+            if diagnostic:
+                self.fail(diagnostic)
+            raise
 
     def authorization(self):
         return {"credential": credentials.read_credential(self.places().path("owner")).hex(), "reason": "fixture"}
@@ -133,6 +166,10 @@ class ProcessFixture:
     def sql_target(self, query, args=()):
         with psycopg.connect(self.product_cfg.core_conninfo(), autocommit=True) as conn:
             return conn.execute(query, args).fetchall()
+
+    def logical_id(self, revision):
+        row, = self.sql_target("SELECT logical_id FROM canonical.record WHERE revision_id = %s", (revision,))
+        return row[0]
 
     def result(self, output):
         self.assertEqual(output.returncode, 0, output.stderr)
@@ -209,11 +246,13 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
     def test_BK1_BK11e_T156_live_archive_is_first_and_new_credentials_gate_reading(self):
         with self.client() as client:
             revision = self.capture(client)
-            history = released(client, client.call("get_history", logical_id=revision, detail="index"))
+            logical = self.logical_id(revision)
+            history = released(client, client.call("get_history", logical_id=logical, detail="index"))
+            self.assertIn("snapshot", history)
             token = history["snapshot"]
-            confirmed = released(client, client.call("get_history", logical_id=revision, detail="index",
+            confirmed = released(client, client.call("get_history", logical_id=logical, detail="index",
                                                        min_position=token))
-            self.assertEqual(confirmed["logical_id"], revision)
+            self.assertEqual(confirmed["logical_id"], logical)
             source = self.backup(client)
             self.capture(client, "Post-cut synthetic fixture.")
         old = {p: credentials.read_credential(self.places().path(p)) for p in self.places().places()}
@@ -230,7 +269,7 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         self.stop()
         self.start()
         with self.assertRaises(UpmsError) as error:
-            with Client(self.product_cfg.socket, old["owner"], old["cli"]).connect():
+            with Client(self.product_cfg.socket, old["owner"], old["cli"]):
                 pass
         self.assertEqual(error.exception.code, "unauthenticated")
         self.assertTrue(all(old[p] != credentials.read_credential(self.places().path(p)) for p in old))
@@ -244,10 +283,10 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         with self.client() as client:
             status = client.call("status")
             self.assertIn("credentials replaced", status["restore_lines"][-1])
-            stale = released(client, client.call("get_history", logical_id=revision, detail="index",
+            stale = released(client, client.call("get_history", logical_id=logical, detail="index",
                                                  min_position=token))
             self.assertEqual(stale["error"], "position_unsatisfied")
-            history = released(client, client.call("get_history", logical_id=revision, detail="index"))
+            history = released(client, client.call("get_history", logical_id=logical, detail="index"))
             self.assertTrue(history["restore_coverage"])
         self.assertEqual(self.sql_target("SELECT fault_class, proof FROM canonical.restore_record"),
                          [("corruption", "proven")])
@@ -275,8 +314,9 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
             self.assertTrue((scratch / "keys" / "kms.json").is_file())
             self.assertEqual(len(list((scratch / "restore-owner").glob("*.pending-*"))), 1)
             self.assertTrue(all(before[p] == Path(self.places().path(p)).read_bytes() for p in before))
-            self.assertFalse(any(Path(directory).glob("*.pending-*"))
-                             for directory in (self.places().owner_dir, self.places().service_dir))
+            self.assertFalse(any(path
+                                 for directory in (self.places().owner_dir, self.places().service_dir)
+                                 for path in Path(directory).glob("*.pending-*")))
             with self.client() as client:
                 self.assertTrue(client.call("ping")["configured"])
         finally:
@@ -584,10 +624,10 @@ class PhysicalCorruptionCut(ReplicaRecoveryCommands):
         self.assertFalse(report["credentials_replaced"])
         self.start()
         with self.client() as client:
-            self.disable_restored_replica(client)
             status = client.call("status")
             self.assertTrue(status["restore_coverage"])
             self.assertEqual(status["restore_unresolved"][0]["position"], pending)
+            self.assertTrue(client.call("backup_status")["configuration"]["replica_enabled"])
             copies = client.call("backup_inventory")["replica_copies"]
             self.assertTrue(any(c["kind"] == "payload_snapshot" and c["state"] == "current" for c in copies))
         self.assertTrue(self.authorization() == prior_secrets)
@@ -741,9 +781,11 @@ class PhysicalAppendWindow(ReplicaRecoveryCommands):
             objects.close()
         with self.client() as client:
             self.disable_restored_replica(client)
-            history = released(client, client.call("get_history", logical_id=survivor, detail="index"))
+            history = released(client, client.call("get_history", logical_id=self.logical_id(survivor),
+                                                   detail="index"))
             self.assertTrue(history["restore_coverage"])
-            changed = released(client, client.call("get_history", logical_id=corrected, detail="index"))
+            changed = released(client, client.call("get_history", logical_id=self.logical_id(corrected),
+                                                   detail="index"))
             self.assertTrue(any("replacement missing since restore" in c.get("replacement", "")
                                 for r in changed["revisions"] for c in r["controls"]))
             missing, = self.sql_target("SELECT missing_references FROM canonical.restore_record")
@@ -851,6 +893,7 @@ class VoidedHistoricalCut(TerminalRestoreFixture):
     def test_RL1k_l_voided_deletion_and_correction_never_apply_to_earlier_archive(self):
         self.enable()
         correction_target = self.capture()["result"]["result"]["revision_id"]
+        logical = self.sql("SELECT logical_id FROM canonical.record WHERE revision_id = %s", (correction_target,))[0][0]
         source, kit = self.make_archive()
         pending, fields = self.precondition_failure()
         self.inst.replica.hook = lambda _: None
@@ -866,7 +909,7 @@ class VoidedHistoricalCut(TerminalRestoreFixture):
         def competing_revision(point):
             if point == "replica.before_canonical":
                 def write(txn):
-                    txn.insert("record", {"revision_id": new_revision, "logical_id": correction_target,
+                    txn.insert("record", {"revision_id": new_revision, "logical_id": logical,
                                           "schema_version": 1, "kind": "event", "source_classes": ["R"],
                                           "home_scope": self.ids["scope"], "owner": self.ids["owner"],
                                           "prior_revision": correction_target})
@@ -891,7 +934,7 @@ class VoidedHistoricalCut(TerminalRestoreFixture):
         self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.control WHERE control_kind = 'correction'"),
                          [(0,)])
         self.assertEqual(self.sql_target("SELECT revision_id FROM canonical.record WHERE logical_id = %s",
-                                         (correction_target,)), [(correction_target,)])
+                                         (logical,)), [(correction_target,)])
 
 
 class RestoreVersusRestart(ReplicaRecoveryCommands):
@@ -909,25 +952,18 @@ class RestoreVersusRestart(ReplicaRecoveryCommands):
             positions.append(self.inst.logged.log.head)
         self.assertEqual(len(fail.fired), 2)
         self.assertEqual(self.inst.logged.log.local.frames(), self.inst.replica.log_copy.frames())
-        # The cloned machine keeps its own configured writer state. Its local log
-        # contains the interrupted prefix before the intact machine's restart.
-        clone = Path(self.root) / "clone"
-        clone.mkdir()
-        shutil.copytree(self.cfg.data_dir, clone / "d")
-        self.start_instance()
-        outcomes = self.inst.logged.log.resolved()
-        self.assertEqual([outcomes[p].body["kind"] for p in positions], ["commit", "void"])
-        self.assertEqual(outcomes[positions[-1]].body["reason_class"], "revision_changed")
-        self.assertEqual(self.call("set_scope_config", **requests[-1])["result"]["outcome"], "void")
+        # Keep the intact state for the ordinary-restart comparison. Restore
+        # must run first so it uses the live writer's original log in place.
+        original = Path(self.cfg.data_dir)
+        intact_data = Path(self.root) / "intact-data"
+        shutil.copytree(original, intact_data)
+        places = self.places()
+        intact_secrets = {name: credentials.read_credential(places.path(name)) for name in places.places()}
 
-        self.path = clone / "restore.toml"
-        raw = config.render(tenant=self.tenant, data_dir=str(clone / "d"), pg_socket_dir=str(clone / "pg"),
-                            socket=str(clone / "run" / "upmsd.sock"), pg_bin=PG_BIN,
-                            database=self.dbname, owner_dir=str(clone / "owner"), service_dir=str(clone / "services"))
-        self.path.write_bytes(raw)
-        self.product_cfg = config.parse(raw)
-        self.result(self.front("restore", "--fault-class", "corruption", "--archive", str(source),
-                               "--kit", str(kit), input_text="yes\n"))
+        self.lose_primary(lose_local=False)
+        staged = self.result(self.front("restore", "--fault-class", "corruption", "--archive", str(source),
+                                        "--kit", str(kit), input_text="yes\n"))
+        self.assertEqual(staged["state"], "replaying")
         self.start()
         self.assertEqual(self.sql_target("SELECT unresolved_entries FROM canonical.restore_record"), [(positions,)])
         from upms.crypto import LocalKeyStore
@@ -935,3 +971,17 @@ class RestoreVersusRestart(ReplicaRecoveryCommands):
         key = LocalKeyStore(self.product_cfg.key_store).get_secret(restore.LOG_KEY_SECRET)
         entries = restore._chain(key, Path(self.product_cfg.local_log).read_bytes(), torn_tail_allowed=False)
         self.assertFalse(any(entry.body.get("decides") in positions for entry in entries))
+
+        self.stop()
+        shutil.rmtree(original)
+        intact_data.rename(original)
+        for name, value in intact_secrets.items():
+            path = places.path(name)
+            os.unlink(path)
+            credentials._write_secret(path, value)
+        self.primary.resume()
+        self.start_instance()
+        outcomes = self.inst.logged.log.resolved()
+        self.assertEqual([outcomes[p].body["kind"] for p in positions], ["commit", "void"])
+        self.assertEqual(outcomes[positions[-1]].body["reason_class"], "revision_changed")
+        self.assertEqual(self.call("set_scope_config", **requests[-1])["result"]["outcome"], "void")

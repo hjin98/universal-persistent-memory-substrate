@@ -7,6 +7,7 @@ from threading import Event
 
 import psycopg
 
+from . import crypto
 from .errors import UpmsError
 from .recovery_log import CopyUnavailable, LogError, authenticated_prefix
 

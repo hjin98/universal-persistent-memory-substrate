@@ -848,6 +848,18 @@ class ReplicaMarkerLogic(unittest.TestCase):
 
 
 class ReplicaKmsLogic(unittest.TestCase):
+    def test_X18_without_replacement_standby_keeps_replica_enabled_but_unavailable(self):
+        core = replica.Core(None, None, None)
+
+        with self.assertRaises(crypto.KmsUnavailable):
+            core.enable(None)
+        self.assertTrue(core.active)
+        self.assertFalse(core.kms_ready)
+        with self.assertRaises(UpmsError) as refused:
+            with core.transaction(None, "fixture"):
+                self.fail("a write must wait for a replacement standby")
+        self.assertEqual(refused.exception.code, "replica_unavailable")
+
     def test_X18_second_file_has_complete_state_after_primary_key_store_loss(self):
         with tempfile.TemporaryDirectory(prefix="urk") as root:
             primary = crypto.LocalKeyStore(os.path.join(root, "primary"))

@@ -575,12 +575,6 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
                                         places=places, remote=remote, hook=hook)
     try:
         conn = committer._connection()
-        # The archived catalogue can still name published segments whose serving bodies were omitted.
-        if conn.execute("SELECT 1 FROM canonical.segment WHERE tenant_id = %s AND state = 'published' LIMIT 1",
-                        (tenant,)).fetchone():
-            committer.internal(lambda txn: txn.conn.execute(
-                "UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND state = 'published'",
-                (tenant,)))
         report = replay(ops, restore_id, head)
         hook("restore.after_replay")
         if scratch:

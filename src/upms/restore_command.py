@@ -363,7 +363,7 @@ def _stop_live(cfg, validated, args):
         proof = getpass.getpass("Live owner credential: ").strip()
     except EOFError:
         raise UpmsError("forbidden", reason="reauthentication_required") from None
-    with Client.from_places(cfg.socket, places, "cli").connect() as client:
+    with Client.from_places(cfg.socket, places, "cli") as client:
         return client.call("restore_prepare_live", credential=proof, reason=args.reason, confirmed=True,
                            archive_id=validated.archive_id, cut=validated.manifest["cut"],
                            signing_public=validated.kit_signing_public_key)
@@ -485,7 +485,13 @@ def main(cfg, argv):
         print(json.dumps(result, sort_keys=True))
         return 0
     except UpmsError as error:
-        print(f"upms: {error.code}", file=os.sys.stderr)
+        from .physical_restore import VERIFICATION_PARTS
+
+        part = error.fields.get("part")
+        if error.code == "archive_failed" and isinstance(part, str) and part in VERIFICATION_PARTS:
+            print(f"upms: {error.code} part={part}", file=os.sys.stderr)
+        else:
+            print(f"upms: {error.code}", file=os.sys.stderr)
     except recovery_log.LogError:
         print("upms: recovery_log_unavailable", file=os.sys.stderr)
     except (OSError, ValueError, psycopg.Error, subprocess.SubprocessError, delivery._Injected):

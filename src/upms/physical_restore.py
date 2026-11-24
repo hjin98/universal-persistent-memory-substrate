@@ -27,6 +27,12 @@ from .objectstore import ObjectStore, ObjectUnavailable
 _ISOLATE = "-c archive_mode=off -c synchronous_standby_names='' -c primary_conninfo='' -c primary_slot_name=''"
 
 
+VERIFICATION_PARTS = frozenset({
+    "physical_copy", "physical_layout", "recovery_cut", "wal_copy",
+    "key_inventory", "payload_snapshot", "payload_mirror", "tenant", "log_key",
+})
+
+
 def bad(part):
     return UpmsError("archive_failed", reason="verification_failed", part=part)
 
@@ -64,7 +70,8 @@ def _read_cut(path, identity):
                 or cut["wal"] != sorted(set(cut["wal"]))):
             raise ValueError
         at, due = (datetime.fromisoformat(cut[k]) for k in ("cut_at", "due"))
-        if at.utcoffset() is None or due.utcoffset() is None or due != at + replica_backup.RETENTION:
+        # The writer starts retention with custody, before it takes the matched cut.
+        if at.utcoffset() is None or due.utcoffset() is None or not at < due <= at + replica_backup.RETENTION:
             raise ValueError
     except (KeyError, ValueError, TypeError):
         raise bad("recovery_cut") from None

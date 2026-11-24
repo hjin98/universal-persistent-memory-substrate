@@ -49,7 +49,7 @@ serves ``ping`` and ``config_apply`` only; every other operation gets
 ``forbidden{reason: configuration_unapplied}`` (reading I-70).
 
 Every refusal is a D4 §18 code with content-free fields. An unexpected exception closes the
-connection and is logged by its type only, never its message.
+connection and is logged by type and source site, never its message.
 """
 from __future__ import annotations
 
@@ -93,6 +93,19 @@ def _log(event: str, **fields: object) -> None:
     """A content-free line on standard error."""
     parts = " ".join(f"{k}={v}" for k, v in fields.items())
     print(f"upmsd: {event} {parts}".rstrip(), file=sys.stderr, flush=True)
+
+
+def _log_exception(event: str, error: Exception) -> None:
+    """Report an exception class and source site without its message or local values."""
+    trace, site = error.__traceback__, None
+    while trace is not None:
+        module = trace.tb_frame.f_globals.get("__name__", "")
+        if module == "__main__":
+            module = __spec__.name if __spec__ is not None else ""
+        if module.startswith("upms."):
+            site = f"{module}:{trace.tb_lineno}"
+        trace = trace.tb_next
+    _log(event, kind=type(error).__name__, **({"site": site} if site is not None else {}))
 
 
 # ------------------------------------------------------------------ the instance
@@ -411,8 +424,9 @@ class Connection:
             if pending is None and op not in ("ping", "config_apply") and not self.daemon.configured():
                 raise UpmsError("forbidden", reason="configuration_unapplied")
             replica = self.daemon.instance.replica
-            if replica is not None and replica.startup_replay and op not in (
-                    "ping", "status", "backup_status", "backup_config_set"):
+            if (replica is not None and replica.startup_replay
+                    and op not in ("ping", "status", "backup_status", "backup_config_set")
+                    and not (op == "backup_inventory" and args.get("rescan", False) is False)):
                 if replica.log_conflicted:
                     raise PositionConflict("replica log requires recovery")
                 raise UpmsError("recovery_log_unavailable", pending=True)
@@ -734,6 +748,8 @@ class Connection:
 
     def _scope_control(self, args, operation):
         inst = self._backup_owner()
+        if inst.logged is None:
+            raise UpmsError("unsupported_in_slice")
         state = {k: v for k, v in args.items() if k != "request_id"}
         return _commit_result(inst.logged.run(principal=self.owner, request_id=_request(args),
                                               operation=operation, args=state))
@@ -1666,7 +1682,7 @@ class Daemon:
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:  # noqa: BLE001: content-free, then close
-            _log("internal_error", kind=type(e).__name__)
+            _log_exception("internal_error", e)
         finally:
             if conn.owner is not None:
                 conn.closed()
@@ -1894,4 +1910,8 @@ def _run_instance(cfg, args):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        _log_exception("startup_error", error)
+        raise SystemExit(3) from None

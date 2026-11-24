@@ -40,12 +40,13 @@ def provider_entries(conn, tenant, *, created_at=None):
             for rid, at, state, targets, scans, entries in rows]
 
 
-def holds_keys(conn, tenant, created_at):
+def holds_keys(conn, tenant, created_at=None):
+    """Report a possible key copy, optionally for a key created at a given time."""
     return conn.execute(
         "SELECT 1 FROM canonical.unresolved_copy WHERE tenant_id = %s"
-        " AND %s <= coalesce(custody_at, committed_at) AND (state = 'open'"
-        " OR residual_entries @> '[{\"may_exist\":true}]'::jsonb) LIMIT 1",
-        (tenant, created_at)).fetchone() is not None
+        " AND (%s::timestamptz IS NULL OR %s <= coalesce(custody_at, committed_at))"
+        " AND (state = 'open' OR residual_entries @> '[{\"may_exist\":true}]'::jsonb) LIMIT 1",
+        (tenant, created_at, created_at)).fetchone() is not None
 
 
 def target_history(conn, tenant):
