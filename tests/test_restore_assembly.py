@@ -658,6 +658,8 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
                 thread.start()
                 with Client.from_places(self.product_cfg.socket, self.places(), "cli") as client:
                     revision = self.capture(client)
+                    # A readable survivor keeps this explicit deletion off the bulk schedule.
+                    self.capture(client, "Synthetic survivor fixture.")
                     (payload,), = self.sql_target("SELECT payload_ref FROM canonical.event WHERE revision_id = %s",
                                                   (revision,))
                     source = self.backup(client)
@@ -684,7 +686,9 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
 
                     receipt = released(client, client.call("delete_confirm", request_id=new_id(),
                                                           confirmation_token=self.preview(client, revision)))
+                    self.assertEqual(receipt["status"], "serving_blocked")
                     fields = {"deletion_id": receipt["deletion_id"]}
+                    identity = (fields["deletion_id"],)
                     # Inject the verified exit of the ordinary archives. This
                     # isolates scratch custody from continuous archive/key retention.
                     writer = instance.archives.writer()
@@ -697,13 +701,17 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
                     self.assertTrue(copies)
                     self.assertFalse(any(copy["may_exist"] for copy in copies))
 
-                    for _ in range(32):
-                        instance.purge.tick()
-                        if self.sql_target("SELECT purged_position IS NOT NULL FROM canonical.deletion"
-                                           " WHERE deletion_id = %s", (fields["deletion_id"],)) == [(True,)]:
-                            break
-                    else:
-                        self.fail("live purge did not finish")
+                    self.assertEqual(self.sql_target(
+                        "SELECT state, bulk, execute_at IS NULL, barrier_ack_at IS NOT NULL,"
+                        " jsonb_array_length(rewrite_segments) FROM canonical.deletion WHERE deletion_id = %s",
+                        identity), [("serving_blocked", False, True, True, 0)])
+                    instance.purge.tick()
+                    self.assertEqual(self.sql_target(
+                        "SELECT state FROM canonical.deletion WHERE deletion_id = %s", identity), [("purging",)])
+                    instance.purge.tick()
+                    self.assertEqual(self.sql_target(
+                        "SELECT purged_position IS NOT NULL FROM canonical.deletion WHERE deletion_id = %s",
+                        identity), [(True,)])
                     # Run completion again after the live purge and ordinary
                     # archive exits. Observe both durable and public states.
                     instance.purge.tick()
