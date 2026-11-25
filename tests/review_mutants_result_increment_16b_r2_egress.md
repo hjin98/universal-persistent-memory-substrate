@@ -1,0 +1,20 @@
+# Mutant run: increment 16b's mutants on tools/egress/guard.c, each on its own copy, Unix host
+
+- Runner: `.dev/wip/c16b/inplace.py`. Every run, the control included, compiles a fresh copy of `tools/egress` named by `UPMS_MUTANT_EGRESS_TOOLS`; the repository's file is not edited
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `8e01e11437098b0711b6a1f9e6317f9387839844b4394c7a57ce7ce33e1d7a43`
+- `tools/egress/guard.c` SHA-256 (unmutated): `6733497b89888104941e6b94d607c95a128b7101d1ef9244254291e691cbb795`
+- `tests/test_increment16b.py` SHA-256 (unmutated): `9b4704e13aa05d3e8c1f28d326a0daf72652388961663e37d2d786cd0e6216d5`
+- Unchanged control (`tests.test_increment16b`): OK. A control that passes with skipped tests still passes; a mutant aimed at a skipped test shows as survived, not killed
+- A row whose only intended failure is a compiler or setup error is a setup failure, not a kill
+
+| Mutant | Finding | File | Intended test | Failing intended test and its assertion | Outcome |
+| --- | --- | --- | --- | --- | --- |
+| `c16b_egress_native_does_not_fail_case` | Profile §3.1: denied descendant attempt fails | `../tools/egress/guard.c` | `test_profile_egress_kernel_notifier_catches_descendant_and_inherits_telemetry` | FAIL: test_profile_egress_kernel_notifier_catches_descendant_and_inherits_telemetry: AssertionError: 0 != 126 : upms egress: denied_syscalls=1 | **killed** |
+| `c16b_egress_child_telemetry_enabled` | Profile §3.1: child starts with telemetry disabled | `../tools/egress/guard.c` | `test_profile_egress_kernel_notifier_catches_descendant_and_inherits_telemetry` | FAIL: test_profile_egress_kernel_notifier_catches_descendant_and_inherits_telemetry: AssertionError | **killed** |
+| `c16br1_egress_compat_kill_unobserved` | A01: compat refusal is counted before the workload's parent reaps | `../tools/egress/guard.c` | `test_profile_egress_counts_denied_abi_even_when_parent_consumes_child_status` | FAIL: test_profile_egress_counts_denied_abi_even_when_parent_consumes_child_status: AssertionError: 0 != 126 : upms egress: denied_syscalls=0 | **killed** |
+| `c16br1_egress_x32_kill_unobserved` | A01: x32 refusal is counted before the workload's parent reaps | `../tools/egress/guard.c` | `test_profile_egress_counts_denied_abi_even_when_parent_consumes_child_status` | FAIL: test_profile_egress_counts_denied_abi_even_when_parent_consumes_child_status: AssertionError: 0 != 126 : upms egress: denied_syscalls=0 | **killed** |
+| `c16br1_egress_inherited_fds` | C11: inherited descriptors are closed on exec | `../tools/egress/guard.c` | `test_profile_egress_closes_inherited_descriptors_except_endpoint_role` | FAIL: test_profile_egress_closes_inherited_descriptors_except_endpoint_role: AssertionError; FAIL: test_profile_egress_closes_inherited_descriptors_except_endpoint_role: AssertionError | **killed** |
+| `c16br1_egress_closes_declared_role` | C11: the declared endpoint role survives exec | `../tools/egress/guard.c` | `test_profile_egress_closes_inherited_descriptors_except_endpoint_role` | FAIL: test_profile_egress_closes_inherited_descriptors_except_endpoint_role: AssertionError | **killed** |
+| `c16br1_egress_merges_netlink` | C11: denied netlink is counted separately | `../tools/egress/guard.c` | `test_profile_egress_denies_and_classifies_netlink_separately` | FAIL: test_profile_egress_denies_and_classifies_netlink_separately: AssertionError: 126 != 0 : upms egress: denied_syscalls=1 | **killed** |
+| `c16br2_egress_allows_seccomp_install` | N3: a descendant's seccomp call is counted and refused | `../tools/egress/guard.c` | `test_profile_egress_denies_descendant_filter_installation` | FAIL: test_profile_egress_denies_descendant_filter_installation: AssertionError: 0 != 126 : upms egress: denied_syscalls=0 | **killed** |
+| `c16br2_egress_allows_prctl_filter_install` | N3: a descendant's filter-install prctl is counted and refused | `../tools/egress/guard.c` | `test_profile_egress_denies_descendant_filter_installation` | FAIL: test_profile_egress_denies_descendant_filter_installation: AssertionError: 0 != 126 : upms egress: denied_syscalls=0 | **killed** |
