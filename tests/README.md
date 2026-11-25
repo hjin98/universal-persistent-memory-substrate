@@ -455,3 +455,10 @@ W-17/X31(b) still needs the 11 retrieval plan's internal-token accounting. W-27/
 | F-I10B3-A01 | `RoundThreeCarry.test_X27_A01_carried_plaintext_is_released_before_new_inputs_are_embedded`: weak references to every carried vector are dead when the MERGE embeds its first new input | `c10b_r3_carry_keeps_plaintext` |
 | F-I10B3-A02 | `RoundThreeLabels.test_T55_A02_transient_failure_is_retried_after_backoff_and_does_not_block_others`: a transient failure gets a retry time, a later label is embedded, nothing is pending before the retry time, and the label is embedded after it | `c10b_r3_transient_is_terminal` |
 | F-I10B3-A03 | `RoundThreeLabels.test_T55_A03_pending_stored_vector_is_reported_as_unevaluated`: a candidate without a stored vector yields `stored_vector_unavailable`; after embedding, none | `c10b_r3_missing_vectors_unreported` |
+
+#### Increment 10b round-four review repair (written by Claude under D-147)
+
+| Finding | Test (`tests/test_increment10b_db.py`) | Mutant |
+| --- | --- | --- |
+| F-I10B4-A01 | `RoundFourLabels.test_T55_R4A01_high_attempt_failure_still_advances_and_later_labels_progress`: from 1,020 recorded attempts, another failure commits, moves `retry_after` into the future, and a later label is embedded | `c10b_r4_backoff_unbounded_exponent` |
+| F-I10B4-A02 | `RoundFourLabels.test_T55_R4A02_retried_offer_reports_current_vector_availability`: a retried offer recomputes `stored_vector_unavailable` from the current population instead of releasing the stored flag | `c10b_r4_release_stored_flag` |

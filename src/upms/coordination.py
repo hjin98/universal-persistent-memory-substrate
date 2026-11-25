@@ -667,6 +667,32 @@ def attribution(principal, session):
     return principal if session is None else f"session:{session}"
 
 
+def _released_unevaluated(conn, committer, caller, offer, scopes):
+    """An offer's unevaluated criteria as released now, under current eligibility.
+
+    A stored reason that does not depend on the comparison population (the reserve, the
+    lane, capture priority, the deadline or the label's length) is released as stored.
+    `stored_vector_unavailable` is recomputed over the caller's currently readable
+    population and the named key, so it never reflects a candidate the caller can no
+    longer read (F-I10B4-A02)."""
+    out = []
+    for entry in offer.get("criteria_unevaluated") or []:
+        if entry.get("reason") != "stored_vector_unavailable":
+            out.append(entry)
+            continue
+        vectors = _label_vectors(conn, committer)
+        missing = any(home in scopes and not vectors(other)
+                      for _revision, other, _author, _session, home in
+                      _open_rows(conn, committer, caller, offer["kind"]))
+        named = offer["key"].get("key_id") if isinstance(offer.get("key"), dict) else None
+        if not missing and named is not None:
+            known = load_key(conn, committer, caller, named)
+            missing = known is not None and not vectors(known)
+        if missing:
+            out.append(entry)
+    return out
+
+
 def offer_result(delivery, server_key, caller, connection_id, process_id, result, *,
                  scope, task_ref, max_content, continuation):
     """Release a stored offer under current eligibility, recording each page as proof."""
@@ -694,8 +720,10 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
     def build(bound, release_id):
         with reads_snapshot(committer) as conn:
             items = list(offer_items(conn, committer, caller, offer["kind"], set(offer["similar_open_records"])))
+            unevaluated = _released_unevaluated(conn, committer, caller, offer, scopes)
         items = [(item, refs) for item, refs, home in items if home in scopes]
-        fingerprint = hashlib.sha256(canonical.dumps([item for item, _ in items])).hexdigest()
+        fingerprint = hashlib.sha256(canonical.dumps(
+            [item for item, _ in items] + ([unevaluated] if unevaluated else []))).hexdigest()
         if expected is not None and fingerprint != expected:
             raise UpmsError("position_unsatisfied", reason="offer_projection_changed")
         total = len(items)
@@ -707,7 +735,6 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
                 position=0, bind=caller.session_id, extra={"o": offer_id, "n": end, "f": fingerprint})
             rows = [item for item, _ in items[start:end]]
             counts = {"returned": len(rows), "total": total, "remaining": total - end}
-            unevaluated = offer.get("criteria_unevaluated")
             result = render({"key_offer": {"offer_id": offer_id, "similar_open_records": rows,
                                            "continuation_token": token, **counts,
                                            **({"criteria_unevaluated": unevaluated} if unevaluated else {})}})
@@ -724,8 +751,11 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
         def validate(txn):
             live = list(offer_items(txn.conn, committer, caller, offer["kind"], set(offer["similar_open_records"])))
             current = [item for item, _, home in live if home in scopes]
+            # Revalidate the released diagnostic too, under the release transaction's view.
+            flag = _released_unevaluated(txn.conn, committer, caller, offer, scopes)
+            current_print = hashlib.sha256(canonical.dumps(current + ([flag] if flag else []))).hexdigest()
             fresh = committer.open_result(txn.conn, offer_id).get("offer")
-            if fresh != offer or hashlib.sha256(canonical.dumps(current)).hexdigest() != fingerprint:
+            if fresh != offer or current_print != fingerprint:
                 raise release.Reassemble()
 
         return Content(text, refs, "cut" if token else "complete", None, counts, result=result,

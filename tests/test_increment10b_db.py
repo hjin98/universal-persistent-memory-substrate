@@ -7,7 +7,7 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from upms import archive, authz, config, delivery, embedding, index, lexical, reads, similarity, worker
+from upms import archive, authz, config, delivery, embedding, index, label_index, lexical, reads, similarity, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD
@@ -854,3 +854,43 @@ class RoundThreeCarry(EmbeddingCase):
             self.build(MERGE, tier="A")
         self.assertTrue(refs, "the MERGE must carry at least one prior vector")
         self.assertEqual(alive_at_first_input, [0])
+
+
+class RoundFourLabels(EmbeddingCase):
+    """Round-four repairs (Claude's own, D-147)."""
+
+    def test_T55_R4A01_high_attempt_failure_still_advances_and_later_labels_progress(self):
+        worn = self.create(key="worn coordination label")
+        self.sql("INSERT INTO serving.a_label (tenant_id, revision_id, binding, reason, retry_after, attempts)"
+                 " VALUES (%s, %s, %s, 'embedding_inference', clock_timestamp() - interval '1 second', 1020)",
+                 (self.tenant, worn["key_id"], label_index._PURPOSE))
+        model = self.model_binding.get()
+        with patch.object(model, "query",
+                          side_effect=UpmsError("payload_unavailable", reason="embedding_inference")):
+            self.assertTrue(self.d._embed_labels_once())
+        (due_later, attempts), = self.sql(
+            "SELECT retry_after > clock_timestamp(), attempts FROM serving.a_label WHERE revision_id = %s",
+            (worn["key_id"],))
+        self.assertTrue(due_later)
+        self.assertEqual(attempts, 1021)
+        fresh = self.create(key="fresh coordination label")
+        self.assertTrue(self.d._embed_labels_once())
+        self.assertEqual(self.sql("SELECT sealed IS NOT NULL FROM serving.a_label WHERE revision_id = %s",
+                                  (fresh["key_id"],)), [(True,)])
+
+    def test_T55_R4A02_retried_offer_reports_current_vector_availability(self):
+        self.create(key="unembedded retry database")
+        args = {"kind": "commitment", "key": "unembedded retry storage", "value": "implementation due",
+                "declarations": NONE}
+        request = new_id()
+        first = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+        self.assertIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"},
+                      first["key_offer"].get("criteria_unevaluated") or [])
+        # The class shares its database: make any waiting retry due, then embed everything.
+        self.sql("UPDATE serving.a_label SET retry_after = clock_timestamp() - interval '1 second'"
+                 " WHERE retry_after IS NOT NULL")
+        while self.d._embed_labels_once():
+            pass
+        retried = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+        self.assertEqual(retried["key_offer"]["offer_id"], first["key_offer"]["offer_id"])
+        self.assertNotIn("criteria_unevaluated", retried["key_offer"])

@@ -79,6 +79,10 @@ TERMINAL_REASONS = frozenset({"embedding_input_too_long", "key", "integrity"})
 # capped exponential backoff, while later labels proceed.
 TRANSIENT_REASONS = frozenset({"embedding_inference"})
 RETRY_BASE_SECONDS, RETRY_MAX_SECONDS = 30, 3600
+# 30 s * 2**7 = 3840 s already exceeds the cap, so the exponent is bounded before
+# exponentiation and arithmetic cannot overflow (F-I10B4-A01).
+RETRY_MAX_EXPONENT = 7
+ATTEMPTS_MAX = 1_000_000
 
 
 def _record(txn, job, outcome, reason=None):
@@ -149,10 +153,10 @@ def run_once(committer, local_model, processing, hook):
                     "INSERT INTO serving.a_label AS a (tenant_id, revision_id, binding, reason, retry_after, attempts)"
                     " VALUES (%s,%s,%s,%s, CASE WHEN %s THEN clock_timestamp() + make_interval(secs => %s) END, 1)"
                     " ON CONFLICT (tenant_id, revision_id, binding) DO UPDATE SET reason = EXCLUDED.reason,"
-                    " attempts = a.attempts + 1, retry_after = CASE WHEN %s THEN clock_timestamp()"
-                    " + make_interval(secs => least(%s, %s * power(2, a.attempts))) END",
-                    (tenant, job.revision, _PURPOSE, reason, transient, RETRY_BASE_SECONDS,
-                     transient, RETRY_MAX_SECONDS, RETRY_BASE_SECONDS))
+                    " attempts = least(a.attempts + 1, %s), retry_after = CASE WHEN %s THEN clock_timestamp()"
+                    " + make_interval(secs => least(%s, %s * power(2, least(a.attempts, %s)))) END",
+                    (tenant, job.revision, _PURPOSE, reason, transient, RETRY_BASE_SECONDS, ATTEMPTS_MAX,
+                     transient, RETRY_MAX_SECONDS, RETRY_BASE_SECONDS, RETRY_MAX_EXPONENT))
                 _record(txn, job, "failed", reason)
 
             committer.internal(refuse)

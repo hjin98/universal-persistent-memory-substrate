@@ -3822,6 +3822,12 @@ MUTANTS += [
     ("c10b_r3_missing_vectors_unreported", "A03: a pending or refused stored vector is reported",
      "upms/coordination.py", [('                "stored_vector_unavailable" if incomplete else None)', '                None)')],
      ["test_T55_A03_pending_stored_vector_is_reported_as_unevaluated"]),
+    ("c10b_r4_backoff_unbounded_exponent", "A01: the capped backoff cannot overflow",
+     "upms/label_index.py", [('power(2, least(a.attempts, %s))', 'power(2, a.attempts + 0 * %s)')],
+     ["test_T55_R4A01_high_attempt_failure_still_advances_and_later_labels_progress"]),
+    ("c10b_r4_release_stored_flag", "A02: a population-dependent flag is recomputed at release",
+     "upms/coordination.py", [('        if entry.get("reason") != "stored_vector_unavailable":', '        if True:')],
+     ["test_T55_R4A02_retried_offer_reports_current_vector_availability"]),
 ]
 
 
