@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -34,38 +34,73 @@ class OwnerTransport:
 
 
 class DaemonBranches(test_lifecycle.LifecycleCase):
-    def direct_cli(self, argv, data=""):
+    def direct_cli(self, argv, data="", *, operation=None):
         transport = OwnerTransport(self)
-        out = io.StringIO()
-        with patch.object(cli, "_client", return_value=nullcontext(transport)), patch.object(cli.config, "load"), \
-                patch.object(cli, "disable_dumps"), patch("sys.stdin", io.StringIO(data)), redirect_stdout(out):
-            self.assertEqual(cli.main(argv), 0)
+        out, err = io.StringIO(), io.StringIO()
+        settings = self.inst.cfg.settings()
+        settings.pop("schema")
+        sessions = settings.pop("sessions")
+        with tempfile.TemporaryDirectory(dir=self.root) as root:
+            path = Path(root) / "config.toml"
+            path.write_bytes(cli.config.render(**settings, **sessions))
+            with patch.object(cli, "_client", return_value=nullcontext(transport)), \
+                    patch.object(cli, "disable_dumps"), patch("sys.stdin", io.StringIO(data)), \
+                    redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["--config", str(path), *argv])
+        if operation is not None:
+            self.assertEqual(transport.calls[:1], [operation])
+        self.assertEqual(code, 0, err.getvalue())
         return out.getvalue(), transport.calls
 
-    def test_X23_V66_owner_command_routes_to_authenticated_handlers(self):
-        revision = self.direct("16b owner command fixture")
-        self.direct("another record")
-        logical = self.logical(revision)
-        for argv, route, fields in [
-            (["history", logical], "get_history", ""),
-            (["overview", "--level", "L1"], "get_overview", ""),
-            (["evidence", revision], "get_evidence", ""),
-            (["expand", revision], "expand", ""),
-            (["suppress"], "suppress", json.dumps({"target_revision": revision})),
-            (["lift-suppression"], "lift_suppression", json.dumps({"target_revision": revision})),
-            (["correct"], "correct", json.dumps({"target_revision": revision, "replacement": "Corrected fixture"})),
-            (["explain-capture"], "explain_capture", ""),
-            (["backup", "status"], "backup_status", ""),
-            (["backup", "inventory"], "backup_inventory", ""),
-            (["config", "apply"], "config_apply", ""),
-        ]:
-            with self.subTest(argv=argv):
-                _, trace = self.direct_cli(argv, fields)
-                self.assertEqual(trace[0], route)
-        replacement = self.sql("SELECT revision_id FROM canonical.record WHERE prior_revision = %s", (revision,))[0][0]
-        _, trace = self.direct_cli(["redact"], json.dumps(
-            {"event_revision": replacement, "remove_spans": [{"byte_start": 0, "byte_end": 2}]}))
-        self.assertEqual(trace[0], "redact")
+    def test_X23_V66_owner_history_route(self):
+        revision = self.direct("history route fixture")
+        self.direct_cli(["history", self.logical(revision)], operation="get_history")
+
+    def test_X23_V66_owner_overview_route(self):
+        self.direct("overview route fixture")
+        self.direct_cli(["overview", "--level", "L1"], operation="get_overview")
+
+    def test_X23_V66_owner_evidence_route(self):
+        revision = self.direct("evidence route fixture")
+        self.direct_cli(["evidence", revision], operation="get_evidence")
+
+    def test_X23_V66_owner_expand_route(self):
+        revision = self.direct("expand route fixture")
+        self.direct_cli(["expand", revision], operation="expand")
+
+    def test_X23_V66_owner_suppress_route(self):
+        revision = self.direct("suppress route fixture")
+        self.direct_cli(["suppress"], json.dumps({"target_revision": revision}), operation="suppress")
+
+    def test_X23_V66_owner_lift_suppression_route(self):
+        revision = self.direct("lift-suppression route fixture")
+        self.applied("suppress", revision, conn=self.connection("cli"))
+        self.direct_cli(["lift-suppression"], json.dumps({"target_revision": revision}), operation="lift_suppression")
+
+    def test_X23_V66_owner_correct_route(self):
+        revision = self.direct("correct route fixture")
+        self.direct_cli(["correct"], json.dumps({"target_revision": revision, "replacement": "Corrected fixture"}),
+                        operation="correct")
+
+    def test_X23_V66_owner_redact_route(self):
+        revision = self.direct("redact route fixture")
+        replacement = self.applied("correct", revision, conn=self.connection("cli"),
+                                   replacement="Corrected fixture")["revision_id"]
+        self.direct_cli(["redact"], json.dumps(
+            {"event_revision": replacement, "remove_spans": [{"byte_start": 0, "byte_end": 2}]}), operation="redact")
+
+    def test_X23_V66_owner_explain_capture_route(self):
+        self.direct_cli(["explain-capture"], operation="explain_capture")
+
+    def test_X23_V66_owner_backup_status_route(self):
+        self.direct_cli(["backup", "status"], operation="backup_status")
+
+    def test_X23_V66_owner_backup_inventory_route(self):
+        self.direct_cli(["backup", "inventory"], operation="backup_inventory")
+
+    def test_X23_V66_owner_config_apply_route(self):
+        out, _ = self.direct_cli(["config", "apply"], operation="config_apply")
+        self.assertIn(f"unchanged; digest {self.inst.cfg.digest}", out)
 
     def test_C1_T64_declared_file_accepts_above_inline_and_keeps_only_R(self):
         raw = b"plain text. " * ((1 << 20) // 12 + 2)
