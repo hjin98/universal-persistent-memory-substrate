@@ -46,7 +46,7 @@ from dataclasses import dataclass
 import psycopg
 from cryptography.exceptions import InvalidTag
 
-from . import authz, checkpoint, crypto, tokens
+from . import authz, checkpoint, crypto, embedding, tokens
 from .capture import _publish_ref, parse_payload_ref
 from .committer import Committer
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, Delivery, NothingFits, Outbound, render
@@ -97,6 +97,7 @@ class Target:
     processing: list[tuple]            # (kind, program_version, outcome) of readable processing over it
     session_id: str | None = None
     suppressed: bool = False
+    embedding_exclusion: str | None = None
 
 
 def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision: object) -> Target:
@@ -127,8 +128,11 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
     key = None if row[4] is None else (row[4], row[5], bytes(row[6]), row[7])
     from .lifecycle import suppressed
 
+    exclusion = conn.execute("SELECT reason FROM serving.a_unprocessed WHERE tenant_id = %s AND scope_id = %s"
+                             " AND embedding_version = %s AND revision_id = %s",
+                             (tenant, row[0], embedding.SERVED.identity, revision)).fetchone()
     return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing,
-                  row[10], suppressed(conn, tenant, revision))
+                  row[10], suppressed(conn, tenant, revision), exclusion[0] if exclusion else None)
 
 
 def read_snapshot(conninfo: str) -> psycopg.Connection:
@@ -285,7 +289,8 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
                           "timeout": False},
             "processing": {"by_version": [{"kind": k, "version": v, "outcome": o} for k, v, o in t.processing],
                            "unprocessed": {"revision": revision, "spans": ends, "for": ["index", "embedding"],
-                                           "language_und_spans": und},
+                                           "language_und_spans": und,
+                                           **({"embedding_reason": t.embedding_exclusion} if t.embedding_exclusion else {})},
                            "not_evaluated": NOT_EVALUATED},
             "availability": {"unavailable_bytes": _n(0, "byte"), "deletion_markers": _n(0, "record"),
                              "private_source_endpoints": _n(0, "record")},

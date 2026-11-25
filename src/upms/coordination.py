@@ -6,7 +6,7 @@ import hmac
 import json
 import re
 import unicodedata
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from itertools import combinations
@@ -14,9 +14,9 @@ from itertools import combinations
 from cryptography.exceptions import InvalidTag
 from psycopg.types.range import TimestamptzRange
 
-from . import embedding
+from . import embedding, label_index
 from . import authz, bcp47, canonical, capture, crypto, release, rendering, sessions
-from .committer import CommitResult
+from .committer import CommitResult, request_ref
 from .errors import UpmsError
 from .ids import is_id, new_id
 from .index_jobs import ensure_scope_index_key
@@ -75,22 +75,17 @@ def similar(left, right, *, check=None, label_score=None):
     return similarity_criterion(left, right, check=check, label_score=label_score) is not None
 
 
-def _label_scores(conn, committer):
-    model = getattr(committer, "label_model", None)
-    if model is None:
-        return lambda *_: None
-    labels = embedding.Labels(model)
-    permissions = {}
+def _label_vectors(conn, committer):
+    if getattr(committer, "label_model", None) is None:
+        return lambda key: ()
+    cache = {}
 
-    def for_scopes(*scopes):
-        for scope in scopes:
-            if scope not in permissions:
-                permissions[scope] = embedding.policy(conn, committer.tenant_id, scope) is not None
-            if not permissions[scope]:
-                return None
-        return labels.score
+    def get(key):
+        if key.revision not in cache:
+            cache[key.revision] = label_index.load(conn, committer, key)
+        return cache[key.revision]
 
-    return for_scopes
+    return get
 
 
 def _invalid(reason):
@@ -443,27 +438,64 @@ def offer_items(conn, committer, caller, kind, candidates):
                "kind": kind, "status": "open"}, [revision, key.revision], scope
 
 
-def _offer(txn, caller, scope, kind, key):
+def _prepare_offer(committer, caller, scope, request_id, args, processing):
+    model = getattr(committer, "label_model", None)
+    if model is None or processing is None or args.get("key_offer_ref") is not None:
+        return frozenset()
+    try:
+        if set(args) - RECORD_FIELDS or args.get("kind") not in KINDS:
+            return frozenset()
+        tags = _tags(args)
+        if not set(tags) <= embedding.SATISFIED_TAGS:
+            return frozenset()
+        key = _key_input(args.get("key"))
+        if "label" not in key and "key_id" not in key:
+            return frozenset()
+        value = _string(args.get("value"), "value", capture.MAX_INLINE_BYTES)
+        capture._limits(value.encode("utf-8"))
+        with reads_snapshot(committer) as conn:
+            tenant = committer.tenant_id
+            committer.check_open(scope)
+            capture._authorize(conn, caller, scope, tenant)
+            if caller.session_id is not None:
+                capture._session_is_callers(conn, caller, tenant)
+            _declarations(conn, caller, args)
+            if (embedding.policy(conn, tenant, scope) is None or conn.execute(
+                    "SELECT 1 FROM canonical.idempotency WHERE tenant_id = %s AND principal = %s AND request_ref = %s",
+                    (tenant, caller.principal, request_ref(committer.request_key, tenant, caller.principal, request_id))).fetchone()):
+                return frozenset()
+            vectors = _label_vectors(conn, committer)
+            known = load_key(conn, committer, caller, key["key_id"]) if "key_id" in key else None
+            if "key_id" in key and known is None:
+                return frozenset()
+            source = vectors(known) if known is not None else ()
+            candidates = [(rev, vectors(other)) for rev, other, *_ in
+                          _open_rows(conn, committer, caller, args["kind"])]
+        if "label" in key and any(vector for _, vector in candidates):
+            source = (embedding.request_vector(model, processing, normalized(key["label"])),)
+        return frozenset(rev for rev, vector in candidates if label_index.matches(source, vector))
+    except UpmsError:
+        # The commit preserves validation and the three non-embedding criteria.
+        return frozenset()
+
+
+def _offer(txn, caller, scope, kind, key, semantic, tags):
+    known = None
     if "key_id" in key:
         known = load_key(txn.conn, txn._committer, caller, key["key_id"])
         if known is None:
             raise UpmsError("not_found_or_unauthorized")
         terms = known.terms()
-        labels = list(known.labels.values())
-        label_scope = known.scope
     else:
         terms = [key.get("label", key.get("identifier"))]
-        labels = [key["label"]] if "label" in key else []
-        label_scope = scope
-    scores = _label_scores(txn.conn, txn._committer)
+    conn, committer = txn.conn, txn._committer
+    semantic_enabled = (semantic and set(tags) <= embedding.SATISFIED_TAGS
+                        and embedding.policy(conn, committer.tenant_id, scope) is not None
+                        and (known is None or label_index.permitted(conn, committer, known)))
     refs = []
-    for revision, other, _, _, other_scope in _open_rows(txn.conn, txn._committer, caller, kind):
-        if any(similar(term, value) for term in terms for value in other.terms()):
-            refs.append(revision)
-            continue
-        score = scores(scope, label_scope, other_scope) if labels else None
-        if score is not None and any(similarity_criterion(label, other_label, label_score=score)
-                                     for label in labels for other_label in other.labels.values()):
+    for revision, other, *_ in _open_rows(conn, committer, caller, kind):
+        if (any(similar(term, value) for term in terms for value in other.terms())
+                or (semantic_enabled and revision in semantic and label_index.permitted(conn, committer, other))):
             refs.append(revision)
     return {"offer": {"scope": scope, "kind": kind, "key": key, "session_id": caller.session_id,
                       "similar_open_records": refs}}
@@ -507,7 +539,9 @@ def _admit_offer(txn, caller, scope, kind, key, offer_id):
         raise _invalid("key_offer_incomplete")
 
 
-def record(committer, caller, scope, request_id, args, transmitter):
+def record(committer, caller, scope, request_id, args, transmitter, *, processing=None):
+    semantic = _prepare_offer(committer, caller, scope, request_id, args, processing)
+
     def apply(txn):
         if set(args) - RECORD_FIELDS or args.get("kind") not in KINDS:
             raise _invalid("coordination")
@@ -517,7 +551,7 @@ def record(committer, caller, scope, request_id, args, transmitter):
         value = _string(args.get("value"), "value", capture.MAX_INLINE_BYTES)
         capture._limits(value.encode("utf-8"))
         if offer_id is None:
-            return _offer(txn, caller, scope, kind, key)
+            return _offer(txn, caller, scope, kind, key, semantic, _tags(args))
         _admit_offer(txn, caller, scope, kind, key, offer_id)
         choice = args.get("key_choice")
         if not isinstance(choice, dict) or len(choice) != 1:
@@ -575,7 +609,7 @@ def record(committer, caller, scope, request_id, args, transmitter):
         return {"revision_id": revision, "key_id": registry.key_id, "status": "open",
                 "conflict": prior is not None and not applied, "source_classes": classes}
 
-    with ExitStack() as disk_writes:
+    with (processing.capture() if processing is not None else nullcontext()), ExitStack() as disk_writes:
         return _write(committer, caller, scope, request_id, "record_coordination", args, apply)
 
 
@@ -836,7 +870,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         records.append(ProjectedRecord(rev, content, sources, rev if key_deleted else key_id,
                                        rev if key_deleted else key_rev, key, scope, value))
 
-    relations = _relationships(records, check, revision, label_scores=_label_scores(conn, committer))
+    relations = _relationships(records, check, revision, label_vectors=_label_vectors(conn, committer))
 
     for act, target, status, owner, session in conn.execute(
             "SELECT a.revision_id, a.target_ref, a.requested_status, r.owner, a.session_id"
@@ -867,7 +901,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         yield row.revision, row.content, row.sources, row.scope
 
 
-def _relationships(records, check, revision=None, *, label_scores=None):
+def _relationships(records, check, revision=None, *, label_vectors=None):
     open_rows, relations = [], {}
     target = None
     for row in records:
@@ -901,10 +935,10 @@ def _relationships(records, check, revision=None, *, label_scores=None):
                                     (first.revision, first.key_revision), unknown=unknown)
         key, other_key = first.key, second.key
         if not same and key is not None and other_key is not None:
-            if key.system is None and other_key.system is None and any(
-                    similar(a, b, check=check, label_score=label_scores(key.scope, other_key.scope)
-                            if label_scores else None)
-                    for a in key.labels.values() for b in other_key.labels.values()):
+            if key.system is None and other_key.system is None and (
+                    any(similar(a, b, check=check, label_score=None)
+                        for a in key.labels.values() for b in other_key.labels.values())
+                    or (label_vectors is not None and label_index.matches(label_vectors(key), label_vectors(other_key)))):
                 first_rel.duplicate(second.revision, other_key.revision)
                 if second_rel is not None:
                     second_rel.duplicate(first.revision, key.revision)

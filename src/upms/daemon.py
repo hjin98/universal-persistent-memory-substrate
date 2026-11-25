@@ -71,6 +71,7 @@ from dataclasses import dataclass, field
 
 import psycopg
 
+from . import label_index
 from . import embedding
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
 from . import hostcheck, mirror, resources
@@ -170,6 +171,8 @@ class Instance:
         return self._server_key if self._server_key is not None else credentials.server_key(self.kms)
 
     def start(self) -> None:
+        if hasattr(self.committer, "label_model"):
+            self.committer.label_model.get()
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
             migrate.require_current(c)                   # §5.4: upmsd only checks the version
             pending = c.execute("SELECT restore_id, state FROM upms_meta.restore_state WHERE tenant_id = %s"
@@ -483,7 +486,7 @@ class Connection:
                     raise UpmsError("recovery_log_unavailable", pending=True, copy=copy, reason="copy_pending")
                 raise UpmsError("recovery_log_unavailable", pending=True)
             if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",
-                      "add_rendering", "record_coordination"):
+                      "add_rendering"):
                 with self.daemon.processing.capture():
                     return {"id": rid, "result": fn(self, args)}
             return {"id": rid, "result": fn(self, args)}
@@ -1036,7 +1039,8 @@ class Connection:
                 scope = result.result["offer"]["scope"]
             else:
                 write = coordination.record if operation == "record_coordination" else coordination.close
-                result = write(inst.committer, caller, scope, _request(args), logical, self.transmitter)
+                admission = {"processing": self.daemon.processing} if operation == "record_coordination" else {}
+                result = write(inst.committer, caller, scope, _request(args), logical, self.transmitter, **admission)
             if "error" in result.result:
                 error = result.result
                 raise UpmsError(error["error"], **{k: v for k, v in error.items() if k != "error"})
@@ -1352,15 +1356,18 @@ class Connection:
 
     def op_index_key(self, args: dict) -> dict:
         job, unit = self.index_job, args.get("unit")
-        if job is None or set(args) - {"unit"} or (unit is not None and not is_id(unit)):
+        prior = args.get("prior")
+        if (job is None or set(args) - {"unit", "prior"} or (unit is not None and not is_id(unit))
+                or (prior is not None and (unit is not None or not is_id(prior)))):
             raise UpmsError("forbidden", reason="index_attempt")
         jobs = self.daemon.instance.index_jobs
-        lease = jobs.lease(job, unit)
+        lease = jobs.lease(job, unit, prior=prior)
         return {"key": lease.use(jobs.clock).hex(), "deadline": lease.deadline}
 
     def op_index_fields(self, args: dict) -> dict:
         job, unit = self.index_job, args.get("unit")
-        if job is None or set(args) - {"unit", "offset"} or not is_id(unit):
+        if (job is None or set(args) - {"unit", "offset"}
+                or (not is_id(unit) and not (unit is None and job.segment.tier == "A"))):
             raise UpmsError("forbidden", reason="index_attempt")
         offset = args.get("offset", 0)
         if type(offset) is not int or offset < 0:
@@ -1375,14 +1382,22 @@ class Connection:
         return {}
 
     def op_index_publish(self, args: dict) -> dict:
-        if args or self.index_job is None:
+        job = self.index_job
+        skipped = args.get("skipped", [])
+        if (job is None or set(args) - {"skipped"} or (args and job.segment.tier != "A")
+                or not isinstance(skipped, list) or any(
+                    not isinstance(item, list) or len(item) != 2 or not is_id(item[0])
+                    or type(item[1]) is not int or item[1] < 0 for item in skipped)):
             raise UpmsError("forbidden", reason="index_attempt")
-        job, self.index_job = self.index_job, None
+        self.index_job = None
         self.index_staging.close()  # the worker finished staging before requesting publication
         try:
             if job.segment.tier == "A":
                 self.daemon.instance.failpoints.hit("processing.after_input_before_outcome")
-            self.daemon.instance.index_jobs.publish(job)
+            if skipped:
+                self.daemon.instance.index_jobs.publish(job, skipped)
+            else:
+                self.daemon.instance.index_jobs.publish(job)
         finally:
             self._leave_index_lane()
         return {"state": "published"}
@@ -1700,6 +1715,8 @@ class Daemon:
         _log("serving", configured=self._configured)
         threading.Thread(target=self._expire_staging, daemon=True).start()
         threading.Thread(target=self._project_hubs, daemon=True).start()
+        if hasattr(self.instance.committer, "label_model"):
+            threading.Thread(target=self._embed_labels, daemon=True).start()
         if self.instance.purge is not None:
             threading.Thread(target=self._purge_deletions, daemon=True).start()
         if self.instance.archives is not None:
@@ -1709,6 +1726,18 @@ class Daemon:
             threading.Thread(target=self._retry_replica, daemon=True).start()
             if self.instance.replica.backups is not None:
                 threading.Thread(target=self._replica_backups, daemon=True).start()
+
+    def _embed_labels_once(self):
+        inst = self.instance
+        return label_index.run_once(inst.committer, inst.committer.label_model, self.processing,
+                                    inst.failpoints.hit)
+
+    def _embed_labels(self):
+        while not self._stop.wait(0.5):
+            try:
+                self._embed_labels_once()
+            except (psycopg.Error, UpmsError) as error:
+                _log("label_embedding_deferred", kind=type(error).__name__)
 
     def _monitor_disk(self) -> None:
         prior = None

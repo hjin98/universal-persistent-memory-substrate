@@ -8,6 +8,7 @@ import re
 import regex
 
 from .embedding import Version
+from .errors import UpmsError
 
 _ATX = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
 _SETEXT = re.compile(r" {0,3}(=+|-+)[ \t]*$")
@@ -16,9 +17,8 @@ _LIST = re.compile(r"[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+")
 _TABLE = re.compile(r"[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)+\|?[ \t]*$")
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
 _PUNCTUATION = regex.compile(r"\p{Sentence_Break=ATerm}|\p{Sentence_Break=STerm}|[。！？；]")
-_IGNORED = regex.compile(r"[\p{Sentence_Break=Extend}\p{Sentence_Break=Format}]*")
-_TRAIL = regex.compile(r"[\p{Sentence_Break=Close}\p{Sentence_Break=Extend}\p{Sentence_Break=Format}]*"
-                       r"[\p{Sentence_Break=Sp}\p{Sentence_Break=Extend}\p{Sentence_Break=Format}]*"
+_IGNORED = regex.compile(r"[\p{Sentence_Break=Extend}\p{Sentence_Break=Format}]+")
+_TRAIL = regex.compile(r"\p{Sentence_Break=Close}*\p{Sentence_Break=Sp}*"
                        r"(?:\r\n|[\r\n\u0085\u2028\u2029])?")
 _LOWER_AHEAD = regex.compile(r"[^\p{Sentence_Break=OLetter}\p{Sentence_Break=Upper}"
                              r"\p{Sentence_Break=Lower}\p{Sentence_Break=Sep}\r\n"
@@ -28,6 +28,8 @@ _LETTER = regex.compile(r"[\p{Sentence_Break=Upper}\p{Sentence_Break=Lower}]")
 _NUMBER = regex.compile(r"\p{Sentence_Break=Numeric}")
 _CONTINUE = regex.compile(r"[\p{Sentence_Break=SContinue}\p{Sentence_Break=ATerm}\p{Sentence_Break=STerm}]")
 _PARAGRAPH_BREAK = re.compile(r"\r\n|[\r\n\u0085\u2028\u2029]")
+_PARAGRAPH_CHARACTERS = frozenset("\r\n\u0085\u2028\u2029")
+_SENTENCE_REGEX_VERSION = "2026.9.29"  # Unicode 18.0.0
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,7 @@ def _structure(text):
                     label = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2] or "").strip()
                     headings.append((pos, len(heading[1]), label))
                 else:
+                    # A setext heading covers the last text line above the underline.
                     headings.append((pos, 1 if underline[1][0] == "=" else 2, body.strip()))
                     i += 1
         i += 1
@@ -111,29 +114,40 @@ def _sections(headings, byte_at):
                  for (start, level, label), end in zip(headings, ends))
 
 
+def _sentence_characters(text):
+    """Apply UAX #29 SB5 with the Unicode 18.0.0 properties from pinned regex 2026.9.29."""
+    positions = []
+    start = 0
+    for ignored in _IGNORED.finditer(text):
+        begin, end = ignored.span()
+        positions.extend(range(start, begin))
+        if begin == 0 or text[begin - 1] in _PARAGRAPH_CHARACTERS:
+            positions.append(begin)
+        start = end
+    positions.extend(range(start, len(text)))
+    return "".join(text[i] for i in positions), [*positions, len(text)]
+
+
 def _sentences(text):
-    """Unicode sentence-break rules for terminals, with the specified Chinese cuts."""
-    cuts = set()
-    candidates = _PUNCTUATION.finditer(text)
-    for match in candidates:
+    """Unicode sentence boundaries with the specified Chinese terminal tailoring."""
+    significant, offsets = _sentence_characters(text)
+    # SB3 keeps CRLF together. SB4 makes a single line wrap a boundary.
+    cuts = {match.end() for match in _PARAGRAPH_BREAK.finditer(significant)}
+    for match in _PUNCTUATION.finditer(significant):
         begin, end = match.span()
-        after = _IGNORED.match(text, end).end()
         mark = match[0]
-        if mark in "。！？；":
-            cuts.add(_TRAIL.match(text, after).end())
+        cut = _TRAIL.match(significant, end).end()
+        if mark in "。！？；" or cut in cuts:
+            cuts.add(cut)
             continue
         at = regex.fullmatch(r"\p{Sentence_Break=ATerm}", mark)
-        if at and (_NUMBER.match(text, after) or
-                   begin and _LETTER.fullmatch(text[begin - 1]) and _UPPER.match(text, after)):
+        if at and (_NUMBER.match(significant, end) or
+                   begin and _LETTER.fullmatch(significant[begin - 1]) and _UPPER.match(significant, end)):
             continue
-        cut = _TRAIL.match(text, after).end()
-        if _CONTINUE.match(text, cut) or at and _LOWER_AHEAD.match(text, cut):
+        if _CONTINUE.match(significant, cut) or at and _LOWER_AHEAD.match(significant, cut):
             continue
         cuts.add(cut)
-    # SB4 includes paragraph separators. Ordinary Markdown line wraps use
-    # these boundaries only when no larger sentence unit can be preserved.
-    cuts.update(match.end() for match in _PARAGRAPH_BREAK.finditer(text))
-    return sorted(cuts - {0, len(text)})
+    return [offsets[cut] for cut in sorted(cuts - {0, len(significant)})]
 
 
 def _blocks(text):
@@ -141,20 +155,23 @@ def _blocks(text):
     lines = _lines(text)
     start = 0
     kind = None
+    gap = False
     for i, line in enumerate(lines):
         body = line[0].rstrip("\r\n")
         list_item = _LIST.match(body)
         table = ("|" in body and i + 1 < len(lines)
                  and _TABLE.fullmatch(lines[i + 1][0].rstrip("\r\n")))
         if not body.strip():
-            if kind is not None:
-                kind = "gap"
+            gap = kind is not None
             continue
-        if kind == "table" and "|" in body:
+        if kind == "table" and "|" in body and not gap:
             continue
-        if (kind in ("gap", "table") or list_item or table) and line.start() > start:
+        if (gap or kind == "table" or list_item or table) and line.start() > start:
             yield start, line.start(), kind == "table"
             start = line.start()
+        if gap:
+            kind = None
+        gap = False
         if table:
             kind = "table"
         elif list_item:
@@ -234,6 +251,8 @@ def _pack(tokenizer, text, version, region):
 
 def split(tokenizer, raw: bytes, spans, version: Version):
     """Yield chunks for one revision or field. Spans use original UTF-8 byte offsets."""
+    if version.chunker != "span_windows" and regex.__version__ != _SENTENCE_REGEX_VERSION:
+        raise UpmsError("processor_ineligible", reason="embedding_sentence_rules")
     text = raw.decode("utf-8")
     byte_at = [0]
     for char in text:

@@ -36,6 +36,22 @@ class Contracts(unittest.TestCase):
                 self.assertNotEqual(replace(incumbent, **{field: value}).identity, incumbent.identity)
         self.assertNotEqual(incumbent.identity, embedding.VERSIONS[2].identity)
 
+    def test_CH1_A03_uax29_ignored_characters_and_paragraph_boundaries(self):
+        # SB3–SB8a witnesses. The last position is always the end of the text.
+        for source, expected in [
+            ("a\u0308.B", ["a\u0308.B"]),
+            ("a.\u200eB", ["a.\u200eB"]),
+            ("3.\u030814", ["3.\u030814"]),
+            ("word.\u0308 NEXT", ["word.\u0308 ", "NEXT"]),
+            ("word. \u0308next", ["word. \u0308next"]),
+            ("Go.\r\n!Next", ["Go.\r\n", "!", "Next"]),
+            ("a\n\u0308.B", ["a\n", "\u0308.", "B"]),
+            ("第一句；下一句。", ["第一句；", "下一句。"]),
+        ]:
+            with self.subTest(source=source):
+                cuts = chunks._sentences(source)
+                self.assertEqual([source[a:b] for a, b in zip([0, *cuts], [*cuts, len(source)])], expected)
+
     def test_CH2_model_location_is_attributed_configuration(self):
         raw = config.render(tenant="tenant", data_dir="/data", socket="/run/upms.sock",
                             pg_socket_dir="/run/pg", pg_bin="/bin", owner_dir="/owner",
@@ -105,6 +121,14 @@ class PinnedModel(unittest.TestCase):
         raw = text.encode()
         return list(chunks.split(self.model, raw, spans or [(0, 0, len(raw))], embedding.VERSIONS[version]))
 
+    def test_CH1_A03_version_two_requires_pinned_sentence_properties(self):
+        with patch.object(chunks.regex, "__version__", "different"):
+            self.assertEqual(len(self.chunks("Still a span window.", 1)), 1)
+            with self.assertRaises(UpmsError) as refused:
+                self.chunks("This uses the structural chunker.", 2)
+        self.assertEqual(refused.exception.to_dict(),
+                         {"error": "processor_ineligible", "reason": "embedding_sentence_rules"})
+
     def test_CH1_regions_sections_citations_and_determinism(self):
         parts = ["先行文字\r\n", "# A\nIntroduction.\n",
                  "## B\nDetail.\n- outer\n  - nested\n\n| a | b |\n| - | - |\n| 中 | en |\n",
@@ -170,6 +194,26 @@ class PinnedModel(unittest.TestCase):
             self.assertEqual((first.start, first.end, second.start), (0, 255, 222))
             self.assertEqual(len(raw[second.start:first.end].decode()), 11)
             self.assertLessEqual(self.model.count(raw[first.start:first.end].decode()), 256)
+
+    def test_CH1_C05_large_table_uses_whole_rows_at_gap_and_end(self):
+        header = "| Date | Notes |\n| - | - |\n"
+        rows = [f"| {i} | " + "Done. Next. " * 20 + "|\n" for i in range(8)]
+        for tail in ("", "\n", "\nAfter."):
+            with self.subTest(tail=tail):
+                text = header + "".join(rows) + tail
+                allowed = {0, len(header), len(text), len(text.rstrip("\n"))}
+                at = len(header)
+                for row in rows:
+                    at += len(row)
+                    allowed.add(at)
+                if tail.startswith("\n"):
+                    allowed.add(at + 1)
+                self.assertGreater(self.model.count(text), 256)
+                actual = self.chunks(text, 2)
+                self.assertGreater(len(actual), 1)
+                self.assertTrue(all(c.start in allowed and c.end in allowed for c in actual),
+                                [(c.start, c.end) for c in actual])
+                self.assertEqual("".join(text[c.start:c.end] for c in actual), text)
 
     def test_CH1_packing_preserves_fitting_units_beyond_target(self):
         paragraph = "the " * 220 + "\n\n"

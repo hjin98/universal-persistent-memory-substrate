@@ -496,7 +496,12 @@ class Multilingual(ServingCase):
 class Publication(ServingCase):
     def test_T144_snapshot_and_interrupted_publication(self):
         a = self.put("alpha")
-        first = self.build()
+
+        def staged(seg):
+            self.assertEqual(self.sql("SELECT count(*) FROM serving.e1_body WHERE segment_id = %s",
+                                      (seg.identity,)), [(1,)])
+
+        first = self.build(before_publish=staged)
         pinned = self.snap({(a, 0)})
         self.assertEqual(pinned.position, self.sql("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                                                    (self.tenant,))[0][0])

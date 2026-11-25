@@ -432,11 +432,12 @@ def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
            WHERE s.tenant_id = %s AND s.state = 'published'
              AND (r.revision_id = ANY(%s) OR (s.tier = 'A' AND EXISTS (
                   SELECT 1 FROM canonical.rendering ren WHERE ren.tenant_id = r.tenant_id
-                  AND ren.revision_id = r.revision_id AND ren.edit_link_refs ?| %s))
+                  AND ren.revision_id = r.revision_id
+                  AND (ren.of_revision = ANY(%s) OR ren.edit_link_refs ?| %s)))
                   OR (s.tier = 'E2' AND EXISTS (
                   SELECT 1 FROM canonical.declaration d WHERE d.tenant_id = r.tenant_id
                   AND d.revision_id = r.revision_id AND d.referent_ref = ANY(%s))))
-           ORDER BY s.segment_id""", (txn.tenant_id, refs, refs, refs)).fetchall()
+           ORDER BY s.segment_id""", (txn.tenant_id, refs, refs, refs, refs)).fetchall()
     scopes.update(scope for _, scope in affected_segments)
     segments = [segment for segment, _ in affected_segments]
     for ref in {*refs, *scopes, *segments}:

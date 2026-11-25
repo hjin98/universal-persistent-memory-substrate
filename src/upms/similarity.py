@@ -55,6 +55,10 @@ def vector_inputs(model, raw, revision, spans, channel, version, *, rendering=No
                       "rendering" if rendering else "original", version.number, rendering), text.decode(), chunk.headings
 
 
+def sealed_size(locator):
+    return _LENGTH.size + 1 + crypto.NONCE_BYTES + 16 + embedding.DIMENSIONS * 4 + len(canonical.dumps(locator.data()))
+
+
 def _seal_vector(tenant, segment, key, locator, vector, number):
     raw = vector.tobytes()
     if len(raw) != embedding.DIMENSIONS * 4:
@@ -169,11 +173,17 @@ def published_vectors(conn, jobs, scope, version, eligible):
         yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible)
 
 
+def eligible_spans(conn, tenant, scope, high):
+    return set(conn.execute("SELECT s.revision_id, s.span_no" + lexical.SURVIVING +
+                            " AND r.restriction_tags <@ %s::text[]",
+                            (tenant, scope, 1, high, sorted(embedding.SATISFIED_TAGS))))
+
+
 def _eligible_vectors(conn, jobs, segment, parts, eligible):
     tenant = jobs.tenant
     # Correction/redaction and rendering dependencies are enforced by the
     # same canonical eligibility views used when rebuilding lexical segments.
-    surviving = {span.ref for span in lexical.spans(conn, tenant, segment.scope, 1, segment.last)}
+    surviving = eligible_spans(conn, tenant, segment.scope, segment.last)
     lease = jobs.segment_key(conn, segment)
     for locator, vector in vectors(tenant, segment, parts, lease, jobs.clock):
         if locator.survives(surviving) and eligible(locator):
@@ -188,7 +198,7 @@ def rewrite(jobs, txn, previous, parts):
     new_key = jobs.segment_key(conn, replacement)
     builder = Builder(tenant, replacement)
     with lexical.statement_deadline(conn, min(old_key.deadline, new_key.deadline), jobs.clock):
-        surviving = {span.ref for span in lexical.spans(conn, tenant, previous.scope, 1, previous.last)}
+        surviving = eligible_spans(conn, tenant, previous.scope, previous.last)
         for locator, vector in vectors(tenant, previous, parts, old_key, jobs.clock):
             if locator.survives(surviving):
                 builder.add(locator, vector, new_key.use(jobs.clock))
@@ -221,6 +231,8 @@ def ready_scopes(conn, tenant):
 
 def queue_rewrite(txn, scope, target):
     """A correction retains old fidelity but schedules erasure of affected A representations."""
+    txn.conn.execute("INSERT INTO serving.a_cleanup (tenant_id, scope_id) VALUES (%s,%s)"
+                     " ON CONFLICT DO NOTHING", (txn.tenant_id, scope))
     txn.conn.execute(
         "INSERT INTO serving.a_rewrite (tenant_id, scope_id, segment_id)"
         " SELECT DISTINCT s.tenant_id, s.scope_id, s.segment_id FROM canonical.segment s"

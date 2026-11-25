@@ -1,10 +1,13 @@
 """Increment 10b database branches, through the registered daemon and worker handlers."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import json
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from upms import archive, config, delivery, embedding, index, lexical, reads, similarity, worker
+from upms import archive, authz, config, delivery, embedding, index, lexical, reads, similarity, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD
@@ -37,9 +40,9 @@ class EmbeddingCase(DeletionFixture):
     def setUp(self):
         super().setUp()
         self.owner = self.connection("cli")
-        self.policy(["upms.lang", embedding.PROCESSOR])
+        revision = self.policy(["upms.lang", embedding.PROCESSOR])
         with reads.read_snapshot(self.core_dsn) as conn:
-            self.assertEqual(embedding.policy(conn, self.tenant, self.scope), 2)
+            self.assertEqual(embedding.policy(conn, self.tenant, self.scope), revision)
         self.assertEqual(self.jobs.model_directory, MODEL_DIR)
         self.inst.failpoints = delivery.Failpoints()
 
@@ -53,6 +56,8 @@ class EmbeddingCase(DeletionFixture):
                       expected_revision=prior, eligible_processors=processors, quota_bytes=quota,
                       default_session_grant=grant)
         self.assertEqual(out["outcome"], "committed", out)
+        self.assertEqual(out["result"]["revision_no"], prior + 1)
+        return out["result"]["revision_no"]
 
     def builder(self):
         return worker.Worker(self.tenant, self.worker_dsn, self.inst.store, LocalIndexer(self),
@@ -112,12 +117,20 @@ class Manifest(EmbeddingCase):
         self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (first,))
         self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['local-only'] WHERE revision_id = %s", (agent,))
         builder = self.builder()
-        with self.assertRaises(UpmsError) as blocked:
-            builder.build(self.scope, REBUILD, tier="A", embedding_version=2)
-        self.assertEqual((blocked.exception.code, blocked.exception.fields["reason"]),
-                         ("processor_ineligible", "embedding_restriction_tags"))
-        self.assertEqual(self.sql("SELECT revision_id FROM canonical.processing"
-                                  " WHERE processing_kind = 'embedding'"), [])
+        blocked = LocalIndexer(self)
+        blocked.call("index_begin", scope=self.scope, mode=REBUILD, tier="A", lane="ordinary",
+                     embedding_version=2)
+        try:
+            for revision in (first, agent):
+                with self.assertRaises(UpmsError) as refused:
+                    blocked.call("index_fields", unit=revision)
+                self.assertEqual(refused.exception.to_dict(), {"error": "forbidden", "reason": "index_attempt"})
+            excluded, = self.sql("SELECT input_coverage -> 'excluded' FROM canonical.input_manifest"
+                                 " ORDER BY commit_position DESC LIMIT 1")[0]
+            self.assertEqual({item["revision_id"]: item["reason"] for item in excluded},
+                             {first: "processor_ineligible", agent: "processor_ineligible"})
+        finally:
+            blocked.call("index_abort")
         # Supply the fixture's positive processor policy only. The scope,
         # attempt, model, and publication paths continue to execute.
         allowed = patch.object(embedding, "SATISFIED_TAGS", frozenset({"embargo", "local-only"}))
@@ -127,6 +140,8 @@ class Manifest(EmbeddingCase):
         manifests = {}
 
         def observe(unit, check):
+            if unit is None:
+                return actual_fields(unit, check)
             attempt = builder.client.connection.index_job.segment.identity
             manifests[unit] = self.sql(
                 "SELECT p.outcome, m.input_revisions, m.versions, m.policy_refs,"
@@ -309,8 +324,10 @@ class Removal(EmbeddingCase):
         v2 = embedding.VERSIONS[2]
         survivor = self.capture_text("Keep this other source.")
         sources = [self.capture_text("He fixed it yesterday.") for _ in range(4)]
+        originals = self.build(tier="A", embedding_version=2)
         renderings = [self.rendering(source) for source in sources]
-        self.build(tier="A", embedding_version=2)
+        added = self.build(APPEND, tier="A", embedding_version=2)
+        self.assertGreater(added.first, originals.last)
 
         for operation, source, render in zip(("correct", "delete_rendering", "redact", "delete_source"),
                                              sources, renderings, strict=True):
@@ -364,13 +381,20 @@ class AlternativePrerequisite(EmbeddingCase):
 class CoordinationLabels(EmbeddingCase):
     def test_T55_V23_live_offer_and_reciprocal_duplicate_cues(self):
         first = self.create(key="db-choice")
-        args, offer = self.offer(key="database")
+        self.assertTrue(self.d._embed_labels_once())
+        model = self.model_binding.get()
+        with patch.object(model, "query", wraps=model.query) as infer:
+            args, offer = self.offer(key="database")
+            self.assertEqual([call.args[0] for call in infer.call_args_list], ["database"])
         self.assertIn(first["revision_id"], {item["revision_id"] for item in offer["similar_open_records"]})
         second = self.write(args, offer, {"new": {"label": "database", "language": "en"}})["result"]
-        for left, right in ((first, second), (second, first)):
-            view = self.line(left["revision_id"])
-            self.assertIn(right["revision_id"], view["possible_duplicate_key"])
-            self.assertFalse(view["conflicts"])
+        self.assertTrue(self.d._embed_labels_once())
+        with patch.object(model, "query", wraps=model.query) as infer:
+            for left, right in ((first, second), (second, first)):
+                view = self.line(left["revision_id"])
+                self.assertIn(right["revision_id"], view["possible_duplicate_key"])
+                self.assertFalse(view["conflicts"])
+            infer.assert_not_called()
         _, translated = self.offer(key={"label": "数据库", "language": "zh-Hans"})
         self.assertIn(second["revision_id"], {item["revision_id"] for item in translated["similar_open_records"]})
         apple = self.create(key="apple", kind="blocker")
@@ -379,3 +403,286 @@ class CoordinationLabels(EmbeddingCase):
         self.policy(["upms.lang"])
         _, offline = self.offer(key="database")
         self.assertNotIn(first["revision_id"], {item["revision_id"] for item in offline["similar_open_records"]})
+
+class ProtectedOffer(EmbeddingCase):
+    def test_T55_C04_protected_first_offer_never_calls_model(self):
+        candidate = self.create(key="db-choice")
+        self.assertTrue(self.d._embed_labels_once())
+        model = self.model_binding.get()
+        with patch.object(model, "query", wraps=model.query) as infer:
+            _, offer = self.offer(key="database", restriction_tags=["embargo"])
+            infer.assert_not_called()
+            refs = {item["revision_id"] for item in offer["similar_open_records"]}
+            self.assertNotIn(candidate["revision_id"], refs)
+            _, exact = self.offer(key="db-choice", restriction_tags=["embargo"])
+            self.assertIn(candidate["revision_id"], {item["revision_id"] for item in exact["similar_open_records"]})
+            infer.assert_not_called()
+        # A readable registry entry can still be ineligible for the processor.
+        self.ok(self.owner, "add_restriction_tag", request_id=new_id(), target=candidate["key_id"], tag="embargo")
+        with (patch.object(authz, "tags_allow", return_value=True),
+              patch.object(model, "query", wraps=model.query) as infer):
+            _, offer = self.offer(key="database")
+            infer.assert_not_called()
+            self.assertNotIn(candidate["revision_id"], {item["revision_id"] for item in offer["similar_open_records"]})
+
+
+class SaturatedOffer(EmbeddingCase):
+    def test_T55_C02_saturated_offer_leaves_capture_and_barrier_available(self):
+        candidate = self.create(key="multiprocess database")
+        self.assertTrue(self.d._embed_labels_once())
+        model = self.model_binding.get()
+        self.d.processing.enter("ordinary")
+        try:
+            with patch.object(model, "query", wraps=model.query) as infer:
+                _, offer = self.offer(key="multiprocess storage")
+                infer.assert_not_called()
+                self.assertIn(candidate["revision_id"], {item["revision_id"] for item in offer["similar_open_records"]})
+                source = self.capture_text("Capture while the processing lane is occupied.")
+                self.assertTrue(self.inst.store.exists(source))
+                self.policy(["upms.lang"])
+        finally:
+            self.d.processing.leave("ordinary", 0)
+
+class StalledOffer(EmbeddingCase):
+    def test_T55_C02_stalled_offer_times_out_without_holding_the_committer(self):
+        candidate = self.create(key="db-choice")
+        self.assertTrue(self.d._embed_labels_once())
+        entered, allow_timeout, release, finished, progressed = (Event() for _ in range(5))
+        observed = {}
+        model = self.model_binding.get()
+        native = model.query
+
+        def stalled(label, *, options=None):
+            observed["options"] = options
+            entered.set()
+            try:
+                release.wait(10)
+                return native(label)
+            finally:
+                finished.set()
+
+        class Deadline(Event):
+            def wait(self, seconds=None):
+                observed["timeout"] = seconds
+                allow_timeout.wait(10)
+                return False
+
+        def capture_and_barrier():
+            source = self.capture_text("Capture while foreground label inference is stalled.")
+            self.policy(["upms.lang"])
+            progressed.set()
+            return source
+
+        with patch.object(embedding, "Event", Deadline), patch.object(model, "query", side_effect=stalled):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                offer = executor.submit(self.offer, key="database")
+                try:
+                    self.assertTrue(entered.wait(5), "the real foreground inference path did not start")
+                    priority = executor.submit(capture_and_barrier)
+                    self.assertTrue(progressed.wait(3), "capture and the scope barrier must commit during inference")
+                    self.assertTrue(self.inst.store.exists(priority.result()))
+                    allow_timeout.set()
+                    _, result = offer.result(timeout=5)
+                    self.assertFalse(finished.is_set(), "a timed-out offer must return before native inference exits")
+                    self.assertTrue(observed["options"].terminate, "timeout must cancel native inference")
+                    self.assertEqual(observed["timeout"], embedding.FOREGROUND_SECONDS)
+                    self.assertEqual(self.d.processing.status()["index_in_flight"], 1)
+                    self.assertNotIn(candidate["revision_id"],
+                                     {item["revision_id"] for item in result["similar_open_records"]})
+                finally:
+                    allow_timeout.set()
+                    release.set()
+                    if entered.is_set():
+                        finished.wait(5)
+
+class LabelManifest(EmbeddingCase):
+    def test_T55_F1_man_stored_labels_have_a_committed_manifest_before_inference(self):
+        candidate = self.create(key="persisted coordination label")
+        model = self.model_binding.get()
+        native = model.query
+        inputs = []
+
+        def observe(label, **kwargs):
+            inputs.extend(self.sql(
+                "SELECT m.processor_identity, m.input_revisions, p.outcome FROM canonical.processing p"
+                " JOIN canonical.input_manifest m ON m.manifest_id = p.input_manifest_ref"
+                " WHERE p.processing_kind = 'label_embedding' ORDER BY p.commit_position DESC LIMIT 1"))
+            return native(label, **kwargs)
+
+        with patch.object(model, "query", side_effect=observe):
+            self.assertTrue(self.d._embed_labels_once())
+        self.assertEqual(len(inputs), 1)
+        processor, refs, outcome = inputs[0]
+        self.assertEqual(processor, "upms.e5@" + embedding.MODEL_SHA256)
+        self.assertEqual([(item["revision_id"], item["fields"]) for item in refs], [(candidate["key_id"], ["labels"])])
+        self.assertEqual(outcome, "uncertain")
+        self.assertEqual(self.sql("SELECT outcome FROM canonical.processing WHERE output_ref = %s"
+                                  " AND processing_kind = 'label_embedding'", (candidate["key_id"],)), [("completed",)])
+        sealed, = self.sql("SELECT sealed FROM serving.a_label WHERE revision_id = %s", (candidate["key_id"],))[0]
+        self.assertNotIn(b"persisted coordination label", bytes(sealed))
+        with patch.object(model, "query", wraps=model.query) as infer:
+            self.line(candidate["revision_id"])
+            infer.assert_not_called()
+
+
+class RoundOneA(EmbeddingCase):
+    def test_X27_C01_tagged_revisions_and_their_renderings_leave_other_vectors_publishable(self):
+        self.build(tier="A")
+        self.build(tier="A", embedding_version=2)
+        blocked = self.capture_text("Blocked material.")
+        allowed = self.capture_text("An eligible event.")
+        rendered = self.applied_rendering(blocked)
+        self.ok(self.owner, "add_restriction_tag", request_id=new_id(), target=blocked, tag="embargo")
+        for mode in (APPEND, MERGE):
+            with self.subTest(mode=mode):
+                try:
+                    seg = self.build(mode, tier="A", embedding_version=2)
+                except UpmsError as error:
+                    self.fail(f"{mode} must publish eligible revisions, got {error.to_dict()}")
+                refs = {loc.revision for loc, _ in self.rows(embedding.VERSIONS[2], physical=True)}
+                self.assertEqual(refs & {allowed, blocked}, {allowed})
+                coverage, = self.sql("SELECT m.input_coverage FROM canonical.processing p"
+                                     " JOIN canonical.input_manifest m ON m.manifest_id = p.input_manifest_ref"
+                                     " WHERE p.output_ref = %s", (seg.identity,))[0]
+                self.assertTrue({(blocked, "processor_ineligible"), (rendered, "processor_ineligible")}
+                                <= {(item["revision_id"], item["reason"]) for item in coverage["excluded"]})
+        try:
+            self.build(MERGE, tier="A")
+        except UpmsError as error:
+            self.fail(f"served MERGE must publish eligible revisions, got {error.to_dict()}")
+        self.assertEqual(self.ok(self.owner, "status")["coverage"]["unindexed_spans"]["A"], 1)
+
+    def test_X27_C03_merge_and_same_version_rebuild_reuse_prior_vectors(self):
+        import numpy as np
+
+        first = self.capture_text("A source already embedded.")
+        self.build(tier="A")
+        before = {loc.revision: vector for loc, vector in self.rows(embedding.SERVED, physical=True)}[first]
+        for mode in (MERGE, REBUILD):
+            with self.subTest(mode=mode):
+                text = "One fresh passage for " + mode + "."
+                second = self.capture_text(text)
+                model = self.model_binding.get()
+                with patch.object(model, "passage", wraps=model.passage) as infer:
+                    self.build(mode, tier="A")
+                self.assertEqual([call.args[0] for call in infer.call_args_list], [text])
+                vectors = {loc.revision: vector for loc, vector in self.rows(embedding.SERVED, physical=True)}
+                np.testing.assert_array_equal(before, vectors[first])
+                self.assertIn(second, vectors)
+
+    def test_CH2_C07_overlong_rendering_is_reported_and_other_vectors_publish(self):
+        first = self.capture_text("He fixed it yesterday.")
+        second = self.capture_text("An independent original vector.")
+        render = self.envelope(self.ok(
+            self.mcp, "add_rendering", request_id=new_id(), of_revision=first, of_span=0,
+            declarations=[{"kind": "none"}],
+            edits=[{"insert_at": 2, "text": " the" * 600,
+                    "link_ref": first, "basis": "Author context"}]))["result"]["revision_id"]
+        seg = self.build(tier="A", embedding_version=2)
+        physical = [loc for loc, _ in self.rows(embedding.VERSIONS[2], physical=True)]
+        self.assertNotIn(render, {loc.rendering for loc in physical})
+        self.assertTrue({first, second} <= {loc.revision for loc in physical})
+        coverage, = self.sql("SELECT output_coverage FROM canonical.processing WHERE output_ref = %s",
+                             (seg.identity,))[0]
+        self.assertEqual(coverage["unprocessed"],
+                         [{"revision_id": render, "chunk_no": 0, "reason": "embedding_input_too_long"}])
+
+    def test_CH2_C08_served_worker_fields_match_manifest_and_processor_hash(self):
+        revision = self.capture_text("A version one input.")
+        indexer = LocalIndexer(self)
+        indexer.call("index_begin", scope=self.scope, mode=REBUILD, tier="A", lane="ordinary")
+        self.addCleanup(indexer.call, "index_abort")
+        page = indexer.call("index_fields", unit=revision)
+        self.assertIsNone(page["next_offset"])
+        fields = json.loads(bytes.fromhex(page["chunk"]))
+        self.assertNotIn("channel", fields)
+        processor, inputs = self.sql("SELECT processor_identity, input_revisions FROM canonical.input_manifest"
+                                     " ORDER BY commit_position DESC LIMIT 1")[0]
+        self.assertEqual(processor, "upms.e5@" + embedding.MODEL_SHA256)
+        self.assertEqual(next(item["fields"] for item in inputs if item["revision_id"] == revision), ["payload"])
+
+
+class Projection(EmbeddingCase):
+    def test_X27_C03_projection_refuses_before_inference_and_append_fits(self):
+        first = self.capture_text("An incumbent source.")
+        incumbent = self.build(tier="A")
+        pending = self.capture_text("An additional eligible source.")
+        model = self.model_binding.get()
+        with (patch.object(similarity, "MAX_BODY_BYTES", 2400),
+              patch.object(model, "passage", wraps=model.passage) as infer):
+            with self.assertRaises(UpmsError) as refused:
+                self.build(MERGE, tier="A")
+            self.assertEqual(refused.exception.to_dict(),
+                             {"error": "processing_deferred", "reason": "embedding_segment_full"})
+            infer.assert_not_called()
+            self.assertEqual([seg.identity for seg in self.descriptors()], [incumbent.identity])
+            try:
+                appended = self.builder().run_scheduled(self.scope, MERGE, tier="A")
+            except UpmsError as error:
+                self.fail(f"a full MERGE must fall back to APPEND, got {error.to_dict()}")
+            self.assertEqual(appended.first, incumbent.last + 1)
+            infer.assert_called_once()
+        self.assertEqual({loc.revision for loc, _ in self.rows(embedding.SERVED, physical=True)}, {first, pending})
+
+
+class CorrectedStaging(EmbeddingCase):
+    def test_CH3_A02_correction_cleans_abandoned_bodies_with_or_without_publication(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                target = self.capture_text("Correct this staged vector.")
+                incumbent = self.build(tier="A") if published else None
+                self.inst.failpoints = delivery.Failpoints({"processing.after_input_before_outcome": "fail"})
+                staged = []
+                with self.assertRaises(delivery._Injected):
+                    self.build(tier="A", before_publish=lambda segment: staged.append(segment.identity))
+                staged_id, = staged
+                expected_before = {staged_id} if incumbent is None else {staged_id, incumbent.identity}
+                self.assertEqual({body for body, in self.sql("SELECT segment_id FROM serving.a_body")},
+                                 expected_before)
+                self.inst.failpoints = delivery.Failpoints()
+                self.applied("correct", target, conn=self.owner, replacement="Use the corrected vector.")
+                self.inst.purge.tick()
+                remaining = {body for body, in self.sql("SELECT segment_id FROM serving.a_body")}
+                self.assertNotIn(staged_id, remaining, "correction must remove unpublished vector bodies")
+                self.assertEqual(remaining, {seg.identity for seg in self.descriptors()})
+                self.assertEqual(len(remaining), int(published))
+                self.assertIn(self.sql("SELECT state FROM canonical.key_inventory WHERE subject_ref = %s",
+                                       (staged_id,))[0][0], {"retired", "destroy_pending", "destroyed"})
+
+
+class SegmentSelection(EmbeddingCase):
+    def test_CH3_V6_C06_corrected_source_rewrites_later_rendering_segment(self):
+        source = self.capture_text("He fixed it yesterday.")
+        link = self.capture_text("A separate context link still available after the correction.")
+        self.build(tier="A", embedding_version=2)
+        render = self.applied_rendering(source, link=link)
+        later = self.build(APPEND, tier="A", embedding_version=2)
+        v2 = embedding.VERSIONS[2]
+        self.assertIn(render, {loc.rendering for loc, _ in self.rows(v2, physical=True)})
+        self.applied("correct", source, conn=self.owner, replacement="She fixed it yesterday.")
+        self.assertIn(render, {loc.rendering for loc, _ in self.rows(v2, physical=True)})
+        self.assertNotIn(render, {loc.rendering for loc, _ in self.rows(v2)})
+        self.assertIn((later.identity,), self.sql("SELECT segment_id FROM serving.a_rewrite"))
+        for _ in range(2):
+            self.inst.purge.tick()
+        self.assertNotIn(render, {loc.rendering for loc, _ in self.rows(v2, physical=True)})
+        self.assertIn(link, {loc.revision for loc, _ in self.rows(v2, physical=True)})
+
+    def test_CH3_V6_C06_deleted_edit_link_selects_later_A_segment(self):
+        source = self.capture_text("An authored source that survives.")
+        link = self.capture_text("A link target separate from the source.")
+        self.build(tier="A", embedding_version=2)
+        render = self.applied_rendering(source, link=link)
+        later = self.build(APPEND, tier="A", embedding_version=2)
+        receipt = self.drop([link], self.owner)
+        refs, = self.sql("SELECT rewrite_segments FROM canonical.deletion WHERE deletion_id = %s",
+                         (receipt["deletion_id"],))[0]
+        self.assertIn(later.identity, refs)
+        self.finish_purge(receipt["deletion_id"])
+        self.assertNotIn(later.identity, {seg.identity for seg in self.descriptors()})
+        surfaces, = self.sql("SELECT surfaces FROM canonical.deletion WHERE deletion_id = %s",
+                             (receipt["deletion_id"],))[0]
+        self.assertIn(("A", "complete"), {(surface["surface"], surface["state"]) for surface in surfaces})
+        v2 = embedding.VERSIONS[2]
+        self.assertIn(render, {loc.rendering for loc, _ in self.rows(v2, physical=True)})
+        self.assertNotIn(link, {loc.revision for loc, _ in self.rows(v2, physical=True)})

@@ -163,6 +163,9 @@ def _clean_fields(txn, refs):
     results = [result for result, in conn.execute(
         "UPDATE canonical.result_record SET sealed = NULL, deletion_binding = NULL, related_revisions = '[]'"
         " WHERE tenant_id = %s AND related_revisions ?| %s RETURNING result_id", (tenant, refs))]
+    for name in ("a_label", "a_unprocessed"):
+        conn.execute(f"DELETE FROM serving.{name} WHERE tenant_id = %s AND revision_id = ANY(%s)",
+                     (tenant, refs))
     # Renderings reference spans, and context frames reference events.
     for table_name in ("rendering", "declaration", "context_frame", "span", "event", "coordination"):
         conn.execute(f"DELETE FROM canonical.{table_name} WHERE tenant_id = %s AND revision_id = ANY(%s)",
@@ -357,6 +360,9 @@ class Controller:
             pending = conn.execute(
                 "SELECT scope_id, segment_id FROM serving.a_rewrite WHERE tenant_id = %s"
                 " ORDER BY segment_id LIMIT 1", (tenant,)).fetchone()
+            if pending is None:
+                pending = conn.execute("SELECT scope_id, NULL FROM serving.a_cleanup WHERE tenant_id = %s"
+                                       " ORDER BY scope_id LIMIT 1", (tenant,)).fetchone()
         if pending is None:
             return
         scope, identity = pending
@@ -367,10 +373,17 @@ class Controller:
             if not txn.conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
                                     (worker_lock(tenant, scope, "A"),)).fetchone()[0]:
                 return
-            _rewrite(txn, self.jobs, identity)
-            self.hook("purge.mid_rewrite")
-            txn.conn.execute("DELETE FROM serving.a_rewrite WHERE tenant_id = %s AND segment_id = %s",
-                             (tenant, identity))
+            txn.conn.execute("DELETE FROM serving.a_body b WHERE b.tenant_id = %s AND b.scope_id = %s"
+                             " AND NOT EXISTS (SELECT 1 FROM canonical.segment s"
+                             " WHERE s.tenant_id = b.tenant_id AND s.segment_id = b.segment_id"
+                             " AND s.state = 'published')", (tenant, scope))
+            self.jobs.retire_abandoned_a(txn, scope)
+            txn.conn.execute("DELETE FROM serving.a_cleanup WHERE tenant_id = %s AND scope_id = %s", (tenant, scope))
+            if identity is not None:
+                _rewrite(txn, self.jobs, identity)
+                self.hook("purge.mid_rewrite")
+                txn.conn.execute("DELETE FROM serving.a_rewrite WHERE tenant_id = %s AND segment_id = %s",
+                                 (tenant, identity))
 
         self.committer.internal(rewrite)
 

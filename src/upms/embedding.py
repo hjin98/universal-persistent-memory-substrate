@@ -5,7 +5,8 @@ import hashlib
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
+import time
 
 from . import canonical
 from .errors import UpmsError
@@ -13,12 +14,13 @@ from .errors import UpmsError
 MODEL_REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
 MODEL_SHA256 = "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
 TOKENIZER_SHA256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
-PROCESSOR = "upms.e5"
+PROCESSOR = f"upms.e5@{MODEL_SHA256}"
 # The pilot has no accepted bindings for restriction tags on model inputs.
 SATISFIED_TAGS = frozenset()
 DIMENSIONS = 384
 MODEL_LIMIT = 512
 LABEL_THRESHOLD = 0.85
+FOREGROUND_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -46,7 +48,7 @@ class Version:
 
 VERSIONS = {
     1: Version(1, "span_windows", 256, 256, 32, "query: ", "none", 0, False),
-    2: Version(2, "structural_regions", 200, 256, 32, "passage: ", "channel_heading_path", 48, True),
+    2: Version(2, "structural_regions_uax29_18", 200, 256, 32, "passage: ", "channel_heading_path", 48, True),
 }
 SERVED = VERSIONS[1]
 
@@ -82,6 +84,7 @@ class Model:
             options.log_severity_level = 4
             self.session = ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
             self.inputs = {item.name for item in self.session.get_inputs()}
+            self.run_options = ort.RunOptions
         except UpmsError:
             raise
         except Exception:
@@ -94,7 +97,7 @@ class Model:
     def offsets(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False).offsets
 
-    def embed(self, text):
+    def embed(self, text, *, options=None):
         import numpy as np
 
         try:
@@ -106,7 +109,7 @@ class Model:
             feeds = {"input_ids": ids, "attention_mask": mask}
             if "token_type_ids" in self.inputs:
                 feeds["token_type_ids"] = np.zeros_like(ids)
-            hidden = self.session.run(None, feeds)[0]
+            hidden = self.session.run(None, feeds, options)[0]
             mean = (hidden * mask[..., None]).sum(1) / mask.sum(1, keepdims=True)
             vector = (mean / np.linalg.norm(mean, axis=1, keepdims=True))[0].astype("<f4")
             if vector.shape != (DIMENSIONS,) or not np.isfinite(vector).all():
@@ -117,12 +120,15 @@ class Model:
         except Exception:
             raise UpmsError("payload_unavailable", reason="embedding_inference") from None
 
-    def query(self, text, version=SERVED):
-        return self.embed(version.query_prefix + text)
+    def query(self, text, version=SERVED, *, options=None):
+        return self.embed(version.query_prefix + text, options=options)
+
+    def passage_input(self, text, channel, headings, version):
+        header = make_header(self, channel, headings, version.header_maximum) + "\n" if version.header_maximum else ""
+        return version.passage_prefix + header + text
 
     def passage(self, text, channel, headings, version):
-        header = make_header(self, channel, headings, version.header_maximum) + "\n" if version.header_maximum else ""
-        return self.embed(version.passage_prefix + header + text)
+        return self.embed(self.passage_input(text, channel, headings, version))
 
 
 def make_header(tokenizer, channel, headings, maximum):
@@ -166,6 +172,39 @@ def policy(conn, tenant, scope):
         " WHERE s.tenant_id = %s AND s.scope_id = %s AND s.containment IS NULL"
         " AND c.eligible_processors ? %s", (tenant, scope, PROCESSOR)).fetchone()
     return row[0] if row else None
+
+
+def request_vector(local_model, processing, label):
+    """Admit a request outside the committer and cancel native inference at the deadline."""
+    model = local_model.get()  # Daemon startup has already loaded the model.
+    options = model.run_options()
+    done = Event()
+    result = []
+    processing.enter("ordinary")
+    started = time.monotonic()
+
+    def infer():
+        try:
+            result.append(model.query(label, options=options))
+        except Exception as error:
+            result.append(UpmsError(error.code, **error.fields) if isinstance(error, UpmsError)
+                          else UpmsError("payload_unavailable", reason="embedding_inference"))
+        finally:
+            processing.leave("ordinary", time.monotonic() - started)
+            done.set()
+
+    thread = Thread(target=infer, daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        processing.leave("ordinary", time.monotonic() - started)
+        raise UpmsError("processing_deferred", reason="worker_saturated") from None
+    if not done.wait(FOREGROUND_SECONDS):
+        options.terminate = True
+        raise UpmsError("processing_deferred", reason="embedding_timeout")
+    if isinstance(result[0], UpmsError):
+        raise result[0]
+    return result[0]
 
 
 class Labels:

@@ -26,7 +26,7 @@ SUPPORT_TABLES = {"principal", "session", "result_record",
                   "e1_pruning_incident", # a detected false-negative prune (§9.3; reading I-90)
                   "checkpoint_reference",  # authored citation identities (§12.6)
                   "restore_continuity"}      # step 2's attestation can precede the restore record
-A_SERVING_TABLES = {"a_body", "a_ready", "a_rebuild", "a_rewrite"}
+A_SERVING_TABLES = {"a_body", "a_ready", "a_rebuild", "a_rewrite", "a_unprocessed", "a_label", "a_cleanup"}
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
 
@@ -44,7 +44,7 @@ class AppliedSchema(DbCase):
         names = self.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'serving' AND tablename LIKE %s",
                          ("a_%",))
         self.assertEqual({name for name, in names}, A_SERVING_TABLES)
-        for table in ("a_ready", "a_rebuild", "a_rewrite"):
+        for table in A_SERVING_TABLES - {"a_body"}:
             self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', %s, 'INSERT')",
                                       (f"serving.{table}",)), [(False,)])
         self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', 'serving.a_body', 'INSERT')"), [(True,)])
