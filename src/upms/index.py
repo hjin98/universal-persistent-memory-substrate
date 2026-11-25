@@ -156,6 +156,31 @@ class Execution:
                 and (self.rendering is None or self.rendering.absence))
 
 
+@dataclass
+class TermStatistics:
+    """BM25 inputs counted over a caller's eligible spans (reading R11-1)."""
+    documents: int = 0
+    length_total: int = 0                     # UTF-8 bytes of the counted spans
+    df: dict[str, int] = field(default_factory=dict)
+    tf: dict[tuple[str, int], dict[str, int]] = field(default_factory=dict)
+    uncounted: int = 0
+
+    def merge(self, other: TermStatistics) -> None:
+        self.documents += other.documents
+        self.length_total += other.length_total
+        self.uncounted += other.uncounted
+        for token, n in other.df.items():
+            self.df[token] = self.df.get(token, 0) + n
+        self.tf.update(other.tf)
+
+
+def positive_tokens(node) -> set[str]:
+    """The query tokens a match can contain: those of non-negated atoms."""
+    if isinstance(node, lexical.Atom):
+        return set() if node.negated else _tokens(node)
+    return set().union(*(positive_tokens(child) for child in node.operands))
+
+
 def _possible(node, atom_possible) -> bool:
     """Unknown is represented as possible. A negated atom is always unknown."""
     if isinstance(node, lexical.Atom):
@@ -560,6 +585,80 @@ class Snapshot:
         if missing:
             out.gaps = Part("unevaluated", len(missing), "uncovered_range")
         return out
+
+    def term_statistics(self, tokens, representation: str, wanted, *, index_key: Callable, read: Callable,
+                        clock: Callable) -> TermStatistics:
+        """BM25 inputs over this snapshot's eligible spans only (reading R11-1).
+
+        Document frequencies count only spans of the caller's population, so a record it may
+        not read never moves the order of one it may. A span covered by a segment of the
+        current analyzer version is counted from that segment's postings; any other span, the
+        delta's included, from its canonical text. A span whose inputs cannot be read is
+        counted in ``uncounted`` and contributes nothing."""
+        stats = TermStatistics()
+        tokens = frozenset(tokens)
+        spans = [s for s in self.spans if s.representation == representation]
+        population = {s.ref for s in spans}
+        usable = [g for g in self.segments if g.version == analyzer.VERSION]
+        by_segment, canonical_rows = defaultdict(list), []
+        for span in spans:
+            segment = next((g for g in usable if g.first <= span.position <= g.last), None)
+            (by_segment[segment.identity] if segment is not None else canonical_rows).append(span)
+
+        def document(span):
+            stats.documents += 1
+            stats.length_total += span.end - span.start
+
+        def occurrence(ref, token, n):
+            # Every frequency is counted for a span of the caller's population only.
+            if n and ref in population:
+                frequencies = stats.tf.setdefault(ref, {})
+                if token not in frequencies:
+                    stats.df[token] = stats.df.get(token, 0) + 1
+                frequencies[token] = frequencies.get(token, 0) + n
+
+        segments = {g.identity: g for g in usable}
+        for identity, rows in by_segment.items():
+            segment = segments[identity]
+            where = " FROM serving.e1_body WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s"
+            try:
+                lease = index_key(self.conn, self.scope, segment.key_version)
+                with lexical.statement_deadline(self.conn, lease.deadline, clock):
+                    row = self.conn.execute("SELECT postings" + where,
+                                            (self.tenant, segment.scope, segment.identity)).fetchone()
+                key = lease.use(clock)
+                keyed = {analyzer.keyed_term(key, token, version=analyzer.VERSION,
+                                             representation=representation).hex(): token for token in tokens}
+                postings = decode(self.tenant, segment, POSTINGS, key, row[0])
+                lease.use(clock)
+            except (UpmsError, InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
+                stats.uncounted += len(rows)
+                continue
+            try:
+                found = [((revision, no), token, sum(len(positions) for _, positions, *_ in lanes))
+                         for term, token in keyed.items() for revision, no, lanes in postings.get(term, ())]
+            except (AttributeError, TypeError, ValueError):
+                stats.uncounted += len(rows)
+                continue
+            for span in rows:
+                document(span)
+            for ref, token, n in found:
+                occurrence(tuple(ref), token, n)
+        for span in canonical_rows:
+            try:
+                payload = read(self.conn, span)
+                found = {}
+                for token in lexical.analyze_span(span, payload):
+                    if token.text in tokens:
+                        found[token.text] = found.get(token.text, 0) + 1
+            except (UpmsError, UnicodeError):
+                stats.uncounted += 1
+                continue
+            document(span)
+            for token, n in found.items():
+                occurrence(span.ref, token, n)
+        stats.tf = {ref: frequencies for ref, frequencies in stats.tf.items() if ref in wanted}
+        return stats
 
     def _unavailable(self, out: Execution, spans, reason: str) -> Execution:
         out.unavailable = reason

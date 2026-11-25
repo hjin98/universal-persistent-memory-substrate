@@ -77,6 +77,7 @@ from . import authz, capture, config, coordination, credentials, crypto, deliver
 from . import hostcheck, mirror, resources
 from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, purge, release, sessions
 from . import reconcile as archive_reconcile
+from . import search as retrieval
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError, restore_diagnostic
@@ -1226,6 +1227,23 @@ class Connection:
     def op_get_context(self, args: dict) -> dict:
         return self._view(args, "get_context")
 
+    def op_search(self, args: dict) -> dict:
+        """``search`` (D4 §§10.1–10.5): eligibility first, every answer through §13."""
+        inst = self.daemon.instance
+        caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
+        task, bound = None, None
+        try:
+            task = _budget_task(args.get("task_ref"))
+            bound = _content_bound(args)
+            out = retrieval.search(inst.delivery, inst.index_jobs, inst.server_key, caller=caller,
+                                   connection_id=self.connection_id, process_id=str(self.peer.pid), args=args,
+                                   home_scope=self._home_scope(), processing=self.daemon.processing)
+            return self._give(out)
+        except UpmsError as error:
+            return self._refusal(caller, "search", error, task, bound)
+
     def _view(self, args: dict, operation: str) -> dict:
         inst = self.daemon.instance
         caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
@@ -1611,6 +1629,7 @@ OPERATIONS = {
     "close_coordination": (TRANSMITTERS, Connection.op_close_coordination),
     "get_overview": (TRANSMITTERS, Connection.op_get_overview),
     "get_context": (TRANSMITTERS, Connection.op_get_context),
+    "search": (TRANSMITTERS, Connection.op_search),
     "begin_send": (TRANSMITTERS, Connection.op_begin_send),
     "end_send": (TRANSMITTERS, Connection.op_end_send),
 }

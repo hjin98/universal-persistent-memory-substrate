@@ -152,6 +152,12 @@ TOOLS = [
          "level": {"enum": ["L0", "L1"]}, "scope": {}, **_READ_OPTIONS}}},
     {"name": "upms_get_context", "description": _DATA,
      "inputSchema": {"type": "object", "properties": _READ_OPTIONS}},
+    {"name": "upms_search", "description": "Search memory. " + _DATA,
+     "inputSchema": {"type": "object", "properties": {
+         "query_text": {}, "semantic_text": {}, "alternatives": {"type": "array"},
+         "intent": {}, "consequence_class": {}, "filters": {}, "routes": {},
+         "min_position": {}, "page_size": {}, "request_id": {}, **_READ_OPTIONS},
+         "required": ["query_text"]}},
 ]
 
 _LIFECYCLE_FIELDS = {
@@ -208,7 +214,7 @@ PROCEDURE = (
 TOOL_OPERATIONS = {"upms_save_note": "save_note", "upms_add_rendering": "add_rendering", "upms_expand": "expand",
                    "upms_save_checkpoint": "save_checkpoint", "upms_explain_access": "explain_access",
                    "upms_record_coordination": "record_coordination", "upms_close_coordination": "close_coordination",
-                   "upms_get_overview": "get_overview", "upms_get_context": "get_context",
+                   "upms_get_overview": "get_overview", "upms_get_context": "get_context", "upms_search": "search",
                    **{"upms_" + op: op for op in (*_LIFECYCLE_FIELDS, *_INSPECTION_FIELDS, *_DELETION_FIELDS)}}
 
 

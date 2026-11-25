@@ -121,7 +121,7 @@ class Content:
 
     text: str                        # the text rendering
     items: list[str]
-    status: str                      # "complete" or "cut"
+    status: str                      # "complete", "cut" or, for a cap-stopped search, "budget_limited"
     detail: str | None
     counts: dict
     next_calls: list[dict] = field(default_factory=list)
@@ -130,6 +130,7 @@ class Content:
     key_offer_ref: str | None = None
     validate: Callable | None = None
     error: dict | None = None
+    plan_ref: str | None = None      # the recorded plan of a search answer (§10.2, §13.1)
 
 
 @dataclass(frozen=True)
@@ -269,7 +270,7 @@ class Delivery:
                 release.commit(self.committer, held, caller=caller, operation=operation, items=content.items,
                                release_id=release_id, sizes=sizes, allowance=allowance, require_all=True,
                                hub_lines=content.hub_lines, key_offer_ref=content.key_offer_ref,
-                               validate=content.validate)
+                               validate=content.validate, plan_ref=content.plan_ref)
             except (release.Overdrawn, release.Reassemble):
                 release.cancel(self.committer, held.right_id)
                 continue                                   # assembled again under the new state
