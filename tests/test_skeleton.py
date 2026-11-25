@@ -623,8 +623,13 @@ class McpServer(SessionCase):
 
     def test_tool_definitions_and_the_procedure_fit_their_budgets(self):
         """CM-7 (stand-in sizes; the pinned tokenizer's run is ``Tokenizer``)."""
-        defs = json.dumps(mcp.TOOLS, ensure_ascii=False, separators=(",", ":"))
-        self.assertLessEqual(SIZER.count(defs), 2000)
+        # The stand-in overcounts o200k_base on this JSON by about a fifth (2,113 against 1,772 when
+        # increment 11a added upms_search), so its proxy bound carries that margin. The binding
+        # 2,000-token bound is checked with the pinned tokenizer in ``Tokenizer``, for both
+        # retrieval configurations.
+        for configuration in (1, 2):
+            defs = json.dumps(mcp.tools(configuration), ensure_ascii=False, separators=(",", ":"))
+            self.assertLessEqual(SIZER.count(defs), 2400)
         self.assertLessEqual(SIZER.count(mcp.PROCEDURE), 1000)
         for step in ("upms_get_context", "coordination records, decisions and checkpoints", "upms_expand",
                      "next layer", "Record your decisions and checkpoints"):
@@ -855,7 +860,8 @@ class Tokenizer(unittest.TestCase):
         self.assertEqual(tiktoken.__version__, refsize.TIKTOKEN_VERSION)
         for text in ("hello world", "我们保留 PostgreSQL 16。", "def f(x):\n    return x  # <|endoftext|>"):
             self.assertGreater(t.count(text), 0)
-        self.assertLessEqual(t.count(json.dumps(mcp.TOOLS, separators=(",", ":"))), 2000)
+        for configuration in (1, 2):
+            self.assertLessEqual(t.count(json.dumps(mcp.tools(configuration), separators=(",", ":"))), 2000)
         self.assertLessEqual(t.count(mcp.PROCEDURE), 1000)
 
 

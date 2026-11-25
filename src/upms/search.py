@@ -25,8 +25,19 @@ from .reads import (CAPTURE_GAP, CAPTURE_ROUTES, OBJECTION_STATEMENT, SCOPE_NOTE
                     readable_scopes, served_layer)
 
 COMPILER_VERSION = "1"
-CONFIGURATION = 1
-ORDERING_VERSION = 1
+RRF_K0 = 60                              # reciprocal rank fusion constant (D2 §6 item 2)
+
+
+@dataclass(frozen=True)
+class Configuration:
+    """A retrieval configuration (D4 §9.7 item 6, §10.3 item 6): what one build serves."""
+    number: int
+    embedding: int                           # embedding version of the similarity route
+    ordering: int                            # ordering version
+    guidance: bool                           # the tool description's search guidance (SRCH-1)
+
+
+CONFIGURATIONS = {1: Configuration(1, 1, 1, False), 2: Configuration(2, 2, 2, True)}
 K = 50                                   # similarity route depth (D4 §10.2 item 3, initial default)
 PAGE_DEFAULT, PAGE_MAX, PROPOSALS_MAX = 20, 30, 5
 CANDIDATE_CAP = 200                      # D4 §16
@@ -388,6 +399,7 @@ class Hit:
     spans: dict = field(default_factory=dict)          # span ref -> [facts]
     members: dict = field(default_factory=dict)        # member name -> best BM25 score over its spans
     similarity: list = field(default_factory=list)     # overlapping chunk hits (route matches only)
+    similarity_scores: list = field(default_factory=list)   # their scores, for ordering only (never shown)
     identifier: bool = False
 
 
@@ -419,6 +431,7 @@ class Outcome:
     spans: dict = field(default_factory=dict)            # span ref -> lexical.Span, for the population
     internal_tokens: int = 0
     elapsed: float = 0.0
+    versions: dict = field(default_factory=dict)
 
 
 def _complete(ex) -> bool:
@@ -543,7 +556,7 @@ def _bm25(tokens, tf, length, stats):
     return score
 
 
-def _query_vector(committer, processing, text, cap_tokens):
+def _query_vector(committer, processing, text, cap_tokens, version=None):
     """The similarity route's query vector, or a reason it was not computed (request-local)."""
     binding = getattr(committer, "label_model", None)
     if binding is None or processing is None:
@@ -557,20 +570,20 @@ def _query_vector(committer, processing, text, cap_tokens):
     try:
         if getattr(committer, "disk", None) is not None:
             committer.disk.require()
-        return embedding.request_vector(binding, processing, text), None, count
+        return embedding.request_vector(binding, processing, text, version), None, count
     except UpmsError as error:
         return None, error.fields.get("reason") or error.code, count
 
 
 def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled, query, *,
-            clock=time.monotonic, budget: float | None = None) -> Outcome:
+            conf: Configuration = CONFIGURATIONS[1], clock=time.monotonic, budget: float | None = None) -> Outcome:
     """Run the plan over every readable scope, eligibility first (§10.3)."""
     tenant = committer.tenant_id
     engine_cap = min(CLASS_CAPS[request.consequence_class][0], WORK_BUDGET) if budget is None else budget
     started = clock()
     scopes = readable_scopes(conn, tenant, caller)
     position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s", (tenant,)).fetchone()[0]
-    out = Outcome(position, scopes)
+    out = Outcome(position, scopes, versions=_versions(conf))
     snapshots = {}
     for scope in scopes:
         snapshot = index.Snapshot(conn, tenant, scope, caller=caller)
@@ -667,7 +680,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                             and (locator.rendering is None or locator.rendering in renderings))
                 try:
                     for segment, problem, segment_rows in similarity.published_vectors(
-                            conn, jobs, scope, embedding.SERVED, eligible):
+                            conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible):
                         if problem is not None:
                             problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                              "spans": None, "reason": problem})
@@ -691,7 +704,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             target = _overlapping(out.hits, locator)
             if target is not None:
                 target.similarity.append({"route": "similarity", "representation": locator.representation,
-                                          "match": "matched", "chunk": locator.chunk, "score_rank": None})
+                                          "match": "matched", "chunk": locator.chunk})
+                target.similarity_scores.append(score)
             else:
                 out.proposals.append(Proposal(locator, score, scopes_of.get((locator.revision, locator.chunk))))
     out.elapsed = clock() - started
@@ -743,9 +757,11 @@ def _identifiers(conn, committer, caller, identifiers, snapshots, out):
 
 # ------------------------------------------------------------------ ordering (§10.3 item 6)
 
-def order_exact(hits, meta, home_scope):
+def order_exact(hits, meta, home_scope, ordering=1):
     """Ordering version 1 (reading R11-2): home scope, explicit priority (none in this slice),
     current state with open obligations first, lexical rank, then newest and the revision id.
+    Version 2: reciprocal rank fusion over the lexical, structural and similarity route groups,
+    ``key(x) = sum_g 1 / (60 + rank_g(x))``, ties broken by version 1's order (D4 §10.3 item 6).
     Ordering never excludes; its keys are neither stored nor shown."""
     def state(row):
         if row.get("coord_kind") is not None:
@@ -757,7 +773,35 @@ def order_exact(hits, meta, home_scope):
         lexical_rank = max(hit.members.values(), default=0.0)
         return (0 if hit.scope == home_scope else 1, 0, state(row), -lexical_rank, -(row.get("position") or 0),
                 hit.revision)
-    return sorted(hits.values(), key=key)
+    first = sorted(hits.values(), key=key)
+    if ordering == 1:
+        return first
+    return fuse(first)
+
+
+def _routes(hit):
+    return {f.get("route") for facts in hit.spans.values() for f in facts}
+
+
+def fuse(first):
+    """Ordering version 2 over the version-1 order ``first``."""
+    position = {hit.revision: i for i, hit in enumerate(first)}
+
+    def lexical_rank(hit):
+        best = max((hit.members.get(f["member"], 0.0) for facts in hit.spans.values() for f in facts
+                    if f.get("route") == "lexical"), default=0.0)
+        return -best, position[hit.revision]
+    groups = [
+        sorted((h for h in first if "lexical" in _routes(h)), key=lexical_rank),
+        [h for h in first if _routes(h) & {"structural", "identifier"}],
+        sorted((h for h in first if h.similarity_scores),
+               key=lambda h: (-max(h.similarity_scores), position[h.revision])),
+    ]
+    score = {}
+    for group in groups:
+        for rank, hit in enumerate(group, start=1):
+            score[hit.revision] = score.get(hit.revision, 0.0) + 1.0 / (RRF_K0 + rank)
+    return sorted(first, key=lambda h: (-score.get(h.revision, 0.0), position[h.revision]))
 
 
 def order_proposals(proposals):
@@ -774,11 +818,12 @@ class Plan:
     fields: dict
 
 
-def record_plan(committer, caller, request: Request, compiled: Compiled, home_scope: str, scopes) -> Plan:
+def record_plan(committer, caller, request: Request, compiled: Compiled, home_scope: str, scopes,
+                conf: Configuration = CONFIGURATIONS[1]) -> Plan:
     plan_id = new_id()
     fields = {
-        "compiler_version": COMPILER_VERSION, "configuration": CONFIGURATION, "ordering_version": ORDERING_VERSION,
-        "embedding_version": embedding.SERVED.identity, "analyzer_version": analyzer.VERSION,
+        "compiler_version": COMPILER_VERSION, "configuration": conf.number, "ordering_version": conf.ordering,
+        "embedding_version": embedding.VERSIONS[conf.embedding].identity, "analyzer_version": analyzer.VERSION,
         "extractor_version": eq.VERSION, "request": request.fields(), "k": K,
         "members": [{"name": m.name, "group": m.group} for m in compiled.members],
         "identifiers": compiled.identifiers, "resolved": [{k: v for k, v in r.items() if k != "mention"}
@@ -810,10 +855,12 @@ def load_plan(conn, committer, caller, plan_id) -> Plan:
     return Plan(plan_id, request, compile_request(request, caller), fields)
 
 
-def search(delivery, jobs, server_key, *, caller, connection_id, process_id, args, home_scope, processing):
+def search(delivery, jobs, server_key, *, caller, connection_id, process_id, args, home_scope, processing,
+           configuration: int = 1):
     """``search`` (§10.1): compile, record the plan, execute eligibility first and release."""
     committer = delivery.committer
     tenant = committer.tenant_id
+    conf = CONFIGURATIONS[configuration]
     binding = getattr(committer, "label_model", None)
     count = None
     if binding is not None:
@@ -836,6 +883,9 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             plan = load_plan(conn, committer, caller, page.get("p"))
             if token.scopes != tuple(sorted(readable_scopes(conn, tenant, caller))):
                 raise UpmsError("position_unsatisfied", reason="token")
+        if plan.fields.get("configuration") != conf.number:
+            # The build now serves another configuration; the plan's answer cannot continue.
+            raise UpmsError("position_unsatisfied", reason="configuration_changed")
         start, expected = (page["e"], page["s"]), page.get("f")
         request, compiled = plan.request, plan.compiled
     else:
@@ -853,17 +903,18 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                     raise UpmsError("position_unsatisfied", reached=tokens.issue(
                         server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                         scopes=sorted(scopes), position=reached))
-        plan = record_plan(committer, caller, request, compiled, home_scope, scopes)
+        plan = record_plan(committer, caller, request, compiled, home_scope, scopes, conf)
     caps = CLASS_CAPS[request.consequence_class]
     class_limit = caps[2] if caller.session_id else 1 << 30
     # The query embedding is request-local: it runs before any candidate is read.
-    query = _query_vector(committer, processing, request.semantic_text or request.query_text, caps[1])
+    query = _query_vector(committer, processing, request.semantic_text or request.query_text, caps[1],
+                          embedding.VERSIONS[conf.embedding])
 
     def build(bound, release_id):
         with read_snapshot(committer.conninfo) as conn:
-            outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query)
+            outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf)
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
-            ordered = order_exact(outcome.hits, meta, home_scope)
+            ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             if len(ordered) > CANDIDATE_CAP:
                 ordered = ordered[:CANDIDATE_CAP]
                 outcome.events.append("candidate_cap")
@@ -952,9 +1003,9 @@ def _selected(hit):
     return min(hit.spans, key=rank)
 
 
-def _versions():
-    return {"analyzer": analyzer.VERSION, "extractor": eq.VERSION, "embedding": embedding.SERVED.identity,
-            "ordering": ORDERING_VERSION, "compiler": COMPILER_VERSION, "configuration": CONFIGURATION}
+def _versions(conf: Configuration = CONFIGURATIONS[1]):
+    return {"analyzer": analyzer.VERSION, "extractor": eq.VERSION, "embedding": embedding.VERSIONS[conf.embedding].identity,
+            "ordering": conf.ordering, "compiler": COMPILER_VERSION, "configuration": conf.number}
 
 
 def _exact_item(hit, meta, snapshot, outcome, text, suppressed):
@@ -970,12 +1021,12 @@ def _exact_item(hit, meta, snapshot, outcome, text, suppressed):
     matches = []
     for f in facts:
         entry = {"route": f.get("route"), "member": f.get("member"), "representation": f.get("representation"),
-                 "match": "matched", "span": list(f.get("span") or ref), "versions": _versions()}
+                 "match": "matched", "span": list(f.get("span") or ref), "versions": outcome.versions}
         if f.get("kind") is not None:
             entry["structural"] = {"kind": f["kind"]}
         matches.append(entry)
     for s in hit.similarity:
-        matches.append({**s, "member": "similarity", "versions": _versions()})
+        matches.append({**s, "member": "similarity", "versions": outcome.versions})
     return {
         "revision_ref": hit.revision,
         "selected_span": {"span": list(ref), "bytes": [span.start, span.end]},
@@ -997,7 +1048,7 @@ def _exact_item(hit, meta, snapshot, outcome, text, suppressed):
     }
 
 
-def _proposal_item(proposal, meta, text):
+def _proposal_item(proposal, meta, text, versions):
     locator = proposal.locator
     row = meta.get(locator.revision, {})
     return {
@@ -1007,7 +1058,7 @@ def _proposal_item(proposal, meta, text):
         "source_classes": row.get("classes", []),
         "attribution": {"channel": row.get("channel"), "witness": row.get("witness") or row.get("owner")},
         "exact_facts": {"route_matches": [{"route": "similarity", "representation": locator.representation,
-                                           "match": "similarity_only", "versions": _versions()}]},
+                                           "match": "similarity_only", "versions": versions}]},
         "assessments": [], "excerpt": text,
     }
 
@@ -1048,7 +1099,7 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         cut = n < len(entries)
         events = list(outcome.events) + (["page_limit"] if more and not cut else []) + (["content_cut"] if cut else [])
         items = [_exact_item(h, meta, snapshot, outcome, texts.get(h.revision), suppressed) for h in exact]
-        items += [_proposal_item(p, meta, texts.get(p.ref)) for p in props]
+        items += [_proposal_item(p, meta, texts.get(p.ref), outcome.versions) for p in props]
         result = _memory_result(plan, request, outcome, snapshot, release_id, detail, exact, props, items, total,
                                 events, cont, absent, max_content, sizer)
         text = _rendering(plan, request, outcome, exact, props, items, total, events, absent)
@@ -1076,7 +1127,7 @@ def _memory_result(plan, request, outcome, snapshot, release_id, detail, exact, 
         "operation": "search", "query_id": plan.plan_id, "intent": request.intent,
         "consequence_class": request.consequence_class, "plan_ref": plan.plan_id,
         "effective_scope": sorted(outcome.scopes), "time_constraints": request.filters.get("time"),
-        "snapshot_position": snapshot, "index_watermarks": None, "projection_versions": _versions(),
+        "snapshot_position": snapshot, "index_watermarks": None, "projection_versions": outcome.versions,
         "barrier_epoch": None, "vocabulary_version": None, "lineage_exclusions_applied": [],
         "release_record_ref": release_id, "detail": detail,
         "plan": {"semantic_text": request.semantic_text, "alternatives": list(request.alternatives),
@@ -1095,7 +1146,7 @@ def _memory_result(plan, request, outcome, snapshot, release_id, detail, exact, 
                           "skipped": outcome.skipped, "reason": events[0] if events else None, "events": events,
                           "total": total, "returned": _n(len(exact), "item"), "continuation": cont is not None,
                           "similarity": {**outcome.similarity, "proposals": len(props)}},
-            "processing": {"by_version": [{"kind": k, "version": v} for k, v in _versions().items()],
+            "processing": {"by_version": [{"kind": k, "version": v} for k, v in outcome.versions.items()],
                            "unprocessed": {"embedding": [{"scope": s, "spans": n} for s, n in
                                                          sorted(outcome.unprocessed.items())],
                                            "n_gram_only_spans": outcome.degraded}},

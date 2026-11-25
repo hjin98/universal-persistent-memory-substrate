@@ -174,7 +174,7 @@ def policy(conn, tenant, scope):
     return row[0] if row else None
 
 
-def request_vector(local_model, processing, label):
+def request_vector(local_model, processing, label, version=None):
     """Admit a request outside the committer and cancel native inference at the deadline."""
     model = local_model.get()  # Daemon startup has already loaded the model.
     options = model.run_options()
@@ -185,7 +185,8 @@ def request_vector(local_model, processing, label):
 
     def infer():
         try:
-            result.append(model.query(label, options=options))
+            result.append(model.query(label, options=options) if version is None
+                          else model.query(label, version, options=options))
         except Exception as error:
             result.append(UpmsError(error.code, **error.fields) if isinstance(error, UpmsError)
                           else UpmsError("payload_unavailable", reason="embedding_inference"))

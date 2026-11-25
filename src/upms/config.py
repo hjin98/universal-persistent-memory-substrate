@@ -54,7 +54,8 @@ DEFAULT_SCOPE_QUOTA = 10 << 30        # core 6.29 §14.2, protected payloads
 DEFAULT_ALLOCATION = 64 << 30  # profile 0.60 §3.4, D-127
 SOCKET_PATH_MAX = 107               # sun_path, including its terminating byte
 _TOP = {"schema", "tenant", "data_dir", "socket", "pg_socket_dir", "database", "pg_bin", "owner_dir",
-        "service_dir", "sessions", "allocation_bytes", "embedding_model_dir"}
+        "service_dir", "sessions", "allocation_bytes", "embedding_model_dir", "retrieval_configuration"}
+RETRIEVAL_CONFIGURATIONS = (1, 2)    # D4 §9.7 item 6, §10.3 item 6; any other value is refused at start
 _PATHS = ("data_dir", "socket", "pg_socket_dir", "pg_bin", "owner_dir", "service_dir")
 _PATH_CHARS = re.compile(r"/[A-Za-z0-9._+@/-]*")
 
@@ -82,6 +83,7 @@ class Config:
     capture_adapter_principal: str | None = None
     allocation_bytes: int = DEFAULT_ALLOCATION
     embedding_model_dir: str | None = None
+    retrieval_configuration: int = 1
 
     def settings(self) -> dict:
         """What a configuration revision records: every setting, and no secret."""
@@ -92,6 +94,8 @@ class Config:
                 "sessions": {"binding": self.binding}}
         if self.embedding_model_dir is not None:
             out["embedding_model_dir"] = self.embedding_model_dir
+        if self.retrieval_configuration != 1:
+            out["retrieval_configuration"] = self.retrieval_configuration
         if self.capture_adapter_principal is not None:
             out["sessions"]["capture_adapter_principal"] = self.capture_adapter_principal
         return out
@@ -162,9 +166,12 @@ def parse(raw: bytes) -> Config:
     if "embedding_model_dir" in doc and (not isinstance(model_dir, str) or
             not _PATH_CHARS.fullmatch(model_dir) or os.path.normpath(model_dir) != model_dir):
         raise ConfigError("embedding_model_dir must be an absolute, normalized path")
+    retrieval = doc.get("retrieval_configuration", 1)
+    if type(retrieval) is not int or retrieval not in RETRIEVAL_CONFIGURATIONS:
+        raise ConfigError("retrieval_configuration must be 1 or 2")
     return Config(doc["tenant"], doc["data_dir"], doc["socket"], doc["pg_socket_dir"], doc["database"],
                   doc["pg_bin"], doc["owner_dir"], doc["service_dir"], s["binding"],
-                  hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir)
+                  hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir, retrieval)
 
 
 def load(path: str) -> Config:
@@ -175,7 +182,7 @@ def load(path: str) -> Config:
 def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bin: str, owner_dir: str,
            service_dir: str, database: str = "upms", binding: str = "conservative",
            capture_adapter_principal: str | None = None, allocation_bytes: int = DEFAULT_ALLOCATION,
-           embedding_model_dir: str | None = None) -> bytes:
+           embedding_model_dir: str | None = None, retrieval_configuration: int | None = None) -> bytes:
     """The file ``upms init`` writes. Values are quoted as TOML basic strings."""
     def q(v: str) -> str:
         if any(ch in v for ch in '"\\\n\r'):
@@ -188,6 +195,8 @@ def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bi
         text += f"capture_adapter_principal = {q(capture_adapter_principal)}\n"
     if embedding_model_dir is not None:
         text = f"embedding_model_dir = {q(embedding_model_dir)}\n" + text
+    if retrieval_configuration is not None:
+        text = f"retrieval_configuration = {int(retrieval_configuration)}\n" + text
     raw = text.encode("utf-8")
     parse(raw)
     return raw

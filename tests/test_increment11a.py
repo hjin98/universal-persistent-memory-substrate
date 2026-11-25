@@ -1,0 +1,70 @@
+"""Increment 11a offline development evidence: configuration, ordering version 2 and guidance."""
+from __future__ import annotations
+
+import json
+import unittest
+
+from upms import config, mcp, search
+
+from .test_skeleton import SIZER
+
+
+def hit(revision, *, lexical=None, structural=False, similarity=()):
+    h = search.Hit(revision, "scope")
+    facts = []
+    if lexical is not None:
+        facts.append({"route": "lexical", "member": "query_text"})
+        h.members["query_text"] = lexical
+    if structural:
+        facts.append({"route": "structural", "member": "structural:1"})
+    h.spans[(revision, 0)] = facts
+    h.similarity_scores = list(similarity)
+    return h
+
+
+class OrderingVersion2(unittest.TestCase):
+    def test_ORD_1_fusion_equals_the_reference_with_version_1_ties(self):
+        first = [hit("r1", lexical=1.0), hit("r2", lexical=3.0, similarity=(0.2,)), hit("r3", structural=True),
+                 hit("r4", lexical=2.0, structural=True, similarity=(0.9,)), hit("r5", similarity=(0.5,))]
+        got = [h.revision for h in search.fuse(first)]
+        # Reference: ranks per route group from 1, key = sum 1/(60 + rank); version-1 position breaks ties.
+        position = {h.revision: i for i, h in enumerate(first)}
+        lexical = sorted([h for h in first if "query_text" in h.members],
+                         key=lambda h: (-h.members["query_text"], position[h.revision]))
+        structural = [h for h in first if any(f["route"] == "structural" for f in h.spans[(h.revision, 0)])]
+        similar = sorted([h for h in first if h.similarity_scores],
+                         key=lambda h: (-max(h.similarity_scores), position[h.revision]))
+        key = {}
+        for group in (lexical, structural, similar):
+            for rank, h in enumerate(group, 1):
+                key[h.revision] = key.get(h.revision, 0) + 1 / (60 + rank)
+        self.assertEqual(got, sorted(position, key=lambda r: (-key[r], position[r])))
+        self.assertEqual(got[0], "r4")              # in all three groups
+
+    def test_ORD_1_equal_keys_keep_version_1_order(self):
+        first = [hit("b", structural=True), hit("a", structural=True)]
+        self.assertEqual([h.revision for h in search.fuse(first)], ["b", "a"])
+
+
+class Configurations(unittest.TestCase):
+    def test_ORD_1_an_unspecified_configuration_is_refused_at_start(self):
+        base = dict(tenant="t", data_dir="/d", socket="/d/s", pg_socket_dir="/d/p", pg_bin="/b",
+                    owner_dir="/o", service_dir="/v")
+        self.assertEqual(config.parse(config.render(**base)).retrieval_configuration, 1)
+        self.assertEqual(config.parse(config.render(**base, retrieval_configuration=2)).retrieval_configuration, 2)
+        raw = config.render(**base).replace(b"schema = ", b"retrieval_configuration = 3\nschema = ")
+        with self.assertRaises(config.ConfigError):
+            config.parse(raw)
+        self.assertEqual({c.number: (c.embedding, c.ordering, c.guidance) for c in search.CONFIGURATIONS.values()},
+                         {1: (1, 1, False), 2: (2, 2, True)})
+
+    def test_SRCH_1_guidance_only_under_configuration_2_and_the_tools_fit(self):
+        one = {t["name"]: t for t in mcp.tools(1)}["upms_search"]["description"]
+        two = {t["name"]: t for t in mcp.tools(2)}["upms_search"]["description"]
+        self.assertNotIn("semantic_text", one)
+        for phrase in ("filters", "alternatives", "semantic_text"):
+            self.assertIn(phrase, two)
+        # The binding bound is the pinned tokenizer's (``test_skeleton.Tokenizer``); the stand-in is a proxy.
+        for configuration in (1, 2):
+            defs = json.dumps(mcp.tools(configuration), ensure_ascii=False, separators=(",", ":"))
+            self.assertLessEqual(SIZER.count(defs), 2400)

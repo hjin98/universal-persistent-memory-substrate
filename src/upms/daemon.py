@@ -788,6 +788,8 @@ class Connection:
         out = _commit_result(r)
         if r.outcome == "committed" and "session_id" in r.result:
             self.session_id = r.result["session_id"]
+            # The served retrieval configuration decides the search tool's guidance (SRCH-1).
+            out = {**out, "retrieval_configuration": self.daemon.instance.cfg.retrieval_configuration}
         return out
 
     def op_capture_direct(self, args: dict) -> dict:
@@ -1239,7 +1241,8 @@ class Connection:
             bound = _content_bound(args)
             out = retrieval.search(inst.delivery, inst.index_jobs, inst.server_key, caller=caller,
                                    connection_id=self.connection_id, process_id=str(self.peer.pid), args=args,
-                                   home_scope=self._home_scope(), processing=self.daemon.processing)
+                                   home_scope=self._home_scope(), processing=self.daemon.processing,
+                                   configuration=inst.cfg.retrieval_configuration)
             return self._give(out)
         except UpmsError as error:
             return self._refusal(caller, "search", error, task, bound)

@@ -70,7 +70,9 @@ class Search(SearchCase):
         self.assertEqual(envelope["status"], "budget_limited")
         self.assertIn("work_budget", limited["coverage"]["execution"]["events"])
         self.assertEqual(limited["coverage"]["execution"]["total"]["status"], "lower_bound")
-        self.assertTrue(any(s["reason"] == "work_budget" for s in limited["coverage"]["execution"]["skipped"]))
+        # The exact route itself is reported as skipped for the budget, not only the similarity route.
+        self.assertTrue(any(s["reason"] == "work_budget" and s["route"] == "query_text"
+                            for s in limited["coverage"]["execution"]["skipped"]), limited["coverage"])
 
     def test_P_RES_mentions_resolve_by_rule_and_identifiers_are_exact(self):
         w = word()
@@ -203,3 +205,29 @@ class SimilaritySearch(SearchCase):
         self.assertEqual(result["coverage"]["execution"]["total"]["value"], 0)
         self.assertIn("not an exact match", text)
         self.assertLessEqual(len(result["groups"]["similarity_only"]), search.PROPOSALS_MAX)
+
+
+class ConfigurationTwo(SearchCase):
+    @classmethod
+    def setUpClass(cls):
+        from upms import config
+        render = config.render
+
+        def two(*args, **kwargs):
+            return render(*args, **{**kwargs, "retrieval_configuration": 2})
+        with patch.object(config, "render", two):
+            super().setUpClass()
+
+    def test_ORD_1_configuration_2_records_its_versions_and_reports_at_session_open(self):
+        from upms import embedding
+        w = word()
+        self.put(f"{w} configured")
+        self.build()
+        _, result, _ = self.search(query_text=w)
+        fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (result["plan_ref"],))[0]
+        self.assertEqual((fields["configuration"], fields["ordering_version"], fields["embedding_version"]),
+                         (2, 2, embedding.VERSIONS[2].identity))
+        self.assertEqual(result["projection_versions"]["ordering"], 2)
+        reply = self.call(self.connection("mcp"), "session_open", request_id=new_id(),
+                          integration={"name": "codex", "build": "t"})
+        self.assertEqual(reply["result"]["retrieval_configuration"], 2)
