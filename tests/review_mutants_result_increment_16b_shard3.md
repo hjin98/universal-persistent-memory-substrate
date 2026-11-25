@@ -1,0 +1,24 @@
+# Mutant run: increment 16b (c16b_), Unix sockets, shard 3 of 6
+
+- Time: 2026-11-25T00:15:38+00:00
+- Runner: `.dev/wip/c14s/mutdriver.py` over `tests/review_mutants.py`'s definitions, preflight and suite runner
+- Selection: labels c12_, c13a_, c13b_, c14a_, plus every mutant on a file changed since `1dd9fa6`, restricted to the labels listed in UPMS_MUTANT_ONLY: 7 mutants
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `caaf73bc6ab5618309bf960c69d30d999984adcdb03031412ce09c2ebd0f1aae`
+- Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport Unix socket
+- Control run: not run by the driver (UPMS_CONTROL=0 in every shard). The whole suite ran beside the shards at `dddff56` over Unix sockets: 794 tests, 2 failures (`.dev/logs/wt16b_unix1.log`). One was load-sensitive and passes alone. The other, X23's `config apply` route, failed without any mutation, so the kills recorded here for mutants whose intended test was X23 are not evidence; see `review_mutants_result_increment_16b_rerun.md`
+- Tests run per mutant: the test classes defining its intended tests (column)
+
+| Mutant | Finding | File | Edits digest | Intended test | Modules | Failing tests | Outcome |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `c16b_file_inline_cap` | C-1: declared file accepts more than 1 MiB | `upms/capture.py` | `fed3e3a2c790` | `test_C1_declared_file_limits_and_types` | `tests.test_increment16b.CliAndResources` | test_C1_declared_file_limits_and_types (tests.test_increment16b.CliAndResources) | **killed** |
+| `c16b_no_bulk_delay_display` | BULK-1/X30: show the bulk delay at the prompt | `upms/cli.py` | `2983e2f41dcb` | `test_X30_bulk_terminal_confirmation_prints_receipt_and_keeps_send_order` | `tests.test_increment16b.CliAndResources` | test_X30_bulk_terminal_confirmation_prints_receipt_and_keeps_send_order (tests.test_increment16b.CliAndResources) | **killed** |
+| `c16b_disk_ignores_volume` | X25: host volume independently stops ingestion | `upms/archive.py` | `cf8ceeccebc2` | `test_W18_V37_real_directory_and_independent_volume_reserve` | `tests.test_increment16b.CliAndResources` | test_W18_V37_real_directory_and_independent_volume_reserve (tests.test_increment16b.CliAndResources) | **killed** |
+| `c16b_sweep_steals_no_reserved_lane` | X6: sweep remains admitted during ordinary work | `upms/resources.py` | `b4998857fde0` | `test_X6_X25_sweep_lane_reservation_and_capture_priority` | `tests.test_increment16b.CliAndResources` | test_X6_X25_sweep_lane_reservation_and_capture_priority (tests.test_increment16b.CliAndResources) | **killed** |
+| `c16b_host_no_manual_refresh` | HC-1(b): owner command refreshes the report | `upms/hostcheck.py` | `4f515fff58a9` | `test_HC1_start_manual_periodic_unknown_and_once_only_notices` | `tests.test_increment16b.HostWiring` | test_HC1_start_manual_periodic_unknown_and_once_only_notices (tests.test_increment16b.HostWiring) | **killed** |
+| `c16b_egress_role_combined` | Profile §3.1: backup binding is limited to the provider | `upms/egress.py` | `8ba9764cdc03` | `test_profile_egress_roles_use_exact_address_and_port` | `tests.test_increment16b.EgressDevelopment` | test_profile_egress_roles_use_exact_address_and_port (tests.test_increment16b.EgressDevelopment) | **killed** |
+| `c16b_direct_expand_drops_page_limit` | V-66: direct target expansion keeps a wire continuation | `upms/reads.py` | `61cdd0ce0943` | `test_V66_direct_expand_follows_the_wire_continuation` | `tests.test_increment16b_db.DaemonBranches` | test_V66_direct_expand_follows_the_wire_continuation (tests.test_increment16b_db.DaemonBranches); test_X23_V66_owner_command_routes_to_authenticated_handlers (tests.test_increment16b_db.DaemonBranches) | **killed** |
+
+Equivalent mutants (cannot be killed):
+
+- `i3_01_validate_first` (F-I3-01): Validating before looking up the pending entry: since F-I4-01 the committer itself refuses a request reference held by a pending log entry, so the refusal path conflicts either way; `i4_01_no_reservation` shows the reservation is what the test discriminates. The reordering is kept as defence in depth.
+- `i2_06_copy_entry` (F-I2-06): Copying the permission entry instead of rebuilding it: `validate` has already required exactly the keys `who` and `rights`, so the copy and the rebuild are equal.
