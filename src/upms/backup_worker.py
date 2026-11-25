@@ -12,6 +12,7 @@ import sys
 import threading
 from contextlib import contextmanager
 
+from . import egress
 from . import archive, backup, disable_marker
 from .errors import UpmsError
 from .process import disable_dumps
@@ -102,11 +103,16 @@ def start(config, tenant, lock_fd, *, rclone="rclone", restore_reader=False):
                        "--lock-fd", str(lock_fd), "--tenant", tenant, "--config", config, "--rclone", rclone]
             if restore_reader:
                 command.append("--restore-reader")
+            role_fds = egress.backup_role_fds()
+            env = {key: os.environ[key] for key in ("PATH", "PYTHONPATH") if key in os.environ}
+            env[egress.TELEMETRY] = "1"
+            if role_fds:
+                env[egress.BACKUP_ROLE_FD] = str(role_fds[0])
             proc = subprocess.Popen(
                 command,
-                start_new_session=True, pass_fds=(child.fileno(), lock_fd),
+                start_new_session=True, pass_fds=(child.fileno(), lock_fd, *role_fds),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env={key: os.environ[key] for key in ("PATH", "PYTHONPATH") if key in os.environ})
+                env=env)
         except OSError:
             raise UpmsError("archive_failed", reason="target_unavailable") from None
         child.close()
@@ -161,7 +167,7 @@ def _fetch(target, name, sock, wire):
             raise ProtocolError("restore output descriptor")
         result = subprocess.run([target.rclone, "--config", target.config, "cat", f"{target.base}/{name}"],
                                 stdout=fds[0], stderr=subprocess.DEVNULL, timeout=target.timeout,
-                                env={"PATH": os.environ.get("PATH", "")})
+                                env={"PATH": os.environ.get("PATH", ""), "ORT_DISABLE_TELEMETRY": "1"})
         if result.returncode:
             raise UpmsError("archive_failed", reason="target_unavailable")
     finally:
@@ -223,6 +229,7 @@ def main(argv=None):
     parser.add_argument("--restore-reader", action="store_true")
     args = parser.parse_args(argv)
     disable_dumps()
+    egress.join_backup_role()
     os.set_inheritable(args.lock_fd, False)
     sock = socket.socket(fileno=args.socket_fd)
     os.set_inheritable(args.socket_fd, False)

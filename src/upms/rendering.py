@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from . import authz, crypto
+from . import authz, crypto, graph
 from .errors import UpmsError
 from .ids import is_id
 
@@ -27,7 +27,8 @@ class Edit:
         return list(dict.fromkeys(e["link_ref"] for e in self.edits))
 
     def authorize(self, conn, tenant, caller):
-        if not all(authz.readable(conn, caller, ref) for ref in self.dependencies()):
+        budget = [graph.NODES]
+        if not all(authz.readable(conn, caller, ref, remaining=budget) for ref in self.dependencies()):
             raise UpmsError("not_found_or_unauthorized")
         retired = inactive(conn, tenant, self.dependencies())
         if retired:
@@ -77,6 +78,8 @@ def parse(revision, span, edits, context):
             e["basis"].encode("utf-8")
         except UnicodeEncodeError:
             raise UpmsError("capture_rejected", reason="invalid_utf8") from None
+    if len({revision, *context, *(e["link_ref"] for e in edits)}) >= graph.NODES:
+        raise UpmsError("capture_rejected", reason="ancestry_limit")
     return Edit(revision, span, sorted(edits, key=lambda e: e["insert_at"]), context)
 
 

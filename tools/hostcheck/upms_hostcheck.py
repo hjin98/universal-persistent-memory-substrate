@@ -800,6 +800,7 @@ GRACE = 0.2  # seconds the report waits, after the deadline, for the ended check
 MAX_MESSAGE = 65536  # bytes in one result message; a longer one is rejected unread
 MAX_FINDINGS = 64    # findings in one result message
 COLLECTED, PENDING, UNCOLLECTED_STATE = "collected", "pending", "uncollected"
+KEEP_REAPERS = False  # the daemon supervisor stays responsible across reports
 UNCOLLECTED = set()  # check processes whose collection is still this supervisor's duty
 
 
@@ -822,7 +823,7 @@ def reap(pid):
             break
         time.sleep(0.01)
     try:
-        threading.Thread(target=lambda: os.waitpid(pid, 0), daemon=True).start()
+        threading.Thread(target=lambda: os.waitpid(pid, 0), daemon=not KEEP_REAPERS).start()
         return PENDING
     except Exception:  # no thread for the wait: the supervisor keeps the duty and retries at its next run
         UNCOLLECTED.add(pid)
@@ -921,6 +922,18 @@ def provenance():
             "time": "%04d-%02d-%02dT%02d:%02d:%02d+0000" % time.gmtime()[:6]}
 
 
+def print_findings(fs):
+    order = {WARN: 0, UNKNOWN: 1, INFO: 2, OK: 3}
+    for f in sorted(fs, key=lambda f: order[f["level"]]):
+        print("%-7s %-18s %s" % (f["level"], f["check"], f["summary"]))
+        if f["detail"]:
+            print("        %s" % f["detail"])
+        if f["action"] and f["level"] in (WARN, UNKNOWN):
+            print("        What you can do: %s" % f["action"])
+    nw = sum(1 for f in fs if f["level"] == WARN); nu = sum(1 for f in fs if f["level"] == UNKNOWN)
+    print("\n%d warning(s), %d unknown. UPMS changes none of these settings; they are yours to decide." % (nw, nu))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="UPMS host confidentiality check (read-only).")
     ap.add_argument("--data-dir", help="the UPMS data directory to check")
@@ -930,20 +943,24 @@ def main(argv=None):
     ap.add_argument("--timeout", type=lambda s: float(s.encode("ascii")), default=5.0, help="seconds the checks, run together, may take")
     ap.add_argument("--root", default="/", help=argparse.SUPPRESS)  # tests: a fake /proc, /sys and /etc
     ap.add_argument("--system", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.serve:
+        global KEEP_REAPERS
+        KEEP_REAPERS = True
+        # This process has no daemon state or credentials. Keep it across runs so
+        # a child still pending after its report retains its collection owner.
+        for request in sys.stdin.buffer:
+            if request != b"check\n":
+                return 2
+            fs = run(Host(a.root, system=a.system), a.data_dir, a.client_records, a.timeout)
+            print(json.dumps({"run": provenance(), "findings": fs}), flush=True)
+        return 0
     fs = run(Host(a.root, system=a.system), a.data_dir, a.client_records, a.timeout)
     if a.json:
         print(json.dumps({"run": provenance(), "findings": fs}, indent=1))
     else:
-        order = {WARN: 0, UNKNOWN: 1, INFO: 2, OK: 3}
-        for f in sorted(fs, key=lambda f: order[f["level"]]):
-            print("%-7s %-18s %s" % (f["level"], f["check"], f["summary"]))
-            if f["detail"]:
-                print("        %s" % f["detail"])
-            if f["action"] and f["level"] in (WARN, UNKNOWN):
-                print("        What you can do: %s" % f["action"])
-        nw = sum(1 for f in fs if f["level"] == WARN); nu = sum(1 for f in fs if f["level"] == UNKNOWN)
-        print("\n%d warning(s), %d unknown. UPMS changes none of these settings; they are yours to decide." % (nw, nu))
+        print_findings(fs)
     return 1 if a.strict and any(f["level"] in (WARN, UNKNOWN) for f in fs) else 0
 
 

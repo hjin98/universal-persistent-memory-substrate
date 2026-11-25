@@ -412,7 +412,8 @@ def exposure_edge(txn: Txn, child_revision: str, session_id: str) -> None:
                                  "edge_kind": "exposed_to_session_releases"})
 
 
-def releases_covered(conn: psycopg.Connection, group: str, up_to_position: int, tenant: str) -> list[str]:
+def releases_covered(conn: psycopg.Connection, group: str, up_to_position: int, tenant: str,
+                     *, limit: int | None = None) -> list[str]:
     """The releases an exposure edge covers: those of ``tenant`` to sessions of the group, at or
     before the position, in that tenant's position sequence (F-I5-05)."""
     return [r[0] for r in conn.execute(
@@ -423,4 +424,4 @@ def releases_covered(conn: psycopg.Connection, group: str, up_to_position: int, 
         "   AND NOT EXISTS (SELECT 1 FROM canonical.session_group_history g2"
         "                   WHERE g2.session_id = g.session_id AND g2.from_position > g.from_position"
         "                     AND g2.from_position <= r.commit_position)"
-        " ORDER BY r.commit_position", (tenant, group, up_to_position)).fetchall()]
+        " ORDER BY r.commit_position LIMIT %s", (tenant, group, up_to_position, limit)).fetchall()]

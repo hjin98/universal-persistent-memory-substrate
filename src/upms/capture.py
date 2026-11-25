@@ -79,6 +79,9 @@ from .ids import is_id, new_id
 from .objectstore import ObjectConflict, ObjectStore, ObjectUnavailable, Staged
 
 MAX_INLINE_BYTES = 1 << 20
+MAX_FILE_BYTES = 10 << 20
+FILE_SUFFIXES = {"": "text", ".txt": "text", ".text": "text", ".md": "markdown", ".markdown": "markdown"}
+FILE_TYPES = ("text", "markdown")
 
 # Deterministic never-store patterns (§8.2 step 2). `upms explain-capture` shows
 # this list as the declared scope of the check, which is not a claim that every
@@ -117,8 +120,8 @@ class ClassRun:
     source_class: str
 
 
-def _limits(text: bytes) -> str:
-    if len(text) > MAX_INLINE_BYTES:
+def _limits(text: bytes, *, declared_file: bool = False) -> str:
+    if len(text) > (MAX_FILE_BYTES if declared_file else MAX_INLINE_BYTES):
         raise UpmsError("capture_rejected", reason="too_large")
     if text.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
         raise UpmsError("capture_rejected", reason="file_type")
@@ -126,6 +129,8 @@ def _limits(text: bytes) -> str:
         decoded = text.decode("utf-8")
     except UnicodeDecodeError:
         raise UpmsError("capture_rejected", reason="invalid_utf8") from None
+    if declared_file and ("\x00" in decoded or decoded.startswith(("%PDF-", "!<arch>"))):
+        raise UpmsError("capture_rejected", reason="file_type")
     if not decoded:
         raise UpmsError("capture_rejected", reason="empty")
     return decoded
@@ -336,12 +341,13 @@ def capture_direct(committer: Committer, store: ObjectStore, *, principal: str, 
                    scope: str, text: bytes, input_modes: list[ClassRun] | None = None,
                    source_namespace: str = "upms-cli", source_message_id: str | None = None,
                    declarations: list[dict] | None = None, time_zone: str | None = None,
-                   source_revision: str | None = None, hook: Callable[[str], None] | None = None) -> CommitResult:
+                   source_revision: str | None = None, hook: Callable[[str], None] | None = None,
+                   file_type: str | None = None) -> CommitResult:
     source = Source("capture_direct", "direct_entry", "cli", authz.Caller(principal), ("A", "R"), "R", False)
     return _capture(committer, store, source, request_id=request_id, scope=scope, text=text,
                     input_modes=input_modes, source_namespace=source_namespace,
                     source_message_id=source_message_id, source_revision=source_revision,
-                    declarations=declarations, time_zone=time_zone, hook=hook)
+                    declarations=declarations, time_zone=time_zone, hook=hook, file_type=file_type)
 
 
 def save_note(committer: Committer, store: ObjectStore, *, principal: str, session_id: str,
@@ -462,7 +468,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
              source_message_id: str | None, declarations: list[dict] | None,
              time_zone: str | None, source_revision: str | None = None, edit: rendering.Edit | None = None,
              checkpoint_args: dict | None = None, frame: dict | None = None,
-             hook: Callable[[str], None] | None = None) -> CommitResult:
+             hook: Callable[[str], None] | None = None, file_type: str | None = None) -> CommitResult:
     caller = source.caller
     principal = caller.principal
     logical = {"scope": scope, "payload_sha256": hashlib.sha256(text).hexdigest(),
@@ -470,6 +476,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
                else [[r.byte_start, r.byte_end, r.source_class] for r in input_modes],
                "source_namespace": source_namespace, "source_message_id": source_message_id,
                "declarations": declarations or [], "time_zone": time_zone}
+    if file_type is not None:
+        logical["file_type"] = file_type
     if source_revision is not None:
         logical["source_revision"] = source_revision
     if source.session_id is not None:
@@ -568,7 +576,9 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             for insertion in edit.edits:
                 _never_store(insertion["basis"])
         minimum_bytes = text if checkpoint_task is None else text + checkpoint.suffix(1)
-        decoded = _limits(minimum_bytes)                 # §8.2 steps 1-2, before anything is stored
+        if file_type is not None and (file_type not in FILE_TYPES or input_modes is not None):
+            raise UpmsError("capture_rejected", reason="file_type")
+        decoded = _limits(minimum_bytes) if file_type is None else _limits(minimum_bytes, declared_file=True)
         _never_store(decoded)
         runs = _class_runs(text, input_modes, source)
         if not all(_on_boundary(text, r.byte_start) and _on_boundary(text, r.byte_end) for r in runs):
@@ -584,13 +594,18 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             from .purge import admission
             admission(c, committer.tenant_id)
             _quota(c, scope, len(minimum_bytes))
+            if committer.disk is not None:
+                committer.disk.require(2 * (len(minimum_bytes) + 64))
             scope_key_ref = committer.scope_key_ref(c, scope)
             eligible, _ = _language_processor_eligible(c, scope)    # preflight only
     except UpmsError as refusal:
-        if refusal.code not in TERMINAL:
-            raise
         def refuse(txn: Txn, e: UpmsError = refusal) -> dict:
             raise e
+        if refusal.code == "disk_reserve":
+            outcome = commit(refuse)         # replay wins over a transient refusal
+            return finish(outcome)
+        if refusal.code not in TERMINAL:
+            raise
         return finish(commit(refuse))           # a replay of an earlier success is still published
 
     rev, run_id, key_id = new_id(), new_id(), new_id()
@@ -652,7 +667,11 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
     wrapped = committer.kms.wrap(scope_key_ref, key, crypto.wrap_context(committer.tenant_id, key_id, 1, rev))
     def stage(payload: bytes) -> Staged:
         sealed = crypto.seal(key, committer.tenant_id, rev, "payload", payload)
-        staged = store.stage(run_id, rev, sealed)
+        if committer.disk is None:
+            staged = store.stage(run_id, rev, sealed)
+        else:
+            with committer.disk.staging(2 * len(sealed)):
+                staged = store.stage(run_id, rev, sealed)
         if hook is not None:
             hook("capture.after_stage")
         return staged
@@ -671,6 +690,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         from .purge import admission
         admission(txn.conn, txn.tenant_id)
         _quota(txn.conn, scope, len(payload))
+        if staged_payload is not None and committer.disk is not None:
+            committer.disk.require(len(payload) + 64)
         record_classes = classes
         if source.model_derived:
             record_classes = sorted(set(classes) | released_classes(txn.conn, txn.tenant_id,

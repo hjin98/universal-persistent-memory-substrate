@@ -54,6 +54,8 @@ connection and is logged by type and source site, never its message.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import fcntl
 import os
 import select
@@ -63,20 +65,21 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 
 import psycopg
 
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
-from . import mirror
+from . import hostcheck, mirror, resources
 from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, purge, release, sessions
 from . import reconcile as archive_reconcile
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
-from .index_jobs import AGE_TRIGGER, MODES, SPAN_TRIGGER, VERSIONS, IndexJobs, Job
+from .index_jobs import AGE_TRIGGER, MODES, REBUILD_QUEUE_LIMIT, SPAN_TRIGGER, VERSIONS, IndexJobs, Job
 from .logged import LoggedOperations
 from .objectstore import ObjectStore, ObjectUnavailable, STAGING_EXPIRY_SECONDS
 from .process import disable_dumps
@@ -125,6 +128,7 @@ class Instance:
             raise UpmsError("unauthenticated")          # an instance without its log key is not ours
         self.committer = Committer(self.core_conninfo, cfg.tenant, self.kms, derive_request_key(log_key),
                                    data_dir=cfg.data_dir)
+        self.committer.disk = resources.Disk(cfg.data_dir, cfg.allocation_bytes)
         self.replica = self.committer.replica = replica
         self.committer.replica_protection = self.protection if replica is not None else None
         self._log_key = log_key
@@ -383,6 +387,7 @@ class Connection:
     rights: set = field(default_factory=set)
     _home: str | None = None
     index_job: Job | None = field(default=None, repr=False)
+    index_lane: tuple[str, float] | None = field(default=None, repr=False)
     _kit_public: tuple | None = field(default=None, repr=False)
 
     # -------------------------------------------------- hello
@@ -447,6 +452,8 @@ class Connection:
                     raise UpmsError("forbidden", reason="reauthentication_required")
                 raise UpmsError("forbidden", reason="transmitter")
             pending = self.daemon.instance.restore_pending
+            if op == "hostcheck":
+                return {"id": rid, "result": fn(self, args)}
             if pending is not None and op not in ("status", "restore_acknowledge", "restore_attest_continuity"):
                 with reads.read_snapshot(self.daemon.instance.core_conninfo) as conn:
                     status = restore_status(conn, self.daemon.instance.cfg.tenant)
@@ -470,6 +477,10 @@ class Connection:
                     copy = "offsite" if inst.logged is not None and inst.logged.log.pending else "local"
                     raise UpmsError("recovery_log_unavailable", pending=True, copy=copy, reason="copy_pending")
                 raise UpmsError("recovery_log_unavailable", pending=True)
+            if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",
+                      "add_rendering", "record_coordination"):
+                with self.daemon.processing.capture():
+                    return {"id": rid, "result": fn(self, args)}
             return {"id": rid, "result": fn(self, args)}
         except PositionConflict as error:
             if inst.restored or restore_operation:
@@ -490,6 +501,19 @@ class Connection:
     def op_ping(self, args: dict) -> dict:
         return {"configured": self.daemon.configured()}
 
+    def op_hostcheck(self, args: dict) -> dict:
+        if args:
+            raise UpmsError("plan_invalid", reason="argument")
+        self._backup_owner()
+        return self.daemon.host_checks.check()
+
+    def op_explain_capture(self, args: dict) -> dict:
+        if args:
+            raise UpmsError("plan_invalid", reason="argument")
+        return {"categories": sorted(capture.NEVER_STORE),
+                "method": "deterministic pattern matching",
+                "coverage": "Sensitive content outside the declared patterns can be stored."}
+
     def op_status(self, args: dict) -> dict:
         if args:
             raise UpmsError("plan_invalid", reason="argument")
@@ -497,10 +521,31 @@ class Connection:
         with reads.read_snapshot(inst.core_conninfo) as conn:
             tenant = inst.committer.tenant_id
             result = restore_status(conn, tenant, inst.logged)
+            owner = self.owner == backup._owner(conn, tenant)
+            if owner:
+                result["hostcheck"] = self.daemon.host_checks.status()
             if inst.restore_pending is not None:
-                if self.owner != backup._owner(conn, tenant):
+                if not owner:
                     raise UpmsError("forbidden")
                 return result
+            result["disk"] = inst.committer.disk.status()
+            queued = inst.index_jobs.pending_requests(conn)
+            work = inst.index_jobs.work(conn=conn)
+            result["queue_depth"] = {"index": len(work), "explicit_rebuilds": queued}
+            result["processing"] = self.daemon.processing.status()
+            result["processing"]["deferred"] = (queued >= REBUILD_QUEUE_LIMIT
+                                                 or bool(work) and result["disk"]["state"] == "disk_reserve"
+                                                 or result["processing"]["index_in_flight"] == 2
+                                                 or bool(work) and result["processing"]["capture_in_flight"] > 0)
+            result["coverage"] = {"unindexed_spans": {
+                tier: sum(job["pending_spans"] for job in work if job.get("tier", "E1") == tier) for tier in VERSIONS}}
+            result["storage_growth_by_month"] = [
+                {"month": month, "records": records, "retained_payload_bytes": int(payload_bytes)}
+                for month, records, payload_bytes in conn.execute(
+                    "SELECT to_char(r.committed_at AT TIME ZONE 'UTC', 'YYYY-MM'), count(*),"
+                    " coalesce(sum(e.payload_bytes),0) FROM canonical.record r"
+                    " LEFT JOIN canonical.event e USING (tenant_id, revision_id)"
+                    " WHERE r.tenant_id = %s GROUP BY 1 ORDER BY 1", (tenant,))]
             result["purge_debt"] = purge.debt(conn, tenant)
             result["protection"] = inst.protection(conn)
             if inst.replica is not None and inst.replica.backups is not None:
@@ -734,9 +779,20 @@ class Connection:
 
     def op_capture_direct(self, args: dict) -> dict:
         inst = self.daemon.instance
-        text = args.get("text")
-        if not isinstance(text, str):
-            raise UpmsError("capture_rejected", reason="text")
+        file_type = args.get("file_type")
+        if "file_bytes" in args or "file_type" in args:
+            if ("text" in args or args.get("input_modes") is not None
+                    or file_type not in capture.FILE_TYPES or not isinstance(args.get("file_bytes"), str)):
+                raise UpmsError("capture_rejected", reason="file_type")
+            encoded = args["file_bytes"]
+            if len(encoded) > 4 * ((capture.MAX_FILE_BYTES + 2) // 3):
+                raise UpmsError("capture_rejected", reason="too_large")
+            try:
+                text = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error):
+                raise UpmsError("capture_rejected", reason="file_encoding") from None
+        else:
+            text = _text_bytes(args.get("text"))
         modes = args.get("input_modes")
         runs = None
         if modes is not None:
@@ -761,7 +817,7 @@ class Connection:
         if tz is not None and not _short(tz):
             raise UpmsError("capture_rejected", reason="time_zone")
         r = capture.capture_direct(inst.committer, inst.store, principal=self.owner, request_id=_request(args),
-                                   scope=scope, text=_text_bytes(text), input_modes=runs,
+                                   scope=scope, text=text, input_modes=runs, file_type=file_type,
                                    source_message_id=msg, declarations=decl, time_zone=tz,
                                    hook=inst.failpoints.hit)
         return _commit_result(r)
@@ -1214,7 +1270,10 @@ class Connection:
             return self._refusal(recipient, "explain_access", e, task, maximum)
 
     def op_expand(self, args: dict) -> dict:
-        inst, caller = self.daemon.instance, self._caller()
+        inst = self.daemon.instance
+        caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
         try:
             reads.check_args(args)
             revision = args.get("revision")
@@ -1241,23 +1300,42 @@ class Connection:
 
     def op_index_schedule(self, args: dict) -> dict:
         spans, seconds = args.get("spans", SPAN_TRIGGER), args.get("seconds", AGE_TRIGGER)
-        if (set(args) - {"spans", "seconds"} or type(spans) is not int or not 1 <= spans <= SPAN_TRIGGER
-                or type(seconds) not in (int, float) or not 0 < seconds <= AGE_TRIGGER):
+        lane = args.get("lane")
+        if (set(args) - {"spans", "seconds", "lane"} or type(spans) is not int or not 1 <= spans <= SPAN_TRIGGER
+                or type(seconds) not in (int, float) or not 0 < seconds <= AGE_TRIGGER
+                or lane not in (None, "ordinary", "sweep")):
             raise UpmsError("plan_invalid", reason="index_trigger")
         jobs = self.daemon.instance.index_jobs
-        return {"work": [job for tier in VERSIONS
-                         for job in jobs.schedule(span_trigger=spans, age_trigger=seconds, tier=tier)]}
+        if lane is None:
+            return {"work": [job for tier in VERSIONS
+                             for job in jobs.schedule(span_trigger=spans, age_trigger=seconds, tier=tier)]}
+        selected = jobs.lane(jobs.work(span_trigger=spans, age_trigger=seconds), lane)
+        return {"work": [{k: v for k, v in job.items() if k not in ("oldest", "pending_spans", "requested")} for job in selected]}
 
     def op_index_begin(self, args: dict) -> dict:
         scope, mode = args.get("scope"), args.get("mode")
         tier = args.get("tier", "E1")
-        if (set(args) - {"scope", "mode", "tier"} or not is_id(scope) or mode not in MODES
-                or tier not in tuple(VERSIONS)):
+        lane = args.get("lane")
+        if (set(args) - {"scope", "mode", "tier", "lane"} or not is_id(scope) or mode not in MODES
+                or tier not in tuple(VERSIONS) or lane not in (None, "ordinary", "sweep")):
             raise UpmsError("plan_invalid", reason="index_job")
         if self.index_job is not None:
             raise UpmsError("revision_conflict", reason="index_job_active")
-        self.index_job = self.daemon.instance.index_jobs.begin(scope, mode, tier)
+        if lane is not None:
+            self.daemon.processing.enter(lane)
+            self.index_lane = (lane, time.monotonic())
+        try:
+            self.index_job = self.daemon.instance.index_jobs.begin(scope, mode, tier)
+        except BaseException:
+            self._leave_index_lane()
+            raise
         return self.index_job.descriptor()
+
+    def _leave_index_lane(self):
+        if self.index_lane is not None:
+            lane, started = self.index_lane
+            self.index_lane = None
+            self.daemon.processing.leave(lane, time.monotonic() - started)
 
     def op_index_key(self, args: dict) -> dict:
         job, unit = self.index_job, args.get("unit")
@@ -1276,17 +1354,28 @@ class Connection:
             raise UpmsError("plan_invalid", reason="index_fields_offset")
         return self.daemon.instance.index_jobs.input_fields(job, unit, offset)
 
+    def op_index_stage(self, args: dict) -> dict:
+        need = args.get("bytes")
+        if self.index_job is None or set(args) != {"bytes"} or type(need) is not int or not 0 < need < 2**63:
+            raise UpmsError("forbidden", reason="index_attempt")
+        self.daemon.instance.index_jobs.admit_staging(need)
+        return {}
+
     def op_index_publish(self, args: dict) -> dict:
         if args or self.index_job is None:
             raise UpmsError("forbidden", reason="index_attempt")
         job, self.index_job = self.index_job, None
-        self.daemon.instance.index_jobs.publish(job)
+        try:
+            self.daemon.instance.index_jobs.publish(job)
+        finally:
+            self._leave_index_lane()
         return {"state": "published"}
 
     def op_index_abort(self, args: dict) -> dict:
         if args:
             raise UpmsError("plan_invalid", reason="index_job")
         self.index_job = None
+        self._leave_index_lane()
         return {}
 
     def op_rebuild(self, args: dict) -> dict:
@@ -1326,6 +1415,7 @@ class Connection:
     def closed(self) -> None:
         """The connection is gone (§13.2): a right still sending is uncertain until the process
         is seen to exit, then aborted; a right handed over but never begun is cancelled."""
+        self._leave_index_lane()
         committer = self.daemon.instance.committer
         uncertain = []
         for right in sorted(self.rights):
@@ -1437,6 +1527,8 @@ def _commit_result(r: CommitResult) -> dict:
 
 OPERATIONS = {
     "status": (("cli",), Connection.op_status),
+    "hostcheck": (("cli",), Connection.op_hostcheck),
+    "explain_capture": (("cli",), Connection.op_explain_capture),
     "restore_acknowledge": (("cli",), Connection.op_restore_acknowledge),
     "restore_attest_continuity": (("cli",), Connection.op_restore_attest_continuity),
     "restore_resolve": (("cli",), Connection.op_restore_resolve),
@@ -1454,6 +1546,7 @@ OPERATIONS = {
     "index_begin": (("indexer",), Connection.op_index_begin),
     "index_key": (("indexer",), Connection.op_index_key),
     "index_fields": (("indexer",), Connection.op_index_fields),
+    "index_stage": (("indexer",), Connection.op_index_stage),
     "index_publish": (("indexer",), Connection.op_index_publish),
     "index_abort": (("indexer",), Connection.op_index_abort),
     "rebuild": (("cli",), Connection.op_rebuild),
@@ -1469,7 +1562,7 @@ OPERATIONS = {
     "save_checkpoint": (("cli", "mcp"), Connection.op_save_checkpoint),
     "explain_access": (("cli", "mcp"), Connection.op_explain_access),
     "add_rendering": (("mcp",), Connection.op_add_rendering),
-    "expand": (("mcp",), Connection.op_expand),
+    "expand": (TRANSMITTERS, Connection.op_expand),
     "correct": (TRANSMITTERS, Connection.op_correct),
     "suppress": (TRANSMITTERS, Connection.op_suppress),
     "lift_suppression": (TRANSMITTERS, Connection.op_lift_suppression),
@@ -1501,6 +1594,8 @@ class Daemon:
         self._listener: socket.socket | None = None
         self._stop = threading.Event()
         self._terminating = threading.Event()
+        self.host_checks = hostcheck.HostChecks(instance.cfg.data_dir, _log)
+        self.processing = resources.Processing()
         self.restore_lock = threading.Lock()
         self.restore_replacement_ready = threading.Event()
         self._admission = threading.Lock()
@@ -1562,6 +1657,8 @@ class Daemon:
 
     def serve_forever(self) -> None:
         assert self._listener is not None
+        self.host_checks.start()
+        threading.Thread(target=self._monitor_disk, daemon=True).start()
         if self.instance.restore_pending is None:
             self.start_workers()
         else:
@@ -1594,6 +1691,15 @@ class Daemon:
             threading.Thread(target=self._retry_replica, daemon=True).start()
             if self.instance.replica.backups is not None:
                 threading.Thread(target=self._replica_backups, daemon=True).start()
+
+    def _monitor_disk(self) -> None:
+        prior = None
+        while not self._stop.is_set():
+            state = self.instance.committer.disk.status()["state"]
+            if state != prior:
+                _log("disk_admission", state=state)
+                prior = state
+            self._stop.wait(1)
 
     def _purge_deletions(self) -> None:
         while not self._stop.wait(0.25):
@@ -1680,6 +1786,7 @@ class Daemon:
         threading.Thread(target=finish, daemon=True).start()
 
     def shutdown(self) -> None:
+        self.host_checks.close()
         self._stop.set()
         if self._listener is not None:
             try:
@@ -1716,12 +1823,18 @@ class Daemon:
             if first is None:
                 return
             try:
-                write_frame(wfile, {"result": conn.hello(first)})
+                greeting = conn.hello(first)
+                if conn.transmitter_name == "cli" and self.host_checks.has_notices():
+                    with reads.read_snapshot(self.instance.core_conninfo) as snapshot:
+                        is_owner = conn.owner == backup._owner(snapshot, self.instance.cfg.tenant)
+                    if is_owner and (notices := self.host_checks.take_notices()):
+                        greeting["hostcheck_notices"] = notices
+                write_frame(wfile, {"result": greeting})
             except UpmsError:
                 write_frame(wfile, {"error": "unauthenticated"})
                 return
             while True:
-                frame = read_frame(rfile)
+                frame = read_frame(rfile, declared_files=conn.transmitter_name == "cli")
                 if frame is None:
                     return
                 result = self.dispatch(conn, frame)
@@ -1738,7 +1851,7 @@ class Daemon:
         except Exception as e:  # noqa: BLE001: content-free, then close
             _log_exception("internal_error", e)
         finally:
-            if conn.owner is not None:
+            if conn.owner is not None or conn.transmitter_name == "indexer":
                 conn.closed()
             elif conn.process is not None:
                 conn.process.close()
@@ -1851,7 +1964,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", required=True)
     ap.add_argument("--bootstrap", action="store_true", help="provision a new instance, then exit (upms init)")
     ap.add_argument("--restore-job", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
-    ap.add_argument("--quota-bytes", type=int, default=64 << 30)
+    ap.add_argument("--quota-bytes", type=int, default=config.DEFAULT_SCOPE_QUOTA)
     ap.add_argument("--test-replica", nargs=3, metavar=("PG_SOCKET", "LOG_SOCKET", "KMS_FILE"),
                     help="bind the local second-cluster fixture to an already configured primary")
     ap.add_argument("--test-replica-mirror", help="bind the fixture's secondary ciphertext directory")

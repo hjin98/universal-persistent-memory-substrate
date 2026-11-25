@@ -1,22 +1,14 @@
-"""``upms``: the owner's direct-entry front end (D4 0.51 §20; increment 8a's commands).
+"""``upms``: the owner's direct-entry front end (D4 0.51 §20).
 
-Commands of this increment:
+The command line authenticates the owner's direct entry (§4). File captures
+use the separate 10 MiB declared-file limit and source class R. Inline text
+with unknown input mode also uses R (reading I-72). Read commands preserve their
+continuation tokens, and deletion displays the complete preview before asking
+for confirmation at a terminal.
 
-- ``upms init``: provision a new instance (below);
-- ``upms add [TEXT] [--file F]``: direct entry (§8.1). Every form is class R in this increment:
-  a command-line argument, a file and standard input cannot show whether the text was typed, and
-  an unknown input mode is R (§8.1). Class A needs a prompt that tells typing from pasting, which
-  is not built (reading I-72). ``--file`` submits the file's text inline, under the inline limit
-  of 1 MiB; §8.2's declared-file path (up to 10 MiB) is the command line's increment 16
-  (F-I8A-05);
-- ``upms config apply``: commit the configuration file as the next revision (§17), naming the
-  digest of the file read here; ``upmsd`` refuses it unless that is the file it loaded
-  (``forbidden{reason: configuration_restart_required}``, F-I8A-02);
-- ``upms ping``.
-
-Every command but ``init`` reaches the memory only through ``upmsd``'s socket, and ``init`` holds no
-key store and writes no canonical table: its canonical and key-store work is done by ``upmsd``'s
-bootstrap mode, the core process (§3.1, §3.2; F-I8A-03).
+Live commands reach their operation owners on upmsd's socket. Initialization
+and offline restore start the corresponding upmsd job. Bootstrap's canonical
+and key-store work runs in the core process (§3.1, §3.2; F-I8A-03).
 
 **``upms init``** (§4.2, §3.2, §5.4; reading I-72):
 
@@ -37,24 +29,26 @@ bootstrap mode, the core process (§3.1, §3.2; F-I8A-03).
 from __future__ import annotations
 
 import argparse
-import json
+import base64
 import getpass
+import json
 import os
+import stat
 import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 
-from . import bootstrap, config, credentials
+from . import bootstrap, capture, config, credentials, egress, hostcheck
 from .client import Client
 from .db import migrate
 from .errors import UpmsError
 from .ids import new_id
 from .process import disable_dumps
 
-DEFAULT_QUOTA = 64 << 30            # D-127: 64 GiB for the data directory
 GRANTED_ROLES = ("upms_core", "upms_worker", "upms_backup")
 
 
@@ -64,7 +58,8 @@ def _new_dir(path: str) -> None:
 
 
 def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, database: str = "upms",
-         quota_bytes: int = DEFAULT_QUOTA, binding: str = "conservative") -> str:
+         quota_bytes: int = config.DEFAULT_SCOPE_QUOTA, binding: str = "conservative",
+         allocation_bytes: int = config.DEFAULT_ALLOCATION) -> str:
     """Provision a new instance; returns the configuration file's path."""
     data_dir, config_dir, runtime_dir = (os.path.abspath(p) for p in (data_dir, config_dir, runtime_dir))
     for p in (data_dir, config_dir, runtime_dir):
@@ -78,7 +73,7 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
     raw = config.render(tenant=tenant, data_dir=data_dir, socket=os.path.join(runtime_dir, "upmsd.sock"),
                         pg_socket_dir=pg_sock, pg_bin=os.path.abspath(pg_bin), database=database,
                         owner_dir=config_dir, service_dir=os.path.join(data_dir, "credentials"),
-                        binding=binding)
+                        binding=binding, allocation_bytes=allocation_bytes)
     cfg = config.parse(raw)
     user = getpass.getuser()
 
@@ -127,13 +122,20 @@ def _bootstrap(path: str, quota_bytes: int) -> None:
 
 def _client(cfg: config.Config) -> Client:
     return Client.from_places(cfg.socket, credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir),
-                              "cli").connect()
+                              "cli")
+
+
+def _init_directories() -> tuple[str, str, str]:
+    home = os.path.expanduser("~")
+    config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    runtime_dir = os.path.join(runtime, "upms") if runtime else f"/tmp/upms-{os.geteuid()}"
+    return os.path.join(data_home, "upms"), os.path.join(config_home, "upms"), runtime_dir
 
 
 def _default_config() -> str:
-    return os.environ.get("UPMS_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "upms",
-                                                         "config.toml")
-
+    return os.environ.get("UPMS_CONFIG") or os.path.join(_init_directories()[1], "config.toml")
 
 
 def _print_released(client, reply):
@@ -173,6 +175,13 @@ def _delete(client, targets):
     token = document.get("confirmation_token")
     if token is None:
         return 1
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise UpmsError("forbidden", reason="interactive_confirmation_required")
+    if document.get("bulk"):
+        estimate = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
+        print(f"Bulk deletion is cancellable for one hour after confirmation. "
+              f"Estimated execute_at if confirmed now is {estimate}. The receipt gives the committed time.",
+              flush=True)
     try:
         answer = input("Confirm deletion by typing yes: ")
     except EOFError:
@@ -297,7 +306,7 @@ def _restore_job(config_path, args):
         command.append("--test")
     source = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (source, os.environ.get("PYTHONPATH")) if p)}
-    return subprocess.run(command, env=env, check=False).returncode
+    return subprocess.run(command, env=env, check=False, pass_fds=egress.backup_role_fds()).returncode
 
 
 def _restore_owner(client, args):
@@ -374,10 +383,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", default=None, help="the instance's configuration file")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init")
-    p.add_argument("--data-dir", required=True)
-    p.add_argument("--config-dir", required=True)
-    p.add_argument("--runtime-dir", required=True)
-    p.add_argument("--pg-bin", required=True)
+    p.add_argument("--data-dir")
+    p.add_argument("--config-dir")
+    p.add_argument("--runtime-dir")
+    p.add_argument("--pg-bin", default=os.path.dirname(sys.executable))
     p = sub.add_parser("add")
     p.add_argument("text", nargs="?")
     p.add_argument("--file")
@@ -396,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("deletion-status")
     p.add_argument("deletion_id")
     p.add_argument("--fresh-preview", action="store_true")
+    p.add_argument("--continuation-token")
     p = sub.add_parser("deletion")
     acts = p.add_subparsers(dest="action", required=True)
     for action in ("attest-copy", "attest-no-outside-copies"):
@@ -404,13 +414,19 @@ def main(argv: list[str] | None = None) -> int:
         if action == "attest-copy":
             attest.add_argument("copy")
             attest.add_argument("--reason", required=True)
-    for command in ("overview", "context", "history"):
+    for command in ("overview", "context", "history", "evidence", "expand"):
         p = sub.add_parser(command)
         if command == "overview":
             p.add_argument("--level", choices=("L0", "L1"), default="L0")
             p.add_argument("--scope")
         if command == "history":
             p.add_argument("logical_id")
+        if command == "evidence":
+            p.add_argument("item")
+        if command == "expand":
+            p.add_argument("revision", nargs="?")
+            p.add_argument("--span", type=int)
+            p.add_argument("--neighbors", type=int)
         p.add_argument("--task-ref")
         p.add_argument("--detail", choices=("index", "excerpt", "full"))
         p.add_argument("--max-content", type=int)
@@ -430,6 +446,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=["apply"])
     sub.add_parser("ping")
     sub.add_parser("status")
+    sub.add_parser("explain-capture")
+    sub.add_parser("hostcheck").add_argument("--json", action="store_true")
     _backup_args(sub)
     _restore_args(sub)
     keys = sub.add_parser("keys").add_subparsers(dest="action", required=True)
@@ -439,7 +457,13 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
-        path = init(data_dir=a.data_dir, config_dir=a.config_dir, runtime_dir=a.runtime_dir, pg_bin=a.pg_bin)
+        data_dir, config_dir, runtime_dir = _init_directories()
+        try:
+            path = init(data_dir=a.data_dir or data_dir, config_dir=a.config_dir or config_dir,
+                        runtime_dir=a.runtime_dir or runtime_dir, pg_bin=a.pg_bin)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"upms: initialization failed: {type(error).__name__}", file=sys.stderr)
+            return 1
         print(f"initialized; configuration: {path}")
         print(f"start the memory core with: upmsd --config {path}")
         return 0
@@ -453,10 +477,23 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "restore" and a.action in (None, "test"):
             return _restore_job(config_path, a)
         with _client(cfg) as cl:
+            greeting = getattr(cl, "hello", None)
+            if isinstance(greeting, dict):
+                for finding in greeting.get("hostcheck_notices", []):
+                    print(f"upms hostcheck: {finding['level']} {finding['check']}: {finding['summary']}",
+                          file=sys.stderr)
             if a.cmd == "ping":
                 print(cl.call("ping"))
             elif a.cmd == "status":
                 print(json.dumps(cl.call("status"), sort_keys=True))
+            elif a.cmd == "hostcheck":
+                report = cl.call("hostcheck")
+                if a.json:
+                    print(json.dumps(report, sort_keys=True))
+                else:
+                    hostcheck.checker.print_findings(report["findings"])
+            elif a.cmd == "explain-capture":
+                print(json.dumps(cl.call("explain_capture"), sort_keys=True))
             elif a.cmd == "backup":
                 return _backup(cl, a)
             elif a.cmd == "restore":
@@ -498,13 +535,15 @@ def main(argv: list[str] | None = None) -> int:
             elif a.cmd == "cancel-deletion":
                 return _print_released(cl, cl.call("cancel_deletion", deletion_id=a.deletion_id, request_id=new_id()))
             elif a.cmd == "deletion-status":
-                return _print_released(cl, cl.call("deletion_status", deletion_id=a.deletion_id,
-                                                    fresh_preview=a.fresh_preview))
+                fields = {"deletion_id": a.deletion_id, "fresh_preview": a.fresh_preview}
+                if a.continuation_token is not None:
+                    fields["continuation_token"] = a.continuation_token
+                return _print_released(cl, cl.call("deletion_status", **fields))
             elif a.cmd == "deletion":
                 fields = {"copy": a.copy, **_backup_authorization(a.reason)} if a.action == "attest-copy" else {}
                 return _print_released(cl, cl.call("deletion_attest", deletion_id=a.deletion_id, request_id=new_id(),
                                                     kind=a.action.replace("-", "_"), **fields))
-            elif a.cmd in ("overview", "context", "history"):
+            elif a.cmd in ("overview", "context", "history", "evidence", "expand"):
                 fields = {k: getattr(a, k) for k in ("task_ref", "detail", "max_content", "continuation_token")
                           if getattr(a, k) is not None}
                 if a.cmd == "overview":
@@ -513,6 +552,15 @@ def main(argv: list[str] | None = None) -> int:
                         fields["scope"] = a.scope
                 if a.cmd == "history":
                     fields["logical_id"] = a.logical_id
+                if a.cmd == "evidence":
+                    fields["item"] = a.item
+                if a.cmd == "expand":
+                    for key in ("revision", "span", "neighbors"):
+                        if (value := getattr(a, key)) is not None:
+                            fields[key] = value
+                    if "continuation_token" in fields:
+                        fields["continuation"] = fields.pop("continuation_token")
+                    return _print_released(cl, cl.call("expand", **fields))
                 return _print_released(cl, cl.call("get_" + a.cmd, **fields))
             elif a.cmd == "set-session-grant":
                 grant = {right: right in a.allow for right in bootstrap.DEFAULT_SESSION_GRANT}
@@ -557,18 +605,32 @@ def main(argv: list[str] | None = None) -> int:
                 if a.file is not None and a.text is not None:
                     print("upms: give text or --file, not both", file=sys.stderr)
                     return 2
-                if a.text is not None:
-                    text, modes = a.text, None              # R: typed or pasted, unknown (§8.1)
-                elif a.file is not None:
+                if a.file is not None:
+                    suffix = os.path.splitext(a.file)[1].lower()
+                    kind = capture.FILE_SUFFIXES.get(suffix)
+                    if kind is None:
+                        raise UpmsError("capture_rejected", reason="file_type")
                     try:
-                        with open(a.file, encoding="utf-8") as f:
-                            text, modes = f.read((1 << 20) + 1), None    # inline R in this increment
-                    except UnicodeDecodeError:
-                        print("upms: capture_rejected reason=invalid_utf8", file=sys.stderr)
-                        return 1
+                        fd = os.open(a.file, os.O_RDONLY | os.O_NONBLOCK)
+                        with os.fdopen(fd, "rb") as f:
+                            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                                raise UpmsError("capture_rejected", reason="file_type")
+                            raw = f.read(capture.MAX_FILE_BYTES + 1)
+                    except OSError:
+                        raise UpmsError("capture_rejected", reason="file_unavailable") from None
+                    if len(raw) > capture.MAX_FILE_BYTES:
+                        raise UpmsError("capture_rejected", reason="too_large")
+                    r = cl.call("capture_direct", request_id=new_id(), file_type=kind,
+                                file_bytes=base64.b64encode(raw).decode("ascii"))
                 else:
-                    text, modes = sys.stdin.read(), None    # R: input mode unknown
-                r = cl.call("capture_direct", request_id=new_id(), text=text, input_modes=modes)
+                    text = a.text if a.text is not None else sys.stdin.read(capture.MAX_INLINE_BYTES + 1)
+                    try:
+                        size = len(text.encode("utf-8"))
+                    except UnicodeEncodeError:
+                        raise UpmsError("capture_rejected", reason="invalid_utf8") from None
+                    if size > capture.MAX_INLINE_BYTES:
+                        raise UpmsError("capture_rejected", reason="too_large")
+                    r = cl.call("capture_direct", request_id=new_id(), text=text, input_modes=None)
                 if r["outcome"] != "committed" or "error" in r["result"]:
                     print(f"upms: refused: {r['result'].get('error')}", file=sys.stderr)
                     return 1

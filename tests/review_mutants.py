@@ -470,7 +470,10 @@ def tree_digest(src: str) -> str:
 
 
 def run_suite(src: str, modules: tuple[str, ...] = ()) -> tuple[bool, int, list[str], str]:
-    env = {**os.environ, "PYTHONPATH": f"{src}{os.pathsep}{ROOT}"}
+    env = {**os.environ, "PYTHONPATH": f"{src}{os.pathsep}{ROOT}", "PYTHONDONTWRITEBYTECODE": "1"}
+    native_fixture = Path(src).parent / "tools" / "egress"
+    if native_fixture.is_dir():
+        env["UPMS_MUTANT_EGRESS_TOOLS"] = str(native_fixture)
     p = subprocess.run([sys.executable, "-m", "tests", *modules], cwd=ROOT, env=env, capture_output=True,
                        text=True, timeout=900)
     out = p.stdout + p.stderr
@@ -1289,7 +1292,7 @@ MUTANTS += [
        'if at > len(original):')],
      ["test_T163_utf8_insertion_preserves_original_bytes"]),
     ("c10a_rendering_link_visibility_ignored", "T163: referenced revisions are readable", "upms/rendering.py",
-     [('if not all(authz.readable(conn, caller, ref) for ref in self.dependencies()):',
+     [('if not all(authz.readable(conn, caller, ref, remaining=budget) for ref in self.dependencies()):',
        'if not authz.readable(conn, caller, self.revision):')],
      ["test_T163_X23_insertion_only_link_basis_and_declarations"]),
     ("c10a_rendering_declarations_optional", "D4 §8.4: agent rendering requires declarations", "upms/capture.py",
@@ -2432,7 +2435,8 @@ MUTANTS += [
      [('    release.wait_for_senders(committer, row["barrier_cutoff"], deadline_seconds=timeout)\n', '')],
      ["test_T02_delete_fences_committed_and_waits_for_sending"]),
     ("c14a_authored_preview", "T03(a): preview exposes readable authored descendants", "upms/deletion.py",
-     [('    effects = _descendants(conn, tenant, [u["ref"] for u in affected])', '    effects = []')],
+     [('    effects = _descendants(conn, tenant, [u["ref"] for u in affected[:graph.NODES]], rooms) if rooms else []',
+       '    effects = []')],
      ["test_T03_T150_authored_descendant_remains_and_marks_deleted_input"]),
     ("c14a_authored_marker", "T150: a deleted declaration endpoint has a payload-free marker", "upms/history.py",
      [('                    return "input deleted"', '                    return PRIVATE')],
@@ -3266,6 +3270,182 @@ MUTANTS += [
      ], ["test_D123_deadline_before_reading_restore_gap_reads_bounded_coverage"]),
 ]
 
+# Increment 16b: command line, disk, processing, ancestry, host supervision and egress.
+MUTANTS += [
+    ("c16b_init_ignores_xdg_data", "X23: init uses the XDG data default", "upms/cli.py",
+     [('data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")',
+       'data_home = os.path.join(home, ".local", "share")')],
+     ["test_X23_init_defaults_align_with_config_lookup"]),
+    ("c16b_file_routed_inline", "C-1/T64: declared file uses its own wire branch", "upms/cli.py",
+     [('r = cl.call("capture_direct", request_id=new_id(), file_type=kind,\n'
+       '                                file_bytes=base64.b64encode(raw).decode("ascii"))',
+       'r = cl.call("capture_direct", request_id=new_id(), text=raw.decode("utf-8"))')],
+     ["test_C1_X30_declared_file_preserves_bytes_and_uses_its_own_wire_limit",
+      "test_C1_T64_declared_file_accepts_above_inline_and_keeps_only_R"]),
+    ("c16b_file_inline_cap", "C-1: declared file accepts more than 1 MiB", "upms/capture.py",
+     [('if len(text) > (MAX_FILE_BYTES if declared_file else MAX_INLINE_BYTES):',
+       'if len(text) > MAX_INLINE_BYTES:')],
+     ["test_C1_declared_file_limits_and_types"]),
+    ("c16b_file_unlimited", "C-1: 10 MiB declared file cap", "upms/capture.py",
+     [('if len(text) > (MAX_FILE_BYTES if declared_file else MAX_INLINE_BYTES):',
+       'if not declared_file and len(text) > MAX_INLINE_BYTES:')],
+     ["test_C1_declared_file_limits_and_types"]),
+    ("c16b_file_zip", "C-1: archives refused before storage", "upms/capture.py",
+     [(r'if text.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):',
+       'if False:')],
+     ["test_C1_declared_file_limits_and_types",
+      "test_C1_T64_declared_file_accepts_above_inline_and_keeps_only_R"]),
+    ("c16b_file_wrong_source_class", "T64: declared files are class R", "upms/capture.py",
+     [('("A", "R"), "R", False)', '("A", "R"), "A" if file_type is not None else "R", False)')],
+     ["test_C1_T64_declared_file_accepts_above_inline_and_keeps_only_R"]),
+    ("c16b_file_frame_open_to_ordinary_connections", "C-1 and §4: larger frames require the file transport",
+     "upms/protocol.py",
+     [('limit = MAX_FILE_FRAME if declared_files else MAX_FRAME', 'limit = MAX_FILE_FRAME'),
+      ('if len(line) > (_frame_limit(frame) if declared_files else MAX_FRAME):',
+       'if len(line) > _frame_limit(frame):')],
+     ["test_C1_X30_declared_file_preserves_bytes_and_uses_its_own_wire_limit"]),
+    ("c16b_no_terminal_requirement", "X30: pipe cannot confirm deletion", "upms/cli.py",
+     [('    if not sys.stdin.isatty() or not sys.stdout.isatty():\n'
+       '        raise UpmsError("forbidden", reason="interactive_confirmation_required")\n', '')],
+     ["test_X30_delete_rejects_piped_confirmation_and_shows_bulk_delay"]),
+    ("c16b_no_bulk_delay_display", "BULK-1/X30: show the bulk delay at the prompt", "upms/cli.py",
+     [('    if document.get("bulk"):\n', '    if False:\n')],
+     ["test_X30_bulk_terminal_confirmation_prints_receipt_and_keeps_send_order"]),
+    ("c16b_no_direct_expand", "V-66: the built expansion has an owner connection", "upms/daemon.py",
+     [('    "expand": (TRANSMITTERS, Connection.op_expand),',
+       '    "expand": (("mcp",), Connection.op_expand),')],
+     ["test_X23_V66_owner_command_routes_to_authenticated_handlers"]),
+    ("c16b_wrong_evidence_route", "V-66: evidence routes to get_evidence", "upms/cli.py",
+     [('                if a.cmd == "evidence":\n                    fields["item"] = a.item',
+       '                if a.cmd == "evidence":\n'
+       '                    return _print_released(cl, cl.call("get_history", logical_id=a.item))')],
+     ["test_X23_V66_owner_command_routes_to_authenticated_handlers"]),
+    ("c16b_disk_ignores_allocation", "W-18: actual data-directory size limits admission", "upms/archive.py",
+     [('room = min(room, self.allocation_bytes - tree_size(self.data_dir) - reserve)',
+       'room = min(room, self.allocation_bytes - reserve)')],
+     ["test_W18_V37_real_directory_and_independent_volume_reserve"]),
+    ("c16b_reserve_ignores_percent", "V-37: 20 percent for larger allocations", "upms/archive.py",
+     [('return max(2 * GIB, (allocation_bytes or 0) // 5)', 'return 2 * GIB')],
+     ["test_W18_V37_real_directory_and_independent_volume_reserve"]),
+    ("c16b_reserve_ignores_floor", "V-37: 2 GiB floor for small allocations", "upms/archive.py",
+     [('return max(2 * GIB, (allocation_bytes or 0) // 5)', 'return (allocation_bytes or 0) // 5')],
+     ["test_W18_V37_real_directory_and_independent_volume_reserve"]),
+    ("c16b_disk_ignores_volume", "X25: host volume independently stops ingestion", "upms/archive.py",
+     [('room = st.f_bavail * st.f_frsize - reserve', 'room = self.allocation_bytes or 2**63')],
+     ["test_W18_V37_real_directory_and_independent_volume_reserve"]),
+    ("c16b_ignore_persisted_allocation", "W-18/§17: use configured allocation", "upms/config.py",
+     [('hashlib.sha256(raw).hexdigest(), adapter, allocation)', 'hashlib.sha256(raw).hexdigest(), adapter)')],
+     ["test_W18_allocation_is_versioned_with_legacy_default"]),
+    ("c16b_disk_essential_blocked", "X31(w): restrictive controls continue at the reserve", "upms/daemon.py",
+     [('            if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",',
+       '            if op == "suppress":\n'
+       '                inst.committer.disk.require()\n'
+       '            if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",')],
+     ["test_W18_X25_X31_disk_reserve_blocks_capture_and_indexing_but_not_restrictions"]),
+    ("c16b_disk_indexing_admitted", "X25: indexing cannot start below the reserve", "upms/index_jobs.py",
+     [('            if self.committer.disk is not None:\n                self.committer.disk.require()\n', '')],
+     ["test_W18_X25_X31_disk_reserve_blocks_capture_and_indexing_but_not_restrictions"]),
+    ("c16b_capture_priority_ignored", "X25: ordinary indexing defers to capture", "upms/resources.py",
+     [('if lane in self.lanes or (lane == "ordinary" and self.captures):', 'if lane in self.lanes:')],
+     ["test_X6_X25_sweep_lane_reservation_and_capture_priority"]),
+    ("c16b_sweep_newest_first", "X6: select by age", "upms/index_jobs.py",
+     [('oldest = min((job for job in work if job["oldest"] is not None),',
+       'oldest = max((job for job in work if job["oldest"] is not None),')],
+     ["test_X6_X25_sweep_lane_reservation_and_capture_priority"]),
+    ("c16b_sweep_steals_no_reserved_lane", "X6: sweep remains admitted during ordinary work", "upms/resources.py",
+     [('if lane in self.lanes or (lane == "ordinary" and self.captures):',
+       'if lane in self.lanes or self.captures:')],
+     ["test_X6_X25_sweep_lane_reservation_and_capture_priority"]),
+    ("c16b_saturation_queues_forever", "X25: additional optional work is refused at saturation", "upms/index_jobs.py",
+     [('if self.pending_requests(c) >= REBUILD_QUEUE_LIMIT:', 'if False:')],
+     ["test_X25_rebuild_queue_saturation_keeps_existing_identity_and_reports_it"]),
+    ("c16b_preview_hides_cut", "X5/T17: traversal cut is stated", "upms/deletion.py",
+     [('            if document.get("ancestry_truncated"):', '            if False:')],
+     ["test_X5_preview_cut_keeps_unreached_derived_units_covered_by_barrier"]),
+    ("c16b_preview_frontier_escapes_barrier", "X5: every byte-copy derivative is covered", "upms/deletion.py",
+     [('            (tenant, sorted(refs))):\n        item = {"ref": ref,',
+       '            (tenant, sorted(seeds))):\n        item = {"ref": ref,')],
+     ["test_X5_preview_cut_keeps_unreached_derived_units_covered_by_barrier"]),
+    ("c16b_host_no_start", "HC-1(b): report on each startup", "upms/hostcheck.py",
+     [('        due = self.clock()\n', '        due = self.clock() + INTERVAL\n')],
+     ["test_HC1_start_manual_periodic_unknown_and_once_only_notices"]),
+    ("c16b_host_no_daily_run", "HC-1(b): report every 24 hours", "upms/hostcheck.py",
+     [('                        due = self.clock() + INTERVAL', '                        due = self.clock() + INTERVAL * 2')],
+     ["test_HC1_start_manual_periodic_unknown_and_once_only_notices"]),
+    ("c16b_host_no_manual_refresh", "HC-1(b): owner command refreshes the report", "upms/hostcheck.py",
+     [('            generation = self.generation + (2 if self.running else 1)',
+       '            return self.report\n            generation = self.generation + (2 if self.running else 1)')],
+     ["test_HC1_start_manual_periodic_unknown_and_once_only_notices"]),
+    ("c16b_host_notice_repeats", "HC-1(e): notices shown once", "upms/hostcheck.py",
+     [('            self.notices.clear()\n', '')],
+     ["test_HC1_start_manual_periodic_unknown_and_once_only_notices"]),
+    ("c16b_host_raw_log", "HC-1(f): logs contain check names and levels only", "upms/hostcheck.py",
+     [('self.log("host_check", check=f["check"], level=f["level"])',
+       'self.log("host_check", **f)')],
+     ["test_HC1_start_manual_periodic_unknown_and_once_only_notices"]),
+    ("c16b_host_agent_exposure", "HC-1(f): agent cannot read host findings", "upms/daemon.py",
+     [('    "hostcheck": (("cli",), Connection.op_hostcheck),',
+       '    "hostcheck": (TRANSMITTERS, Connection.op_hostcheck),')],
+     ["test_HC1_owner_only_host_report_and_status"]),
+    ("c16b_host_unknowns_as_warnings", "HC-1(e): warning and unknown counts remain distinct", "upms/hostcheck.py",
+     [('"warnings": sum(f["level"] == checker.WARN for f in findings)',
+       '"warnings": len(findings)')],
+     ["test_HC1_supervisor_start_failure_reports_all_unknown"]),
+    ("c16b_host_omits_safe_detail", "HC-1(e): safe details reach the CLI text report", "upms/cli.py",
+     [('hostcheck.checker.print_findings(report["findings"])',
+       'hostcheck.checker.print_findings([f for f in report["findings"] if f["level"] != "OK"])')],
+     ["test_HC1_cli_prints_owner_text_or_json_including_safe_detail"]),
+    ("c16b_egress_role_combined", "Profile §3.1: backup binding is limited to the provider", "upms/egress.py",
+     [('"backup": ("provider",)', '"backup": ("provider", "secondary", "kms")')],
+     ["test_profile_egress_roles_use_exact_address_and_port"]),
+    ("c16b_egress_destination_port_lost", "Profile §3.1: endpoint address and port bind the allowlist", "upms/egress.py",
+     [('struct.pack("!H", port)', 'struct.pack("!H", 443)')],
+     ["test_profile_egress_roles_use_exact_address_and_port"]),
+]
+
+MUTANTS += [
+    ("c16b_capture_bypasses_disk", "W-18: reserve is an ingestion admission condition", "upms/capture.py",
+     [('            if committer.disk is not None:\n                committer.disk.require(2 * (len(minimum_bytes) + 64))\n', ''),
+      ('        if committer.disk is None:\n            staged = store.stage(run_id, rev, sealed)',
+       '        if True:\n            staged = store.stage(run_id, rev, sealed)'),
+      ('        if staged_payload is not None and committer.disk is not None:\n'
+       '            committer.disk.require(len(payload) + 64)\n', '')],
+     ["test_W18_X25_X31_disk_reserve_blocks_capture_and_indexing_but_not_restrictions"]),
+    ("c16b_index_staging_ignores_falling_space", "X25: disk rechecked before staging", "upms/index_jobs.py",
+     [('    def admit_staging(self, need: int) -> None:\n        if self.committer.disk is not None:',
+       '    def admit_staging(self, need: int) -> None:\n        if False:')],
+     ["test_X25_stage_rechecks_capacity_after_index_key_work_started"]),
+    ("c16b_egress_role_accepts_unbound_core_peer", "Profile §3.1: only core-tree member can change role",
+     "upms/egress.py",
+     [('    if user != uid or pid <= 0 or str(pid) not in (core / "cgroup.procs").read_text().splitlines():',
+       '    if user != uid or pid <= 0:')],
+     ["test_profile_egress_backup_role_rejects_peers_outside_core"]),
+    ("c16b_egress_native_does_not_fail_case", "Profile §3.1: denied descendant attempt fails",
+     "../tools/egress/guard.c",
+     [('    if (attempts || child_failed)', '    if (child_failed)')],
+     ["test_profile_egress_kernel_notifier_catches_descendant_and_inherits_telemetry"]),
+]
+
+MUTANTS += [
+    ("c16b_daemon_never_starts_hostcheck", "HC-1(b/d): daemon starts supervision without gating service",
+     "upms/daemon.py", [('        self.host_checks.start()\n', '')],
+     ["test_HC1_daemon_starts_checker_before_accepting_without_waiting_for_report"]),
+    ("c16b_egress_child_telemetry_enabled", "Profile §3.1: child starts with telemetry disabled",
+     "../tools/egress/guard.c", [('setenv("ORT_DISABLE_TELEMETRY", "1", 1)', 'setenv("ORT_DISABLE_TELEMETRY", "0", 1)')],
+     ["test_profile_egress_kernel_notifier_catches_descendant_and_inherits_telemetry"]),
+]
+
+MUTANTS += [
+    ("c16b_direct_expand_drops_page_limit", "V-66: direct target expansion keeps a wire continuation",
+     "upms/reads.py", [('page_chars = len(body) if caller.session_id else min(len(body), DIRECT_PAGE_CHARS)',
+                       'page_chars = len(body)')],
+     ["test_V66_direct_expand_follows_the_wire_continuation"]),
+    ("c16b_evidence_hides_ancestry_cut", "T17: evidence states an ancestry cut without exposing endpoints",
+     "upms/history.py", [('    if truncated:\n        rows.append(({"kind": "ancestry_coverage", "state": "truncated"}, ()))',
+                         '    if False:\n        rows.append(({"kind": "ancestry_coverage", "state": "truncated"}, ()))')],
+     ["test_X5_preview_cut_keeps_unreached_derived_units_covered_by_barrier"]),
+]
+
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")
     if not check_anchors(src):
@@ -3288,6 +3468,8 @@ def main(out: str) -> int:
         edit_digest = hashlib.sha256(repr(edits).encode()).hexdigest()[:12]
         try:
             shutil.copytree(src, os.path.join(work, "src"), ignore=shutil.ignore_patterns("__pycache__"))
+            if rel.startswith("../tools/egress/"):
+                shutil.copytree(Path(ROOT) / "tools" / "egress", Path(work) / "tools" / "egress")
             path = os.path.join(work, "src", rel)
             text = open(path).read()
             for a, b in edits:

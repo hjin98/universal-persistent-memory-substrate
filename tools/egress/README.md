@@ -1,0 +1,57 @@
+# Egress guard for profile 0.60 §3.1
+
+The guard launches a command and supervises its descendants on Linux x86-64. It
+overrides the command's inherited telemetry setting before execution. Its
+diagnostic output contains only a count of denied attempts and content-free
+failure classes. Exit 126 means a denial, and 125 means the guard could not
+establish or complete supervision. Other exit codes are the foreground
+command's status.
+
+Build from the checkout with the host compiler and Linux UAPI headers.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror tools/egress/guard.c -o "$run_dir/guard"
+clang -target bpf -O2 -g -Wall -Werror -I /usr/include/x86_64-linux-gnu \
+    -c tools/egress/endpoints.bpf.c -o "$run_dir/endpoints.o"
+```
+
+Run a no-internet role with `python -m upms.egress --guard "$run_dir/guard"
+-- command ...`. Seccomp denies and counts non-Unix socket creation by the
+workload and its descendants. Native code and direct syscalls take the same
+path. The supervisor tests the notifier handshake before executing the command.
+It also refuses alternatives such as io_uring, ptrace and pidfd descriptor
+duplication that would evade the assumptions of the check.
+
+For a role with bound network endpoints, supply `--role core` (online replica
+only) or `--role backup`, `--bindings`, `--object`, `--cgroup-root`, `--pin-root`,
+`--uid` and `--gid`. The operator supplies a writable cgroup v2 parent, privileged
+BPF loader and a bpffs pin root. A separate child cgroup gets an exact numeric
+TCP map for each invocation. The launcher drops the workload to its named
+unprivileged user and group before exec. The manifest is a JSON object keyed
+by endpoint class. Each value is a list of `[numeric_address, tcp_port]` pairs.
+Only `secondary` and `kms` belong to the core role, and only `provider` belongs
+to the backup role. UDP, explicit IP binds and TCP destinations outside the map fail and
+increment the kernel counter. A packet hook rechecks the actual destination
+and TCP port and refuses unsupported headers. The qualification operator supplies the
+approved addresses and a resolver arrangement that does not add unbound
+egress. The tool resolves neither DNS nor provider names.
+
+Use one guarded process tree per role, including redundant helper processes
+and the real worker binaries. Supply `--backup-bindings` with a core manifest
+to protect the real descendant backup helper. Use an empty core endpoint map
+when the replica is disabled. The launcher attaches both policies before
+exec and checks the helper's entry point, kernel-supplied UID and current
+cgroup before granting the provider role. Each request gets a private receipt
+channel. Transfer children inherit the helper's cgroup.
+
+The qualification environment must exclude inherited external sockets, unguarded proxy services on Unix sockets,
+untrusted peers transferring descriptors, and credentials permitting cgroup
+migration. Filesystem and other non-network side channels are outside this
+guard. A sandbox filter that denies a syscall earlier than this guard can hide
+the attempt. The workstation used for increment 16b has a read-only cgroup
+mount and no effective capabilities. It can exercise the notifier with a
+synthetic syscall and compile the BPF policy. Internet-socket denial by the
+outer sandbox masks those attempts and denies `SO_PASSCRED`. The fixture
+exercises the role decision with synthetic credential and cgroup inputs.
+Kernel BPF attachment, packet enforcement, child role migration and the
+assembled egress trajectory require the qualification host.

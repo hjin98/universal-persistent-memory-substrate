@@ -1,0 +1,203 @@
+"""16b cases driven through their authenticated daemon connection."""
+from __future__ import annotations
+
+import base64
+from contextlib import nullcontext, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from unittest.mock import Mock, patch
+
+from upms import archive, cli, daemon, graph, hostcheck, protocol
+from upms.errors import UpmsError
+from upms.ids import new_id
+from upms.index_jobs import REBUILD
+
+from . import test_index, test_lifecycle
+
+
+class OwnerTransport:
+    def __init__(self, case):
+        self.case = case
+        self.conn = case.connection("cli")
+        self.calls = []
+
+    def call(self, operation, **args):
+        self.calls.append(operation)
+        reply = self.case.call(self.conn, operation, **args)
+        if "error" in reply:
+            raise UpmsError(reply["error"], **{key: item for key, item in reply.items()
+                                               if key not in ("error", "id")})
+        return reply["result"]
+
+
+class DaemonBranches(test_lifecycle.LifecycleCase):
+    def direct_cli(self, argv, data=""):
+        transport = OwnerTransport(self)
+        out = io.StringIO()
+        with patch.object(cli, "_client", return_value=nullcontext(transport)), patch.object(cli.config, "load"), \
+                patch.object(cli, "disable_dumps"), patch("sys.stdin", io.StringIO(data)), redirect_stdout(out):
+            self.assertEqual(cli.main(argv), 0)
+        return out.getvalue(), transport.calls
+
+    def test_X23_V66_owner_command_routes_to_authenticated_handlers(self):
+        revision = self.direct("16b owner command fixture")
+        self.direct("another record")
+        logical = self.logical(revision)
+        for argv, route, fields in [
+            (["history", logical], "get_history", ""),
+            (["overview", "--level", "L1"], "get_overview", ""),
+            (["evidence", revision], "get_evidence", ""),
+            (["expand", revision], "expand", ""),
+            (["suppress"], "suppress", json.dumps({"target_revision": revision})),
+            (["lift-suppression"], "lift_suppression", json.dumps({"target_revision": revision})),
+            (["correct"], "correct", json.dumps({"target_revision": revision, "replacement": "Corrected fixture"})),
+            (["explain-capture"], "explain_capture", ""),
+            (["backup", "status"], "backup_status", ""),
+            (["backup", "inventory"], "backup_inventory", ""),
+            (["config", "apply"], "config_apply", ""),
+        ]:
+            with self.subTest(argv=argv):
+                _, trace = self.direct_cli(argv, fields)
+                self.assertEqual(trace[0], route)
+        replacement = self.sql("SELECT revision_id FROM canonical.record WHERE prior_revision = %s", (revision,))[0][0]
+        _, trace = self.direct_cli(["redact"], json.dumps(
+            {"event_revision": replacement, "remove_spans": [{"byte_start": 0, "byte_end": 2}]}))
+        self.assertEqual(trace[0], "redact")
+
+    def test_C1_T64_declared_file_accepts_above_inline_and_keeps_only_R(self):
+        raw = b"plain text. " * ((1 << 20) // 12 + 2)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "fixture.txt"
+            path.write_bytes(raw)
+            out, calls = self.direct_cli(["add", "--file", str(path)])
+        self.assertEqual(calls, ["capture_direct"])
+        revision = out.strip()
+        self.assertEqual(self.sql(
+            "SELECT r.source_classes, e.payload_bytes FROM canonical.event e JOIN canonical.record r"
+            " USING (tenant_id,revision_id) WHERE e.revision_id = %s", (revision,)),
+            [(["R"], len(raw))])
+        direct = self.connection("cli")
+        for raw, expected in [(b"PK\x03\x04", "file_type"), (b"invalid\xff", "invalid_utf8")]:
+            result = self.call(direct, "capture_direct", request_id=new_id(), file_type="text",
+                               file_bytes=base64.b64encode(raw).decode())["result"]
+            self.assertEqual(result["outcome"], "void")
+            self.assertEqual(result["result"], {"error": "capture_rejected", "reason": expected})
+
+    def test_V66_direct_expand_follows_the_wire_continuation(self):
+        raw = "αβγδεζηθικ" * 4
+        revision = self.direct(raw)
+        args = ["expand", revision, "--detail", "full"]
+        pages = []
+        with patch("upms.reads.DIRECT_PAGE_CHARS", 7):
+            for _ in range(20):
+                out, trace = self.direct_cli(args)
+                self.assertEqual(trace, ["expand", "begin_send", "end_send"])
+                result = json.loads(out.splitlines()[1])
+                pages.append(result["items"][0]["selected_span"]["bytes"])
+                continuation = result["continuation_token"]
+                if continuation is None:
+                    break
+                args = ["expand", "--continuation-token", continuation]
+        self.assertGreater(len(pages), 1)
+        self.assertEqual(pages[0][0], 0)
+        self.assertEqual(pages[-1][1], len(raw.encode("utf-8")))
+        self.assertTrue(all(left[1] == right[0] for left, right in zip(pages, pages[1:])))
+
+    def test_W18_X25_X31_disk_reserve_blocks_capture_and_indexing_but_not_restrictions(self):
+        revision = self.direct("retain at reserve")
+        owner = self.connection("cli")
+        indexer = test_index.LocalIndexer(self)
+        total = self.sql("SELECT count(*) FROM canonical.event")[0][0]
+        with patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=0, f_frsize=1)):
+            result = self.call(owner, "capture_direct", request_id=new_id(), text="must not commit")
+            self.assertEqual(result["error"], "disk_reserve")
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), [(total,)])
+            with self.assertRaisesRegex(UpmsError, "disk_reserve"):
+                indexer.call("index_begin", scope=self.ids["scope"], mode=REBUILD)
+            self.assertEqual(self.envelope(self.ok(owner, "suppress", target_revision=revision,
+                                                   request_id=new_id()))["result"]["status"], "suppressed")
+            tag = self.ok(owner, "add_restriction_tag", target=revision, tag="restricted",
+                          request_id=new_id())
+            self.assertEqual(tag["outcome"], "committed")
+            self.assertEqual(self.sql("SELECT restriction_tags FROM canonical.record WHERE revision_id = %s",
+                                      (revision,)), [(["restricted"],)])
+            self.assertEqual(self.ok(owner, "status")["disk"]["state"], "disk_reserve")
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), [(total,)])
+
+    def test_X25_stage_rechecks_capacity_after_index_key_work_started(self):
+        self.direct("stage check fixture")
+        owner = self.connection("cli")
+        indexer = test_index.LocalIndexer(self)
+        indexer.call("index_begin", scope=self.ids["scope"], mode=REBUILD)
+        self.addCleanup(indexer.call, "index_abort")
+        self.assertEqual(self.call(owner, "index_stage", bytes=1)["error"], "forbidden")
+        with patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=0, f_frsize=1)):
+            with self.assertRaisesRegex(UpmsError, "disk_reserve"):
+                indexer.call("index_stage", bytes=512)
+
+    def test_X25_rebuild_queue_saturation_keeps_existing_identity_and_reports_it(self):
+        owner = self.connection("cli")
+        first, waiting = new_id(), new_id()
+        with patch("upms.index_jobs.REBUILD_QUEUE_LIMIT", 1), patch("upms.daemon.REBUILD_QUEUE_LIMIT", 1):
+            self.assertEqual(self.ok(owner, "rebuild", request_id=first, tier="E1"), {"state": "pending"})
+            self.assertEqual(self.ok(owner, "rebuild", request_id=first, tier="E1"), {"state": "pending"})
+            refused = self.call(owner, "rebuild", request_id=waiting, tier="E2")
+            self.assertEqual((refused["error"], refused["reason"]), ("processing_deferred", "queue_saturated"))
+            status = self.ok(owner, "status")
+            self.assertEqual(status["queue_depth"]["explicit_rebuilds"], 1)
+            self.assertTrue(status["processing"]["deferred"])
+        self.sql("DELETE FROM serving.e1_rebuild WHERE request_id = %s", (first,))
+
+    def test_HC1_owner_only_host_report_and_status(self):
+        report = {"run": {"checker_sha256": "fixture", "python": "3.12", "time": "2040-01-01T00:00:00+00:00"},
+                  "findings": [hostcheck.checker.finding("swap", "WARN", "fixture warning", "detail", "action")]}
+        owner = self.connection("cli")
+        self.d.host_checks._publish(report)
+        with patch.object(self.d.host_checks, "check", return_value=report) as check:
+            self.assertEqual(self.call(self.mcp, "hostcheck")["error"], "forbidden")
+            self.assertEqual(self.call(self.mcp, "status")["error"], "forbidden")
+            check.assert_not_called()
+            self.assertEqual(self.ok(owner, "hostcheck"), report)
+            check.assert_called_once()
+        findings = self.ok(owner, "status")["hostcheck"]
+        self.assertEqual((findings["warnings"], findings["unknowns"]), (1, 0))
+        self.assertEqual(findings["findings"][0]["action"], "action")
+        self.assertNotIn("detail", findings["findings"][0])
+
+        def greeting(transmitter):
+            wire = io.BytesIO()
+            protocol.write_frame(wire, {"op": "hello", "owner_credential": self.secret["owner"].hex(),
+                                        "transmitter_credential": self.secret[transmitter].hex()})
+            wire.seek(0)
+            response = io.BytesIO()
+            connection = daemon.Connection(self.d, daemon.Peer(os.getpid(), os.geteuid(), os.getegid()))
+            self.d.serve(connection, wire, response)
+            return json.loads(response.getvalue())["result"]
+
+        self.assertNotIn("hostcheck_notices", greeting("mcp"))
+        self.assertEqual(greeting("cli")["hostcheck_notices"][0]["summary"], "fixture warning")
+        self.assertNotIn("hostcheck_notices", greeting("cli"))
+
+    def test_X5_preview_cut_keeps_unreached_derived_units_covered_by_barrier(self):
+        source = self.own("original body of 16b fanout")
+        untouched = self.own("authored sentinel")
+        generated = {self.applied_rendering(source) for _ in range(5)}
+        with patch.object(graph, "NODES", 4):
+            owner = self.connection("cli")
+            evidence = self.inspect("get_evidence", owner, item=source)["evidence"]
+            self.assertIn({"kind": "ancestry_coverage", "state": "truncated"}, evidence)
+            out = self.ok(owner, "delete_preview", targets=[source], request_id=new_id())
+            result = json.loads(out["result"])
+            self.assertIn("truncated", result["ancestry_coverage"])
+            self.assertLess(len(result["items"]), 6)
+            self.ok(owner, "begin_send", right_id=out["right_id"])
+            self.ok(owner, "end_send", right_id=out["right_id"])
+            confirmed = self.ok(owner, "delete_confirm", confirmation_token=result["confirmation_token"],
+                                request_id=new_id())
+            self.assertIsNone(self.envelope(confirmed)["error"])
+        tombstones = {ref for ref, in self.sql("SELECT logical_or_revision_id FROM canonical.tombstone")}
+        self.assertTrue({source, *generated} <= tombstones)
+        self.assertNotIn(untouched, tombstones)

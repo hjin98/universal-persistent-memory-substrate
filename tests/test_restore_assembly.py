@@ -336,7 +336,8 @@ class RestoreLogic(unittest.TestCase):
 
         replica = Core(None, None, None)
         replica.active = replica.startup_replay = replica.startup_pending = True
-        server = daemon.Daemon(SimpleNamespace(restored=True, restore_pending=None, replica=replica))
+        server = daemon.Daemon(SimpleNamespace(restored=True, restore_pending=None, replica=replica,
+                                              cfg=SimpleNamespace(data_dir="/fixture")))
         server._configured = True
         conn = daemon.Connection(server, None, transmitter_name="cli")
         frame = {"id": 1, "op": "delete_confirm"}

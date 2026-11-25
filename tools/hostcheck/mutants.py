@@ -120,7 +120,7 @@ muts = [
  ('    return UNKNOWN\n\n\ndef key_of_node', '    return "local"\n\n\ndef key_of_node', 'unrecognized device kinds taken as local'),
  ('NULL_CIPHER_LIMIT = (', 'NULL_CIPHER_LIMIT = "" if True else (', 'null-cipher statement emptied'),
  (' + (" " + NULL_CIPHER_LIMIT if any(NULL_CIPHER_LIMIT in f["detail"] for f in swap_findings) else "")', '', 'hibernation drops the null-cipher statement'),
- ('            if f["detail"]:\n                print', '            if f["detail"] and f["level"] != OK:\n                print', 'text report hides OK details'),
+ ('        if f["detail"]:\n            print', '        if f["detail"] and f["level"] != OK:\n            print', 'text report hides OK details'),
  ('        for n in (names if names != ABSENT else []):\n            paths.append((d + "/coredump.conf.d/" + n, True))', '        for n in (names if names != ABSENT else []):\n            if n.endswith(".conf") and not n.startswith("."):\n                paths.append((d + "/coredump.conf.d/" + n, True))', 'hidden or non-.conf drop-ins not read'),
  ('            paths.append((d + "/coredump.conf.d/" + n, True))', '            pass', 'drop-ins not read'),
  ('    for d in COREDUMP_DIRS:\n        paths.append', '    for d in COREDUMP_DIRS[:1]:\n        paths.append', 'only /etc configuration read'),

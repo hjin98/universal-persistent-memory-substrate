@@ -131,7 +131,7 @@ class ArchiveOperations:
                              log_key=inst._log_key, instance=cfg.tenant, data_dir=cfg.data_dir,
                              staging_root=os.path.join(cfg.data_dir, "archive-staging"), pg_bin=cfg.pg_bin,
                              recovery_principal=self.principal, transfer=self._transfer,
-                             build_seconds=remaining, hook=self.hook,
+                             allocation_bytes=cfg.allocation_bytes, build_seconds=remaining, hook=self.hook,
                              check=self.check if controlled else None)
 
     def run(self, targets=None):

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import timezone
 
 from . import restore_coverage
 from dataclasses import dataclass
 
-from . import authz, canonical, coordination, lifecycle, overview, reads, release, tokens
+from . import authz, canonical, coordination, graph, lifecycle, overview, reads, release, tokens
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
 from .ids import is_id
@@ -134,7 +135,8 @@ def _revisions(conn, committer, store, caller, logical, detail):
         if rev not in readable:
             continue
         used = {rev}
-        item = {"revision_id": rev, "kind": kind, "committed_at": at.isoformat(), "controls": []}
+        item = {"revision_id": rev, "kind": kind, "committed_at": at.astimezone(timezone.utc).isoformat(),
+                "controls": []}
         content = _body(conn, committer, store, caller, rev, kind) if detail != "index" else Body()
         controls = conn.execute(
             "SELECT revision_id, control_kind, state, reason_class, replacement_ref, committed_at"
@@ -159,7 +161,8 @@ def _revisions(conn, committer, store, caller, logical, detail):
             if not authz.readable(conn, caller, control):
                 continue
             used.add(control)
-            row = {"control_id": control, "kind": control_kind, "state": state, "time": stamp.isoformat()}
+            row = {"control_id": control, "kind": control_kind, "state": state,
+                   "time": stamp.astimezone(timezone.utc).isoformat()}
             if mode:
                 row["mode"] = mode
             if replacement:
@@ -276,6 +279,8 @@ def _evidence(conn, committer, caller, revision, visible):
                         raise
                     item["availability"] = error.code
             rows.append((item, refs))
+    remaining = graph.NODES
+    truncated = False
     for kind, other, direction in conn.execute(
             "SELECT edge_kind, parent_ref, 'parent' FROM canonical.ancestry_edge"
             " WHERE tenant_id = %s AND child_revision = %s"
@@ -284,30 +289,49 @@ def _evidence(conn, committer, caller, revision, visible):
             " UNION ALL SELECT 'prior_revision', prior_revision, 'parent' FROM canonical.record"
             " WHERE tenant_id = %s AND revision_id = %s AND prior_revision IS NOT NULL"
             " UNION ALL SELECT 'prior_revision', revision_id, 'child' FROM canonical.record"
-            " WHERE tenant_id = %s AND prior_revision = %s ORDER BY 3, 1, 2",
-            (tenant, revision, tenant, revision, tenant, revision, tenant, revision)):
+            " WHERE tenant_id = %s AND prior_revision = %s ORDER BY 3, 1, 2 LIMIT %s",
+            (tenant, revision, tenant, revision, tenant, revision, tenant, revision, remaining + 1)):
+        if remaining == 0:
+            truncated = True
+            break
+        remaining -= 1
         refs = set()
         endpoint = visible(other, refs)
         if kind == "exposed_to_session_releases" and direction == "parent":
             group, separator, cutoff = other.removeprefix("releases:").rpartition("@")
             if separator and cutoff.isdigit():
+                covered = release.releases_covered(conn, group, int(cutoff), tenant, limit=remaining + 1)
+                if len(covered) > remaining:
+                    truncated = True
+                    covered = covered[:remaining]
+                remaining -= len(covered)
                 affected = [ref for (ref,) in conn.execute(
                     "SELECT DISTINCT t.logical_or_revision_id FROM canonical.tombstone t"
                     " JOIN canonical.release l ON l.tenant_id = t.tenant_id"
                     " AND l.released_revisions ? t.logical_or_revision_id"
                     " WHERE t.tenant_id = %s AND l.release_id = ANY(%s)",
-                    (tenant, release.releases_covered(conn, group, int(cutoff), tenant)))]
+                    (tenant, covered))]
                 if any(authz.deleted_link(conn, caller, ref) for ref in affected):
                     endpoint = "input deleted"
         rows.append(({"kind": kind, "direction": direction, "endpoint": endpoint}, refs))
     for link, in conn.execute(
             "SELECT DISTINCT link.ref FROM canonical.rendering ren,"
             " jsonb_array_elements_text(ren.edit_link_refs) link(ref)"
-            " WHERE ren.tenant_id = %s AND ren.revision_id = %s ORDER BY link.ref", (tenant, revision)):
+            " WHERE ren.tenant_id = %s AND ren.revision_id = %s ORDER BY link.ref LIMIT %s",
+            (tenant, revision, remaining + 1)):
+        if remaining == 0:
+            truncated = True
+            break
+        remaining -= 1
         refs = set()
         rows.append(({"kind": "rendering_link", "endpoint": visible(link, refs)}, refs))
     for ref, span in conn.execute("SELECT revision_id, of_span FROM canonical.rendering WHERE tenant_id = %s"
-                                  " AND of_revision = %s ORDER BY revision_id", (tenant, revision)):
+                                  " AND of_revision = %s ORDER BY revision_id LIMIT %s",
+                                  (tenant, revision, remaining + 1)):
+        if remaining == 0:
+            truncated = True
+            break
+        remaining -= 1
         refs = set()
         endpoint = visible(ref, refs)
         item = {"kind": "rendering", "endpoint": endpoint}
@@ -316,4 +340,6 @@ def _evidence(conn, committer, caller, revision, visible):
             item["status"] = "active" if authz.readable(
                 conn, authz.Caller(caller.principal, caller.session_id), ref) else "inactive"
         rows.append((item, refs))
+    if truncated:
+        rows.append(({"kind": "ancestry_coverage", "state": "truncated"}, ()))
     return rows

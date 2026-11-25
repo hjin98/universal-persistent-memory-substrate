@@ -304,7 +304,7 @@ def rclone_config_dump(config: str | None, rclone: str = "rclone") -> dict | Non
         return None
     try:
         p = subprocess.run([rclone, "--config", config, "config", "dump"], capture_output=True, text=True,
-                           timeout=60, env={"PATH": os.environ.get("PATH", "")})
+                           timeout=60, env={"PATH": os.environ.get("PATH", ""), "ORT_DISABLE_TELEMETRY": "1"})
         data = json.loads(p.stdout) if p.returncode == 0 else {}
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
@@ -942,7 +942,7 @@ class RcloneTarget:
         try:
             p = subprocess.run([self.rclone, "--config", self.config, "cat", "--count", str(n),
                                 f"{self.base}/{name}"], capture_output=True, timeout=self.timeout,
-                               env={"PATH": os.environ.get("PATH", "")})
+                               env={"PATH": os.environ.get("PATH", ""), "ORT_DISABLE_TELEMETRY": "1"})
         except (subprocess.TimeoutExpired, OSError) as e:
             raise _unavailable(e) from None
         if p.returncode != 0:
@@ -952,7 +952,7 @@ class RcloneTarget:
     def _rc(self, *args: str, check: bool = True, pass_fds=()) -> subprocess.CompletedProcess:
         try:
             p = subprocess.run([self.rclone, "--config", self.config, *args], capture_output=True,
-                               text=True, timeout=self.timeout, env={"PATH": os.environ.get("PATH", "")},
+                               text=True, timeout=self.timeout, env={"PATH": os.environ.get("PATH", ""), "ORT_DISABLE_TELEMETRY": "1"},
                                pass_fds=pass_fds)
         except (subprocess.TimeoutExpired, OSError) as e:
             raise _unavailable(e) from None
@@ -994,7 +994,7 @@ class RcloneTarget:
         try:
             p = subprocess.Popen([self.rclone, "--config", self.config, "cat", f"{self.base}/{name}"],
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 env={"PATH": os.environ.get("PATH", "")})
+                                 env={"PATH": os.environ.get("PATH", ""), "ORT_DISABLE_TELEMETRY": "1"})
         except OSError as e:
             raise _unavailable(e) from None
         # A stalled stream is killed at the transfer timeout and leaves the copy unverified.

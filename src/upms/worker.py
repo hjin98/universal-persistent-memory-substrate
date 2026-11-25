@@ -12,7 +12,7 @@ import sys
 import time
 import traceback
 from itertools import groupby
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
 
 import psycopg
 from cryptography.exceptions import InvalidTag
@@ -82,9 +82,11 @@ def _release_failure_frames(error: BaseException) -> None:
 
 
 class Worker:
-    def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic, watchdog_grace=0.5):
+    def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic, watchdog_grace=0.5,
+                 admit_staging=False):
         self.tenant, self.conninfo, self.store = tenant, conninfo, store
         self.client, self.clock = client, clock
+        self.admit_staging = admit_staging
         if not 0 <= watchdog_grace <= 5:
             raise ValueError("invalid watchdog grace")
         self.watchdog_grace = watchdog_grace
@@ -97,7 +99,7 @@ class Worker:
         result = self.client.call("index_key", **({"unit": unit} if unit is not None else {}))
         return lexical.Lease(bytes.fromhex(result["key"]), result["deadline"])
 
-    def build(self, scope, mode, *, before_publish=None, tier="E1"):
+    def build(self, scope, mode, *, before_publish=None, tier="E1", lane=None):
         """Take the scope's worker lock, stage one immutable body, then submit publication."""
         with psycopg.connect(self.conninfo, autocommit=True) as c:
             if not self._lock_scope(c, scope, tier):
@@ -105,6 +107,8 @@ class Worker:
             seg = None
             try:
                 binding = {} if tier == "E1" else {"tier": tier}
+                if lane is not None:
+                    binding["lane"] = lane
                 seg = index.Segment(**self.client.call("index_begin", scope=scope, mode=mode, **binding))
                 self._stage(c, seg)
                 if before_publish is not None:
@@ -127,6 +131,8 @@ class Worker:
     def _stage(self, conn, segment):
         with _LeaseWatchdog(self.clock, self.watchdog_grace) as watchdog:
             parts = self._seal(conn, segment, watchdog)
+        if self.admit_staging:
+            self.client.call("index_stage", bytes=sum(map(len, parts)))
         conn.execute(f"INSERT INTO {table(segment.tier, 'body')}"
                      " (segment_id, tenant_id, scope_id, postings, summary, statistics)"
                      " VALUES (%s,%s,%s,%s,%s,%s)", (segment.identity, self.tenant, segment.scope, *parts))
@@ -195,6 +201,38 @@ class Worker:
             raise UpmsError("payload_unavailable", reason="extraction_input") from None
 
 
+def _serve_lane(cfg, lane, stop=None):
+    store = None
+    try:
+        places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
+        store = ObjectStore(cfg.objects)
+        while True:
+            success = True
+            try:
+                with IndexClient(cfg.socket, places) as client:
+                    worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client, admit_staging=True)
+                    response = client.call("index_schedule", spans=SPAN_TRIGGER, seconds=AGE_TRIGGER, lane=lane)
+                    for job in response["work"]:
+                        try:
+                            worker.build(**job, lane=lane)
+                        except UpmsError as error:
+                            print(f"upms-worker: index_job_refused {error.code}", file=sys.stderr)
+                            success = False
+            except (OSError, psycopg.Error, UpmsError) as error:
+                print(f"upms-worker: connection_unavailable {type(error).__name__}", file=sys.stderr)
+                success = False
+            if stop is None or stop.wait(0.5):
+                return success
+    except Exception as error:
+        print(f"upms-worker: stopped {type(error).__name__}", file=sys.stderr)
+        if stop is not None:
+            stop.set()
+        return False
+    finally:
+        if store is not None:
+            store.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="upms-worker")
     parser.add_argument("--config", required=True)
@@ -207,29 +245,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         cfg = config.load(args.config)
-        store = ObjectStore(cfg.objects)
-        places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
+        if args.once:
+            # The ordinary lane leaves the oldest entry for the sweep.
+            results = [_serve_lane(cfg, lane) for lane in ("ordinary", "sweep")]
+            return int(not all(results))
+        stop = Event()
+        runners = [Thread(target=_serve_lane, args=(cfg, lane, stop), daemon=True)
+                   for lane in ("ordinary", "sweep")]
+        for runner in runners:
+            runner.start()
         try:
-            while True:
-                try:
-                    with IndexClient(cfg.socket, places) as client:
-                        worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client)
-                        for job in client.call("index_schedule", spans=SPAN_TRIGGER, seconds=AGE_TRIGGER)["work"]:
-                            try:
-                                worker.build(**job)
-                            except UpmsError as exc:
-                                print(f"upms-worker: index_job_refused {exc.code}", file=sys.stderr)
-                                if args.once:
-                                    return 1
-                except (OSError, psycopg.Error, UpmsError) as exc:
-                    print(f"upms-worker: connection_unavailable {type(exc).__name__}", file=sys.stderr)
-                    if args.once:
-                        return 1
-                if args.once:
-                    return 0
-                time.sleep(0.5)
+            stop.wait()
+            return 1
         finally:
-            store.close()
+            stop.set()
     except KeyboardInterrupt:
         return 0
     except Exception as exc:

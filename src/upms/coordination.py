@@ -519,6 +519,8 @@ def record(committer, caller, scope, request_id, args, transmitter):
         doc = {"value": value, **protected}
         payload_bytes = len(canonical.dumps(doc))
         capture._quota(txn.conn, scope, payload_bytes)
+        if committer.disk is not None:
+            committer.disk.require(payload_bytes + 64)
         _record(txn, revision, scope, caller, classes, tags)
         txn.insert("coordination", {
             "revision_id": revision, "coord_kind": kind, "key_ref": registry.key_id, "author": caller.principal,

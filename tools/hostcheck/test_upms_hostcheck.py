@@ -1714,14 +1714,7 @@ class TestRun(SupervisorTimeGuard, FakeHost):
         self.assertFalse(any("did not finish" in f["summary"] for f in fs if f["check"] == "swap"))
         self.assertTrue(any(f["check"] == hc.SUPERVISOR and "retried" in f["summary"] for f in fs))
         self.assertIn(pid, hc.UNCOLLECTED)  # pending_run has now ended the stopped process for real
-        for _ in range(50):              # wait until it is collectable, without collecting it
-            try:
-                with open("/proc/%d/stat" % pid) as f:
-                    if f.read().split(") ")[1][0] == "Z":
-                        break
-            except OSError:
-                break
-            time.sleep(0.02)
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)  # wait for exit without collecting it
         hc.run(self.h, None, (), timeout=1)  # the next run itself collects it
         self.assertNotIn(pid, hc.UNCOLLECTED)
 

@@ -9,6 +9,7 @@ Schema version 1::
     schema = 1
     tenant = "…"                      # the tenant this instance serves
     data_dir = "/abs/…"               # mode 0700: keys, objects, the local log, staging
+    allocation_bytes = 68719476736   # optional; 64 GiB default (profile §3.4)
     socket = "/abs/…/upmsd.sock"      # upmsd's socket; its directory is mode 0700
     pg_socket_dir = "/abs/…"          # PostgreSQL listens only here (no TCP listener)
     database = "upms"
@@ -47,9 +48,11 @@ from . import sessions
 from .ids import is_id
 
 SCHEMA = 1
+DEFAULT_SCOPE_QUOTA = 10 << 30        # core 6.29 §14.2, protected payloads
+DEFAULT_ALLOCATION = 64 << 30  # profile 0.60 §3.4, D-127
 SOCKET_PATH_MAX = 107               # sun_path, including its terminating byte
 _TOP = {"schema", "tenant", "data_dir", "socket", "pg_socket_dir", "database", "pg_bin", "owner_dir",
-        "service_dir", "sessions"}
+        "service_dir", "sessions", "allocation_bytes"}
 _PATHS = ("data_dir", "socket", "pg_socket_dir", "pg_bin", "owner_dir", "service_dir")
 _PATH_CHARS = re.compile(r"/[A-Za-z0-9._+@/-]*")
 
@@ -75,12 +78,14 @@ class Config:
     binding: str
     digest: str                      # SHA-256 of the file's bytes
     capture_adapter_principal: str | None = None
+    allocation_bytes: int = DEFAULT_ALLOCATION
 
     def settings(self) -> dict:
         """What a configuration revision records: every setting, and no secret."""
         out = {"schema": SCHEMA, "tenant": self.tenant, "data_dir": self.data_dir, "socket": self.socket,
                 "pg_socket_dir": self.pg_socket_dir, "database": self.database, "pg_bin": self.pg_bin,
                 "owner_dir": self.owner_dir, "service_dir": self.service_dir,
+                "allocation_bytes": self.allocation_bytes,
                 "sessions": {"binding": self.binding}}
         if self.capture_adapter_principal is not None:
             out["sessions"]["capture_adapter_principal"] = self.capture_adapter_principal
@@ -145,9 +150,12 @@ def parse(raw: bytes) -> Config:
     adapter = s.get("capture_adapter_principal")
     if "capture_adapter_principal" in s and not is_id(adapter):
         raise ConfigError("sessions.capture_adapter_principal must name a service principal")
+    allocation = doc.get("allocation_bytes", DEFAULT_ALLOCATION)
+    if type(allocation) is not int or not 0 < allocation < 2**63:
+        raise ConfigError("allocation_bytes must be a positive 64-bit integer")
     return Config(doc["tenant"], doc["data_dir"], doc["socket"], doc["pg_socket_dir"], doc["database"],
                   doc["pg_bin"], doc["owner_dir"], doc["service_dir"], s["binding"],
-                  hashlib.sha256(raw).hexdigest(), adapter)
+                  hashlib.sha256(raw).hexdigest(), adapter, allocation)
 
 
 def load(path: str) -> Config:
@@ -157,13 +165,13 @@ def load(path: str) -> Config:
 
 def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bin: str, owner_dir: str,
            service_dir: str, database: str = "upms", binding: str = "conservative",
-           capture_adapter_principal: str | None = None) -> bytes:
+           capture_adapter_principal: str | None = None, allocation_bytes: int = DEFAULT_ALLOCATION) -> bytes:
     """The file ``upms init`` writes. Values are quoted as TOML basic strings."""
     def q(v: str) -> str:
         if any(ch in v for ch in '"\\\n\r'):
             raise ConfigError("a path may not hold quotes, backslashes or line breaks")
         return f'"{v}"'
-    text = (f"schema = {SCHEMA}\ntenant = {q(tenant)}\ndata_dir = {q(data_dir)}\nsocket = {q(socket)}\n"
+    text = (f"schema = {SCHEMA}\nallocation_bytes = {allocation_bytes}\ntenant = {q(tenant)}\ndata_dir = {q(data_dir)}\nsocket = {q(socket)}\n"
             f"pg_socket_dir = {q(pg_socket_dir)}\ndatabase = {q(database)}\npg_bin = {q(pg_bin)}\nowner_dir = {q(owner_dir)}\n"
             f"service_dir = {q(service_dir)}\n\n[sessions]\nbinding = {q(binding)}\n")
     if capture_adapter_principal is not None:

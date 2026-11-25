@@ -155,8 +155,15 @@ def _target(conn: psycopg.Connection, revision_id: str):
 
 
 def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str,
-              *, ancestors: frozenset[str] = frozenset()) -> set[str]:
+              *, ancestors: frozenset[str] = frozenset(), remaining: list[int] | None = None) -> set[str]:
     """The caller's effective rights on one record revision (§7.1)."""
+    from . import graph
+
+    if remaining is None:
+        remaining = [graph.NODES]
+    if remaining[0] <= 0 or len(ancestors) > graph.HOPS:
+        return set()
+    remaining[0] -= 1
     t = _target(conn, revision_id)
     if t is None or revision_id in ancestors:
         return set()
@@ -190,7 +197,7 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str,
         return set()
     if caller.route == "history" and lifecycle.redacted(conn, tenant, revision_id):
         return set()
-    if kind == "rendering" and "r" in rights and _rendering_blocked(conn, caller, tenant, revision_id, ancestors):
+    if kind == "rendering" and "r" in rights and _rendering_blocked(conn, caller, tenant, revision_id, ancestors, remaining):
         return set()
     return rights
 
@@ -199,7 +206,7 @@ def tags_allow(caller, tags):
     return all(tag in TAG_SEMANTICS and TAG_SEMANTICS[tag](caller) for tag in tags)
 
 
-def _rendering_blocked(conn, caller, tenant, revision, ancestors):
+def _rendering_blocked(conn, caller, tenant, revision, ancestors, remaining):
     from .rendering import inactive
 
     row = conn.execute("SELECT of_revision, edit_link_refs FROM canonical.rendering"
@@ -208,10 +215,14 @@ def _rendering_blocked(conn, caller, tenant, revision, ancestors):
         return True
     source, links = row
     parents = ancestors | {revision}
+    from . import graph
+
+    if len(parents) > graph.HOPS or len(links) + 1 > remaining[0]:
+        return True
     return ((caller.route != "inspection" and bool(inactive(conn, tenant, {revision, source, *links})))
-            or not readable(conn, caller, source, ancestors=parents)
-            or any(not readable(conn, caller, ref, ancestors=parents) and not deleted_link(conn, caller, ref)
-                   for ref in links))
+            or not readable(conn, caller, source, ancestors=parents, remaining=remaining)
+            or any(not readable(conn, caller, ref, ancestors=parents, remaining=remaining)
+                   and (remaining[0] <= 0 or not deleted_link(conn, caller, ref)) for ref in links))
 
 
 def containment(conn: psycopg.Connection, caller: Caller, scope_id: str) -> str | None:
@@ -264,10 +275,10 @@ def require(conn: psycopg.Connection, caller: Caller, revision_id: str, right: s
 
 
 def readable(conn: psycopg.Connection, caller: Caller, revision_id: str,
-             *, ancestors: frozenset[str] = frozenset()) -> bool:
+             *, ancestors: frozenset[str] = frozenset(), remaining: list[int] | None = None) -> bool:
     """Whether ``require(..., "r")`` would serve the caller: read right, then containment. For a
     filter that must not reveal why an item was withheld (a release's final check, §13.2)."""
-    if "r" not in rights_on(conn, caller, revision_id, ancestors=ancestors):
+    if "r" not in rights_on(conn, caller, revision_id, ancestors=ancestors, remaining=remaining):
         return False
     return containment(conn, caller, _target(conn, revision_id)[0]) is None
 

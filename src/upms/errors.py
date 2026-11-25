@@ -12,6 +12,7 @@ CODES = frozenset({
     "unauthenticated", "not_found_or_unauthorized", "forbidden",
     "idempotency_conflict", "revision_conflict", "fenced",
     "capture_rejected", "never_store_match", "quota_exceeded", "disk_reserve",
+    "processing_deferred",
     "declarations_required", "declaration_referent_unreadable",
     "validated_not_accepted", "plan_invalid", "escalation_required",
     "position_unsatisfied", "preview_changed", "deletion_too_late",

@@ -54,7 +54,9 @@ class PureDeletion(unittest.TestCase):
                    "result": '{"confirmation_token":"proof"}', "right_id": "preview-right"}
         acknowledgement = {"envelope": '{"error":null}', "right_id": None}
         client.call.side_effect = [preview, {}, {}, acknowledgement]
-        with mock.patch("builtins.input", return_value="no"), mock.patch("sys.stdout", io.StringIO()):
+        with mock.patch("builtins.input", return_value="no"), \
+                mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout", io.StringIO()) as out:
+            out.isatty = lambda: True
             self.assertEqual(cli._delete(client, [new_id()]), 0)
         self.assertEqual([call.args[0] for call in client.call.call_args_list],
                          ["delete_preview", "begin_send", "end_send"])

@@ -60,6 +60,7 @@ MAX_NEIGHBORS = 16
 CAPTURE_GAP = "turns not saved through UPMS tools are not captured"
 SCOPE_NOTE = "results cover only records you may read"
 ARGUMENTS = {"revision", "span", "chunk", "neighbors", "detail", "max_content", "task_ref", "continuation"}
+DIRECT_PAGE_CHARS = 256 << 10  # leave room for UTF-8, JSON escaping and bounded send ownership
 # MemoryResult dimensions this increment does not evaluate for expand: stated, never guessed (I-82).
 NOT_EVALUATED = ["index", "embedding", "structure", "screening", "traversal", "impact", "objections",
                  "projections"]
@@ -416,13 +417,14 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         def size(p: tuple[str, str, str | None]) -> int:
             return delivery.sizer.count(p[0]) + delivery.sizer.count(p[1])
 
-        whole = parts(len(body), False)
         counts = {"items": 1, "returned_bytes": hi - a, "total_bytes": hi - lo}
-        if size(whole) <= bound:
+        page_chars = len(body) if caller.session_id else min(len(body), DIRECT_PAGE_CHARS)
+        whole = parts(page_chars, False) if page_chars == len(body) else None
+        if whole is not None and size(whole) <= bound:
             return Content(whole[1], [revision], "complete", detail, counts, result=whole[0])
         # The longest prefix that fits. The parts returned are the very ones whose size was
         # checked: a fresh token's characters, and so its count, differ from another's.
-        lo_n, hi_n, best = 0, len(body) - int(structured and a == 0), None
+        lo_n, hi_n, best = 0, min(page_chars, len(body) - int(structured and a == 0)), None
         while lo_n < hi_n:
             mid = (lo_n + hi_n + 1) // 2
             p = parts(mid, True)
@@ -431,7 +433,7 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             else:
                 hi_n = mid - 1
         if lo_n == 0 or best is None:
-            need = min(size(whole), CLASS_LIMITS["recall"])
+            need = min(size(whole if whole is not None else parts(1, True)), CLASS_LIMITS["recall"])
             raise NothingFits([{"tool": "upms_expand",
                                 "args": {"revision": revision, "detail": detail, "max_content": need},
                                 "estimated_content_ref": need}],
@@ -444,5 +446,6 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                        result=result)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="expand",
-                         class_limit=CLASS_LIMITS["recall"], max_content=max_content, task_ref=task_ref,
+                         class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
+                         max_content=max_content, task_ref=task_ref,
                          scopes=[scope], home_scope=home_scope, build=build)

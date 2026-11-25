@@ -1,0 +1,1 @@
+../../tools/hostcheck/upms_hostcheck.py

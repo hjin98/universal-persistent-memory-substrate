@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from contextlib import nullcontext
 from datetime import datetime
 from dataclasses import dataclass
 
@@ -19,6 +20,7 @@ VERSIONS = {"E1": analyzer.VERSION, "E2": eq.VERSION}
 SPAN_TRIGGER = 8_000
 AGE_TRIGGER = 45.0
 FIELD_PAGE_BYTES = 1 << 20
+REBUILD_QUEUE_LIMIT = 32  # optional explicit jobs; canonical span backlog stays in the delta
 
 
 @dataclass
@@ -260,16 +262,19 @@ class IndexJobs:
     def _ensure_key(self, txn, scope) -> int:
         return ensure_scope_index_key(txn, scope)[1]
 
-    def schedule(self, *, span_trigger=SPAN_TRIGGER, age_trigger=AGE_TRIGGER, tier="E1") -> list[dict]:
+    def schedule(self, *, span_trigger=SPAN_TRIGGER, age_trigger=AGE_TRIGGER, tier="E1", ranked=False, conn=None) -> list[dict]:
         """Catch up on each poll. Compact overlapping low-watermark delta before its bound."""
         work = []
-        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+        source = nullcontext(conn) if conn is not None else psycopg.connect(self.committer.conninfo, autocommit=True)
+        with source as c:
             for scope, in c.execute("SELECT scope_id FROM canonical.scope WHERE tenant_id = %s", (self.tenant,)):
                 segments = index.published(c, self.tenant, scope, tier)
                 ready = _ready(c, self.tenant, scope, tier)
                 live = _key_row(c, self.tenant, "scope_index", scope)
-                if (ready is None or not segments or live is None or ready[0] != live[1]
-                        or _pending(c, self.tenant, scope, tier) or any(s.version != VERSIONS[tier] for s in segments)):
+                pending = _pending(c, self.tenant, scope, tier)
+                invalid = (ready is None or not segments or live is None or ready[0] != live[1]
+                           or any(s.version != VERSIONS[tier] for s in segments))
+                if invalid or pending:
                     mode = REBUILD
                 else:
                     low = min(s.last for s in segments)
@@ -284,14 +289,47 @@ class IndexJobs:
                         mode = APPEND
                     else:
                         continue
-                work.append({"scope": scope, "mode": mode, **({"tier": tier} if tier == "E2" else {})})
+                entry = {"scope": scope, "mode": mode, **({"tier": tier} if tier == "E2" else {})}
+                if ranked:
+                    first = 1 if invalid else max(s.last for s in segments) + 1
+                    count, oldest = c.execute("SELECT count(*), min(s.committed_at)" + lexical.SURVIVING,
+                                              (self.tenant, scope, first, 2**63 - 1)).fetchone()
+                    entry.update(oldest=oldest, pending_spans=count, requested=bool(pending))
+                work.append(entry)
         return work
 
+    def pending_requests(self, conn):
+        return sum(conn.execute(f"SELECT count(*) FROM {table(tier, 'rebuild')}"
+                                " WHERE tenant_id = %s AND completed_at IS NULL", (self.tenant,)).fetchone()[0]
+                   for tier in VERSIONS)
+
     def queue(self, scope, request_id, tier="E1") -> None:
-        with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
+        def enqueue(txn):
+            c = txn.conn
             self.committer.require_local(c, scope=scope)
-            c.execute(f"INSERT INTO {table(tier, 'rebuild')} (request_id, tenant_id, scope_id) VALUES (%s,%s,%s)"
+            queue = table(tier, "rebuild")
+            if c.execute(f"SELECT 1 FROM {queue} WHERE request_id = %s AND tenant_id = %s AND scope_id = %s",
+                         (request_id, self.tenant, scope)).fetchone():
+                return
+            if self.pending_requests(c) >= REBUILD_QUEUE_LIMIT:
+                raise UpmsError("processing_deferred", reason="queue_saturated")
+            c.execute(f"INSERT INTO {queue} (request_id, tenant_id, scope_id) VALUES (%s,%s,%s)"
                       " ON CONFLICT DO NOTHING", (request_id, self.tenant, scope))
+
+        self.committer.internal(enqueue)
+
+    def work(self, *, span_trigger=SPAN_TRIGGER, age_trigger=AGE_TRIGGER, conn=None):
+        return [job for tier in VERSIONS for job in self.schedule(
+            span_trigger=span_trigger, age_trigger=age_trigger, tier=tier, ranked=True, conn=conn)]
+
+    @staticmethod
+    def lane(work, lane):
+        oldest = min((job for job in work if job["oldest"] is not None),
+                     key=lambda job: (job["oldest"], job["scope"], job.get("tier", "E1")), default=None)
+        if lane == "sweep":
+            return [oldest] if oldest is not None else []
+        return sorted((job for job in work if job is not oldest),
+                      key=lambda job: (not job["requested"], job.get("tier", "E1"), job["scope"]))
 
     def request_status(self, scope, request_id, tier="E1") -> str:
         with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
@@ -310,6 +348,8 @@ class IndexJobs:
                          " AND EXISTS (SELECT 1 FROM jsonb_array_elements(units) u"
                          " WHERE u->>'scope' = %s) LIMIT 1", (self.tenant, scope)).fetchone():
                 raise UpmsError("revision_conflict", reason="purge_priority")
+            if self.committer.disk is not None:
+                self.committer.disk.require()
             owner, barrier = c.execute(
                 "SELECT s.owner, e.barrier_epoch FROM canonical.scope s JOIN canonical.epoch e"
                 " USING (scope_id, tenant_id) WHERE tenant_id = %s AND scope_id = %s",
@@ -412,6 +452,10 @@ class IndexJobs:
         if offset >= len(encoded):
             raise UpmsError("plan_invalid", reason="index_fields_offset")
         return {"chunk": encoded[offset:end].hex(), "next_offset": end if end < len(encoded) else None}
+
+    def admit_staging(self, need: int) -> None:
+        if self.committer.disk is not None:
+            self.committer.disk.require(need)
 
     def publish(self, job: Job) -> None:
         seg = job.segment

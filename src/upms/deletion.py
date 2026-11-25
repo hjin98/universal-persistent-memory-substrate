@@ -9,7 +9,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from . import reconcile
-from . import authz, canonical, capture, reads, release, tokens
+from . import authz, canonical, capture, graph, reads, release, tokens
 from .committer import request_ref
 from .delivery import CLASS_LIMITS, Content, NothingFits, render
 from .errors import UpmsError
@@ -71,19 +71,20 @@ def _remaining(conn, tenant, scope):
 
 
 def units(conn, committer, seeds):
-    """Resolve generated rendering dependents to a fixed point, retaining authored copies."""
+    """Exact purge set via the inverse of the event-to-rendering relation.
+
+    A rendering's source must be an original event (rendering.Edit.authorize).
+    The purge set therefore needs one set join, including every derivative even
+    when the bounded preview cannot visit it.
+    """
     tenant = committer.tenant_id
     refs = set(seeds)
-    frontier = refs.copy()
-    while frontier:
-        added = {row[0] for row in conn.execute(
-            "SELECT ren.revision_id FROM canonical.rendering ren WHERE ren.tenant_id = %s"
-            " AND (ren.of_revision = ANY(%s)"
-            " OR EXISTS (SELECT 1 FROM canonical.ancestry_edge a WHERE a.tenant_id = ren.tenant_id"
-            " AND a.child_revision = ren.revision_id AND a.edge_kind = 'renders' AND a.parent_ref = ANY(%s)))",
-            (tenant, sorted(frontier), sorted(frontier)))} - refs
-        refs.update(added)
-        frontier = added
+    refs.update(row[0] for row in conn.execute(
+        "SELECT ren.revision_id FROM canonical.rendering ren WHERE ren.tenant_id = %s"
+        " AND (ren.of_revision = ANY(%s)"
+        " OR EXISTS (SELECT 1 FROM canonical.ancestry_edge a WHERE a.tenant_id = ren.tenant_id"
+        " AND a.child_revision = ren.revision_id AND a.edge_kind = 'renders' AND a.parent_ref = ANY(%s)))",
+        (tenant, seeds, seeds)))
     out = []
     for ref, kind, scope, pos, ns, message, revision in conn.execute(
             "SELECT r.revision_id, r.kind, r.home_scope, r.commit_position,"
@@ -98,7 +99,7 @@ def units(conn, committer, seeds):
     return out
 
 
-def _descendants(conn, tenant, refs):
+def _descendants(conn, tenant, refs, limit):
     # Exposure is a group and cutoff, not an edge to individual releases.
     return conn.execute(
         """WITH affected_release AS (
@@ -134,8 +135,9 @@ def _descendants(conn, tenant, refs):
              FROM canonical.coordination c
              WHERE c.tenant_id = %s AND c.basis_records ?| %s
                AND NOT (c.revision_id = ANY(%s))
-           ORDER BY 1, 3""",
-        (tenant, refs, tenant, list(AUTHORED), refs, refs, refs, refs, refs, refs, refs, tenant, refs, refs)).fetchall()
+           ORDER BY 1, 3 LIMIT %s""",
+        (tenant, refs, tenant, list(AUTHORED), refs, refs, refs, refs, refs, refs, refs,
+         tenant, refs, refs, limit)).fetchall()
 
 
 def _admit(conn, tenant, caller, scope):
@@ -173,12 +175,21 @@ def snapshot(conn, committer, caller, home, selection):
     for ref in selected:
         authz.require(conn, caller, ref, "w" if metadata[ref][1] == caller.principal else "c")
     affected = units(conn, committer, selected)
-    effects = _descendants(conn, tenant, [u["ref"] for u in affected])
+    rooms = max(0, graph.NODES - len(selected))
+    selected_refs = set(selected)
+    derived = [u for u in affected if u["ref"] not in selected_refs]
+    displayed = derived[:rooms]
+    rooms -= len(displayed)
+    # The omitted frontier never narrows the barrier or sets an absent result.
+    effects = _descendants(conn, tenant, [u["ref"] for u in affected[:graph.NODES]], rooms) if rooms else []
     visible = [("target", ref, scope, metadata[ref][0]) for ref in selected]
-    visible.extend(("derived", u["ref"], u["scope"], u["kind"]) for u in affected
-                   if u["ref"] not in selected and authz.readable(conn, caller, u["ref"]))
+    visible.extend(("derived", u["ref"], u["scope"], u["kind"]) for u in displayed
+                   if authz.readable(conn, caller, u["ref"]))
     visible.extend((role, ref, s, "input deleted") for ref, s, role in effects
                    if authz.readable(conn, caller, ref))
+    # A cut flag may depend on facts the caller can see. Always disclose the
+    # bound, but do not reveal that private effects consumed the budget.
+    truncated = len(visible) >= graph.NODES
     scopes = sorted({scope, *(row[2] for row in visible)})
     rights = []
     for s in scopes:
@@ -192,7 +203,7 @@ def snapshot(conn, committer, caller, home, selection):
         # is enough to rule out a whole-scope deletion.
         bulk = not any(authz.readable(conn, caller, ref) for ref in metadata if ref not in targets)
     return {"scope": scope, "selection": selection, "targets": selected, "units": affected, "bulk": bulk,
-            "visible": [list(item) for item in visible],
+            "visible": [list(item) for item in visible], "ancestry_truncated": truncated,
             "digest": _digest([selected, affected, visible, rights, bulk])}
 
 
@@ -304,7 +315,9 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
             body = {"status": "preview_changed" if changed else "preview", "bulk": document["bulk"],
                     "items": [{"effect": effect, "revision_id": ref, "kind_or_label": label}
                               for effect, ref, _, label in rows[start:end]],
-                    "notice": NOTICE, "total": len(rows)}
+                    "notice": NOTICE, "total": len(rows), "ancestry_coverage": "bounded"}
+            if document.get("ancestry_truncated"):
+                body["ancestry_coverage"] = "truncated; unreached derivatives are treated as affected"
             if final and historical and prior_token is not None:
                 body["confirmation_token"] = prior_token
             elif final and issue:

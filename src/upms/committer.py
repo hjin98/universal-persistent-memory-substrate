@@ -195,6 +195,7 @@ class Committer:
         # Only restore itself may commit to an instance whose restore has not completed (I-40).
         self.restoring = restoring
         self.data_dir = data_dir
+        self.disk = None   # bound by upmsd; offline/recovery committers do not admit ingestion
         self.holder = f"{socket.gethostname()}:{os.getpid()}:{new_id()}"
         self.generation: int | None = None
         self._lock_conn: psycopg.Connection | None = None

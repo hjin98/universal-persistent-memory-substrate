@@ -265,7 +265,10 @@ def reserve_for(allocation_bytes: int | None) -> int:
 
 def tree_size(path: str) -> int:
     total = 0
-    for d, _, files in os.walk(path):
+    def unreadable(error):
+        raise error
+
+    for d, _, files in os.walk(path, onerror=unreadable):
         for f in files:
             try:
                 total += os.lstat(os.path.join(d, f)).st_size

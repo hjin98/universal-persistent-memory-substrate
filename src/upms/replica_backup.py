@@ -375,7 +375,7 @@ class Repository:
             base, files, ready = (scratch / name for name in ("base", "files", "ready"))
             files.mkdir()
             ready.mkdir(mode=0o700)
-            admission = archive.Admission(instance.cfg.data_dir)
+            admission = archive.Admission(instance.cfg.data_dir, instance.cfg.allocation_bytes)
             with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
                 if conn.execute("SELECT count(*) FROM upms_meta.tenant").fetchone() != (1,):
                     raise UpmsError("archive_failed", reason="incomplete", part="tenant")
