@@ -1,9 +1,15 @@
 """Daemon scheduling and owner presentation for the standalone host checker."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
+import select
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -13,16 +19,51 @@ from . import _hostcheck_tool as checker
 INTERVAL = 24 * 60 * 60
 ATTENTION = (checker.WARN, checker.UNKNOWN)
 REPORT_LIMIT = 2 << 20
+REPORT_TIMEOUT = 5 + checker.GRACE + 0.5
+NOTICE_FILE = ".hostcheck-notices"
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def _validate(report):
+    if not isinstance(report, dict) or set(report) != {"findings", "run"}:
+        raise ValueError("report shape")
+    run = report["run"]
+    if (not isinstance(run, dict) or set(run) != {"checker_sha256", "python", "time"}
+            or not all(isinstance(run[k], str) and run[k] for k in ("python", "time"))
+            or (run["checker_sha256"] is not None and
+                (not isinstance(run["checker_sha256"], str) or not SHA256.fullmatch(run["checker_sha256"])))):
+        raise ValueError("report provenance")
+    findings = report["findings"]
+    if not isinstance(findings, list):
+        raise ValueError("report findings")
+    groups = {}
+    for finding in findings:
+        if not isinstance(finding, dict) or set(finding) != set(checker.FIELDS) or not all(
+                isinstance(finding[k], str) for k in checker.FIELDS):
+            raise ValueError("finding fields")
+        groups.setdefault(finding["check"], []).append(finding)
+    notes = groups.pop(checker.SUPERVISOR, [])
+    if (len(notes) > 1 or any(f["level"] != checker.INFO or not f["summary"] for f in notes)
+            or set(groups) != set(checker.CHECKS)
+            or any(not checker.valid_result({"check": name, "findings": group}) for name, group in groups.items())):
+        raise ValueError("finding values")
+    return report
 
 
 class HostChecks:
-    def __init__(self, data_dir, log, *, clock=time.monotonic):
+    def __init__(self, data_dir, log, *, clock=boottime, timeout=REPORT_TIMEOUT):
         self.data_dir = data_dir
         self.log = log
         self.clock = clock
+        self.timeout = timeout
+        self.notice_path = Path(data_dir) / NOTICE_FILE
         self.condition = threading.Condition()
         self.report = None
-        self.previous = set()
+        self.previous = None
         self.notices = {}
         self.generation = 0
         self.running = False
@@ -43,8 +84,10 @@ class HostChecks:
             generation = self.generation + (2 if self.running else 1)
             self.requested = True
             self.condition.notify_all()
-            self.condition.wait_for(lambda: self.generation >= generation or self.stopped)
-            return self.report or self._failed("supervision stopped")
+            self.condition.wait_for(lambda: self.generation >= generation or self.stopped, self.timeout)
+            if self.generation >= generation:
+                return self.report
+        return self._failed("supervisor unavailable")
 
     def status(self):
         with self.condition:
@@ -66,17 +109,53 @@ class HostChecks:
         with self.condition:
             return bool(self.notices)
 
+    def _load_notices(self):
+        try:
+            fd = os.open(self.notice_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    return set()
+                raw = stream.read(REPORT_LIMIT + 1)
+            if len(raw) <= REPORT_LIMIT:
+                keys = json.loads(raw)
+                if isinstance(keys, list) and all(isinstance(key, str) and SHA256.fullmatch(key) for key in keys):
+                    return set(keys)
+        except (OSError, ValueError):
+            pass
+        return set()
+
+    def _save_notices(self, current):
+        path = None
+        try:
+            fd, path = tempfile.mkstemp(dir=self.notice_path.parent, prefix=NOTICE_FILE + ".")
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                json.dump(sorted(current), stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(path, self.notice_path)
+        except OSError:
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
     def _publish(self, report):
         findings = report["findings"]
-        current = {(f["check"], f["level"], f["summary"], f["detail"], f["action"]): f
+        current = {hashlib.sha256(json.dumps(f, sort_keys=True).encode("ascii")).hexdigest(): f
                    for f in findings if f["level"] in ATTENTION}
         for f in findings:
             self.log("host_check", check=f["check"], level=f["level"])
+        if self.previous is None:
+            self.previous = self._load_notices()
+        if current.keys() != self.previous:
+            self._save_notices(current)
         with self.condition:
             for key, finding in current.items():
                 if key not in self.previous:
                     self.notices[key] = {k: finding[k] for k in ("check", "level", "summary")}
-            self.previous = current.keys()
+            self.previous = set(current)
             self.report = report
             self.generation += 1
             self.running = False
@@ -84,7 +163,9 @@ class HostChecks:
 
     @staticmethod
     def _failed(reason):
-        return {"run": checker.provenance(), "findings": checker.failed_all(reason)}
+        return {"run": {"checker_sha256": None, "python": "%d.%d.%d" % sys.version_info[:3],
+                        "time": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime())},
+                "findings": checker.failed_all(reason)}
 
     def _spawn(self):
         script = Path(checker.__file__).absolute()
@@ -102,6 +183,29 @@ class HostChecks:
             # The checker supervisor may need to finish collecting a child after its report.
             threading.Thread(target=process.wait, daemon=True).start()
 
+    @staticmethod
+    def _read_report(process, deadline):
+        stdin, stdout = process.stdin.fileno(), process.stdout.fileno()
+        os.set_blocking(stdin, False)
+        if os.write(stdin, b"check\n") != len(b"check\n"):
+            raise OSError("incomplete supervisor request")
+        poller = select.poll()
+        poller.register(stdout, select.POLLIN)
+        frame = bytearray()
+        while len(frame) <= REPORT_LIMIT:
+            left = deadline - time.monotonic()
+            if left <= 0 or not poller.poll(int(left * 1000) + 1):
+                raise TimeoutError
+            part = os.read(stdout, min(65536, REPORT_LIMIT + 1 - len(frame)))
+            if not part:
+                break
+            frame.extend(part)
+            if b"\n" in part:
+                if len(frame) <= REPORT_LIMIT and frame.count(b"\n") == 1 and frame.endswith(b"\n"):
+                    return _validate(json.loads(frame))
+                break
+        raise ValueError("report framing")
+
     def _serve(self):
         due = self.clock()
         process = None
@@ -109,7 +213,8 @@ class HostChecks:
             while True:
                 with self.condition:
                     while not self.stopped and not self.requested and self.clock() < due:
-                        self.condition.wait(due - self.clock())
+                        # Condition uses a suspend-excluding clock. Recheck BOOTTIME after resume.
+                        self.condition.wait(max(0, min(1, due - self.clock())))
                     if self.stopped:
                         return
                     self.running = True
@@ -117,17 +222,15 @@ class HostChecks:
                     if self.clock() >= due:
                         due = self.clock() + INTERVAL
                 try:
+                    deadline = time.monotonic() + self.timeout
                     if process is None:
                         process = self._spawn()
-                    process.stdin.write(b"check\n")
-                    process.stdin.flush()
-                    line = process.stdout.readline(REPORT_LIMIT + 1)
-                    if len(line) > REPORT_LIMIT or not line.endswith(b"\n"):
-                        raise ValueError("report framing")
-                    report = json.loads(line)
-                    if not isinstance(report, dict) or set(report) != {"findings", "run"} or not report["findings"]:
-                        raise ValueError("report shape")
-                except (OSError, ValueError):
+                    report = self._read_report(process, deadline)
+                    if time.monotonic() > deadline:
+                        raise TimeoutError
+                except (OSError, ValueError, RecursionError) as error:
+                    if process is not None and isinstance(error, TimeoutError):
+                        process.kill()
                     self._collect(process)
                     process = None
                     report = self._failed("supervisor unavailable")

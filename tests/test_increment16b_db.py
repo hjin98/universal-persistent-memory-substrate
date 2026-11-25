@@ -10,10 +10,11 @@ from pathlib import Path
 import tempfile
 from unittest.mock import Mock, patch
 
-from upms import archive, cli, daemon, graph, hostcheck, protocol
+from upms import archive, canonical, cli, daemon, deletion, graph, hostcheck, protocol, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import REBUILD
+from upms.recovery_log import MAX_ENTRY_BYTES
 
 from . import test_index, test_lifecycle
 
@@ -59,6 +60,34 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
     def test_X23_V66_owner_overview_route(self):
         self.direct("overview route fixture")
         self.direct_cli(["overview", "--level", "L1"], operation="get_overview")
+
+    def test_X23_V66_owner_context_route_reports_retrieval_not_evaluated(self):
+        self.direct("context route fixture")
+        out, _ = self.direct_cli(["context", "--task-ref", new_id()], operation="get_context")
+        self.assertEqual(json.loads(out.splitlines()[1])["retrieval"], "not_evaluated")
+
+    def test_X23_V66_owner_set_permissions_route(self):
+        out, _ = self.direct_cli(["set-permissions"], json.dumps(self.permission_change("r---")),
+                                 operation="set_permissions")
+        self.assertEqual(json.loads(out)["outcome"], "committed")
+
+    def permission_change(self, other):
+        scope = self.ids["scope"]
+        (revision,), = self.sql("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
+                                (scope,))
+        return {"scope_id": scope, "expected_revision": revision,
+                "entries": [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": other}]}
+
+    def sent_preview(self, owner, targets):
+        fields = {"targets": targets, "request_id": new_id()}
+        for _ in range(20):
+            out = self.send(owner, "delete_preview", **fields)
+            self.assertIsNone(self.envelope(out)["error"])
+            page = json.loads(out["result"])
+            if "confirmation_token" in page:
+                return page
+            fields["continuation_token"] = page["continuation_token"]
+        self.fail("deletion preview did not finish paging")
 
     def test_X23_V66_owner_evidence_route(self):
         revision = self.direct("evidence route fixture")
@@ -143,9 +172,12 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
 
     def test_W18_X25_X31_disk_reserve_blocks_capture_and_indexing_but_not_restrictions(self):
         revision = self.direct("retain at reserve")
+        victim = self.direct("delete at reserve")
         owner = self.connection("cli")
         indexer = test_index.LocalIndexer(self)
         total = self.sql("SELECT count(*) FROM canonical.event")[0][0]
+        self.assertEqual(self.ok(owner, "set_permissions", request_id=new_id(),
+                                 **self.permission_change("r---"))["outcome"], "committed")
         with patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=0, f_frsize=1)):
             result = self.call(owner, "capture_direct", request_id=new_id(), text="must not commit")
             self.assertEqual(result["error"], "disk_reserve")
@@ -159,6 +191,22 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
             self.assertEqual(tag["outcome"], "committed")
             self.assertEqual(self.sql("SELECT restriction_tags FROM canonical.record WHERE revision_id = %s",
                                       (revision,)), [(["restricted"],)])
+            head = self.inst.logged.log.head
+            narrowed = self.ok(owner, "set_permissions", request_id=new_id(),
+                               **self.permission_change("----"))
+            self.assertEqual(narrowed["outcome"], "committed")
+            self.assertGreater(self.inst.logged.log.head, head)
+            preview = self.sent_preview(owner, [victim])
+            self.assertFalse(preview["bulk"])
+            self.assertEqual(preview["ancestry_coverage"], "bounded. Unreached derivatives are treated as affected.")
+            head = self.inst.logged.log.head
+            ack = self.send(owner, "delete_confirm", confirmation_token=preview["confirmation_token"],
+                            request_id=new_id())
+            self.assertIsNone(self.envelope(ack)["error"])
+            self.assertEqual(json.loads(ack["result"])["status"], "serving_blocked")
+            self.assertGreater(self.inst.logged.log.head, head)
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE logical_or_revision_id = %s",
+                                      (victim,)), [(1,)])
             self.assertEqual(self.ok(owner, "status")["disk"]["state"], "disk_reserve")
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), [(total,)])
 
@@ -172,6 +220,48 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
         with patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=0, f_frsize=1)):
             with self.assertRaisesRegex(UpmsError, "disk_reserve"):
                 indexer.call("index_stage", bytes=512)
+
+    def test_X25_publication_rechecks_capacity_after_staging_and_allows_retry(self):
+        self.direct("publication admission fixture")
+        indexer = test_index.LocalIndexer(self)
+        build = worker.Worker(self.tenant, self.worker_dsn, self.inst.store, indexer, admit_staging=True)
+        space = Mock(f_bavail=1 << 40, f_frsize=1)
+        staged = []
+
+        def staged_then_full(segment):
+            staged.append(segment.identity)
+            self.assertEqual(self.sql("SELECT count(*) FROM serving.e1_body WHERE segment_id = %s",
+                                      (segment.identity,)), [(1,)])
+            space.f_bavail = 0
+
+        with patch.object(archive.os, "statvfs", return_value=space):
+            with self.assertRaisesRegex(UpmsError, "disk_reserve"):
+                build.build(self.ids["scope"], REBUILD, before_publish=staged_then_full)
+            self.assertEqual(len(staged), 1)
+            for table in ("canonical.segment", "serving.e1_body"):
+                self.assertEqual(self.sql(f"SELECT count(*) FROM {table} WHERE segment_id = %s", (staged[0],)),
+                                 [(0,)])
+            space.f_bavail = 1 << 40
+            retried = build.build(self.ids["scope"], REBUILD)
+            self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id = %s",
+                                      (retried.identity,)), [("published",)])
+
+    def test_W18_capture_and_index_admission_do_not_walk_the_tree(self):
+        disk = self.inst.committer.disk
+        indexer = test_index.LocalIndexer(self)
+        self.addCleanup(indexer.call, "index_abort")
+        real_walk = archive.tree_size
+
+        def measure(path):
+            self.assertFalse(self.inst.committer._commit_lock._is_owned())
+            return real_walk(path)
+
+        with patch.object(archive, "tree_size", side_effect=measure) as walked:
+            disk.refresh()
+            self.direct("off-lock fixture")
+            indexer.call("index_begin", scope=self.ids["scope"], mode=REBUILD)
+            indexer.call("index_stage", bytes=512)
+            walked.assert_called_once()
 
     def test_X25_rebuild_queue_saturation_keeps_existing_identity_and_reports_it(self):
         owner = self.connection("cli")
@@ -219,6 +309,8 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
     def test_X5_preview_cut_keeps_unreached_derived_units_covered_by_barrier(self):
         source = self.own("original body of 16b fanout")
         untouched = self.own("authored sentinel")
+        authored = self.own("authored descendant", declarations=[
+            {"kind": "referent", "mention": "source", "referent_ref": source}])
         generated = {self.applied_rendering(source) for _ in range(5)}
         with patch.object(graph, "NODES", 4):
             owner = self.connection("cli")
@@ -236,3 +328,50 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
         tombstones = {ref for ref, in self.sql("SELECT logical_or_revision_id FROM canonical.tombstone")}
         self.assertTrue({source, *generated} <= tombstones)
         self.assertNotIn(untouched, tombstones)
+        self.assertNotIn(authored, tombstones)
+        fields = {"item": authored}
+        evidence = []
+        for _ in range(20):
+            page = self.inspect("get_evidence", owner, **fields)
+            evidence.extend(page["evidence"])
+            token = page["continuation_token"]
+            if token is None:
+                break
+            fields["continuation_token"] = token
+        else:
+            self.fail("authored descendant evidence did not finish paging")
+        self.assertIn({"kind": "declaration", "declaration_kind": "referent", "referent": "input deleted"}, evidence)
+
+    def test_BULK1_X5_T84_manifest_above_one_mib_refuses_without_acknowledgement(self):
+        victim = self.direct("whole-scope manifest fixture")
+        scope = self.ids["scope"]
+        owner = self.connection("cli")
+        preview = self.sent_preview(owner, {"scope": scope})
+        self.assertTrue(preview["bulk"])
+        head = self.inst.logged.log.head
+        deletion_rows = self.sql("SELECT count(*) FROM canonical.deletion")
+        tombstones = self.sql("SELECT count(*) FROM canonical.tombstone")
+        fresh = deletion._fresh
+
+        def large_manifest(conn, committer, caller, row):
+            manifest = fresh(conn, committer, caller, row)
+            unit = {"ref": victim, "scope": scope, "kind": "event", "created": 1, "ingestion": "a" * 64}
+            count = MAX_ENTRY_BYTES // (len(canonical.dumps(unit)) + 1) + 1
+            manifest["units"] = [
+                {**unit, "ref": base64.b32encode(i.to_bytes(16, "big")).decode("ascii")[:26].lower()}
+                for i in range(1, count + 1)
+            ]
+            size = len(canonical.dumps(manifest["units"]))
+            self.assertLess(MAX_ENTRY_BYTES, size)
+            self.assertLess(size, MAX_ENTRY_BYTES + 4096)
+            return manifest
+
+        with patch.object(deletion, "_fresh", side_effect=large_manifest):
+            refused = self.ok(owner, "delete_confirm", confirmation_token=preview["confirmation_token"],
+                              request_id=new_id())
+        self.assertEqual(self.envelope(refused)["error"], {"error": "plan_invalid", "reason": "deletion_manifest_limit"})
+        self.assertIsNone(refused["result"])
+        self.assertIsNone(refused["right_id"])
+        self.assertEqual(self.inst.logged.log.head, head)
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion"), deletion_rows)
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone"), tombstones)

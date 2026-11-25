@@ -74,6 +74,7 @@ class DaemonCase(DbCase):
         cls.kms = crypto.LocalKeyStore(cls.cfg.key_store)
         cls.kms.put_secret(LOG_KEY_SECRET, os.urandom(32))
         cls.inst = daemon.Instance(cls.cfg, core_conninfo=cls.core_dsn, kms=cls.kms, sizer=cls.sizer)
+        use_synchronous_disk_sample(cls.inst)
         cls.inst.committer.acquire()
         cls.ids = credentials.provision(cls.inst.committer, cls.kms, cls.inst.places, quota_bytes=1 << 30)
         cls.inst.authenticator.start(cls.inst.places)
@@ -97,6 +98,13 @@ class DaemonCase(DbCase):
 
     def call(self, conn: daemon.Connection, op: str, **args) -> dict:
         return conn.handle({"id": 7, "op": op, "args": args})
+
+
+def use_synchronous_disk_sample(instance):
+    """Direct-handler fixtures have no daemon monitor. Keep their initial sample current."""
+    disk = instance.committer.disk
+    disk.clock = lambda: 0
+    disk.refresh()
 
 
 class Hello(DaemonCase):
@@ -417,6 +425,7 @@ class BootstrapRefusal(DbCase):
     def serve(self, cfg):
         inst = daemon.Instance(cfg, core_conninfo=self.core_dsn)
         inst.start()
+        use_synchronous_disk_sample(inst)
         d = daemon.Daemon(inst)
         d.recheck_configuration()
         secret = {p: credentials.read_credential(inst.places.path(p)) for p in inst.places.places()}
@@ -629,7 +638,7 @@ class InitCase(unittest.TestCase):
         try:
             path = __import__("upms.cli", fromlist=["init"]).init(
                 data_dir=os.path.join(root, "d"), config_dir=os.path.join(root, "c"),
-                runtime_dir=os.path.join(root, "r"), pg_bin=PG_BIN)
+                runtime_dir=os.path.join(root, "r"), pg_bin=PG_BIN, allocation_bytes=4 << 30)
             cfg = config.load(path)
             for p in (cfg.data_dir, cfg.owner_dir, os.path.dirname(cfg.socket), cfg.service_dir):
                 self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o700", p)

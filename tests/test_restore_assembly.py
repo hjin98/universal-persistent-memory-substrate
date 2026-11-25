@@ -465,7 +465,8 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
         self.path = init(data_dir=str(self.root / "d"), config_dir=str(self.root / "c"),
-                         runtime_dir=str(self.root / "r"), pg_bin=PG_BIN, quota_bytes=1 << 30)
+                         runtime_dir=str(self.root / "r"), pg_bin=PG_BIN, quota_bytes=1 << 30,
+                         allocation_bytes=4 << 30)
         self.product_cfg = config.load(self.path)
         self.addCleanup(self.stop)
         self.start()
@@ -654,6 +655,7 @@ class ArchiveRestoreCommands(ProcessFixture, unittest.TestCase):
         fields = {}
         try:
             instance.start()
+            instance.committer.disk.refresh()
             server.bind()
             with patch.object(server, "start_workers", server.recheck_configuration):
                 thread.start()
@@ -991,7 +993,7 @@ class ReplicaRecoveryCommands(ProcessFixture, ReplicaDeletionFixture):
         raw = config.render(tenant=settings["tenant"], data_dir=settings["data_dir"],
                             socket=settings["socket"], pg_socket_dir=settings["pg_socket_dir"],
                             pg_bin=settings["pg_bin"], database=self.dbname, owner_dir=settings["owner_dir"],
-                            service_dir=settings["service_dir"], binding=self.cfg.binding)
+                            service_dir=settings["service_dir"], binding=self.cfg.binding, allocation_bytes=4 << 30)
         self.path.write_bytes(raw)
         self.product_cfg = config.parse(raw)
         applied = config.apply(self.inst.committer, self.product_cfg, owner=self.ids["owner"],

@@ -117,6 +117,7 @@ class CliAndResources(unittest.TestCase):
             with target.open("wb") as f:
                 f.truncate(16 * gib)
             disk = resources.Disk(root, 20 * gib)
+            disk.refresh()
             plentiful = Mock(f_bavail=50 * gib, f_frsize=1)
             low = Mock(f_bavail=3 * gib, f_frsize=1)
             with patch.object(archive.os, "statvfs", return_value=plentiful):
@@ -124,15 +125,127 @@ class CliAndResources(unittest.TestCase):
                 with self.assertRaisesRegex(UpmsError, "disk_reserve"):
                     disk.require()
                 target.unlink()
+                disk.refresh()
                 disk.require()
             with patch.object(archive.os, "statvfs", return_value=low):
                 with self.assertRaisesRegex(UpmsError, "disk_reserve"):
                     disk.require()
             with patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=2 * gib - 1, f_frsize=1)):
+                disk = resources.Disk(root, 5 * gib)
+                disk.refresh()
                 with self.assertRaisesRegex(UpmsError, "disk_reserve"):
-                    resources.Disk(root, 5 * gib).require()
+                    disk.require()
             with patch.object(archive.os, "statvfs", side_effect=PermissionError):
                 self.assertEqual(disk.status()["reason"], "measurement_unavailable")
+
+    def test_W18_startup_requires_unused_allocation_plus_reserve(self):
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as root:
+            with (Path(root) / "used").open("wb") as f:
+                f.truncate(3 * gib)
+            disk = resources.Disk(root, 8 * gib)
+            disk.refresh()
+            space = Mock(f_bavail=7 * gib - 1, f_frsize=1)
+            inst = Mock(committer=SimpleNamespace(disk=disk))
+            args = SimpleNamespace(bootstrap=False, test_replica=False)
+            with patch.object(archive.os, "statvfs", return_value=space), \
+                    patch.object(daemon, "pg_running", return_value=True), \
+                    patch.object(daemon, "Instance", return_value=inst), \
+                    patch.object(daemon, "Daemon") as server:
+                disk.require()
+                with self.assertRaises(UpmsError) as error:
+                    daemon._run_instance(Mock(), args)
+                self.assertEqual((error.exception.code, error.exception.fields),
+                                 ("disk_reserve", {"reason": "startup_margin"}))
+                server.assert_not_called()
+                inst.close.assert_called_once()
+                space.f_bavail += 1
+                disk.require_startup()
+            with patch.object(archive.os, "statvfs", side_effect=PermissionError):
+                with self.assertRaises(UpmsError) as error:
+                    disk.require_startup()
+                self.assertEqual(error.exception.fields, {"reason": "measurement_unavailable"})
+
+    def test_W18_admission_uses_sample_and_charges_writes_without_walking_under_commit_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            gib = 1 << 30
+            clock = Mock(return_value=0)
+            lock = threading.Lock()
+            real_walk = archive.tree_size
+
+            def measure(path):
+                self.assertFalse(lock.locked())
+                return real_walk(path)
+
+            with patch.object(archive, "tree_size", side_effect=measure) as walked, \
+                    patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=10 * gib, f_frsize=1)):
+                disk = resources.Disk(root, 3 * gib, clock=clock)
+                disk.refresh()
+                with lock, disk.staging(7):
+                    self.assertEqual(disk.status()["headroom_bytes"], gib - 7)
+                with lock:
+                    self.assertEqual(disk.status()["headroom_bytes"], gib - 7)
+                    disk.require(gib - 7)
+                    with self.assertRaisesRegex(UpmsError, "disk_reserve"):
+                        disk.require(gib - 6)
+                walked.assert_called_once()
+                with disk.staging(11):
+                    disk.refresh()
+                    self.assertEqual(disk.status()["headroom_bytes"], gib - 11)
+                self.assertEqual(disk.status()["headroom_bytes"], gib - 11)
+                disk.refresh()
+                self.assertEqual(disk.status()["headroom_bytes"], gib)
+                clock.return_value = resources.DISK_MAX_AGE + 1
+                with self.assertRaises(UpmsError) as error:
+                    disk.require()
+                self.assertEqual(error.exception.fields, {"reason": "measurement_unavailable"})
+                disk.refresh()
+                disk.require()
+
+    def test_W18_tree_walk_ignores_vanished_directories_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            def walk(path, *, onerror):
+                onerror(FileNotFoundError())
+                onerror(NotADirectoryError())
+                return []
+
+            with patch.object(archive.os, "walk", side_effect=walk):
+                try:
+                    self.assertEqual(archive.tree_size(root), 0)
+                except (FileNotFoundError, NotADirectoryError):
+                    self.fail("a vanished directory aborted the walk")
+
+            def unreadable(path, *, onerror):
+                onerror(PermissionError())
+                return []
+
+            with patch.object(archive.os, "walk", side_effect=unreadable):
+                with self.assertRaises(PermissionError):
+                    archive.tree_size(root)
+                disk = resources.Disk(root, 4 << 30)
+                disk.refresh()
+                self.assertEqual(disk.status()["reason"], "measurement_unavailable")
+
+    def test_W18_archive_snapshot_keeps_local_charges_without_another_tree_walk(self):
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            admission = archive.Admission(root, 3 * gib)
+            volume = Mock(f_bavail=8 * gib, f_frsize=1)
+            with patch.object(archive.os, "statvfs", return_value=volume), \
+                    patch.object(archive, "tree_size", wraps=archive.tree_size) as walk:
+                snapshot = admission.sampled(root)
+                snapshot.require(gib)
+                snapshot.charge(1 << 20)
+                self.assertEqual(snapshot.headroom(), gib - (1 << 20))
+                walk.assert_called_once_with(root)
+                volume.f_bavail = 2 * gib - 1
+                with self.assertRaisesRegex(UpmsError, "archive_failed"):
+                    snapshot.require(0)
+                volume.f_bavail = 8 * gib
+                external = admission.sampled(outside)
+                external.charge(1 << 20)
+                self.assertEqual(external.headroom(), gib)
+                self.assertEqual(walk.call_count, 2)
 
     def test_X6_X25_sweep_lane_reservation_and_capture_priority(self):
         engine = resources.Processing()
@@ -243,6 +356,97 @@ class HostWiring(unittest.TestCase):
         self.assertEqual((result["warnings"], result["unknowns"]), (0, 9))
         self.assertTrue(all(f["action"] for f in result["findings"]))
 
+    def test_HC1_notice_keys_are_private_digests_and_survive_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            report = hostcheck.HostChecks._failed("synthetic private detail")
+            first = hostcheck.HostChecks(root, Mock())
+            first._publish(report)
+            self.assertEqual(len(first.take_notices()), 9)
+            path = Path(root) / hostcheck.NOTICE_FILE
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            keys = json.loads(path.read_bytes())
+            self.assertEqual(len(keys), 9)
+            self.assertTrue(all(hostcheck.SHA256.fullmatch(key) for key in keys))
+            second = hostcheck.HostChecks(root, Mock())
+            second._publish(report)
+            self.assertEqual(second.take_notices(), [])
+            report["findings"][0]["summary"] = "new finding"
+            second._publish(report)
+            self.assertEqual([n["summary"] for n in second.take_notices()], ["new finding"])
+
+    def test_HC1_default_clock_includes_suspend(self):
+        with tempfile.TemporaryDirectory() as root:
+            check = hostcheck.HostChecks(root, Mock())
+            with patch.object(hostcheck.time, "clock_gettime", return_value=17) as clock:
+                self.assertEqual(check.clock(), 17)
+                clock.assert_called_once_with(hostcheck.time.CLOCK_BOOTTIME)
+
+    def test_HC1_malformed_finding_yields_all_unknown_and_supervisor_restarts(self):
+        with tempfile.TemporaryDirectory() as root:
+            good = hostcheck.HostChecks._failed("fixture")
+            bad = json.loads(json.dumps(good))
+            bad["findings"][0]["action"] = []
+
+            def spawn(report):
+                code = "import sys; sys.stdin.buffer.readline(); print(sys.argv[1], flush=True)"
+                return subprocess.Popen([sys.executable, "-IB", "-c", code, json.dumps(report)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+            check = hostcheck.HostChecks(root, Mock())
+            with patch.object(check, "_spawn", side_effect=lambda: spawn(reports.pop(0))) as launch:
+                reports = [bad, good]
+                thread = threading.Thread(target=check._serve)
+                thread.start()
+                try:
+                    with check.condition:
+                        self.assertTrue(check.condition.wait_for(lambda: check.generation == 1, 8))
+                    self.assertEqual(check.report["findings"], hostcheck.checker.failed_all("supervisor unavailable"))
+                    self.assertEqual(check.check(), good)
+                    self.assertEqual(launch.call_count, 2)
+                finally:
+                    check.close()
+                    thread.join(8)
+                self.assertFalse(thread.is_alive())
+
+    def test_HC1_partial_reply_times_out_and_next_request_respawns(self):
+        with tempfile.TemporaryDirectory() as root:
+            check = hostcheck.HostChecks(root, Mock(), timeout=0.5)
+            good = hostcheck.HostChecks._failed("recovered")
+            stalled = "import os; os.read(0, 6); os.write(1, b'{'); os.read(0, 1)"
+            fixed = "import sys; sys.stdin.buffer.readline(); print(sys.argv[1], flush=True)"
+            scripts = [stalled, fixed]
+
+            def spawn():
+                return subprocess.Popen([sys.executable, "-IB", "-c", scripts.pop(0), json.dumps(good)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+            with patch.object(check, "_spawn", side_effect=spawn) as launch:
+                thread = threading.Thread(target=check._serve)
+                thread.start()
+                try:
+                    with check.condition:
+                        self.assertTrue(check.condition.wait_for(lambda: check.generation == 1, 8))
+                    self.assertEqual(check.report["findings"], hostcheck.checker.failed_all("supervisor unavailable"))
+                    check.timeout = hostcheck.REPORT_TIMEOUT
+                    self.assertEqual(check.check(), good)
+                    self.assertEqual(launch.call_count, 2)
+                finally:
+                    check.close()
+                    thread.join(8)
+                self.assertFalse(thread.is_alive())
+
+    def test_HC1_manual_request_returns_all_unknown_when_scheduler_cannot_publish(self):
+        with tempfile.TemporaryDirectory() as root:
+            check = hostcheck.HostChecks(root, Mock(), timeout=0)
+            wait_for = check.condition.wait_for
+
+            def bounded(ready, timeout=None):
+                self.assertEqual(timeout, 0)
+                return wait_for(ready, timeout)
+
+            with patch.object(check.condition, "wait_for", side_effect=bounded):
+                self.assertEqual(check.check()["findings"], hostcheck.checker.failed_all("supervisor unavailable"))
+
     def test_HC1_cli_prints_owner_text_or_json_including_safe_detail(self):
         result = {"run": {"checker_sha256": "test", "python": "3.12", "time": "2040-01-01T00:00:00+00:00"},
                   "findings": [{"check": "swap", "level": "OK", "summary": "safe",
@@ -264,6 +468,12 @@ class HostWiring(unittest.TestCase):
 
 
 class EgressDevelopment(unittest.TestCase):
+    def compile_guard(self, root):
+        binary = Path(root) / "guard"
+        subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", binary,
+                        EGRESS_TOOLS / "guard.c"], check=True)
+        return binary
+
     def test_profile_egress_roles_use_exact_address_and_port(self):
         key, = egress.policy("backup", {"provider": [["192.0.2.1", 443], ["192.0.2.1", 443]]})
         self.assertEqual(key, struct.pack("=I", 2) + b"\1\xbb\0\0\xc0\0\2\1" + bytes(12))
@@ -331,9 +541,7 @@ class EgressDevelopment(unittest.TestCase):
                          "Linux x86-64 compiler required")
     def test_profile_egress_kernel_notifier_catches_descendant_and_inherits_telemetry(self):
         with tempfile.TemporaryDirectory() as root:
-            binary = Path(root) / "guard"
-            subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", binary,
-                            EGRESS_TOOLS / "guard.c"], check=True)
+            binary = self.compile_guard(root)
             env = {**os.environ, "ORT_DISABLE_TELEMETRY": "0"}
             argv = [sys.executable, "-B", "-m", "upms.egress", "--guard", str(binary), "--",
                     sys.executable, "-B", "-c"]
@@ -356,3 +564,110 @@ else:
             denied = subprocess.run([*argv, child], env=env, capture_output=True, timeout=8, text=True)
             self.assertEqual(denied.returncode, 126, denied.stderr)
             self.assertIn("denied_syscalls=1", denied.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64" and shutil.which("cc"),
+                         "Linux x86-64 compiler required")
+    def test_profile_egress_counts_denied_abi_even_when_parent_consumes_child_status(self):
+        source = """
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+int main(int argc, char **argv) {
+    if (argc == 3) {
+        int result;
+        __asm__ volatile ("int $0x80" : "=a" (result) : "a" (64) : "memory");
+        return result == getppid() ? 0 : 3;
+    }
+    pid_t pid = fork();
+    if (pid < 0)
+        return 1;
+    if (pid)
+        return waitpid(pid, 0, 0) == pid ? 0 : 1;
+    if (argv[1][0] == 'c') {
+        int result;
+        __asm__ volatile ("int $0x80" : "=a" (result) : "a" (64) : "memory");
+        _exit(result == -1 ? 0 : 2);
+    }
+    _exit(syscall(0x40000000 | SYS_getppid) == -1 ? 0 : 2);
+}
+"""
+        with tempfile.TemporaryDirectory() as root:
+            guard = self.compile_guard(root)
+            fixture = Path(root) / "abi"
+            subprocess.run(["cc", "-x", "c", "-o", fixture, "-"], input=source, text=True, check=True)
+            for abi in ("compat", "x32"):
+                with self.subTest(abi=abi):
+                    if abi == "compat":
+                        capability = subprocess.run([fixture, abi, "probe"], timeout=8)
+                        if capability.returncode != 0:
+                            self.skipTest("compat syscall cannot reach the guard on this host")
+                    run = subprocess.run([guard, "local", fixture, abi], capture_output=True, text=True, timeout=8)
+                    self.assertEqual(run.returncode, 126, run.stderr)
+                    self.assertIn("denied_syscalls=1", run.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64" and shutil.which("cc"),
+                         "Linux x86-64 compiler required")
+    def test_profile_egress_closes_inherited_descriptors_except_endpoint_role(self):
+        left, role = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with tempfile.TemporaryDirectory() as root, left, role:
+            guard = self.compile_guard(root)
+            extra = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                script = """
+import os, sys
+keep, lower, upper, mode = sys.argv[1:]
+def fd_open(fd):
+    try:
+        os.fstat(int(fd))
+    except OSError:
+        return False
+    return True
+assert not fd_open(lower)
+assert not fd_open(upper)
+assert fd_open(keep) == (mode == 'declared role')
+assert os.environ.get("UPMS_EGRESS_BACKUP_FD") == (keep if mode == "declared role" else None)
+"""
+                for mode, descriptor in (("local", "ignored role"), ("endpoint-gate", "no role"),
+                                         ("endpoint-gate", "declared role")):
+                    with self.subTest(mode=mode, descriptor=descriptor):
+                        env = os.environ.copy()
+                        env.pop(egress.BACKUP_ROLE_FD, None)
+                        if descriptor == "declared role":
+                            try:
+                                self.assertEqual(role.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN), socket.AF_UNIX)
+                            except PermissionError:
+                                self.skipTest("outer sandbox denies checking the role socket domain")
+                        if descriptor != "no role":
+                            env[egress.BACKUP_ROLE_FD] = str(role.fileno())
+                        run = subprocess.run([guard, mode, sys.executable, "-IB", "-c", script,
+                                              str(role.fileno()), str(left.fileno()), str(extra), descriptor],
+                                             pass_fds=(left.fileno(), role.fileno(), extra), env=env,
+                                             capture_output=True, text=True, timeout=8)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+            finally:
+                os.close(extra)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64" and shutil.which("cc"),
+                         "Linux x86-64 compiler required")
+    def test_profile_egress_denies_and_classifies_netlink_separately(self):
+        try:
+            with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE):
+                pass
+        except PermissionError:
+            self.skipTest("outer sandbox denies AF_NETLINK before the guard can count it")
+        with tempfile.TemporaryDirectory() as root:
+            guard = self.compile_guard(root)
+            script = """
+import errno, socket
+try:
+    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+except OSError as error:
+    assert error.errno == errno.EPERM
+else:
+    raise AssertionError("netlink was admitted")
+"""
+            run = subprocess.run([guard, "local", sys.executable, "-IB", "-c", script],
+                                 capture_output=True, text=True, timeout=8)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("denied_syscalls=0", run.stderr)
+            self.assertIn("denied_netlink=1", run.stderr)

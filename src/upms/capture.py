@@ -60,6 +60,7 @@ lookup paths of §8.2 step 7 remain separate work.
 from __future__ import annotations
 
 import hashlib
+from contextlib import ExitStack
 import hmac
 import json
 import os
@@ -690,8 +691,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         from .purge import admission
         admission(txn.conn, txn.tenant_id)
         _quota(txn.conn, scope, len(payload))
-        if staged_payload is not None and committer.disk is not None:
-            committer.disk.require(len(payload) + 64)
+        if committer.disk is not None:
+            disk_writes.enter_context(committer.disk.staging(len(payload) + 64))
         record_classes = classes
         if source.model_derived:
             record_classes = sorted(set(classes) | released_classes(txn.conn, txn.tenant_id,
@@ -814,7 +815,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         txn.outbox("event_committed", [rev])
         return {"revision_id": rev, "spans": len(payload_spans), "source_classes": record_classes}
 
-    return finish(commit(apply))
+    with ExitStack() as disk_writes:
+        return finish(commit(apply))
 
 
 def _authorize(conn, caller: authz.Caller, scope: str, tenant: str) -> None:

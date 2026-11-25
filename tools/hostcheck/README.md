@@ -31,3 +31,10 @@ supervisor mode. Each request on the private pipe runs the existing checker
 and returns one JSON report. The supervisor keeps pending child collection
 across runs and after the report. The CLI and the standalone entry point use
 the same finding formatter.
+
+The daemon bounds the pipe exchange and manual wait by the 5 s check deadline
+plus collection grace and transport margin. It reports all checks as
+`UNKNOWN` if that boundary fails and starts a fresh supervisor for the next
+check after a stalled exchange. The daemon persists only private notice digests
+in its data directory. HC-1(c), the whole-entry-point tracer with `upmsd`,
+is owed to 16c.

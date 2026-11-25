@@ -1,7 +1,9 @@
 /* Launch a process tree with a kernel seccomp attempt counter. Linux x86-64. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <linux/audit.h>
+#include <linux/close_range.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
@@ -30,7 +32,7 @@ static int filter(int endpoint_gate) {
     const unsigned internet = endpoint_gate ? SECCOMP_RET_ALLOW : SECCOMP_RET_USER_NOTIF;
     struct sock_filter rules[] = {
         LOAD(arch), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
-        RET(SECCOMP_RET_KILL_PROCESS),
+        REPORT, /* compat and any other ABI: count before refusing */
         LOAD(nr),
         BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x40000000, 0, 1), REPORT, /* x32 */
         CALL(SYS_io_uring_setup), REPORT,
@@ -97,6 +99,7 @@ static int supervise(int listener, pid_t root) {
         return 125;
     int status, root_status = -1, child_failed = 0;
     unsigned long attempts = 0;
+    unsigned long netlink = 0;
     int probed = 0;
     struct pollfd events = {.fd = listener, .events = POLLIN};
     for (;;) {
@@ -126,6 +129,9 @@ static int supervise(int listener, pid_t root) {
         }
         if (!probed && request->pid == (unsigned) root && request->data.nr == SYS_getppid) {
             probed = 1;
+        } else if (request->data.arch == AUDIT_ARCH_X86_64 && request->data.nr == SYS_socket
+                   && (unsigned)request->data.args[0] == AF_NETLINK) {
+            netlink++;
         } else {
             attempts++;
         }
@@ -135,11 +141,33 @@ static int supervise(int listener, pid_t root) {
             return 125;
     }
     fprintf(stderr, "upms egress: denied_syscalls=%lu\n", attempts);
+    fprintf(stderr, "upms egress: denied_netlink=%lu\n", netlink);
     if (attempts || child_failed)
         return 126;
     if (!probed || root_status < 0 || !WIFEXITED(root_status))
         return 125;
     return WEXITSTATUS(root_status);
+}
+
+static int close_on_exec(int endpoint_gate) {
+    const char *declared = endpoint_gate ? getenv("UPMS_EGRESS_BACKUP_FD") : NULL;
+    if (!declared) {
+        if (unsetenv("UPMS_EGRESS_BACKUP_FD"))
+            return -1;
+        return syscall(SYS_close_range, 3U, ~0U, CLOSE_RANGE_CLOEXEC);
+    }
+    char *end;
+    errno = 0;
+    long fd = strtol(declared, &end, 10);
+    if (errno || end == declared || *end || fd < 3 || fd > INT_MAX)
+        return -1;
+    int domain;
+    socklen_t length = sizeof(domain);
+    if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &length) || domain != AF_UNIX)
+        return -1;
+    if (fd > 3 && syscall(SYS_close_range, 3U, (unsigned)fd - 1, CLOSE_RANGE_CLOEXEC))
+        return -1;
+    return syscall(SYS_close_range, (unsigned)fd + 1, ~0U, CLOSE_RANGE_CLOEXEC);
 }
 
 int main(int argc, char **argv) {
@@ -167,7 +195,8 @@ int main(int argc, char **argv) {
         return 125;
     if (child == 0) {
         close(pair[0]);
-        int listener = filter(!strcmp(argv[1], "endpoint-gate"));
+        int endpoint_gate = !strcmp(argv[1], "endpoint-gate");
+        int listener = filter(endpoint_gate);
         if (listener < 0 || send_listener(pair[1], listener))
             _exit(125);
         close(listener);
@@ -175,6 +204,8 @@ int main(int argc, char **argv) {
         if (syscall(SYS_getppid, PROBE) != -1 || errno != EPERM)
             _exit(125);
         if (setenv("ORT_DISABLE_TELEMETRY", "1", 1))
+            _exit(125);
+        if (close_on_exec(endpoint_gate))
             _exit(125);
         execvp(argv[2], argv + 2);
         _exit(125);

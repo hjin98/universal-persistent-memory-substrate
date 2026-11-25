@@ -3,31 +3,78 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import threading
+import time
 
 from . import archive
 from .errors import UpmsError
 
 
+DISK_INTERVAL = 1
+DISK_MAX_AGE = 3 * DISK_INTERVAL
+
+
 class Disk:
-    """Serialize the daemon's local capture staging checks with their writes.
+    """Cache allocation usage and charge known admissions between samples."""
 
-    PostgreSQL, purge and external writers can grow independently. An observation
-    bounds admission at its sampling point, and is not a filesystem reservation.
-    """
-
-    def __init__(self, data_dir, allocation_bytes):
+    def __init__(self, data_dir, allocation_bytes, *, clock=time.monotonic):
         self.admission = archive.Admission(data_dir, allocation_bytes)
         self.lock = threading.Lock()
+        self.clock = clock
+        self.sample = None
+        self.in_flight = self.completed = 0
+
+    def refresh(self):
+        started = self.clock()
+        with self.lock:
+            completed = self.completed
+        # Writes still active at the start of the walk may fall behind its
+        # cursor. Only retire charges that were complete before that point.
+        try:
+            size = archive.tree_size(self.admission.data_dir)
+        except OSError:
+            sample = None
+        else:
+            sample = (started, size, completed)
+        with self.lock:
+            self.sample = sample
+
+    def require_startup(self):
+        with self.lock:
+            try:
+                size = self._measured_size()
+                free = self.admission.free_bytes()
+            except OSError:
+                raise UpmsError("disk_reserve", reason="measurement_unavailable") from None
+            allocation = self.admission.allocation_bytes
+            if free < max(0, allocation - size) + archive.reserve_for(allocation):
+                raise UpmsError("disk_reserve", reason="startup_margin")
+
+    def _measured_size(self):
+        if self.sample is None or self.clock() - self.sample[0] > DISK_MAX_AGE:
+            raise OSError("allocation measurement unavailable")
+        _, size, completed = self.sample
+        return size + self.in_flight + self.completed - completed
 
     def status(self):
+        with self.lock:
+            return self._status()
+
+    def _status(self):
         try:
-            headroom = self.admission.headroom()
+            size = self._measured_size()
+            allocation = self.admission.allocation_bytes
+            headroom = min(self.admission.volume_headroom() - self.in_flight,
+                           allocation - size - archive.reserve_for(allocation))
         except OSError:
             return {"state": "disk_reserve", "headroom_bytes": None, "reason": "measurement_unavailable"}
         return {"state": "disk_reserve" if headroom <= 0 else "available", "headroom_bytes": headroom}
 
     def require(self, need=1):
-        status = self.status()
+        with self.lock:
+            self._require(need)
+
+    def _require(self, need):
+        status = self._status()
         room = status["headroom_bytes"]
         if room is None or room < need:
             fields = {"reason": status["reason"]} if "reason" in status else {}
@@ -36,8 +83,14 @@ class Disk:
     @contextmanager
     def staging(self, need):
         with self.lock:
-            self.require(need)
+            self._require(need)
+            self.in_flight += need
+        try:
             yield
+        finally:
+            with self.lock:
+                self.in_flight -= need
+                self.completed += need
 
 
 class Processing:

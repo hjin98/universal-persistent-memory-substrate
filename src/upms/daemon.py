@@ -388,6 +388,7 @@ class Connection:
     _home: str | None = None
     index_job: Job | None = field(default=None, repr=False)
     index_lane: tuple[str, float] | None = field(default=None, repr=False)
+    index_staging: ExitStack = field(default_factory=ExitStack, repr=False)
     _kit_public: tuple | None = field(default=None, repr=False)
 
     # -------------------------------------------------- hello
@@ -1358,13 +1359,14 @@ class Connection:
         need = args.get("bytes")
         if self.index_job is None or set(args) != {"bytes"} or type(need) is not int or not 0 < need < 2**63:
             raise UpmsError("forbidden", reason="index_attempt")
-        self.daemon.instance.index_jobs.admit_staging(need)
+        self.index_staging.enter_context(self.daemon.instance.index_jobs.admit_staging(need))
         return {}
 
     def op_index_publish(self, args: dict) -> dict:
         if args or self.index_job is None:
             raise UpmsError("forbidden", reason="index_attempt")
         job, self.index_job = self.index_job, None
+        self.index_staging.close()  # the worker finished staging before requesting publication
         try:
             self.daemon.instance.index_jobs.publish(job)
         finally:
@@ -1375,6 +1377,7 @@ class Connection:
         if args:
             raise UpmsError("plan_invalid", reason="index_job")
         self.index_job = None
+        self.index_staging.close()
         self._leave_index_lane()
         return {}
 
@@ -1415,6 +1418,7 @@ class Connection:
     def closed(self) -> None:
         """The connection is gone (§13.2): a right still sending is uncertain until the process
         is seen to exit, then aborted; a right handed over but never begun is cancelled."""
+        self.index_staging.close()
         self._leave_index_lane()
         committer = self.daemon.instance.committer
         uncertain = []
@@ -1695,11 +1699,12 @@ class Daemon:
     def _monitor_disk(self) -> None:
         prior = None
         while not self._stop.is_set():
+            self.instance.committer.disk.refresh()
             state = self.instance.committer.disk.status()["state"]
             if state != prior:
                 _log("disk_admission", state=state)
                 prior = state
-            self._stop.wait(1)
+            self._stop.wait(resources.DISK_INTERVAL)
 
     def _purge_deletions(self) -> None:
         while not self._stop.wait(0.25):
@@ -2060,6 +2065,8 @@ def _run_instance(cfg, args):
         inst = Instance(cfg, failpoints=fp, sizer=sizer, replica=replica)
         try:
             inst.start()
+            inst.committer.disk.refresh()
+            inst.committer.disk.require_startup()
             d = Daemon(inst)
             d.bind()
             import signal

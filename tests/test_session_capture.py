@@ -22,6 +22,7 @@ from upms.objectstore import ObjectStore, STAGING_EXPIRY_SECONDS
 from upms.protocol import write_frame
 
 from . import test_skeleton as skeleton
+from .test_daemon import use_synchronous_disk_sample
 
 NONE = [{"kind": "none"}]
 
@@ -57,6 +58,7 @@ class CaptureCase(skeleton.SessionCase):
             cls.inst.close()
             cls.inst.store.close()
         cls.inst = daemon.Instance(cls.cfg, core_conninfo=cls.core_dsn, kms=cls.kms, sizer=cls.sizer)
+        use_synchronous_disk_sample(cls.inst)
         if clock is not None:
             cls.inst.store.clock = clock
         cls.inst.start()

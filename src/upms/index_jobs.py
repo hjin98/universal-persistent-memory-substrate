@@ -453,9 +453,10 @@ class IndexJobs:
             raise UpmsError("plan_invalid", reason="index_fields_offset")
         return {"chunk": encoded[offset:end].hex(), "next_offset": end if end < len(encoded) else None}
 
-    def admit_staging(self, need: int) -> None:
+    def admit_staging(self, need: int):
         if self.committer.disk is not None:
-            self.committer.disk.require(need)
+            return self.committer.disk.staging(need)
+        return nullcontext()
 
     def publish(self, job: Job) -> None:
         seg = job.segment
@@ -465,6 +466,9 @@ class IndexJobs:
         def publish_(txn):
             c = txn.conn
             self._check_barrier(c, job)
+            disk = self.committer.disk
+            if disk is not None:
+                disk.require()
             prior = index.published(c, self.tenant, seg.scope, tier)
             live = _key_row(c, self.tenant, "scope_index", seg.scope)
             if tuple(s.identity for s in prior) != job.prior:

@@ -2,8 +2,9 @@
 
 The guard launches a command and supervises its descendants on Linux x86-64. It
 overrides the command's inherited telemetry setting before execution. Its
-diagnostic output contains only a count of denied attempts and content-free
-failure classes. Exit 126 means a denial, and 125 means the guard could not
+diagnostic output contains counts of denied syscalls and denied netlink socket
+opens, plus content-free failure classes. Exit 126 means a counted egress
+denial, and 125 means the guard could not
 establish or complete supervision. Other exit codes are the foreground
 command's status.
 
@@ -17,8 +18,11 @@ clang -target bpf -O2 -g -Wall -Werror -I /usr/include/x86_64-linux-gnu \
 
 Run a no-internet role with `python -m upms.egress --guard "$run_dir/guard"
 -- command ...`. Seccomp denies and counts non-Unix socket creation by the
-workload and its descendants. Native code and direct syscalls take the same
-path. The supervisor tests the notifier handshake before executing the command.
+workload and its descendants. The notifier counts denied compat and x32 calls
+before returning the denial, including when a workload process reaps the
+caller itself. Native `AF_NETLINK` socket creation is denied and reported
+as `denied_netlink`, outside the egress count. The supervisor tests the
+notifier handshake before executing the command.
 It also refuses alternatives such as io_uring, ptrace and pidfd descriptor
 duplication that would evade the assumptions of the check.
 
@@ -44,14 +48,18 @@ exec and checks the helper's entry point, kernel-supplied UID and current
 cgroup before granting the provider role. Each request gets a private receipt
 channel. Transfer children inherit the helper's cgroup.
 
-The qualification environment must exclude inherited external sockets, unguarded proxy services on Unix sockets,
+The local guard marks every inherited descriptor at or above 3 close-on-exec.
+Endpoint mode does the same with one exception for the declared backup role
+socket. Both modes verify that socket-valued standard streams are Unix sockets.
+The qualification environment must exclude unguarded proxy services on Unix sockets,
 untrusted peers transferring descriptors, and credentials permitting cgroup
 migration. Filesystem and other non-network side channels are outside this
 guard. A sandbox filter that denies a syscall earlier than this guard can hide
 the attempt. The workstation used for increment 16b has a read-only cgroup
 mount and no effective capabilities. It can exercise the notifier with a
-synthetic syscall and compile the BPF policy. Internet-socket denial by the
-outer sandbox masks those attempts and denies `SO_PASSCRED`. The fixture
+synthetic syscall and compile the BPF policy. The outer sandbox can mask
+Internet-socket, compat and netlink notifications and block role socket domain
+inspection and `SO_PASSCRED`. The fixture
 exercises the role decision with synthetic credential and cgroup inputs.
 Kernel BPF attachment, packet enforcement, child role migration and the
 assembled egress trajectory require the qualification host.

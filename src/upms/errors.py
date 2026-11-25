@@ -98,4 +98,6 @@ def restore_diagnostic(error: UpmsError) -> str:
         if (isinstance(copy, str) and copy in _LOG_COPIES and isinstance(reason, str)
                 and reason in _LOG_REASONS):
             return f"{error.code} copy={copy} reason={reason}"
+    elif error.code == "disk_reserve" and reason in ("measurement_unavailable", "startup_margin"):
+        return f"{error.code} reason={reason}"
     return error.code

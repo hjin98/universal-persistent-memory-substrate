@@ -394,6 +394,7 @@ class Repository:
             if len(ranges) != 1:
                 raise UpmsError("archive_failed", reason="incomplete", part="wal_timeline")
 
+            snapshot_admission = admission.sampled(scratch)
             with instance.committer._commit_lock, psycopg.connect(instance.core_conninfo) as conn:
                 if not instance.replica.active:
                     return
@@ -418,15 +419,21 @@ class Repository:
                                    segment_bytes, end_exclusive=True)
                 if needed[-1] != last_segment:
                     raise UpmsError("archive_failed", reason="incomplete", part="wal_timeline")
-                with tarfile.open(files / "payloads.tar", "w") as tar:
+                payloads = files / "payloads.tar"
+                with tarfile.open(payloads, "w") as tar:
                     for _, ref in mirror.live_references(conn, tenant):
                         unit, digest, _ = parse_payload_ref(ref)
                         ciphertext = instance.store.get(unit, digest)
-                        admission.require(len(ciphertext))
+                        # The temporary member coexists with the tar's copy and its framing.
+                        snapshot_admission.require(2 * len(ciphertext) + 2 * tarfile.BLOCKSIZE + tarfile.RECORDSIZE)
                         staged = scratch / unit
                         staged.write_bytes(ciphertext)
+                        offset = tar.offset
                         tar.add(staged, arcname=unit)
+                        snapshot_admission.charge(tar.offset - offset)
                         staged.unlink()
+                    tar_bytes = tar.offset
+                snapshot_admission.charge(payloads.stat().st_size - tar_bytes)
                 inventory = conn.execute(
                     "SELECT array_agg(DISTINCT scope_key_ref), coalesce(jsonb_agg(to_jsonb(k)), '[]')"
                     " FROM canonical.key_inventory k WHERE tenant_id = %s AND state <> 'destroyed'",
@@ -435,7 +442,7 @@ class Repository:
                     "SELECT scope_key_ref FROM canonical.scope WHERE tenant_id = %s", (tenant,))}
                 wrapped = instance.kms.export_scope_keys(sorted(scopes | set(inventory[0] or [])))
                 data = canonical.dumps({"scope_keys": wrapped, "inventory": inventory[1]})
-                admission.require(len(data))
+                snapshot_admission.require(len(data))
                 archive._write_file(str(ready / "keys.age"), pyrage.encrypt(data, [recipient]))
 
             with tarfile.open(files / "base.tar", "w") as tar:

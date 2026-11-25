@@ -315,9 +315,10 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
             body = {"status": "preview_changed" if changed else "preview", "bulk": document["bulk"],
                     "items": [{"effect": effect, "revision_id": ref, "kind_or_label": label}
                               for effect, ref, _, label in rows[start:end]],
-                    "notice": NOTICE, "total": len(rows), "ancestry_coverage": "bounded"}
+                    "notice": NOTICE, "total": len(rows),
+                    "ancestry_coverage": "bounded. Unreached derivatives are treated as affected."}
             if document.get("ancestry_truncated"):
-                body["ancestry_coverage"] = "truncated; unreached derivatives are treated as affected"
+                body["ancestry_coverage"] = "truncated. Unreached derivatives are treated as affected."
             if final and historical and prior_token is not None:
                 body["confirmation_token"] = prior_token
             elif final and issue:

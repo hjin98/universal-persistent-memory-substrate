@@ -6,6 +6,7 @@ import hmac
 import json
 import re
 import unicodedata
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from itertools import combinations
@@ -520,7 +521,7 @@ def record(committer, caller, scope, request_id, args, transmitter):
         payload_bytes = len(canonical.dumps(doc))
         capture._quota(txn.conn, scope, payload_bytes)
         if committer.disk is not None:
-            committer.disk.require(payload_bytes + 64)
+            disk_writes.enter_context(committer.disk.staging(payload_bytes + 64))
         _record(txn, revision, scope, caller, classes, tags)
         txn.insert("coordination", {
             "revision_id": revision, "coord_kind": kind, "key_ref": registry.key_id, "author": caller.principal,
@@ -535,7 +536,8 @@ def record(committer, caller, scope, request_id, args, transmitter):
         return {"revision_id": revision, "key_id": registry.key_id, "status": "open",
                 "conflict": prior is not None and not applied, "source_classes": classes}
 
-    return _write(committer, caller, scope, request_id, "record_coordination", args, apply)
+    with ExitStack() as disk_writes:
+        return _write(committer, caller, scope, request_id, "record_coordination", args, apply)
 
 
 def close(committer, caller, scope, request_id, args, transmitter):

@@ -26,7 +26,7 @@ from upms.objectstore import ObjectStore, ObjectUnavailable
 from upms.restore import LOG_KEY_SECRET
 
 from .base import ReplicaDbCase
-from .test_daemon import UNIX, make_config
+from .test_daemon import UNIX, make_config, use_synchronous_disk_sample
 
 
 class Service:
@@ -209,6 +209,7 @@ class ReplicaFixture(ReplicaDbCase):
         failures = delivery.Failpoints({point: "fail"} if point is not None else {})
         self.inst = daemon.Instance(self.cfg, core_conninfo=self.core_dsn, kms=self.kms,
                                     sizer=refsize.StandInTokens(), replica=core, failpoints=failures)
+        use_synchronous_disk_sample(self.inst)
         if provision:
             self.inst.committer.acquire()
             self.ids = credentials.provision(self.inst.committer, self.kms, self.inst.places, quota_bytes=1 << 30)
