@@ -182,6 +182,24 @@ class Search(SearchCase):
         self.assertEqual(error["error"], "position_unsatisfied")
         self.assertIn("reached", error)
 
+    def test_Q2_2_an_alternative_in_the_other_language_is_an_exact_route_and_items_appear_once(self):
+        w = word()
+        english = self.put(f"The {w} rollback plan is ready.")
+        chinese = self.put(f"{w} 回滚计划已经准备好", tags=((f"{w} ", "en", "Latn"), ("回滚计划已经准备好", "zh-Hans", "Hans")))
+        both = self.put(f"{w} rollback plan 回滚计划",
+                        tags=((f"{w} rollback plan ", "en", "Latn"), ("回滚计划", "zh-Hans", "Hans")))
+        self.build()
+        # Matching is per span, the citation unit: the alternative is the Chinese span's own term.
+        _, result, _ = self.search(query_text=f"{w} rollback plan", alternatives=["回滚计划"])
+        exact = result["groups"]["exact"]
+        self.assertEqual(sorted(exact), sorted([english, chinese, both]))
+        self.assertEqual(len(exact), len(set(exact)))      # one item each, whichever members matched
+        members = {item["revision_ref"]: {m["member"] for m in item["exact_facts"]["route_matches"]}
+                   for item in result["items"] if "proposal_ref" not in item}
+        self.assertIn("alternative:1", members[chinese])
+        self.assertIn("query_text", members[english])
+        self.assertEqual(members[both], {"query_text", "alternative:1"})
+
     def test_CM_search_serves_the_index_layer_within_its_envelope(self):
         w = word()
         self.put(f"{w} layered")
@@ -192,6 +210,19 @@ class Search(SearchCase):
 
 
 class SimilaritySearch(SearchCase):
+    def test_PG_1_a_similarity_hit_on_an_exact_item_is_a_route_match_never_a_proposal(self):
+        w = word()
+        exact = self.put(f"The {w} deployment stalled during the night.")
+        self.build()
+        self.build(tier="A")
+        _, result, _ = self.search(query_text=w, semantic_text="the deployment stalled overnight")
+        self.assertEqual(result["groups"]["exact"], [exact])
+        self.assertFalse([p for p in result["groups"]["similarity_only"] if p.startswith(exact + ":")])
+        routes = {m["route"] for m in result["items"][0]["exact_facts"]["route_matches"]}
+        self.assertEqual(routes, {"lexical", "similarity"})
+        self.assertEqual(result["plan"]["semantic_text"], "the deployment stalled overnight")
+        self.assertEqual(result["coverage"]["execution"]["total"]["value"], 1)
+
     def test_T141_similarity_only_hit_is_a_labeled_uncounted_proposal(self):
         related = self.put("sessions stall during sign-in")
         self.build()

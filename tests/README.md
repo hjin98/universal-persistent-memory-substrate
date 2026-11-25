@@ -484,3 +484,28 @@ Each test compares two histories that differ only in a candidate that is no long
 | Finding | Test (`tests/test_increment10b_db.py`) | Mutant |
 | --- | --- | --- |
 | F-I10B6-A01 | `RoundSevenLabels.test_T55_R7A01_unreadable_candidate_does_not_decide_the_stored_request_reason`: under lane saturation, one offer is prepared while a candidate's registry payload fails authentication and the candidate leaves the population before the offer commits; another is prepared with no candidate. Both store and release the same `worker_saturated` reason. The payload failure and the interleaving are staged by patching `_open` and wrapping `_prepare_offer`; leaving the population is a withdrawal, not a revocation | `c10b_r7_candidate_failure_resets_request`; `c10b_r6_request_vector_gated_on_population` and `c10b_r2_offer_ignores_disk_reserve` re-anchored |
+
+#### Increment 11a: `search` (written by Claude under D-147)
+
+Database tests are in `tests/test_increment11a_db.py`, through the registered daemon handler with the pinned model bound; offline tests are in `tests/test_increment11a.py`. The tool-size bound (CM-7) is checked with the pinned `o200k_base` file in `test_skeleton.Tokenizer` when `UPMS_TOKENIZER_DIR` names it; the stand-in proxy in `test_skeleton` carries a documented margin (2,400), because the stand-in overcounts this JSON by about a fifth.
+
+| Case and branch | Test | Mutant |
+| --- | --- | --- |
+| T143 absence text; budget skip states none | `Search.test_T143_exact_answer_absence_and_the_recorded_plan` | `c11a_absence_without_complete_execution`, `c11a_budget_skip_unreported`, `c11a_plan_text_in_clear` |
+| P-RES first person, identifiers | `Search.test_P_RES_mentions_resolve_by_rule_and_identifiers_are_exact` | `c11a_identifier_not_resolved` |
+| P-RES invalid formula, Q2-1/Q2-2 request limits, W-16, R11-11 | `Search.test_Q2_P_RES_request_refusals_name_their_reason` | `c11a_formula_repaired` |
+| Q2-2 other-language alternative, one item per record | `Search.test_Q2_2_an_alternative_in_the_other_language_is_an_exact_route_and_items_appear_once` | — |
+| R11-1 BM25 over the eligible population (corrected-away text in postings) | `Search.test_R11_1_hidden_records_never_order_visible_ones` | `c11a_bm25_counts_hidden_records` |
+| T14 tagged record (search branch) | `Search.test_T14_tagged_record_never_reaches_the_reader` | `c11a_population_not_bound_to_caller` |
+| T165 pages, continuations, totals | `Search.test_T165_pages_continue_and_totals_hold` | `c11a_continuation_restarts` |
+| CAP-1 candidate cap | `Search.test_CAP_1_candidate_cap_is_a_lower_bound_not_a_page_limit` | `c11a_candidate_cap_as_page_limit` |
+| POS-1 | `Search.test_POS_1_min_position_beyond_the_reached_position_is_refused` | `c11a_min_position_ignored` |
+| CM layer and envelope (search) | `Search.test_CM_search_serves_the_index_layer_within_its_envelope` | — |
+| T141 similarity-only proposal | `SimilaritySearch.test_T141_similarity_only_hit_is_a_labeled_uncounted_proposal` | `c11a_proposals_counted_as_exact` |
+| PG-1 overlap is a route match; Q2-1 `semantic_text` shown | `SimilaritySearch.test_PG_1_a_similarity_hit_on_an_exact_item_is_a_route_match_never_a_proposal` | — |
+| ORD-1 configuration 2 recorded, reported at session open | `ConfigurationTwo.test_ORD_1_configuration_2_records_its_versions_and_reports_at_session_open` | `c11a_configuration_not_recorded` |
+| ORD-1 version 2 equals the reference; ties by version 1 | `OrderingVersion2` (offline) | `c11a_v2_group_dropped`, `c11a_v2_ties_ignore_version_1` |
+| ORD-1 unspecified configuration refused | `Configurations.test_ORD_1_an_unspecified_configuration_is_refused_at_start` | `c11a_unspecified_configuration_accepted` |
+| SRCH-1 guidance only under configuration 2; tools fit | `Configurations.test_SRCH_1_guidance_only_under_configuration_2_and_the_tools_fit`, `test_skeleton.Tokenizer` | `c11a_guidance_always` |
+
+**Branches left for 11a-3 or 11b:** TOPK-1's distinct-chunk count against the vector-first mutant (needs more than 50 vectors), PG-1's content cut and continuation over proposals, T165's 120-item run, the full 3-month V-46 grid (11b), P-RES's declared-referent branch, DENY-1 and T148/T167 over search, X24's whole-schema check, CAP-1's internal-token cap through the daemon, ordering version 2 over real data, and every §10.6–§10.9 branch (11b).

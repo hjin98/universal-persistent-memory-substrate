@@ -42,7 +42,8 @@ class OrderingVersion2(unittest.TestCase):
         self.assertEqual(got[0], "r4")              # in all three groups
 
     def test_ORD_1_equal_keys_keep_version_1_order(self):
-        first = [hit("b", structural=True), hit("a", structural=True)]
+        # Each is first in its only group, so both keys are 1/61: version 1's order decides.
+        first = [hit("b", structural=True), hit("a", lexical=1.0)]
         self.assertEqual([h.revision for h in search.fuse(first)], ["b", "a"])
 
 
