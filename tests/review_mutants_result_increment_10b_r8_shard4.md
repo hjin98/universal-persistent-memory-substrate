@@ -1,0 +1,27 @@
+# Mutant run: increment 10b after round eight (c10b_), Unix sockets, model bound, shard 4 of 6
+
+- Time: 2026-11-25T12:37:10+00:00
+- Runner: `.dev/wip/c14s/mutdriver.py` over `tests/review_mutants.py`'s definitions, preflight and suite runner
+- Selection: labels c12_, c13a_, c13b_, c14a_, plus every mutant on a file changed since `1dd9fa6`, restricted to the labels listed in UPMS_MUTANT_ONLY: 10 mutants
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `f2cca722fab17e50f0f918082081a123ad2ba876ca0e154b4e81db807ef52f18`
+- Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport Unix socket
+- Control run: not run in this shard (recorded by shard 1 of this run)
+- Tests run per mutant: the test classes defining its intended tests (column)
+
+| Mutant | Finding | File | Edits digest | Intended test | Modules | Failing tests | Outcome |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `c10b_regions_drop_trailing_bytes` | CH-1: the last region includes trailing bytes | `upms/chunks.py` | `8833989cec05` | `test_CH1_regions_sections_citations_and_determinism`, `test_CH1_X27_exact_windows_and_utf8_overlong_lines` | `tests.test_increment10b.PinnedModel` | test_CH1_C05_large_table_uses_whole_rows_at_gap_and_end (tests.test_increment10b.PinnedModel); test_CH1_X27_exact_windows_and_utf8_overlong_lines (tests.test_increment10b.PinnedModel); test_CH1_matches_independent_fixed_regions_on_1000_seeded_revisions (tests.test_increment10b.PinnedModel); test_CH1_packing_preserves_fitting_units_beyond_target (tests.test_increment10b.PinnedModel); test_CH1_regions_sections_citations_and_determinism (tests.test_increment10b.PinnedModel) | **killed** |
+| `c10b_drop_header` | CH-2: v2 passages include the permitted context header | `upms/embedding.py` | `02d76132cbc6` | `test_CH2_independent_onnx_recomputation_prefix_header_and_renderings` | `tests.test_increment10b.PinnedModel` | test_CH2_independent_onnx_recomputation_prefix_header_and_renderings (tests.test_increment10b.PinnedModel) | **killed** |
+| `c10b_exclusive_label_threshold` | V-23: the threshold includes 0.85 | `upms/coordination.py` | `4cd3ccfacc03` | `test_V23_inclusive_threshold_and_three_exact_criteria` | `tests.test_increment10b.Contracts` | test_V23_inclusive_threshold_and_three_exact_criteria (tests.test_increment10b.Contracts) | **killed** |
+| `c10b_a_no_publication_failpoint` | X27: exercise interruption in the publication transaction | `upms/index_jobs.py` | `ed251bfadd3e` | `test_X27_atomic_A_rebuild_uses_served_version_and_cleans_staging` | `tests.test_increment10b_db.Publication` | test_X27_atomic_A_rebuild_uses_served_version_and_cleans_staging (tests.test_increment10b_db.Publication) | **killed** |
+| `c10b_a_cleanup_leaves_staging` | X27: purge removes abandoned temporary A writes | `upms/purge.py` | `ea3e4f449c42` | `test_X3_X27_A_interrupted_attempt_and_purge_orphan_staging` | `tests.test_increment10b_db.Interrupted` | test_X3_X27_A_interrupted_attempt_and_purge_orphan_staging (tests.test_increment10b_db.Interrupted) | **killed** |
+| `c10b_r1_timeout_leaves_native_running` | A04/C02: cancel native inference at the foreground deadline | `upms/embedding.py` | `e538b04be6e2` | `test_T55_C02_stalled_offer_times_out_without_holding_the_committer` | `tests.test_increment10b_db.StalledOffer` | test_T55_C02_stalled_offer_times_out_without_holding_the_committer (tests.test_increment10b_db.StalledOffer) | **killed** |
+| `c10b_r1_merge_reembeds_prior` | C03: carry previously indexed vectors forward | `upms/index_jobs.py` | `c6c4d06c0b56` | `test_X27_C03_merge_and_same_version_rebuild_reuse_prior_vectors` | `tests.test_increment10b_db.RoundOneA` | test_X27_C03_merge_and_same_version_rebuild_reuse_prior_vectors (tests.test_increment10b_db.RoundOneA) | **killed** |
+| `c10b_r1_v1_worker_gets_channel` | C08: version 1 omits channel input | `upms/index_jobs.py` | `39f212aa5a4d` | `test_CH2_C08_served_worker_fields_match_manifest_and_processor_hash` | `tests.test_increment10b_db.RoundOneA` | test_CH2_C08_served_worker_fields_match_manifest_and_processor_hash (tests.test_increment10b_db.RoundOneA) | **killed** |
+| `c10b_r2_carry_failure_not_rebuilt` | R02: a damaged carried body falls back to REBUILD | `upms/worker.py` | `b91ca3d7460d` | `test_X27_R02_corrupt_prior_body_is_rebuilt_from_canonical_text` | `tests.test_increment10b_db.RoundTwoCarry` | test_X27_R02_corrupt_prior_body_is_rebuilt_from_canonical_text (tests.test_increment10b_db.RoundTwoCarry) | **killed** |
+| `c10b_r5_flag_gated_on_history` | R5-A01: the released flag depends on release-time inputs only | `upms/coordination.py` | `1d6a9de632a9` | `test_T55_R5A01_initially_unflagged_offer_reports_a_later_unavailable_candidate` | `tests.test_increment10b_db.RoundFiveLabels` | test_T55_R5A01_initially_unflagged_offer_reports_a_later_unavailable_candidate (tests.test_increment10b_db.RoundFiveLabels) | **killed** |
+
+Equivalent mutants (cannot be killed):
+
+- `i3_01_validate_first` (F-I3-01): Validating before looking up the pending entry: since F-I4-01 the committer itself refuses a request reference held by a pending log entry, so the refusal path conflicts either way; `i4_01_no_reservation` shows the reservation is what the test discriminates. The reordering is kept as defence in depth.
+- `i2_06_copy_entry` (F-I2-06): Copying the permission entry instead of rebuilding it: `validate` has already required exactly the keys `who` and `rights`, so the copy and the rebuild are equal.

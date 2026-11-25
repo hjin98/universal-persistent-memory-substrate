@@ -1,0 +1,27 @@
+# Mutant run: increment 10b after round eight (c10b_), Unix sockets, model bound, shard 6 of 6
+
+- Time: 2026-11-25T12:37:12+00:00
+- Runner: `.dev/wip/c14s/mutdriver.py` over `tests/review_mutants.py`'s definitions, preflight and suite runner
+- Selection: labels c12_, c13a_, c13b_, c14a_, plus every mutant on a file changed since `1dd9fa6`, restricted to the labels listed in UPMS_MUTANT_ONLY: 10 mutants
+- Source code (`src/**/*.py`, `*.sql`) SHA-256: `f2cca722fab17e50f0f918082081a123ad2ba876ca0e154b4e81db807ef52f18`
+- Environment: Python 3.12.16, postgres (PostgreSQL) 16.15, test transport Unix socket
+- Control run: not run in this shard (recorded by shard 1 of this run)
+- Tests run per mutant: the test classes defining its intended tests (column)
+
+| Mutant | Finding | File | Edits digest | Intended test | Modules | Failing tests | Outcome |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `c10b_chinese_semicolon_ignored` | CH-1: Chinese semicolon is a sentence boundary | `upms/chunks.py` | `fabdf2410324` | `test_CH1_packing_preserves_fitting_units_beyond_target` | `tests.test_increment10b.PinnedModel` | test_CH1_packing_preserves_fitting_units_beyond_target (tests.test_increment10b.PinnedModel) | **killed** |
+| `c10b_a_plaintext_body` | CH-2: vectors and locators are protected at rest | `upms/similarity.py` | `462a3dbbe459` | `test_CH2_vector_encryption_binds_version_and_expires_at_lease` | `tests.test_increment10b.Contracts` | test_CH2_vector_encryption_binds_version_and_expires_at_lease (tests.test_increment10b.Contracts) | **killed** |
+| `c10b_a_accepts_unknown_restriction_tags` | Core §7.4 and F1-man: processor policy must satisfy tags | `upms/index_jobs.py` | `ab9ded148f24` | `test_F1_man_CH2_manifest_precedes_fields_and_sealed_storage`, `test_X27_C01_tagged_revisions_and_their_renderings_leave_other_vectors_publishable` | `tests.test_increment10b_db.Manifest`, `tests.test_increment10b_db.RoundOneA` | test_F1_man_CH2_manifest_precedes_fields_and_sealed_storage (tests.test_increment10b_db.Manifest); test_X27_C01_tagged_revisions_and_their_renderings_leave_other_vectors_publishable (tests.test_increment10b_db.RoundOneA) | **killed** |
+| `c10b_a_bypasses_lane` | X25/X6: A uses the reserved worker lanes | `upms/daemon.py` | `5c4febbf7bd1` | `test_X27_A_scheduler_honors_age_span_and_lane_admission` | `tests.test_increment10b_db.Scheduling` | test_X27_A_scheduler_honors_age_span_and_lane_admission (tests.test_increment10b_db.Scheduling) | **killed** |
+| `c10b_r1_incoming_label_ignores_tags` | A01/C04: request label is gated before inference | `upms/coordination.py` | `9982a0abac83` | `test_T55_C04_protected_first_offer_never_calls_model` | `tests.test_increment10b_db.ProtectedOffer` | test_T55_C04_protected_first_offer_never_calls_model (tests.test_increment10b_db.ProtectedOffer) | **killed** |
+| `c10b_r1_correction_leaves_A_staging` | A02: correction removes all unpublished A bodies | `upms/purge.py` | `471cf3f4d37a` | `test_CH3_A02_correction_cleans_abandoned_bodies_with_or_without_publication` | `tests.test_increment10b_db.CorrectedStaging` | test_CH3_A02_correction_cleans_abandoned_bodies_with_or_without_publication (tests.test_increment10b_db.CorrectedStaging) | **killed** |
+| `c10b_r1_cap_drops_append` | C03: scheduled jobs continue with APPEND if a replacement would exceed the cap | `upms/worker.py` | `2987ff8ac6d8` | `test_X27_C03_projection_refuses_before_inference_and_append_fits` | `tests.test_increment10b_db.Projection` | test_X27_C03_projection_refuses_before_inference_and_append_fits (tests.test_increment10b_db.Projection) | **killed** |
+| `c10b_r2_label_failure_retried` | R01: a label the model cannot take gets one terminal outcome | `upms/label_index.py` | `35de6d03f6f4` | `test_T55_R01_overlong_label_is_recorded_once_and_later_labels_embed` | `tests.test_increment10b_db.RoundTwoLabels` | test_T55_R01_overlong_label_is_recorded_once_and_later_labels_embed (tests.test_increment10b_db.RoundTwoLabels); test_T55_R04_saturated_offer_says_the_embedding_criterion_was_not_evaluated (tests.test_increment10b_db.RoundTwoLabels) | **killed** |
+| `c10b_r3_carry_keeps_plaintext` | A01: carried plaintext is released under its lease | `upms/worker.py` | `f4eba6599d56` | `test_X27_A01_carried_plaintext_is_released_before_new_inputs_are_embedded` | `tests.test_increment10b_db.RoundThreeCarry` | test_X27_A01_carried_plaintext_is_released_before_new_inputs_are_embedded (tests.test_increment10b_db.RoundThreeCarry) | **killed** |
+| `c10b_r6_request_vector_gated_on_population` | R6-A02: a label request is embedded whatever the population holds | `upms/coordination.py` | `47da3818bf89` | `test_T55_R6A02_stored_saturation_reason_is_the_same_without_the_former_candidate` | `tests.test_increment10b_db.RoundSixLabels` | test_T55_R6A02_stored_saturation_reason_is_the_same_without_the_former_candidate (tests.test_increment10b_db.RoundSixLabels) | **killed** |
+
+Equivalent mutants (cannot be killed):
+
+- `i3_01_validate_first` (F-I3-01): Validating before looking up the pending entry: since F-I4-01 the committer itself refuses a request reference held by a pending log entry, so the refusal path conflicts either way; `i4_01_no_reservation` shows the reservation is what the test discriminates. The reordering is kept as defence in depth.
+- `i2_06_copy_entry` (F-I2-06): Copying the permission entry instead of rebuilding it: `validate` has already required exactly the keys `who` and `rights`, so the copy and the rebuild are equal.
