@@ -3854,6 +3854,10 @@ MUTANTS += [
                                '        return frozenset(), None, False\n'
                                '    if "label" in key:\n')],
      ["test_T55_R7A01_unreadable_candidate_does_not_decide_the_stored_request_reason"]),
+    ("c10b_r8_failing_candidate_erases_matches", "R8-A01: a failing candidate refuses the offer, never erases healthy matches",
+     "upms/coordination.py", [('        # recorded for the request, so a later attempt prepares afresh.\n        raise\n',
+                               '        # recorded for the request, so a later attempt prepares afresh.\n        return frozenset(), None, True\n')],
+     ["test_T55_R8A01_failing_candidate_refuses_and_never_erases_a_healthy_match"]),
     ('c11a_population_not_bound_to_caller', "T14/R5: the population is fixed under the caller's eligibility before any route",
      'upms/search.py', [('        snapshot = index.Snapshot(conn, tenant, scope, caller=caller)\n', '        snapshot = index.Snapshot(conn, tenant, scope, caller=None)\n')],
      ['test_T14_tagged_record_never_reaches_the_reader']),

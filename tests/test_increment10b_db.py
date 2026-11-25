@@ -1073,3 +1073,69 @@ class RoundSevenLabels(EmbeddingCase):
         both = released(with_failing), released(without)
         self.assertEqual(both[0], both[1])
         self.assertIn({"criterion": "label_embedding", "reason": "worker_saturated"}, both[0])
+
+
+class RoundEightLabels(EmbeddingCase):
+    """Round-eight repair (Claude's own, D-147): a failing candidate never erases a healthy match."""
+
+    def test_T55_R8A01_failing_candidate_refuses_and_never_erases_a_healthy_match(self):
+        kind = "blocker"
+        healthy = self.create(key="db-choice", kind=kind)
+        named = self.create(key="database", kind="commitment")
+        self.sql("UPDATE serving.a_label SET retry_after = clock_timestamp() - interval '1 second'"
+                 " WHERE retry_after IS NOT NULL")
+        while self.d._embed_labels_once():
+            pass
+        native_open = coordination._open
+
+        def released(request, key):
+            out = self.send(self.mcp, "record_coordination", request_id=request, kind=kind, key=key,
+                            value="blocked on the database choice", declarations=NONE)
+            offer = json.loads(out["result"])["key_offer"]
+            return sorted(r["revision_id"] for r in offer["similar_open_records"]), offer["total"]
+
+        for key in ("database", {"key_id": named["key_id"]}):
+            with self.subTest(key=key):
+                # Without the failing candidate the healthy record is an embedding-only match.
+                without = new_id()
+                expected = released(without, key)
+                self.assertIn(healthy["revision_id"], expected[0])
+                failing = self.create(key="failing label sigma " + new_id(), kind=kind)
+                registry, = self.sql("SELECT revision_id FROM canonical.key_registry_entry WHERE key_id = %s",
+                                     (failing["key_id"],))[0]
+
+                def unreadable(conn, committer, revision, purpose, sealed, registry=registry):
+                    if revision == registry and purpose == "registry":
+                        raise UpmsError("payload_unavailable", reason="integrity")
+                    return native_open(conn, committer, revision, purpose, sealed)
+
+                with_failing = new_id()
+                native_prepare = coordination._prepare_offer
+
+                def then_leaves(*arguments, failing=failing, **options):
+                    # The failing candidate leaves the population as soon as preparation ends,
+                    # so commit-time enumeration never meets it: only preparation can refuse.
+                    try:
+                        return native_prepare(*arguments, **options)
+                    finally:
+                        self.sql("UPDATE canonical.coordination SET status = 'withdrawn' WHERE revision_id = %s",
+                                 (failing["revision_id"],))
+
+                results = self.sql("SELECT count(*) FROM canonical.idempotency")[0][0]
+                try:
+                    with patch.object(coordination, "_open", unreadable), \
+                            patch.object(coordination, "_prepare_offer", then_leaves):
+                        refused = self.envelope(self.send(
+                            self.mcp, "record_coordination", request_id=with_failing, kind=kind, key=key,
+                            value="blocked on the database choice", declarations=NONE))
+                    # Refused, never answered with the matches erased; no request-bound result is
+                    # stored (the refusal has only its size-only accounting entry).
+                    self.assertEqual((refused["error"] or {}).get("error"), "payload_unavailable", refused)
+                    self.assertEqual(self.sql("SELECT count(*) FROM canonical.idempotency")[0][0], results)
+                finally:
+                    self.sql("UPDATE canonical.coordination SET status = 'withdrawn' WHERE revision_id = %s",
+                             (failing["revision_id"],))
+                # With the failing candidate gone, the same request prepares afresh and names
+                # the same records as the history that never had it.
+                self.assertEqual(released(with_failing, key), released(without, key))
+                self.assertEqual(released(with_failing, key), expected)

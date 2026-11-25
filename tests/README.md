@@ -485,6 +485,12 @@ Each test compares two histories that differ only in a candidate that is no long
 | --- | --- | --- |
 | F-I10B6-A01 | `RoundSevenLabels.test_T55_R7A01_unreadable_candidate_does_not_decide_the_stored_request_reason`: under lane saturation, one offer is prepared while a candidate's registry payload fails authentication and the candidate leaves the population before the offer commits; another is prepared with no candidate. Both store and release the same `worker_saturated` reason. The payload failure and the interleaving are staged by patching `_open` and wrapping `_prepare_offer`; leaving the population is a withdrawal, not a revocation | `c10b_r7_candidate_failure_resets_request`; `c10b_r6_request_vector_gated_on_population` and `c10b_r2_offer_ignores_disk_reserve` re-anchored |
 
+#### Increment 10b round-eight repair (written by Claude under D-147)
+
+| Finding | Test (`tests/test_increment10b_db.py`) | Mutant |
+| --- | --- | --- |
+| F-I10B7-A01 | `RoundEightLabels.test_T55_R8A01_failing_candidate_refuses_and_never_erases_a_healthy_match`: for a label request and a named-key request, with a healthy embedding-only match (`db-choice` against `database`) and successful inference, a second candidate whose registry payload fails authentication refuses the offer with `payload_unavailable` and stores no request-bound result; once that candidate has left the population, a retry of the same request names the same records and total as the history that never had it. The failure is staged by patching `_open`. Since round nine (F-I10B8-A01) the candidate leaves as soon as preparation ends, by wrapping `_prepare_offer`, so commit-time enumeration never meets it and only a preparation refusal passes; leaving is a withdrawal, not a revocation | `c10b_r8_failing_candidate_erases_matches` |
+
 #### Increment 11a: `search` (written by Claude under D-147)
 
 Database tests are in `tests/test_increment11a_db.py`, through the registered daemon handler with the pinned model bound; offline tests are in `tests/test_increment11a.py`. The tool-size bound (CM-7) is checked with the pinned `o200k_base` file in `test_skeleton.Tokenizer` when `UPMS_TOKENIZER_DIR` names it; the stand-in proxy in `test_skeleton` carries a documented margin (2,400), because the stand-in overcounts this JSON by about a fifth.

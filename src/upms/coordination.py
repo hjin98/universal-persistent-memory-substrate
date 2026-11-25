@@ -493,10 +493,12 @@ def _prepare_offer(committer, caller, scope, request_id, args, processing):
             candidates = [(rev, vectors(other)) for rev, other, *_ in
                           _open_rows(conn, committer, caller, args["kind"])]
     except UpmsError:
-        # A candidate that cannot be read leaves only the semantic matches empty. The request
-        # facts stand, and coverage is computed at release over the caller's eligible
-        # population, where a still-readable failing candidate is met again.
-        return frozenset(), None, True
+        # A candidate the caller may read whose registry cannot be opened refuses the offer
+        # before anything commits (F-I10B7-A01). Answering with every semantic match erased
+        # would let that candidate decide which healthy candidates the offer names, and the
+        # stored offer would keep that after the candidate became unreadable. Nothing is
+        # recorded for the request, so a later attempt prepares afresh.
+        raise
     return frozenset(rev for rev, vector in candidates if label_index.matches(source, vector)), None, True
 
 
