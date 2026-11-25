@@ -17,6 +17,8 @@ Schema version 1::
     owner_dir = "/abs/…"              # the owner's credential (§4.2)
     service_dir = "/abs/…"            # the service principals' credentials
 
+    # embedding_model_dir = "/abs/…/onnx" # optional pinned local model
+
     [sessions]
     binding = "conservative"          # profile 0.60 §3.2 (D-177)
     # capture_adapter_principal = "…" # omitted in profile 0.60 (D-141)
@@ -52,7 +54,7 @@ DEFAULT_SCOPE_QUOTA = 10 << 30        # core 6.29 §14.2, protected payloads
 DEFAULT_ALLOCATION = 64 << 30  # profile 0.60 §3.4, D-127
 SOCKET_PATH_MAX = 107               # sun_path, including its terminating byte
 _TOP = {"schema", "tenant", "data_dir", "socket", "pg_socket_dir", "database", "pg_bin", "owner_dir",
-        "service_dir", "sessions", "allocation_bytes"}
+        "service_dir", "sessions", "allocation_bytes", "embedding_model_dir"}
 _PATHS = ("data_dir", "socket", "pg_socket_dir", "pg_bin", "owner_dir", "service_dir")
 _PATH_CHARS = re.compile(r"/[A-Za-z0-9._+@/-]*")
 
@@ -79,6 +81,7 @@ class Config:
     digest: str                      # SHA-256 of the file's bytes
     capture_adapter_principal: str | None = None
     allocation_bytes: int = DEFAULT_ALLOCATION
+    embedding_model_dir: str | None = None
 
     def settings(self) -> dict:
         """What a configuration revision records: every setting, and no secret."""
@@ -87,6 +90,8 @@ class Config:
                 "owner_dir": self.owner_dir, "service_dir": self.service_dir,
                 "allocation_bytes": self.allocation_bytes,
                 "sessions": {"binding": self.binding}}
+        if self.embedding_model_dir is not None:
+            out["embedding_model_dir"] = self.embedding_model_dir
         if self.capture_adapter_principal is not None:
             out["sessions"]["capture_adapter_principal"] = self.capture_adapter_principal
         return out
@@ -153,9 +158,13 @@ def parse(raw: bytes) -> Config:
     allocation = doc.get("allocation_bytes", DEFAULT_ALLOCATION)
     if type(allocation) is not int or not 0 < allocation < 2**63:
         raise ConfigError("allocation_bytes must be a positive 64-bit integer")
+    model_dir = doc.get("embedding_model_dir")
+    if "embedding_model_dir" in doc and (not isinstance(model_dir, str) or
+            not _PATH_CHARS.fullmatch(model_dir) or os.path.normpath(model_dir) != model_dir):
+        raise ConfigError("embedding_model_dir must be an absolute, normalized path")
     return Config(doc["tenant"], doc["data_dir"], doc["socket"], doc["pg_socket_dir"], doc["database"],
                   doc["pg_bin"], doc["owner_dir"], doc["service_dir"], s["binding"],
-                  hashlib.sha256(raw).hexdigest(), adapter, allocation)
+                  hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir)
 
 
 def load(path: str) -> Config:
@@ -165,7 +174,8 @@ def load(path: str) -> Config:
 
 def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bin: str, owner_dir: str,
            service_dir: str, database: str = "upms", binding: str = "conservative",
-           capture_adapter_principal: str | None = None, allocation_bytes: int = DEFAULT_ALLOCATION) -> bytes:
+           capture_adapter_principal: str | None = None, allocation_bytes: int = DEFAULT_ALLOCATION,
+           embedding_model_dir: str | None = None) -> bytes:
     """The file ``upms init`` writes. Values are quoted as TOML basic strings."""
     def q(v: str) -> str:
         if any(ch in v for ch in '"\\\n\r'):
@@ -176,6 +186,8 @@ def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bi
             f"service_dir = {q(service_dir)}\n\n[sessions]\nbinding = {q(binding)}\n")
     if capture_adapter_principal is not None:
         text += f"capture_adapter_principal = {q(capture_adapter_principal)}\n"
+    if embedding_model_dir is not None:
+        text = f"embedding_model_dir = {q(embedding_model_dir)}\n" + text
     raw = text.encode("utf-8")
     parse(raw)
     return raw

@@ -1,0 +1,233 @@
+"""A tier data, exact flat scoring and version-safe segment reads."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import json
+import struct
+
+from cryptography.exceptions import InvalidTag
+
+from . import canonical, chunks, crypto, embedding, index, lexical
+from .errors import UpmsError
+
+_LENGTH = struct.Struct(">I")
+_FORMAT = 1
+MAX_BODY_BYTES = 128 << 20
+
+
+@dataclass(frozen=True)
+class Locator:
+    revision: str
+    chunk: int
+    start: int
+    end: int
+    spans: tuple[tuple[int, int, int], ...]
+    region: int
+    representation: str
+    version: int
+    rendering: str | None = None
+
+    def survives(self, surviving):
+        return (all((self.revision, number) in surviving for number, _, _ in self.spans)
+                and (self.rendering is None or (self.rendering, 0) in surviving))
+
+    def data(self):
+        return [self.revision, self.chunk, self.start, self.end, self.spans, self.region,
+                self.representation, self.version, self.rendering]
+
+
+def vector_inputs(model, raw, revision, spans, channel, version, *, rendering=None, rendering_span=None, edits=()):
+    """Yield locators and exact model inputs, with rendering bytes inserted into original chunks."""
+    for chunk in chunks.split(model, raw, spans, version):
+        text = raw[chunk.start:chunk.end]
+        if rendering is not None:
+            if not any(number == rendering_span for number, _, _ in chunk.spans):
+                continue
+            covered = [(at, insertion) for at, insertion, span_end in edits
+                       if chunk.start <= at < chunk.end or at == span_end == chunk.end]
+            parts = []
+            start = chunk.start
+            for at, insertion in covered:
+                parts.extend((raw[start:at], insertion.encode("utf-8")))
+                start = at
+            text = b"".join((*parts, raw[start:chunk.end]))
+        yield Locator(revision, chunk.number, chunk.start, chunk.end, chunk.spans, chunk.region,
+                      "rendering" if rendering else "original", version.number, rendering), text.decode(), chunk.headings
+
+
+def _seal_vector(tenant, segment, key, locator, vector, number):
+    raw = vector.tobytes()
+    if len(raw) != embedding.DIMENSIONS * 4:
+        raise ValueError("invalid vector length")
+    return crypto.seal(key, tenant, segment.identity, segment.associated_data(f"vector/{number}"),
+                       raw + canonical.dumps(locator.data()))
+
+
+class Builder:
+    """Only sealed vectors accumulate across unit leases."""
+    def __init__(self, tenant, segment):
+        self.tenant, self.segment = tenant, segment
+        self.body = bytearray([_FORMAT])
+        self.count = 0
+
+    def add(self, locator, vector, key):
+        sealed = _seal_vector(self.tenant, self.segment, key, locator, vector, self.count)
+        if len(self.body) + _LENGTH.size + len(sealed) > MAX_BODY_BYTES:
+            raise UpmsError("processing_deferred", reason="embedding_segment_full")
+        self.body.extend(_LENGTH.pack(len(sealed)))
+        self.body.extend(sealed)
+        self.count += 1
+
+    def seal(self, key):
+        summary = index.encode(self.tenant, self.segment, index.SUMMARY, key,
+                               {"body_digest": index.digest(self.body)})
+        stats = index.encode(self.tenant, self.segment, index.STATISTICS, key, {"vectors": self.count})
+        return bytes(self.body), summary, stats
+
+
+def segment_body(conn, tenant, segment):
+    return conn.execute(
+        "SELECT postings, summary, statistics FROM serving.a_body"
+        " WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s",
+        (tenant, segment.scope, segment.identity)).fetchone()
+
+
+def vectors(tenant, segment, parts, lease, clock):
+    """Verify a sealed immutable body and yield one decrypted vector at a time."""
+    import numpy as np
+
+    body, summary, stats = parts
+    try:
+        if not body or body[0] != _FORMAT:
+            raise ValueError("unknown vector format")
+        if index.digest(summary) != segment.summary_ref or index.digest(stats) != segment.stats_ref:
+            raise ValueError("vector catalog mismatch")
+        desc = index.decode(tenant, segment, index.SUMMARY, lease.use(clock), summary)
+        count = index.decode(tenant, segment, index.STATISTICS, lease.use(clock), stats)["vectors"]
+        if desc["body_digest"] != index.digest(body) or type(count) is not int or count < 0:
+            raise ValueError("invalid vector catalog")
+        pos = 1
+        for number in range(count):
+            size, = _LENGTH.unpack_from(body, pos)
+            pos += _LENGTH.size
+            if not size or pos + size > len(body):
+                raise ValueError("invalid vector extent")
+            raw = crypto.open_sealed(lease.use(clock), tenant, segment.identity,
+                                     segment.associated_data(f"vector/{number}"), body[pos:pos + size])
+            pos += size
+            split = embedding.DIMENSIONS * 4
+            meta = json.loads(raw[split:])
+            meta[4] = tuple(tuple(span) for span in meta[4])
+            locator = Locator(*meta)
+            version = embedding.VERSIONS.get(locator.version)
+            if version is None or version.identity != segment.version:
+                raise ValueError("vector version mismatch")
+            vector = np.frombuffer(raw, count=embedding.DIMENSIONS, dtype="<f4")
+            if not np.isfinite(vector).all():
+                raise ValueError("invalid vector")
+            lease.use(clock)
+            yield locator, vector
+        if pos != len(body):
+            raise ValueError("unexpected vector data")
+    except (InvalidTag, TypeError, ValueError, IndexError, KeyError, struct.error):
+        raise UpmsError("payload_unavailable", reason="embedding_segment") from None
+
+
+def best(query, candidates, k):
+    """Group by original chunk before taking top k. Exact dot products on normalized vectors."""
+    scores = {}
+    for locator, vector in candidates:
+        score = float(query @ vector)
+        key = locator.revision, locator.chunk
+        prior = scores.get(key)
+        if prior is None or score > prior[0] or (score == prior[0] and
+                (locator.representation, locator.rendering or "") <
+                (prior[1].representation, prior[1].rendering or "")):
+            scores[key] = (score, locator)
+    return sorted(scores.values(), key=lambda hit: (-hit[0], hit[1].revision, hit[1].chunk))[:k]
+
+
+def published_vectors(conn, jobs, scope, version, eligible):
+    """Read one snapshot's compatible A bodies, checking all span and rendering inputs.
+
+    The caller fixes the authorization and lineage population. Incompatible,
+    missing and corrupt bodies are surfaced for canonical delta evaluation.
+    """
+    tenant = jobs.tenant
+    segments = index.published(conn, tenant, scope, "A")
+    for segment in segments:
+        if segment.version != version.identity:
+            yield segment, "version", ()
+            continue
+        parts = segment_body(conn, tenant, segment)
+        if parts is None:
+            yield segment, "missing", ()
+            continue
+        if embedding.policy(conn, tenant, scope) is None:
+            yield segment, "processor_ineligible", ()
+            continue
+        yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible)
+
+
+def _eligible_vectors(conn, jobs, segment, parts, eligible):
+    tenant = jobs.tenant
+    # Correction/redaction and rendering dependencies are enforced by the
+    # same canonical eligibility views used when rebuilding lexical segments.
+    surviving = {span.ref for span in lexical.spans(conn, tenant, segment.scope, 1, segment.last)}
+    lease = jobs.segment_key(conn, segment)
+    for locator, vector in vectors(tenant, segment, parts, lease, jobs.clock):
+        if locator.survives(surviving) and eligible(locator):
+            lease.use(jobs.clock)
+            yield locator, vector
+
+
+def rewrite(jobs, txn, previous, parts):
+    conn, tenant = txn.conn, txn.tenant_id
+    replacement = replace(previous, identity=jobs.new_segment_key_id(txn, previous.scope))
+    old_key = jobs.segment_key(conn, previous)
+    new_key = jobs.segment_key(conn, replacement)
+    builder = Builder(tenant, replacement)
+    with lexical.statement_deadline(conn, min(old_key.deadline, new_key.deadline), jobs.clock):
+        surviving = {span.ref for span in lexical.spans(conn, tenant, previous.scope, 1, previous.last)}
+        for locator, vector in vectors(tenant, previous, parts, old_key, jobs.clock):
+            if locator.survives(surviving):
+                builder.add(locator, vector, new_key.use(jobs.clock))
+        parts = builder.seal(new_key.use(jobs.clock))
+        new_key.use(jobs.clock)
+        return replacement, parts
+
+
+def ready_scopes(conn, tenant):
+    """The served version is ready only if its policy, bodies and segment keys exist."""
+    return {scope for scope, in conn.execute(
+        "SELECT r.scope_id FROM serving.a_ready r"
+        " JOIN canonical.scope sc USING (tenant_id, scope_id)"
+        " JOIN canonical.scope_config cfg ON (cfg.tenant_id, cfg.scope_id, cfg.revision_no)"
+        "   = (sc.tenant_id, sc.scope_id, sc.config_revision)"
+        " WHERE r.tenant_id = %s AND r.embedding_version = %s AND sc.containment IS NULL"
+        " AND cfg.eligible_processors ? %s AND EXISTS (SELECT 1 FROM canonical.segment s"
+        " WHERE s.tenant_id = r.tenant_id AND s.scope_id = r.scope_id"
+        " AND s.embedding_version = r.embedding_version AND s.state = 'published')"
+        " AND NOT EXISTS (SELECT 1 FROM canonical.segment s"
+        " WHERE s.tenant_id = r.tenant_id AND s.scope_id = r.scope_id"
+        " AND s.embedding_version = r.embedding_version AND s.state = 'published'"
+        " AND (NOT EXISTS (SELECT 1 FROM serving.a_body b WHERE b.segment_id = s.segment_id"
+        "     AND b.tenant_id = s.tenant_id AND b.scope_id = s.scope_id"
+        "     AND b.summary IS NOT NULL AND b.statistics IS NOT NULL)"
+        " OR NOT EXISTS (SELECT 1 FROM canonical.key_inventory k WHERE k.tenant_id = s.tenant_id"
+        "     AND k.key_kind = 'segment' AND k.subject_ref = s.segment_id AND k.state = 'live')))",
+        (tenant, embedding.SERVED.identity, embedding.PROCESSOR))}
+
+
+def queue_rewrite(txn, scope, target):
+    """A correction retains old fidelity but schedules erasure of affected A representations."""
+    txn.conn.execute(
+        "INSERT INTO serving.a_rewrite (tenant_id, scope_id, segment_id)"
+        " SELECT DISTINCT s.tenant_id, s.scope_id, s.segment_id FROM canonical.segment s"
+        " JOIN canonical.record r ON r.tenant_id = s.tenant_id AND r.home_scope = s.scope_id"
+        " AND r.commit_position BETWEEN s.first_position AND s.covered_watermark"
+        " WHERE s.tenant_id = %s AND s.scope_id = %s AND s.tier = 'A' AND s.state = 'published'"
+        " AND (r.revision_id = %s OR EXISTS (SELECT 1 FROM canonical.rendering ren"
+        " WHERE ren.tenant_id = r.tenant_id AND ren.revision_id = r.revision_id"
+        " AND (ren.of_revision = %s OR ren.edit_link_refs ? %s))) ON CONFLICT DO NOTHING",
+        (txn.tenant_id, scope, target, target, target))

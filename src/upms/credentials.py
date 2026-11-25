@@ -113,7 +113,7 @@ def _now() -> _dt.datetime:
 # ==================================================================== upms init
 
 def provision(committer, kms, places: CredentialPlaces, *, quota_bytes: int,
-              narrative_language: str = "en") -> dict:
+              narrative_language: str = "en", embedding_enabled: bool = False) -> dict:
     """The credential part of ``upms init`` and the tenant bootstrap (§4.2)."""
     if kms.get_secret(SERVER_KEY_SECRET) is not None:
         raise UpmsError("plan_invalid", reason="already_provisioned")
@@ -124,7 +124,8 @@ def provision(committer, kms, places: CredentialPlaces, *, quota_bytes: int,
         _write_secret(places.path(p), secret)
     return bootstrap.init_tenant(committer, server_key=key, owner_credential=issued[OWNER],
                                  service_credentials={s: issued[s] for s in bootstrap.SERVICES},
-                                 quota_bytes=quota_bytes, narrative_language=narrative_language)
+                                 quota_bytes=quota_bytes, narrative_language=narrative_language,
+                                 embedding_enabled=embedding_enabled)
 
 
 # ==================================================================== restore (§14.7)

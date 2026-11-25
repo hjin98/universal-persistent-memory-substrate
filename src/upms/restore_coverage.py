@@ -1,6 +1,8 @@
 """The restore gap and tier availability on assembled inspection surfaces (D-123)."""
 from datetime import timezone
 
+from . import similarity
+
 
 def gap_lines(conn, tenant, *, limit=None):
     lines = []
@@ -27,6 +29,8 @@ def tiers(conn, tenant, scopes):
         ready, = conn.execute(f"SELECT count(*) FROM serving.{tier}_ready WHERE tenant_id = %s"
                               " AND scope_id = ANY(%s)", (tenant, scopes)).fetchone()
         state[tier.upper()] = "available" if scopes and ready == len(set(scopes)) else "unavailable"
+    if scopes and set(scopes) <= similarity.ready_scopes(conn, tenant):
+        state["A"] = "available"
     return state
 
 

@@ -1,0 +1,271 @@
+"""Increment 10b offline development evidence. Model fixtures are never downloaded."""
+from __future__ import annotations
+
+from dataclasses import replace
+import os
+from pathlib import Path
+import random
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from upms import chunks, config, coordination, embedding, index, lexical, similarity
+from upms.errors import UpmsError
+
+MODEL_DIR = os.environ.get("UPMS_E5_DIR")
+NO_MODEL = "UPMS_E5_DIR is unset; the pinned local E5 files are required"
+CHANNEL = "direct_entry"
+
+
+def bind(segment, parts):
+    return replace(segment, summary_ref=index.digest(parts[1]), stats_ref=index.digest(parts[2]))
+
+
+class Contracts(unittest.TestCase):
+    def test_CH1_every_constituent_names_a_different_embedding_version(self):
+        incumbent = embedding.SERVED
+        self.assertEqual(incumbent.number, 1)
+        for field, value in {
+            "model_revision": "another", "model_hash": "another", "tokenizer_hash": "another",
+            "numeric": "float16", "query_prefix": "select: ", "passage_prefix": "passage: ",
+            "header": "other", "header_maximum": 50, "chunker": "other", "target": 199,
+            "maximum": 255, "overlap": 31, "renderings": True, "pooling": "unnormalized",
+        }.items():
+            with self.subTest(field=field):
+                self.assertNotEqual(replace(incumbent, **{field: value}).identity, incumbent.identity)
+        self.assertNotEqual(incumbent.identity, embedding.VERSIONS[2].identity)
+
+    def test_CH2_model_location_is_attributed_configuration(self):
+        raw = config.render(tenant="tenant", data_dir="/data", socket="/run/upms.sock",
+                            pg_socket_dir="/run/pg", pg_bin="/bin", owner_dir="/owner",
+                            service_dir="/service", embedding_model_dir="/models/e5/onnx")
+        cfg = config.parse(raw)
+        self.assertEqual(cfg.embedding_model_dir, "/models/e5/onnx")
+        self.assertEqual(cfg.settings()["embedding_model_dir"], cfg.embedding_model_dir)
+        with self.assertRaises(config.ConfigError):
+            config.parse(raw.replace(b"/models/e5/onnx", b"models/e5/onnx"))
+
+    def test_V23_inclusive_threshold_and_three_exact_criteria(self):
+        for left, right, expected in [
+            ("Ｎｏｄｅ", "node", "normalized_equality"),
+            ("dbabc", "dbaxy", "edit_distance"),
+            ("filesystem interface", "filesystem endpoint", "shared_tokens"),
+            ("dbabc", "dbxyz", None),
+        ]:
+            self.assertEqual(coordination.similarity_criterion(left, right), expected)
+        for score, expected in [(0.84, None), (0.849999, None), (0.85, "label_embedding")]:
+            self.assertEqual(coordination.similarity_criterion("db-choice", "database", label_score=lambda *_: score),
+                             expected)
+
+    def test_V30_X27_flat_groups_before_topk_and_uses_stable_ties(self):
+        def candidate(revision, chunk, score, representation="original"):
+            locator = similarity.Locator(revision, chunk, 0, 1, ((0, 0, 1),), 0, representation, 2)
+            return locator, np.array([score], dtype=np.float32)
+
+        data = [candidate("b", 1, .4), candidate("b", 1, .98, "rendering"),
+                candidate("b", 1, .99, "rendering"), candidate("a", 1, .9),
+                candidate("a", 0, .9), candidate("c", 0, .9)]
+        hits = similarity.best(np.ones(1, dtype=np.float32), data, 3)
+        self.assertEqual([(loc.revision, loc.chunk, loc.representation) for _, loc in hits],
+                         [("b", 1, "rendering"), ("a", 0, "original"), ("a", 1, "original")])
+
+    def test_CH2_vector_encryption_binds_version_and_expires_at_lease(self):
+        seg = index.Segment("segment", "scope", 1, 2, 1, embedding.SERVED.identity, tier="A")
+        loc = similarity.Locator("revision", 2, 3, 8, ((0, 3, 8),), 0, "original", 1)
+        vector = np.arange(384, dtype="<f4")
+        key = b"K" * 32
+        builder = similarity.Builder("tenant", seg)
+        builder.add(loc, vector, key)
+        parts = builder.seal(key)
+        seg = bind(seg, parts)
+        self.assertNotIn(vector.tobytes(), parts[0])
+        self.assertNotIn(b"revision", parts[0])
+        lease = lexical.Lease(key, 60)
+        decoded = list(similarity.vectors("tenant", seg, parts, lease, lambda: 59.9))[0]
+        self.assertEqual(decoded[0], loc)
+        np.testing.assert_array_equal(decoded[1], vector)
+        for changed, candidate_parts, clock in [
+            (seg, (parts[0][:-1], *parts[1:]), 1),
+            (replace(seg, version=embedding.VERSIONS[2].identity), parts, 1),
+            (seg, parts, 60),
+        ]:
+            with self.assertRaises(UpmsError):
+                list(similarity.vectors("tenant", changed, candidate_parts, lease, lambda: clock))
+
+
+@unittest.skipUnless(MODEL_DIR, NO_MODEL)
+class PinnedModel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.binding = embedding.LocalModel(MODEL_DIR)
+        cls.model = cls.binding.get()
+
+    def chunks(self, text, version, spans=None):
+        raw = text.encode()
+        return list(chunks.split(self.model, raw, spans or [(0, 0, len(raw))], embedding.VERSIONS[version]))
+
+    def test_CH1_regions_sections_citations_and_determinism(self):
+        parts = ["先行文字\r\n", "# A\nIntroduction.\n",
+                 "## B\nDetail.\n- outer\n  - nested\n\n| a | b |\n| - | - |\n| 中 | en |\n",
+                 "```python\n# literal\n```\n", "尾巴  \n", "  # C\nDone."]
+        raw = "".join(parts).encode()
+        cut = len("先行文字\r\n# A\n".encode())
+        extents = [(0, 0, cut), (1, cut, len(raw))]
+        actual = self.chunks(raw.decode(), 2, extents)
+        self.assertEqual(actual, self.chunks(raw.decode(), 2, extents))
+        self.assertEqual([raw[c.start:c.end].decode() for c in actual], parts)
+        self.assertEqual([c.region for c in actual], list(range(len(parts))))
+        self.assertEqual([[h.text for h in c.headings] for c in actual],
+                         [[], ["A"], ["A", "B"], ["A", "B"], ["A", "B"], ["C"]])
+        self.assertEqual(actual[1].spans, ((0, len(parts[0].encode()), cut),
+                                            (1, cut, len((parts[0] + parts[1]).encode()))))
+        self.assertEqual({c.spans[0][0] for c in self.chunks(raw.decode(), 1, extents)}, {0, 1})
+
+    def test_CH1_matches_independent_fixed_regions_on_1000_seeded_revisions(self):
+        rng = random.Random(108)
+        for sample in range(1000):
+            # The generator supplies its own boundary oracle by construction:
+            # all blocks fit; each block starts a heading, fence or document.
+            suffix = str(rng.randrange(10**5))
+            regions = ["前言 " + suffix + "\n", "# Plan\nExecution.\n",
+                       "## 状态\n下一步；保持。\n", "~~~text\n## literal " + suffix + "\n~~~\n",
+                       "   \n", "# End\nConclusion.\n"]
+            raw = "".join(regions).encode()
+            end = 0
+            expected = []
+            for region in regions:
+                start, end = end, end + len(region.encode())
+                expected.append((start, end))
+            v2 = self.chunks(raw.decode(), 2)
+            self.assertEqual([(c.start, c.end) for c in v2], expected, sample)
+            v1 = self.chunks(raw.decode(), 1)
+            self.assertEqual([(c.start, c.end) for c in v1], [(0, len(raw))], sample)
+            self.assertEqual(v1, self.chunks(raw.decode(), 1), sample)
+            self.assertEqual(v2, self.chunks(raw.decode(), 2), sample)
+
+    def test_CH1_X27_exact_windows_and_utf8_overlong_lines(self):
+        word = "the "
+        text = word * 770 + " "
+        for version in (1, 2):
+            with self.subTest(version=version):
+                found = self.chunks(text, version)
+                self.assertEqual([(c.start, c.end) for c in found],
+                                 [(0, 1023), (895, 1919), (1791, 2815), (2687, len(text))])
+        raw = ("```\n" + "中🙂 " * 500 + "\n```\n   ").encode()
+        actual = self.chunks(raw.decode(), 2)
+        self.assertEqual(actual[-1].end, len(raw))
+        self.assertEqual(actual[0].start, 0)
+        for chunk in actual:
+            self.assertLessEqual(self.model.count(raw[chunk.start:chunk.end].decode()), 256)
+        self.assertTrue(all(a.end >= b.start for a, b in zip(actual, actual[1:])))
+
+    def test_CH1_token_overlap_landing_inside_utf8_scalar_preserves_bytes(self):
+        text = "㌕" * 300
+        raw = text.encode()
+        offsets = self.model.offsets(text)
+        self.assertEqual(offsets[223], offsets[224])
+        for version in (1, 2):
+            first, second, *_ = self.chunks(text, version)
+            self.assertEqual((first.start, first.end, second.start), (0, 255, 222))
+            self.assertEqual(len(raw[second.start:first.end].decode()), 11)
+            self.assertLessEqual(self.model.count(raw[first.start:first.end].decode()), 256)
+
+    def test_CH1_packing_preserves_fitting_units_beyond_target(self):
+        paragraph = "the " * 220 + "\n\n"
+        second = "a " * 215 + "\n"
+        full = paragraph + second
+        self.assertEqual([(c.start, c.end) for c in self.chunks(full, 2)],
+                         [(0, len(paragraph)), (len(paragraph), len(full))])
+        self.assertEqual(len(self.chunks(paragraph, 2)), 1)
+        chinese = "研究" * 160 + "；" + "计划" * 160 + "。"
+        raw = chinese.encode()
+        parts = self.chunks(chinese, 2)
+        boundary = len(("研究" * 160 + "；").encode())
+        self.assertIn(boundary, [c.end for c in parts])
+        self.assertIn(boundary, [c.start for c in parts])
+        self.assertEqual(parts[-1].end, len(raw))
+
+    def test_CH2_model_hash_and_tokenizer_hash_are_verified_before_use(self):
+        self.assertEqual(os.environ.get("ORT_DISABLE_TELEMETRY"), "1")
+        for field in ("MODEL_SHA256", "TOKENIZER_SHA256"):
+            with self.subTest(field=field), patch.object(embedding, field, "0" * 64):
+                with self.assertRaises(UpmsError) as refusal:
+                    embedding.Model(MODEL_DIR)
+                self.assertEqual(refusal.exception.fields["reason"], "embedding_digest")
+
+    def test_CH2_independent_onnx_recomputation_prefix_header_and_renderings(self):
+        from tokenizers import Tokenizer
+        # Set at process launch and before this import in the model loader.
+        import onnxruntime as ort
+
+        tokenizer = Tokenizer.from_file(str(Path(MODEL_DIR, "tokenizer.json")))
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        session = ort.InferenceSession(str(Path(MODEL_DIR, "model.onnx")), options,
+                                       providers=["CPUExecutionProvider"])
+
+        def reference(text):
+            e = tokenizer.encode(text)
+            tokens = np.array([e.ids], dtype=np.int64)
+            outputs = session.run(None, {"input_ids": tokens, "attention_mask": np.ones_like(tokens),
+                                         "token_type_ids": np.zeros_like(tokens)})
+            h = outputs[0][0].astype(np.float64)
+            mean = h.mean(axis=0)
+            return (mean / np.linalg.norm(mean)).astype(np.float32)
+
+        raw = b"# Recovery\nHe fixed Recovery yesterday."
+        extents = [(0, 0, len(raw))]
+        for version in embedding.VERSIONS.values():
+            inputs = list(similarity.vector_inputs(self.model, raw, "rev", extents, CHANNEL, version))
+            for locator, text, headings in inputs:
+                expected = ("query: " + text if version.number == 1 else
+                            "passage: direct_entry | Recovery\n" + text)
+                actual = self.model.passage(text, CHANNEL, headings, version)
+                self.assertEqual(actual.dtype, np.float32)
+                np.testing.assert_array_equal(actual, reference(expected))
+                self.assertNotIn("Recovery", repr(locator))
+        version = embedding.VERSIONS[2]
+        insertion = " [Bob Lee]"
+        at = raw.index(b"He") + 2
+        rows = list(similarity.vector_inputs(self.model, raw, "rev", extents, CHANNEL, version,
+                                             rendering="render", rendering_span=0,
+                                             edits=[(at, insertion, len(raw))]))
+        locator, text, headings = rows[0]
+        self.assertEqual((locator.revision, locator.rendering, locator.representation), ("rev", "render", "rendering"))
+        rendered = raw[:at].decode() + insertion + raw[at:].decode()
+        self.assertEqual(text, rendered)
+        np.testing.assert_array_equal(self.model.passage(text, CHANNEL, headings, version),
+                                      reference("passage: direct_entry | Recovery\n" + rendered))
+        for version in embedding.VERSIONS.values():
+            np.testing.assert_array_equal(self.model.query("Recovery", version), reference("query: Recovery"))
+
+    def test_CH2_overlong_rendering_has_explicit_model_coverage_failure(self):
+        raw = b"He fixed it yesterday."
+        version = embedding.VERSIONS[2]
+        (_, text, headers), = similarity.vector_inputs(
+            self.model, raw, "rev", [(0, 0, len(raw))], CHANNEL, version, rendering="render",
+            rendering_span=0, edits=[(2, " the" * 600, len(raw))])
+        with self.assertRaises(UpmsError) as refusal:
+            self.model.passage(text, CHANNEL, headers, version)
+        self.assertEqual(refusal.exception.fields["reason"], "embedding_input_too_long")
+
+    def test_CH2_header_prunes_from_the_root_and_preserves_deep_heading(self):
+        text = "# " + "root " * 100 + "\n## Detail\n"
+        path = self.chunks(text, 2)[-1].headings
+        self.assertEqual(embedding.make_header(self.model, CHANNEL, path, 48), "direct_entry | Detail")
+        header = embedding.make_header(self.model, CHANNEL, path[:1], 48)
+        self.assertTrue(header.endswith("root"))
+        self.assertLessEqual(self.model.count(header), 48)
+
+    def test_T55_V23_pinned_label_pairs_and_cross_language_query_branch(self):
+        scores = embedding.Labels(self.binding).score
+        for left, right, expected in [
+            ("db-choice", "database", "label_embedding"),
+            ("database", "数据库", "label_embedding"),
+            ("apple", "pear", None),
+        ]:
+            self.assertIsNone(coordination.similarity_criterion(left, right))
+            self.assertEqual(coordination.similarity_criterion(left, right, label_score=scores), expected)
+        self.assertGreater(float(self.model.query("rollback plan") @ self.model.query("回滚计划")), 0.85)

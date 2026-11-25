@@ -1,0 +1,183 @@
+"""Pinned local E5 transformation and the two D4 §9.7 embedding versions."""
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from threading import Lock
+
+from . import canonical
+from .errors import UpmsError
+
+MODEL_REVISION = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
+MODEL_SHA256 = "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
+TOKENIZER_SHA256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+PROCESSOR = "upms.e5"
+# The pilot has no accepted bindings for restriction tags on model inputs.
+SATISFIED_TAGS = frozenset()
+DIMENSIONS = 384
+MODEL_LIMIT = 512
+LABEL_THRESHOLD = 0.85
+
+
+@dataclass(frozen=True)
+class Version:
+    number: int
+    chunker: str
+    target: int
+    maximum: int
+    overlap: int
+    passage_prefix: str
+    header: str
+    header_maximum: int
+    renderings: bool
+    model_revision: str = MODEL_REVISION
+    model_hash: str = MODEL_SHA256
+    tokenizer_hash: str = TOKENIZER_SHA256
+    numeric: str = "float32"
+    query_prefix: str = "query: "
+    pooling: str = "p7_masked_mean_l2"
+
+    @property
+    def identity(self):
+        return f"e5-{self.number}-" + hashlib.sha256(canonical.dumps(asdict(self))).hexdigest()
+
+
+VERSIONS = {
+    1: Version(1, "span_windows", 256, 256, 32, "query: ", "none", 0, False),
+    2: Version(2, "structural_regions", 200, 256, 32, "passage: ", "channel_heading_path", 48, True),
+}
+SERVED = VERSIONS[1]
+
+
+def _verified(directory, name, expected):
+    # Pass the verified bytes themselves to the parser, so a replaced path
+    # cannot change the file between verification and loading.
+    with (Path(directory) / name).open("rb") as source:
+        data = source.read((512 << 20) + 1)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise UpmsError("payload_unavailable", reason="embedding_digest")
+    return data
+
+
+class Model:
+    def __init__(self, directory):
+        os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        try:
+            from tokenizers import Tokenizer
+
+            model = _verified(directory, "model.onnx", MODEL_SHA256)
+            tokenizer = _verified(directory, "tokenizer.json", TOKENIZER_SHA256)
+            self.tokenizer = Tokenizer.from_str(tokenizer.decode("utf-8"))
+            self.tokenizer.no_truncation()
+            self.tokenizer.no_padding()
+            import onnxruntime as ort
+
+            ort.disable_telemetry_events()
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            options.log_severity_level = 4
+            self.session = ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
+            self.inputs = {item.name for item in self.session.get_inputs()}
+        except UpmsError:
+            raise
+        except Exception:
+            # Native exceptions can carry paths or input diagnostics.
+            raise UpmsError("payload_unavailable", reason="embedding_model") from None
+
+    def count(self, text):
+        return len(self.tokenizer.encode(text, add_special_tokens=False).ids)
+
+    def offsets(self, text):
+        return self.tokenizer.encode(text, add_special_tokens=False).offsets
+
+    def embed(self, text):
+        import numpy as np
+
+        try:
+            encoded = self.tokenizer.encode(text)
+            if len(encoded.ids) > MODEL_LIMIT:
+                raise UpmsError("payload_unavailable", reason="embedding_input_too_long")
+            ids = np.asarray([encoded.ids], dtype=np.int64)
+            mask = np.asarray([encoded.attention_mask], dtype=np.int64)
+            feeds = {"input_ids": ids, "attention_mask": mask}
+            if "token_type_ids" in self.inputs:
+                feeds["token_type_ids"] = np.zeros_like(ids)
+            hidden = self.session.run(None, feeds)[0]
+            mean = (hidden * mask[..., None]).sum(1) / mask.sum(1, keepdims=True)
+            vector = (mean / np.linalg.norm(mean, axis=1, keepdims=True))[0].astype("<f4")
+            if vector.shape != (DIMENSIONS,) or not np.isfinite(vector).all():
+                raise ValueError("invalid embedding")
+            return vector
+        except UpmsError:
+            raise
+        except Exception:
+            raise UpmsError("payload_unavailable", reason="embedding_inference") from None
+
+    def query(self, text, version=SERVED):
+        return self.embed(version.query_prefix + text)
+
+    def passage(self, text, channel, headings, version):
+        header = make_header(self, channel, headings, version.header_maximum) + "\n" if version.header_maximum else ""
+        return self.embed(version.passage_prefix + header + text)
+
+
+def make_header(tokenizer, channel, headings, maximum):
+    parts = [heading.text for heading in headings]
+    while parts:
+        result = channel + " | " + " > ".join(parts)
+        if tokenizer.count(result) <= maximum:
+            return result
+        if len(parts) == 1:
+            # Keep the deepest heading's rightmost suffix when it alone is long.
+            offsets = tokenizer.offsets(parts[0])
+            for start, _ in offsets[max(0, len(offsets) - maximum):]:
+                result = channel + " | " + parts[0][start:]
+                if tokenizer.count(result) <= maximum:
+                    return result
+        parts.pop(0)
+    return channel
+
+
+class LocalModel:
+    """A configured model is loaded lazily once per process."""
+    def __init__(self, directory):
+        self.directory = directory
+        self.model = None
+        self.lock = Lock()
+
+    def get(self):
+        if self.directory is None:
+            raise UpmsError("processor_ineligible")
+        with self.lock:
+            if self.model is None:
+                self.model = Model(self.directory)
+            return self.model
+
+
+def policy(conn, tenant, scope):
+    """Return the policy revision only where the exact local processor is eligible."""
+    row = conn.execute(
+        "SELECT c.revision_no FROM canonical.scope s JOIN canonical.scope_config c"
+        " ON (s.tenant_id, s.scope_id, s.config_revision) = (c.tenant_id, c.scope_id, c.revision_no)"
+        " WHERE s.tenant_id = %s AND s.scope_id = %s AND s.containment IS NULL"
+        " AND c.eligible_processors ? %s", (tenant, scope, PROCESSOR)).fetchone()
+    return row[0] if row else None
+
+
+class Labels:
+    """Invocation-local label embeddings, discarded with the comparison."""
+    def __init__(self, model):
+        self.model = model
+        self.vectors = {}
+
+    def vector(self, text):
+        if text not in self.vectors:
+            self.vectors[text] = self.model.get().query(text)
+        return self.vectors[text]
+
+    def score(self, left, right):
+        return float(self.vector(left) @ self.vector(right))

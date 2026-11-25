@@ -59,7 +59,7 @@ def _new_dir(path: str) -> None:
 
 def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, database: str = "upms",
          quota_bytes: int = config.DEFAULT_SCOPE_QUOTA, binding: str = "conservative",
-         allocation_bytes: int = config.DEFAULT_ALLOCATION) -> str:
+         allocation_bytes: int = config.DEFAULT_ALLOCATION, embedding_model_dir: str | None = None) -> str:
     """Provision a new instance; returns the configuration file's path."""
     data_dir, config_dir, runtime_dir = (os.path.abspath(p) for p in (data_dir, config_dir, runtime_dir))
     for p in (data_dir, config_dir, runtime_dir):
@@ -73,7 +73,7 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
     raw = config.render(tenant=tenant, data_dir=data_dir, socket=os.path.join(runtime_dir, "upmsd.sock"),
                         pg_socket_dir=pg_sock, pg_bin=os.path.abspath(pg_bin), database=database,
                         owner_dir=config_dir, service_dir=os.path.join(data_dir, "credentials"),
-                        binding=binding, allocation_bytes=allocation_bytes)
+                        binding=binding, allocation_bytes=allocation_bytes, embedding_model_dir=embedding_model_dir)
     cfg = config.parse(raw)
     user = getpass.getuser()
 
@@ -387,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config-dir")
     p.add_argument("--runtime-dir")
     p.add_argument("--pg-bin", default=os.path.dirname(sys.executable))
+    p.add_argument("--embedding-model-dir")
     p = sub.add_parser("add")
     p.add_argument("text", nargs="?")
     p.add_argument("--file")
@@ -453,14 +454,14 @@ def main(argv: list[str] | None = None) -> int:
     keys = sub.add_parser("keys").add_subparsers(dest="action", required=True)
     keys.add_parser("rotate-scope").add_argument("--scope")
     p = sub.add_parser("rebuild")
-    p.add_argument("--tier", choices=["E1", "E2"], required=True)
+    p.add_argument("--tier", choices=["E1", "E2", "A"], required=True)
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
         data_dir, config_dir, runtime_dir = _init_directories()
         try:
             path = init(data_dir=a.data_dir or data_dir, config_dir=a.config_dir or config_dir,
-                        runtime_dir=a.runtime_dir or runtime_dir, pg_bin=a.pg_bin)
+                        runtime_dir=a.runtime_dir or runtime_dir, pg_bin=a.pg_bin, embedding_model_dir=a.embedding_model_dir)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"upms: initialization failed: {type(error).__name__}", file=sys.stderr)
             return 1

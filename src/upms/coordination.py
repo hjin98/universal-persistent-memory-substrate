@@ -14,6 +14,7 @@ from itertools import combinations
 from cryptography.exceptions import InvalidTag
 from psycopg.types.range import TimestamptzRange
 
+from . import embedding
 from . import authz, bcp47, canonical, capture, crypto, release, rendering, sessions
 from .committer import CommitResult
 from .errors import UpmsError
@@ -49,7 +50,7 @@ def edit_distance(left, right, *, check=None):
     return previous[-1]
 
 
-def similarity_criterion(left, right, *, check=None):
+def similarity_criterion(left, right, *, check=None, label_score=None):
     a, b = normalized(left), normalized(right)
     if not a or not b:
         return None
@@ -59,11 +60,37 @@ def similarity_criterion(left, right, *, check=None):
         return "edit_distance"
     if set(re.findall(r"[^\W_]+", a)) & set(re.findall(r"[^\W_]+", b)):
         return "shared_tokens"
+    if label_score is not None:
+        if check is not None:
+            check()
+        score = label_score(a, b)
+        if check is not None:
+            check()
+        if score >= embedding.LABEL_THRESHOLD:
+            return "label_embedding"
     return None
 
 
-def similar(left, right, *, check=None):
-    return similarity_criterion(left, right, check=check) is not None
+def similar(left, right, *, check=None, label_score=None):
+    return similarity_criterion(left, right, check=check, label_score=label_score) is not None
+
+
+def _label_scores(conn, committer):
+    model = getattr(committer, "label_model", None)
+    if model is None:
+        return lambda *_: None
+    labels = embedding.Labels(model)
+    permissions = {}
+
+    def for_scopes(*scopes):
+        for scope in scopes:
+            if scope not in permissions:
+                permissions[scope] = embedding.policy(conn, committer.tenant_id, scope) is not None
+            if not permissions[scope]:
+                return None
+        return labels.score
+
+    return for_scopes
 
 
 def _invalid(reason):
@@ -422,10 +449,22 @@ def _offer(txn, caller, scope, kind, key):
         if known is None:
             raise UpmsError("not_found_or_unauthorized")
         terms = known.terms()
+        labels = list(known.labels.values())
+        label_scope = known.scope
     else:
         terms = [key.get("label", key.get("identifier"))]
-    refs = [revision for revision, other, _, _, _ in _open_rows(txn.conn, txn._committer, caller, kind)
-            if any(similar(term, label) for term in terms for label in other.terms())]
+        labels = [key["label"]] if "label" in key else []
+        label_scope = scope
+    scores = _label_scores(txn.conn, txn._committer)
+    refs = []
+    for revision, other, _, _, other_scope in _open_rows(txn.conn, txn._committer, caller, kind):
+        if any(similar(term, value) for term in terms for value in other.terms()):
+            refs.append(revision)
+            continue
+        score = scores(scope, label_scope, other_scope) if labels else None
+        if score is not None and any(similarity_criterion(label, other_label, label_score=score)
+                                     for label in labels for other_label in other.labels.values()):
+            refs.append(revision)
     return {"offer": {"scope": scope, "kind": kind, "key": key, "session_id": caller.session_id,
                       "similar_open_records": refs}}
 
@@ -797,7 +836,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         records.append(ProjectedRecord(rev, content, sources, rev if key_deleted else key_id,
                                        rev if key_deleted else key_rev, key, scope, value))
 
-    relations = _relationships(records, check, revision)
+    relations = _relationships(records, check, revision, label_scores=_label_scores(conn, committer))
 
     for act, target, status, owner, session in conn.execute(
             "SELECT a.revision_id, a.target_ref, a.requested_status, r.owner, a.session_id"
@@ -828,7 +867,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         yield row.revision, row.content, row.sources, row.scope
 
 
-def _relationships(records, check, revision=None):
+def _relationships(records, check, revision=None, *, label_scores=None):
     open_rows, relations = [], {}
     target = None
     for row in records:
@@ -863,7 +902,9 @@ def _relationships(records, check, revision=None):
         key, other_key = first.key, second.key
         if not same and key is not None and other_key is not None:
             if key.system is None and other_key.system is None and any(
-                    similar(a, b, check=check) for a in key.labels.values() for b in other_key.labels.values()):
+                    similar(a, b, check=check, label_score=label_scores(key.scope, other_key.scope)
+                            if label_scores else None)
+                    for a in key.labels.values() for b in other_key.labels.values()):
                 first_rel.duplicate(second.revision, other_key.revision)
                 if second_rel is not None:
                     second_rel.duplicate(first.revision, key.revision)

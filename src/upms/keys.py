@@ -487,7 +487,7 @@ def _derived_in_use(conn, tenant, kind, subject, version):
         params = (tenant, subject, version)
         return any(conn.execute(query, params).fetchone() is not None for query in (
             "SELECT 1 FROM canonical.segment WHERE tenant_id = %s AND scope_id = %s AND index_key_version = %s"
-            " AND state IN ('building','published') LIMIT 1",
+            " AND tier <> 'A' AND state IN ('building','published') LIMIT 1",
             "SELECT 1 FROM serving.e1_ready WHERE tenant_id = %s AND scope_id = %s AND key_version = %s",
             "SELECT 1 FROM serving.e2_ready WHERE tenant_id = %s AND scope_id = %s AND key_version = %s",
             "SELECT 1 FROM canonical.key_registry_entry WHERE tenant_id = %s AND scope = %s"

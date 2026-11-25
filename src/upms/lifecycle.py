@@ -106,6 +106,9 @@ def _control(txn, state, principal, control, kind):
             "SELECT 1 FROM canonical.session WHERE tenant_id = %s AND session_id = %s",
             (txn.tenant_id, state["actor_session"])).fetchone() is not None:
         release.exposure_edge(txn, control, state["actor_session"])
+    if kind == "correction":
+        from .similarity import queue_rewrite
+        queue_rewrite(txn, scope, target)
     txn.advance_epoch(scope)
     txn.outbox(kind + "_applied", [control, *([state["replacement"]] if state.get("replacement") else [])])
 

@@ -106,7 +106,7 @@ class Builder:
 def published(conn, tenant: str, scope: str, tier="E1") -> list[Segment]:
     return [Segment(*row) for row in conn.execute(
         "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
-        " coalesce(analyzer_version, extractor_version), summary_ref, stats_ref, tier FROM canonical.segment"
+        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier FROM canonical.segment"
         " WHERE tenant_id = %s AND scope_id = %s AND tier = %s AND state = 'published'"
         " ORDER BY first_position, covered_watermark, segment_id", (tenant, scope, tier))]
 

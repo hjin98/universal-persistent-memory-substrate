@@ -26,6 +26,7 @@ SUPPORT_TABLES = {"principal", "session", "result_record",
                   "e1_pruning_incident", # a detected false-negative prune (§9.3; reading I-90)
                   "checkpoint_reference",  # authored citation identities (§12.6)
                   "restore_continuity"}      # step 2's attestation can precede the restore record
+A_SERVING_TABLES = {"a_body", "a_ready", "a_rebuild", "a_rewrite"}
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 
 
@@ -38,6 +39,15 @@ class AppliedSchema(DbCase):
             "SELECT tablename FROM pg_tables WHERE schemaname = 'canonical'")}
         self.assertEqual(tables, SPEC_TABLES | SUPPORT_TABLES)
         self.assertEqual(self.sql("SELECT to_regclass('upms_meta.replica_resync') IS NOT NULL"), [(True,)])
+
+    def test_A_private_staging_and_core_owned_publication(self):
+        names = self.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'serving' AND tablename LIKE 'a_%'")
+        self.assertEqual({name for name, in names}, A_SERVING_TABLES)
+        for table in ("a_ready", "a_rebuild", "a_rewrite"):
+            self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', %s, 'INSERT')",
+                                      (f"serving.{table}",)), [(False,)])
+        self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', 'serving.a_body', 'INSERT')"), [(True,)])
+        self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', 'serving.a_body', 'UPDATE')"), [(False,)])
 
     def test_deletion_metadata_is_core_private_and_ingestion_has_no_content_hash(self):
         for column in ("deletion_binding", "deletion_receipt", "related_revisions"):

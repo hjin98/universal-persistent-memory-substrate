@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import bootstrap, capture, release
+from . import bootstrap, capture, embedding, release
 from .errors import UpmsError
 from .ids import is_id, new_id
 from .logged import PermissionRevision, Prepared
@@ -21,8 +21,8 @@ class ScopeConfig(PermissionRevision):
                 or type(args["quota_bytes"]) is not int or not 0 < args["quota_bytes"] < 2**63):
             raise UpmsError("plan_invalid", reason="scope_config")
         processors, grant = args["eligible_processors"], args["default_session_grant"]
-        if (not isinstance(processors, list) or any(p != capture.LANGUAGE_PROCESSOR for p in processors)
-                or len(processors) > 1 or not isinstance(grant, dict) or grant.keys() != bootstrap.DEFAULT_SESSION_GRANT.keys()
+        if (not isinstance(processors, list) or any(p not in (capture.LANGUAGE_PROCESSOR, embedding.PROCESSOR)
+                for p in processors) or len(set(processors)) != len(processors) or not isinstance(grant, dict) or grant.keys() != bootstrap.DEFAULT_SESSION_GRANT.keys()
                 or any(type(value) is not bool for value in grant.values())):
             raise UpmsError("plan_invalid", reason="scope_config")
         return args

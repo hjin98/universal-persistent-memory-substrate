@@ -1,4 +1,4 @@
-"""The E1 and E2 worker process (D4 §§3.1, 3.2, 9.3, 9.6).
+"""The E1, E2 and A worker process (D4 §§3.1, 3.2, 9.3, 9.6).
 
 Run with `python -m upms.worker --config PATH`. It reads only its own service
 credential, uses the worker database role and obtains the job's keys from upmsd.
@@ -17,7 +17,7 @@ from threading import Condition, Event, Thread
 import psycopg
 from cryptography.exceptions import InvalidTag
 
-from . import config, credentials, e2, index, lexical
+from . import config, credentials, e2, embedding, index, lexical, similarity
 from .client import IndexClient
 from .errors import UpmsError
 from .index_jobs import AGE_TRIGGER, SPAN_TRIGGER, table, worker_lock
@@ -83,10 +83,11 @@ def _release_failure_frames(error: BaseException) -> None:
 
 class Worker:
     def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic, watchdog_grace=0.5,
-                 admit_staging=False):
+                 admit_staging=False, model=None):
         self.tenant, self.conninfo, self.store = tenant, conninfo, store
         self.client, self.clock = client, clock
         self.admit_staging = admit_staging
+        self.model = model or embedding.LocalModel(None)
         if not 0 <= watchdog_grace <= 5:
             raise ValueError("invalid watchdog grace")
         self.watchdog_grace = watchdog_grace
@@ -99,8 +100,10 @@ class Worker:
         result = self.client.call("index_key", **({"unit": unit} if unit is not None else {}))
         return lexical.Lease(bytes.fromhex(result["key"]), result["deadline"])
 
-    def build(self, scope, mode, *, before_publish=None, tier="E1", lane=None):
+    def build(self, scope, mode, *, before_publish=None, tier="E1", lane=None, embedding_version=1):
         """Take the scope's worker lock, stage one immutable body, then submit publication."""
+        if tier == "A" and lane is None:
+            lane = "ordinary"
         with psycopg.connect(self.conninfo, autocommit=True) as c:
             if not self._lock_scope(c, scope, tier):
                 return None
@@ -109,6 +112,8 @@ class Worker:
                 binding = {} if tier == "E1" else {"tier": tier}
                 if lane is not None:
                     binding["lane"] = lane
+                if tier == "A":
+                    binding["embedding_version"] = embedding_version
                 seg = index.Segment(**self.client.call("index_begin", scope=scope, mode=mode, **binding))
                 self._stage(c, seg)
                 if before_publish is not None:
@@ -130,7 +135,8 @@ class Worker:
 
     def _stage(self, conn, segment):
         with _LeaseWatchdog(self.clock, self.watchdog_grace) as watchdog:
-            parts = self._seal(conn, segment, watchdog)
+            parts = (self._seal_a(conn, segment, watchdog) if segment.tier == "A"
+                     else self._seal(conn, segment, watchdog))
         if self.admit_staging:
             self.client.call("index_stage", bytes=sum(map(len, parts)))
         conn.execute(f"INSERT INTO {table(segment.tier, 'body')}"
@@ -181,6 +187,59 @@ class Worker:
         del index_lease
         return parts
 
+    def _seal_a(self, conn, segment, watchdog):
+        model = self.model.get()
+        version = next(v for v in embedding.VERSIONS.values() if v.identity == segment.version)
+        builder = similarity.Builder(self.tenant, segment)
+        rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
+        for unit, group in groupby(rows, key=lambda span: span.revision):
+            span = next(group)
+            if span.original_revision is not None and not version.renderings:
+                continue
+            self._embed_unit(builder, span, unit, model, version, watchdog)
+        segment_lease = self._lease()
+        watchdog.hold(segment_lease)
+        parts = builder.seal(segment_lease.use(self.clock))
+        segment_lease.use(self.clock)
+        return parts
+
+    def _embed_unit(self, builder, span, unit, model, version, watchdog):
+        unit_lease = self._lease(unit)
+        watchdog.hold(unit_lease)
+        fields = self._fields(unit, lambda: unit_lease.use(self.clock))
+        original = fields["revision"]
+        source_lease = unit_lease if original == unit else self._lease(original)
+        watchdog.hold(unit_lease, source_lease)
+        raw = lexical.payload(self.store, self.tenant, fields["payload"], source_lease, self.clock)
+        segment_lease = self._lease()
+        watchdog.hold(unit_lease, source_lease, segment_lease)
+        for locator, text, headings in similarity.vector_inputs(
+                model, raw, original, fields["spans"], fields["channel"], version,
+                rendering=span.revision if span.original_revision is not None else None,
+                rendering_span=span.original_span, edits=fields["edits"]):
+            unit_lease.use(self.clock)
+            source_lease.use(self.clock)
+            vector = model.passage(text, fields["channel"], headings, version)
+            unit_lease.use(self.clock)
+            source_lease.use(self.clock)
+            builder.add(locator, vector, segment_lease.use(self.clock))
+            segment_lease.use(self.clock)
+            del vector, text, headings
+        unit_lease.use(self.clock)
+        source_lease.use(self.clock)
+        del raw, fields, unit_lease, source_lease, segment_lease
+        watchdog.hold()
+
+    def _fields(self, unit, check):
+        encoded = bytearray()
+        offset = 0
+        while offset is not None:
+            check()
+            page = self.client.call("index_fields", unit=unit, offset=offset)
+            encoded.extend(bytes.fromhex(page["chunk"]))
+            offset = page["next_offset"]
+        return json.loads(encoded)
+
     def _extract(self, builder, spans, text, unit_lease, index_lease):
         try:
             encoded = bytearray()
@@ -201,7 +260,7 @@ class Worker:
             raise UpmsError("payload_unavailable", reason="extraction_input") from None
 
 
-def _serve_lane(cfg, lane, stop=None):
+def _serve_lane(cfg, lane, stop=None, model=None):
     store = None
     try:
         places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
@@ -210,7 +269,7 @@ def _serve_lane(cfg, lane, stop=None):
             success = True
             try:
                 with IndexClient(cfg.socket, places) as client:
-                    worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client, admit_staging=True)
+                    worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client, admit_staging=True, model=model)
                     response = client.call("index_schedule", spans=SPAN_TRIGGER, seconds=AGE_TRIGGER, lane=lane)
                     for job in response["work"]:
                         try:
@@ -245,12 +304,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         cfg = config.load(args.config)
+        model = embedding.LocalModel(cfg.embedding_model_dir)
         if args.once:
             # The ordinary lane leaves the oldest entry for the sweep.
-            results = [_serve_lane(cfg, lane) for lane in ("ordinary", "sweep")]
+            results = [_serve_lane(cfg, lane, model=model) for lane in ("ordinary", "sweep")]
             return int(not all(results))
         stop = Event()
-        runners = [Thread(target=_serve_lane, args=(cfg, lane, stop), daemon=True)
+        runners = [Thread(target=_serve_lane, args=(cfg, lane, stop, model), daemon=True)
                    for lane in ("ordinary", "sweep")]
         for runner in runners:
             runner.start()

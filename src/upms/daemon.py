@@ -71,6 +71,7 @@ from dataclasses import dataclass, field
 
 import psycopg
 
+from . import embedding
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
 from . import hostcheck, mirror, resources
 from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, purge, release, sessions
@@ -141,7 +142,11 @@ class Instance:
         self.places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
         self.authenticator = credentials.Authenticator(self.core_conninfo, self.kms)
         self.store = ObjectStore(cfg.objects)
-        self.index_jobs = IndexJobs(self.committer, self.store)
+        self.failpoints = failpoints or delivery.Failpoints()
+        self.index_jobs = IndexJobs(self.committer, self.store, model_directory=cfg.embedding_model_dir,
+                                    hook=lambda name: self.failpoints.hit(name))
+        if cfg.embedding_model_dir is not None:
+            self.committer.label_model = embedding.LocalModel(cfg.embedding_model_dir)
         self.projection = overview.consumer(self.committer)
         # Reference tokens from the pinned encoding file; without it no agent-facing result can be
         # sized, so none is released (reading I-74).
@@ -151,7 +156,6 @@ class Instance:
             except refsize.TokenizerUnavailable:
                 _log("tokenizer_unavailable")
         self.sizer = sizer
-        self.failpoints = failpoints or delivery.Failpoints()
         if self.replica is not None:
             self.replica.hook = self.failpoints.hit
         self.delivery = delivery.Delivery(self.committer, sizer, self.failpoints) if sizer is not None else None
@@ -540,6 +544,10 @@ class Connection:
                                                  or bool(work) and result["processing"]["capture_in_flight"] > 0)
             result["coverage"] = {"unindexed_spans": {
                 tier: sum(job["pending_spans"] for job in work if job.get("tier", "E1") == tier) for tier in VERSIONS}}
+            result["coverage"]["unindexed_spans"]["A"] = inst.index_jobs.unprocessed_embeddings(conn)
+            if not inst.cfg.embedding_model_dir:
+                result["a"] = {scope: "unavailable" for scope in result["a"]}
+            result["coverage"]["embedding_version"] = embedding.SERVED.identity
             result["storage_growth_by_month"] = [
                 {"month": month, "records": records, "retained_payload_bytes": int(payload_bytes)}
                 for month, records, payload_bytes in conn.execute(
@@ -1317,8 +1325,12 @@ class Connection:
         scope, mode = args.get("scope"), args.get("mode")
         tier = args.get("tier", "E1")
         lane = args.get("lane")
-        if (set(args) - {"scope", "mode", "tier", "lane"} or not is_id(scope) or mode not in MODES
-                or tier not in tuple(VERSIONS) or lane not in (None, "ordinary", "sweep")):
+        version = args.get("embedding_version", embedding.SERVED.number)
+        if (set(args) - {"scope", "mode", "tier", "lane", "embedding_version"} or not is_id(scope)
+                or mode not in MODES or tier not in tuple(VERSIONS) or lane not in (None, "ordinary", "sweep")
+                or (tier == "A" and lane is None)
+                or ("embedding_version" in args and (tier != "A" or type(version) is not int
+                                                     or version not in embedding.VERSIONS))):
             raise UpmsError("plan_invalid", reason="index_job")
         if self.index_job is not None:
             raise UpmsError("revision_conflict", reason="index_job_active")
@@ -1326,7 +1338,7 @@ class Connection:
             self.daemon.processing.enter(lane)
             self.index_lane = (lane, time.monotonic())
         try:
-            self.index_job = self.daemon.instance.index_jobs.begin(scope, mode, tier)
+            self.index_job = self.daemon.instance.index_jobs.begin(scope, mode, tier, version)
         except BaseException:
             self._leave_index_lane()
             raise
@@ -1368,6 +1380,8 @@ class Connection:
         job, self.index_job = self.index_job, None
         self.index_staging.close()  # the worker finished staging before requesting publication
         try:
+            if job.segment.tier == "A":
+                self.daemon.instance.failpoints.hit("processing.after_input_before_outcome")
             self.daemon.instance.index_jobs.publish(job)
         finally:
             self._leave_index_lane()
@@ -1955,7 +1969,7 @@ def bootstrap(cfg: config.Config, *, quota_bytes: int, core_conninfo: str | None
         try:
             ids = credentials.provision(committer, kms,
                                         credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir),
-                                        quota_bytes=quota_bytes)
+                                        quota_bytes=quota_bytes, embedding_enabled=cfg.embedding_model_dir is not None)
             r = config.apply(committer, cfg, owner=ids["owner"], transmitter=ids["services"]["cli"],
                              request_id=new_id())
             if r.outcome != "committed":

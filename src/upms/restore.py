@@ -69,6 +69,7 @@ from cryptography.exceptions import InvalidTag
 from psycopg.types.json import Jsonb
 from psycopg.types.range import Range
 
+from . import embedding, similarity
 from . import archive, authz, backup, credentials as creds, crypto, keys as scope_keys, recovery_log as rl
 from .capture import parse_payload_ref
 from .committer import CommitResult, Committer, Txn, derive_request_key, request_ref
@@ -82,7 +83,7 @@ from .bootstrap import DEFAULT_SESSION_GRANT
 from .capture import LANGUAGE_PROCESSOR
 
 # The processor bindings this slice builds; a review may bind only these (F-R6A-04).
-KNOWN_PROCESSORS = frozenset({LANGUAGE_PROCESSOR})
+KNOWN_PROCESSORS = frozenset({LANGUAGE_PROCESSOR, embedding.PROCESSOR})
 
 FAULT_CLASS = "machine_loss"            # an archive restore (§14.3; reading I-42)
 FAULT_CLASSES = frozenset({FAULT_CLASS, "process_failure", "node_loss", "site_loss", "corruption"})
@@ -1321,6 +1322,10 @@ def status(conn, tenant_id: str, ops: LoggedOperations | None = None) -> dict:
                          " WHERE s.tenant_id = %s", (tenant_id,))}
         if "published" in out[tier].values():
             out["serving_plane"] = "partial"
+    available = similarity.ready_scopes(conn, tenant_id)
+    out["a"] = {scope: "published" if scope in available else "unavailable" for scope in out["e1"]}
+    if available:
+        out["serving_plane"] = "partial"
     st = conn.execute("SELECT restore_id, state, unproven_interval, continuity_candidate, cut_at, archive_id"
                       " FROM upms_meta.restore_state"
                       " WHERE tenant_id = %s ORDER BY started_at DESC LIMIT 1", (tenant_id,)).fetchone()

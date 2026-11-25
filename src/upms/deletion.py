@@ -430,10 +430,13 @@ def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
              ON r.tenant_id = s.tenant_id AND r.home_scope = s.scope_id
              AND r.commit_position BETWEEN s.first_position AND s.covered_watermark
            WHERE s.tenant_id = %s AND s.state = 'published'
-             AND (r.revision_id = ANY(%s) OR (s.tier = 'E2' AND EXISTS (
+             AND (r.revision_id = ANY(%s) OR (s.tier = 'A' AND EXISTS (
+                  SELECT 1 FROM canonical.rendering ren WHERE ren.tenant_id = r.tenant_id
+                  AND ren.revision_id = r.revision_id AND ren.edit_link_refs ?| %s))
+                  OR (s.tier = 'E2' AND EXISTS (
                   SELECT 1 FROM canonical.declaration d WHERE d.tenant_id = r.tenant_id
                   AND d.revision_id = r.revision_id AND d.referent_ref = ANY(%s))))
-           ORDER BY s.segment_id""", (txn.tenant_id, refs, refs)).fetchall()
+           ORDER BY s.segment_id""", (txn.tenant_id, refs, refs, refs)).fetchall()
     scopes.update(scope for _, scope in affected_segments)
     segments = [segment for segment, _ in affected_segments]
     for ref in {*refs, *scopes, *segments}:
@@ -443,7 +446,7 @@ def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
         txn.advance_epoch(s)
     txn.outbox("deletion_barrier", [deletion_id, *refs])
     surfaces = [{"surface": name, "state": "pending"} for name in
-                ("payload", "staging", "canonical_fields", "result_records", "E1", "E2", "caches", "hubs", "keys")]
+                ("payload", "staging", "canonical_fields", "result_records", "E1", "E2", "A", "caches", "hubs", "keys")]
     txn.conn.execute(
         "UPDATE canonical.deletion SET state = 'requested', units = %s, barrier_position = %s,"
         " barrier_at = %s, barrier_cutoff = %s, log_position = %s, surfaces = %s, rewrite_segments = %s,"
@@ -846,7 +849,9 @@ def _status(conn, tenant, caller, row, *, restore_staging=()):
         surfaces.append({"surface": "result_records", "state": state})
     if not any(item["surface"] == "logs" for item in surfaces):
         surfaces.append({"surface": "logs", "state": "content_free"})
-    surfaces.append({"surface": "A", "state": "not_enabled"})
+    if "A" not in observed:
+        # Pending or pre-migration deletions have no recorded A surface.
+        surfaces.append({"surface": "A", "state": "not_enabled"})
     if restore_staging:
         surfaces.extend({"surface": entry["kind"], "state": entry["state"]} for entry in restore_staging)
     outside = _archives_written(conn, tenant, row, backups) or unresolved or staging or restore_staging

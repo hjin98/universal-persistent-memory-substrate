@@ -9,11 +9,11 @@ import psycopg
 from cryptography.exceptions import InvalidTag
 from psycopg.types.json import Jsonb
 
-from . import archive, crypto, deletion, e2, index, keys, lexical
+from . import archive, crypto, deletion, e2, index, keys, lexical, similarity
 from . import mirror
 from .errors import UpmsError
 from .ids import new_id
-from .index_jobs import table, worker_lock
+from .index_jobs import VERSION_FIELD, table, worker_lock
 from .objectstore import ObjectUnavailable
 
 LIVE_STATES = ("requested", "serving_blocked", "purging", "purge_failed")
@@ -38,18 +38,22 @@ def debt(conn, tenant):
              SELECT d.units, d.rewrite_segments FROM canonical.deletion d
              WHERE d.tenant_id = %s AND d.state = ANY(%s)),
            refs AS (SELECT DISTINCT unit->>'ref' ref FROM pending, jsonb_array_elements(units) unit),
-           segments AS (SELECT DISTINCT jsonb_array_elements_text(rewrite_segments) id FROM pending),
+           segments AS (SELECT jsonb_array_elements_text(rewrite_segments) id FROM pending
+                        UNION SELECT segment_id FROM serving.a_rewrite WHERE tenant_id = %s),
            bodies AS (
              SELECT segment_id, octet_length(postings)::bigint + coalesce(octet_length(summary), 0)
                 + coalesce(octet_length(statistics), 0) size FROM serving.e1_body WHERE tenant_id = %s
              UNION ALL
              SELECT segment_id, octet_length(postings)::bigint + coalesce(octet_length(summary), 0)
-                + coalesce(octet_length(statistics), 0) size FROM serving.e2_body WHERE tenant_id = %s)
+                + coalesce(octet_length(statistics), 0) size FROM serving.e2_body WHERE tenant_id = %s
+             UNION ALL
+             SELECT segment_id, octet_length(postings)::bigint + coalesce(octet_length(summary), 0)
+                + coalesce(octet_length(statistics), 0) size FROM serving.a_body WHERE tenant_id = %s)
            SELECT coalesce((SELECT sum(payload_bytes) FROM canonical.event e
                            JOIN refs ON refs.ref = e.revision_id WHERE e.tenant_id = %s), 0) +
                   coalesce((SELECT sum(size) FROM bodies JOIN segments ON segments.id = bodies.segment_id), 0),
                   (SELECT count(*) FROM bodies JOIN segments ON segments.id = bodies.segment_id)""",
-        (tenant, list(LIVE_STATES), tenant, tenant, tenant)).fetchone()
+        (tenant, list(LIVE_STATES), tenant, tenant, tenant, tenant, tenant)).fetchone()
     waiting = conn.execute(
         "SELECT count(*) FROM canonical.deletion d CROSS JOIN LATERAL jsonb_array_elements(d.units) unit"
         " WHERE d.tenant_id = %s AND d.state = ANY(%s) AND d.purged_position IS NULL"
@@ -93,22 +97,41 @@ def _rewrite(txn, jobs, identity):
     conn, tenant = txn.conn, txn.tenant_id
     row = conn.execute(
         "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
-        " coalesce(analyzer_version, extractor_version), summary_ref, stats_ref, tier"
+        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier"
         " FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s AND state = 'published'",
         (tenant, identity)).fetchone()
     if row is None:
         return
     previous = index.Segment(*row)
-    if previous.tier not in ("E1", "E2"):
-        raise UpmsError("payload_unavailable", reason="segment_format")
     relation = table(previous.tier, "body")
-    old = conn.execute(f"SELECT postings FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
+    old = conn.execute(f"SELECT postings, summary, statistics FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
                        (tenant, identity)).fetchone()
     if old is None:
         # Archives omit serving bodies. A fresh build can only select surviving spans.
         conn.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND segment_id = %s",
                      (tenant, identity))
+        if previous.tier == "A":
+            jobs.retire_segment_keys(txn, [identity])
         return
+    if previous.tier == "A":
+        replacement, bodies = similarity.rewrite(jobs, txn, previous, old)
+    else:
+        replacement, bodies = _rewrite_exact(txn, jobs, previous, old)
+    conn.execute(f"INSERT INTO {relation} (segment_id, tenant_id, scope_id, postings, summary, statistics)"
+                 " VALUES (%s,%s,%s,%s,%s,%s)", (replacement.identity, tenant, previous.scope, *bodies))
+    conn.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND segment_id = %s",
+                 (tenant, identity))
+    txn.insert("segment", {"segment_id": replacement.identity, "scope_id": previous.scope,
+                           "first_position": previous.first, "covered_watermark": previous.last,
+                           "index_key_version": previous.key_version, "tier": previous.tier, "state": "published",
+                           VERSION_FIELD[previous.tier]: previous.version,
+                           "summary_ref": index.digest(bodies[1]), "stats_ref": index.digest(bodies[2])})
+    conn.execute(f"DELETE FROM {relation} WHERE tenant_id = %s AND segment_id = %s", (tenant, identity))
+    jobs.retire_segment_keys(txn, [identity])
+
+
+def _rewrite_exact(txn, jobs, previous, old):
+    conn, tenant = txn.conn, txn.tenant_id
     lease = jobs.index_key(conn, previous.scope, previous.key_version)
     with lexical.statement_deadline(conn, lease.deadline, jobs.clock):
         surviving = {(r.revision, r.number) for r in lexical.spans(
@@ -132,19 +155,7 @@ def _rewrite(txn, jobs, identity):
         bodies = [index.encode(tenant, replacement, part, key, value) for part, value in
                   ((index.POSTINGS, postings), (index.SUMMARY, sorted(postings)), (index.STATISTICS, stats))]
         lease.use(jobs.clock)
-    conn.execute(f"INSERT INTO {relation} (segment_id, tenant_id, scope_id, postings, summary, statistics)"
-                 " VALUES (%s,%s,%s,%s,%s,%s)", (replacement.identity, tenant, previous.scope, *bodies))
-    conn.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND segment_id = %s",
-                 (tenant, identity))
-    txn.insert("segment", {"segment_id": replacement.identity, "scope_id": previous.scope,
-                           "first_position": previous.first, "covered_watermark": previous.last,
-                           "index_key_version": previous.key_version, "tier": previous.tier, "state": "published",
-                           ("analyzer_version" if previous.tier == "E1" else "extractor_version"): previous.version,
-                           "summary_ref": index.digest(bodies[1]), "stats_ref": index.digest(bodies[2])})
-    conn.execute(f"DELETE FROM {relation} WHERE tenant_id = %s AND segment_id = %s", (tenant, identity))
-    conn.execute("UPDATE canonical.key_inventory SET state = 'retired', unused_position = %s"
-                 " WHERE tenant_id = %s AND key_kind = 'segment' AND subject_ref = %s AND state = 'live'",
-                 (txn.position, tenant, identity))
+    return replacement, bodies
 
 
 def _clean_fields(txn, refs):
@@ -192,7 +203,7 @@ def _step(txn, jobs, store, row, hook):
         return
     scopes = set(row["barrier_cutoff"])
     for scope in sorted(scopes):
-        for tier in ("E1", "E2"):
+        for tier in VERSION_FIELD:
             if not conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
                                 (worker_lock(tenant, scope, tier),)).fetchone()[0]:
                 return
@@ -211,10 +222,12 @@ def _step(txn, jobs, store, row, hook):
         txn._committer.kms.has_scope_key(wrapper)
     # With the worker excluded, every unpublished body in the affected scopes is
     # either a failed attempt or an obsolete output. Rebuild selects fresh inputs.
-    for tier in ("E1", "E2"):
+    for tier in VERSION_FIELD:
         conn.execute(f"DELETE FROM {table(tier, 'body')} b WHERE b.tenant_id = %s AND b.scope_id = ANY(%s)"
                      " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.tenant_id = b.tenant_id"
                      " AND s.segment_id = b.segment_id AND s.state = 'published')", (tenant, sorted(scopes)))
+    for scope in scopes:
+        jobs.retire_abandoned_a(txn, scope)
     if secondary is not None:
         try:
             hook("purge.before_mirror")
@@ -331,10 +344,35 @@ class Controller:
                     (reason, tenant, ref)))
         if pending is not None:
             self._live(*pending)
+        else:
+            self._corrected_vectors()
         replica = self.committer.replica
         backups = replica.backups if replica is not None else None
         with backups.spool_custody(self.committer) if backups is not None else nullcontext():
             self._retire()
+
+    def _corrected_vectors(self):
+        tenant = self.committer.tenant_id
+        with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+            pending = conn.execute(
+                "SELECT scope_id, segment_id FROM serving.a_rewrite WHERE tenant_id = %s"
+                " ORDER BY segment_id LIMIT 1", (tenant,)).fetchone()
+        if pending is None:
+            return
+        scope, identity = pending
+
+        def rewrite(txn):
+            if archive.pinned(txn.conn, tenant):
+                return
+            if not txn.conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
+                                    (worker_lock(tenant, scope, "A"),)).fetchone()[0]:
+                return
+            _rewrite(txn, self.jobs, identity)
+            self.hook("purge.mid_rewrite")
+            txn.conn.execute("DELETE FROM serving.a_rewrite WHERE tenant_id = %s AND segment_id = %s",
+                             (tenant, identity))
+
+        self.committer.internal(rewrite)
 
     def _retire(self):
         from .reads import read_snapshot

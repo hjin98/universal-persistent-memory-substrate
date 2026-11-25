@@ -13,6 +13,7 @@ import hmac
 
 from psycopg.types.json import Jsonb
 
+from . import embedding
 from .committer import Committer
 from .ids import new_id
 
@@ -34,7 +35,7 @@ def credential_hmac(server_key: bytes, credential: bytes) -> bytes:
 
 def init_tenant(committer: Committer, *, server_key: bytes, owner_credential: bytes,
                 service_credentials: dict[str, bytes], quota_bytes: int,
-                narrative_language: str = "en") -> dict:
+                narrative_language: str = "en", embedding_enabled: bool = False) -> dict:
     if set(service_credentials) != set(SERVICES):
         raise ValueError("a credential is needed for every service principal")
     owner_id, scope_id = new_id(), new_id()
@@ -66,9 +67,8 @@ def init_tenant(committer: Committer, *, server_key: bytes, owner_credential: by
         ins("permission_revision", {"scope_id": scope_id, "revision_no": 1, "entries": Jsonb(
             [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "----"}])})
         ins("scope_config", {"scope_id": scope_id, "revision_no": 1,
-                             # The profile binds local processors only (profile §3.1); the
-                             # language identifier is the one this implementation runs so far.
-                             "eligible_processors": Jsonb(["upms.lang"]),
+                             "eligible_processors": Jsonb(
+                                 ["upms.lang", embedding.PROCESSOR] if embedding_enabled else ["upms.lang"]),
                              "narrative_language": narrative_language, "quota_bytes": quota_bytes,
                              "default_session_grant": Jsonb(DEFAULT_SESSION_GRANT)})
         ins("epoch", {"scope_id": scope_id})
