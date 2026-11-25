@@ -721,8 +721,10 @@ class RoundTwoLabels(EmbeddingCase):
             _, offer = self.offer(key="multiprocess storage")
         finally:
             self.d.processing.leave("ordinary", 0)
-        self.assertEqual(offer["criteria_unevaluated"],
-                         [{"criterion": "label_embedding", "reason": "worker_saturated"}])
+        # The shared database may also hold a refused label, so the population reason can
+        # appear beside the saturation reason; the saturation must be reported.
+        self.assertIn({"criterion": "label_embedding", "reason": "worker_saturated"},
+                      offer["criteria_unevaluated"])
         _, evaluated = self.offer(key="multiprocess storage")
         # The class shares its database, so another test's refused label may still make the
         # comparison incomplete; a free lane is never reported as saturated.
@@ -894,3 +896,25 @@ class RoundFourLabels(EmbeddingCase):
         retried = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
         self.assertEqual(retried["key_offer"]["offer_id"], first["key_offer"]["offer_id"])
         self.assertNotIn("criteria_unevaluated", retried["key_offer"])
+
+
+class RoundFiveLabels(EmbeddingCase):
+    """Round-five repair (Claude's own, D-147): the released flag uses release-time inputs only."""
+
+    def test_T55_R5A01_initially_unflagged_offer_reports_a_later_unavailable_candidate(self):
+        self.create(key="complete label alpha")
+        self.sql("UPDATE serving.a_label SET retry_after = clock_timestamp() - interval '1 second'"
+                 " WHERE retry_after IS NOT NULL")
+        while self.d._embed_labels_once():
+            pass
+        args = {"kind": "commitment", "key": "complete label beta", "value": "implementation due",
+                "declarations": NONE}
+        request = new_id()
+        first = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+        self.assertNotIn("criteria_unevaluated", first["key_offer"])
+        # A readable candidate without a stored vector appears after the offer was stored.
+        self.create(key="late label gamma")
+        retried = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+        self.assertEqual(retried["key_offer"]["offer_id"], first["key_offer"]["offer_id"])
+        self.assertIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"},
+                      retried["key_offer"].get("criteria_unevaluated") or [])

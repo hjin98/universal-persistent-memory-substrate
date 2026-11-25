@@ -1840,7 +1840,7 @@ MUTANTS += [
      [["return \"shared_tokens\"","return None"]],
      ["test_V23_three_lexical_criteria_and_distance_three_near_miss"]),
     ("c13a_offer_creates_key", "X31(q) offer creates no key", "upms/coordination.py",
-     [["            return _offer(txn, caller, scope, kind, key, semantic, _tags(args), unevaluated)","            _new_key(txn, caller, scope, key, {\"label\": key.get(\"label\", \"proposal\"), \"language\": \"en\"},\n                     classes=[\"A\"], tags=[])\n            return _offer(txn, caller, scope, kind, key, semantic, _tags(args), unevaluated)"]],
+     [["            return _offer(txn, caller, scope, kind, key, semantic, _tags(args), unevaluated, applicable)","            _new_key(txn, caller, scope, key, {\"label\": key.get(\"label\", \"proposal\"), \"language\": \"en\"},\n                     classes=[\"A\"], tags=[])\n            return _offer(txn, caller, scope, kind, key, semantic, _tags(args), unevaluated, applicable)"]],
      ["test_key_offer_all_pages_required_and_retry_rechecks_eligibility"]),
     ("c13a_offer_unread_pages", "§12.1 require every page", "upms/coordination.py",
      [["if not pages or not current <= {revision for (page,) in pages for revision in page}:","if not pages:"]],
@@ -3729,9 +3729,9 @@ MUTANTS += [
                             '            done.set()')],
      ["test_T55_C02_saturated_offer_leaves_capture_and_barrier_available"]),
     ("c10b_r1_inference_holds_commit_lock", "A04/C02: capture and barriers proceed during inference",
-     "upms/coordination.py", [('    semantic, unevaluated = _prepare_offer(committer, caller, scope, request_id, args, processing)',
+     "upms/coordination.py", [('    semantic, unevaluated, applicable = _prepare_offer(committer, caller, scope, request_id, args, processing)',
                               '    with committer._commit_lock:\n'
-                              '        semantic, unevaluated = _prepare_offer(committer, caller, scope, request_id, args, processing)')],
+                              '        semantic, unevaluated, applicable = _prepare_offer(committer, caller, scope, request_id, args, processing)')],
      ["test_T55_C02_stalled_offer_times_out_without_holding_the_committer"]),
     ("c10b_r1_timeout_leaves_native_running", "A04/C02: cancel native inference at the foreground deadline",
      "upms/embedding.py", [('        options.terminate = True', '        pass')],
@@ -3820,14 +3820,16 @@ MUTANTS += [
      "upms/label_index.py", [('            transient = reason in TRANSIENT_REASONS\n', '            transient = False\n')],
      ["test_T55_A02_transient_failure_is_retried_after_backoff_and_does_not_block_others"]),
     ("c10b_r3_missing_vectors_unreported", "A03: a pending or refused stored vector is reported",
-     "upms/coordination.py", [('                "stored_vector_unavailable" if incomplete else None)', '                None)')],
+     "upms/coordination.py", [('    if any(not vector for vector in candidates):\n        return True', '    if False:\n        return True')],
      ["test_T55_A03_pending_stored_vector_is_reported_as_unevaluated"]),
     ("c10b_r4_backoff_unbounded_exponent", "A01: the capped backoff cannot overflow",
      "upms/label_index.py", [('power(2, least(a.attempts, %s))', 'power(2, a.attempts + 0 * %s)')],
      ["test_T55_R4A01_high_attempt_failure_still_advances_and_later_labels_progress"]),
-    ("c10b_r4_release_stored_flag", "A02: a population-dependent flag is recomputed at release",
-     "upms/coordination.py", [('        if entry.get("reason") != "stored_vector_unavailable":', '        if True:')],
-     ["test_T55_R4A02_retried_offer_reports_current_vector_availability"]),
+    ("c10b_r5_flag_gated_on_history", "R5-A01: the released flag depends on release-time inputs only",
+     "upms/coordination.py", [('    if (offer.get("label_embedding_applicable")\n',
+                               '    if (offer.get("label_embedding_applicable") and any(\n'
+                               '            e.get("reason") == "stored_vector_unavailable" for e in offer.get("criteria_unevaluated") or [])\n')],
+     ["test_T55_R5A01_initially_unflagged_offer_reports_a_later_unavailable_candidate"]),
 ]
 
 

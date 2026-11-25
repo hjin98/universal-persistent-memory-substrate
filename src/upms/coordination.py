@@ -441,16 +441,16 @@ def offer_items(conn, committer, caller, kind, candidates):
 def _prepare_offer(committer, caller, scope, request_id, args, processing):
     model = getattr(committer, "label_model", None)
     if model is None or processing is None or args.get("key_offer_ref") is not None:
-        return frozenset(), None
+        return frozenset(), None, False
     try:
         if set(args) - RECORD_FIELDS or args.get("kind") not in KINDS:
-            return frozenset(), None
+            return frozenset(), None, False
         tags = _tags(args)
         if not set(tags) <= embedding.SATISFIED_TAGS:
-            return frozenset(), None
+            return frozenset(), None, False
         key = _key_input(args.get("key"))
         if "label" not in key and "key_id" not in key:
-            return frozenset(), None
+            return frozenset(), None, False
         value = _string(args.get("value"), "value", capture.MAX_INLINE_BYTES)
         capture._limits(value.encode("utf-8"))
         with reads_snapshot(committer) as conn:
@@ -463,18 +463,17 @@ def _prepare_offer(committer, caller, scope, request_id, args, processing):
             if (embedding.policy(conn, tenant, scope) is None or conn.execute(
                     "SELECT 1 FROM canonical.idempotency WHERE tenant_id = %s AND principal = %s AND request_ref = %s",
                     (tenant, caller.principal, request_ref(committer.request_key, tenant, caller.principal, request_id))).fetchone()):
-                return frozenset(), None
+                return frozenset(), None, False
             vectors = _label_vectors(conn, committer)
             known = load_key(conn, committer, caller, key["key_id"]) if "key_id" in key else None
             if "key_id" in key and known is None:
-                return frozenset(), None
+                return frozenset(), None, False
             source = vectors(known) if known is not None else ()
             candidates = [(rev, vectors(other)) for rev, other, *_ in
                           _open_rows(conn, committer, caller, args["kind"])]
-        # A readable candidate (or the named key) without a stored vector, pending or
-        # refused, leaves the criterion incomplete; say so without counts (F-I10B3-A03).
-        incomplete = bool(candidates) and (any(not vector for _, vector in candidates)
-                                           or (known is not None and not source))
+        # Whether stored vectors were missing is not recorded here: it depends on the
+        # comparison population, so it is computed at release from current inputs only
+        # (F-I10B5-A01). The offer records only that the criterion applied to this request.
         if "label" in key and any(vector for _, vector in candidates):
             try:
                 # Nonessential embedding stops at the disk reserve, as background work does (D4 §16).
@@ -483,15 +482,14 @@ def _prepare_offer(committer, caller, scope, request_id, args, processing):
                 source = (embedding.request_vector(model, processing, normalized(key["label"])),)
             except UpmsError as error:
                 # Say so in the offer rather than silently dropping the criterion (F-C10B-R04).
-                return frozenset(), error.fields.get("reason") or error.code
-        return (frozenset(rev for rev, vector in candidates if label_index.matches(source, vector)),
-                "stored_vector_unavailable" if incomplete else None)
+                return frozenset(), error.fields.get("reason") or error.code, True
+        return frozenset(rev for rev, vector in candidates if label_index.matches(source, vector)), None, True
     except UpmsError:
         # The commit preserves validation and the three non-embedding criteria.
-        return frozenset(), None
+        return frozenset(), None, False
 
 
-def _offer(txn, caller, scope, kind, key, semantic, tags, unevaluated=None):
+def _offer(txn, caller, scope, kind, key, semantic, tags, unevaluated=None, applicable=False):
     known = None
     if "key_id" in key:
         known = load_key(txn.conn, txn._committer, caller, key["key_id"])
@@ -513,6 +511,8 @@ def _offer(txn, caller, scope, kind, key, semantic, tags, unevaluated=None):
              "similar_open_records": refs}
     if unevaluated is not None:
         offer["criteria_unevaluated"] = [{"criterion": "label_embedding", "reason": unevaluated}]
+    if applicable:
+        offer["label_embedding_applicable"] = True
     return {"offer": offer}
 
 
@@ -555,7 +555,7 @@ def _admit_offer(txn, caller, scope, kind, key, offer_id):
 
 
 def record(committer, caller, scope, request_id, args, transmitter, *, processing=None):
-    semantic, unevaluated = _prepare_offer(committer, caller, scope, request_id, args, processing)
+    semantic, unevaluated, applicable = _prepare_offer(committer, caller, scope, request_id, args, processing)
 
     def apply(txn):
         if set(args) - RECORD_FIELDS or args.get("kind") not in KINDS:
@@ -566,7 +566,7 @@ def record(committer, caller, scope, request_id, args, transmitter, *, processin
         value = _string(args.get("value"), "value", capture.MAX_INLINE_BYTES)
         capture._limits(value.encode("utf-8"))
         if offer_id is None:
-            return _offer(txn, caller, scope, kind, key, semantic, _tags(args), unevaluated)
+            return _offer(txn, caller, scope, kind, key, semantic, _tags(args), unevaluated, applicable)
         _admit_offer(txn, caller, scope, kind, key, offer_id)
         choice = args.get("key_choice")
         if not isinstance(choice, dict) or len(choice) != 1:
@@ -667,29 +667,42 @@ def attribution(principal, session):
     return principal if session is None else f"session:{session}"
 
 
+def _vectors_incomplete(conn, committer, caller, kind, named, scopes):
+    """Whether a stored vector the comparison needs is missing, from release-time inputs only.
+
+    The inputs are the caller's currently readable comparison population and the named
+    key, nothing historical (F-I10B5-A01): two histories that differ only in what is now
+    unreadable release the same answer. With no readable candidate there is nothing to
+    compare, so the named key alone never sets it."""
+    vectors = _label_vectors(conn, committer)
+    candidates = [vectors(other) for _revision, other, _author, _session, home in
+                  _open_rows(conn, committer, caller, kind) if home in scopes]
+    if not candidates:
+        return False
+    if any(not vector for vector in candidates):
+        return True
+    if named is not None:
+        known = load_key(conn, committer, caller, named)
+        return known is not None and not vectors(known)
+    return False
+
+
 def _released_unevaluated(conn, committer, caller, offer, scopes):
     """An offer's unevaluated criteria as released now, under current eligibility.
 
-    A stored reason that does not depend on the comparison population (the reserve, the
-    lane, capture priority, the deadline or the label's length) is released as stored.
-    `stored_vector_unavailable` is recomputed over the caller's currently readable
-    population and the named key, so it never reflects a candidate the caller can no
-    longer read (F-I10B4-A02)."""
-    out = []
-    for entry in offer.get("criteria_unevaluated") or []:
-        if entry.get("reason") != "stored_vector_unavailable":
-            out.append(entry)
-            continue
-        vectors = _label_vectors(conn, committer)
-        missing = any(home in scopes and not vectors(other)
-                      for _revision, other, _author, _session, home in
-                      _open_rows(conn, committer, caller, offer["kind"]))
+    Stored reasons that do not depend on the population (the reserve, the lane, capture
+    priority, the deadline, the label's length) are released as stored. The
+    population-dependent `stored_vector_unavailable` is never taken from the stored offer:
+    it is computed now, for every offer to which the criterion applied (F-I10B4-A02,
+    F-I10B5-A01)."""
+    out = [entry for entry in offer.get("criteria_unevaluated") or []
+           if entry.get("reason") != "stored_vector_unavailable"]
+    if (offer.get("label_embedding_applicable")
+            and getattr(committer, "label_model", None) is not None
+            and embedding.policy(conn, committer.tenant_id, offer["scope"]) is not None):
         named = offer["key"].get("key_id") if isinstance(offer.get("key"), dict) else None
-        if not missing and named is not None:
-            known = load_key(conn, committer, caller, named)
-            missing = known is not None and not vectors(known)
-        if missing:
-            out.append(entry)
+        if _vectors_incomplete(conn, committer, caller, offer["kind"], named, scopes):
+            out.append({"criterion": "label_embedding", "reason": "stored_vector_unavailable"})
     return out
 
 

@@ -462,3 +462,9 @@ W-17/X31(b) still needs the 11 retrieval plan's internal-token accounting. W-27/
 | --- | --- | --- |
 | F-I10B4-A01 | `RoundFourLabels.test_T55_R4A01_high_attempt_failure_still_advances_and_later_labels_progress`: from 1,020 recorded attempts, another failure commits, moves `retry_after` into the future, and a later label is embedded | `c10b_r4_backoff_unbounded_exponent` |
 | F-I10B4-A02 | `RoundFourLabels.test_T55_R4A02_retried_offer_reports_current_vector_availability`: a retried offer recomputes `stored_vector_unavailable` from the current population instead of releasing the stored flag | `c10b_r4_release_stored_flag` |
+
+#### Increment 10b round-five review repair (written by Claude under D-147)
+
+| Finding | Test (`tests/test_increment10b_db.py`) | Mutant |
+| --- | --- | --- |
+| F-I10B5-A01 | `RoundFiveLabels.test_T55_R5A01_initially_unflagged_offer_reports_a_later_unavailable_candidate`: an offer stored without the flag releases it once a readable candidate without a vector appears, so release does not depend on the stored flag. `RoundFourLabels.test_T55_R4A02_retried_offer_reports_current_vector_availability` covers the reverse | `c10b_r5_flag_gated_on_history`; `c10b_r3_missing_vectors_unreported` now targets the shared predicate. The equivalent round-four mutant on the stored-flag filter was removed |
