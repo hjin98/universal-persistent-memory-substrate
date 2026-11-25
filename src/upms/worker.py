@@ -142,6 +142,10 @@ class Worker:
         try:
             return self.build(scope, mode, **options)
         except UpmsError as error:
+            if tier == "A" and mode == MERGE and error.fields.get("reason") == "embedding_carry":
+                # Re-embed from canonical text; a damaged carried body is not reused.
+                return self.run_scheduled(scope, REBUILD, tier=tier, lane=lane,
+                                          embedding_version=embedding_version)
             if not (tier == "A" and mode in (MERGE, REBUILD)
                     and error.fields.get("reason") == "embedding_segment_full"):
                 raise
@@ -224,15 +228,22 @@ class Worker:
         surviving = {span.ref for span in rows if span.revision not in excluded}
         for item in plan["carry"]:
             previous = index.Segment(**item)
-            prior_key = self._lease(prior=previous.identity)
-            segment_key = self._lease()
-            watchdog.hold(prior_key, segment_key)
-            parts = similarity.segment_body(conn, self.tenant, previous)
-            if parts is None:
-                raise UpmsError("payload_unavailable", reason="embedding_segment")
-            for locator, vector in similarity.vectors(self.tenant, previous, parts, prior_key, self.clock):
-                if locator.survives(surviving):
-                    builder.add(locator, vector, segment_key.use(self.clock))
+            try:
+                prior_key = self._lease(prior=previous.identity)
+                segment_key = self._lease()
+                watchdog.hold(prior_key, segment_key)
+                parts = similarity.segment_body(conn, self.tenant, previous)
+                if parts is None:
+                    raise UpmsError("payload_unavailable", reason="embedding_segment")
+                carried = [(locator, vector) for locator, vector in
+                           similarity.vectors(self.tenant, previous, parts, prior_key, self.clock)
+                           if locator.survives(surviving)]
+            except UpmsError:
+                # A damaged or unreadable prior body cannot be carried (F-C10B-R02). The
+                # scheduler rebuilds from the fidelity plane instead of retrying this MERGE.
+                raise UpmsError("payload_unavailable", reason="embedding_carry") from None
+            for locator, vector in carried:
+                builder.add(locator, vector, segment_key.use(self.clock))
             watchdog.hold()
         projected = len(builder.body)
         for unit in plan["selected"]:

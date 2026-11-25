@@ -436,3 +436,14 @@ W-17/X31(b) still needs the 11 retrieval plan's internal-token accounting. W-27/
 | C07 | `test_CH2_C07_overlong_rendering_is_reported_and_other_vectors_publish` requires unaffected physical vectors and a per-chunk coverage reason. | `hides_overlong_rendering_coverage` fails exact coverage. |
 | C08/C09 | `test_CH2_C08_served_worker_fields_match_manifest_and_processor_hash` requires no v1 channel field and the exact hash-bound processor in the manifest. | `v1_worker_gets_channel` fails channel absence. `bare_model_binding` fails processor identity. |
 | C10, SC-I10B-01–04 | I-192 and I-196–198 record the line and setext behavior and the open D4/evidence readings. | Documentation, with behavior exercised in the named rows above. |
+
+#### Increment 10b round-two review repair (written by Claude under D-147)
+
+| Finding | Test (`tests/test_increment10b_db.py`) | Mutant |
+| --- | --- | --- |
+| F-C10B-R01 = F-I10BR-A01 | `RoundTwoLabels.test_T55_R01_overlong_label_is_recorded_once_and_later_labels_embed`: an over-long label is refused once (`failed`, reason `embedding_input_too_long`, no vector), a later label is embedded, and nothing is retried | `c10b_r2_label_failure_retried` |
+| F-C10B-R04 | `RoundTwoLabels.test_T55_R04_saturated_offer_says_the_embedding_criterion_was_not_evaluated`: a saturated lane yields `criteria_unevaluated` with `worker_saturated`; a free lane yields none | `c10b_r2_offer_hides_unevaluated` |
+| F-I10BR-A03 | `RoundTwoLabels.test_T55_A03_foreground_label_inference_stops_at_the_disk_reserve`: with the reserve exhausted, the foreground offer calls no model | `c10b_r2_offer_ignores_disk_reserve` |
+| F-C10B-R02 = F-I10BR-A02 | `RoundTwoCarry.test_X27_R02_corrupt_prior_body_is_rebuilt_from_canonical_text` (a corrupt prior body; the scheduled MERGE publishes a complete set through REBUILD) and `RoundTwoCarry.test_X27_R02_explicit_rebuild_reembeds_every_span`. The C03 test now covers MERGE only | `c10b_r2_carry_failure_not_rebuilt`, `c10b_r2_rebuild_carries` |
+| F-C10B-R03 | `RoundTwoCarry.test_X27_R03_overcap_merge_is_refused_before_any_commit`: no processing row is committed and the incumbent stays | `c10b_r2_overcap_merge_commits` |
+| F-I10BR-A04 | The SC-I10B-01 and SC-I10B-04 paragraphs in `src/upms/README.md` now describe the repaired behavior | Documentation |

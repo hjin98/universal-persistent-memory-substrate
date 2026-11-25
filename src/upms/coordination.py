@@ -441,16 +441,16 @@ def offer_items(conn, committer, caller, kind, candidates):
 def _prepare_offer(committer, caller, scope, request_id, args, processing):
     model = getattr(committer, "label_model", None)
     if model is None or processing is None or args.get("key_offer_ref") is not None:
-        return frozenset()
+        return frozenset(), None
     try:
         if set(args) - RECORD_FIELDS or args.get("kind") not in KINDS:
-            return frozenset()
+            return frozenset(), None
         tags = _tags(args)
         if not set(tags) <= embedding.SATISFIED_TAGS:
-            return frozenset()
+            return frozenset(), None
         key = _key_input(args.get("key"))
         if "label" not in key and "key_id" not in key:
-            return frozenset()
+            return frozenset(), None
         value = _string(args.get("value"), "value", capture.MAX_INLINE_BYTES)
         capture._limits(value.encode("utf-8"))
         with reads_snapshot(committer) as conn:
@@ -463,23 +463,30 @@ def _prepare_offer(committer, caller, scope, request_id, args, processing):
             if (embedding.policy(conn, tenant, scope) is None or conn.execute(
                     "SELECT 1 FROM canonical.idempotency WHERE tenant_id = %s AND principal = %s AND request_ref = %s",
                     (tenant, caller.principal, request_ref(committer.request_key, tenant, caller.principal, request_id))).fetchone()):
-                return frozenset()
+                return frozenset(), None
             vectors = _label_vectors(conn, committer)
             known = load_key(conn, committer, caller, key["key_id"]) if "key_id" in key else None
             if "key_id" in key and known is None:
-                return frozenset()
+                return frozenset(), None
             source = vectors(known) if known is not None else ()
             candidates = [(rev, vectors(other)) for rev, other, *_ in
                           _open_rows(conn, committer, caller, args["kind"])]
         if "label" in key and any(vector for _, vector in candidates):
-            source = (embedding.request_vector(model, processing, normalized(key["label"])),)
-        return frozenset(rev for rev, vector in candidates if label_index.matches(source, vector))
+            try:
+                # Nonessential embedding stops at the disk reserve, as background work does (D4 §16).
+                if getattr(committer, "disk", None) is not None:
+                    committer.disk.require()
+                source = (embedding.request_vector(model, processing, normalized(key["label"])),)
+            except UpmsError as error:
+                # Say so in the offer rather than silently dropping the criterion (F-C10B-R04).
+                return frozenset(), error.fields.get("reason") or error.code
+        return frozenset(rev for rev, vector in candidates if label_index.matches(source, vector)), None
     except UpmsError:
         # The commit preserves validation and the three non-embedding criteria.
-        return frozenset()
+        return frozenset(), None
 
 
-def _offer(txn, caller, scope, kind, key, semantic, tags):
+def _offer(txn, caller, scope, kind, key, semantic, tags, unevaluated=None):
     known = None
     if "key_id" in key:
         known = load_key(txn.conn, txn._committer, caller, key["key_id"])
@@ -497,8 +504,11 @@ def _offer(txn, caller, scope, kind, key, semantic, tags):
         if (any(similar(term, value) for term in terms for value in other.terms())
                 or (semantic_enabled and revision in semantic and label_index.permitted(conn, committer, other))):
             refs.append(revision)
-    return {"offer": {"scope": scope, "kind": kind, "key": key, "session_id": caller.session_id,
-                      "similar_open_records": refs}}
+    offer = {"scope": scope, "kind": kind, "key": key, "session_id": caller.session_id,
+             "similar_open_records": refs}
+    if unevaluated is not None:
+        offer["criteria_unevaluated"] = [{"criterion": "label_embedding", "reason": unevaluated}]
+    return {"offer": offer}
 
 
 def _load_offer(conn, committer, caller, offer_id):
@@ -540,7 +550,7 @@ def _admit_offer(txn, caller, scope, kind, key, offer_id):
 
 
 def record(committer, caller, scope, request_id, args, transmitter, *, processing=None):
-    semantic = _prepare_offer(committer, caller, scope, request_id, args, processing)
+    semantic, unevaluated = _prepare_offer(committer, caller, scope, request_id, args, processing)
 
     def apply(txn):
         if set(args) - RECORD_FIELDS or args.get("kind") not in KINDS:
@@ -551,7 +561,7 @@ def record(committer, caller, scope, request_id, args, transmitter, *, processin
         value = _string(args.get("value"), "value", capture.MAX_INLINE_BYTES)
         capture._limits(value.encode("utf-8"))
         if offer_id is None:
-            return _offer(txn, caller, scope, kind, key, semantic, _tags(args))
+            return _offer(txn, caller, scope, kind, key, semantic, _tags(args), unevaluated)
         _admit_offer(txn, caller, scope, kind, key, offer_id)
         choice = args.get("key_choice")
         if not isinstance(choice, dict) or len(choice) != 1:
@@ -692,8 +702,10 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
                 position=0, bind=caller.session_id, extra={"o": offer_id, "n": end, "f": fingerprint})
             rows = [item for item, _ in items[start:end]]
             counts = {"returned": len(rows), "total": total, "remaining": total - end}
+            unevaluated = offer.get("criteria_unevaluated")
             result = render({"key_offer": {"offer_id": offer_id, "similar_open_records": rows,
-                                           "continuation_token": token, **counts}})
+                                           "continuation_token": token, **counts,
+                                           **({"criteria_unevaluated": unevaluated} if unevaluated else {})}})
             text = DATA_NOTICE + "\nKey offer. Similar keys are proposals.\n" + "\n".join(
                 f"{r['revision_id']} by {r['author']} {render(r['key'])}" for r in rows)
             return result, text, token, counts

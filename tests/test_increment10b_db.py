@@ -16,6 +16,7 @@ from . import test_daemon
 from .test_deletion import DeletionFixture
 from .test_increment10b import MODEL_DIR, NO_MODEL
 from .test_index import LocalIndexer
+from .test_session_capture import NONE
 
 
 @unittest.skipUnless(MODEL_DIR, NO_MODEL)
@@ -558,7 +559,9 @@ class RoundOneA(EmbeddingCase):
         first = self.capture_text("A source already embedded.")
         self.build(tier="A")
         before = {loc.revision: vector for loc, vector in self.rows(embedding.SERVED, physical=True)}[first]
-        for mode in (MERGE, REBUILD):
+        # An explicit REBUILD re-embeds from canonical text (F-C10B-R02); see
+        # RoundTwoCarry.test_X27_R02_explicit_rebuild_reembeds_every_span.
+        for mode in (MERGE,):
             with self.subTest(mode=mode):
                 text = "One fresh passage for " + mode + "."
                 second = self.capture_text(text)
@@ -686,3 +689,89 @@ class SegmentSelection(EmbeddingCase):
         v2 = embedding.VERSIONS[2]
         self.assertIn(render, {loc.rendering for loc, _ in self.rows(v2, physical=True)})
         self.assertNotIn(link, {loc.revision for loc, _ in self.rows(v2, physical=True)})
+
+
+class RoundTwoLabels(EmbeddingCase):
+    """Round-two repairs on the stored-label and foreground-label paths (Claude's own, D-147)."""
+
+    def test_T55_R01_overlong_label_is_recorded_once_and_later_labels_embed(self):
+        too_long = self.create(key="㌕" * 200)
+        ordinary = self.create(key="ordinary coordination label")
+        self.assertTrue(self.d._embed_labels_once())
+        self.assertTrue(self.d._embed_labels_once())
+        # Nothing is left: the over-long label is not attempted again.
+        self.assertFalse(self.d._embed_labels_once())
+        rows = dict((rev, (vector_absent, reason)) for rev, vector_absent, reason in self.sql(
+            "SELECT revision_id, sealed IS NULL, reason FROM serving.a_label WHERE revision_id = ANY(%s)",
+            ([too_long["key_id"], ordinary["key_id"]],)))
+        self.assertEqual(rows, {too_long["key_id"]: (True, "embedding_input_too_long"),
+                                ordinary["key_id"]: (False, None)})
+        outcomes = sorted(outcome for (outcome,) in self.sql(
+            "SELECT p.outcome FROM canonical.processing p"
+            " JOIN canonical.input_manifest m ON m.manifest_id = p.input_manifest_ref"
+            " WHERE p.processing_kind = 'label_embedding' AND m.input_revisions @> %s::jsonb",
+            (json.dumps([{"revision_id": too_long["key_id"]}]),)))
+        self.assertEqual(outcomes, ["failed", "uncertain"])
+
+    def test_T55_R04_saturated_offer_says_the_embedding_criterion_was_not_evaluated(self):
+        self.create(key="multiprocess database")
+        self.assertTrue(self.d._embed_labels_once())
+        self.d.processing.enter("ordinary")
+        try:
+            _, offer = self.offer(key="multiprocess storage")
+        finally:
+            self.d.processing.leave("ordinary", 0)
+        self.assertEqual(offer["criteria_unevaluated"],
+                         [{"criterion": "label_embedding", "reason": "worker_saturated"}])
+        _, evaluated = self.offer(key="multiprocess storage")
+        self.assertNotIn("criteria_unevaluated", evaluated)
+
+    def test_T55_A03_foreground_label_inference_stops_at_the_disk_reserve(self):
+        self.create(key="db-choice")
+        self.assertTrue(self.d._embed_labels_once())
+        model = self.model_binding.get()
+        with (patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=0, f_frsize=1)),
+              patch.object(model, "query", wraps=model.query) as infer):
+            self.inst.committer.disk.refresh()
+            self.send(self.mcp, "record_coordination", request_id=new_id(), kind="commitment",
+                      key="database", value="implementation due", declarations=NONE)
+            infer.assert_not_called()
+        self.inst.committer.disk.refresh()
+
+
+class RoundTwoCarry(EmbeddingCase):
+    def test_X27_R02_corrupt_prior_body_is_rebuilt_from_canonical_text(self):
+        first = self.capture_text("A source in the damaged segment.")
+        damaged = self.build(tier="A")
+        second = self.capture_text("A source added after the damage.")
+        self.sql("UPDATE serving.a_body SET postings = overlay(postings placing '\\x00'::bytea"
+                 " from octet_length(postings) - 8) WHERE segment_id = %s", (damaged.identity,))
+        rebuilt = self.builder().run_scheduled(self.scope, MERGE, tier="A")
+        self.assertNotEqual(rebuilt.identity, damaged.identity)
+        self.assertEqual({loc.revision for loc, _ in self.rows(embedding.SERVED, physical=True)}, {first, second})
+
+    def test_X27_R02_explicit_rebuild_reembeds_every_span(self):
+        first = self.capture_text("A source already embedded.")
+        self.build(tier="A")
+        second = self.capture_text("Another source.")
+        model = self.model_binding.get()
+        with patch.object(model, "passage", wraps=model.passage) as infer:
+            self.build(REBUILD, tier="A")
+        rows = self.rows(embedding.SERVED, physical=True)
+        # The class shares its database, so earlier tests may have added spans. A REBUILD
+        # re-embeds every surviving one: no vector is carried from the prior body.
+        self.assertEqual(len(infer.call_args_list), len(rows))
+        self.assertLessEqual({first, second}, {loc.revision for loc, _ in rows})
+
+    def test_X27_R03_overcap_merge_is_refused_before_any_commit(self):
+        self.capture_text("An incumbent source.")
+        incumbent = self.build(tier="A")
+        self.capture_text("A further source.")
+        before = self.sql("SELECT count(*) FROM canonical.processing")[0][0]
+        with patch.object(similarity, "MAX_BODY_BYTES", 16):
+            with self.assertRaises(UpmsError) as refused:
+                self.build(MERGE, tier="A")
+        self.assertEqual(refused.exception.to_dict(),
+                         {"error": "processing_deferred", "reason": "embedding_segment_full"})
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.processing")[0][0], before)
+        self.assertEqual([seg.identity for seg in self.descriptors()], [incumbent.identity])

@@ -69,7 +69,13 @@ def _current(conn, tenant, job):
     return row[-1]
 
 
-def _record(txn, job, outcome):
+# A deterministic refusal for one label (F-C10B-R01). The label is recorded once with
+# this reason and never retried, so one key cannot hold the head of the queue. A
+# missing model is not here: it is checked before any manifest is committed.
+TERMINAL_REASONS = frozenset({"embedding_input_too_long", "embedding_inference", "key", "integrity"})
+
+
+def _record(txn, job, outcome, reason=None):
     revision = new_id()
     txn.insert("record", {"revision_id": revision, "logical_id": revision, "kind": "processing",
                           "home_scope": job.scope, "owner": job.owner, "schema_version": 1,
@@ -78,7 +84,8 @@ def _record(txn, job, outcome):
         "revision_id": revision, "processing_kind": "label_embedding", "invoker": "indexer",
         "input_manifest_ref": job.manifest, "program_version": embedding.SERVED.identity,
         "configuration_ref": embedding.PROCESSOR, "started_at": job.started, "outcome": outcome,
-        **({"output_ref": job.revision, "completed_at": txn.committed_at} if outcome == "completed" else {})})
+        **({"output_ref": job.revision, "completed_at": txn.committed_at} if outcome == "completed" else {}),
+        **({"completed_at": txn.committed_at, "output_coverage": {"reason": reason}} if outcome == "failed" else {})})
 
 
 def run_once(committer, local_model, processing, hook):
@@ -89,6 +96,8 @@ def run_once(committer, local_model, processing, hook):
     with reads_snapshot(committer) as conn:
         if _pending(conn, tenant).fetchone() is None:
             return False
+    # An unavailable model is refused before any manifest or attempt is committed.
+    model = local_model.get()
     processing.enter("ordinary")
     started = time.monotonic()
     try:
@@ -116,11 +125,26 @@ def run_once(committer, local_model, processing, hook):
         job = committer.internal(begin)
         if job is None:
             return False
-        with reads_snapshot(committer) as conn:
-            sealed = _current(conn, tenant, job)
-            labels = _open(conn, committer, job.revision, "registry", sealed)["labels"]
-        model = local_model.get()
-        vectors = {language: model.query(normalized(label)).tobytes().hex() for language, label in labels.items()}
+        try:
+            with reads_snapshot(committer) as conn:
+                sealed = _current(conn, tenant, job)
+                labels = _open(conn, committer, job.revision, "registry", sealed)["labels"]
+            vectors = {language: model.query(normalized(label)).tobytes().hex()
+                       for language, label in labels.items()}
+        except UpmsError as error:
+            reason = error.fields.get("reason")
+            if error.code != "payload_unavailable" or reason not in TERMINAL_REASONS:
+                raise
+
+            def refuse(txn):
+                _current(txn.conn, tenant, job)
+                txn.conn.execute("INSERT INTO serving.a_label (tenant_id, revision_id, binding, reason)"
+                                 " VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                                 (tenant, job.revision, _PURPOSE, reason))
+                _record(txn, job, "failed", reason)
+
+            committer.internal(refuse)
+            return True
         hook("processing.after_input_before_outcome")
 
         def publish(txn):
@@ -155,7 +179,8 @@ def load(conn, committer, key):
         return ()
     row = conn.execute("SELECT sealed FROM serving.a_label WHERE tenant_id = %s AND revision_id = %s"
                        " AND binding = %s", (committer.tenant_id, key.revision, _PURPOSE)).fetchone()
-    if row is None:
+    if row is None or row[0] is None:
+        # No vector yet, or a terminal refusal recorded with its reason.
         return ()
     try:
         data = _open(conn, committer, key.revision, _PURPOSE, row[0])

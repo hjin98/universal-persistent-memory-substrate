@@ -481,7 +481,13 @@ class IndexJobs:
                 "SELECT 1 FROM serving.a_ready WHERE tenant_id = %s AND scope_id = %s AND embedding_version = %s",
                 (self.tenant, scope, version.identity)).fetchone()):
             raise UpmsError("revision_conflict", reason="embedding_requires_rebuild")
-        carry = prior if mode != APPEND and complete else ()
+        # Only a scheduled MERGE carries vectors forward. An explicit REBUILD re-embeds from
+        # the fidelity plane (D4 §9.5, F-C10B-R02), so a damaged prior body cannot block it.
+        carry = prior if mode == MERGE and complete else ()
+        if carry and sum(sizes.values()) > similarity.MAX_BODY_BYTES:
+            # Refuse before committing a manifest, attempt or key (F-C10B-R03); the
+            # scheduler then appends while bounded replacement is owed (16c).
+            raise UpmsError("processing_deferred", reason="embedding_segment_full")
         high = max((seg.last for seg in prior), default=0) if carry or mode == APPEND else 0
         first = high + 1 if mode == APPEND else 1
         last = txn.position - 1
