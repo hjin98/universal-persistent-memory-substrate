@@ -202,8 +202,10 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
             head = self.inst.logged.log.head
             ack = self.send(owner, "delete_confirm", confirmation_token=preview["confirmation_token"],
                             request_id=new_id())
-            self.assertIsNone(self.envelope(ack)["error"])
-            self.assertEqual(json.loads(ack["result"])["status"], "serving_blocked")
+            envelope = self.envelope(ack)
+            self.assertIsNone(envelope["error"])
+            self.assertEqual(envelope["result"]["status"], "serving_blocked")
+            self.assertIsNone(ack["result"])
             self.assertGreater(self.inst.logged.log.head, head)
             self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE logical_or_revision_id = %s",
                                       (victim,)), [(1,)])
@@ -334,12 +336,18 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
         fields = {"item": authored}
         evidence = []
         for _ in range(20):
-            page = self.inspect("get_evidence", owner, **fields)
-            evidence.extend(page["evidence"])
-            token = page["continuation_token"]
-            if token is None:
+            out = self.send(owner, "get_evidence", **fields)
+            envelope = self.envelope(out)
+            self.assertIsNone(envelope["error"])
+            self.assertIsNotNone(out["result"], envelope["status"])
+            evidence.extend(json.loads(out["result"])["evidence"])
+            if not envelope["next_calls"]:
+                self.assertEqual(envelope["counts"]["remaining"], 0)
                 break
-            fields["continuation_token"] = token
+            next_call, = envelope["next_calls"]
+            self.assertEqual(next_call["tool"], "upms_get_evidence")
+            fields = next_call["args"]
+            self.assertIn("continuation_token", fields)
         else:
             self.fail("authored descendant evidence did not finish paging")
         self.assertIn({"kind": "declaration", "declaration_kind": "referent", "referent": "input deleted"}, evidence)

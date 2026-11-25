@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -420,6 +421,14 @@ fds = [int(value) for value in sys.argv[2:]]
         self.assertEqual(service.host_checks.status()["state"], "pending")
 
     def test_HC1_start_manual_periodic_unknown_and_once_only_notices(self):
+        def blocked(signum, frame):
+            self.fail("host-check startup, refresh, or shutdown exceeded 10 s")
+
+        previous = signal.signal(signal.SIGALRM, blocked)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+        signal.setitimer(signal.ITIMER_REAL, 10)
+
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)
             command = [sys.executable, "-IB", hostcheck.checker.__file__, "--serve",
@@ -427,17 +436,24 @@ fds = [int(value) for value in sys.argv[2:]]
             source = type("Clock", (), {"now": 0})()
             events = Mock()
             supervisor = hostcheck.HostChecks(root, events, clock=lambda: source.now)
+            published = threading.Event()
+            publish = supervisor._publish
+
+            def publish_and_signal(report):
+                publish(report)
+                published.set()
 
             def spawn():
                 return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, env={"HOME": root})
 
-            with patch.object(supervisor, "_spawn", side_effect=spawn) as launch:
-                thread = threading.Thread(target=supervisor._serve)
+            with patch.object(supervisor, "_spawn", side_effect=spawn) as launch, \
+                    patch.object(supervisor, "_publish", side_effect=publish_and_signal):
+                thread = threading.Thread(target=supervisor._serve, daemon=True)
                 thread.start()
                 try:
-                    with supervisor.condition:
-                        self.assertTrue(supervisor.condition.wait_for(lambda: supervisor.generation == 1, 8))
+                    self.assertTrue(published.wait(8), "startup did not publish a host-check report")
+                    self.assertEqual(supervisor.generation, 1)
                     status = supervisor.status()
                     self.assertGreater(status["unknowns"], 0)
                     self.assertTrue(all(f["action"] for f in status["findings"]))
@@ -512,6 +528,7 @@ fds = [int(value) for value in sys.argv[2:]]
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
             check = hostcheck.HostChecks(root, Mock())
+            check.requested = True
             with patch.object(check, "_spawn", side_effect=lambda: spawn(reports.pop(0))) as launch:
                 reports = [bad, good]
                 thread = threading.Thread(target=check._serve)
@@ -530,6 +547,7 @@ fds = [int(value) for value in sys.argv[2:]]
     def test_HC1_partial_reply_times_out_and_next_request_respawns(self):
         with tempfile.TemporaryDirectory() as root:
             check = hostcheck.HostChecks(root, Mock(), timeout=0.5)
+            check.requested = True
             good = hostcheck.HostChecks._failed("recovered")
             stalled = "import os; os.write(1, b'ready\\n'); os.read(0, 6); os.write(1, b'{'); os.read(0, 1)"
             fixed = "import sys; print('ready', flush=True); sys.stdin.buffer.readline(); print(sys.argv[1], flush=True)"
@@ -593,6 +611,7 @@ raise SystemExit(hc.serve(None, None, (), 0))
                      "print(sys.argv[1], flush=True)")
             good = hostcheck.HostChecks._failed("replacement")
             check = hostcheck.HostChecks(root, Mock(), timeout=0.5)
+            check.requested = True
             thread = threading.Thread(target=check._serve)
 
             def spawn_fresh():
@@ -654,6 +673,7 @@ raise SystemExit(hc.serve(hc.Host("/", system="Linux"), None, (), 0.5))
             blocked_r, blocked_w = self.fixture_pipe(stack)
             process = self.checker_fixture(code, events_w, blocked_r)
             check = hostcheck.HostChecks(root, Mock(), timeout=2)
+            check.requested = True
             wait_for = check.condition.wait_for
 
             def bounded(ready, timeout):
@@ -682,6 +702,7 @@ raise SystemExit(hc.serve(hc.Host("/", system="Linux"), None, (), 0.5))
     def test_HC1_exchange_deadline_begins_after_supervisor_ready(self):
         with tempfile.TemporaryDirectory() as root:
             scheduler = hostcheck.HostChecks(root, Mock(), timeout=2)
+            scheduler.requested = True
             proc = Mock()
             clock = Mock(return_value=0)
 

@@ -82,6 +82,7 @@ class ArchiveOpsLogic(unittest.TestCase):
 
     def test_BK7_shutdown_retains_capture_until_attempt_returns(self):
         instance = mock.Mock()
+        instance.cfg.data_dir = self.enterContext(tempfile.TemporaryDirectory())
         callback_entered, release, stopped = (threading.Event() for _ in range(3))
 
         def attempt():

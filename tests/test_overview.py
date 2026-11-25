@@ -15,6 +15,11 @@ from .test_coordination import CoordinationCase
 from .test_session_capture import NONE, fields
 
 
+# Keep the scan on its non-expired branch in the projection and allowance cases.
+# The expiry cases advance their own clock and check the bounded fallback.
+SCAN_CLOCK = SimpleNamespace(monotonic=lambda: 0.0)
+
+
 def _all_lines(case, first, operation, **args):
     lines, page = [], first
     for _ in range(32):
@@ -35,6 +40,7 @@ class OverviewCases(CoordinationCase):
         self.assertIsNotNone(out["result"], self.envelope(out))
         return out, json.loads(out["result"])
 
+    @mock.patch.object(overview, "time", SCAN_CLOCK)
     def test_T46_catches_up_same_result_before_and_after_outbox(self):
         self.inst.projection.run()
         first = self.create(key="sync " + new_id())["revision_id"]
@@ -525,6 +531,7 @@ class MissingCoordinationRelationships(CoordinationCase):
         line = self.line(revision, detail="index")
         self.assertEqual(line["sources"][0]["revision_id"], revision)
 
+    @mock.patch.object(overview, "time", SCAN_CLOCK)
     def test_R4_expand_budget_hint_executes_under_the_named_allowance(self):
         revision = self.create(self.connection("cli"), value="distinct word " * 5000)["revision_id"]
         task = "named-locator"
@@ -545,6 +552,7 @@ class MissingCoordinationRelationships(CoordinationCase):
                 self.assertEqual(call["tool"], "upms_expand")
                 retry = self.send(self.mcp, call["tool"].removeprefix("upms_"), **call["args"])
                 retry_env = self.envelope(retry)
+                self.assertEqual(retry_env["bounds"]["task_remaining"], left)
                 self.assertEqual(retry_env["status"], "complete")
                 self.assertEqual(retry_env["detail"], "index")
                 line, = json.loads(retry["result"])["lines"]
@@ -556,6 +564,7 @@ class MissingCoordinationRelationships(CoordinationCase):
                 with reads.read_snapshot(self.core_dsn) as conn:
                     self.assertEqual(release.allowance_remaining(conn, self.tenant, self.mcp.session_id, named), left)
 
+    @mock.patch.object(overview, "time", SCAN_CLOCK)
     def test_R3_ninth_claim_supports_expansion_and_inherits_into_a_note(self):
         writer = self.connection("cli")
         label = new_id()
@@ -569,13 +578,16 @@ class MissingCoordinationRelationships(CoordinationCase):
                  " WHERE revision_id = %s", (tag, old_ref))
         with mock.patch.dict(authz.TAG_SEMANTICS, {tag: lambda _: True}):
             out = self.send(self.mcp, "expand", revision=new_ref, detail="full")
+        envelope = self.envelope(out)
+        self.assertIsNone(envelope["error"])
+        self.assertIsNotNone(out["result"], envelope["status"])
         line = json.loads(out["result"])["lines"][0]
         self.assertEqual(line["conflicts_omitted"], 1)
         self.assertNotIn(old_ref, {conflict["revision_id"] for conflict in line["conflicts"]})
         self.assertNotIn(old_ref, {source["revision_id"] for source in line["sources"]})
         self.assertIn("X", line["source_classes"])
         self.assertIn(tag, line["tags"])
-        self.assertIn(old_ref, self.release_row(self.envelope(out)["release_record_ref"])[5])
+        self.assertIn(old_ref, self.release_row(envelope["release_record_ref"])[5])
         note = self.note(text="Subsequent note")["result"]["revision_id"]
         classes, = self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (note,))[0]
         self.assertIn("X", classes)
