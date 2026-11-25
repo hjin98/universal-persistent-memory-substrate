@@ -3830,6 +3830,18 @@ MUTANTS += [
                                '    if (offer.get("label_embedding_applicable") and any(\n'
                                '            e.get("reason") == "stored_vector_unavailable" for e in offer.get("criteria_unevaluated") or [])\n')],
      ["test_T55_R5A01_initially_unflagged_offer_reports_a_later_unavailable_candidate"]),
+    ("c10b_r6_named_key_alone_flags", "R6-A01: with no readable candidate the named key alone never flags",
+     "upms/coordination.py", [('    if not candidates:\n        return False\n    if any(not vector for vector in candidates):\n',
+                               '    if not candidates and named is None:\n        return False\n    if any(not vector for vector in candidates):\n')],
+     ["test_T55_R6A01_named_key_flag_is_the_same_without_the_former_candidate"]),
+    ("c10b_r6_request_vector_gated_on_population", "R6-A02: a label request is embedded whatever the population holds",
+     "upms/coordination.py", [('        if "label" in key:\n            try:\n',
+                               '        if "label" in key and any(vector for _, vector in candidates):\n            try:\n')],
+     ["test_T55_R6A02_stored_saturation_reason_is_the_same_without_the_former_candidate"]),
+    ("c10b_r6_validation_reuses_assembled_flag", "R6-A03: release validation recomputes the flag under its own view",
+     "upms/coordination.py", [('canonical.dumps(current + ([flag] if flag else [])))',
+                               'canonical.dumps(current + ([unevaluated] if unevaluated else [])))')],
+     ["test_T55_R6A03_change_between_assembly_and_validation_releases_the_current_flag"]),
 ]
 
 

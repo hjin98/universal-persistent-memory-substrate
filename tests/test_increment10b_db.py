@@ -423,7 +423,9 @@ class ProtectedOffer(EmbeddingCase):
         with (patch.object(authz, "tags_allow", return_value=True),
               patch.object(model, "query", wraps=model.query) as infer):
             _, offer = self.offer(key="database")
-            infer.assert_not_called()
+            # The untagged request is embedded (round six, F-I10B6-C01), so the candidate is
+            # left out because its tags are not satisfied, not because no inference ran.
+            self.assertEqual([call.args[0] for call in infer.call_args_list], ["database"])
             self.assertNotIn(candidate["revision_id"], {item["revision_id"] for item in offer["similar_open_records"]})
 
 
@@ -918,3 +920,98 @@ class RoundFiveLabels(EmbeddingCase):
         self.assertEqual(retried["key_offer"]["offer_id"], first["key_offer"]["offer_id"])
         self.assertIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"},
                       retried["key_offer"].get("criteria_unevaluated") or [])
+
+
+class RoundSixLabels(EmbeddingCase):
+    """Round-six repairs (Claude's own, D-147): released diagnostics depend on release-time inputs only.
+
+    Each test compares two histories that differ only in a candidate that is no longer
+    open when the offers are retried: the retried diagnostics must be the same."""
+
+    def retry(self, request, args):
+        out = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+        return out["key_offer"].get("criteria_unevaluated") or []
+
+    def open_count(self, kind):
+        return self.sql("SELECT count(*) FROM canonical.coordination WHERE coord_kind = %s AND status = 'open'",
+                        (kind,))[0][0]
+
+    def test_T55_R6A01_named_key_flag_is_the_same_without_the_former_candidate(self):
+        kind = "ownership_claim"
+        self.assertEqual(self.open_count(kind), 0)
+        named = self.create(key="named label kappa")       # its stored vector is still pending
+        args = {"kind": kind, "key": {"key_id": named["key_id"]}, "value": "owned by the test",
+                "declarations": NONE}
+        without = new_id()
+        json.loads(self.send(self.mcp, "record_coordination", request_id=without, **args)["result"])
+        former = self.create(key="claim label lambda", kind=kind)
+        with_former = new_id()
+        json.loads(self.send(self.mcp, "record_coordination", request_id=with_former, **args)["result"])
+        self.assertIsNone(self.close_record(former["revision_id"], to_status="withdrawn")["error"])
+        self.assertEqual(self.open_count(kind), 0)
+        released = self.retry(with_former, args), self.retry(without, args)
+        self.assertEqual(released[0], released[1])
+        # With no readable candidate there is nothing to compare, so the named key alone
+        # leaves the criterion complete.
+        self.assertNotIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"}, released[0])
+
+    def test_T55_R6A02_stored_saturation_reason_is_the_same_without_the_former_candidate(self):
+        kind = "interface_agreement"
+        self.assertEqual(self.open_count(kind), 0)
+        args = {"kind": kind, "key": "saturated label mu", "value": "agreed interface",
+                "declarations": NONE}
+
+        def saturated_offer():
+            request = new_id()
+            self.d.processing.enter("ordinary")
+            try:
+                json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+            finally:
+                self.d.processing.leave("ordinary", 0)
+            return request
+
+        without = saturated_offer()
+        former = self.create(key="saturated label nu", kind=kind)
+        self.sql("UPDATE serving.a_label SET retry_after = clock_timestamp() - interval '1 second'"
+                 " WHERE retry_after IS NOT NULL")
+        while self.d._embed_labels_once():
+            pass
+        with_former = saturated_offer()
+        self.assertIsNone(self.close_record(former["revision_id"], to_status="withdrawn")["error"])
+        self.assertEqual(self.open_count(kind), 0)
+        released = self.retry(with_former, args), self.retry(without, args)
+        self.assertEqual(released[0], released[1])
+        self.assertIn({"criterion": "label_embedding", "reason": "worker_saturated"}, released[0])
+
+    def test_T55_R6A03_change_between_assembly_and_validation_releases_the_current_flag(self):
+        candidate = self.create(key="assembly label xi")
+        self.sql("UPDATE serving.a_label SET retry_after = clock_timestamp() - interval '1 second'"
+                 " WHERE retry_after IS NOT NULL")
+        while self.d._embed_labels_once():
+            pass
+        args = {"kind": "commitment", "key": "assembly label omicron", "value": "implementation due",
+                "declarations": NONE}
+        request = new_id()
+        self.assertEqual(self.retry(request, args), [])
+        point = "release.after_assemble_before_commit"
+        held = delivery.Failpoints({point: "hold"})
+        self.inst.delivery.failpoints = held
+        try:
+            with ThreadPoolExecutor() as pool:
+                future = pool.submit(self.retry, request, args)
+                try:
+                    for _ in range(500):
+                        if held.fired or future.done():
+                            break
+                        Event().wait(0.01)
+                    self.assertEqual(held.fired, [point])
+                    # The candidate's stored vector disappears after the page was assembled.
+                    self.sql("DELETE FROM serving.a_label WHERE revision_id = %s", (candidate["key_id"],))
+                finally:
+                    held.release(point)
+                released = future.result(30)
+        finally:
+            self.inst.delivery.failpoints = delivery.Failpoints()
+        # Validation saw the change, so the page was assembled again under the new state.
+        self.assertEqual(held.fired, [point, point])
+        self.assertIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"}, released)

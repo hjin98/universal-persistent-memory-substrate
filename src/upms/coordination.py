@@ -474,7 +474,10 @@ def _prepare_offer(committer, caller, scope, request_id, args, processing):
         # Whether stored vectors were missing is not recorded here: it depends on the
         # comparison population, so it is computed at release from current inputs only
         # (F-I10B5-A01). The offer records only that the criterion applied to this request.
-        if "label" in key and any(vector for _, vector in candidates):
+        # A label request is embedded whatever the population holds, so a stored reason
+        # (the reserve, the lane, the deadline, the label's length) never depends on whether
+        # some candidate, perhaps one the caller later cannot read, had a vector.
+        if "label" in key:
             try:
                 # Nonessential embedding stops at the disk reserve, as background work does (D4 §16).
                 if getattr(committer, "disk", None) is not None:
