@@ -86,6 +86,7 @@ import subprocess
 import tarfile
 import time
 from dataclasses import dataclass, field, replace
+from contextlib import contextmanager
 from typing import Callable
 
 import psycopg
@@ -285,34 +286,56 @@ class Admission:
 
     data_dir: str
     allocation_bytes: int | None = None
-    sampled_bytes: int | None = None
+    disk: object = None
     writes_inside_allocation: bool = False
 
-    def sampled(self, writes_dir):
-        """Take an allocation measurement before a snapshot transaction or fence."""
+    @contextmanager
+    def sampled(self, writes_dir, disk=None):
+        """Use current allocation measurements without walking inside a snapshot."""
         if self.allocation_bytes is None:
-            return self
+            yield self
+            return
         root = os.path.realpath(self.data_dir)
         inside = os.path.commonpath((root, os.path.realpath(writes_dir))) == root
-        return replace(self, sampled_bytes=tree_size(self.data_dir), writes_inside_allocation=inside)
+        if disk is not None:
+            yield replace(self, disk=disk, writes_inside_allocation=inside)
+        else:
+            from .resources import Disk
 
-    def charge(self, written: int) -> None:
-        """Keep a scoped measurement current with this writer's actual bytes."""
-        if self.sampled_bytes is not None and self.writes_inside_allocation:
-            self.sampled_bytes += written
+            disk = Disk(self.data_dir, self.allocation_bytes)
+            with disk.monitoring():
+                yield replace(self, disk=disk, writes_inside_allocation=inside)
 
     def headroom(self) -> int:
         """Bytes that may still be written before either space falls to the reserve."""
+        if self.disk is not None:
+            room = self.disk.status()["headroom_bytes"]
+            if room is None:
+                raise UpmsError("archive_failed", reason="disk_reserve")
+            return room
         reserve = reserve_for(self.allocation_bytes)
         room = self.free_bytes() - reserve
         if self.allocation_bytes is not None:
-            used = self.sampled_bytes if self.sampled_bytes is not None else tree_size(self.data_dir)
-            room = min(room, self.allocation_bytes - used - reserve)
+            room = min(room, self.allocation_bytes - tree_size(self.data_dir) - reserve)
         return room
 
     def require(self, need: int) -> None:
         if self.headroom() < need:
             raise UpmsError("archive_failed", reason="disk_reserve")
+
+    @contextmanager
+    def staging(self, need: int):
+        self.require(need)
+        if self.disk is None:
+            yield lambda written: None
+        else:
+            try:
+                with self.disk.staging(need, inside=self.writes_inside_allocation) as account:
+                    yield account
+            except UpmsError as error:
+                if error.code != "disk_reserve":
+                    raise
+                raise UpmsError("archive_failed", reason="disk_reserve") from None
 
     def volume_headroom(self) -> int:
         """Bytes that may still be written on the host volume before its free space falls to the reserve."""
@@ -394,7 +417,8 @@ PIN_MARGIN_SECONDS = 300            # a build aborts this long before its pin wo
 
 def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, kms,
           log: rl.RecoveryLog, log_key: bytes, recovery_public_key: str, staging_root: str,
-          pg_bin: str, admission: Admission, prefix_deadline_s: float = PREFIX_DEADLINE_SECONDS,
+          pg_bin: str, admission: Admission, snapshot_disk=None,
+          prefix_deadline_s: float = PREFIX_DEADLINE_SECONDS,
           poll_s: float = 0.2, protection_view=None,
           hook: Callable[[str], None] = lambda point: None,
           clock: Callable[[], float] = time.monotonic,
@@ -444,7 +468,7 @@ def build(*, conninfo: str, tenant_id: str, instance: str, store: ObjectStore, k
                            prefix_deadline_s=prefix_deadline_s, poll_s=poll_s,
                            hook=hook, clock=clock, protection_view=protection_view,
                            archive_id=archive_id, created=created, name=name, meta=meta, pin_key=key,
-                           admission=admission, deadline=deadline)
+                           admission=admission, snapshot_disk=snapshot_disk, deadline=deadline)
         except BaseException:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
@@ -480,7 +504,8 @@ def _encrypt_bytes(data: bytes, recipient: str) -> bytes:
 
 def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_private,
            recovery_public_key, workdir, pg_bin, prefix_deadline_s, poll_s, hook,
-           clock, archive_id, created, name, meta, admission, deadline, pin_key=None, protection_view=None) -> Built:
+           clock, archive_id, created, name, meta, admission, deadline,
+           snapshot_disk=None, pin_key=None, protection_view=None) -> Built:
     from .backup import protection
 
     parts = os.path.join(workdir, "parts")
@@ -490,9 +515,9 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
     # The loss boundary is read before the snapshot exists: every commit acknowledged before it
     # completed before the snapshot and is in it, and what was acknowledged later may be
     # missing (F-I5R-05). The commit-position cut stays the exact boundary.
-    snapshot_admission = admission.sampled(workdir)
     cut_at = meta.execute("SELECT clock_timestamp()").fetchone()[0]
-    with psycopg.connect(conninfo, autocommit=True) as snap:
+    with (admission.sampled(workdir, snapshot_disk) as snapshot_admission,
+          psycopg.connect(conninfo, autocommit=True) as snap):
         snap.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot = snap.execute("SELECT pg_export_snapshot()").fetchone()[0]
         hook("archive.after_export")
@@ -508,17 +533,17 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
         hook("archive.after_snapshot")
         db_size = meta.execute("SELECT pg_database_size(current_database())").fetchone()[0]
         _check_deadline(clock, deadline, meta, pin_key)
-        snapshot_admission.require(int(db_size))       # an estimate of the dump, not a bound (I-31)
         dump = os.path.join(parts, "db", "canonical.dump")
-        _dump_canonical_snapshot(pg_bin, conninfo, snapshot, dump, deadline - clock())
-        snapshot_admission.charge(os.path.getsize(dump))
+        with snapshot_admission.staging(int(db_size)) as account:  # estimate, not a bound (I-31)
+            _dump_canonical_snapshot(pg_bin, conninfo, snapshot, dump, deadline - clock())
+            account(os.path.getsize(dump))
         snapshot_admission.require(0)
         _check_deadline(clock, deadline, meta, pin_key)
-        snapshot_admission.require(int(db_size))
         dump = os.path.join(parts, "db", "tenant.dump")
-        _pg_dump(pg_bin, conninfo, snapshot, dump,
-                 ["-t", "upms_meta.tenant"], timeout=deadline - clock())
-        snapshot_admission.charge(os.path.getsize(dump))
+        with snapshot_admission.staging(int(db_size)) as account:
+            _pg_dump(pg_bin, conninfo, snapshot, dump,
+                     ["-t", "upms_meta.tenant"], timeout=deadline - clock())
+            account(os.path.getsize(dump))
         snapshot_admission.require(0)
         # Step 2: payloads referenced at the cut, except tombstoned units.
         refs = [r[0] for r in snap.execute(
@@ -535,9 +560,8 @@ def _build(*, conninfo, tenant_id, instance, store, kms, log, log_key, signing_p
                 data = store.get(unit, digest)
             except ObjectUnavailable:
                 raise UpmsError("archive_failed", reason="incomplete", part="payloads") from None
-            snapshot_admission.require(len(data))
-            _write_file(os.path.join(parts, "payloads", unit), data)
-            snapshot_admission.charge(len(data))
+            with snapshot_admission.staging(len(data)):
+                _write_file(os.path.join(parts, "payloads", unit), data)
             units.append(unit)
             payload_bytes += len(data)
         # Step 3: keys. Every scope key a scope or a live key version names. No step starts

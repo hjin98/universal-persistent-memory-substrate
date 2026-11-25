@@ -1613,7 +1613,7 @@ class Writer:
                 conninfo=self.ops.committer.conninfo, tenant_id=self.tenant_id, instance=self.instance,
                 store=self.store, kms=self.kms, log=self.ops.log, log_key=self.log_key,
                 recovery_public_key=cfg["recovery_public_key"], staging_root=self.staging_root,
-                pg_bin=self.pg_bin, admission=self.admission,
+                pg_bin=self.pg_bin, admission=self.admission, snapshot_disk=self.ops.committer.disk,
                 prefix_deadline_s=self.prefix_deadline_s, poll_s=self.poll_s,
                 protection_view=getattr(self.ops.committer, "replica_protection", None),
                 hook=self.hook, archive_id=archive_id, created=created,

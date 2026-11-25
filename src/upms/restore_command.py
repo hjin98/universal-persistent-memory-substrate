@@ -651,7 +651,8 @@ def _guard_stopped(cfg, source, args, hook):
             if (instance.archives is None or instance.logged is None
                     or not instance.configuration_applied()):
                 raise UpmsError("restore_incomplete", reason="live_instance_unreadable")
-            result = guard_archive(instance, source.kit_signing_public_key, owner)
+            with instance.committer.disk.monitoring():
+                result = guard_archive(instance, source.kit_signing_public_key, owner)
             hook("restore.after_live_archive")
             return result
     finally:

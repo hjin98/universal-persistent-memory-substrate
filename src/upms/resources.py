@@ -21,7 +21,9 @@ class Disk:
         self.lock = threading.Lock()
         self.clock = clock
         self.sample = None
+        self.walk_seconds = None
         self.in_flight = self.completed = 0
+        self.volume_in_flight = 0
 
     def refresh(self):
         started = self.clock()
@@ -32,11 +34,28 @@ class Disk:
         try:
             size = archive.tree_size(self.admission.data_dir)
         except OSError:
-            sample = None
-        else:
-            sample = (started, size, completed)
+            size = None
+        finished = self.clock()
         with self.lock:
-            self.sample = sample
+            self.sample = None if size is None else (finished, size, completed)
+            self.walk_seconds = round(finished - started, 3)
+
+    @contextmanager
+    def monitoring(self):
+        """Sample for a standalone snapshot writer without the daemon monitor."""
+        stop = threading.Event()
+
+        def refresh_until_done():
+            while not stop.wait(DISK_INTERVAL):
+                self.refresh()
+
+        self.refresh()
+        thread = threading.Thread(target=refresh_until_done, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
 
     def require_startup(self):
         with self.lock:
@@ -57,13 +76,13 @@ class Disk:
 
     def status(self):
         with self.lock:
-            return self._status()
+            return {**self._status(), "walk_seconds": self.walk_seconds}
 
     def _status(self):
         try:
             size = self._measured_size()
             allocation = self.admission.allocation_bytes
-            headroom = min(self.admission.volume_headroom() - self.in_flight,
+            headroom = min(self.admission.volume_headroom() - self.volume_in_flight,
                            allocation - size - archive.reserve_for(allocation))
         except OSError:
             return {"state": "disk_reserve", "headroom_bytes": None, "reason": "measurement_unavailable"}
@@ -81,16 +100,26 @@ class Disk:
             raise UpmsError("disk_reserve", **fields)
 
     @contextmanager
-    def staging(self, need):
+    def staging(self, need, *, inside=True):
+        written = need
+
+        def account(actual):
+            nonlocal written
+            written = actual
+
         with self.lock:
             self._require(need)
-            self.in_flight += need
+            self.volume_in_flight += need
+            if inside:
+                self.in_flight += need
         try:
-            yield
+            yield account
         finally:
             with self.lock:
-                self.in_flight -= need
-                self.completed += need
+                self.volume_in_flight -= need
+                if inside:
+                    self.in_flight -= need
+                    self.completed += written
 
 
 class Processing:

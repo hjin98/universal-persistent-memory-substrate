@@ -841,6 +841,32 @@ def collect_uncollected():
             UNCOLLECTED.discard(pid)
 
 
+def serve(host, data_dir, extra_clients, timeout):
+    global KEEP_REAPERS
+    KEEP_REAPERS = True
+    try:
+        os.write(sys.stdout.fileno(), b"ready\n")
+        for request in sys.stdin.buffer:
+            if request != b"check\n":
+                return 2
+            fs = run(host, data_dir, extra_clients, timeout)
+            frame = memoryview((json.dumps({"run": provenance(), "findings": fs}) + "\n").encode("ascii"))
+            while frame:
+                frame = frame[os.write(sys.stdout.fileno(), frame):]
+    except BrokenPipeError:
+        # Retirement closes the report pipe. Non-daemon reaper threads keep
+        # their duty, and any child without a thread is collected below.
+        pass
+    finally:
+        for pid in UNCOLLECTED:
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        UNCOLLECTED.clear()
+    return 0
+
+
 def run(h, data_dir=None, extra_clients=(), timeout=5.0):
     if h.system != "Linux":
         return [finding(c, UNKNOWN, "Not checked: host checks are implemented for Linux only (this is %s)" % h.system, "", "Check swap, hibernation, crash dumps, process inspection and the data directory's storage by hand.") for c in CHECKS]
@@ -946,16 +972,7 @@ def main(argv=None):
     ap.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.serve:
-        global KEEP_REAPERS
-        KEEP_REAPERS = True
-        # This process has no daemon state or credentials. Keep it across runs so
-        # a child still pending after its report retains its collection owner.
-        for request in sys.stdin.buffer:
-            if request != b"check\n":
-                return 2
-            fs = run(Host(a.root, system=a.system), a.data_dir, a.client_records, a.timeout)
-            print(json.dumps({"run": provenance(), "findings": fs}), flush=True)
-        return 0
+        return serve(Host(a.root, system=a.system), a.data_dir, a.client_records, a.timeout)
     fs = run(Host(a.root, system=a.system), a.data_dir, a.client_records, a.timeout)
     if a.json:
         print(json.dumps({"run": provenance(), "findings": fs}, indent=1))

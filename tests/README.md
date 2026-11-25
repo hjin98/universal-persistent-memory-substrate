@@ -392,3 +392,12 @@ local write charges, and independent host-volume reserve.
 wiring and egress machinery. 16c owns F-PLANT, oracle isolation, `k*`
 adjudication, analysis programs and assembled Appendix B closure after 10b
 and 11. The bound egress qualification remains at increment 20.
+
+Round two adds ten `c16br2_` mutants. `test_increment16b.CliAndResources`
+drives archive export to its payload boundary with another writer's growth
+published through the shared sampler. It also checks stale refusal and walk
+completion age and duration. `HostWiring` verifies that a retired supervisor
+collects a real pending child, and that an owner request during a stalled run
+receives the completed findings. A separate handshake fixture checks the
+exchange clock starts at readiness. `EgressDevelopment` uses both filter
+installation APIs in a reaped descendant and checks the guard's counter.

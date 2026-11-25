@@ -32,9 +32,12 @@ and returns one JSON report. The supervisor keeps pending child collection
 across runs and after the report. The CLI and the standalone entry point use
 the same finding formatter.
 
-The daemon bounds the pipe exchange and manual wait by the 5 s check deadline
-plus collection grace and transport margin. It reports all checks as
-`UNKNOWN` if that boundary fails and starts a fresh supervisor for the next
-check after a stalled exchange. The daemon persists only private notice digests
+The supervisor signals readiness before the daemon starts the exchange clock.
+The exchange allows the 5 s check deadline plus collection grace and transport
+margin. An on-demand request can wait two report intervals if a run is already
+under way. On exchange failure the daemon reports every check as `UNKNOWN`,
+preserves any pending-child disclosure it received, and starts a fresh
+supervisor at the next check. The retired supervisor keeps collecting its own
+children after EOF or a broken pipe. The daemon persists only private notice digests
 in its data directory. HC-1(c), the whole-entry-point tracer with `upmsd`,
 is owed to 16c.

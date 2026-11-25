@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import base64
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import socket
 import struct
@@ -233,19 +234,119 @@ class CliAndResources(unittest.TestCase):
             volume = Mock(f_bavail=8 * gib, f_frsize=1)
             with patch.object(archive.os, "statvfs", return_value=volume), \
                     patch.object(archive, "tree_size", wraps=archive.tree_size) as walk:
-                snapshot = admission.sampled(root)
-                snapshot.require(gib)
-                snapshot.charge(1 << 20)
-                self.assertEqual(snapshot.headroom(), gib - (1 << 20))
-                walk.assert_called_once_with(root)
-                volume.f_bavail = 2 * gib - 1
-                with self.assertRaisesRegex(UpmsError, "archive_failed"):
-                    snapshot.require(0)
+                disk = resources.Disk(root, 3 * gib, clock=lambda: 0)
+                disk.refresh()
+                with admission.sampled(root, disk) as snapshot:
+                    snapshot.require(gib)
+                    with snapshot.staging(1 << 20):
+                        self.assertEqual(snapshot.headroom(), gib - (1 << 20))
+                    self.assertEqual(snapshot.headroom(), gib - (1 << 20))
+                    walk.assert_called_once_with(root)
+                    volume.f_bavail = 2 * gib - 1
+                    with self.assertRaisesRegex(UpmsError, "archive_failed"):
+                        snapshot.require(0)
                 volume.f_bavail = 8 * gib
-                external = admission.sampled(outside)
-                external.charge(1 << 20)
-                self.assertEqual(external.headroom(), gib)
+                disk.refresh()
+                with admission.sampled(outside, disk) as external:
+                    with external.staging(1 << 20):
+                        pass
+                    self.assertEqual(external.headroom(), gib)
                 self.assertEqual(walk.call_count, 2)
+
+    def test_W18_slow_walk_has_fresh_age_and_reports_duration(self):
+        with tempfile.TemporaryDirectory() as root:
+            now = Mock(return_value=0)
+            disk = resources.Disk(root, 4 << 30, clock=now)
+
+            def walk(path):
+                now.return_value = 2.5
+                return 0
+
+            with patch.object(archive, "tree_size", side_effect=walk), \
+                    patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=8 << 30, f_frsize=1)):
+                disk.refresh()
+                now.return_value += 0.75
+                self.assertEqual(disk.status()["state"], "available")
+                disk.require()
+                disk.require_startup()
+                status = disk.status()
+                self.assertIn("walk_seconds", status)
+                self.assertEqual(status["walk_seconds"], 2.5)
+
+    def test_W18_archive_next_payload_refuses_after_shared_sample_observes_other_writer(self):
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as root:
+            workdir = Path(root) / "archive"
+            workdir.mkdir()
+            disk = resources.Disk(root, 3 * gib, clock=lambda: 0)
+            disk.refresh()
+            volume = Mock(f_bavail=8 * gib, f_frsize=1)
+            meta = Mock()
+            meta.execute.return_value.fetchone.return_value = (1,)
+            snap = Mock()
+            snap.execute.return_value.fetchone.return_value = (1,)
+            unit = "a" * 26
+            ref = f"{unit}:{'a' * 64}:{unit}"
+
+            def execute(sql, args=()):
+                if "SELECT e.payload_ref" in sql:
+                    return [(ref,)]
+                if "pg_export_snapshot" in sql or "SELECT last_position" in sql:
+                    return snap.execute.return_value
+                return []
+
+            snap.execute.side_effect = execute
+            store = Mock()
+            store.get.return_value = b"sealed"
+
+            def other_writer():
+                with (Path(root) / "other-writer").open("wb") as writer:
+                    writer.truncate(gib + 1)
+                disk.refresh()
+
+            def grow(point):
+                if point == "archive.before_payloads":
+                    monitor = threading.Thread(target=other_writer)
+                    monitor.start()
+                    monitor.join(8)
+                    self.assertFalse(monitor.is_alive())
+
+            def dump(pg_bin, conninfo, snapshot, output, *args, **kwargs):
+                Path(output).write_bytes(b"dump")
+
+            with patch.object(archive.os, "statvfs", return_value=volume), \
+                    patch.object(archive.psycopg, "connect", return_value=nullcontext(snap)), \
+                    patch.object(archive, "_check_deadline"), \
+                    patch.object(archive, "_dump_canonical_snapshot", side_effect=dump), \
+                    patch.object(archive, "_pg_dump", side_effect=dump), \
+                    patch.object(archive, "parse_payload_ref", return_value=(unit, "digest", "run")), \
+                    patch.object(archive, "_write_file",
+                                 side_effect=lambda *args: self.fail("payload write crossed the allocation reserve")) as write:
+                with self.assertRaises(UpmsError) as refusal:
+                    archive._build(conninfo="", tenant_id="fixture", instance="fixture", store=store, kms=Mock(),
+                                   log=Mock(), log_key=b"", signing_private=b"", recovery_public_key="",
+                                   workdir=str(workdir), pg_bin="", prefix_deadline_s=1, poll_s=0, hook=grow,
+                                   clock=lambda: 0, archive_id=unit, created=None, name="fixture",
+                                   meta=meta, admission=archive.Admission(root, 3 * gib),
+                                   snapshot_disk=disk, deadline=1)
+                self.assertEqual((refusal.exception.code, refusal.exception.fields),
+                                 ("archive_failed", {"reason": "disk_reserve"}))
+                store.get.assert_called_once_with(unit, "digest")
+                write.assert_not_called()
+
+    def test_W18_archive_snapshot_refuses_unavailable_and_stale_samples(self):
+        with tempfile.TemporaryDirectory() as root:
+            now = Mock(return_value=0)
+            disk = resources.Disk(root, 4 << 30, clock=now)
+            with archive.Admission(root, 4 << 30).sampled(root, disk) as snapshot:
+                with self.assertRaisesRegex(UpmsError, "archive_failed"):
+                    snapshot.require(1)
+                with patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=8 << 30, f_frsize=1)):
+                    disk.refresh()
+                    snapshot.require(1)
+                    now.return_value = resources.DISK_MAX_AGE + 1
+                    with self.assertRaisesRegex(UpmsError, "archive_failed"):
+                        snapshot.require(1)
 
     def test_X6_X25_sweep_lane_reservation_and_capture_priority(self):
         engine = resources.Processing()
@@ -284,6 +385,24 @@ class CliAndResources(unittest.TestCase):
 
 
 class HostWiring(unittest.TestCase):
+    def checker_fixture(self, code, *streams):
+        load = """
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("checker_fixture", sys.argv[1])
+hc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hc)
+fds = [int(value) for value in sys.argv[2:]]
+"""
+        return subprocess.Popen([sys.executable, "-IB", "-c", load + code, hostcheck.checker.__file__,
+                                 *(str(s.fileno()) for s in streams)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                pass_fds=tuple(s.fileno() for s in streams))
+
+    def fixture_pipe(self, stack):
+        rfd, wfd = os.pipe()
+        return (stack.enter_context(os.fdopen(rfd, "rb", buffering=0)),
+                stack.enter_context(os.fdopen(wfd, "wb", buffering=0)))
+
     def test_HC1_daemon_starts_checker_before_accepting_without_waiting_for_report(self):
         instance = SimpleNamespace(cfg=SimpleNamespace(data_dir="/fixture"), restore_pending="waiting")
         service = daemon.Daemon(instance)
@@ -388,7 +507,7 @@ class HostWiring(unittest.TestCase):
             bad["findings"][0]["action"] = []
 
             def spawn(report):
-                code = "import sys; sys.stdin.buffer.readline(); print(sys.argv[1], flush=True)"
+                code = "import sys; print('ready', flush=True); sys.stdin.buffer.readline(); print(sys.argv[1], flush=True)"
                 return subprocess.Popen([sys.executable, "-IB", "-c", code, json.dumps(report)],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
@@ -412,8 +531,8 @@ class HostWiring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             check = hostcheck.HostChecks(root, Mock(), timeout=0.5)
             good = hostcheck.HostChecks._failed("recovered")
-            stalled = "import os; os.read(0, 6); os.write(1, b'{'); os.read(0, 1)"
-            fixed = "import sys; sys.stdin.buffer.readline(); print(sys.argv[1], flush=True)"
+            stalled = "import os; os.write(1, b'ready\\n'); os.read(0, 6); os.write(1, b'{'); os.read(0, 1)"
+            fixed = "import sys; print('ready', flush=True); sys.stdin.buffer.readline(); print(sys.argv[1], flush=True)"
             scripts = [stalled, fixed]
 
             def spawn():
@@ -434,6 +553,157 @@ class HostWiring(unittest.TestCase):
                     check.close()
                     thread.join(8)
                 self.assertFalse(thread.is_alive())
+
+    def test_HC1_retired_supervisor_reaps_its_real_pending_child(self):
+        code = """
+resume, child_release, events = fds
+real_waitpid = os.waitpid
+pid = None
+
+def waitpid(child, options):
+    result = real_waitpid(child, options)
+    if child == pid and result[0] == pid:
+        os.write(events, b'c')
+    return result
+
+def run(*args):
+    global pid
+    if pid is None:
+        pid = os.fork()
+        if pid == 0:
+            os.read(child_release, 1)
+            os._exit(0)
+        hc.UNCOLLECTED.add(pid)
+    else:
+        os.read(resume, 1)
+    return hc.failed_all("fixture") + [hc.finding(hc.SUPERVISOR, hc.INFO, "Pending child", "", "")]
+
+hc.os.waitpid = waitpid
+hc.run = run
+raise SystemExit(hc.serve(None, None, (), 0))
+"""
+        with ExitStack() as stack:
+            root = stack.enter_context(tempfile.TemporaryDirectory())
+            resume_r, resume_w = self.fixture_pipe(stack)
+            child_r, child_w = self.fixture_pipe(stack)
+            events_r, events_w = self.fixture_pipe(stack)
+            old = self.checker_fixture(code, resume_r, child_r, events_w)
+            events_w.close()
+            fresh = ("import sys; print('ready', flush=True); sys.stdin.buffer.readline(); "
+                     "print(sys.argv[1], flush=True)")
+            good = hostcheck.HostChecks._failed("replacement")
+            check = hostcheck.HostChecks(root, Mock(), timeout=0.5)
+            thread = threading.Thread(target=check._serve)
+
+            def spawn_fresh():
+                return subprocess.Popen([sys.executable, "-IB", "-c", fresh, json.dumps(good)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+            supervisors = iter((lambda: old, spawn_fresh))
+            try:
+                with patch.object(check, "_spawn", side_effect=lambda: next(supervisors)()) as launch:
+                    thread.start()
+                    with check.condition:
+                        self.assertTrue(check.condition.wait_for(lambda: check.generation == 1, 8))
+                        self.assertEqual(check.report["findings"][-1]["check"], hostcheck.checker.SUPERVISOR)
+                        check.requested = True
+                        check.condition.notify_all()
+                        self.assertTrue(check.condition.wait_for(lambda: check.generation == 2, 8))
+                    self.assertEqual(check.report["findings"][:-1],
+                                     hostcheck.checker.failed_all("supervisor unavailable"))
+                    self.assertIn("retains collection", check.report["findings"][-1]["detail"])
+                    check.timeout = hostcheck.REPORT_TIMEOUT
+                    self.assertEqual(check.check(), good)
+                    self.assertEqual(launch.call_count, 2)
+                    self.assertIsNone(old.poll())
+                    resume_w.close()
+                    child_w.close()
+                    ready, _, _ = select.select([events_r], [], [], 8)
+                    self.assertTrue(ready, "retired supervisor did not collect the child")
+                    self.assertEqual(events_r.read(1), b"c")
+                    self.assertEqual(old.wait(timeout=8), 0)
+            finally:
+                resume_w.close()
+                child_w.close()
+                check.close()
+                if thread.ident is not None:
+                    thread.join(8)
+                old.stdin.close()
+                old.stdout.close()
+                old.wait(timeout=8)
+            self.assertFalse(thread.is_alive())
+
+    def test_HC1_request_during_stalled_run_keeps_completed_findings(self):
+        code = """
+events, blocked = fds
+
+def check_process(jobs, fd):
+    for name, _ in jobs:
+        if name != "swap":
+            result = {"check": name, "findings": [hc.finding(name, hc.OK, "fixture result", "", "")]}
+            os.write(fd, (json.dumps(result) + "\\n").encode())
+    os.write(events, b's')
+    os.read(blocked, 1)
+
+hc.check_process = check_process
+raise SystemExit(hc.serve(hc.Host("/", system="Linux"), None, (), 0.5))
+"""
+        with ExitStack() as stack:
+            root = stack.enter_context(tempfile.TemporaryDirectory())
+            events_r, events_w = self.fixture_pipe(stack)
+            blocked_r, blocked_w = self.fixture_pipe(stack)
+            process = self.checker_fixture(code, events_w, blocked_r)
+            check = hostcheck.HostChecks(root, Mock(), timeout=2)
+            wait_for = check.condition.wait_for
+
+            def bounded(ready, timeout):
+                self.assertEqual(timeout, 4)
+                return wait_for(ready, timeout)
+
+            with patch.object(check, "_spawn", return_value=process):
+                thread = threading.Thread(target=check._serve)
+                thread.start()
+                try:
+                    ready, _, _ = select.select([events_r], [], [], 8)
+                    self.assertTrue(ready)
+                    self.assertEqual(events_r.read(1), b"s")
+                    with patch.object(check.condition, "wait_for", side_effect=bounded):
+                        result = check.check()
+                    self.assertEqual(check.generation, 2)
+                    findings = result["findings"]
+                    self.assertEqual([f["check"] for f in findings if "did not finish" in f["summary"]], ["swap"])
+                    self.assertEqual([f["level"] for f in findings if f["check"] != "swap"], ["OK"] * 8)
+                finally:
+                    check.close()
+                    thread.join(8)
+                    process.wait(timeout=8)
+                self.assertFalse(thread.is_alive())
+
+    def test_HC1_exchange_deadline_begins_after_supervisor_ready(self):
+        with tempfile.TemporaryDirectory() as root:
+            scheduler = hostcheck.HostChecks(root, Mock(), timeout=2)
+            proc = Mock()
+            clock = Mock(return_value=0)
+
+            def ready(fd, deadline, limit):
+                self.assertEqual((deadline, limit), (hostcheck.READY_TIMEOUT, len(hostcheck.READY)))
+                clock.return_value = 4
+                return hostcheck.READY
+
+            def report(process, deadline):
+                self.assertIs(process, proc)
+                self.assertEqual(deadline, 6)
+                scheduler.close()
+                return scheduler._failed("fixture")
+
+            with patch.object(hostcheck, "time", wraps=hostcheck.time) as time_fixture, \
+                    patch.object(scheduler, "_spawn", return_value=proc), \
+                    patch.object(scheduler, "_read_frame", side_effect=ready), \
+                    patch.object(scheduler, "_read_report", side_effect=report), \
+                    patch.object(scheduler, "_collect"):
+                time_fixture.monotonic = clock
+                scheduler._serve()
+            self.assertEqual(scheduler.generation, 1)
 
     def test_HC1_manual_request_returns_all_unknown_when_scheduler_cannot_publish(self):
         with tempfile.TemporaryDirectory() as root:
@@ -564,6 +834,54 @@ else:
             denied = subprocess.run([*argv, child], env=env, capture_output=True, timeout=8, text=True)
             self.assertEqual(denied.returncode, 126, denied.stderr)
             self.assertIn("denied_syscalls=1", denied.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64" and shutil.which("cc"),
+                         "Linux x86-64 compiler required")
+    def test_profile_egress_denies_descendant_filter_installation(self):
+        source = """
+#define _GNU_SOURCE
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int attempt(char api) {
+    struct sock_filter allow[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    struct sock_fprog program = {1, allow};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+        return 2;
+    return (api == 's' ? syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program)
+                       : prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3)
+        return attempt(argv[1][0]);
+    pid_t child = fork();
+    if (child < 0)
+        return 2;
+    if (!child)
+        _exit(attempt(argv[1][0]));
+    return waitpid(child, 0, 0) == child ? 0 : 2;
+}
+"""
+        with tempfile.TemporaryDirectory() as root:
+            guard = self.compile_guard(root)
+            fixture = Path(root) / "filter"
+            subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-x", "c", "-o", fixture, "-"],
+                           input=source, text=True, check=True)
+            for api in ("seccomp", "prctl"):
+                with self.subTest(api=api):
+                    probe = subprocess.run([fixture, api, "probe"], timeout=8)
+                    self.assertIn(probe.returncode, (0, 1))
+                    if probe.returncode != 0:
+                        self.skipTest(f"outer sandbox masks {api} filter installation")
+                    result = subprocess.run([guard, "local", fixture, api],
+                                            capture_output=True, text=True, timeout=8)
+                    self.assertEqual(result.returncode, 126, result.stderr)
+                    self.assertIn("denied_syscalls=1", result.stderr)
 
     @unittest.skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64" and shutil.which("cc"),
                          "Linux x86-64 compiler required")

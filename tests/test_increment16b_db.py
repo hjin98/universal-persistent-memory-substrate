@@ -207,7 +207,9 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
             self.assertGreater(self.inst.logged.log.head, head)
             self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE logical_or_revision_id = %s",
                                       (victim,)), [(1,)])
-            self.assertEqual(self.ok(owner, "status")["disk"]["state"], "disk_reserve")
+            disk_status = self.ok(owner, "status")["disk"]
+            self.assertEqual(disk_status["state"], "disk_reserve")
+            self.assertGreaterEqual(disk_status["walk_seconds"], 0)
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), [(total,)])
 
     def test_X25_stage_rechecks_capacity_after_index_key_work_started(self):

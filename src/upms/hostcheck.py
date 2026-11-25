@@ -20,6 +20,8 @@ INTERVAL = 24 * 60 * 60
 ATTENTION = (checker.WARN, checker.UNKNOWN)
 REPORT_LIMIT = 2 << 20
 REPORT_TIMEOUT = 5 + checker.GRACE + 0.5
+READY_TIMEOUT = 10
+READY = b"ready\n"
 NOTICE_FILE = ".hostcheck-notices"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -81,13 +83,14 @@ class HostChecks:
     def check(self):
         """Wait for a new report on this connection only. Other requests can serve."""
         with self.condition:
-            generation = self.generation + (2 if self.running else 1)
+            runs = 2 if self.running else 1
+            generation = self.generation + runs
             self.requested = True
             self.condition.notify_all()
-            self.condition.wait_for(lambda: self.generation >= generation or self.stopped, self.timeout)
+            self.condition.wait_for(lambda: self.generation >= generation or self.stopped, runs * self.timeout)
             if self.generation >= generation:
                 return self.report
-        return self._failed("supervisor unavailable")
+            return self._unavailable()
 
     def status(self):
         with self.condition:
@@ -167,6 +170,15 @@ class HostChecks:
                         "time": time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime())},
                 "findings": checker.failed_all(reason)}
 
+    def _unavailable(self):
+        report = self._failed("supervisor unavailable")
+        previous = self.report
+        if previous and any(f["check"] == checker.SUPERVISOR for f in previous["findings"]):
+            report["findings"].append(checker.finding(
+                checker.SUPERVISOR, checker.INFO, "An earlier report disclosed a pending check process.",
+                "Its supervisor retains collection independently of the report channel.", ""))
+        return report
+
     def _spawn(self):
         script = Path(checker.__file__).absolute()
         return subprocess.Popen([sys.executable, "-IB", str(script), "--data-dir", self.data_dir, "--serve"],
@@ -184,27 +196,31 @@ class HostChecks:
             threading.Thread(target=process.wait, daemon=True).start()
 
     @staticmethod
-    def _read_report(process, deadline):
-        stdin, stdout = process.stdin.fileno(), process.stdout.fileno()
-        os.set_blocking(stdin, False)
-        if os.write(stdin, b"check\n") != len(b"check\n"):
-            raise OSError("incomplete supervisor request")
+    def _read_frame(stdout, deadline, limit):
         poller = select.poll()
         poller.register(stdout, select.POLLIN)
         frame = bytearray()
-        while len(frame) <= REPORT_LIMIT:
+        while len(frame) <= limit:
             left = deadline - time.monotonic()
             if left <= 0 or not poller.poll(int(left * 1000) + 1):
                 raise TimeoutError
-            part = os.read(stdout, min(65536, REPORT_LIMIT + 1 - len(frame)))
+            part = os.read(stdout, min(65536, limit + 1 - len(frame)))
             if not part:
                 break
             frame.extend(part)
             if b"\n" in part:
-                if len(frame) <= REPORT_LIMIT and frame.count(b"\n") == 1 and frame.endswith(b"\n"):
-                    return _validate(json.loads(frame))
+                if len(frame) <= limit and frame.count(b"\n") == 1 and frame.endswith(b"\n"):
+                    return frame
                 break
         raise ValueError("report framing")
+
+    def _read_report(self, process, deadline):
+        stdin = process.stdin.fileno()
+        os.set_blocking(stdin, False)
+        if os.write(stdin, b"check\n") != len(b"check\n"):
+            raise OSError("incomplete supervisor request")
+        frame = self._read_frame(process.stdout.fileno(), deadline, REPORT_LIMIT)
+        return _validate(json.loads(frame))
 
     def _serve(self):
         due = self.clock()
@@ -222,18 +238,21 @@ class HostChecks:
                     if self.clock() >= due:
                         due = self.clock() + INTERVAL
                 try:
-                    deadline = time.monotonic() + self.timeout
                     if process is None:
                         process = self._spawn()
+                        ready = self._read_frame(process.stdout.fileno(),
+                                                 time.monotonic() + READY_TIMEOUT, len(READY))
+                        if ready != READY:
+                            raise ValueError("supervisor readiness")
+                    deadline = time.monotonic() + self.timeout
                     report = self._read_report(process, deadline)
                     if time.monotonic() > deadline:
                         raise TimeoutError
-                except (OSError, ValueError, RecursionError) as error:
-                    if process is not None and isinstance(error, TimeoutError):
-                        process.kill()
+                except (OSError, ValueError, RecursionError):
+                    # Close this channel and leave the old process responsible for its children.
                     self._collect(process)
                     process = None
-                    report = self._failed("supervisor unavailable")
+                    report = self._unavailable()
                 self._publish(report)
         finally:
             self._collect(process)

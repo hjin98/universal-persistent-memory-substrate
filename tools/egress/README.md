@@ -23,6 +23,8 @@ before returning the denial, including when a workload process reaps the
 caller itself. Native `AF_NETLINK` socket creation is denied and reported
 as `denied_netlink`, outside the egress count. The supervisor tests the
 notifier handshake before executing the command.
+It counts and fails attempts by the workload to install another filter
+through `seccomp` or `prctl(PR_SET_SECCOMP)`.
 It also refuses alternatives such as io_uring, ptrace and pidfd descriptor
 duplication that would evade the assumptions of the check.
 
