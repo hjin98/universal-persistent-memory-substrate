@@ -3790,7 +3790,7 @@ MUTANTS += [
                                '    if False:\n        offer["criteria_unevaluated"]')],
      ["test_T55_R04_saturated_offer_says_the_embedding_criterion_was_not_evaluated"]),
     ("c10b_r2_offer_ignores_disk_reserve", "A03: foreground label inference stops at the disk reserve",
-     "upms/coordination.py", [('                if getattr(committer, "disk", None) is not None:\n                    committer.disk.require()\n',
+     "upms/coordination.py", [('            if getattr(committer, "disk", None) is not None:\n                committer.disk.require()\n',
                                '')],
      ["test_T55_A03_foreground_label_inference_stops_at_the_disk_reserve"]),
     ("c10b_r2_rebuild_carries", "R02: an explicit REBUILD re-embeds from the fidelity plane",
@@ -3835,13 +3835,25 @@ MUTANTS += [
                                '    if not candidates and named is None:\n        return False\n    if any(not vector for vector in candidates):\n')],
      ["test_T55_R6A01_named_key_flag_is_the_same_without_the_former_candidate"]),
     ("c10b_r6_request_vector_gated_on_population", "R6-A02: a label request is embedded whatever the population holds",
-     "upms/coordination.py", [('        if "label" in key:\n            try:\n',
-                               '        if "label" in key and any(vector for _, vector in candidates):\n            try:\n')],
+     "upms/coordination.py", [('    if "label" in key:\n        # A label request is embedded whatever the population holds (F-I10B6-C01).\n',
+                               '    with reads_snapshot(committer) as conn:\n'
+                               '        gate = _label_vectors(conn, committer)\n'
+                               '        gated = any(gate(o) for _r, o, *_ in _open_rows(conn, committer, caller, args["kind"]))\n'
+                               '    if "label" in key and gated:\n')],
      ["test_T55_R6A02_stored_saturation_reason_is_the_same_without_the_former_candidate"]),
     ("c10b_r6_validation_reuses_assembled_flag", "R6-A03: release validation recomputes the flag under its own view",
      "upms/coordination.py", [('canonical.dumps(current + ([flag] if flag else [])))',
                                'canonical.dumps(current + ([unevaluated] if unevaluated else [])))')],
      ["test_T55_R6A03_change_between_assembly_and_validation_releases_the_current_flag"]),
+    ("c10b_r7_candidate_failure_resets_request", "R7-A01: no candidate failure decides the request's stored facts",
+     "upms/coordination.py", [('    if "label" in key:\n        # A label request is embedded whatever the population holds (F-I10B6-C01).\n',
+                               '    try:\n'
+                               '        with reads_snapshot(committer) as conn:\n'
+                               '            list(_open_rows(conn, committer, caller, args["kind"]))\n'
+                               '    except UpmsError:\n'
+                               '        return frozenset(), None, False\n'
+                               '    if "label" in key:\n')],
+     ["test_T55_R7A01_unreadable_candidate_does_not_decide_the_stored_request_reason"]),
 ]
 
 

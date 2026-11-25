@@ -7,7 +7,7 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from upms import archive, authz, config, delivery, embedding, index, label_index, lexical, reads, similarity, worker
+from upms import archive, authz, config, coordination, delivery, embedding, index, label_index, lexical, reads, similarity, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD
@@ -1015,3 +1015,61 @@ class RoundSixLabels(EmbeddingCase):
         # Validation saw the change, so the page was assembled again under the new state.
         self.assertEqual(held.fired, [point, point])
         self.assertIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"}, released)
+
+
+class RoundSevenLabels(EmbeddingCase):
+    """Round-seven repair (Claude's own, D-147): no candidate decides the request's stored facts."""
+
+    def test_T55_R7A01_unreadable_candidate_does_not_decide_the_stored_request_reason(self):
+        kind = "blocker"
+        open_rows = lambda: self.sql("SELECT count(*) FROM canonical.coordination WHERE coord_kind = %s"
+                                     " AND status = 'open'", (kind,))[0][0]
+        self.assertEqual(open_rows(), 0)
+        args = {"kind": kind, "key": "saturated label pi", "value": "blocked on review", "declarations": NONE}
+
+        def saturated_offer():
+            request = new_id()
+            self.d.processing.enter("ordinary")
+            try:
+                json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+            finally:
+                self.d.processing.leave("ordinary", 0)
+            return request
+
+        without = saturated_offer()
+        failing = self.create(key="failing label rho", kind=kind)
+        registry, = self.sql("SELECT revision_id FROM canonical.key_registry_entry WHERE key_id = %s",
+                             (failing["key_id"],))[0]
+        native_open, native_prepare = coordination._open, coordination._prepare_offer
+
+        def unreadable(conn, committer, revision, purpose, sealed):
+            # The candidate's registry payload fails authentication.
+            if revision == registry and purpose == "registry":
+                raise UpmsError("payload_unavailable", reason="integrity")
+            return native_open(conn, committer, revision, purpose, sealed)
+
+        def then_leaves(*arguments, **options):
+            # After preparation and before the offer commits, the candidate leaves the
+            # caller's comparison population.
+            try:
+                return native_prepare(*arguments, **options)
+            finally:
+                self.sql("UPDATE canonical.coordination SET status = 'withdrawn' WHERE revision_id = %s",
+                         (failing["revision_id"],))
+
+        try:
+            with patch.object(coordination, "_open", unreadable), \
+                    patch.object(coordination, "_prepare_offer", then_leaves):
+                with_failing = saturated_offer()
+        finally:
+            self.sql("UPDATE canonical.coordination SET status = 'withdrawn' WHERE revision_id = %s",
+                     (failing["revision_id"],))
+        self.assertEqual(open_rows(), 0)
+
+        def released(request):
+            out = json.loads(self.send(self.mcp, "record_coordination", request_id=request, **args)["result"])
+            return out["key_offer"].get("criteria_unevaluated") or []
+
+        both = released(with_failing), released(without)
+        self.assertEqual(both[0], both[1])
+        self.assertIn({"criterion": "label_embedding", "reason": "worker_saturated"}, both[0])

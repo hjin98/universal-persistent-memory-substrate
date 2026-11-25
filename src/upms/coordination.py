@@ -469,27 +469,35 @@ def _prepare_offer(committer, caller, scope, request_id, args, processing):
             if "key_id" in key and known is None:
                 return frozenset(), None, False
             source = vectors(known) if known is not None else ()
-            candidates = [(rev, vectors(other)) for rev, other, *_ in
-                          _open_rows(conn, committer, caller, args["kind"])]
-        # Whether stored vectors were missing is not recorded here: it depends on the
-        # comparison population, so it is computed at release from current inputs only
-        # (F-I10B5-A01). The offer records only that the criterion applied to this request.
-        # A label request is embedded whatever the population holds, so a stored reason
-        # (the reserve, the lane, the deadline, the label's length) never depends on whether
-        # some candidate, perhaps one the caller later cannot read, had a vector.
-        if "label" in key:
-            try:
-                # Nonessential embedding stops at the disk reserve, as background work does (D4 §16).
-                if getattr(committer, "disk", None) is not None:
-                    committer.disk.require()
-                source = (embedding.request_vector(model, processing, normalized(key["label"])),)
-            except UpmsError as error:
-                # Say so in the offer rather than silently dropping the criterion (F-C10B-R04).
-                return frozenset(), error.fields.get("reason") or error.code, True
-        return frozenset(rev for rev, vector in candidates if label_index.matches(source, vector)), None, True
     except UpmsError:
         # The commit preserves validation and the three non-embedding criteria.
         return frozenset(), None, False
+    # Every request-local fact is settled before any candidate is read, so no candidate,
+    # perhaps one the caller later cannot read, decides whether the criterion applied or
+    # which request reason is stored (F-I10B6-A01). Whether stored vectors were missing
+    # is not recorded here either: it depends on the comparison population and is computed
+    # at release from current inputs only (F-I10B5-A01).
+    if "label" in key:
+        # A label request is embedded whatever the population holds (F-I10B6-C01).
+        try:
+            # Nonessential embedding stops at the disk reserve, as background work does (D4 §16).
+            if getattr(committer, "disk", None) is not None:
+                committer.disk.require()
+            source = (embedding.request_vector(model, processing, normalized(key["label"])),)
+        except UpmsError as error:
+            # Say so in the offer rather than silently dropping the criterion (F-C10B-R04).
+            return frozenset(), error.fields.get("reason") or error.code, True
+    try:
+        with reads_snapshot(committer) as conn:
+            vectors = _label_vectors(conn, committer)
+            candidates = [(rev, vectors(other)) for rev, other, *_ in
+                          _open_rows(conn, committer, caller, args["kind"])]
+    except UpmsError:
+        # A candidate that cannot be read leaves only the semantic matches empty. The request
+        # facts stand, and coverage is computed at release over the caller's eligible
+        # population, where a still-readable failing candidate is met again.
+        return frozenset(), None, True
+    return frozenset(rev for rev, vector in candidates if label_index.matches(source, vector)), None, True
 
 
 def _offer(txn, caller, scope, kind, key, semantic, tags, unevaluated=None, applicable=False):

@@ -478,3 +478,9 @@ Each test compares two histories that differ only in a candidate that is no long
 | F-I10B5-A01 (named key) | `RoundSixLabels.test_T55_R6A01_named_key_flag_is_the_same_without_the_former_candidate`: Astra's witness with a withdrawn candidate in place of a revoked scope; both histories release the same diagnostic, and with no readable candidate the unavailable named key does not set `stored_vector_unavailable` | `c10b_r6_named_key_alone_flags` |
 | F-I10B6-C01 | `RoundSixLabels.test_T55_R6A02_stored_saturation_reason_is_the_same_without_the_former_candidate`: under lane saturation, an offer made with a vector-bearing candidate and one made without it store and release the same `worker_saturated` reason | `c10b_r6_request_vector_gated_on_population` |
 | F-I10B5-A01 (validation) | `RoundSixLabels.test_T55_R6A03_change_between_assembly_and_validation_releases_the_current_flag`: a candidate's stored vector disappears while the assembled page is held before commit; validation sees the change, the page is assembled again and the current flag is released | `c10b_r6_validation_reuses_assembled_flag` |
+
+#### Increment 10b round-seven repair (written by Claude under D-147)
+
+| Finding | Test (`tests/test_increment10b_db.py`) | Mutant |
+| --- | --- | --- |
+| F-I10B6-A01 | `RoundSevenLabels.test_T55_R7A01_unreadable_candidate_does_not_decide_the_stored_request_reason`: under lane saturation, one offer is prepared while a candidate's registry payload fails authentication and the candidate leaves the population before the offer commits; another is prepared with no candidate. Both store and release the same `worker_saturated` reason. The payload failure and the interleaving are staged by patching `_open` and wrapping `_prepare_offer`; leaving the population is a withdrawal, not a revocation | `c10b_r7_candidate_failure_resets_request`; `c10b_r6_request_vector_gated_on_population` and `c10b_r2_offer_ignores_disk_reserve` re-anchored |
