@@ -459,9 +459,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "init":
         data_dir, config_dir, runtime_dir = _init_directories()
+        model = {"embedding_model_dir": a.embedding_model_dir} if a.embedding_model_dir is not None else {}
         try:
             path = init(data_dir=a.data_dir or data_dir, config_dir=a.config_dir or config_dir,
-                        runtime_dir=a.runtime_dir or runtime_dir, pg_bin=a.pg_bin, embedding_model_dir=a.embedding_model_dir)
+                        runtime_dir=a.runtime_dir or runtime_dir, pg_bin=a.pg_bin, **model)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"upms: initialization failed: {type(error).__name__}", file=sys.stderr)
             return 1

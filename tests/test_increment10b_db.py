@@ -10,13 +10,13 @@ from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD
 
 from . import test_daemon
-from .test_deletion import DeletionCase
+from .test_deletion import DeletionFixture
 from .test_increment10b import MODEL_DIR, NO_MODEL
 from .test_index import LocalIndexer
 
 
 @unittest.skipUnless(MODEL_DIR, NO_MODEL)
-class EmbeddingCase(DeletionCase):
+class EmbeddingCase(DeletionFixture):
     @classmethod
     def setUpClass(cls):
         make_config = test_daemon.make_config
@@ -38,6 +38,9 @@ class EmbeddingCase(DeletionCase):
         super().setUp()
         self.owner = self.connection("cli")
         self.policy(["upms.lang", embedding.PROCESSOR])
+        with reads.read_snapshot(self.core_dsn) as conn:
+            self.assertEqual(embedding.policy(conn, self.tenant, self.scope), 2)
+        self.assertEqual(self.jobs.model_directory, MODEL_DIR)
         self.inst.failpoints = delivery.Failpoints()
 
     def policy(self, processors):
@@ -121,15 +124,25 @@ class Manifest(EmbeddingCase):
         allowed.start()
         self.addCleanup(allowed.stop)
         actual_fields = builder._fields
-        seen = set()
+        manifests = {}
 
         def observe(unit, check):
             attempt = builder.client.connection.index_job.segment.identity
-            row, = self.sql(
+            manifests[unit] = self.sql(
                 "SELECT p.outcome, m.input_revisions, m.versions, m.policy_refs,"
                 " r.source_classes, r.restriction_tags FROM canonical.processing p"
                 " JOIN canonical.input_manifest m ON p.input_manifest_ref = m.manifest_id"
                 " JOIN canonical.record r USING (revision_id) WHERE p.revision_id = %s", (attempt,))
+            return actual_fields(unit, check)
+
+        with patch.object(builder, "_fields", side_effect=observe):
+            seg = builder.build(self.scope, REBUILD, tier="A", embedding_version=2)
+        self.assertEqual(set(manifests), {first, second, agent})
+        # Check the snapshots taken before input outside the worker's key
+        # lifetime, where a failed assertion retains its traceback.
+        for rows in manifests.values():
+            self.assertEqual(len(rows), 1)
+            row, = rows
             outcome, inputs, versions, policies, classes, tags = row
             self.assertEqual(outcome, "uncertain")
             self.assertEqual(versions["embedding"], embedding.VERSIONS[2].identity)
@@ -140,18 +153,16 @@ class Manifest(EmbeddingCase):
             self.assertEqual(listed[agent]["restriction_tags"], ["local-only"])
             self.assertEqual(classes, ["A", "M"])
             self.assertEqual(tags, ["embargo", "local-only"])
-            seen.add(unit)
-            return actual_fields(unit, check)
-
-        with patch.object(builder, "_fields", side_effect=observe):
-            seg = builder.build(self.scope, REBUILD, tier="A", embedding_version=2)
-        self.assertEqual(seen, {first, second, agent})
         indexer = LocalIndexer(self)
         indexer.call("index_begin", scope=self.scope, mode=REBUILD, tier="A", lane="ordinary")
         try:
+            # An existing rendering of an authorized source is still outside
+            # this already committed manifest when it arrived afterwards.
+            self.assertIn("chunk", indexer.call("index_fields", unit=second, offset=0))
+            late = self.applied_rendering(second)
             with self.assertRaises(UpmsError) as refused:
-                indexer.call("index_fields", unit=new_id(), offset=0)
-            self.assertEqual(refused.exception.code, "forbidden")
+                indexer.call("index_fields", unit=late, offset=0)
+            self.assertEqual(refused.exception.to_dict(), {"error": "forbidden", "reason": "index_attempt"})
         finally:
             indexer.call("index_abort")
         self.assertEqual(self.sql(

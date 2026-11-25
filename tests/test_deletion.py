@@ -64,7 +64,8 @@ class PureDeletion(unittest.TestCase):
             self.assertEqual(mcp.TOOL_OPERATIONS["upms_" + name], name)
 
 
-class DeletionCase(LifecycleCase, ServingCase):
+class DeletionFixture(LifecycleCase, ServingCase):
+    """Protocol helpers shared by lifecycle tests with independent populations."""
     def preview(self, targets, conn=None, **context):
         conn = conn or self.connection("cli")
         args = {"targets": targets, "request_id": new_id(), **context}
@@ -144,6 +145,8 @@ class DeletionCase(LifecycleCase, ServingCase):
             args = envelope["next_calls"][0]["args"]
         self.fail("evidence did not finish paging")
 
+
+class DeletionCase(DeletionFixture):
     def test_T153_changed_target_set_paginates_fresh_preview(self):
         previous = self.sql("SELECT count(*) FROM canonical.deletion WHERE tenant_id = %s", (self.tenant,))
         tag = "fixture_deletion_tag"

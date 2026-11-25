@@ -38,6 +38,11 @@ class CliAndResources(unittest.TestCase):
             init.assert_called_once_with(data_dir="/fixture/share/upms", config_dir="/fixture/settings/upms",
                                          runtime_dir="/fixture/run/upms", pg_bin=os.path.dirname(sys.executable))
             self.assertEqual(cli._default_config(), "/fixture/settings/upms/config.toml")
+            init.reset_mock()
+            self.assertEqual(cli.main(["init", "--embedding-model-dir", "/fixture/model"]), 0)
+            init.assert_called_once_with(data_dir="/fixture/share/upms", config_dir="/fixture/settings/upms",
+                                         runtime_dir="/fixture/run/upms", pg_bin=os.path.dirname(sys.executable),
+                                         embedding_model_dir="/fixture/model")
 
     def test_C1_X30_declared_file_preserves_bytes_and_uses_its_own_wire_limit(self):
         with tempfile.TemporaryDirectory() as root:

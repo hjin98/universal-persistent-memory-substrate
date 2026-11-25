@@ -108,7 +108,7 @@ class PinnedModel(unittest.TestCase):
     def test_CH1_regions_sections_citations_and_determinism(self):
         parts = ["先行文字\r\n", "# A\nIntroduction.\n",
                  "## B\nDetail.\n- outer\n  - nested\n\n| a | b |\n| - | - |\n| 中 | en |\n",
-                 "```python\n# literal\n```\n", "尾巴  \n", "  # C\nDone."]
+                 "```python\n# literal\n```\n", "尾巴  \n", "  # C\nDone.\n   "]
         raw = "".join(parts).encode()
         cut = len("先行文字\r\n# A\n".encode())
         extents = [(0, 0, cut), (1, cut, len(raw))]

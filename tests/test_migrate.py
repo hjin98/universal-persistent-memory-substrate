@@ -41,7 +41,8 @@ class AppliedSchema(DbCase):
         self.assertEqual(self.sql("SELECT to_regclass('upms_meta.replica_resync') IS NOT NULL"), [(True,)])
 
     def test_A_private_staging_and_core_owned_publication(self):
-        names = self.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'serving' AND tablename LIKE 'a_%'")
+        names = self.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'serving' AND tablename LIKE %s",
+                         ("a_%",))
         self.assertEqual({name for name, in names}, A_SERVING_TABLES)
         for table in ("a_ready", "a_rebuild", "a_rewrite"):
             self.assertEqual(self.sql("SELECT has_table_privilege('upms_worker', %s, 'INSERT')",

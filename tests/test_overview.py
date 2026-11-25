@@ -400,7 +400,8 @@ class DeadlineFallback(CoordinationCase):
         point = [0.0]
         comparisons = []
 
-        def compare(left, right, *, check):
+        def compare(left, right, *, check, label_score=None):
+            self.assertIsNone(label_score)
             comparisons.append((left, right))
             point[0] = overview.SCAN_SECONDS + 0.01
             return True
@@ -747,7 +748,8 @@ class LineLogic(unittest.TestCase):
             for i in range(50)]
         comparisons = []
 
-        def compare(left, right, *, check):
+        def compare(left, right, *, check, label_score=None):
+            self.assertIsNone(label_score)
             comparisons.append((left, right))
             if len(comparisons) == 3:
                 point[0] = overview.SCAN_SECONDS + 0.01
