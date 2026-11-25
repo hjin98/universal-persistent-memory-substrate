@@ -471,6 +471,10 @@ def _prepare_offer(committer, caller, scope, request_id, args, processing):
             source = vectors(known) if known is not None else ()
             candidates = [(rev, vectors(other)) for rev, other, *_ in
                           _open_rows(conn, committer, caller, args["kind"])]
+        # A readable candidate (or the named key) without a stored vector, pending or
+        # refused, leaves the criterion incomplete; say so without counts (F-I10B3-A03).
+        incomplete = bool(candidates) and (any(not vector for _, vector in candidates)
+                                           or (known is not None and not source))
         if "label" in key and any(vector for _, vector in candidates):
             try:
                 # Nonessential embedding stops at the disk reserve, as background work does (D4 §16).
@@ -480,7 +484,8 @@ def _prepare_offer(committer, caller, scope, request_id, args, processing):
             except UpmsError as error:
                 # Say so in the offer rather than silently dropping the criterion (F-C10B-R04).
                 return frozenset(), error.fields.get("reason") or error.code
-        return frozenset(rev for rev, vector in candidates if label_index.matches(source, vector)), None
+        return (frozenset(rev for rev, vector in candidates if label_index.matches(source, vector)),
+                "stored_vector_unavailable" if incomplete else None)
     except UpmsError:
         # The commit preserves validation and the three non-embedding criteria.
         return frozenset(), None

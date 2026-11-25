@@ -724,7 +724,10 @@ class RoundTwoLabels(EmbeddingCase):
         self.assertEqual(offer["criteria_unevaluated"],
                          [{"criterion": "label_embedding", "reason": "worker_saturated"}])
         _, evaluated = self.offer(key="multiprocess storage")
-        self.assertNotIn("criteria_unevaluated", evaluated)
+        # The class shares its database, so another test's refused label may still make the
+        # comparison incomplete; a free lane is never reported as saturated.
+        self.assertNotIn({"criterion": "label_embedding", "reason": "worker_saturated"},
+                         evaluated.get("criteria_unevaluated") or [])
 
     def test_T55_A03_foreground_label_inference_stops_at_the_disk_reserve(self):
         self.create(key="db-choice")
@@ -775,3 +778,79 @@ class RoundTwoCarry(EmbeddingCase):
                          {"error": "processing_deferred", "reason": "embedding_segment_full"})
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.processing")[0][0], before)
         self.assertEqual([seg.identity for seg in self.descriptors()], [incumbent.identity])
+
+
+class RoundThreeLabels(EmbeddingCase):
+    """Round-three repairs (Claude's own, D-147): transient failures and reported availability."""
+
+    def test_T55_A02_transient_failure_is_retried_after_backoff_and_does_not_block_others(self):
+        flaky = self.create(key="flaky coordination label")
+        steady = self.create(key="steady coordination label")
+        model = self.model_binding.get()
+        native = model.query
+        failed = []
+
+        def once(label, **kwargs):
+            if not failed:
+                failed.append(label)
+                raise UpmsError("payload_unavailable", reason="embedding_inference")
+            return native(label, **kwargs)
+
+        with patch.object(model, "query", side_effect=once):
+            self.assertTrue(self.d._embed_labels_once())
+            self.assertTrue(self.d._embed_labels_once())
+        rows = dict((rev, (sealed_absent, reason, retry)) for rev, sealed_absent, reason, retry in self.sql(
+            "SELECT revision_id, sealed IS NULL, reason, retry_after IS NOT NULL FROM serving.a_label"
+            " WHERE revision_id = ANY(%s)", ([flaky["key_id"], steady["key_id"]],)))
+        self.assertEqual(rows, {flaky["key_id"]: (True, "embedding_inference", True),
+                                steady["key_id"]: (False, None, False)})
+        # Not yet due: nothing is pending.
+        self.assertFalse(self.d._embed_labels_once())
+        self.sql("UPDATE serving.a_label SET retry_after = clock_timestamp() - interval '1 second'"
+                 " WHERE revision_id = %s", (flaky["key_id"],))
+        self.assertTrue(self.d._embed_labels_once())
+        self.assertEqual(self.sql("SELECT sealed IS NULL, reason, retry_after FROM serving.a_label"
+                                  " WHERE revision_id = %s", (flaky["key_id"],)), [(False, None, None)])
+
+    def test_T55_A03_pending_stored_vector_is_reported_as_unevaluated(self):
+        self.create(key="unembedded database")
+        _, pending = self.offer(key="unembedded storage")
+        self.assertIn({"criterion": "label_embedding", "reason": "stored_vector_unavailable"},
+                      pending.get("criteria_unevaluated") or [])
+        while self.d._embed_labels_once():
+            pass
+        _, complete = self.offer(key="unembedded storage")
+        self.assertNotIn("criteria_unevaluated", complete)
+
+
+class RoundThreeCarry(EmbeddingCase):
+    def test_X27_A01_carried_plaintext_is_released_before_new_inputs_are_embedded(self):
+        import gc
+        import weakref
+
+        self.capture_text("A vector that a MERGE will carry.")
+        self.build(tier="A")
+        self.capture_text("A fresh source embedded by the MERGE.")
+        native_vectors = similarity.vectors
+        refs = []
+
+        def tracked(*args, **kwargs):
+            for locator, vector in native_vectors(*args, **kwargs):
+                refs.append(weakref.ref(vector))
+                yield locator, vector
+
+        model = self.model_binding.get()
+        native_passage = model.passage
+        alive_at_first_input = []
+
+        def observe(*args, **kwargs):
+            if not alive_at_first_input:
+                gc.collect()
+                alive_at_first_input.append(sum(ref() is not None for ref in refs))
+            return native_passage(*args, **kwargs)
+
+        with (patch.object(similarity, "vectors", side_effect=tracked),
+              patch.object(model, "passage", side_effect=observe)):
+            self.build(MERGE, tier="A")
+        self.assertTrue(refs, "the MERGE must carry at least one prior vector")
+        self.assertEqual(alive_at_first_input, [0])

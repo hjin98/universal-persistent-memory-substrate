@@ -235,15 +235,18 @@ class Worker:
                 parts = similarity.segment_body(conn, self.tenant, previous)
                 if parts is None:
                     raise UpmsError("payload_unavailable", reason="embedding_segment")
-                carried = [(locator, vector) for locator, vector in
-                           similarity.vectors(self.tenant, previous, parts, prior_key, self.clock)
-                           if locator.survives(surviving)]
+                # Stream one decrypted vector at a time and re-seal it at once, so no
+                # plaintext copy outlives the prior key's lease (D4 §9.6, F-I10B3-A01).
+                for locator, vector in similarity.vectors(self.tenant, previous, parts, prior_key, self.clock):
+                    if locator.survives(surviving):
+                        builder.add(locator, vector, segment_key.use(self.clock))
+                    del vector
             except UpmsError:
                 # A damaged or unreadable prior body cannot be carried (F-C10B-R02). The
                 # scheduler rebuilds from the fidelity plane instead of retrying this MERGE.
                 raise UpmsError("payload_unavailable", reason="embedding_carry") from None
-            for locator, vector in carried:
-                builder.add(locator, vector, segment_key.use(self.clock))
+            finally:
+                parts = prior_key = None
             watchdog.hold()
         projected = len(builder.body)
         for unit in plan["selected"]:

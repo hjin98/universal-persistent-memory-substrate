@@ -57,7 +57,9 @@ def _params(tenant):
 def _pending(conn, tenant):
     return conn.execute(_KEYS + """
         AND NOT EXISTS (SELECT 1 FROM serving.a_label a WHERE a.tenant_id = k.tenant_id
-                        AND a.revision_id = k.revision_id AND a.binding = %s)
+                        AND a.revision_id = k.revision_id AND a.binding = %s
+                        AND (a.sealed IS NOT NULL OR a.retry_after IS NULL
+                             OR a.retry_after > clock_timestamp()))
         ORDER BY r.commit_position, k.revision_id LIMIT 1
         """, (*_params(tenant), _PURPOSE))
 
@@ -69,10 +71,14 @@ def _current(conn, tenant, job):
     return row[-1]
 
 
-# A deterministic refusal for one label (F-C10B-R01). The label is recorded once with
-# this reason and never retried, so one key cannot hold the head of the queue. A
-# missing model is not here: it is checked before any manifest is committed.
-TERMINAL_REASONS = frozenset({"embedding_input_too_long", "embedding_inference", "key", "integrity"})
+# A permanent refusal for one label revision (F-C10B-R01): recorded once and never
+# retried, so one key cannot hold the head of the queue. A missing model is not here:
+# it is checked before any manifest is committed.
+TERMINAL_REASONS = frozenset({"embedding_input_too_long", "key", "integrity"})
+# A runtime failure that may clear (F-I10B3-A02): recorded with a retry time under
+# capped exponential backoff, while later labels proceed.
+TRANSIENT_REASONS = frozenset({"embedding_inference"})
+RETRY_BASE_SECONDS, RETRY_MAX_SECONDS = 30, 3600
 
 
 def _record(txn, job, outcome, reason=None):
@@ -133,14 +139,20 @@ def run_once(committer, local_model, processing, hook):
                        for language, label in labels.items()}
         except UpmsError as error:
             reason = error.fields.get("reason")
-            if error.code != "payload_unavailable" or reason not in TERMINAL_REASONS:
+            if error.code != "payload_unavailable" or reason not in TERMINAL_REASONS | TRANSIENT_REASONS:
                 raise
+            transient = reason in TRANSIENT_REASONS
 
             def refuse(txn):
                 _current(txn.conn, tenant, job)
-                txn.conn.execute("INSERT INTO serving.a_label (tenant_id, revision_id, binding, reason)"
-                                 " VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                                 (tenant, job.revision, _PURPOSE, reason))
+                txn.conn.execute(
+                    "INSERT INTO serving.a_label AS a (tenant_id, revision_id, binding, reason, retry_after, attempts)"
+                    " VALUES (%s,%s,%s,%s, CASE WHEN %s THEN clock_timestamp() + make_interval(secs => %s) END, 1)"
+                    " ON CONFLICT (tenant_id, revision_id, binding) DO UPDATE SET reason = EXCLUDED.reason,"
+                    " attempts = a.attempts + 1, retry_after = CASE WHEN %s THEN clock_timestamp()"
+                    " + make_interval(secs => least(%s, %s * power(2, a.attempts))) END",
+                    (tenant, job.revision, _PURPOSE, reason, transient, RETRY_BASE_SECONDS,
+                     transient, RETRY_MAX_SECONDS, RETRY_BASE_SECONDS))
                 _record(txn, job, "failed", reason)
 
             committer.internal(refuse)
@@ -151,8 +163,10 @@ def run_once(committer, local_model, processing, hook):
             _current(txn.conn, tenant, job)
             if committer.disk is not None:
                 committer.disk.require()
+            # A later success replaces a transient failure's row.
             txn.conn.execute("INSERT INTO serving.a_label (tenant_id, revision_id, binding, sealed)"
-                             " VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                             " VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id, revision_id, binding) DO UPDATE"
+                             " SET sealed = EXCLUDED.sealed, reason = NULL, retry_after = NULL",
                              (tenant, job.revision, _PURPOSE, txn.seal(job.revision, job.scope, _PURPOSE, vectors)))
             _record(txn, job, "completed")
 

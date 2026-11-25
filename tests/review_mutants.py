@@ -3782,7 +3782,7 @@ MUTANTS += [
      "upms/embedding.py", [('PROCESSOR = f"upms.e5@{MODEL_SHA256}"', 'PROCESSOR = "upms.e5"')],
      ["test_CH2_C08_served_worker_fields_match_manifest_and_processor_hash"]),
     ("c10b_r2_label_failure_retried", "R01: a label the model cannot take gets one terminal outcome",
-     "upms/label_index.py", [('TERMINAL_REASONS = frozenset({"embedding_input_too_long", "embedding_inference", "key", "integrity"})',
+     "upms/label_index.py", [('TERMINAL_REASONS = frozenset({"embedding_input_too_long", "key", "integrity"})',
                               'TERMINAL_REASONS = frozenset()')],
      ["test_T55_R01_overlong_label_is_recorded_once_and_later_labels_embed"]),
     ("c10b_r2_offer_hides_unevaluated", "R04: the offer says when the embedding criterion was not evaluated",
@@ -3805,6 +3805,23 @@ MUTANTS += [
      "upms/index_jobs.py", [('        if carry and sum(sizes.values()) > similarity.MAX_BODY_BYTES:',
                              '        if False:')],
      ["test_X27_R03_overcap_merge_is_refused_before_any_commit"]),
+    ("c10b_r3_carry_keeps_plaintext", "A01: carried plaintext is released under its lease",
+     "upms/worker.py", [('                for locator, vector in similarity.vectors(self.tenant, previous, parts, prior_key, self.clock):\n'
+                         '                    if locator.survives(surviving):\n'
+                         '                        builder.add(locator, vector, segment_key.use(self.clock))\n'
+                         '                    del vector\n',
+                         '                carried = [(locator, vector) for locator, vector in\n'
+                         '                           similarity.vectors(self.tenant, previous, parts, prior_key, self.clock)\n'
+                         '                           if locator.survives(surviving)]\n'
+                         '                for locator, vector in carried:\n'
+                         '                    builder.add(locator, vector, segment_key.use(self.clock))\n')],
+     ["test_X27_A01_carried_plaintext_is_released_before_new_inputs_are_embedded"]),
+    ("c10b_r3_transient_is_terminal", "A02: a transient inference failure is retried after backoff",
+     "upms/label_index.py", [('            transient = reason in TRANSIENT_REASONS\n', '            transient = False\n')],
+     ["test_T55_A02_transient_failure_is_retried_after_backoff_and_does_not_block_others"]),
+    ("c10b_r3_missing_vectors_unreported", "A03: a pending or refused stored vector is reported",
+     "upms/coordination.py", [('                "stored_vector_unavailable" if incomplete else None)', '                None)')],
+     ["test_T55_A03_pending_stored_vector_is_reported_as_unevaluated"]),
 ]
 
 
