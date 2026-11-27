@@ -151,15 +151,18 @@ def best(query, candidates, k):
     return sorted(scores.values(), key=lambda hit: (-hit[0], hit[1].revision, hit[1].chunk))[:k]
 
 
-def published_vectors(conn, jobs, scope, version, eligible):
+def published_vectors(conn, jobs, scope, version, eligible, covers=None):
     """Read one snapshot's compatible A bodies, checking all span and rendering inputs.
 
     The caller fixes the authorization and lineage population. Incompatible,
-    missing and corrupt bodies are surfaced for canonical delta evaluation.
+    missing and corrupt bodies are surfaced for canonical delta evaluation. A segment
+    ``covers`` rejects is neither fetched nor named (O-1, R8-3).
     """
     tenant = jobs.tenant
     segments = index.published(conn, tenant, scope, "A")
     for segment in segments:
+        if covers is not None and not covers(segment):
+            continue
         if segment.version != version.identity:
             yield segment, "version", ()
             continue

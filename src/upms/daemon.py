@@ -1394,7 +1394,7 @@ class Connection:
     def op_index_fields(self, args: dict) -> dict:
         job, unit = self.index_job, args.get("unit")
         if (job is None or set(args) - {"unit", "offset"}
-                or (not is_id(unit) and not (unit is None and job.segment.tier == "A"))):
+                or (not is_id(unit) and not (unit is None and job.segment.tier in ("A", "E2")))):
             raise UpmsError("forbidden", reason="index_attempt")
         offset = args.get("offset", 0)
         if type(offset) is not int or offset < 0:

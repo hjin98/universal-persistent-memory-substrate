@@ -697,7 +697,14 @@ def _coordination_population(conn, committer, caller, scopes, filters, bound, ou
     if halt is not None:
         stopped(halt)
         return found
-    for revision, scope, kind, status, key_id, sealed, position, at, classes in rows:
+    for number, (revision, scope, kind, status, key_id, sealed, position, at, classes) in enumerate(rows):
+        if number and number % 256 == 0:
+            # Counted over every row, hidden ones too, so hidden rows never run past the cap; where
+            # the deadline falls is a resource outcome, and the part still names nothing (R8-1, T167).
+            halt = stop()
+            if halt is not None:
+                stopped(halt)
+                break
         if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):
             continue
         halt = stop()
@@ -1142,9 +1149,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                             and (locator.rendering is None or locator.rendering in renderings))
                 try:
                     for segment, problem, segment_rows in similarity.published_vectors(
-                            conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible):
-                        if not covers(segment):
-                            continue
+                            conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible, covers=covers):
                         if budget_only() is not None:
                             problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                              "spans": None, "reason": "work_budget"})

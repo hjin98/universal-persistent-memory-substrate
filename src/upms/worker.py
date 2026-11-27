@@ -176,8 +176,12 @@ class Worker:
         watchdog.hold(index_lease)
         with lexical.statement_deadline(conn, index_lease.deadline, self.clock):
             rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
+        # E2 leaves out the units the daemon excluded (tags no reader can satisfy, R8-2).
+        excluded = set(self._fields(None, lambda: None)["excluded"]) if segment.tier == "E2" else set()
         for unit, group in groupby(rows, key=lambda span: span.revision):
             spans = list(group)
+            if unit in excluded:
+                continue
             unit_lease = self._lease(unit)
             watchdog.hold(index_lease, unit_lease)
             text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)

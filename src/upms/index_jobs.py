@@ -449,18 +449,30 @@ class IndexJobs:
                 (self.tenant, scope, first, last)).fetchall()
             if mode == APPEND and not inputs:
                 raise UpmsError("revision_conflict", reason="e1_no_new_spans")
+            excluded = ()
+            if tier == "E2":
+                # A record whose tags no reader can satisfy is left out of E2, as A leaves out what it
+                # may not process: the segment's tag union (core §7.4) then holds only tags some
+                # reader satisfies, so one hidden record never makes the segment unavailable to
+                # every reader, and coverage shows nothing of it (R8-2; F-46 item 2, T148).
+                excluded = tuple(sorted(row[0] for row in inputs if not set(row[2]) <= set(authz.TAG_SEMANTICS)))
+                inputs = [row for row in inputs if row[0] not in excluded]
             classes = sorted({"M"}.union(*(set(row[1]) for row in inputs)))
             tags = sorted(set().union(*(set(row[2]) for row in inputs)))
+            coverage = {"spans": sum(r[3] for r in inputs)}
+            if tier == "E2":
+                coverage.update({"excluded_count": len(excluded),
+                                 "excluded": [{"revision_id": rev, "reason": "tags_unsatisfiable"} for rev in excluded]})
             txn.insert("input_manifest", {
                 "manifest_id": manifest, "processor_identity": "indexer",
                 "input_revisions": [{"revision_id": rev, "source_classes": cls, "restriction_tags": tags}
                                     for rev, cls, tags, _ in inputs],
                 "versions": {("analyzer" if tier == "E1" else "extractor"): program, "index_key": version},
-                "snapshot_position": last, "input_coverage": {"spans": sum(r[3] for r in inputs)}})
+                "snapshot_position": last, "input_coverage": coverage})
             job = Job(index.Segment(identity, scope, first, last, version, program, tier=tier),
                       tuple(s.identity for s in prior), manifest, owner, classes, tags,
                       frozenset(row[0] for row in inputs), barrier, mode, txn.committed_at,
-                      _pending(c, self.tenant, scope, tier) if mode == REBUILD else ())
+                      _pending(c, self.tenant, scope, tier) if mode == REBUILD else (), excluded=excluded)
             self._record(txn, job, identity, "uncertain")
             return job
 
@@ -600,6 +612,11 @@ class IndexJobs:
                 self._check_barrier(conn, job)
             return self._field_page({"selected": job.selected, "excluded": job.excluded,
                                      "carry": [asdict(seg) for seg in job.carry]}, offset)
+        if unit is None and job.segment.tier == "E2":
+            # The units left out of this E2 segment (R8-2); identities only.
+            with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
+                self._check_barrier(conn, job)
+            return self._field_page({"excluded": job.excluded}, offset)
         if job.segment.tier not in ("E2", "A") or unit not in job.units:
             raise UpmsError("forbidden", reason="index_attempt")
         # The connection can obtain these fields only after begin committed its manifest.

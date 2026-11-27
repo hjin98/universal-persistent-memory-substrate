@@ -24,6 +24,11 @@ from .test_session_capture import CaptureCase
 from . import review_mutants
 
 
+# Since 11a (R8-2), E2 leaves out records whose tags no reader can satisfy. These tests check how
+# tags propagate into E2 for tags some reader does satisfy, so they register the two they use.
+SATISFIABLE = patch.dict(authz.TAG_SEMANTICS, {"embargo": lambda caller: True, "local-only": lambda caller: True})
+
+
 class Offline(unittest.TestCase):
     def test_mutant_preflight_lists_every_invalid_anchor(self):
         definitions = [("missing", "-", "upms/eq.py", [("absent sentinel", "")], []),
@@ -461,6 +466,7 @@ class RenderingCoordinates(Integration):
         self.assertTrue(negative.absence)
 
 class StructuralStorage(Integration):
+    @SATISFIABLE
     def test_T142_exact_E2_provenance_values_and_reference(self):
         source = self.put("Do not merge PR #123 until Sam approves.")
         note = self.note(text="Deployment note.", declarations=[
@@ -534,6 +540,7 @@ class StructuralAvailability(Integration):
             self.assertFalse(failed.absence)
 
 class ExtractionManifest(Integration):
+    @SATISFIABLE
     def test_F1_man_job_manifest_precedes_input_and_propagates_classes_tags(self):
         source = self.put("Review #811.")
         other = self.note(text="Review #812.")["result"]["revision_id"]
@@ -685,6 +692,7 @@ class RenderingBarriers(Integration):
         self.assertFalse({revision for rows in posting.values() for revision, *_ in rows} & set(renders))
 
 class WorkerBoundary(Integration):
+    @SATISFIABLE
     def test_S1_worker_fields_bound_to_E2_job_and_SQL_grants(self):
         rev = self.put("Review #987.")
         context = self.put("Private context.")

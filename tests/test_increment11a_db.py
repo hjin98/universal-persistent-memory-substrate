@@ -992,3 +992,28 @@ class RepairsSix(SearchCase):
         self.assertTrue(without[0] and without[0][0]["scope"] is None and without[0][0]["records"] is None,
                         without[0])
 
+
+    def test_R8_2_a_tagged_record_no_reader_may_read_leaves_coverage_unchanged(self):
+        readable = self.put("deployment notes for #42")
+        self.build()
+        self.build(tier="E2")
+
+        def answer():
+            _, result, text = self.search(query_text="deployment #42")
+            execution = result["coverage"]["execution"]
+            return (result["groups"]["exact"], [s for s in execution["skipped"] if s["route"] != "similarity"],
+                    execution["total"], execution["evaluated"], result["absence"])
+        without = answer()
+        hidden = self.put("deployment draft for #42, embargoed")
+        self.embargo(hidden)
+        self.build()
+        self.build(tier="E2")           # one segment now holds the readable and the embargoed record
+        # A record whose tags no reader can satisfy stays out of E2, so the segment stays usable and
+        # the two worlds answer alike (R8-2; F-46 item 2, D2 §7.2 item 3, T148).
+        self.assertEqual(answer(), without)
+        self.assertIn(readable, without[0])
+        manifest, = self.sql(
+            "SELECT m.input_coverage FROM canonical.processing p"
+            " JOIN canonical.input_manifest m ON p.input_manifest_ref = m.manifest_id"
+            " WHERE p.processing_kind = 'e2_rule_extraction' ORDER BY m.commit_position DESC LIMIT 1")[0]
+        self.assertIn(hidden, [e["revision_id"] for e in manifest.get("excluded", [])], manifest)

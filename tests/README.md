@@ -655,3 +655,15 @@ The similarity route now reads and names only A segments that hold some span of 
 - `c11a_r3_proposals_in_later_windows`: later windows compute no query vector, so the mutant changes only the similarity status; the H2 test now asserts that no later window reports similarity `unevaluated`.
 
 **Whole-suite regressions at `3ef0bfc`**, fixed here: `test_index_e2.Offline`'s fake `Jobs.evaluate` takes the new `stop`; `session_open`'s retrieval fields moved inside its result, so a receipt's own fields stay `outcome`, `result`, `replayed` (F-I8A-04, `test_daemon`); the stand-in proxy bound in `test_coordination` and `test_lifecycle` is 2,400 as in 11a, the binding 2,000 being the pinned tokenizer's (`test_skeleton.Tokenizer`).
+
+#### Increment 11a repairs from the eighth Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_8_Claude_Review.md`) recommended NO-PASS on R8-2, a finding in 10a's E2 build reached through 11a's coverage. R8-4 (the whole-suite failures) was repaired in `93a3939`.
+
+| Finding | Test (`tests/test_increment11a_db.py` unless named) | Mutant |
+| --- | --- | --- |
+| R8-2 a record whose tags no reader can satisfy stays out of E2 | `RepairsSix.test_R8_2_a_tagged_record_no_reader_may_read_leaves_coverage_unchanged` (two worlds; one segment holds the readable and the embargoed record) | `c11a_r9_e2_keeps_unsatisfiable_tags` |
+| R8-1 hidden coordination rows checkpointed | — (stated: every 256th row counted over all rows) | — |
+| R8-3 non-covering A segments skipped before their bodies are fetched | — | — |
+
+Three 10a tests of tag propagation into E2 (`test_index_e2`: `test_T142_exact_E2_provenance_values_and_reference`, `test_F1_man_job_manifest_precedes_input_and_propagates_classes_tags`, `test_S1_worker_fields_bound_to_E2_job_and_SQL_grants`) now register the two tags they use as satisfiable (`SATISFIABLE`), since E2 leaves out records whose tags no reader can satisfy; they still check propagation, for tags a reader can meet.
