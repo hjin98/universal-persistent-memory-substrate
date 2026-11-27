@@ -422,17 +422,18 @@ def _has_structural(node):
     return False
 
 
-def _lexical_tokens(plan) -> set[str]:
+def _lexical_tokens(plan) -> list[frozenset[str]]:
+    """The plan's query units for ranking, each the set of its token forms."""
     if isinstance(plan, lexical.Plan):
-        return index.positive_tokens(plan.root)
+        return index.positive_atoms(plan.root)
     from . import e2
     if isinstance(plan, e2.ExactPlan):
         def walk(node):
             if isinstance(node, e2.Literal):
-                return set() if node.negated or not isinstance(node.atom, lexical.Plan) else _lexical_tokens(node.atom)
-            return set().union(*(walk(child) for child in node.children))
+                return [] if node.negated or not isinstance(node.atom, lexical.Plan) else _lexical_tokens(node.atom)
+            return [group for child in node.children for group in walk(child)]
         return walk(plan.root)
-    return set()
+    return []
 
 
 # ------------------------------------------------------------------ execution (§10.3)
@@ -482,6 +483,9 @@ class Outcome:
     next_cursor: tuple | None = None
     answered: int = 0
     capped: bool = False
+    resume: tuple | None = None
+    carried_unknown: bool = False
+    withheld: int = 0
     generation_stopped: bool = False
     keys: dict = field(default_factory=dict)
     records_complete: bool = True
@@ -598,18 +602,23 @@ def _population(conn, tenant, snapshot, filters):
     return tuple(s for s in spans if keep(s))
 
 
-def _bm25(tokens, tf, length, stats):
-    if not stats.documents or not tokens:
+def _bm25(units, tf, length, stats):
+    """BM25 over query units: each unit counts once, by its best-scoring form, so a word's
+    folded form and stem never count twice (reading R11-1)."""
+    if not stats.documents or not units:
         return 0.0
     average = stats.length_total / stats.documents or 1.0
     score = 0.0
-    for token in tokens:
-        n = tf.get(token, 0)
-        if not n:
-            continue
-        df = stats.df.get(token, 0)
-        idf = math.log(1 + (stats.documents - df + 0.5) / (df + 0.5))
-        score += idf * n * (BM25_K1 + 1) / (n + BM25_K1 * (1 - BM25_B + BM25_B * length / average))
+    for forms in units:
+        best = 0.0
+        for token in forms:
+            n = tf.get(token, 0)
+            if not n:
+                continue
+            df = stats.df.get(token, 0)
+            idf = math.log(1 + (stats.documents - df + 0.5) / (df + 0.5))
+            best = max(best, idf * n * (BM25_K1 + 1) / (n + BM25_K1 * (1 - BM25_B + BM25_B * length / average)))
+        score += best
     return score
 
 
@@ -705,14 +714,24 @@ def _coordination_match(record, plan):
     return False
 
 
-BLOCK_ITEMS = 2000      # candidate generation runs in population-ordered blocks of about this size
+BLOCK_ITEMS = 20_000    # candidate generation runs in key-ordered blocks of about this size (I-207)
+
+
+def _span_key(span, spans):
+    """A span's candidate key: ``(position, group, revision)``. A rendering is grouped with its
+    source when the source is in the population, so they are generated together (R3-3)."""
+    if span.original_revision is not None:
+        source = spans.get((span.original_revision, span.original_span))
+        if source is not None:
+            return (source.position, source.revision, span.revision)
+    return (span.position, span.revision, span.revision)
 
 
 def _blocks(items):
     """Cut the ordered stream into blocks of about ``BLOCK_ITEMS``, never inside one revision."""
     block = []
     for item in items:
-        if len(block) >= BLOCK_ITEMS and item[1] != block[-1][1]:
+        if len(block) >= BLOCK_ITEMS and item[1] != block[-1][1]:     # never inside one group
             yield block
             block = []
         block.append(item)
@@ -722,7 +741,7 @@ def _blocks(items):
 
 def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled, query, *,
             conf: Configuration = CONFIGURATIONS[1], clock=None, budget: float | None = None,
-            bound: int | None = None, cursor=None, answered: int = 0) -> Outcome:
+            bound: int | None = None, cursor=None, answered: int = 0, unknown: bool = False) -> Outcome:
     """Run the plan over every readable scope, eligibility first (§10.3).
 
     Candidates are ordered by their key, ``(commit position, revision)``, across every scope.
@@ -744,7 +763,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     scopes = readable_scopes(conn, tenant, caller)
     current = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s", (tenant,)).fetchone()[0]
     out = Outcome(current if bound is None else bound, scopes, versions=_versions(conf))
-    out.cursor, out.answered = (tuple(cursor) if cursor is not None else None), answered
+    out.cursor, out.answered, out.carried_unknown = (tuple(cursor) if cursor is not None else None), answered, unknown
     after = out.cursor
 
     def budget_only(_refs=()):
@@ -804,30 +823,46 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             keys[revision] = key
         return hit
 
-    # The ordered stream after the cursor: spans and coordination records by key.
-    items = [(s.position, s.revision, s.number, "span", scope, s) for scope, spans in full.items() for s in spans
-             if after is None or (s.position, s.revision) > after]
-    items += [(r.position, r.revision, -1, "coordination", r.scope, r) for r in records
-              if after is None or (r.position, r.revision) > after]
-    items.sort(key=lambda item: item[:3])
+    # The ordered stream after the cursor: spans and coordination records by key. A rendering
+    # takes its source's position and group, so it is always generated with its source (R3-3).
+    def keyed(span):
+        return _span_key(span, out.spans)
+
+    items = []
+    for scope, spans in full.items():
+        for s in spans:
+            key = keyed(s)
+            if after is None or key > after:
+                items.append((*key, s.number, "span", scope, s))
+    for r in records:
+        key = (r.position, r.revision, r.revision)
+        if after is None or key > after:
+            items.append((*key, -1, "coordination", r.scope, r))
+    items.sort(key=lambda item: item[:4])
     blocks = list(_blocks(items))
-    plans, stopped_early = {}, False
+    plans, stopped_early, budget_block = {}, False, None
     lexical_plans = {m.name: lexical.compile_plan(m.predicate, "und") for m in compiled.members
                      if m.group == "lexical" and not _has_structural(m.predicate)}
+
+    def remaining(start):
+        rest = [item for blk in blocks[start:] for item in blk]
+        return sum(1 for item in rest if item[4] == "span"), sum(1 for item in rest if item[4] == "coordination")
+
     for index_of_block, block in enumerate(blocks):
         if budget_only() is not None:
+            budget_block = index_of_block
             out.complete = False
             note("work_budget")
+            spans_left, records_left = remaining(index_of_block)
             out.skipped.append({"route": "candidate generation", "scope": None, "part": "population blocks",
-                                "spans": sum(1 for blk in blocks[index_of_block:] for item in blk if item[3] == "span"),
-                                "reason": "work_budget"})
+                                "spans": spans_left, "records": records_left, "reason": "work_budget"})
             stopped_early = True
             break
         by_scope = {}
         for item in block:
-            if item[3] == "span":
-                by_scope.setdefault(item[4], []).append(item[5])
-        coordinated = [item[5] for item in block if item[3] == "coordination"]
+            if item[4] == "span":
+                by_scope.setdefault(item[5], []).append(item[6])
+        coordinated = [item[6] for item in block if item[4] == "coordination"]
         for member in compiled.members:
             for scope, spans in by_scope.items():
                 snapshot = snapshots[scope]
@@ -845,37 +880,60 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     out.skipped.extend(parts)
                     for part in parts:
                         note(part["reason"])
+                        if part["reason"] == "work_budget" and budget_block is None:
+                            budget_block = index_of_block
                 for ref, facts in _matches(execution):
                     span = out.spans.get(ref)
                     if span is None:
                         continue
-                    hit = found(ref[0], scope, (span.position, span.revision))
+                    hit = found(ref[0], scope, keyed(span))
                     hit.spans.setdefault(ref, [])
                     for fact in facts:
                         hit.spans[ref].append({**fact, "route": member.group, "member": member.name})
                     hit.members.setdefault(member.name, 0.0)
             if member.name in lexical_plans:
-                for record in coordinated:
+                for number, record in enumerate(coordinated):
+                    if number % 256 == 0 and budget_only() is not None:
+                        # Checked like the routes' spans (R3-8): the rest of the block is unsearched.
+                        out.complete = False
+                        note("work_budget")
+                        out.skipped.append({"route": member.name, "scope": None, "part": "coordination records",
+                                            "spans": None, "records": len(coordinated) - number,
+                                            "reason": "work_budget"})
+                        if budget_block is None:
+                            budget_block = index_of_block
+                        break
                     if _coordination_match(record, lexical_plans[member.name]):
-                        hit = found(record.revision, record.scope, (record.position, record.revision))
+                        hit = found(record.revision, record.scope, (record.position, record.revision, record.revision))
                         hit.spans.setdefault((record.revision, 0), []).append(
                             {"route": "lexical", "member": member.name, "via": "original",
                              "representation": "coordination", "revision": record.revision, "span": None,
                              "match_ranges": (), "assessments": []})
                         hit.members.setdefault(member.name, 0.0)
+        if budget_block is not None:
+            stopped_early = True
+            break
         if len(out.hits) >= CANDIDATE_CAP and index_of_block + 1 < len(blocks):
             # Generation stops after the block that reached the cap (D4 §16); what it did not
             # reach is named, and the continuation resumes there.
             stopped_early = True
             out.capped = True
+            spans_left, records_left = remaining(index_of_block + 1)
             out.skipped.append({"route": "candidate generation", "scope": None, "part": "population after the cap",
-                                "spans": sum(1 for blk in blocks[index_of_block + 1:] for item in blk
-                                             if item[3] == "span"), "reason": "candidate_cap"})
+                                "spans": spans_left, "records": records_left, "reason": "candidate_cap"})
             break
     _identifiers(conn, committer, caller, compiled.identifiers, snapshots, out,
                  lambda revision, scope, key: found(revision, scope, key) if after is None or key > after else None,
                  budget_only, note)
 
+    # A budget stop leaves part of its block unsearched, in no key order, so the window ends
+    # with the last block the budget left complete; the continuation resumes there (R3-1).
+    if budget_block is not None:
+        safe = blocks[budget_block - 1][-1][:3] if budget_block > 0 else None
+        out.hits = {revision: hit for revision, hit in out.hits.items()
+                    if safe is not None and keys[revision] <= safe}
+        if safe is not None and (after is None or safe > after):
+            out.resume = safe
     # The window: the first CANDIDATE_CAP candidates by key; the rest wait for the continuation.
     ordered_keys = sorted(keys[revision] for revision in out.hits)
     if len(ordered_keys) > CANDIDATE_CAP:
@@ -887,6 +945,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         out.next_cursor = ordered_keys[-1] if ordered_keys else after
         kept = set(ordered_keys)
         out.hits = {revision: hit for revision, hit in out.hits.items() if keys[revision] in kept}
+    elif out.resume is not None:
+        out.next_cursor = out.resume
     out.keys = {revision: keys[revision] for revision in out.hits}
     out.discovered = sorted(out.hits, key=lambda revision: keys[revision])
     out.generation_stopped = stopped_early
@@ -894,7 +954,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     # BM25 over the eligible population only (reading R11-1).
     lexical_tokens = {name: _lexical_tokens(plan) for name, plan in plans.items()
                       if any(m.name == name and m.group == "lexical" for m in compiled.members)}
-    union = set().union(*lexical_tokens.values()) if lexical_tokens else set()
+    union = {token for units in lexical_tokens.values() for forms in units for token in forms}
     if union and out.hits:
         wanted = {ref for hit in out.hits.values() for ref in hit.spans if ref in out.spans}
         by_representation = {}
@@ -1007,7 +1067,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                 # Left when the budget ran out in an earlier scope: named, never silent (M4).
                 problems.append({"route": "similarity", "scope": scope, "part": "A", "spans": None,
                                  "reason": "work_budget"})
-        out.similarity = {"status": "evaluated" if not problems else "partial", "reason": None, "k": K}
+        out.similarity = {"status": "evaluated" if not problems else "partial", "reason": None, "k": K,
+                          "withheld_as_exact_elsewhere": 0}
         out.skipped.extend(problems)
         unconfirmed = []
         for score, locator in best:
@@ -1022,12 +1083,26 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                 unconfirmed.append((score, locator))
         # While generation was cut short, a proposal's record may be an exact item of a later
         # window: it is confirmed against the exact plan before it is proposed (N-3).
-        exact_later = _exact_elsewhere(snapshots, full, jobs, compiled, plans, unconfirmed, out, budget_only) \
-            if out.capped or stopped_early else set()
+        exact_later, uncertain, reasons = _exact_elsewhere(
+            snapshots, full, jobs, compiled, plans, unconfirmed, out, budget_only) \
+            if out.capped or stopped_early else (set(), set(), set())
+        unconfirmed_withheld = 0
         for score, locator in unconfirmed:
-            if locator.revision in exact_later or (locator.rendering and locator.rendering in exact_later):
+            revisions = {locator.revision} | ({locator.rendering} if locator.rendering else set())
+            if revisions & exact_later:
+                out.withheld += 1      # an exact item elsewhere, never a proposal (R3-6)
+                continue
+            if revisions & uncertain:
+                unconfirmed_withheld += 1      # exactness unknown: withheld, and named (R3-6)
                 continue
             out.proposals.append(Proposal(locator, score, scopes_of.get((locator.revision, locator.chunk))))
+        out.similarity["withheld_as_exact_elsewhere"] = out.withheld
+        if unconfirmed_withheld:
+            out.similarity["status"] = "partial"
+            reason = "work_budget" if "work_budget" in reasons else "exact_status_unknown"
+            out.skipped.append({"route": "similarity", "scope": None, "part": "proposals", "spans": None,
+                                "chunks": unconfirmed_withheld, "reason": reason})
+            note(reason)
     out.elapsed = clock() - started
     return out
 
@@ -1036,7 +1111,7 @@ def _exact_elsewhere(snapshots, full, jobs, compiled, plans, unconfirmed, out, s
     """The revisions among the would-be proposals that the exact plan matches (N-3)."""
     wanted = {locator.revision for _, locator in unconfirmed} | {
         locator.rendering for _, locator in unconfirmed if locator.rendering}
-    matched = set()
+    matched, unknown, reasons = set(), set(), set()
     for scope, spans in full.items():
         subset = tuple(s for s in spans if s.revision in wanted or s.original_revision in wanted)
         if not subset:
@@ -1049,11 +1124,12 @@ def _exact_elsewhere(snapshots, full, jobs, compiled, plans, unconfirmed, out, s
                 execution = jobs.evaluate(snapshot, plan, stop=stop)
                 matched.update(ref[0] for ref, _ in _matches(execution))
                 if not _complete(execution):
-                    # Unknown whether it is exact: never proposed as similarity-only.
-                    matched.update(s.revision for s in subset)
+                    # Unknown whether it is exact: never proposed as similarity-only (R3-6: named).
+                    unknown.update(s.revision for s in subset)
+                    reasons.update(part["reason"] for part in _skipped(execution, member.name, scope))
         finally:
             snapshot.spans = spans
-    return matched
+    return matched, unknown - matched, reasons
 
 
 def _overlapping(hits, locator):
@@ -1102,13 +1178,13 @@ def _identifiers(conn, committer, caller, identifiers, snapshots, out, found, st
                     "revision": revision, "match_ranges": ()}
             if revision in population:
                 scope, span = population[revision]
-                hit = found(revision, scope, (span.position, span.revision))
+                hit = found(revision, scope, _span_key(span, out.spans))
                 if hit is not None:
                     hit.identifier = True
                     hit.spans.setdefault(span.ref, []).append({**fact, "representation": "original", "span": span.ref})
             elif revision in out.coordination:
                 record = out.coordination[revision]
-                hit = found(revision, record.scope, (record.position, record.revision))
+                hit = found(revision, record.scope, (record.position, record.revision, record.revision))
                 if hit is not None:
                     hit.identifier = True
                     hit.spans.setdefault((revision, 0), []).append(
@@ -1234,7 +1310,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
     continuation = args.get("continuation_token")
     minimum = args.get("min_position")
-    start, cursor, answered, expected, bound = (0, 0), None, 0, None, None
+    start, cursor, answered, expected, bound, unknown = (0, 0), None, 0, None, None, False
     floor = None
     if minimum is not None:
         floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)
@@ -1244,8 +1320,9 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         page = token.extra or {}
         mark = page.get("c")
         if (page.get("op") != "search" or not all(type(page.get(k)) is int and page[k] >= 0 for k in ("e", "s", "n"))
-                or not (mark is None or (isinstance(mark, list) and len(mark) == 2 and type(mark[0]) is int
-                                         and is_id(mark[1])))):
+                or not (mark is None or (isinstance(mark, list) and len(mark) == 3 and type(mark[0]) is int
+                                         and is_id(mark[1]) and is_id(mark[2])))
+                or type(page.get("u", False)) is not bool):
             raise UpmsError("position_unsatisfied", reason="token")
         with read_snapshot(committer.conninfo) as conn:
             plan = load_plan(conn, committer, caller, page.get("p"))
@@ -1261,7 +1338,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             raise UpmsError("position_unsatisfied", reason="restart_required", reached=tokens.issue(
                 server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                 scopes=list(token.scopes), position=bound))
-        start, answered, expected = (page["e"], page["s"]), page["n"], page.get("f")
+        start, answered, expected, unknown = (page["e"], page["s"]), page["n"], page.get("f"), page.get("u", False)
         cursor = tuple(page["c"]) if page.get("c") is not None else None
         request, compiled = plan.request, plan.compiled
     else:
@@ -1288,7 +1365,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     def build(bound_tokens, release_id):
         with read_snapshot(committer.conninfo) as conn:
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
-                              bound=bound, cursor=cursor, answered=answered)
+                              bound=bound, cursor=cursor, answered=answered, unknown=unknown)
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             proposals = order_proposals(outcome.proposals)
@@ -1466,11 +1543,19 @@ CAP_EVENTS = ("candidate_cap", "work_budget")
 LIMITING_EVENTS = ("candidate_cap", "work_budget", "internal_tokens")
 
 
+def _unknown_so_far(outcome):
+    """Whether any window so far left an exact part unevaluated for a reason other than a cap:
+    the final total can then be no better than ``unknown`` (R3-2)."""
+    return outcome.carried_unknown or any(
+        s["reason"] not in ("work_budget", "candidate_cap") for s in outcome.skipped
+        if s["route"] not in ("similarity", "ranking statistics"))
+
+
 def _total(outcome):
     """Exact counting stops at a cap (lower bound); a part left unevaluated without one leaves the
     count unknown. The internal-token cap stops only the similarity route, never exact counting."""
     status = "lower_bound" if outcome.capped or any(e in outcome.events for e in CAP_EVENTS) else (
-        "exact" if outcome.complete else "unknown")
+        "exact" if outcome.complete and not outcome.carried_unknown else "unknown")
     return {"value": outcome.answered + len(outcome.hits), "unit": "item", "status": status}
 
 
@@ -1502,13 +1587,14 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         cont = None
         if next_e < len(ordered) or next_s < len(proposals):
             extra = {"op": "search", "p": plan.plan_id, "c": list(cursor) if cursor else None,
-                     "n": outcome.answered, "e": next_e, "s": next_s, "f": fingerprint}
-        elif capped:
+                     "n": outcome.answered, "e": next_e, "s": next_s, "f": fingerprint, "u": outcome.carried_unknown}
+        elif (capped or outcome.resume is not None) and outcome.next_cursor is not None and (
+                cursor is None or tuple(outcome.next_cursor) > tuple(cursor)):
             # This window's candidates are all released; the search itself continues (F-I11A-02).
             # The next window starts after the last candidate this one released; proposals were
             # all served with the first window.
             extra = {"op": "search", "p": plan.plan_id, "c": list(outcome.next_cursor), "e": 0, "s": 0,
-                     "n": outcome.answered + len(ordered)}
+                     "n": outcome.answered + len(ordered), "u": _unknown_so_far(outcome)}
         else:
             extra = None
         if extra is not None:

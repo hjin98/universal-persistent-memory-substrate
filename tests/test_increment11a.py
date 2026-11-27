@@ -85,3 +85,13 @@ class Budgets(unittest.TestCase):
         self.assertEqual(search.CLASS_CAPS, {"orientation": (0.2, 2_000, 1_500), "recall": (1.0, 6_000, 4_000),
                                              "explanation": (2.0, 20_000, 8_000),
                                              "decision_basis": (2.0, 50_000, 8_000)})
+
+
+class Ranking(unittest.TestCase):
+    def test_R11_1_a_query_unit_counts_once_whatever_its_forms(self):
+        class Stats:
+            documents, length_total, df = 10, 100, {"plans": 1, "plan": 1}
+        both = search._bm25([frozenset({"plans", "plan"})], {"plans": 1, "plan": 1}, 10, Stats)
+        one = search._bm25([frozenset({"plans"})], {"plans": 1}, 10, Stats)
+        # A folded form and its stem are forms of one unit: never counted twice.
+        self.assertAlmostEqual(both, one)

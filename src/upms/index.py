@@ -176,6 +176,14 @@ class TermStatistics:
         self.tf.update(other.tf)
 
 
+def positive_atoms(node) -> list[frozenset[str]]:
+    """Each non-negated atom's tokens, one group per query unit: its folded form, stem, bigrams
+    or n-grams are forms of one unit, which ranking counts once."""
+    if isinstance(node, lexical.Atom):
+        return [] if node.negated else [frozenset(_tokens(node))]
+    return [group for child in node.operands for group in positive_atoms(child)]
+
+
 def positive_tokens(node) -> set[str]:
     """The query tokens a match can contain: those of non-negated atoms."""
     if isinstance(node, lexical.Atom):

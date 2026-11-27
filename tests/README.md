@@ -567,3 +567,20 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Claude_Rev
 | M5 through `upms status` | `ConfigurationTwo.test_R2_M5_status_reads_the_served_version` | `c11a_r2_served_not_registered` |
 
 Mutants for the replaced window design (`c11a_r1_window_cut_silent`, `c11a_r2_cap_counts_spans`, `c11a_r2_proposals_in_later_windows`, `c11a_r2_cut_tail_proposed`, `c11a_r2_statistics_stop_on_cap`) were removed with that design.
+
+#### Increment 11a repairs from the third Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_3_Claude_Review.md`) recommended NO-PASS on R3-1, R3-2 and R3-3. R3-4, R3-5, R3-10 and the population sort of R3-8 are stated as limits in `src/upms/README.md` I-207. R11-1's intermittent ordering failure was a BM25 defect, fixed here too.
+
+| Finding | Test (`tests/test_increment11a_db.py` unless named) | Mutant |
+| --- | --- | --- |
+| R3-1 a budget stop never moves the cursor past unsearched keys | `RepairsFour.test_R3_1_a_budget_stop_inside_a_block_never_skips_its_unsearched_keys` (a read hook and a frozen clock stop the budget inside a block) | `c11a_r4_budget_cut_ignored` |
+| R3-2 an earlier window's unevaluated part keeps the total unknown | `RepairsFour.test_R3_2_an_earlier_window_left_unevaluated_keeps_the_last_total_unknown` | `c11a_r4_unknown_not_carried` |
+| R3-3 a rendering is keyed and generated with its source | `RepairsFour.test_R3_3_a_rendering_is_generated_with_its_source` (three records between source and rendering) | `c11a_r4_rendering_own_key` |
+| R3-6 a proposal withheld for unknown exactness is named | `RepairsFive.test_R3_6_a_proposal_whose_exactness_is_unknown_is_withheld_and_named` | `c11a_r4_unknown_proposal_silent` |
+| R3-7 continuation walks end; the F-I11A-03 stop is inside the delta scan; N-5 with E2 built | every continuation walk is bounded at 40 windows (`SearchCase.bounded`); `RepairsOne.test_F03_the_work_budget_stops_inside_a_route` requires part `E1 delta`; `RepairsThreeSimilarity.test_R3_N5_a_structural_member_withholds_absence_over_coordination_records` builds E2 | `c11a_r3_cursor_ignored`, `c11a_r1_no_checkpoint_inside_routes`, `c11a_r3_structural_coordination_absence` |
+| R3-8 coordination matching stops at the checkpoint | `RepairsFive.test_R3_8_coordination_matching_stops_at_the_checkpoint` | `c11a_r4_coordination_unchecked` |
+| R3-9 coverage after a stop counts records too | the R3-8 test (`records` on the skipped part) | — |
+| R11-1 a query unit counts once in BM25, by its best form | offline `Ranking.test_R11_1_a_query_unit_counts_once_whatever_its_forms` | `c11a_r4_bm25_forms_summed` |
+
+`c11a_r3_proposal_unconfirmed` was re-anchored on the new confirmation call.

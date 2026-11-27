@@ -36,6 +36,12 @@ class SearchCase(EmbeddingCase):
         result = json.loads(out["result"]) if out.get("result") else None
         return envelope, result, out.get("content")
 
+    def bounded(self, limit=40):
+        """A continuation walk that never ends is a failure, not a hang (R3-7)."""
+        self._walks = getattr(self, "_walks", 0) + 1
+        self.assertLess(self._walks, limit, "the continuation chain does not end")
+        return True
+
     def refusal(self, **args):
         envelope, _, _ = self.search(**args)
         self.assertIsNotNone(envelope["error"], envelope)
@@ -122,7 +128,7 @@ class Search(SearchCase):
         self.assertEqual(len(seen), 3)
         self.assertEqual(result["coverage"]["execution"]["total"], {"value": 7, "unit": "item", "status": "exact"})
         self.assertIn("page_limit", result["coverage"]["execution"]["events"])
-        while result["continuation_token"]:
+        while result["continuation_token"] and self.bounded():
             _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
             self.assertEqual(result["coverage"]["execution"]["total"]["value"], 7)
             seen += result["groups"]["exact"]
@@ -145,7 +151,7 @@ class Search(SearchCase):
             seen = list(result["groups"]["exact"])
             self.assertLessEqual(len(seen), 2)
             windows = 0
-            while result["continuation_token"]:
+            while result["continuation_token"] and self.bounded():
                 windows += 1
                 _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
                 seen += result["groups"]["exact"]
@@ -368,7 +374,7 @@ class RepairsOne(SearchCase):
         with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0):
             envelope, result, _ = self.search(query_text=w)
         skipped = result["coverage"]["execution"]["skipped"]
-        inside = [s for s in skipped if s["reason"] == "work_budget" and s["part"] in ("E1 delta", "E1 segment")]
+        inside = [s for s in skipped if s["reason"] == "work_budget" and s["part"] == "E1 delta"]
         self.assertTrue(inside, skipped)
         self.assertEqual(envelope["status"], "budget_limited")
         self.assertEqual(result["coverage"]["execution"]["total"]["status"], "lower_bound")
@@ -477,7 +483,7 @@ class RepairsTwo(SearchCase):
             # The cap never switches ranking statistics off (H3).
             self.assertFalse([s for s in result["coverage"]["execution"]["skipped"]
                               if s["part"] == "BM25 statistics"], result["coverage"]["execution"]["skipped"])
-            while result["continuation_token"]:
+            while result["continuation_token"] and self.bounded():
                 _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
                 seen += result["groups"]["exact"]
         self.assertEqual(sorted(seen), sorted(revisions))
@@ -513,7 +519,7 @@ class RepairsTwo(SearchCase):
         coordination = self.create(key=f"label {w} later", kind="commitment", value=f"{w} later commitment")
         seen = list(first["groups"]["exact"])
         result = first
-        while result["continuation_token"]:
+        while result["continuation_token"] and self.bounded():
             _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
             seen += result["groups"]["exact"]
         self.assertNotIn(later, seen)
@@ -532,7 +538,7 @@ class RepairsTwoSimilarity(SearchCase):
         with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1):
             _, result, _ = self.search(query_text=w)
             seen, proposed = list(result["groups"]["exact"]), [p.split(":")[0] for p in result["groups"]["similarity_only"]]
-            while result["continuation_token"]:
+            while result["continuation_token"] and self.bounded():
                 _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
                 seen += result["groups"]["exact"]
                 proposed += [p.split(":")[0] for p in result["groups"]["similarity_only"]]
@@ -560,9 +566,10 @@ class RepairsThree(SearchCase):
     """Fixes from the Claude review round (not independent): N-1, N-2, N-4, N-5, N-10."""
 
     def walk(self, **args):
+        self._walks = 0
         _, result, _ = self.search(**args)
         seen = list(result["groups"]["exact"])
-        while result["continuation_token"]:
+        while result["continuation_token"] and self.bounded():
             _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
             seen += result["groups"]["exact"]
         return seen
@@ -605,8 +612,139 @@ class RepairsThreeSimilarity(SearchCase):
         self.create(key=f"label {w}", kind="commitment", value=f"the {w} zebra report")
         self.put(f"{word()} filler for the A tier")
         self.build()
+        self.build(tier="E2")
         self.build(tier="A")
         _, result, _ = self.search(query_text="x", routes={"lexical": f"{w} OR path:nowhere/n5.py"})
         self.assertIsNone(result["absence"])
         self.assertIn("structural_atom_not_evaluated",
                       {s["reason"] for s in result["coverage"]["execution"]["skipped"]})
+
+
+class RepairsFour(SearchCase):
+    """Fixes from the third (Claude) review round, not independent: R3-1 to R3-3."""
+
+    def walk(self, **args):
+        self._walks = 0
+        _, result, _ = self.search(**args)
+        seen, last = list(result["groups"]["exact"]), result
+        while result["continuation_token"] and self.bounded():
+            _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+            seen += result["groups"]["exact"]
+            last = result
+        return seen, last
+
+    def test_R3_1_a_budget_stop_inside_a_block_never_skips_its_unsearched_keys(self):
+        w = word()
+        revisions = [self.put(f"{w} segment {k}") for k in range(3)]
+        self.build()
+        revisions += [self.put(f"{w} delta {k}") for k in range(2)]
+        now = [0.0]
+        fake = type("Clock", (), {"monotonic": staticmethod(lambda: now[0])})
+        reads = [0]
+        native = self.jobs.read
+
+        def read(conn, span):
+            reads[0] += 1
+            if reads[0] == 3:
+                now[0] = 10 ** 6        # the budget runs out after the third read
+            return native(conn, span)
+        # Blocks of two: [r0, r1], [r2, r3], [r4]. In the second block the delta (r3) is read
+        # before the segment (r2), so the stop leaves the lower key r2 unsearched.
+        with patch.object(search, "time", fake), patch.object(search, "BLOCK_ITEMS", 2), \
+                patch.object(search, "WORK_BUDGET", 1.0), patch.object(self.jobs, "read", read):
+            _, first, _ = self.search(query_text=w)
+        self.assertIn("work_budget", first["coverage"]["execution"]["events"])
+        self.assertNotIn(revisions[3], first["groups"]["exact"])     # past the last complete block
+        self.assertIsNotNone(first["continuation_token"])
+        seen = list(first["groups"]["exact"])
+        result, self._walks = first, 0
+        while result["continuation_token"] and self.bounded():
+            _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+            seen += result["groups"]["exact"]
+        self.assertEqual(sorted(seen), sorted(revisions))
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_R3_2_an_earlier_window_left_unevaluated_keeps_the_last_total_unknown(self):
+        w = word()
+        broken = self.put(f"{w} unreadable")
+        for k in range(4):
+            self.put(f"{w} readable {k}")
+        self.build()
+        native = self.jobs.read
+
+        def read(conn, span):
+            if span.revision == broken:
+                from upms.errors import UpmsError
+                raise UpmsError("payload_unavailable", reason="object")
+            return native(conn, span)
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1), \
+                patch.object(self.jobs, "read", read):
+            seen, last = self.walk(query_text=w)
+        self.assertNotIn(broken, seen)
+        self.assertEqual(last["coverage"]["execution"]["total"]["status"], "unknown")
+
+    def test_R3_3_a_rendering_is_generated_with_its_source(self):
+        source = self.put("He fixed it yesterday at the office.")
+        for k in range(3):
+            self.put(f"{word()} filler between source and rendering {k}")
+        rendering = self.rendering(source)
+        self.build()
+        with patch.object(search, "BLOCK_ITEMS", 1):
+            seen, _ = self.walk(query_text="fixed yesterday")
+        self.assertIn(source, seen)
+        self.assertNotIn(rendering, seen)       # no insertion matched: the source alone stands
+
+
+class RepairsFive(SearchCase):
+    """Bounded repairs from the third (Claude) review round, not independent: R3-6, R3-8."""
+
+    def frozen(self):
+        now = [0.0]
+        return now, type("Clock", (), {"monotonic": staticmethod(lambda: now[0])})
+
+    def test_R3_6_a_proposal_whose_exactness_is_unknown_is_withheld_and_named(self):
+        w = word()
+        for k in range(4):
+            self.put(f"{w} windowed {k}")
+        target = self.put("the overnight deployment stalled during the night shift")
+        self.build()
+        self.build(tier="A")
+        now, fake = self.frozen()
+        native = search._exact_elsewhere
+
+        def confirm(*args, **kwargs):
+            now[0] = 10 ** 6        # the budget runs out as the proposals are confirmed
+            return native(*args, **kwargs)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1), \
+                patch.object(search, "_exact_elsewhere", confirm):
+            _, result, _ = self.search(query_text=w, semantic_text="the deployment stalled overnight")
+        execution = result["coverage"]["execution"]
+        proposed = [p.split(":")[0] for p in result["groups"]["similarity_only"]]
+        self.assertNotIn(target, proposed)
+        withheld = [s for s in execution["skipped"] if s["route"] == "similarity" and s["part"] == "proposals"]
+        self.assertTrue(withheld and withheld[0]["reason"] == "work_budget" and withheld[0]["chunks"] >= 1,
+                        execution["skipped"])
+        self.assertEqual(execution["similarity"]["status"], "partial")
+        self.assertIn("work_budget", execution["events"])
+
+    def test_R3_8_coordination_matching_stops_at_the_checkpoint(self):
+        w = word()
+        self.put(f"{w} authored text")
+        self.build()
+        created = self.create(key=f"label {w}", kind="commitment", value=f"deliver the {w} report")
+        now, fake = self.frozen()
+        native = search._matches
+
+        def matches(execution):
+            now[0] = 10 ** 6        # the budget runs out after the routes, before coordination records
+            return native(execution)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search, "_matches", matches):
+            _, result, _ = self.search(query_text=w)
+        execution = result["coverage"]["execution"]
+        stopped = [s for s in execution["skipped"] if s["part"] == "coordination records"]
+        self.assertTrue(stopped and stopped[0]["reason"] == "work_budget" and stopped[0]["records"] >= 1,
+                        execution["skipped"])
+        self.assertNotIn(created["revision_id"], result["groups"]["exact"])
+        self.assertNotEqual(execution["total"]["status"], "exact")
