@@ -187,9 +187,9 @@ class Offline(unittest.TestCase):
             def render_input(self, conn, span):
                 return tuple(rendering.insertion_ranges(edit)), raw["original"].decode(), spans[0]
 
-            def evaluate(self, snapshot, plan):
+            def evaluate(self, snapshot, plan, stop=None):
                 return snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
-                                         render_input=self.render_input)
+                                         render_input=self.render_input, stop=stop)
 
         snapshot = index.Snapshot.__new__(index.Snapshot)
         snapshot.conn, snapshot.tenant, snapshot.scope, snapshot.position = Connection(), tenant, scope, 2

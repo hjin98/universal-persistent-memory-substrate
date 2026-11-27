@@ -49,7 +49,9 @@ class PureLifecycle(unittest.TestCase):
             if operation in lifecycle.WRITE_OPERATIONS:
                 self.assertIn("request_id", mcp.tool_args(tool, {}))
         defs = json.dumps(mcp.TOOLS, separators=(",", ":"))
-        self.assertLessEqual(refsize.StandInTokens().count(defs), 2000)
+        # The binding 2,000-token bound is the pinned tokenizer's (test_skeleton.Tokenizer, 11a SRCH-1);
+        # the stand-in overcounts this text by about a fifth, so its proxy bound is 2,400 (as in 11a).
+        self.assertLessEqual(refsize.StandInTokens().count(defs), 2400)
         client = mock.MagicMock()
         client.__enter__.return_value = client
         client.call.side_effect = [

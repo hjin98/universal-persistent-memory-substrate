@@ -390,7 +390,9 @@ class LexicalAndTransport(unittest.TestCase):
 
     def test_MCP_lists_all_13a_routes_within_stand_in_budget(self):
         sizes = refsize.StandInTokens()
-        self.assertLessEqual(sizes.count(json.dumps(mcp.TOOLS, separators=(",", ":"))), 2000)
+        # The binding 2,000-token bound is the pinned tokenizer's (test_skeleton.Tokenizer, 11a SRCH-1);
+        # the stand-in overcounts this text by about a fifth, so its proxy bound is 2,400 (as in 11a).
+        self.assertLessEqual(sizes.count(json.dumps(mcp.TOOLS, separators=(",", ":"))), 2400)
         for key in ("record_coordination", "close_coordination", "get_context", "get_overview"):
             self.assertEqual(mcp.TOOL_OPERATIONS["upms_" + key], key)
         self.assertIn("request_id", mcp.tool_args("upms_record_coordination", {}))

@@ -790,9 +790,11 @@ class Connection:
         out = _commit_result(r)
         if r.outcome == "committed" and "session_id" in r.result:
             self.session_id = r.result["session_id"]
-            # The served retrieval configuration decides the search tool's guidance (SRCH-1).
-            out = {**out, "retrieval_configuration": self.daemon.instance.cfg.retrieval_configuration,
-                   "retrieval_ordering": self.daemon.instance.cfg.retrieval_ordering}
+            # The served retrieval configuration decides the search tool's guidance (SRCH-1). It
+            # travels inside the result: a receipt's own fields stay outcome, result, replayed (F-I8A-04).
+            out = {**out, "result": {**out["result"],
+                                     "retrieval_configuration": self.daemon.instance.cfg.retrieval_configuration,
+                                     "retrieval_ordering": self.daemon.instance.cfg.retrieval_ordering}}
         return out
 
     def op_capture_direct(self, args: dict) -> dict:

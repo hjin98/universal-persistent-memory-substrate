@@ -344,7 +344,7 @@ class Server:
             if r["outcome"] != "committed" or "error" in r["result"]:
                 raise UpmsError(r["result"].get("error", "forbidden"))
             self.session_id = r["result"]["session_id"]
-            self.configuration = r.get("retrieval_configuration", 1)
+            self.configuration = r["result"].get("retrieval_configuration", 1)
         version = params.get("protocolVersion")
         return {"protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                 "capabilities": {"tools": {"listChanged": False}, "prompts": {"listChanged": False}},

@@ -647,3 +647,11 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_7_Claude_R
 
 `RepairsFive.test_R6_1_a_stopped_coordination_population_counts_no_hidden_record` was replaced by the two-world test. `c11a_r7_unordered_trim_silent` was re-anchored.
 The similarity route now reads and names only A segments that hold some span of the reader's population (O-1, from the round's observation); no test builds an A segment of hidden records only. `RepairsOne.test_F03_the_work_budget_stops_inside_a_route` now passes the deadline on the first canonical read, in the delta scan, instead of counting clock calls.
+
+**Survivors of the mutant run at `3ef0bfc`** (`tests/review_mutants_result_increment_11a_r5_shard*.md` on branch `upms-increment-11a`), each answered by a stronger test:
+- `c11a_r1_configuration_2_ordering_2`: `served()` always takes the configured ordering, so the mutant shows only in the plan's `evaluation_ordering`, which the ORD-1 configuration-2 test now asserts false.
+- `c11a_r2_e2_ignores_checkpoint`: a per-row checkpoint inside the segment still stopped the test's atom; the test now also looks up an atom the segment does not hold.
+- `c11a_r3_window_not_by_key`: an untrimmed capped window resumes at the frontier, so key order matters only when a window is trimmed; the mutant now also runs the R4-3 test, which trims every window.
+- `c11a_r3_proposals_in_later_windows`: later windows compute no query vector, so the mutant changes only the similarity status; the H2 test now asserts that no later window reports similarity `unevaluated`.
+
+**Whole-suite regressions at `3ef0bfc`**, fixed here: `test_index_e2.Offline`'s fake `Jobs.evaluate` takes the new `stop`; `session_open`'s retrieval fields moved inside its result, so a receipt's own fields stay `outcome`, `result`, `replayed` (F-I8A-04, `test_daemon`); the stand-in proxy bound in `test_coordination` and `test_lifecycle` is 2,400 as in 11a, the binding 2,000 being the pinned tokenizer's (`test_skeleton.Tokenizer`).

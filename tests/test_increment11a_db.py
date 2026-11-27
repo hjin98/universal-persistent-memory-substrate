@@ -322,10 +322,11 @@ class ConfigurationTwo(SearchCase):
         fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (result["plan_ref"],))[0]
         self.assertEqual((fields["configuration"], fields["ordering_version"], fields["embedding_version"]),
                          (2, 1, embedding.VERSIONS[2].identity))
+        self.assertFalse(fields["evaluation_ordering"])      # ordering 1 is configuration 2's own
         self.assertEqual(result["projection_versions"]["ordering"], 1)
         reply = self.call(self.connection("mcp"), "session_open", request_id=new_id(),
                           integration={"name": "codex", "build": "t"})
-        self.assertEqual(reply["result"]["retrieval_configuration"], 2)
+        self.assertEqual(reply["result"]["result"]["retrieval_configuration"], 2)
 
 
 class RepairsOne(SearchCase):
@@ -522,6 +523,11 @@ class RepairsTwo(SearchCase):
         self.assertTrue(all((p.status, p.reason) == ("unevaluated", "work_budget") for p in segments.values()),
                         segments)
         self.assertFalse(lookup.satisfied)
+        # An atom the segment does not hold: only the checkpoint before the segment stops it.
+        absent = e2.lookup(snap, eq.Structural("path", "src/app/absent.py"), self.jobs, stop=halt)
+        segments = {name: part for name, part in absent.parts.items() if name != "delta"}
+        self.assertTrue(segments and all((p.status, p.reason) == ("unevaluated", "work_budget")
+                                         for p in segments.values()), segments)
 
     def test_R2_F08_a_later_matching_commit_stays_out_of_a_continuation(self):
         w = word()
@@ -556,6 +562,9 @@ class RepairsTwoSimilarity(SearchCase):
                 _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
                 seen += result["groups"]["exact"]
                 proposed += [p.split(":")[0] for p in result["groups"]["similarity_only"]]
+                if result["groups"]["exact"]:      # a later window, not a page of the first
+                    self.assertIn(result["coverage"]["execution"]["similarity"]["status"],
+                                  ("first_window_only", "evaluated", "partial"))   # never re-run unevaluated
         self.assertEqual(sorted(seen), sorted(exact))
         self.assertFalse(set(proposed) & exact, (proposed, exact))
 
