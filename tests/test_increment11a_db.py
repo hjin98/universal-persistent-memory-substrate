@@ -420,8 +420,8 @@ class RepairsOne(SearchCase):
             _, result, text = self.search(query_text=f"{w} quokka")
         self.assertEqual(result["groups"]["exact"], [])
         self.assertIsNone(result["absence"])
-        self.assertIn({"route": "similarity", "scope": None, "part": "A", "spans": None, "reason": "model_unbound"},
-                      result["coverage"]["execution"]["skipped"])
+        self.assertIn({"route": "similarity", "scope": None, "part": "A", "spans": None, "reason": "model_unbound",
+                       "records": None, "chunks": None}, result["coverage"]["execution"]["skipped"])
         self.assertIn("similarity A: model_unbound", text)
         self.assertTrue(result["coverage"]["processing"]["unprocessed"]["embedding"])
         self.assertEqual(result["coverage"]["availability"]["unavailable_bytes"]["status"], "not_evaluated")
@@ -696,7 +696,8 @@ class RepairsFour(SearchCase):
 
 
 class RepairsFive(SearchCase):
-    """Bounded repairs from the third (Claude) review round, not independent: R3-6, R3-8."""
+    """Repairs from the third and fourth (Claude) review rounds, not independent: R3-6, R3-8,
+    R4-1 to R4-3."""
 
     def frozen(self):
         now = [0.0]
@@ -730,7 +731,7 @@ class RepairsFive(SearchCase):
 
     def test_R3_8_coordination_matching_stops_at_the_checkpoint(self):
         w = word()
-        self.put(f"{w} authored text")
+        authored = self.put(f"{w} authored text")
         self.build()
         created = self.create(key=f"label {w}", kind="commitment", value=f"deliver the {w} report")
         now, fake = self.frozen()
@@ -748,3 +749,106 @@ class RepairsFive(SearchCase):
                         execution["skipped"])
         self.assertNotIn(created["revision_id"], result["groups"]["exact"])
         self.assertNotEqual(execution["total"]["status"], "exact")
+        # What was checked before the stop is kept, and the record waits for the next window (R4-1).
+        self.assertIn(authored, result["groups"]["exact"])
+        self.assertIsNotNone(result["continuation_token"])
+        _, later, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+        self.assertIn(created["revision_id"], later["groups"]["exact"])
+
+    def stopping_reads(self, at):
+        """A frozen clock that passes the deadline on read number ``at``."""
+        now, fake = self.frozen()
+        reads = [0]
+        native = self.jobs.read
+
+        def read(conn, span):
+            reads[0] += 1
+            if reads[0] == at:
+                now[0] = 10 ** 6
+            return native(conn, span)
+        return fake, read
+
+    def walk_from(self, first):
+        seen, result, self._walks = list(first["groups"]["exact"]), first, 0
+        while result["continuation_token"] and self.bounded():
+            _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+            seen += result["groups"]["exact"]
+        return seen, result
+
+    def five(self, w):
+        revisions = [self.put(f"{w} segment {k}") for k in range(3)]
+        self.build()
+        return revisions + [self.put(f"{w} delta {k}") for k in range(2)]
+
+    def test_R4_1_a_stop_in_the_only_block_keeps_what_it_checked(self):
+        w = word()
+        revisions = self.five(w)
+        # One block holds everything. The delta (r3, r4) is read first; the budget runs out on
+        # the second read, so the segment (r0 to r2, the lower keys) is left undecided.
+        fake, read = self.stopping_reads(2)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(self.jobs, "read", read):
+            _, result, _ = self.search(query_text=w)
+        execution = result["coverage"]["execution"]
+        self.assertEqual(sorted(result["groups"]["exact"]), sorted(revisions[3:]))     # kept, as checked
+        self.assertIn("work_budget", execution["events"])
+        self.assertEqual(execution["total"]["status"], "lower_bound")
+        self.assertIsNone(result["continuation_token"])         # nothing can resume in key order
+        for part in execution["skipped"]:                         # every field present (R4-6)
+            self.assertTrue({"records", "chunks"} <= part.keys(), part)
+        self.assertIn("withheld_as_exact_elsewhere", execution["similarity"])
+
+    def test_R4_1_a_stop_inside_the_only_block_resumes_at_the_first_undecided_key(self):
+        w = word()
+        revisions = self.five(w)
+        # Reads: r3, r4 (delta), then r0, r1; the budget runs out on the fourth, leaving r2.
+        fake, read = self.stopping_reads(4)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(self.jobs, "read", read):
+            _, first, _ = self.search(query_text=w)
+            # Records of earlier tests in this database may hold lower keys, left undecided too:
+            # the first window is a prefix of r0, r1, and the walk reaches everything once.
+            self.assertTrue(set(first["groups"]["exact"]) <= set(revisions[:2]), first["groups"]["exact"])
+            self.assertIsNotNone(first["continuation_token"])
+            seen, _ = self.walk_from(first)
+        self.assertEqual(sorted(seen), sorted(revisions))
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_R4_2_an_identifier_below_the_cursor_is_released_after_a_budget_stop(self):
+        w = word()
+        target = self.put("a record without the search word")
+        matches = [self.put(f"{w} match {k}") for k in range(3)]
+        self.build()
+        fake, read = self.stopping_reads(2)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search, "BLOCK_ITEMS", 1), patch.object(self.jobs, "read", read):
+            _, first, _ = self.search(query_text=f"{w} {target}")
+            seen, last = self.walk_from(first)
+        self.assertIn(target, seen)
+        self.assertEqual(sorted(seen), sorted([target] + matches))
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_R4_2_an_identifier_keyed_past_a_capped_window_waits_for_its_window(self):
+        w = word()
+        matches = [self.put(f"{w} match {k}") for k in range(4)]
+        target = self.put("a later record without the search word")
+        self.build()
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1):
+            _, first, _ = self.search(query_text=f"{w} {target}")
+            seen, _ = self.walk_from(first)
+        self.assertEqual(sorted(seen), sorted(matches + [target]))
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_R4_3_a_cap_cut_never_separates_a_rendering_from_its_source(self):
+        # Five sources, each with a rendering that matches only in copied text. Revision IDs are
+        # random, so a rendering sorts after its source with probability one half; with five, a
+        # cut after a source with its rendering left behind is all but certain (1 - 1/32).
+        sources = [self.put(f"He fixed it yesterday at the office, case {k}.") for k in range(5)]
+        renderings = [self.rendering(source) for source in sources]
+        self.build()
+        for cap in (1, 2, 3):
+            with self.subTest(cap=cap), patch.object(search, "CANDIDATE_CAP", cap):
+                _, first, _ = self.search(query_text="fixed yesterday")
+                seen, _ = self.walk_from(first)
+                self.assertEqual(sorted(seen), sorted(sources))
+                self.assertFalse(set(seen) & set(renderings))

@@ -176,19 +176,13 @@ class TermStatistics:
         self.tf.update(other.tf)
 
 
-def positive_atoms(node) -> list[frozenset[str]]:
-    """Each non-negated atom's tokens, one group per query unit: its folded form, stem, bigrams
-    or n-grams are forms of one unit, which ranking counts once."""
+def positive_atoms(node) -> list[tuple[tuple[frozenset[str], ...], ...]]:
+    """Each non-negated atom as one query unit for ranking: its paths, each a sequence of
+    positions, each position the set of its forms (folded form, stem, n-grams). Ranking scores a
+    unit by its best path, summing over the path's positions the best form at each (R11-1, R4-5)."""
     if isinstance(node, lexical.Atom):
-        return [] if node.negated else [frozenset(_tokens(node))]
-    return [group for child in node.operands for group in positive_atoms(child)]
-
-
-def positive_tokens(node) -> set[str]:
-    """The query tokens a match can contain: those of non-negated atoms."""
-    if isinstance(node, lexical.Atom):
-        return set() if node.negated else _tokens(node)
-    return set().union(*(positive_tokens(child) for child in node.operands))
+        return [] if node.negated else [tuple(tuple(path.positions) for path in node.paths)]
+    return [unit for child in node.operands for unit in positive_atoms(child)]
 
 
 def _possible(node, atom_possible) -> bool:

@@ -584,3 +584,19 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_3_Claude_R
 | R11-1 a query unit counts once in BM25, by its best form | offline `Ranking.test_R11_1_a_query_unit_counts_once_whatever_its_forms` | `c11a_r4_bm25_forms_summed` |
 
 `c11a_r3_proposal_unconfirmed` was re-anchored on the new confirmation call.
+
+#### Increment 11a repairs from the fourth Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_4_Claude_Review.md`) recommended NO-PASS on R4-1, R4-2 and R4-3. R4-4 and R4-7 are stated as limits in `src/upms/README.md` I-207.
+
+| Finding | Test (`tests/test_increment11a_db.py` unless named) | Mutant |
+| --- | --- | --- |
+| R4-1 a stop in the only block keeps what it checked | `RepairsFive.test_R4_1_a_stop_in_the_only_block_keeps_what_it_checked` (default blocks; the delta is decided, the segment is not) | `c11a_r5_first_block_discarded` |
+| R4-1 a stop inside a block resumes at the first undecided key | `RepairsFive.test_R4_1_a_stop_inside_the_only_block_resumes_at_the_first_undecided_key`, `RepairsFive.test_R3_8_coordination_matching_stops_at_the_checkpoint` (the authored match is kept, the record comes next) | `c11a_r5_block_boundary_clamp`, `c11a_r4_budget_cut_ignored` (re-anchored) |
+| R4-2 identifiers before generation | `RepairsFive.test_R4_2_an_identifier_below_the_cursor_is_released_after_a_budget_stop` | `c11a_r5_identifiers_after_generation` |
+| R4-2 nothing past the generation frontier | `RepairsFive.test_R4_2_an_identifier_keyed_past_a_capped_window_waits_for_its_window` | `c11a_r5_identifier_past_frontier` |
+| R4-3 cuts at group ends | `RepairsFive.test_R4_3_a_cap_cut_never_separates_a_rendering_from_its_source` (five sources; caps 1 to 3) | `c11a_r5_cursor_inside_group` |
+| R4-5 a phrase counts each of its words | offline `Ranking.test_R4_5_a_phrase_counts_each_of_its_words`, `Ranking.test_R4_5_units_are_built_from_the_compiled_plan` | `c11a_r5_bm25_phrase_best_word`, `c11a_r4_bm25_forms_summed` (re-anchored) |
+| R4-6 every coverage field present | the first R4-1 test | — |
+
+`index.positive_tokens`, left without a caller, was removed.

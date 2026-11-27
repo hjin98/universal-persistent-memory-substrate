@@ -91,7 +91,25 @@ class Ranking(unittest.TestCase):
     def test_R11_1_a_query_unit_counts_once_whatever_its_forms(self):
         class Stats:
             documents, length_total, df = 10, 100, {"plans": 1, "plan": 1}
-        both = search._bm25([frozenset({"plans", "plan"})], {"plans": 1, "plan": 1}, 10, Stats)
-        one = search._bm25([frozenset({"plans"})], {"plans": 1}, 10, Stats)
+        both = search._bm25([((frozenset({"plans", "plan"}),),)], {"plans": 1, "plan": 1}, 10, Stats)
+        one = search._bm25([((frozenset({"plans"}),),)], {"plans": 1}, 10, Stats)
         # A folded form and its stem are forms of one unit: never counted twice.
         self.assertAlmostEqual(both, one)
+
+    def test_R4_5_a_phrase_counts_each_of_its_words(self):
+        class Stats:
+            documents, length_total, df = 10, 100, {"database": 2, "migration": 2}
+        phrase = [((frozenset({"database"}), frozenset({"migration"})),)]
+        once = search._bm25(phrase, {"database": 1, "migration": 1}, 10, Stats)
+        twice = search._bm25(phrase, {"database": 1, "migration": 3}, 10, Stats)
+        # The second word's frequency orders spans too, not only the best single word.
+        self.assertGreater(twice, once)
+        word = search._bm25([((frozenset({"database"}),),)], {"database": 1}, 10, Stats)
+        self.assertGreater(once, word)
+
+    def test_R4_5_units_are_built_from_the_compiled_plan(self):
+        from upms import lexical
+        plan = lexical.compile_plan(search.parse_formula('"database migration" OR NOT rollback'), "und")
+        units = search._lexical_tokens(plan)
+        self.assertEqual(len(units), 1)                       # the negated atom is not ranked
+        self.assertTrue(any(len(path) == 2 for path in units[0]), units)

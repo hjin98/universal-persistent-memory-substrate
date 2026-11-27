@@ -422,8 +422,8 @@ def _has_structural(node):
     return False
 
 
-def _lexical_tokens(plan) -> list[frozenset[str]]:
-    """The plan's query units for ranking, each the set of its token forms."""
+def _lexical_tokens(plan) -> list:
+    """The plan's query units for ranking (``index.positive_atoms``)."""
     if isinstance(plan, lexical.Plan):
         return index.positive_atoms(plan.root)
     from . import e2
@@ -603,22 +603,25 @@ def _population(conn, tenant, snapshot, filters):
 
 
 def _bm25(units, tf, length, stats):
-    """BM25 over query units: each unit counts once, by its best-scoring form, so a word's
-    folded form and stem never count twice (reading R11-1)."""
+    """BM25 over query units. A unit (one query atom) counts once: by its best path, summing over
+    the path's positions the best-scoring form at each, so a word's folded form and stem never
+    count twice and a phrase counts each of its words (readings R11-1, R4-5)."""
     if not stats.documents or not units:
         return 0.0
     average = stats.length_total / stats.documents or 1.0
+
+    def term(token):
+        n = tf.get(token, 0)
+        if not n:
+            return 0.0
+        df = stats.df.get(token, 0)
+        idf = math.log(1 + (stats.documents - df + 0.5) / (df + 0.5))
+        return idf * n * (BM25_K1 + 1) / (n + BM25_K1 * (1 - BM25_B + BM25_B * length / average))
+
     score = 0.0
-    for forms in units:
-        best = 0.0
-        for token in forms:
-            n = tf.get(token, 0)
-            if not n:
-                continue
-            df = stats.df.get(token, 0)
-            idf = math.log(1 + (stats.documents - df + 0.5) / (df + 0.5))
-            best = max(best, idf * n * (BM25_K1 + 1) / (n + BM25_K1 * (1 - BM25_B + BM25_B * length / average)))
-        score += best
+    for paths in units:
+        score += max((sum(max((term(token) for token in forms), default=0.0) for forms in path)
+                      for path in paths), default=0.0)
     return score
 
 
@@ -848,9 +851,24 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         rest = [item for blk in blocks[start:] for item in blk]
         return sum(1 for item in rest if item[4] == "span"), sum(1 for item in rest if item[4] == "coordination")
 
+    # Identifiers first, bounded by the query's units: their hits are clamped like any other,
+    # so a target keyed past where this window stops is found again by the next (R4-2).
+    _identifiers(conn, committer, caller, compiled.identifiers, snapshots, out,
+                 lambda revision, scope, key: found(revision, scope, key) if after is None or key > after else None,
+                 budget_only, note)
+
+    def unevaluated(execution, spans):
+        """The refs of ``spans`` the execution left undecided (R4-1)."""
+        from . import e2
+        if isinstance(execution, e2.ExactExecution):
+            return set(execution.unevaluated_spans)
+        return {s.ref for s in spans} - execution.evaluated - set(execution.matches)
+
+    frontier, lowest = None, []      # the last key generation covered; undecided keys of the stop block
     for index_of_block, block in enumerate(blocks):
         if budget_only() is not None:
             budget_block = index_of_block
+            lowest.append(block[0][:3])
             out.complete = False
             note("work_budget")
             spans_left, records_left = remaining(index_of_block)
@@ -863,6 +881,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             if item[4] == "span":
                 by_scope.setdefault(item[5], []).append(item[6])
         coordinated = [item[6] for item in block if item[4] == "coordination"]
+        undecided = set()
         for member in compiled.members:
             for scope, spans in by_scope.items():
                 snapshot = snapshots[scope]
@@ -876,6 +895,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     snapshot.spans = full[scope]
                 if not _complete(execution):
                     out.complete = False
+                    undecided |= unevaluated(execution, spans)
                     parts = _skipped(execution, member.name, scope)
                     out.skipped.extend(parts)
                     for part in parts:
@@ -900,6 +920,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                         out.skipped.append({"route": member.name, "scope": None, "part": "coordination records",
                                             "spans": None, "records": len(coordinated) - number,
                                             "reason": "work_budget"})
+                        lowest.append((record.position, record.revision, record.revision))
                         if budget_block is None:
                             budget_block = index_of_block
                         break
@@ -911,8 +932,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                              "match_ranges": (), "assessments": []})
                         hit.members.setdefault(member.name, 0.0)
         if budget_block is not None:
+            lowest += [keyed(out.spans[ref]) for ref in undecided if ref in out.spans]
             stopped_early = True
             break
+        frontier = block[-1][:3]
         if len(out.hits) >= CANDIDATE_CAP and index_of_block + 1 < len(blocks):
             # Generation stops after the block that reached the cap (D4 §16); what it did not
             # reach is named, and the continuation resumes there.
@@ -922,31 +945,59 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             out.skipped.append({"route": "candidate generation", "scope": None, "part": "population after the cap",
                                 "spans": spans_left, "records": records_left, "reason": "candidate_cap"})
             break
-    _identifiers(conn, committer, caller, compiled.identifiers, snapshots, out,
-                 lambda revision, scope, key: found(revision, scope, key) if after is None or key > after else None,
-                 budget_only, note)
 
-    # A budget stop leaves part of its block unsearched, in no key order, so the window ends
-    # with the last block the budget left complete; the continuation resumes there (R3-1).
+    # Every window cut falls at a group's end, so a rendering is always decided with its source
+    # (R4-3); ``group_end`` maps a group to its last key in the stream.
+    group_end = {}
+    for item in items:
+        group_end[item[:2]] = item[:3]
+    starts = {}
+    for number, item in enumerate(items):
+        starts.setdefault(item[:2], number)
+
+    # A budget stop leaves part of its block undecided, in no key order. The window keeps the
+    # groups before the smallest undecided key and resumes there (R3-1, R4-1). When even the
+    # first group is undecided, nothing can be kept in key order: the window keeps what it
+    # checked, reports itself budget-limited and offers no continuation (D2 §7.4).
+    unordered = False
     if budget_block is not None:
-        safe = blocks[budget_block - 1][-1][:3] if budget_block > 0 else None
+        first = starts[min(lowest)[:2]] if lowest else None
+        if first is None:
+            frontier = blocks[budget_block][-1][:3]
+        elif first > 0:
+            frontier = items[first - 1][:3]
+        else:
+            frontier, unordered = None, True
+    if stopped_early and not unordered:
+        # Nothing keyed past what generation covered is released: it is found again later.
         out.hits = {revision: hit for revision, hit in out.hits.items()
-                    if safe is not None and keys[revision] <= safe}
-        if safe is not None and (after is None or safe > after):
-            out.resume = safe
-    # The window: the first CANDIDATE_CAP candidates by key; the rest wait for the continuation.
+                    if frontier is not None and keys[revision] <= frontier}
+        if budget_block is not None and frontier is not None and (after is None or frontier > after):
+            out.resume = frontier
+    # The window: the first CANDIDATE_CAP candidates by key, never cut inside a group; the rest
+    # wait for the continuation.
     ordered_keys = sorted(keys[revision] for revision in out.hits)
-    if len(ordered_keys) > CANDIDATE_CAP:
+    trimmed = len(ordered_keys) > CANDIDATE_CAP
+    if trimmed:
         out.capped = True
-        ordered_keys = ordered_keys[:CANDIDATE_CAP]
+        cut = CANDIDATE_CAP
+        while cut > 0 and ordered_keys[cut][:2] == ordered_keys[cut - 1][:2]:
+            cut -= 1
+        ordered_keys = ordered_keys[:cut or CANDIDATE_CAP]       # one group over the cap: cut inside it
     if out.capped:
         note("candidate_cap")
         out.complete = False
-        out.next_cursor = ordered_keys[-1] if ordered_keys else after
+        last = ordered_keys[-1] if ordered_keys else None
+        if not trimmed and frontier is not None:
+            out.next_cursor = frontier       # everything up to the frontier was decided and kept
+        else:
+            out.next_cursor = group_end.get(last[:2], last) if last is not None else after
         kept = set(ordered_keys)
         out.hits = {revision: hit for revision, hit in out.hits.items() if keys[revision] in kept}
     elif out.resume is not None:
         out.next_cursor = out.resume
+    if unordered:
+        out.next_cursor, out.resume = None, None
     out.keys = {revision: keys[revision] for revision in out.hits}
     out.discovered = sorted(out.hits, key=lambda revision: keys[revision])
     out.generation_stopped = stopped_early
@@ -954,7 +1005,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     # BM25 over the eligible population only (reading R11-1).
     lexical_tokens = {name: _lexical_tokens(plan) for name, plan in plans.items()
                       if any(m.name == name and m.group == "lexical" for m in compiled.members)}
-    union = {token for units in lexical_tokens.values() for forms in units for token in forms}
+    union = {token for units in lexical_tokens.values() for paths in units for path in paths
+             for forms in path for token in forms}
     if union and out.hits:
         wanted = {ref for hit in out.hits.values() for ref in hit.spans if ref in out.spans}
         by_representation = {}
@@ -1103,6 +1155,12 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             out.skipped.append({"route": "similarity", "scope": None, "part": "proposals", "spans": None,
                                 "chunks": unconfirmed_withheld, "reason": reason})
             note(reason)
+    # Every field present, null where it does not apply (D4 §10.5, R4-6).
+    for part in out.skipped:
+        part.setdefault("records", None)
+        part.setdefault("chunks", None)
+    if out.similarity is not None:
+        out.similarity.setdefault("withheld_as_exact_elsewhere", None)
     out.elapsed = clock() - started
     return out
 
