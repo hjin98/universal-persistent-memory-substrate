@@ -347,7 +347,7 @@ class Snapshot:
     def evaluate(self, plan: lexical.Plan, *, index_key: Callable, read: Callable, clock: Callable,
                  prune: bool = True, now: Callable = lambda: datetime.now(timezone.utc),
                  render_input: Callable | None = None, stop: Callable | None = None) -> Execution:
-        """``stop(matched_spans)``, checked before each span is confirmed and each segment is opened,
+        """``stop(matched_refs)``, checked before each span is confirmed and each segment is opened,
         names a reason (a search's work budget or candidate cap) to stop with what was checked; the
         rest is reported unevaluated with that reason (D2 §7.4)."""
         options = dict(index_key=index_key, read=read, clock=clock, prune=prune, now=now, render_input=render_input,
@@ -477,7 +477,7 @@ class Snapshot:
         def scan(rows, reason=None):
             failed = False
             for span in rows:
-                halt = stop(len(out.matches)) if stop is not None else None
+                halt = stop(out.matches) if stop is not None else None
                 if halt is not None:
                     return Part("unevaluated", len(rows), halt)
                 rule = analyzer.rule(span.language, span.script)
@@ -559,7 +559,7 @@ class Snapshot:
             return candidates, None
 
         def evaluate_segment(segment, rows):
-            halt = stop(len(out.matches)) if stop is not None else None
+            halt = stop(out.matches) if stop is not None else None
             if halt is not None:
                 return Part("unevaluated", len(rows), halt)
             if segment.version != plan.version:
@@ -574,6 +574,9 @@ class Snapshot:
             return Part(result.status, len(rows), result.reason)
 
         def with_coverage(part, rows):
+            # A stop names its own reason; an unrepresentable span never hides it.
+            if part.reason in ("work_budget", "candidate_cap"):
+                return part
             if any(s.ref in out.unevaluated_spans for s in rows):
                 return Part("unevaluated", len(rows), "atom_not_representable")
             return part

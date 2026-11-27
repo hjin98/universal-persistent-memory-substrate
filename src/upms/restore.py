@@ -1322,7 +1322,7 @@ def status(conn, tenant_id: str, ops: LoggedOperations | None = None) -> dict:
                          " WHERE s.tenant_id = %s", (tenant_id,))}
         if "published" in out[tier].values():
             out["serving_plane"] = "partial"
-    available = similarity.ready_scopes(conn, tenant_id)
+    available = similarity.ready_scopes(conn, tenant_id, embedding.served(tenant_id))
     out["a"] = {scope: "published" if scope in available else "unavailable" for scope in out["e1"]}
     if available:
         out["serving_plane"] = "partial"

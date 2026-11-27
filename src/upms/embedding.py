@@ -51,6 +51,17 @@ VERSIONS = {
     2: Version(2, "structural_regions_uax29_18", 200, 256, 32, "passage: ", "channel_heading_path", 48, True),
 }
 SERVED = VERSIONS[1]
+# The version each tenant's instance serves under its retrieval configuration (D4 §9.7 item 6),
+# registered by upmsd at start; readers that know only the tenant use it (F-I11A-01).
+_SERVED_BY_TENANT: dict = {}
+
+
+def serve(tenant, version):
+    _SERVED_BY_TENANT[tenant] = version
+
+
+def served(tenant):
+    return _SERVED_BY_TENANT.get(tenant, SERVED)
 
 
 def _verified(directory, name, expected):

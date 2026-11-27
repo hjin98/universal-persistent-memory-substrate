@@ -156,7 +156,7 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
     for segment in segments:
         spans = {s.ref: s for s in snapshot.spans if segment.first <= s.position <= segment.last}
         status, reason = "evaluated", None
-        halt = stop(len(result.satisfied)) if stop is not None else None
+        halt = stop(result.satisfied) if stop is not None else None
         if halt is not None:
             result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt)
             continue
@@ -194,7 +194,7 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
                 ref = (revision, number)
                 if ref not in eligible:
                     continue
-                halt = stop(len(result.satisfied) + len(matched)) if stop is not None else None
+                halt = stop(result.satisfied | matched) if stop is not None else None
                 if halt is not None:
                     # Stop with what was checked; the rest of this segment is reported unevaluated.
                     eligible = {r for r in eligible if r in matched or r in pending}

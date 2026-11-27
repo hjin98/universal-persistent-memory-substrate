@@ -534,3 +534,19 @@ Database tests are in `tests/test_increment11a_db.py`, through the registered da
 | I-203 F-I9CR-01 regression | `RepairsOne.test_I203_a_chinese_query_finds_the_chinese_span` | — |
 
 `c11a_budget_skip_unreported` was removed as equivalent: since round one the checkpoint inside the route reports the same skip. The T143 absence test moved to `SimilaritySearch`, since absence now needs a built A tier.
+
+**Fixture budget.** `SearchCase` gives every test a 60 s work budget, so machine load never turns a complete answer into a budget-limited one; the budget tests (T143's, F03's) set their own.
+
+#### Increment 11a repairs from Claude's own bug hunt before the second review (not independent review)
+
+| Issue | Test | Mutant |
+| --- | --- | --- |
+| H1 the cap counts distinct new candidates; offsets, not window numbers | `RepairsTwo.test_R2_H1_multi_span_records_and_an_overlapping_alternative_are_each_reached_once` (two-span records, an overlapping alternative, cap 2) | `c11a_r2_cap_counts_spans` |
+| H2 proposals only with the first window; a later window's candidate never a proposal | `RepairsTwoSimilarity.test_R2_H2_proposals_never_cross_a_window_boundary` | `c11a_r2_proposals_in_later_windows`, `c11a_r2_cut_tail_proposed` |
+| H3 ranking statistics stop for the work budget only | the H1 test (no BM25 skip under the cap) | `c11a_r2_statistics_stop_on_cap` |
+| F-I11A-03 statistics and E2 checkpoints | `RepairsTwo.test_R2_F03_statistics_and_E2_lookups_stop_at_the_checkpoint` (engine called directly) | `c11a_r2_statistics_ignore_checkpoint`, `c11a_r2_e2_ignores_checkpoint` |
+| F-I11A-08 a later matching event and coordination record stay out of a continuation | `RepairsTwo.test_R2_F08_a_later_matching_commit_stays_out_of_a_continuation` | `c11a_r2_continuation_population_unbound` |
+| F-I11A-05 suppression in the similarity group | `RepairsTwoSimilarity.test_R2_F05_suppressed_records_leave_the_similarity_group_too` | — |
+| M5 the served version for tenant-only readers | `ConfigurationTwo.test_R2_M5_status_reads_the_served_version` | `c11a_r2_served_not_registered` |
+
+M1 (discovery follows the population order) and M3 (a budget stop in the coordination scan is an event) have no discriminating test yet: staging a segment compaction between pages, or a deadline exactly inside the coordination scan, is left as a limit.

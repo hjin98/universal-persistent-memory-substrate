@@ -19,6 +19,16 @@ def word(prefix="w"):
 
 @unittest.skipUnless(MODEL_DIR, NO_MODEL)
 class SearchCase(EmbeddingCase):
+    def setUp(self):
+        super().setUp()
+        # A test that is not about the work budget gets a generous one, so machine load never
+        # turns a complete answer into a budget-limited one. The budget tests set their own.
+        for patcher in (patch.object(search, "WORK_BUDGET", 60.0),
+                        patch.dict(search.CLASS_CAPS, {name: (60.0, tokens_, content)
+                                                        for name, (_, tokens_, content) in search.CLASS_CAPS.items()})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def search(self, conn=None, **args):
         """The released answer: (envelope, MemoryResult or None, text rendering or None)."""
         out = self.send(conn or self.mcp, "search", **args)
@@ -85,7 +95,7 @@ class Search(SearchCase):
         _, result, text = self.search(query_text=a, alternatives=[b])
         # Over the readable population df(a) = 1 < df(b) = 2, so the a-match ranks first; the
         # three corrected-away a-revisions would reverse that if they were counted.
-        self.assertEqual(result["groups"]["exact"][0], first)
+        self.assertEqual(result["groups"]["exact"][0], first, result["coverage"]["execution"])
         self.assertEqual(set(result["groups"]["exact"]), {first, second, third})
         self.assertEqual(result["coverage"]["execution"]["total"]["value"], 3)
         for revision in hidden:
@@ -219,9 +229,12 @@ class SimilaritySearch(SearchCase):
         self.assertEqual(envelope["status"], "budget_limited")
         self.assertIn("work_budget", limited["coverage"]["execution"]["events"])
         self.assertEqual(limited["coverage"]["execution"]["total"]["status"], "lower_bound")
-        # The exact route itself is reported as skipped for the budget, not only the similarity route.
-        self.assertTrue(any(s["reason"] == "work_budget" and s["route"] == "query_text"
-                            for s in limited["coverage"]["execution"]["skipped"]), limited["coverage"])
+        # The exact work itself is reported as skipped for the budget (here the population was never
+        # fixed), and so is the similarity tier, never claimed evaluated over nothing.
+        skipped = limited["coverage"]["execution"]["skipped"]
+        self.assertTrue(any(s["reason"] == "work_budget" and s["route"] in ("query_text", "population")
+                            for s in skipped), limited["coverage"])
+        self.assertNotEqual(limited["coverage"]["execution"]["similarity"]["status"], "evaluated")
 
     def test_PG_1_a_similarity_hit_on_an_exact_item_is_a_route_match_never_a_proposal(self):
         w = word()
@@ -281,6 +294,11 @@ class ConfigurationTwo(SearchCase):
         matches = [m for m in result["items"][0]["exact_facts"]["route_matches"] if m["route"] == "similarity"]
         self.assertTrue(matches, result["items"][0])
         self.assertEqual(matches[0]["versions"]["embedding"], embedding.VERSIONS[2].identity)
+
+    def test_R2_M5_status_reads_the_served_version(self):
+        from upms import embedding, restore_coverage
+        self.assertIs(embedding.served(self.tenant), embedding.VERSIONS[2])
+        self.assertIs(self.jobs.served, embedding.VERSIONS[2])
 
     def test_ORD_1_configuration_2_records_its_versions_and_reports_at_session_open(self):
         from upms import embedding
@@ -346,7 +364,7 @@ class RepairsOne(SearchCase):
             self.put(f"{w} delta {k}")             # unindexed: scanned canonically, span by span
         ticks = iter(range(10 ** 6))
         fake = type("Clock", (), {"monotonic": staticmethod(lambda: next(ticks) * 0.3)})
-        with patch.object(search, "time", fake):
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0):
             envelope, result, _ = self.search(query_text=w)
         skipped = result["coverage"]["execution"]["skipped"]
         inside = [s for s in skipped if s["reason"] == "work_budget" and s["part"] in ("E1 delta", "E1 segment")]
@@ -441,3 +459,97 @@ class RepairsSimilarity(SearchCase):
         self.assertEqual(result["groups"]["exact"], [])
         self.assertIsNone(result["absence"])
         self.assertTrue(any(s["part"].startswith("E2") for s in result["coverage"]["execution"]["skipped"]))
+
+
+class RepairsTwo(SearchCase):
+    """Fixes from Claude's own bug hunt before Astra's second review (H1 to H3, M1 to M5)."""
+
+    def test_R2_H1_multi_span_records_and_an_overlapping_alternative_are_each_reached_once(self):
+        w = word()
+        revisions = {self.put(f"{w} first half. {w} second half {k}.",
+                              tags=((f"{w} first half. ", "en", "Latn"), (f"{w} second half {k}.", "en", "Latn")))
+                     for k in range(5)}
+        self.build()
+        with patch.object(search, "CANDIDATE_CAP", 2):
+            _, result, _ = self.search(query_text=w, alternatives=[f"{w} half"])
+            seen = list(result["groups"]["exact"])
+            # The cap never switches ranking statistics off (H3).
+            self.assertFalse([s for s in result["coverage"]["execution"]["skipped"]
+                              if s["part"] == "BM25 statistics"], result["coverage"]["execution"]["skipped"])
+            while result["continuation_token"]:
+                _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+                seen += result["groups"]["exact"]
+        self.assertEqual(sorted(seen), sorted(revisions))
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_R2_F03_statistics_and_E2_lookups_stop_at_the_checkpoint(self):
+        from upms import analyzer, e2, eq
+        w = word()
+        for k in range(3):
+            self.put(f"{w} see src/app/main{k}.py for details")
+        self.build()
+        self.build(tier="E2")
+        snap = self.snap()
+        halt = lambda refs=(): "work_budget"
+        stats = snap.term_statistics({w}, analyzer.ORIGINAL, set(), index_key=self.jobs.index_key,
+                                     read=self.jobs.read, clock=self.jobs.clock, stop=halt)
+        self.assertEqual((stats.documents, stats.stopped), (0, "work_budget"))
+        self.assertGreater(stats.uncounted, 0)
+        lookup = e2.lookup(snap, eq.Structural("path", "src/app/main0.py"), self.jobs, stop=halt)
+        segments = {name: part for name, part in lookup.parts.items() if name != "delta"}
+        self.assertTrue(segments)
+        self.assertTrue(all((p.status, p.reason) == ("unevaluated", "work_budget") for p in segments.values()),
+                        segments)
+        self.assertFalse(lookup.satisfied)
+
+    def test_R2_F08_a_later_matching_commit_stays_out_of_a_continuation(self):
+        w = word()
+        for k in range(4):
+            self.put(f"{w} paged {k}")
+        self.build()
+        _, first, _ = self.search(query_text=w, page_size=2)
+        later = self.put(f"{w} committed after the first page")
+        coordination = self.create(key=f"label {w} later", kind="commitment", value=f"{w} later commitment")
+        seen = list(first["groups"]["exact"])
+        result = first
+        while result["continuation_token"]:
+            _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+            seen += result["groups"]["exact"]
+        self.assertNotIn(later, seen)
+        self.assertNotIn(coordination["revision_id"], seen)
+        self.assertEqual(len(seen), 4)
+
+
+class RepairsTwoSimilarity(SearchCase):
+    def test_R2_H2_proposals_never_cross_a_window_boundary(self):
+        w = word()
+        exact = {self.put(f"{w} windowed {k}") for k in range(3)}
+        for k in range(3):
+            self.put(f"other unrelated filler {k}")
+        self.build()
+        self.build(tier="A")
+        with patch.object(search, "CANDIDATE_CAP", 2):
+            _, result, _ = self.search(query_text=w)
+            seen, proposed = list(result["groups"]["exact"]), [p.split(":")[0] for p in result["groups"]["similarity_only"]]
+            while result["continuation_token"]:
+                _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+                seen += result["groups"]["exact"]
+                proposed += [p.split(":")[0] for p in result["groups"]["similarity_only"]]
+        self.assertEqual(sorted(seen), sorted(exact))
+        self.assertFalse(set(proposed) & exact, (proposed, exact))
+
+    def test_R2_F05_suppressed_records_leave_the_similarity_group_too(self):
+        w = word()
+        target = self.put("the overnight deployment stalled during the night shift")
+        self.put(f"{w} anchor text")
+        self.build()
+        self.build(tier="A")
+        self.assertIsNone(self.mutate("suppress", target, conn=self.owner)["error"])
+        _, current, _ = self.search(query_text=w, semantic_text="the deployment stalled overnight",
+                                    intent="current_state")
+        refs = current["groups"]["exact"] + [p.split(":")[0] for p in current["groups"]["similarity_only"]]
+        self.assertNotIn(target, refs)
+        _, recall, _ = self.search(query_text=w, semantic_text="the deployment stalled overnight",
+                                   intent="prior_discussion")
+        refs = recall["groups"]["exact"] + [p.split(":")[0] for p in recall["groups"]["similarity_only"]]
+        self.assertIn(target, refs)

@@ -130,7 +130,7 @@ def target(conn: psycopg.Connection, caller: authz.Caller, tenant: str, revision
 
     exclusion = conn.execute("SELECT reason FROM serving.a_unprocessed WHERE tenant_id = %s AND scope_id = %s"
                              " AND embedding_version = %s AND revision_id = %s",
-                             (tenant, row[0], embedding.SERVED.identity, revision)).fetchone()
+                             (tenant, row[0], embedding.served(tenant).identity, revision)).fetchone()
     return Target(row[0], row[1], row[2], row[3], key, sorted(row[8]), row[9], spans, position, processing,
                   row[10], suppressed(conn, tenant, revision), exclusion[0] if exclusion else None)
 

@@ -29,7 +29,8 @@ def tiers(conn, tenant, scopes):
         ready, = conn.execute(f"SELECT count(*) FROM serving.{tier}_ready WHERE tenant_id = %s"
                               " AND scope_id = ANY(%s)", (tenant, scopes)).fetchone()
         state[tier.upper()] = "available" if scopes and ready == len(set(scopes)) else "unavailable"
-    if scopes and set(scopes) <= similarity.ready_scopes(conn, tenant):
+    from . import embedding
+    if scopes and set(scopes) <= similarity.ready_scopes(conn, tenant, embedding.served(tenant)):
         state["A"] = "available"
     return state
 

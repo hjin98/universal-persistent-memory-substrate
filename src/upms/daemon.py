@@ -148,6 +148,7 @@ class Instance:
         self.index_jobs = IndexJobs(self.committer, self.store, model_directory=cfg.embedding_model_dir,
                                     hook=lambda name: self.failpoints.hit(name),
                                     served=embedding.VERSIONS[retrieval.served_embedding(cfg)])
+        embedding.serve(cfg.tenant, self.index_jobs.served)
         if cfg.embedding_model_dir is not None:
             self.committer.label_model = embedding.LocalModel(cfg.embedding_model_dir)
         self.projection = overview.consumer(self.committer)
