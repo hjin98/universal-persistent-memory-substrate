@@ -704,3 +704,5 @@ The review (`workplans/active/UPMS_Slice_1a_Core_Increment_11b_Claude_Review.md`
 
 F-11B-08 (the `detail` enum), F-11B-09 (the next call marked as a template needing `query_text`) and F-11B-10 (the no-fit next call keeps the target) are repaired without tests. X31(n) and C-10.7-3 stay unevidenced until SC-11B-01 is answered.
 
+At `90fd222` the wider module set ran 276 tests, all OK (`.dev/logs/wt11b_t2.log`), and 13 of 14 `c11b_` mutants were killed (`tests/review_mutants_result_increment_11b_r1.md`). `c11b_chunk_ignored` survived, because with neighbours counted by chunk number a wrong target still yields a range holding the chunk; the chunk test now requires the exact enclosing section, and the rerun kills it (`tests/review_mutants_result_increment_11b_r1b.md`).
+

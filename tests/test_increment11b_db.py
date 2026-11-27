@@ -87,6 +87,10 @@ class Expand(SearchCase):
         self.assertEqual(expansion["chunk"], number)
         a, b = expansion["byte_range"]
         self.assertTrue(a <= pieces[number].start and pieces[number].end <= b, (a, b, pieces[number]))
+        # The chunk lies in "## Risks", a section that fits: exactly that section, nothing wider (F-11B-12).
+        lo, hi = self.section_of(raw, "## Risks")
+        self.assertTrue(lo <= pieces[number].start and pieces[number].end <= hi, (lo, hi, pieces[number]))
+        self.assertEqual((expansion["rule"], [a, b]), ("section", [lo, hi]))
 
     def test_EXP_1_refusals_full_and_layers(self):
         revision, raw = self.sectioned()
