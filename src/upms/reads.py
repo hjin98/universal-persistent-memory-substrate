@@ -5,10 +5,12 @@ readings I-80 and I-82).
 an event revision's original text under current eligibility:
 
 - at ``detail: full``, the whole revision;
-- at ``detail: excerpt`` (the default), the span with its surrounding text. Until increment 10
-  builds retrieval chunks and the enclosing section (§9.7), the surrounding text is the
-  ``neighbors`` spans on each side (default 1): the stand-in reading I-80 names. ``chunk`` is
-  refused (``plan_invalid{reason: chunk_unavailable}``);
+- at ``detail: excerpt`` (the default), the span, or a proposal's ``chunk``, with its
+  surrounding text: its enclosing section (D4 §9.7 item 4) when that fits the content bound,
+  otherwise the target with ``neighbors`` chunks on each side (default 1), chunks being the
+  served embedding version's (reading I-210). Without a bound model, chunks are unavailable:
+  ``chunk`` is refused (``plan_invalid{reason: chunk_unavailable}``) and a span's neighbours are
+  spans, as the earlier stand-in I-80 had it;
 - ``detail: index``, which ``expand`` does not serve, is answered at ``excerpt``, the smallest
   layer it serves, and the envelope states the layer served (§10.8's layer rule).
 
@@ -222,12 +224,12 @@ def _text(committer: Committer, store: ObjectStore, t: Target) -> bytes:
 def check_args(args: dict) -> None:
     if set(args) - ARGUMENTS:
         raise UpmsError("plan_invalid", reason="argument")
-    if args.get("chunk") is not None:
-        raise UpmsError("plan_invalid", reason="chunk_unavailable")
+    if args.get("chunk") is not None and args.get("span") is not None:
+        raise UpmsError("plan_invalid", reason="span_and_chunk")
     detail = args.get("detail")
     if detail is not None and detail not in LAYERS:
         raise UpmsError("plan_invalid", reason="detail")
-    for k, top in (("span", 1 << 30), ("neighbors", MAX_NEIGHBORS), ("max_content", 1 << 30)):
+    for k, top in (("span", 1 << 30), ("chunk", 1 << 30), ("neighbors", MAX_NEIGHBORS), ("max_content", 1 << 30)):
         v = args.get(k)
         if v is not None and (type(v) is not int or not 0 <= v <= top):
             raise UpmsError("plan_invalid", reason=k)
@@ -310,6 +312,45 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
     }
 
 
+def _chunks(committer, tenant, text: bytes, spans) -> list | None:
+    """The served embedding version's chunks of a revision, or ``None`` when no model is bound:
+    the same deterministic chunker the A tier used (D4 §9.7 item 3), so a proposal's chunk number
+    names the same bytes (reading I-210)."""
+    from . import chunks
+    binding = getattr(committer, "label_model", None)
+    if binding is None:
+        return None
+    try:
+        model = binding.get()
+        version = embedding.served(tenant)
+        return list(chunks.split(model, text, [(n, a, b) for n, a, b, *_ in spans], version))
+    except UpmsError:
+        return None
+
+
+def _section(text: bytes, lo: int, hi: int) -> tuple[int, int] | None:
+    """The innermost section (a heading with its subsections, D4 §9.7 item 4) holding [lo, hi)."""
+    from . import chunks
+    decoded = text.decode("utf-8")
+    byte_at = [0]
+    for char in decoded:
+        byte_at.append(byte_at[-1] + len(char.encode("utf-8")))
+    _, headings = chunks._structure(decoded)
+    best = None
+    for section in chunks._sections(headings, byte_at):
+        if section.start <= lo and hi <= section.end and (best is None or section.end - section.start
+                                                            < best[1] - best[0]):
+            best = (section.start, section.end)
+    return best
+
+
+def _around(target_lo: int, target_hi: int, neighbors: int, units: list[tuple[int, int]]) -> tuple[int, int]:
+    """The target with ``neighbors`` units (chunks, or spans without a model) on each side."""
+    inside = [i for i, (a, b) in enumerate(units) if a < target_hi and b > target_lo] or [0]
+    first, last = max(0, inside[0] - neighbors), min(len(units) - 1, inside[-1] + neighbors)
+    return min(units[first][0], target_lo), max(units[last][1], target_hi)
+
+
 def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller: authz.Caller,
            connection_id: str, process_id: str, args: dict, home_scope: str) -> Outbound:
     from . import restore_coverage
@@ -326,11 +367,16 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         page = tok.extra or {}
         if type(page.get("f")) is not int or page.get("d") not in LAYERS:
             raise UpmsError("position_unsatisfied", reason="token")
-        revision, span = page.get("r"), page.get("s")
+        revision, span, chunk = page.get("r"), page.get("s"), page.get("c")
         neighbors, detail, start = page.get("n", 1), page["d"], page["f"]
+        fixed = page.get("range")          # the range the first page chose, kept for every page
+        if fixed is not None and not (isinstance(fixed, list) and len(fixed) == 2
+                                      and all(type(v) is int and v >= 0 for v in fixed)):
+            raise UpmsError("position_unsatisfied", reason="token")
     else:
-        revision, span = args.get("revision"), args.get("span")
+        revision, span, chunk = args.get("revision"), args.get("span"), args.get("chunk")
         neighbors, detail = args.get("neighbors", 1), args.get("detail")
+        fixed = None
     selected = _eligible(committer, caller, revision)
     structured = selected.channel == "task_checkpoint"
     detail = served_layer(detail, LAYERS if structured else SERVED)
@@ -357,23 +403,46 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                 if page and page.get("checkpoint") != fingerprint:
                     raise UpmsError("position_unsatisfied", reason="checkpoint_projection_changed")
         spans = t.spans
+        rule = None
         if structured:
             lo, hi, chosen = 0, len(text), []
         elif detail == "full" or not spans:
             lo, hi, chosen = 0, len(text), spans
+            if chunk is not None:
+                raise UpmsError("plan_invalid", reason="chunk")
         else:
-            i = 0 if span is None else span
-            if not 0 <= i < len(spans):
-                raise UpmsError("plan_invalid", reason="span")
-            chosen = spans[max(0, i - neighbors): i + neighbors + 1]
-            lo, hi = chosen[0][1], chosen[-1][2]
+            pieces = _chunks(committer, tenant, text, spans)
+            if chunk is not None:
+                if pieces is None:
+                    raise UpmsError("plan_invalid", reason="chunk_unavailable")
+                if not 0 <= chunk < len(pieces):
+                    raise UpmsError("plan_invalid", reason="chunk")
+                target_lo, target_hi = pieces[chunk].start, pieces[chunk].end
+            else:
+                i = 0 if span is None else span
+                if not 0 <= i < len(spans):
+                    raise UpmsError("plan_invalid", reason="span")
+                target_lo, target_hi = spans[i][1], spans[i][2]
+            units = [(c.start, c.end) for c in pieces] if pieces else [(s_[1], s_[2]) for s_ in spans]
+            around = _around(target_lo, target_hi, neighbors, units)
+            section = _section(text, target_lo, target_hi)
+            # The enclosing section when it fits the content bound, otherwise the target with its
+            # neighbours (D4 §10.8; reading I-210). A continuation keeps the first page's range.
+            lo, hi, rule = around[0], around[1], "neighbors" if pieces else "neighbor_spans"
+            if fixed is not None:
+                lo, hi = fixed
+                rule = page.get("rule", rule)
+            elif section is not None and section != around:
+                lo, hi, rule = section[0], section[1], "section"
+            chosen = [s_ for s_ in spans if s_[1] < hi and s_[2] > lo] or spans[:1]
         a = max(lo, min(start, hi))
         body = text[a:hi].decode("utf-8")
         snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                                 scopes=[t.scope], position=t.position)
 
         def continuation(end: int) -> str:
-            extra = {"r": revision, "s": span, "n": neighbors, "d": detail, "f": end}
+            extra = {"r": revision, "s": span, "c": chunk, "n": neighbors, "d": detail, "f": end,
+                     "range": [lo, hi], "rule": rule}
             if structured:
                 extra["checkpoint"] = fingerprint
             return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
@@ -406,6 +475,10 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                                           tokenizer=delivery.sizer.identity)
             if restore_lines:
                 result["coverage"]["restore"] = restore_lines
+            if rule is not None:
+                # Which rule chose the bytes, and of what: identities and offsets only (I-210).
+                result["items"][0]["expansion"] = {"rule": rule, "chunk": chunk, "span": span,
+                                                   "neighbors": neighbors, "byte_range": [lo, hi]}
             if tiers is not None:
                 result["coverage"]["execution"]["tiers"] = tiers
             if structured:
@@ -422,6 +495,13 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         def size(p: tuple[str, str, str | None]) -> int:
             return delivery.sizer.count(p[0]) + delivery.sizer.count(p[1])
 
+        if rule == "section" and fixed is None and size(parts(len(body), False)) > bound:
+            # The section does not fit: the target with its neighbours instead (D4 §10.8).
+            lo, hi = around
+            rule = "neighbors" if pieces else "neighbor_spans"
+            chosen = [s_ for s_ in spans if s_[1] < hi and s_[2] > lo] or spans[:1]
+            a = max(lo, min(start, hi))
+            body = text[a:hi].decode("utf-8")
         counts = {"items": 1, "returned_bytes": hi - a, "total_bytes": hi - lo}
         page_chars = len(body) if caller.session_id else min(len(body), DIRECT_PAGE_CHARS)
         whole = parts(page_chars, False) if page_chars == len(body) else None

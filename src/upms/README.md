@@ -578,6 +578,22 @@ Increment 11a starts at `0b3771a`, 10b's tip at the time, under SSDP 7.2.1 and D
 | I-208 | **Coordination records in search.** Their text is matched canonically, without an index, BM25 or similarity; their value excerpt is the index layer's excerpt. Structural atoms do not reach them, so a member with a structural atom marks coordination records unevaluated and no absence is stated over them; `key:` atoms are not resolved against coordination keys | D4 §10.3, §11 |
 | I-209 | **Limits left to 11b or later.** `upmsd` registers its served embedding version per tenant (`embedding.serve`), and `expand`'s exclusion, the restore coverage's tier readiness and `upms status` read it; the label index keeps embedding version 1. TOPK-1's 50-chunk count, PG-1's content cut over proposals, T165's 120-item run, T148/T167, DENY-1 over search, X24's full schema check and P-RES's declared-referent branch are not yet realized. Whether an A tier with unembedded eligible spans counts as unavailable for absence (I-205) is an owner question; `retrieval_ordering = 2` is recorded in each plan as `evaluation_ordering` and reported at `session_open` | D4 §9.7, §10.3, §10.4, EV |
 
+### Increment 11b
+
+Increment 11b starts at `acce18d`, 11a's tip awaiting its independent review, under SSDP 7.2.1 and D-147, and is written by Claude. It builds the reads of D4 §10.7 and §10.8 that 11a left: `expand`'s section rule and chunks, and `discover`. Budgets, escalation and `upms approve` (§10.6), `get_context`'s retrieval share, and the CLI `search`, `discover` and `approve` follow in 11c.
+
+| Part | Authority | Implementation |
+| --- | --- | --- |
+| `expand` | D4 §10.8, §9.7 item 4; EXP-1, CM-6 | `reads.expand` takes `span` or `chunk` (not both: `plan_invalid{reason: span_and_chunk}`). At `excerpt` it returns the target's innermost enclosing section when that whole rendering fits the content bound, otherwise the target with `neighbors` chunks on each side (default 1); `full` is the whole revision; `index` is served at `excerpt`. The item carries `expansion{rule, chunk, span, neighbors, byte_range}`; a continuation keeps the first page's range |
+| `discover` | D4 §10.7, annex R14 items 1, 3, 4; T159, V-46, X31(n), T17 | `discover.discover` counts eligible records by scope, commit month and kind, unit `record`, with a snapshot, from E0 under the caller's eligibility; counts the spans of unknown structure; records a plan (`operation: discover`, its cells). `search{refines_plan}` refines the caller's own plan and reports the cells its filters leave out with their sizes in `coverage.execution.unexplored` |
+| MCP | D4 §19, CM-7 | `upms_discover`; `upms_expand` takes `chunk`; `upms_search` takes `refines_plan` |
+
+| Reading | Statement | Authority |
+| --- | --- | --- |
+| I-210 | **`expand`'s chunks and sections.** A chunk is one of the served embedding version's chunks of the revision, computed again with the same deterministic chunker the A tier used (D4 §9.7 item 3), so a proposal's handle `revision:chunk` names the same bytes while the served version is unchanged; a version change between `search` and `expand` can change chunk numbers (a limit). The enclosing section is the innermost section (§9.7 item 4) holding the whole target; "fits the content bound" means its whole rendering, JSON and text, fits the response's bound. `neighbors` counts chunks; without a bound model, `chunk` is refused (`chunk_unavailable`) and a span's neighbours are spans (the former stand-in I-80) | D4 §10.8, §9.7 |
+| I-211 | **`discover`'s readings.** Counts are of eligible records (events, renderings and coordination records), never of a maintained count. `discover{filters}` carries no query text, so it returns no similarity proposals and says so (`similarity: not_evaluated, reason no_query_text`); what a query-less sample should be is an owner question. Hub orientation (annex R14 item 1) is left to `get_overview`, since D4 §10.7 does not list it. A narrowing search reports as unexplored only the cells its commit-time and kind filters exclude; other filters narrow inside a cell | D4 §10.7, annex R14 |
+
+
 ## Review repairs (increment 6a)
 
 Astra's review of increment 6a (`workplans/active/UPMS_Slice_1a_Core_Increment_6a_Astra_Review.md`) was **NO-PASS** on one blocking finding, with the revised P-13 probe **fit for one envelope run**; SC-R6A-01's specification question answered, its implementation closure left open:

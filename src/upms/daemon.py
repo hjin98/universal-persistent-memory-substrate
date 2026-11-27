@@ -1253,6 +1253,23 @@ class Connection:
         except UpmsError as error:
             return self._refusal(caller, "search", error, task, bound)
 
+    def op_discover(self, args: dict) -> dict:
+        """``discover`` (D4 §10.7): counts over the eligible population, recorded as a plan."""
+        from . import discover
+        inst = self.daemon.instance
+        caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
+        if inst.delivery is None:
+            raise UpmsError("release_unavailable")
+        task, bound = None, None
+        try:
+            task = _budget_task(args.get("task_ref"))
+            bound = _content_bound(args)
+            out = discover.discover(inst.delivery, inst.server_key, caller=caller, connection_id=self.connection_id,
+                                    process_id=str(self.peer.pid), args=args, home_scope=self._home_scope())
+            return self._give(out)
+        except UpmsError as error:
+            return self._refusal(caller, "discover", error, task, bound)
+
     def _view(self, args: dict, operation: str) -> dict:
         inst = self.daemon.instance
         caller = self._caller() if self.transmitter_name == "mcp" else authz.Caller(self.owner)
@@ -1639,6 +1656,7 @@ OPERATIONS = {
     "get_overview": (TRANSMITTERS, Connection.op_get_overview),
     "get_context": (TRANSMITTERS, Connection.op_get_context),
     "search": (TRANSMITTERS, Connection.op_search),
+    "discover": (TRANSMITTERS, Connection.op_discover),
     "begin_send": (TRANSMITTERS, Connection.op_begin_send),
     "end_send": (TRANSMITTERS, Connection.op_end_send),
 }

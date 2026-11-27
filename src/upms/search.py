@@ -66,6 +66,7 @@ CLASSES = ("orientation", "recall", "explanation", "decision_basis")
 CLASS_CAPS = {"orientation": (0.2, 2_000, 1_500), "recall": (1.0, 6_000, 4_000),
               "explanation": (2.0, 20_000, 8_000), "decision_basis": (2.0, 50_000, 8_000)}
 ARGUMENTS = {"query_text", "semantic_text", "alternatives", "intent", "consequence_class", "filters", "routes",
+             "refines_plan",
              "min_position", "continuation_token", "page_size", "request_id", "task_ref", "max_content", "detail"}
 FILTERS = {"time", "kinds", "channels", "source_classes", "languages", "archive_included"}
 ROUTE_KINDS = ("key", "path", "url", "issue", "tag", "declared")
@@ -1373,7 +1374,7 @@ class Plan:
 
 
 def record_plan(committer, caller, request: Request, compiled: Compiled, home_scope: str, scopes,
-                conf: Configuration = CONFIGURATIONS[1]) -> Plan:
+                conf: Configuration = CONFIGURATIONS[1], extra: dict | None = None) -> Plan:
     plan_id = new_id()
     fields = {
         "compiler_version": COMPILER_VERSION, "configuration": conf.number, "ordering_version": conf.ordering,
@@ -1390,6 +1391,7 @@ def record_plan(committer, caller, request: Request, compiled: Compiled, home_sc
         "escalation": None, "home_scope": home_scope,
         # An ordering the configuration does not bind serves only for evaluation (N-8).
         "evaluation_ordering": conf.ordering != CONFIGURATIONS[conf.number].ordering,
+        **(extra or {}),
     }
     sealed_doc = {**request.text(), "resolved": compiled.resolved, "unresolved": compiled.unresolved}
 
@@ -1398,6 +1400,20 @@ def record_plan(committer, caller, request: Request, compiled: Compiled, home_sc
                             "sealed": txn.seal(plan_id, home_scope, "plan", sealed_doc)})
     committer.internal(write)
     return Plan(plan_id, request, compiled, fields)
+
+
+def _refined(conn, tenant, caller, plan_id):
+    """The fields of a plan this caller's session recorded, which a new search refines (R14 item 3).
+    Any other plan, or none, is refused alike."""
+    if plan_id is None:
+        return None
+    if not is_id(plan_id):
+        raise _invalid("refines_plan")
+    row = conn.execute("SELECT fields FROM canonical.plan WHERE tenant_id = %s AND plan_id = %s",
+                       (tenant, plan_id)).fetchone()
+    if row is None or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id):
+        raise _invalid("refines_plan")
+    return row[0]
 
 
 def load_plan(conn, committer, caller, plan_id) -> Plan:
@@ -1472,7 +1488,13 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                     raise UpmsError("position_unsatisfied", reached=tokens.issue(
                         server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                         scopes=sorted(scopes), position=reached))
-        plan = record_plan(committer, caller, request, compiled, home_scope, scopes, conf)
+            refined = _refined(conn, tenant, caller, args.get("refines_plan"))
+        extra = None
+        if refined is not None:
+            from . import discover
+            # Narrowing records the plan it refines and the cells it leaves unexplored (R14 items 3, 4).
+            extra = {"refines_plan": args["refines_plan"], "unexplored": discover.unexplored(refined, request.filters)}
+        plan = record_plan(committer, caller, request, compiled, home_scope, scopes, conf, extra)
     caps = CLASS_CAPS[request.consequence_class]
     class_limit = caps[2] if caller.session_id else 1 << 30
     # The query embedding is request-local: it runs before any candidate is read.
@@ -1777,6 +1799,8 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
                           "evaluated": _n(max(0, outcome.population - skipped_spans), "span",
                                           "exact" if not outcome.skipped else "lower_bound"),
                           "skipped": outcome.skipped, "reason": events[0] if events else None, "events": events,
+                          "refines_plan": plan.fields.get("refines_plan"),
+                          "unexplored": plan.fields.get("unexplored", []),
                           "total": total, "returned": _n(len(exact), "item"), "continuation": cont is not None,
                           "similarity": {**outcome.similarity, "proposals": len(props)}},
             "processing": {"by_version": [{"kind": k, "version": v} for k, v in outcome.versions.items()],

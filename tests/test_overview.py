@@ -247,7 +247,7 @@ class ReviewRepairs(CoordinationCase):
         with mock.patch.object(overview, "get", wraps=overview.get) as coordination_route:
             for conn, arguments, expected in (
                 (self.mcp, {"span": 0, "neighbors": 1}, {"error": "not_found_or_unauthorized"}),
-                (self.mcp, {"chunk": "slice"}, {"error": "plan_invalid", "reason": "chunk_unavailable"}),
+                (self.mcp, {"chunk": "slice"}, {"error": "plan_invalid", "reason": "chunk"}),   # 11b: a chunk is a number
                 (self.mcp, {"max_content": 0}, {"error": "not_found_or_unauthorized"}),
                 (no_read, {}, {"error": "not_found_or_unauthorized"}),
             ):

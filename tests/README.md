@@ -669,3 +669,22 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_8_Claude_R
 Three 10a tests of tag propagation into E2 (`test_index_e2`: `test_T142_exact_E2_provenance_values_and_reference`, `test_F1_man_job_manifest_precedes_input_and_propagates_classes_tags`, `test_S1_worker_fields_bound_to_E2_job_and_SQL_grants`) now register the two tags they use as satisfiable (`SATISFIABLE`), since E2 leaves out records whose tags no reader can satisfy; they still check propagation, for tags a reader can meet. Evidence V-31's E2 branch is therefore realized only under that test binding, as I-198 records for E5 (SC-I10B-04). `RepairsSix.test_R8_2_…` leaves similarity parts out of its comparison because no A tier is built in it. **Mutant run at `d0a94fe`** (`tests/review_mutants_result_increment_11a_r9_shard1-4.md`): 57 of 58 killed by their intended tests. `c11a_r5_identifier_past_frontier` survived and is removed as equivalent: since R6-2 the in-loop cap counts only hits up to the frontier, so in a capped window an identifier hit past the frontier is cut by the key-ordered trim anyway and found again by the next window; the mutant changes only where that window resumes (more re-work, the same answers). The frontier filter still acts after a budget stop, which `c11a_r4_budget_cut_ignored` and the R4-2 budget test cover. The whole suite at `d0a94fe`: 944 tests OK (`.dev/logs/wt11a_unix7.log`).
 
 Untested (round nine, R9-3): APPEND with an excluded record, a rendering of an excluded source, a tag added after a build, caller-less evaluation of an excluded record (R9-1), R8-1's every-256th-row checkpoint and R8-3's skip before fetching.
+
+### Increment 11b (written by Claude under D-147)
+
+| Case | Test (`tests/test_increment11b_db.py`) | Mutant |
+| --- | --- | --- |
+| EXP-1 a span in a section that fits | `Expand.test_EXP_1_a_span_in_a_section_that_fits_returns_the_section` | `c11b_section_never_chosen` |
+| EXP-1 a section that does not fit, `neighbors` 0, 1, 2 | `Expand.test_EXP_1_a_section_that_does_not_fit_returns_the_target_with_its_neighbours` | `c11b_section_fit_unchecked`, `c11b_neighbors_ignored` |
+| EXP-1 a proposal's chunk | `Expand.test_EXP_1_a_proposal_chunk_expands_to_its_section_and_its_bytes` | `c11b_chunk_ignored` |
+| EXP-1 refusals, `full`, CM-6 layers | `Expand.test_EXP_1_refusals_full_and_layers` | — |
+| EXP-1 without a model | `Expand.test_EXP_1_without_a_model_a_chunk_is_refused_and_spans_are_the_neighbours` | — |
+| continuation keeps its range | `Expand.test_EXP_1_a_continuation_keeps_the_first_pages_range` | — (in this layout the recomputed range is the same) |
+| T159 counts with units and a snapshot; X31(n) | `Discover.test_T159_counts_by_scope_month_and_kind_with_units_and_a_snapshot` | `c11b_coordination_uncounted` |
+| T159 eligible records only | `Discover.test_T159_counts_only_eligible_records` | `c11b_counts_ignore_eligibility` |
+| T159 narrowing, unexplored with sizes | `Discover.test_T159_a_narrowing_search_reports_the_unexplored_cells_with_their_sizes` | `c11b_unexplored_empty` |
+| C-10.7-5 only the caller's plan | `Discover.test_C_10_7_5_only_the_callers_own_plan_can_be_refined` | `c11b_refine_any_plan` |
+| T17 the tool | `Discover.test_T17_discover_is_an_mcp_tool_and_refuses_unknown_arguments` | — |
+
+`test_overview`'s refusal of `chunk: "slice"` is now `plan_invalid{reason: chunk}`, a chunk being a number.
+

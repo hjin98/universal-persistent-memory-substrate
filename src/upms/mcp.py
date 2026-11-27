@@ -124,7 +124,7 @@ TOOLS = [
     {"name": "upms_expand",
      "description": _DATA,
      "inputSchema": {"type": "object", "properties": {
-         "revision": {}, "span": {},
+         "revision": {}, "span": {}, "chunk": {},
          "neighbors": {},
          "detail": {"enum": ["index", "excerpt", "full"]},
          "max_content": {}, "task_ref": {},
@@ -160,8 +160,11 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "query_text": {}, "semantic_text": {}, "alternatives": {"type": "array"},
          "intent": {}, "consequence_class": {}, "filters": {}, "routes": {},
-         "min_position": {}, "page_size": {}, "request_id": {}, **_READ_OPTIONS},
+         "min_position": {}, "page_size": {}, "request_id": {}, "refines_plan": {}, **_READ_OPTIONS},
          "required": ["query_text"]}},
+    {"name": "upms_discover", "description": _DATA,
+     "inputSchema": {"type": "object", "properties": {"filters": {}, "detail": {"enum": ["index"]},
+                                                      "task_ref": {}, "max_content": {}}}},
 ]
 
 _LIFECYCLE_FIELDS = {
@@ -227,6 +230,7 @@ TOOL_OPERATIONS = {"upms_save_note": "save_note", "upms_add_rendering": "add_ren
                    "upms_save_checkpoint": "save_checkpoint", "upms_explain_access": "explain_access",
                    "upms_record_coordination": "record_coordination", "upms_close_coordination": "close_coordination",
                    "upms_get_overview": "get_overview", "upms_get_context": "get_context", "upms_search": "search",
+                   "upms_discover": "discover",
                    **{"upms_" + op: op for op in (*_LIFECYCLE_FIELDS, *_INSPECTION_FIELDS, *_DELETION_FIELDS)}}
 
 

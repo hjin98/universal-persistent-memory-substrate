@@ -617,7 +617,7 @@ class McpServer(SessionCase):
         self.assertEqual([t["name"] for t in tools], ["upms_save_note", "upms_save_checkpoint",
                          "upms_add_rendering", "upms_expand", "upms_explain_access", "upms_record_coordination",
                          "upms_close_coordination", "upms_get_overview", "upms_get_context", "upms_search",
-                         "upms_correct", "upms_redact", "upms_suppress", "upms_lift_suppression",
+                         "upms_discover", "upms_correct", "upms_redact", "upms_suppress", "upms_lift_suppression",
                          "upms_get_history", "upms_get_evidence", "upms_delete_preview", "upms_delete_confirm",
                          "upms_cancel_deletion", "upms_deletion_status"])
 
