@@ -207,7 +207,7 @@ def rewrite(jobs, txn, previous, parts):
         return replacement, parts
 
 
-def ready_scopes(conn, tenant):
+def ready_scopes(conn, tenant, version=None):
     """The served version is ready only if its policy, bodies and segment keys exist."""
     return {scope for scope, in conn.execute(
         "SELECT r.scope_id FROM serving.a_ready r"
@@ -226,7 +226,7 @@ def ready_scopes(conn, tenant):
         "     AND b.summary IS NOT NULL AND b.statistics IS NOT NULL)"
         " OR NOT EXISTS (SELECT 1 FROM canonical.key_inventory k WHERE k.tenant_id = s.tenant_id"
         "     AND k.key_kind = 'segment' AND k.subject_ref = s.segment_id AND k.state = 'live')))",
-        (tenant, embedding.SERVED.identity, embedding.PROCESSOR))}
+        (tenant, (version or embedding.SERVED).identity, embedding.PROCESSOR))}
 
 
 def queue_rewrite(txn, scope, target):

@@ -164,11 +164,13 @@ class TermStatistics:
     df: dict[str, int] = field(default_factory=dict)
     tf: dict[tuple[str, int], dict[str, int]] = field(default_factory=dict)
     uncounted: int = 0
+    stopped: str | None = None
 
     def merge(self, other: TermStatistics) -> None:
         self.documents += other.documents
         self.length_total += other.length_total
         self.uncounted += other.uncounted
+        self.stopped = self.stopped or other.stopped
         for token, n in other.df.items():
             self.df[token] = self.df.get(token, 0) + n
         self.tf.update(other.tf)
@@ -344,8 +346,12 @@ class Snapshot:
 
     def evaluate(self, plan: lexical.Plan, *, index_key: Callable, read: Callable, clock: Callable,
                  prune: bool = True, now: Callable = lambda: datetime.now(timezone.utc),
-                 render_input: Callable | None = None) -> Execution:
-        options = dict(index_key=index_key, read=read, clock=clock, prune=prune, now=now, render_input=render_input)
+                 render_input: Callable | None = None, stop: Callable | None = None) -> Execution:
+        """``stop(matched_spans)``, checked before each span is confirmed and each segment is opened,
+        names a reason (a search's work budget or candidate cap) to stop with what was checked; the
+        rest is reported unevaluated with that reason (D2 §7.4)."""
+        options = dict(index_key=index_key, read=read, clock=clock, prune=prune, now=now, render_input=render_input,
+                       stop=stop)
         original = tuple(s for s in self.spans if s.representation == analyzer.ORIGINAL)
         rendered = tuple(s for s in self.spans if s.representation == analyzer.RENDERING)
         if plan.representation == analyzer.RENDERING:
@@ -370,7 +376,7 @@ class Snapshot:
                 out.matches[span.ref] = ()
                 out.route_matches[span.ref] = [rendering_fact_without_ranges(span)]
 
-    def _evaluate(self, plan, spans, *, index_key, read, clock, prune, now, render_input):
+    def _evaluate(self, plan, spans, *, index_key, read, clock, prune, now, render_input, stop=None):
         out = Execution(self.position, pruning_disabled=not prune)
         lowest = min((s.last for s in self.segments), default=0)
         delta = [s for s in spans if s.position > lowest]
@@ -471,6 +477,9 @@ class Snapshot:
         def scan(rows, reason=None):
             failed = False
             for span in rows:
+                halt = stop(len(out.matches)) if stop is not None else None
+                if halt is not None:
+                    return Part("unevaluated", len(rows), halt)
                 rule = analyzer.rule(span.language, span.script)
                 if rule not in evaluable:
                     continue
@@ -550,6 +559,9 @@ class Snapshot:
             return candidates, None
 
         def evaluate_segment(segment, rows):
+            halt = stop(len(out.matches)) if stop is not None else None
+            if halt is not None:
+                return Part("unevaluated", len(rows), halt)
             if segment.version != plan.version:
                 return scan(rows, "analyzer_version")
             if not prune:
@@ -587,7 +599,7 @@ class Snapshot:
         return out
 
     def term_statistics(self, tokens, representation: str, wanted, *, index_key: Callable, read: Callable,
-                        clock: Callable) -> TermStatistics:
+                        clock: Callable, stop: Callable | None = None) -> TermStatistics:
         """BM25 inputs over this snapshot's eligible spans only (reading R11-1).
 
         Document frequencies count only spans of the caller's population, so a record it may
@@ -619,6 +631,10 @@ class Snapshot:
 
         segments = {g.identity: g for g in usable}
         for identity, rows in by_segment.items():
+            if stop is not None and stop(0) is not None:
+                stats.uncounted += len(rows)
+                stats.stopped = stop(0)
+                continue
             segment = segments[identity]
             where = " FROM serving.e1_body WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s"
             try:
@@ -645,6 +661,10 @@ class Snapshot:
             for ref, token, n in found:
                 occurrence(tuple(ref), token, n)
         for span in canonical_rows:
+            if stop is not None and stop(0) is not None:
+                stats.uncounted += 1
+                stats.stopped = stop(0)
+                continue
             try:
                 payload = read(self.conn, span)
                 found = {}

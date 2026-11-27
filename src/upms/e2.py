@@ -138,7 +138,7 @@ def _canonical_match(snapshot, span, atom, locator, jobs):
             "kind": atom.kind, "extractor_version": eq.VERSION, "assessments": [], **extra}
 
 
-def lookup(snapshot, atom, jobs, *, catalog=None):
+def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
     """Use only published records. Unprocessed inputs remain unknown, including under NOT."""
     tenant, scope, conn = snapshot.tenant, snapshot.scope, snapshot.conn
     segments, ready = catalog if catalog is not None else _catalog(snapshot)
@@ -156,6 +156,10 @@ def lookup(snapshot, atom, jobs, *, catalog=None):
     for segment in segments:
         spans = {s.ref: s for s in snapshot.spans if segment.first <= s.position <= segment.last}
         status, reason = "evaluated", None
+        halt = stop(len(result.satisfied)) if stop is not None else None
+        if halt is not None:
+            result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt)
+            continue
         try:
             if segment.version != eq.VERSION:
                 raise UpmsError("payload_unavailable", reason="extractor_version")
@@ -190,6 +194,12 @@ def lookup(snapshot, atom, jobs, *, catalog=None):
                 ref = (revision, number)
                 if ref not in eligible:
                     continue
+                halt = stop(len(result.satisfied) + len(matched)) if stop is not None else None
+                if halt is not None:
+                    # Stop with what was checked; the rest of this segment is reported unevaluated.
+                    eligible = {r for r in eligible if r in matched or r in pending}
+                    status, reason = "unevaluated", halt
+                    break
                 try:
                     confirmed, hit = _canonical_match(snapshot, spans[ref], atom, locator, jobs)
                 except (UpmsError, ValueError, InvalidTag, KeyError, TypeError):
@@ -303,7 +313,7 @@ def compile_plan(predicate, language, script):
     return ExactPlan(compile_(predicate))
 
 
-def evaluate(snapshot, plan, jobs):
+def evaluate(snapshot, plan, jobs, *, stop=None):
     """Combine only predicates on the same span, retaining the successful route facts."""
     catalog = _catalog(snapshot)
     queries = {}
@@ -314,11 +324,11 @@ def evaluate(snapshot, plan, jobs):
         if isinstance(node, Literal):
             if isinstance(node.atom, eq.Structural):
                 if node.atom not in queries:
-                    queries[node.atom] = lookup(snapshot, node.atom, jobs, catalog=catalog)
+                    queries[node.atom] = lookup(snapshot, node.atom, jobs, catalog=catalog, stop=stop)
                 route = queries[node.atom]
                 facts = route.routes
             else:
-                route = jobs.evaluate(snapshot, node.atom)
+                route = jobs.evaluate(snapshot, node.atom, stop=stop)
                 lexicals.append(route)
                 # A lexical leaf may present an empty-range rendering hit on its own.
                 # The complete formula decides whether that rendering needs a fact.

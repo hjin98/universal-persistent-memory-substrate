@@ -56,8 +56,14 @@ class Configurations(unittest.TestCase):
         raw = config.render(**base).replace(b"schema = ", b"retrieval_configuration = 3\nschema = ")
         with self.assertRaises(config.ConfigError):
             config.parse(raw)
+        # D4 §9.7 item 6: configuration 2 is embedding 2, ordering 1, guidance (F-I11A-01).
         self.assertEqual({c.number: (c.embedding, c.ordering, c.guidance) for c in search.CONFIGURATIONS.values()},
-                         {1: (1, 1, False), 2: (2, 2, True)})
+                         {1: (1, 1, False), 2: (2, 1, True)})
+        # Ordering version 2 serves only when the instance names it, for evaluation.
+        self.assertEqual(config.parse(config.render(**base, retrieval_ordering=2)).retrieval_ordering, 2)
+        self.assertEqual(search.served(2, 2).ordering, 2)
+        with self.assertRaises(config.ConfigError):
+            config.parse(config.render(**base).replace(b"schema = ", b"retrieval_ordering = 3\nschema = "))
 
     def test_SRCH_1_guidance_only_under_configuration_2_and_the_tools_fit(self):
         one = {t["name"]: t for t in mcp.tools(1)}["upms_search"]["description"]

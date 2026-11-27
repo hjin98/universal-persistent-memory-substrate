@@ -146,7 +146,8 @@ class Instance:
         self.store = ObjectStore(cfg.objects)
         self.failpoints = failpoints or delivery.Failpoints()
         self.index_jobs = IndexJobs(self.committer, self.store, model_directory=cfg.embedding_model_dir,
-                                    hook=lambda name: self.failpoints.hit(name))
+                                    hook=lambda name: self.failpoints.hit(name),
+                                    served=embedding.VERSIONS[retrieval.served_embedding(cfg)])
         if cfg.embedding_model_dir is not None:
             self.committer.label_model = embedding.LocalModel(cfg.embedding_model_dir)
         self.projection = overview.consumer(self.committer)
@@ -551,7 +552,7 @@ class Connection:
             result["coverage"]["unindexed_spans"]["A"] = inst.index_jobs.unprocessed_embeddings(conn)
             if not inst.cfg.embedding_model_dir:
                 result["a"] = {scope: "unavailable" for scope in result["a"]}
-            result["coverage"]["embedding_version"] = embedding.SERVED.identity
+            result["coverage"]["embedding_version"] = inst.index_jobs.served.identity
             result["storage_growth_by_month"] = [
                 {"month": month, "records": records, "retained_payload_bytes": int(payload_bytes)}
                 for month, records, payload_bytes in conn.execute(
@@ -1242,7 +1243,8 @@ class Connection:
             out = retrieval.search(inst.delivery, inst.index_jobs, inst.server_key, caller=caller,
                                    connection_id=self.connection_id, process_id=str(self.peer.pid), args=args,
                                    home_scope=self._home_scope(), processing=self.daemon.processing,
-                                   configuration=inst.cfg.retrieval_configuration)
+                                   configuration=inst.cfg.retrieval_configuration,
+                                   ordering=inst.cfg.retrieval_ordering)
             return self._give(out)
         except UpmsError as error:
             return self._refusal(caller, "search", error, task, bound)
@@ -1350,7 +1352,7 @@ class Connection:
         scope, mode = args.get("scope"), args.get("mode")
         tier = args.get("tier", "E1")
         lane = args.get("lane")
-        version = args.get("embedding_version", embedding.SERVED.number)
+        version = args.get("embedding_version", self.daemon.instance.index_jobs.served.number)
         if (set(args) - {"scope", "mode", "tier", "lane", "embedding_version"} or not is_id(scope)
                 or mode not in MODES or tier not in tuple(VERSIONS) or lane not in (None, "ordinary", "sweep")
                 or (tier == "A" and lane is None)

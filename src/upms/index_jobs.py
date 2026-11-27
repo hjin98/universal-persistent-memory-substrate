@@ -108,8 +108,11 @@ def ensure_scope_index_key(txn, scope):
     return key_id, version, wrapped, wrapper
 
 class IndexJobs:
-    def __init__(self, committer, store, *, model_directory=None, hook=None):
+    def __init__(self, committer, store, *, model_directory=None, hook=None, served=embedding.SERVED):
         self.committer, self.store, self.tenant = committer, store, committer.tenant_id
+        # The embedding version the instance's retrieval configuration serves (D4 §9.7 item 6):
+        # scheduling, building and coverage all follow it (F-I11A-01).
+        self.served = served
         self.clock = committer.key_cache.clock
         self.model_directory = model_directory
         self.hook = hook
@@ -200,18 +203,19 @@ class IndexJobs:
             raise UpmsError("payload_unavailable", reason="rendering_input")
         return lexical.Span(*span.citation, *row)
 
-    def evaluate(self, snapshot: index.Snapshot, plan: lexical.Plan | e2.ExactPlan
+    def evaluate(self, snapshot: index.Snapshot, plan: lexical.Plan | e2.ExactPlan, *, stop=None
                  ) -> index.Execution | e2.ExactExecution:
-        """Internal entry point for retrieval once it has fixed its eligible population."""
+        """Internal entry point for retrieval once it has fixed its eligible population. ``stop``
+        is the search's checkpoint (its work budget and candidate cap, D2 §7.4)."""
         if snapshot.tenant != self.tenant:
             raise UpmsError("not_found_or_unauthorized")
         if isinstance(plan, e2.ExactPlan):
-            return e2.evaluate(snapshot, plan, self)
+            return e2.evaluate(snapshot, plan, self, stop=stop)
         with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
             stopped = c.execute("SELECT 1 FROM canonical.e1_pruning_incident WHERE tenant_id = %s",
                                 (self.tenant,)).fetchone() is not None
         execution = snapshot.evaluate(plan, index_key=self.index_key, read=self.read, clock=self.clock,
-                                      prune=not stopped, render_input=self.render_input)
+                                      prune=not stopped, render_input=self.render_input, stop=stop)
         self._record_prune_conflict(execution, snapshot, execution.satisfied)
         return execution
 
@@ -312,8 +316,8 @@ class IndexJobs:
                     if not self.model_directory or embedding.policy(c, self.tenant, scope) is None:
                         continue
                     segments = [seg for seg in index.published(c, self.tenant, scope, tier)
-                                if seg.version == embedding.SERVED.identity]
-                    ready = scope in similarity.ready_scopes(c, self.tenant)
+                                if seg.version == self.served.identity]
+                    ready = scope in similarity.ready_scopes(c, self.tenant, self.served)
                     invalid = not ready
                 else:
                     segments = index.published(c, self.tenant, scope, tier)
@@ -340,7 +344,8 @@ class IndexJobs:
                         mode = APPEND
                     else:
                         continue
-                entry = {"scope": scope, "mode": mode, **({"tier": tier} if tier != "E1" else {})}
+                entry = {"scope": scope, "mode": mode, **({"tier": tier} if tier != "E1" else {}),
+                         **({"embedding_version": self.served.number} if tier == "A" else {})}
                 if ranked:
                     first = 1 if invalid else max(s.last for s in segments) + 1
                     count, oldest = c.execute("SELECT count(*), min(s.committed_at)" + selection,
@@ -350,20 +355,20 @@ class IndexJobs:
         return work
 
     def unprocessed_embeddings(self, conn):
-        ready = similarity.ready_scopes(conn, self.tenant) if self.model_directory else set()
+        ready = similarity.ready_scopes(conn, self.tenant, self.served) if self.model_directory else set()
         pending = 0
         for scope, in conn.execute("SELECT scope_id FROM canonical.scope WHERE tenant_id = %s", (self.tenant,)):
             high = 0
             if scope in ready:
                 high = max(seg.last for seg in index.published(conn, self.tenant, scope, "A")
-                           if seg.version == embedding.SERVED.identity)
+                           if seg.version == self.served.identity)
             count, = conn.execute(
                 "SELECT count(*)" + lexical.SURVIVING +
                 " AND (s.commit_position > %s OR EXISTS (SELECT 1 FROM serving.a_unprocessed u"
                 " WHERE u.tenant_id = s.tenant_id AND u.scope_id = r.home_scope"
                 " AND u.revision_id = s.revision_id AND u.embedding_version = %s))"
                 " AND ren.revision_id IS NULL",
-                (self.tenant, scope, 1, 2**63 - 1, high, embedding.SERVED.identity)).fetchone()
+                (self.tenant, scope, 1, 2**63 - 1, high, self.served.identity)).fetchone()
             pending += count
         return pending
 
@@ -542,7 +547,7 @@ class IndexJobs:
                   sorted({"M"}.union(*(set(rows[rev][0]) for rev in inputs))),
                   sorted(set().union(*(set(rows[rev][1]) for rev in inputs))), frozenset(model_inputs),
                   barrier, mode, txn.committed_at,
-                  _pending(conn, self.tenant, scope, "A") if mode == REBUILD and version == embedding.SERVED else (),
+                  _pending(conn, self.tenant, scope, "A") if mode == REBUILD and version == self.served else (),
                   selected, tuple(sorted(excluded)), carry)
         self._record(txn, job, identity, "uncertain")
         return job

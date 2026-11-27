@@ -37,43 +37,6 @@ class SearchCase(EmbeddingCase):
 
 
 class Search(SearchCase):
-    def test_T143_exact_answer_absence_and_the_recorded_plan(self):
-        w = word()
-        revision = self.put(f"The {w} rollback plan is ready.")
-        self.build()
-        envelope, result, text = self.search(query_text=f"{w} rollback")
-        self.assertEqual(result["groups"]["exact"], [revision])
-        item = result["items"][0]
-        self.assertEqual((item["revision_ref"], item["via"]), (revision, "original"))
-        self.assertEqual({m["route"] for m in item["exact_facts"]["route_matches"]}, {"lexical"})
-        self.assertEqual(result["coverage"]["execution"]["total"], {"value": 1, "unit": "item", "status": "exact"})
-        self.assertIsNone(result["absence"])
-        self.assertTrue(text.startswith(delivery.DATA_NOTICE))
-        for limitation in (SCOPE_NOTE, CAPTURE_GAP, "execution: exact"):
-            self.assertIn(limitation, text)
-        plan = result["plan_ref"]
-        fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (plan,))[0]
-        self.assertEqual((fields["compiler_version"], fields["ordering_version"], fields["configuration"]),
-                         ("1", 1, 1))
-        self.assertNotIn(w, json.dumps(fields))          # the asker's text is sealed, not in the clear
-        self.assertEqual(self.sql("SELECT plan_ref FROM canonical.release WHERE release_id = %s",
-                                  (envelope["release_record_ref"],)), [(plan,)])
-        # A complete execution with an empty exact group states absence, in exactly these words.
-        _, empty, text = self.search(query_text=f"{w} quokka")
-        self.assertEqual((empty["groups"]["exact"], empty["absence"]), ([], search.ABSENCE))
-        self.assertIn(search.ABSENCE, text)
-        # A part left unevaluated for budget states no absence and reports the skip.
-        with patch.object(search, "WORK_BUDGET", 0.0):
-            envelope, limited, text = self.search(query_text=f"{w} quokka")
-        self.assertIsNone(limited["absence"])
-        self.assertNotIn(search.ABSENCE, text)
-        self.assertEqual(envelope["status"], "budget_limited")
-        self.assertIn("work_budget", limited["coverage"]["execution"]["events"])
-        self.assertEqual(limited["coverage"]["execution"]["total"]["status"], "lower_bound")
-        # The exact route itself is reported as skipped for the budget, not only the similarity route.
-        self.assertTrue(any(s["reason"] == "work_budget" and s["route"] == "query_text"
-                            for s in limited["coverage"]["execution"]["skipped"]), limited["coverage"])
-
     def test_P_RES_mentions_resolve_by_rule_and_identifiers_are_exact(self):
         w = word()
         revision = self.put(f"Notes on the {w} deployment.")
@@ -156,18 +119,29 @@ class Search(SearchCase):
         self.assertEqual(sorted(seen), sorted(revisions))
         self.assertEqual(len(seen), 7)
 
-    def test_CAP_1_candidate_cap_is_a_lower_bound_not_a_page_limit(self):
+    def test_CAP_1_candidate_cap_stops_generation_and_its_continuation_reaches_every_item(self):
         w = word()
-        for k in range(5):
-            self.put(f"{w} capped {k}")
+        revisions = {self.put(f"{w} capped {k}") for k in range(5)}
         self.build()
-        with patch.object(search, "CANDIDATE_CAP", 3):
+        with patch.object(search, "CANDIDATE_CAP", 2):
             _, result, _ = self.search(query_text=w)
-        execution = result["coverage"]["execution"]
-        self.assertEqual(execution["total"], {"value": 3, "unit": "item", "status": "lower_bound"})
-        self.assertIn("candidate_cap", execution["events"])
-        self.assertNotIn("page_limit", execution["events"])
-        self.assertIsNone(result["absence"])
+            execution = result["coverage"]["execution"]
+            self.assertEqual(execution["total"]["status"], "lower_bound")
+            self.assertIn("candidate_cap", execution["events"])
+            self.assertNotIn("page_limit", execution["events"])
+            self.assertIsNone(result["absence"])
+            # Generation stopped: the rest of the population is reported unevaluated for the cap.
+            self.assertTrue(any(s["reason"] == "candidate_cap" for s in execution["skipped"]), execution)
+            seen = list(result["groups"]["exact"])
+            self.assertLessEqual(len(seen), 2)
+            windows = 0
+            while result["continuation_token"]:
+                windows += 1
+                _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+                seen += result["groups"]["exact"]
+        self.assertGreaterEqual(windows, 2)
+        self.assertEqual(sorted(seen), sorted(revisions))
+        self.assertEqual(len(seen), len(set(seen)))
 
     def test_POS_1_min_position_beyond_the_reached_position_is_refused(self):
         w = word()
@@ -210,6 +184,45 @@ class Search(SearchCase):
 
 
 class SimilaritySearch(SearchCase):
+    def test_T143_exact_answer_absence_and_the_recorded_plan(self):
+        w = word()
+        revision = self.put(f"The {w} rollback plan is ready.")
+        self.build()
+        self.build(tier="A")
+        envelope, result, text = self.search(query_text=f"{w} rollback")
+        self.assertEqual(result["groups"]["exact"], [revision])
+        item = result["items"][0]
+        self.assertEqual((item["revision_ref"], item["via"]), (revision, "original"))
+        # With the A tier built, the overlapping chunk adds a similarity route match (R-17).
+        self.assertIn("lexical", {m["route"] for m in item["exact_facts"]["route_matches"]})
+        self.assertEqual(result["coverage"]["execution"]["total"], {"value": 1, "unit": "item", "status": "exact"})
+        self.assertIsNone(result["absence"])
+        self.assertTrue(text.startswith(delivery.DATA_NOTICE))
+        for limitation in (SCOPE_NOTE, CAPTURE_GAP, "execution: exact"):
+            self.assertIn(limitation, text)
+        plan = result["plan_ref"]
+        fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (plan,))[0]
+        self.assertEqual((fields["compiler_version"], fields["ordering_version"], fields["configuration"]),
+                         ("1", 1, 1))
+        self.assertNotIn(w, json.dumps(fields))          # the asker's text is sealed, not in the clear
+        self.assertEqual(self.sql("SELECT plan_ref FROM canonical.release WHERE release_id = %s",
+                                  (envelope["release_record_ref"],)), [(plan,)])
+        # A complete execution with an empty exact group states absence, in exactly these words.
+        _, empty, text = self.search(query_text=f"{w} quokka")
+        self.assertEqual((empty["groups"]["exact"], empty["absence"]), ([], search.ABSENCE))
+        self.assertIn(search.ABSENCE, text)
+        # A part left unevaluated for budget states no absence and reports the skip.
+        with patch.object(search, "WORK_BUDGET", 0.0):
+            envelope, limited, text = self.search(query_text=f"{w} quokka")
+        self.assertIsNone(limited["absence"])
+        self.assertNotIn(search.ABSENCE, text)
+        self.assertEqual(envelope["status"], "budget_limited")
+        self.assertIn("work_budget", limited["coverage"]["execution"]["events"])
+        self.assertEqual(limited["coverage"]["execution"]["total"]["status"], "lower_bound")
+        # The exact route itself is reported as skipped for the budget, not only the similarity route.
+        self.assertTrue(any(s["reason"] == "work_budget" and s["route"] == "query_text"
+                            for s in limited["coverage"]["execution"]["skipped"]), limited["coverage"])
+
     def test_PG_1_a_similarity_hit_on_an_exact_item_is_a_route_match_never_a_proposal(self):
         w = word()
         exact = self.put(f"The {w} deployment stalled during the night.")
@@ -233,6 +246,12 @@ class SimilaritySearch(SearchCase):
         self.assertEqual(len(refs), 1, result["groups"])
         proposal = next(i for i in result["items"] if i.get("proposal_ref") == refs[0])
         self.assertEqual(proposal["label"], "similarity proposal")
+        for field in ("selected_span", "modality", "act_state", "source_refs", "archive_state"):
+            self.assertIn(field, proposal)
+        facts = proposal["exact_facts"]
+        self.assertEqual((facts["population_member"], facts["route_matches"][0]["match"]), (True, "similarity_only"))
+        self.assertIn("eligible_at", facts)
+        self.assertRegex(text, r"similarity proposal \S+: record \S+ chunk \d+ spans \d+")
         self.assertEqual(result["coverage"]["execution"]["total"]["value"], 0)
         self.assertIn("not an exact match", text)
         self.assertLessEqual(len(result["groups"]["similarity_only"]), search.PROPOSALS_MAX)
@@ -249,6 +268,20 @@ class ConfigurationTwo(SearchCase):
         with patch.object(config, "render", two):
             super().setUpClass()
 
+    def test_F01_ordinary_scheduling_builds_and_search_reads_the_served_version(self):
+        from upms import embedding
+        w = word()
+        self.put(f"{w} configured similarity text")
+        self.build()
+        work = [job for job in self.jobs.schedule(tier="A") if job["scope"] == self.scope]
+        self.assertEqual(work[0]["embedding_version"], 2, work)
+        self.builder().run_scheduled(**work[0], lane="ordinary")
+        _, result, _ = self.search(query_text=w, semantic_text="configured similarity text")
+        self.assertEqual(result["coverage"]["execution"]["similarity"]["status"], "evaluated", result["coverage"])
+        matches = [m for m in result["items"][0]["exact_facts"]["route_matches"] if m["route"] == "similarity"]
+        self.assertTrue(matches, result["items"][0])
+        self.assertEqual(matches[0]["versions"]["embedding"], embedding.VERSIONS[2].identity)
+
     def test_ORD_1_configuration_2_records_its_versions_and_reports_at_session_open(self):
         from upms import embedding
         w = word()
@@ -257,8 +290,154 @@ class ConfigurationTwo(SearchCase):
         _, result, _ = self.search(query_text=w)
         fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (result["plan_ref"],))[0]
         self.assertEqual((fields["configuration"], fields["ordering_version"], fields["embedding_version"]),
-                         (2, 2, embedding.VERSIONS[2].identity))
-        self.assertEqual(result["projection_versions"]["ordering"], 2)
+                         (2, 1, embedding.VERSIONS[2].identity))
+        self.assertEqual(result["projection_versions"]["ordering"], 1)
         reply = self.call(self.connection("mcp"), "session_open", request_id=new_id(),
                           integration={"name": "codex", "build": "t"})
         self.assertEqual(reply["result"]["retrieval_configuration"], 2)
+
+
+class RepairsOne(SearchCase):
+    """Round-one review repairs (F-I11A-01 to F-I11A-11, SC-I11A-02), written by Claude under D-147."""
+
+    def test_F05_suppression_leaves_current_state_but_explicit_recall_labels_it(self):
+        w = word()
+        revision = self.put(f"{w} suppressed note")
+        self.build()
+        self.assertIsNone(self.mutate("suppress", revision, conn=self.owner)["error"])
+        for intent in ("current_state", "task_continuation"):
+            _, result, _ = self.search(query_text=w, intent=intent)
+            self.assertNotIn(revision, result["groups"]["exact"], intent)
+        for intent in ("historical_recall", "prior_discussion", "explanation"):
+            _, result, _ = self.search(query_text=w, intent=intent)
+            self.assertEqual(result["groups"]["exact"], [revision], intent)
+            self.assertEqual(result["items"][0]["correction_or_deletion_status"], "suppressed")
+
+    def test_F06_coordination_records_are_found_by_revision_key_and_text(self):
+        w = word()
+        created = self.create(key=f"label {w}", kind="commitment", value=f"deliver the {w} report")
+        revision, key_id = created["revision_id"], created["key_id"]
+        for query in (revision, key_id, f"{w} report"):
+            with self.subTest(query=query):
+                _, result, text = self.search(query_text=query)
+                self.assertIn(revision, result["groups"]["exact"], result["coverage"]["execution"])
+                item = next(i for i in result["items"] if i.get("revision_ref") == revision)
+                self.assertEqual((item["modality"], item["act_state"]), ("commitment", "open"))
+        self.assertIsNone(self.close_record(revision, to_status="withdrawn")["error"])
+        _, result, _ = self.search(query_text=revision)
+        self.assertEqual(result["items"][0]["act_state"], "withdrawn")
+
+    def test_F07_source_classes_use_the_canonical_vocabulary(self):
+        w = word()
+        self.put(f"{w} authored text")
+        self.build()
+        _, result, _ = self.search(query_text=w, filters={"source_classes": ["R"]})
+        self.assertEqual(result["groups"]["exact"], [])
+        _, result, _ = self.search(query_text=w, filters={"source_classes": ["A"]})
+        self.assertEqual(len(result["groups"]["exact"]), 1)
+        self.assertEqual(self.refusal(query_text=w, filters={"source_classes": ["U"]}),
+                         {"error": "plan_invalid", "reason": "filter_source_classes"})
+
+    def test_F03_the_work_budget_stops_inside_a_route(self):
+        w = word()
+        self.put(f"{w} seed")
+        self.build()
+        for k in range(6):
+            self.put(f"{w} delta {k}")             # unindexed: scanned canonically, span by span
+        ticks = iter(range(10 ** 6))
+        fake = type("Clock", (), {"monotonic": staticmethod(lambda: next(ticks) * 0.3)})
+        with patch.object(search, "time", fake):
+            envelope, result, _ = self.search(query_text=w)
+        skipped = result["coverage"]["execution"]["skipped"]
+        inside = [s for s in skipped if s["reason"] == "work_budget" and s["part"] in ("E1 delta", "E1 segment")]
+        self.assertTrue(inside, skipped)
+        self.assertEqual(envelope["status"], "budget_limited")
+        self.assertEqual(result["coverage"]["execution"]["total"]["status"], "lower_bound")
+
+    def test_F08_continuations_keep_their_snapshot_and_refuse_a_later_floor(self):
+        w = word()
+        for k in range(4):
+            self.put(f"{w} paged {k}")
+        self.build()
+        _, first, _ = self.search(query_text=w, page_size=2)
+        token = first["continuation_token"]
+        self.assertIsNotNone(token)
+        before = tokens.verify(self.inst.server_key, first["snapshot_position"], kind="snapshot",
+                               tenant=self.tenant, principal=self.ids["owner"]).position
+        self.put(f"unrelated {word()}")              # a later, nonmatching commit
+        _, second, _ = self.search(query_text="ignored", continuation_token=token)
+        after = tokens.verify(self.inst.server_key, second["snapshot_position"], kind="snapshot",
+                              tenant=self.tenant, principal=self.ids["owner"]).position
+        self.assertEqual(after, before)
+        ahead = tokens.issue(self.inst.server_key, kind="snapshot", tenant=self.tenant, principal=self.ids["owner"],
+                             scopes=[self.scope], position=before + 1)
+        error = self.refusal(query_text="ignored", continuation_token=token, min_position=ahead)
+        self.assertEqual((error["error"], error["reason"]), ("position_unsatisfied", "restart_required"))
+
+    def test_F11_this_session_resolves_and_a_term_without_letters_is_refused_with_its_position(self):
+        w = word()
+        _, result, _ = self.search(query_text=f"what {w} did this session record")
+        self.assertIn({"mention": "this session", "resolved_to": "calling_session", "basis": "this session",
+                       "member": "query_text"}, result["plan"]["resolved"])
+        self.assertEqual(result["plan"]["unresolved"], [f"what {w} did record"])
+        # An em dash yields no term under any analyzer (punctuation like "!!!" is a fallback trigram).
+        error = self.refusal(query_text="x", routes={"lexical": f"{w} AND —"})
+        self.assertEqual(error, {"error": "plan_invalid", "reason": "no_lexical_terms", "position": len(w) + 5})
+        # In natural text such a unit is no term to search, and is left out of the conjunction.
+        _, natural, _ = self.search(query_text=f"{w} —")
+        self.assertEqual(natural["plan"]["unresolved"], [w])
+
+    def test_F09_SC02_without_a_query_vector_the_tier_is_named_and_absence_is_not_stated(self):
+        w = word()
+        self.put(f"{w} nothing to find here")
+        self.build()
+        with patch.object(self.inst.committer, "label_model", None):
+            _, result, text = self.search(query_text=f"{w} quokka")
+        self.assertEqual(result["groups"]["exact"], [])
+        self.assertIsNone(result["absence"])
+        self.assertIn({"route": "similarity", "scope": None, "part": "A", "spans": None, "reason": "model_unbound"},
+                      result["coverage"]["execution"]["skipped"])
+        self.assertIn("similarity A: model_unbound", text)
+        self.assertTrue(result["coverage"]["processing"]["unprocessed"]["embedding"])
+        self.assertEqual(result["coverage"]["availability"]["unavailable_bytes"]["status"], "not_evaluated")
+
+    def test_I203_a_chinese_query_finds_the_chinese_span(self):
+        revision = self.put("北京大学的研究进展", tags=(("北京大学的研究进展", "zh-Hans", "Hans"),))
+        self.build()
+        _, result, _ = self.search(query_text="北京大学")
+        self.assertIn(revision, result["groups"]["exact"])
+
+
+class RepairsSimilarity(SearchCase):
+    def test_F04_a_small_page_never_exceeds_its_size_and_both_groups_continue(self):
+        w = word()
+        exact = {self.put(f"{w} small {k}") for k in range(3)}
+        for k in range(4):
+            self.put(f"unrelated filler sentence number {k}")
+        self.build()
+        self.build(tier="A")
+        for size in range(1, 6):
+            with self.subTest(size=size):
+                _, result, _ = self.search(query_text=w, page_size=size)
+                seen, proposals = set(), set()
+                while True:
+                    shown = len(result["groups"]["exact"]) + len(result["groups"]["similarity_only"])
+                    self.assertLessEqual(shown, size)
+                    seen |= set(result["groups"]["exact"])
+                    proposals |= set(result["groups"]["similarity_only"])
+                    if not result["continuation_token"]:
+                        break
+                    _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+                self.assertEqual(seen, exact)
+                self.assertTrue(proposals)
+
+    def test_T143_an_incomplete_exact_route_states_no_absence_even_with_similarity_evaluated(self):
+        # The structural route over the unbuilt E2 tier is unevaluated; similarity is evaluated.
+        self.put(f"{word()} filler for the A tier")
+        self.build()
+        self.build(tier="A")
+        _, result, text = self.search(query_text="nowhere/zz_missing.py")
+        self.assertEqual(result["coverage"]["execution"]["similarity"]["status"], "evaluated")
+        self.assertEqual(result["groups"]["exact"], [])
+        self.assertIsNone(result["absence"])
+        self.assertTrue(any(s["part"].startswith("E2") for s in result["coverage"]["execution"]["skipped"]))

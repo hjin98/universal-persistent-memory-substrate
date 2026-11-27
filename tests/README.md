@@ -515,3 +515,22 @@ Database tests are in `tests/test_increment11a_db.py`, through the registered da
 | SRCH-1 guidance only under configuration 2; tools fit | `Configurations.test_SRCH_1_guidance_only_under_configuration_2_and_the_tools_fit`, `test_skeleton.Tokenizer` | `c11a_guidance_always` |
 
 **Branches left for 11a-3 or 11b:** TOPK-1's distinct-chunk count against the vector-first mutant (needs more than 50 vectors), PG-1's content cut and continuation over proposals, T165's 120-item run, the full 3-month V-46 grid (11b), P-RES's declared-referent branch, DENY-1 and T148/T167 over search, X24's whole-schema check, CAP-1's internal-token cap through the daemon, ordering version 2 over real data, and every §10.6–§10.9 branch (11b).
+
+#### Increment 11a round-one review repairs (written by Claude under D-147)
+
+| Finding | Test (`tests/test_increment11a_db.py` unless named) | Mutant |
+| --- | --- | --- |
+| F-I11A-01 configuration tuple and served version | `ConfigurationTwo.test_ORD_1_configuration_2_records_its_versions_and_reports_at_session_open`, `ConfigurationTwo.test_F01_ordinary_scheduling_builds_and_search_reads_the_served_version`, offline `Configurations` | `c11a_r1_configuration_2_ordering_2`, `c11a_r1_scheduler_ignores_served_version` |
+| F-I11A-02 candidate cap stops and resumes | `Search.test_CAP_1_candidate_cap_stops_generation_and_its_continuation_reaches_every_item` | `c11a_candidate_cap_as_page_limit`, `c11a_r1_window_cut_silent` |
+| F-I11A-03 the budget stops inside a route | `RepairsOne.test_F03_the_work_budget_stops_inside_a_route` (a patched clock) | `c11a_r1_no_checkpoint_inside_routes` |
+| F-I11A-04 small pages | `RepairsSimilarity.test_F04_a_small_page_never_exceeds_its_size_and_both_groups_continue` (sizes 1 to 5, both groups) | `c11a_r1_page_overflow` |
+| F-I11A-05 suppression by intent | `RepairsOne.test_F05_suppression_leaves_current_state_but_explicit_recall_labels_it` (all five intents) | `c11a_r1_suppression_ignores_intent` |
+| F-I11A-06 coordination records | `RepairsOne.test_F06_coordination_records_are_found_by_revision_key_and_text`, including closure | `c11a_r1_coordination_unsearched` |
+| F-I11A-07 source classes | `RepairsOne.test_F07_source_classes_use_the_canonical_vocabulary` | `c11a_r1_source_class_vocabulary` |
+| F-I11A-08 continuation snapshot and floor | `RepairsOne.test_F08_continuations_keep_their_snapshot_and_refuse_a_later_floor` | `c11a_r1_continuation_unbound` |
+| F-I11A-09, SC-I11A-02 coverage and the strict absence reading | `RepairsOne.test_F09_SC02_without_a_query_vector_the_tier_is_named_and_absence_is_not_stated`, `SimilaritySearch.test_T143_an_incomplete_exact_route_states_no_absence_even_with_similarity_evaluated` | `c11a_r1_similarity_skip_silent`, `c11a_r1_absence_ignores_similarity_tier`, `c11a_absence_without_complete_execution` |
+| F-I11A-10 proposal schema and rendering | `SimilaritySearch.test_T141_similarity_only_hit_is_a_labeled_uncounted_proposal` | — |
+| F-I11A-11 "this session", a term with no lexical character | `RepairsOne.test_F11_this_session_resolves_and_a_term_without_letters_is_refused_with_its_position` | `c11a_r1_this_session_unresolved`, `c11a_r1_formula_leaf_unchecked` |
+| I-203 F-I9CR-01 regression | `RepairsOne.test_I203_a_chinese_query_finds_the_chinese_span` | — |
+
+`c11a_budget_skip_unreported` was removed as equivalent: since round one the checkpoint inside the route reports the same skip. The T143 absence test moved to `SimilaritySearch`, since absence now needs a built A tier.
