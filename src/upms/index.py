@@ -176,12 +176,13 @@ class TermStatistics:
         self.tf.update(other.tf)
 
 
-def positive_atoms(node) -> list[tuple[tuple[frozenset[str], ...], ...]]:
-    """Each non-negated atom as one query unit for ranking: its paths, each a sequence of
-    positions, each position the set of its forms (folded form, stem, n-grams). Ranking scores a
-    unit by its best path, summing over the path's positions the best form at each (R11-1, R4-5)."""
+def positive_atoms(node) -> list[tuple[tuple[str, tuple[frozenset[str], ...]], ...]]:
+    """Each non-negated atom as one query unit for ranking: its paths, each ``(stream, positions)``
+    with each position the set of its forms (folded form, stem). Ranking scores a unit by its best
+    path: a word path sums its positions' best forms, an n-gram path counts its best n-gram, so no
+    word counts twice (R11-1, R4-5, R5-4)."""
     if isinstance(node, lexical.Atom):
-        return [] if node.negated else [tuple(tuple(path.positions) for path in node.paths)]
+        return [] if node.negated else [tuple((path.stream, tuple(path.positions)) for path in node.paths)]
     return [unit for child in node.operands for unit in positive_atoms(child)]
 
 
@@ -608,6 +609,9 @@ class Snapshot:
             out.segments[segment.identity] = with_coverage(part, rows)
         if out.pruning_incident:
             for identity, rows in previously_pruned.items():
+                # The incident makes the earlier prune untrusted: its rows are undecided until the
+                # rescan decides them, so a stop inside the rescan leaves them undecided (R5-3).
+                out.evaluated.difference_update(s.ref for s in rows)
                 out.segments[identity] = with_coverage(scan(rows, "pruning_disabled"), rows)
         else:
             out.pruned_segments.update(previously_pruned)

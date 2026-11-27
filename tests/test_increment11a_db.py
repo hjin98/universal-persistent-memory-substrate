@@ -36,6 +36,12 @@ class SearchCase(EmbeddingCase):
         result = json.loads(out["result"]) if out.get("result") else None
         return envelope, result, out.get("content")
 
+    @staticmethod
+    def one_block():
+        """Generation in a single block: for tests of a checkpoint inside one block, not of the
+        block layout (blocks grow from one group, R5-1)."""
+        return patch.object(search, "_blocks", lambda items: iter([list(items)] if items else []))
+
     def bounded(self, limit=40):
         """A continuation walk that never ends is a failure, not a hang (R3-7)."""
         self._walks = getattr(self, "_walks", 0) + 1
@@ -371,7 +377,7 @@ class RepairsOne(SearchCase):
             self.put(f"{w} delta {k}")             # unindexed: scanned canonically, span by span
         ticks = iter(range(10 ** 6))
         fake = type("Clock", (), {"monotonic": staticmethod(lambda: next(ticks) * 0.3)})
-        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0):
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), self.one_block():
             envelope, result, _ = self.search(query_text=w)
         skipped = result["coverage"]["execution"]["skipped"]
         inside = [s for s in skipped if s["reason"] == "work_budget" and s["part"] == "E1 delta"]
@@ -741,7 +747,7 @@ class RepairsFive(SearchCase):
             now[0] = 10 ** 6        # the budget runs out after the routes, before coordination records
             return native(execution)
         with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(search, "_matches", matches):
+                patch.object(search, "_matches", matches), self.one_block():
             _, result, _ = self.search(query_text=w)
         execution = result["coverage"]["execution"]
         stopped = [s for s in execution["skipped"] if s["part"] == "coordination records"]
@@ -780,25 +786,48 @@ class RepairsFive(SearchCase):
         self.build()
         return revisions + [self.put(f"{w} delta {k}") for k in range(2)]
 
-    def test_R4_1_a_stop_in_the_only_block_keeps_what_it_checked(self):
+    def test_R5_1_a_stop_in_the_first_window_offers_a_continuation(self):
         w = word()
         revisions = self.five(w)
-        # One block holds everything. The delta (r3, r4) is read first; the budget runs out on
-        # the second read, so the segment (r0 to r2, the lower keys) is left undecided.
-        fake, read = self.stopping_reads(2)
+        # Blocks grow from one group, so wherever the budget runs out, an earlier block is
+        # complete and the window resumes after it (R5-1): every read is a possible stop.
+        for at in (1, 2, 3):
+            with self.subTest(at=at):
+                fake, read = self.stopping_reads(at)
+                with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                        patch.object(self.jobs, "read", read):
+                    _, first, _ = self.search(query_text=w)
+                    self.assertIn("work_budget", first["coverage"]["execution"]["events"])
+                    self.assertIsNotNone(first["continuation_token"])
+                    seen, _ = self.walk_from(first)
+                self.assertEqual(sorted(seen), sorted(revisions))
+                self.assertEqual(len(seen), len(set(seen)))
+
+    def test_R5_1_a_stop_before_generation_keeps_what_it_found(self):
+        w = word()
+        target = self.put(f"{w} named record")
+        self.build()
+        now, fake = self.frozen()
+        native = search._identifiers
+
+        def identifiers(*args, **kwargs):
+            native(*args, **kwargs)
+            now[0] = 10 ** 6        # the budget runs out before the first block
         with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(self.jobs, "read", read):
-            _, result, _ = self.search(query_text=w)
+                patch.object(search, "_identifiers", identifiers):
+            _, result, _ = self.search(query_text=f"{w} {target}")
         execution = result["coverage"]["execution"]
-        self.assertEqual(sorted(result["groups"]["exact"]), sorted(revisions[3:]))     # kept, as checked
+        # Nothing of the stream was decided, so nothing can resume in key order: the window keeps
+        # what it found and is budget-limited (a stated limit, I-207).
+        self.assertEqual(result["groups"]["exact"], [target])
         self.assertIn("work_budget", execution["events"])
         self.assertEqual(execution["total"]["status"], "lower_bound")
-        self.assertIsNone(result["continuation_token"])         # nothing can resume in key order
+        self.assertIsNone(result["continuation_token"])
         for part in execution["skipped"]:                         # every field present (R4-6)
             self.assertTrue({"records", "chunks"} <= part.keys(), part)
         self.assertIn("withheld_as_exact_elsewhere", execution["similarity"])
 
-    def test_R4_1_a_stop_inside_the_only_block_resumes_at_the_first_undecided_key(self):
+    def test_R4_1_a_stop_inside_a_block_resumes_at_the_first_undecided_key(self):
         w = word()
         revisions = self.five(w)
         # Reads: r3, r4 (delta), then r0, r1; the budget runs out on the fourth, leaving r2.
@@ -840,13 +869,16 @@ class RepairsFive(SearchCase):
         self.assertEqual(len(seen), len(set(seen)))
 
     def test_R4_3_a_cap_cut_never_separates_a_rendering_from_its_source(self):
-        # Five sources, each with a rendering that matches only in copied text. Revision IDs are
-        # random, so a rendering sorts after its source with probability one half; with five, a
-        # cut after a source with its rendering left behind is all but certain (1 - 1/32).
-        sources = [self.put(f"He fixed it yesterday at the office, case {k}.") for k in range(5)]
-        renderings = [self.rendering(source) for source in sources]
+        # Sources with renderings that match only in copied text. Revision IDs are random, so
+        # pairs are made until one rendering sorts after its source: with a cap of one, a cut
+        # falls after every source, so that rendering is left behind unless cuts end groups.
+        sources, renderings = [], []
+        while len(sources) < 2 or not any(r > s for s, r in zip(sources, renderings)):
+            self.assertLess(len(sources), 30)
+            sources.append(self.put(f"He fixed it yesterday at the office, case {len(sources)}."))
+            renderings.append(self.rendering(sources[-1]))
         self.build()
-        for cap in (1, 2, 3):
+        for cap in (1, 2):
             with self.subTest(cap=cap), patch.object(search, "CANDIDATE_CAP", cap):
                 _, first, _ = self.search(query_text="fixed yesterday")
                 seen, _ = self.walk_from(first)

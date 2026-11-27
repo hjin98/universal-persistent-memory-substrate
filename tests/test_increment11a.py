@@ -91,20 +91,20 @@ class Ranking(unittest.TestCase):
     def test_R11_1_a_query_unit_counts_once_whatever_its_forms(self):
         class Stats:
             documents, length_total, df = 10, 100, {"plans": 1, "plan": 1}
-        both = search._bm25([((frozenset({"plans", "plan"}),),)], {"plans": 1, "plan": 1}, 10, Stats)
-        one = search._bm25([((frozenset({"plans"}),),)], {"plans": 1}, 10, Stats)
+        both = search._bm25([(("word", (frozenset({"plans", "plan"}),)),)], {"plans": 1, "plan": 1}, 10, Stats)
+        one = search._bm25([(("word", (frozenset({"plans"}),)),)], {"plans": 1}, 10, Stats)
         # A folded form and its stem are forms of one unit: never counted twice.
         self.assertAlmostEqual(both, one)
 
     def test_R4_5_a_phrase_counts_each_of_its_words(self):
         class Stats:
             documents, length_total, df = 10, 100, {"database": 2, "migration": 2}
-        phrase = [((frozenset({"database"}), frozenset({"migration"})),)]
+        phrase = [(("word", (frozenset({"database"}), frozenset({"migration"}))),)]
         once = search._bm25(phrase, {"database": 1, "migration": 1}, 10, Stats)
         twice = search._bm25(phrase, {"database": 1, "migration": 3}, 10, Stats)
         # The second word's frequency orders spans too, not only the best single word.
         self.assertGreater(twice, once)
-        word = search._bm25([((frozenset({"database"}),),)], {"database": 1}, 10, Stats)
+        word = search._bm25([(("word", (frozenset({"database"}),)),)], {"database": 1}, 10, Stats)
         self.assertGreater(once, word)
 
     def test_R4_5_units_are_built_from_the_compiled_plan(self):
@@ -112,4 +112,17 @@ class Ranking(unittest.TestCase):
         plan = lexical.compile_plan(search.parse_formula('"database migration" OR NOT rollback'), "und")
         units = search._lexical_tokens(plan)
         self.assertEqual(len(units), 1)                       # the negated atom is not ranked
-        self.assertTrue(any(len(path) == 2 for path in units[0]), units)
+        self.assertTrue(any(stream == "word" and len(positions) == 2 for stream, positions in units[0]), units)
+
+    def test_R5_4_an_ngram_path_counts_its_best_ngram_once(self):
+        grams = ("dat", "ata", "tab", "aba", "bas", "ase")
+        class Stats:
+            documents, length_total, df = 10, 100, {"database": 2, **{g: 1 for g in grams}}
+        unit = [(("word", (frozenset({"database"}),)), ("trigram", tuple(frozenset({g}) for g in grams)))]
+        english = search._bm25(unit, {"database": 1}, 10, Stats)
+        fallback = search._bm25(unit, {g: 1 for g in grams}, 10, Stats)
+        one_gram = search._bm25([(("trigram", (frozenset({"dat"}),)),)], {"dat": 1}, 10, Stats)
+        # A word's six trigrams are forms of one word: the span counts its best trigram only.
+        self.assertAlmostEqual(fallback, one_gram)
+        self.assertLess(fallback, 2 * english)
+

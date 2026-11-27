@@ -602,10 +602,15 @@ def _population(conn, tenant, snapshot, filters):
     return tuple(s for s in spans if keep(s))
 
 
+def _largest(values):
+    return max(values, default=0.0)
+
+
 def _bm25(units, tf, length, stats):
-    """BM25 over query units. A unit (one query atom) counts once: by its best path, summing over
-    the path's positions the best-scoring form at each, so a word's folded form and stem never
-    count twice and a phrase counts each of its words (readings R11-1, R4-5)."""
+    """BM25 over query units. A unit (one query atom) counts once, by its best path: a word path
+    sums the best-scoring form at each position, so a phrase counts each of its words but a word's
+    folded form and stem never count twice; an n-gram path (bigram, trigram) counts its best
+    n-gram, so no word counts once per n-gram (readings R11-1, R4-5, R5-4)."""
     if not stats.documents or not units:
         return 0.0
     average = stats.length_total / stats.documents or 1.0
@@ -618,10 +623,13 @@ def _bm25(units, tf, length, stats):
         idf = math.log(1 + (stats.documents - df + 0.5) / (df + 0.5))
         return idf * n * (BM25_K1 + 1) / (n + BM25_K1 * (1 - BM25_B + BM25_B * length / average))
 
+    def best(forms):
+        return max((term(token) for token in forms), default=0.0)
+
     score = 0.0
     for paths in units:
-        score += max((sum(max((term(token) for token in forms), default=0.0) for forms in path)
-                      for path in paths), default=0.0)
+        score += max(((sum if stream == "word" else _largest)(best(forms) for forms in positions)
+                      for stream, positions in paths), default=0.0)
     return score
 
 
@@ -674,11 +682,11 @@ def _coordination_population(conn, committer, caller, scopes, filters, bound, ou
         (tenant, list(scopes), bound, bound)).fetchall()
     found = []
     time_filter = filters.get("time")
-    for revision, scope, kind, status, key_id, sealed, position, at, classes in rows:
+    for number, (revision, scope, kind, status, key_id, sealed, position, at, classes) in enumerate(rows):
         halt = stop()
         if halt is not None:
             out.skipped.append({"route": "coordination", "scope": scope, "part": "coordination records",
-                                "spans": None, "reason": halt})
+                                "spans": None, "records": len(rows) - number, "reason": halt})
             out.complete = False
             out.records_complete = False
             note(halt)
@@ -731,12 +739,18 @@ def _span_key(span, spans):
 
 
 def _blocks(items):
-    """Cut the ordered stream into blocks of about ``BLOCK_ITEMS``, never inside one revision."""
-    block = []
+    """Cut the ordered stream into blocks, never inside one group. The first block of a window
+    holds one group and each next block twice as many, up to about ``BLOCK_ITEMS`` items, so a
+    budget stop almost always finds a complete earlier block to keep (R5-1); the cost is about
+    log2 of the block count in repeated segment decoding (R3-4)."""
+    block, groups, allowed = [], 0, 1
     for item in items:
-        if len(block) >= BLOCK_ITEMS and item[1] != block[-1][1]:     # never inside one group
+        new_group = not block or item[1] != block[-1][1]
+        if new_group and block and (groups >= allowed or len(block) >= BLOCK_ITEMS):
             yield block
-            block = []
+            block, groups, allowed = [], 0, min(allowed * 2, max(BLOCK_ITEMS, 1))
+        if new_group:
+            groups += 1
         block.append(item)
     if block:
         yield block
@@ -895,8 +909,11 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     snapshot.spans = full[scope]
                 if not _complete(execution):
                     out.complete = False
-                    undecided |= unevaluated(execution, spans)
                     parts = _skipped(execution, member.name, scope)
+                    if any(part["reason"] == "work_budget" for part in parts):
+                        # Only what the stop left undecided clamps the window; a part no window can
+                        # decide (an unbuilt tier, an unrepresentable atom) is reported, not waited on (R5-2).
+                        undecided |= unevaluated(execution, spans)
                     out.skipped.extend(parts)
                     for part in parts:
                         note(part["reason"])
@@ -977,19 +994,25 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     # The window: the first CANDIDATE_CAP candidates by key, never cut inside a group; the rest
     # wait for the continuation.
     ordered_keys = sorted(keys[revision] for revision in out.hits)
-    trimmed = len(ordered_keys) > CANDIDATE_CAP
+    # An unordered window has no later window, so it is never trimmed: what it checked is all
+    # released (R5-1).
+    trimmed = len(ordered_keys) > CANDIDATE_CAP and not unordered
+    inside = False
     if trimmed:
         out.capped = True
         cut = CANDIDATE_CAP
         while cut > 0 and ordered_keys[cut][:2] == ordered_keys[cut - 1][:2]:
             cut -= 1
-        ordered_keys = ordered_keys[:cut or CANDIDATE_CAP]       # one group over the cap: cut inside it
+        inside = cut == 0          # one group alone over the cap: cut inside it, and resume inside it (R5-5)
+        ordered_keys = ordered_keys[:cut or CANDIDATE_CAP]
     if out.capped:
         note("candidate_cap")
         out.complete = False
         last = ordered_keys[-1] if ordered_keys else None
         if not trimmed and frontier is not None:
             out.next_cursor = frontier       # everything up to the frontier was decided and kept
+        elif inside:
+            out.next_cursor = last
         else:
             out.next_cursor = group_end.get(last[:2], last) if last is not None else after
         kept = set(ordered_keys)
@@ -1005,8 +1028,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     # BM25 over the eligible population only (reading R11-1).
     lexical_tokens = {name: _lexical_tokens(plan) for name, plan in plans.items()
                       if any(m.name == name and m.group == "lexical" for m in compiled.members)}
-    union = {token for units in lexical_tokens.values() for paths in units for path in paths
-             for forms in path for token in forms}
+    union = {token for units in lexical_tokens.values() for paths in units for _, positions in paths
+             for forms in positions for token in forms}
     if union and out.hits:
         wanted = {ref for hit in out.hits.values() for ref in hit.spans if ref in out.spans}
         by_representation = {}

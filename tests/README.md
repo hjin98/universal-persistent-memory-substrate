@@ -592,7 +592,7 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_4_Claude_R
 | Finding | Test (`tests/test_increment11a_db.py` unless named) | Mutant |
 | --- | --- | --- |
 | R4-1 a stop in the only block keeps what it checked | `RepairsFive.test_R4_1_a_stop_in_the_only_block_keeps_what_it_checked` (default blocks; the delta is decided, the segment is not) | `c11a_r5_first_block_discarded` |
-| R4-1 a stop inside a block resumes at the first undecided key | `RepairsFive.test_R4_1_a_stop_inside_the_only_block_resumes_at_the_first_undecided_key`, `RepairsFive.test_R3_8_coordination_matching_stops_at_the_checkpoint` (the authored match is kept, the record comes next) | `c11a_r5_block_boundary_clamp`, `c11a_r4_budget_cut_ignored` (re-anchored) |
+| R4-1 a stop inside a block resumes at the first undecided key | `RepairsFive.test_R4_1_a_stop_inside_a_block_resumes_at_the_first_undecided_key`, `RepairsFive.test_R3_8_coordination_matching_stops_at_the_checkpoint` (the authored match is kept, the record comes next) | `c11a_r5_block_boundary_clamp`, `c11a_r4_budget_cut_ignored` (re-anchored) |
 | R4-2 identifiers before generation | `RepairsFive.test_R4_2_an_identifier_below_the_cursor_is_released_after_a_budget_stop` | `c11a_r5_identifiers_after_generation` |
 | R4-2 nothing past the generation frontier | `RepairsFive.test_R4_2_an_identifier_keyed_past_a_capped_window_waits_for_its_window` | `c11a_r5_identifier_past_frontier` |
 | R4-3 cuts at group ends | `RepairsFive.test_R4_3_a_cap_cut_never_separates_a_rendering_from_its_source` (five sources; caps 1 to 3) | `c11a_r5_cursor_inside_group` |
@@ -600,3 +600,21 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_4_Claude_R
 | R4-6 every coverage field present | the first R4-1 test | — |
 
 `index.positive_tokens`, left without a caller, was removed.
+
+#### Increment 11a repairs from the fifth Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_5_Claude_Review.md`) recommended NO-PASS on R5-1. Its residue (a window whose fixed work or first group exhausts the cap) is stated in I-207 and asked of the owner.
+
+| Finding | Test (`tests/test_increment11a_db.py` unless named) | Mutant |
+| --- | --- | --- |
+| R5-1 blocks grow from one group, so a stop keeps an earlier block | `RepairsFive.test_R5_1_a_stop_in_the_first_window_offers_a_continuation` (a stop at each of the first three reads) | `c11a_r6_blocks_not_growing` |
+| R5-1 a stop before generation keeps what it found | `RepairsFive.test_R5_1_a_stop_before_generation_keeps_what_it_found` | `c11a_r5_first_block_discarded` |
+| R5-1 an unordered window is never trimmed | — (with blocks of one group first, it needs more identifier hits than the cap) | — |
+| R5-2 only budget-stopped parts clamp the window | — (needs a second scope with an unbuilt tier) | — |
+| R5-3 an incident rescan starts undecided | — (needs a segment dictionary defect) | — |
+| R5-4 an n-gram path counts its best n-gram | offline `Ranking.test_R5_4_an_ngram_path_counts_its_best_ngram_once` | `c11a_r6_ngram_summed` |
+| R5-5 a cut inside one oversized group resumes inside it | — | — |
+| R5-6 the group-cut test is deterministic | `RepairsFive.test_R4_3_a_cap_cut_never_separates_a_rendering_from_its_source` now makes pairs until a rendering sorts after its source | `c11a_r5_cursor_inside_group` |
+
+`RepairsFive.test_R4_1_a_stop_in_the_only_block_keeps_what_it_checked` was replaced by the two R5-1 tests, since blocks of one group make that layout impossible; the R4-1 resume test was renamed `test_R4_1_a_stop_inside_a_block_resumes_at_the_first_undecided_key`.
+`RepairsOne.test_F03_the_work_budget_stops_inside_a_route` and `RepairsFive.test_R3_8_coordination_matching_stops_at_the_checkpoint` test a checkpoint inside one block, so they generate in one block (`SearchCase.one_block`).
