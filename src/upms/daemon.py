@@ -791,7 +791,8 @@ class Connection:
         if r.outcome == "committed" and "session_id" in r.result:
             self.session_id = r.result["session_id"]
             # The served retrieval configuration decides the search tool's guidance (SRCH-1).
-            out = {**out, "retrieval_configuration": self.daemon.instance.cfg.retrieval_configuration}
+            out = {**out, "retrieval_configuration": self.daemon.instance.cfg.retrieval_configuration,
+                   "retrieval_ordering": self.daemon.instance.cfg.retrieval_ordering}
         return out
 
     def op_capture_direct(self, args: dict) -> dict:

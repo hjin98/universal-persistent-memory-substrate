@@ -298,7 +298,7 @@ class Snapshot:
     authorized population. Payload/key loss after the cut becomes unevaluated coverage.
     """
     def __init__(self, conn, tenant: str, scope: str, population: set[tuple[str, int]] | None = None,
-                 *, caller: authz.Caller | None = None):
+                 *, caller: authz.Caller | None = None, stop: Callable | None = None):
         if (conn.isolation_level != psycopg.IsolationLevel.REPEATABLE_READ
                 or not conn.read_only or conn.autocommit):
             raise ValueError("E1 needs a read-only repeatable-read transaction")
@@ -317,8 +317,17 @@ class Snapshot:
             (tenant, scope)).fetchone()
         self.segments = published(conn, tenant, scope)
         spans = lexical.spans(conn, tenant, scope, 1, self.position, confidence=True)
-        self.spans = tuple(s for s in spans if (population is None or s.ref in population)
-                           and (caller is None or authz.readable(conn, caller, s.revision)))
+        # ``stop`` bounds fixing eligibility itself (a search's work budget): what it did not
+        # check stays out of the population, and ``stopped`` names why.
+        self.stopped = None
+        kept = []
+        for count, s in enumerate(spans):
+            if stop is not None and count % 256 == 0 and stop() is not None:
+                self.stopped = stop()
+                break
+            if (population is None or s.ref in population) and (caller is None or authz.readable(conn, caller, s.revision)):
+                kept.append(s)
+        self.spans = tuple(kept)
         rendering_refs = {s.revision for s in self.spans if s.original_revision is not None}
         if rendering_refs:
             self.spans = tuple(s for s in self.spans if s.original_revision is None
@@ -586,6 +595,10 @@ class Snapshot:
         previously_pruned = {}
         for segment in self.segments:
             rows = [s for s in spans if segment.first <= s.position <= segment.last]
+            if not rows:
+                # Nothing of the population is here: there is nothing to evaluate or prune.
+                out.segments[segment.identity] = Part("evaluated", 0)
+                continue
             assigned.update(s.ref for s in rows)
             part = evaluate_segment(segment, rows)
             if part.status == "pruned":

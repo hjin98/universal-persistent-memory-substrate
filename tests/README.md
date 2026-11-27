@@ -550,3 +550,20 @@ Database tests are in `tests/test_increment11a_db.py`, through the registered da
 | M5 the served version for tenant-only readers | `ConfigurationTwo.test_R2_M5_status_reads_the_served_version` | `c11a_r2_served_not_registered` |
 
 M1 (discovery follows the population order) and M3 (a budget stop in the coordination scan is an event) have no discriminating test yet: staging a segment compaction between pages, or a deadline exactly inside the coordination scan, is left as a limit.
+
+#### Increment 11a repairs from the Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Claude_Review.md`) recommended NO-PASS on N-1, N-2, N-3 and N-5. Candidate windows were redesigned around a key-ordered cursor; the cap tests also shrink `BLOCK_ITEMS` so generation stops between blocks.
+
+| Finding | Test | Mutant |
+| --- | --- | --- |
+| N-1 windows across segments and the delta | `RepairsThree.test_R3_N1_candidates_across_segments_and_the_delta_are_each_reached_once` (a segment, an appended segment, a delta) | `c11a_r3_cursor_ignored`, `c11a_r3_window_not_by_key` |
+| N-2 the cap on combined results, not leaves | `RepairsThree.test_R3_N2_a_structural_conjunction_under_the_cap_still_reaches_its_match` | — |
+| N-3 no later-window exact item proposed | `RepairsTwoSimilarity.test_R2_H2_proposals_never_cross_a_window_boundary` (five exact items, cap 2) | `c11a_r3_proposal_unconfirmed`, `c11a_r3_proposals_in_later_windows` |
+| N-4 eligibility under the budget | `RepairsThree.test_R3_N4_fixing_eligibility_stops_at_the_checkpoint` | `c11a_r3_eligibility_unbounded` |
+| N-5 structural members and coordination records | `RepairsThreeSimilarity.test_R3_N5_a_structural_member_withholds_absence_over_coordination_records` | `c11a_r3_structural_coordination_absence` |
+| N-10 the specified budgets | offline `Budgets.test_N10_the_work_budget_and_class_caps_are_the_specified_values` | `c11a_r3_budget_values` |
+| F-I11A-02 generation stops at the cap | `Search.test_CAP_1_candidate_cap_stops_generation_and_its_continuation_reaches_every_item` | `c11a_r3_generation_never_stops` |
+| M5 through `upms status` | `ConfigurationTwo.test_R2_M5_status_reads_the_served_version` | `c11a_r2_served_not_registered` |
+
+Mutants for the replaced window design (`c11a_r1_window_cut_silent`, `c11a_r2_cap_counts_spans`, `c11a_r2_proposals_in_later_windows`, `c11a_r2_cut_tail_proposed`, `c11a_r2_statistics_stop_on_cap`) were removed with that design.

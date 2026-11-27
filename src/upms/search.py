@@ -478,10 +478,13 @@ class Outcome:
     elapsed: float = 0.0
     versions: dict = field(default_factory=dict)
     discovered: list = field(default_factory=list)       # revisions in discovery order
-    offset: int = 0
-    next_offset: int = 0
+    cursor: tuple | None = None
+    next_cursor: tuple | None = None
+    answered: int = 0
+    capped: bool = False
+    generation_stopped: bool = False
+    keys: dict = field(default_factory=dict)
     records_complete: bool = True
-    window_prefix: list = field(default_factory=list)
     coordination: dict = field(default_factory=dict)     # revision -> Coordinated
     population_records: int = 0
     unavailable_records: int = 0
@@ -702,15 +705,33 @@ def _coordination_match(record, plan):
     return False
 
 
+BLOCK_ITEMS = 2000      # candidate generation runs in population-ordered blocks of about this size
+
+
+def _blocks(items):
+    """Cut the ordered stream into blocks of about ``BLOCK_ITEMS``, never inside one revision."""
+    block = []
+    for item in items:
+        if len(block) >= BLOCK_ITEMS and item[1] != block[-1][1]:
+            yield block
+            block = []
+        block.append(item)
+    if block:
+        yield block
+
+
 def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled, query, *,
             conf: Configuration = CONFIGURATIONS[1], clock=None, budget: float | None = None,
-            bound: int | None = None, offset: int = 0) -> Outcome:
+            bound: int | None = None, cursor=None, answered: int = 0) -> Outcome:
     """Run the plan over every readable scope, eligibility first (§10.3).
 
-    ``bound`` pins the population to the plan's original snapshot position (F-I11A-08).
-    ``offset`` is where the candidate window starts: the window keeps the candidates discovered
-    after the first ``offset`` in the plan's deterministic discovery order, at most
-    ``CANDIDATE_CAP`` of them (F-I11A-02)."""
+    Candidates are ordered by their key, ``(commit position, revision)``, across every scope.
+    Generation runs over the population after ``cursor`` in blocks of that order and stops
+    after the first block that brings the candidates to the cap (D4 §16); the window keeps the
+    first ``CANDIDATE_CAP`` by key and its continuation resumes after the last one kept, so no
+    earlier window is ever evaluated again and no layout or scan order can move a candidate
+    between windows (F-I11A-02). ``bound`` pins the population to the plan's original snapshot
+    position (F-I11A-08); ``answered`` is how many candidates earlier windows released."""
     tenant = committer.tenant_id
     clock = clock or time.monotonic
     engine_cap = min(CLASS_CAPS[request.consequence_class][0], WORK_BUDGET) if budget is None else budget
@@ -723,22 +744,15 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     scopes = readable_scopes(conn, tenant, caller)
     current = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s", (tenant,)).fetchone()[0]
     out = Outcome(current if bound is None else bound, scopes, versions=_versions(conf))
-    limit = offset + CANDIDATE_CAP
-    discovered = set()
+    out.cursor, out.answered = (tuple(cursor) if cursor is not None else None), answered
+    after = out.cursor
 
     def budget_only(_refs=()):
         return "work_budget" if clock() >= deadline else None
 
-    def stop(refs=()):
-        """The search checkpoint: its hard work budget, then its candidate cap (D2 §7.4, D4 §16).
-        ``refs`` are the span references a route has matched so far; only distinct revisions not
-        yet discovered count as new candidates."""
-        if clock() >= deadline:
-            return "work_budget"
-        new = {ref[0] for ref in refs} - discovered if refs else ()
-        if len(out.discovered) + len(new) > limit:
-            return "candidate_cap"
-        return None
+    def note(reason):
+        if reason in ("work_budget", "candidate_cap") and reason not in out.events:
+            out.events.append(reason)
 
     snapshots = {}
     for scope in scopes:
@@ -747,10 +761,15 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             out.complete = False
             out.skipped.append({"route": "population", "scope": scope, "part": "scope", "spans": None,
                                 "reason": "work_budget"})
-            if "work_budget" not in out.events:
-                out.events.append("work_budget")
+            note("work_budget")
             continue
-        snapshot = index.Snapshot(conn, tenant, scope, caller=caller)
+        snapshot = index.Snapshot(conn, tenant, scope, caller=caller, stop=budget_only)
+        if snapshot.stopped is not None:
+            # Fixing eligibility itself ran out of budget (N-4): what it did not check is unevaluated.
+            out.complete = False
+            out.skipped.append({"route": "population", "scope": scope, "part": "eligibility", "spans": None,
+                                "reason": snapshot.stopped})
+            note(snapshot.stopped)
         population = _population(conn, tenant, snapshot, request.filters)
         if bound is not None:
             population = tuple(s for s in population if s.position <= bound)
@@ -762,88 +781,115 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         out.watermarks[scope] = {tier: max((g.last for g in index.published(conn, tenant, scope, tier=tier)
                                             if tier != "A" or g.version == embedding.VERSIONS[conf.embedding].identity),
                                            default=None) for tier in ("E1", "E2", "A")}
-
-    def note(reason):
-        if reason in ("work_budget", "candidate_cap") and reason not in out.events:
-            out.events.append(reason)
-
-    def found(revision, scope):
-        hit = out.hits.get(revision)
-        if hit is None:
-            hit = out.hits[revision] = Hit(revision, scope)
-            out.discovered.append(revision)
-            discovered.add(revision)
-        return hit
-
-    def position_of(ref):
-        span = out.spans.get(ref)
-        return (span.position if span is not None else 0, ref)
-
-    plans = {}
-    for member in compiled.members:
-        for scope, snapshot in snapshots.items():
-            reason = stop()
-            if reason is not None:
-                out.complete = False
-                note(reason)
-                out.skipped.append({"route": member.name, "scope": scope, "part": "route",
-                                    "spans": len(snapshot.spans), "reason": reason})
-                continue
-            plan = snapshot.compile(member.predicate, "und")
-            plans.setdefault(member.name, plan)
-            execution = jobs.evaluate(snapshot, plan, stop=lambda k: stop(k))
-            if not _complete(execution):
-                out.complete = False
-                parts = _skipped(execution, member.name, scope)
-                out.skipped.extend(parts)
-                for part in parts:
-                    note(part["reason"])
-            # Discovery follows the population's own order, never the segment layout (M1).
-            for ref, facts in sorted(_matches(execution), key=lambda match: position_of(match[0])):
-                span = out.spans.get(ref)
-                if span is None:
-                    continue
-                hit = found(ref[0], scope)
-                hit.spans.setdefault(ref, [])
-                for fact in facts:
-                    hit.spans[ref].append({**fact, "route": member.group, "member": member.name})
-                hit.members.setdefault(member.name, 0.0)
+    full = {scope: snapshot.spans for scope, snapshot in snapshots.items()}
 
     # Coordination records: their own population, searched canonically (F-I11A-06).
     records = _coordination_population(conn, committer, caller, scopes, request.filters, bound, out, budget_only,
                                        note)
     out.coordination = {r.revision: r for r in records}
     out.population_records = len(records)
-    for member in compiled.members:
-        if member.group != "lexical" or _has_structural(member.predicate):
-            continue
-        plan = lexical.compile_plan(member.predicate, "und")
-        for record in records:
-            reason = stop()
-            if reason is not None:
-                out.complete = False
-                note(reason)
-                out.skipped.append({"route": member.name, "scope": record.scope, "part": "coordination records",
-                                    "spans": None, "reason": reason})
-                break
-            if _coordination_match(record, plan):
-                hit = found(record.revision, record.scope)
-                hit.spans.setdefault((record.revision, 0), []).append(
-                    {"route": "lexical", "member": member.name, "via": "original", "representation": "coordination",
-                     "revision": record.revision, "span": None, "match_ranges": (), "assessments": []})
-                hit.members.setdefault(member.name, 0.0)
-    _identifiers(conn, committer, caller, compiled.identifiers, snapshots, out, found, budget_only, note)
+    if records and any(_has_structural(m.predicate) for m in compiled.members):
+        # Structural atoms do not reach coordination records (I-208): their outcome there is
+        # unknown, so no absence is stated over them (N-5).
+        out.complete = False
+        out.skipped.append({"route": "structural", "scope": None, "part": "coordination records",
+                            "spans": None, "reason": "structural_atom_not_evaluated"})
 
-    # The candidate window: earlier windows' candidates were already answered (F-I11A-02).
-    out.window_prefix = list(out.discovered[:offset])
-    if len(out.discovered) > limit:
-        # More candidates than the window holds: the cap stopped counting here, and the
-        # continuation resumes the search after this window (never a silent truncation).
+    keys = {}
+
+    def found(revision, scope, key):
+        hit = out.hits.get(revision)
+        if hit is None:
+            hit = out.hits[revision] = Hit(revision, scope)
+            keys[revision] = key
+        return hit
+
+    # The ordered stream after the cursor: spans and coordination records by key.
+    items = [(s.position, s.revision, s.number, "span", scope, s) for scope, spans in full.items() for s in spans
+             if after is None or (s.position, s.revision) > after]
+    items += [(r.position, r.revision, -1, "coordination", r.scope, r) for r in records
+              if after is None or (r.position, r.revision) > after]
+    items.sort(key=lambda item: item[:3])
+    blocks = list(_blocks(items))
+    plans, stopped_early = {}, False
+    lexical_plans = {m.name: lexical.compile_plan(m.predicate, "und") for m in compiled.members
+                     if m.group == "lexical" and not _has_structural(m.predicate)}
+    for index_of_block, block in enumerate(blocks):
+        if budget_only() is not None:
+            out.complete = False
+            note("work_budget")
+            out.skipped.append({"route": "candidate generation", "scope": None, "part": "population blocks",
+                                "spans": sum(1 for blk in blocks[index_of_block:] for item in blk if item[3] == "span"),
+                                "reason": "work_budget"})
+            stopped_early = True
+            break
+        by_scope = {}
+        for item in block:
+            if item[3] == "span":
+                by_scope.setdefault(item[4], []).append(item[5])
+        coordinated = [item[5] for item in block if item[3] == "coordination"]
+        for member in compiled.members:
+            for scope, spans in by_scope.items():
+                snapshot = snapshots[scope]
+                snapshot.spans = tuple(spans)
+                try:
+                    plan = snapshot.compile(member.predicate, "und")
+                    plans.setdefault(member.name, plan)
+                    # Leaves stop for the work budget only; the cap applies to combined results (N-2).
+                    execution = jobs.evaluate(snapshot, plan, stop=budget_only)
+                finally:
+                    snapshot.spans = full[scope]
+                if not _complete(execution):
+                    out.complete = False
+                    parts = _skipped(execution, member.name, scope)
+                    out.skipped.extend(parts)
+                    for part in parts:
+                        note(part["reason"])
+                for ref, facts in _matches(execution):
+                    span = out.spans.get(ref)
+                    if span is None:
+                        continue
+                    hit = found(ref[0], scope, (span.position, span.revision))
+                    hit.spans.setdefault(ref, [])
+                    for fact in facts:
+                        hit.spans[ref].append({**fact, "route": member.group, "member": member.name})
+                    hit.members.setdefault(member.name, 0.0)
+            if member.name in lexical_plans:
+                for record in coordinated:
+                    if _coordination_match(record, lexical_plans[member.name]):
+                        hit = found(record.revision, record.scope, (record.position, record.revision))
+                        hit.spans.setdefault((record.revision, 0), []).append(
+                            {"route": "lexical", "member": member.name, "via": "original",
+                             "representation": "coordination", "revision": record.revision, "span": None,
+                             "match_ranges": (), "assessments": []})
+                        hit.members.setdefault(member.name, 0.0)
+        if len(out.hits) >= CANDIDATE_CAP and index_of_block + 1 < len(blocks):
+            # Generation stops after the block that reached the cap (D4 §16); what it did not
+            # reach is named, and the continuation resumes there.
+            stopped_early = True
+            out.capped = True
+            out.skipped.append({"route": "candidate generation", "scope": None, "part": "population after the cap",
+                                "spans": sum(1 for blk in blocks[index_of_block + 1:] for item in blk
+                                             if item[3] == "span"), "reason": "candidate_cap"})
+            break
+    _identifiers(conn, committer, caller, compiled.identifiers, snapshots, out,
+                 lambda revision, scope, key: found(revision, scope, key) if after is None or key > after else None,
+                 budget_only, note)
+
+    # The window: the first CANDIDATE_CAP candidates by key; the rest wait for the continuation.
+    ordered_keys = sorted(keys[revision] for revision in out.hits)
+    if len(ordered_keys) > CANDIDATE_CAP:
+        out.capped = True
+        ordered_keys = ordered_keys[:CANDIDATE_CAP]
+    if out.capped:
         note("candidate_cap")
         out.complete = False
-    keep = set(out.discovered[offset:limit])
-    out.offset, out.next_offset = offset, min(len(out.discovered), limit)
-    out.hits = {revision: hit for revision, hit in out.hits.items() if revision in keep}
+        out.next_cursor = ordered_keys[-1] if ordered_keys else after
+        kept = set(ordered_keys)
+        out.hits = {revision: hit for revision, hit in out.hits.items() if keys[revision] in kept}
+    out.keys = {revision: keys[revision] for revision in out.hits}
+    out.discovered = sorted(out.hits, key=lambda revision: keys[revision])
+    out.generation_stopped = stopped_early
 
     # BM25 over the eligible population only (reading R11-1).
     lexical_tokens = {name: _lexical_tokens(plan) for name, plan in plans.items()
@@ -894,9 +940,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     out.internal_tokens = used
     if reason == "internal_tokens":
         out.events.append("internal_tokens")
-    if offset > 0:
-        # Proposals are served with the first candidate window only, so a later window never
-        # shows as a proposal what an earlier one counted, or the reverse (R-17).
+    if after is not None:
+        # Proposals are served with the first candidate window only (R-17).
         out.similarity = {"status": "first_window_only", "reason": None, "k": K}
     elif vector is None:
         out.similarity = {"status": "unevaluated", "reason": reason, "k": K}
@@ -905,15 +950,13 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     else:
         scopes_of, problems = {}, []
         ready = similarity.ready_scopes(conn, tenant, embedding.VERSIONS[conf.embedding])
-
         visited = set()
 
         def rows():
             seen = 0
             for scope, snapshot in snapshots.items():
                 visited.add(scope)
-                halt = budget_only()
-                if halt == "work_budget":
+                if budget_only() is not None:
                     problems.append({"route": "similarity", "scope": scope, "part": "A", "spans": None,
                                      "reason": "work_budget"})
                     note("work_budget")
@@ -947,7 +990,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                             continue
                         for locator, vec in segment_rows:
                             seen += 1
-                            if seen % 256 == 0 and budget_only() == "work_budget":
+                            if seen % 256 == 0 and budget_only() is not None:
                                 problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                                  "spans": None, "reason": "work_budget"})
                                 note("work_budget")
@@ -966,18 +1009,51 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                                  "reason": "work_budget"})
         out.similarity = {"status": "evaluated" if not problems else "partial", "reason": None, "k": K}
         out.skipped.extend(problems)
+        unconfirmed = []
         for score, locator in best:
             target = _overlapping(out.hits, locator)
             if target is not None:
                 target.similarity.append({"route": "similarity", "representation": locator.representation,
                                           "match": "matched", "chunk": locator.chunk})
                 target.similarity_scores.append(score)
-            elif locator.revision in discovered or (locator.rendering and locator.rendering in discovered):
-                continue      # an exact candidate of a later window, never a proposal (R-17)
+            elif locator.revision in keys or (locator.rendering and locator.rendering in keys):
+                continue      # an exact candidate cut from this window, never a proposal (R-17)
             else:
-                out.proposals.append(Proposal(locator, score, scopes_of.get((locator.revision, locator.chunk))))
+                unconfirmed.append((score, locator))
+        # While generation was cut short, a proposal's record may be an exact item of a later
+        # window: it is confirmed against the exact plan before it is proposed (N-3).
+        exact_later = _exact_elsewhere(snapshots, full, jobs, compiled, plans, unconfirmed, out, budget_only) \
+            if out.capped or stopped_early else set()
+        for score, locator in unconfirmed:
+            if locator.revision in exact_later or (locator.rendering and locator.rendering in exact_later):
+                continue
+            out.proposals.append(Proposal(locator, score, scopes_of.get((locator.revision, locator.chunk))))
     out.elapsed = clock() - started
     return out
+
+
+def _exact_elsewhere(snapshots, full, jobs, compiled, plans, unconfirmed, out, stop):
+    """The revisions among the would-be proposals that the exact plan matches (N-3)."""
+    wanted = {locator.revision for _, locator in unconfirmed} | {
+        locator.rendering for _, locator in unconfirmed if locator.rendering}
+    matched = set()
+    for scope, spans in full.items():
+        subset = tuple(s for s in spans if s.revision in wanted or s.original_revision in wanted)
+        if not subset:
+            continue
+        snapshot = snapshots[scope]
+        snapshot.spans = subset
+        try:
+            for member in compiled.members:
+                plan = plans.get(member.name) or snapshot.compile(member.predicate, "und")
+                execution = jobs.evaluate(snapshot, plan, stop=stop)
+                matched.update(ref[0] for ref, _ in _matches(execution))
+                if not _complete(execution):
+                    # Unknown whether it is exact: never proposed as similarity-only.
+                    matched.update(s.revision for s in subset)
+        finally:
+            snapshot.spans = spans
+    return matched
 
 
 def _overlapping(hits, locator):
@@ -1026,13 +1102,17 @@ def _identifiers(conn, committer, caller, identifiers, snapshots, out, found, st
                     "revision": revision, "match_ranges": ()}
             if revision in population:
                 scope, span = population[revision]
-                hit = found(revision, scope)
-                hit.identifier = True
-                hit.spans.setdefault(span.ref, []).append({**fact, "representation": "original", "span": span.ref})
+                hit = found(revision, scope, (span.position, span.revision))
+                if hit is not None:
+                    hit.identifier = True
+                    hit.spans.setdefault(span.ref, []).append({**fact, "representation": "original", "span": span.ref})
             elif revision in out.coordination:
-                hit = found(revision, out.coordination[revision].scope)
-                hit.identifier = True
-                hit.spans.setdefault((revision, 0), []).append({**fact, "representation": "coordination", "span": None})
+                record = out.coordination[revision]
+                hit = found(revision, record.scope, (record.position, record.revision))
+                if hit is not None:
+                    hit.identifier = True
+                    hit.spans.setdefault((revision, 0), []).append(
+                        {**fact, "representation": "coordination", "span": None})
 
 
 # ------------------------------------------------------------------ ordering (§10.3 item 6)
@@ -1114,6 +1194,8 @@ def record_plan(committer, caller, request: Request, compiled: Compiled, home_sc
                  "class": dict(zip(("engine_seconds", "internal_tokens", "content"),
                                    CLASS_CAPS[request.consequence_class]))},
         "escalation": None, "home_scope": home_scope,
+        # An ordering the configuration does not bind serves only for evaluation (N-8).
+        "evaluation_ordering": conf.ordering != CONFIGURATIONS[conf.number].ordering,
     }
     sealed_doc = {**request.text(), "resolved": compiled.resolved, "unresolved": compiled.unresolved}
 
@@ -1135,10 +1217,6 @@ def load_plan(conn, committer, caller, plan_id) -> Plan:
     return Plan(plan_id, request, compile_request(request, caller), fields)
 
 
-def _digest(revisions) -> str:
-    return hashlib.sha256(render({"discovered": list(revisions)}).encode("utf-8")).hexdigest()
-
-
 def search(delivery, jobs, server_key, *, caller, connection_id, process_id, args, home_scope, processing,
            configuration: int = 1, ordering: int = 1):
     """``search`` (§10.1): compile, record the plan, execute eligibility first and release."""
@@ -1156,7 +1234,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
     continuation = args.get("continuation_token")
     minimum = args.get("min_position")
-    start, offset, expected, prefix, bound = (0, 0), 0, None, None, None
+    start, cursor, answered, expected, bound = (0, 0), None, 0, None, None
     floor = None
     if minimum is not None:
         floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)
@@ -1164,7 +1242,10 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         token = tokens.verify(server_key, continuation, kind="continuation", tenant=tenant,
                               principal=caller.principal, bind=caller.session_id)
         page = token.extra or {}
-        if page.get("op") != "search" or not all(type(page.get(k)) is int and page[k] >= 0 for k in ("e", "s", "o")):
+        mark = page.get("c")
+        if (page.get("op") != "search" or not all(type(page.get(k)) is int and page[k] >= 0 for k in ("e", "s", "n"))
+                or not (mark is None or (isinstance(mark, list) and len(mark) == 2 and type(mark[0]) is int
+                                         and is_id(mark[1])))):
             raise UpmsError("position_unsatisfied", reason="token")
         with read_snapshot(committer.conninfo) as conn:
             plan = load_plan(conn, committer, caller, page.get("p"))
@@ -1180,7 +1261,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             raise UpmsError("position_unsatisfied", reason="restart_required", reached=tokens.issue(
                 server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                 scopes=list(token.scopes), position=bound))
-        start, offset, expected, prefix = (page["e"], page["s"]), page["o"], page.get("f"), page.get("pd")
+        start, answered, expected = (page["e"], page["s"]), page["n"], page.get("f")
+        cursor = tuple(page["c"]) if page.get("c") is not None else None
         request, compiled = plan.request, plan.compiled
     else:
         request = check(args, delivery.sizer, count)
@@ -1199,25 +1281,20 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     caps = CLASS_CAPS[request.consequence_class]
     class_limit = caps[2] if caller.session_id else 1 << 30
     # The query embedding is request-local: it runs before any candidate is read.
-    query = _query_vector(committer, processing, request.semantic_text or request.query_text, caps[1],
-                          embedding.VERSIONS[conf.embedding])
+    # Later windows serve no proposals, so they compute no query vector (N-9).
+    query = (None, "first_window_only", 0) if cursor is not None else _query_vector(
+        committer, processing, request.semantic_text or request.query_text, caps[1], embedding.VERSIONS[conf.embedding])
 
     def build(bound_tokens, release_id):
         with read_snapshot(committer.conninfo) as conn:
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
-                              bound=bound, offset=offset)
-            if prefix is not None and len(outcome.window_prefix) < offset and "work_budget" in outcome.events:
-                # The earlier windows could not be found again within this request's budget; the
-                # same continuation may be retried, and nothing was misreported as changed (M2).
-                raise UpmsError("processing_deferred", reason="continuation_rework")
-            if prefix is not None and _digest(outcome.window_prefix) != prefix:
-                # The candidates answered by earlier windows are no longer the same.
-                raise UpmsError("position_unsatisfied", reason="search_projection_changed")
+                              bound=bound, cursor=cursor, answered=answered)
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             proposals = order_proposals(outcome.proposals)
             fingerprint = hashlib.sha256(render({
-                "offset": offset, "exact": [h.revision for h in ordered], "proposals": [p.ref for p in proposals],
+                "cursor": list(cursor) if cursor else None, "exact": [h.revision for h in ordered],
+                "proposals": [p.ref for p in proposals],
                 "events": outcome.events}).encode("utf-8")).hexdigest()
             if expected is not None and fingerprint != expected:
                 raise UpmsError("position_unsatisfied", reason="search_projection_changed")
@@ -1231,7 +1308,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                                 scopes=sorted(outcome.scopes), position=outcome.position)
         return _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts,
-                        suppressed, start, offset, fingerprint, snapshot, watermarks, release_id, bound_tokens,
+                        suppressed, start, cursor, fingerprint, snapshot, watermarks, release_id, bound_tokens,
                         detail, max_content)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="search",
@@ -1392,13 +1469,13 @@ LIMITING_EVENTS = ("candidate_cap", "work_budget", "internal_tokens")
 def _total(outcome):
     """Exact counting stops at a cap (lower bound); a part left unevaluated without one leaves the
     count unknown. The internal-token cap stops only the similarity route, never exact counting."""
-    status = "lower_bound" if any(e in outcome.events for e in CAP_EVENTS) else (
+    status = "lower_bound" if outcome.capped or any(e in outcome.events for e in CAP_EVENTS) else (
         "exact" if outcome.complete else "unknown")
-    return {"value": len(outcome.discovered), "unit": "item", "status": status}
+    return {"value": outcome.answered + len(outcome.hits), "unit": "item", "status": status}
 
 
 def _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts, suppressed,
-             start, offset, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content):
+             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content):
     sizer = delivery.sizer
     tenant = delivery.committer.tenant_id
     e0, s0 = start
@@ -1411,11 +1488,11 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
     # Absence needs an exact route, every exact part evaluated, no cap, and, until the owner rules
     # on the tier quantifier, an evaluated similarity tier too (D4 §10.4 read strictly, SC-I11A-02).
     exact_routes = bool(plan.compiled.members or plan.compiled.identifiers)
-    absent = (exact_routes and not ordered and offset == 0 and outcome.complete and not outcome.events
+    absent = (exact_routes and not ordered and cursor is None and outcome.complete and not outcome.events
               and outcome.similarity.get("status") == "evaluated")
     total = _total(outcome)
     limited = any(e in outcome.events for e in LIMITING_EVENTS)
-    capped = "candidate_cap" in outcome.events
+    capped = outcome.capped
 
     def page(n):
         shown = entries[:n]
@@ -1424,13 +1501,14 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         next_e, next_s = e0 + len(exact), s0 + len(props)
         cont = None
         if next_e < len(ordered) or next_s < len(proposals):
-            extra = {"op": "search", "p": plan.plan_id, "o": offset, "e": next_e, "s": next_s, "f": fingerprint}
+            extra = {"op": "search", "p": plan.plan_id, "c": list(cursor) if cursor else None,
+                     "n": outcome.answered, "e": next_e, "s": next_s, "f": fingerprint}
         elif capped:
             # This window's candidates are all released; the search itself continues (F-I11A-02).
-            # The next window starts after the candidates this one released; proposals were all
-            # served with the first window.
-            extra = {"op": "search", "p": plan.plan_id, "o": outcome.next_offset, "e": 0, "s": 0,
-                     "pd": _digest(outcome.discovered[:outcome.next_offset])}
+            # The next window starts after the last candidate this one released; proposals were
+            # all served with the first window.
+            extra = {"op": "search", "p": plan.plan_id, "c": list(outcome.next_cursor), "e": 0, "s": 0,
+                     "n": outcome.answered + len(ordered)}
         else:
             extra = None
         if extra is not None:
@@ -1443,7 +1521,7 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         items = [_exact_item(h, meta, snapshot, outcome, texts.get(h.revision), suppressed) for h in exact]
         items += [_proposal_item(p, meta, texts.get(p.ref), outcome.versions, snapshot) for p in props]
         result = _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props,
-                                items, total, events, cont, absent, max_content, offset)
+                                items, total, events, cont, absent, max_content, outcome.answered)
         text = _rendering(plan, request, outcome, exact, props, items, total, events, absent)
         return render(result), text, cont, events, len(exact), len(props)
 
@@ -1467,7 +1545,7 @@ AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_in
 
 
 def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props, items, total,
-                   events, cont, absent, requested, offset):
+                   events, cont, absent, requested, answered):
     skipped_spans = sum(s["spans"] or 0 for s in outcome.skipped)
     unavailable_parts = sum(1 for s in outcome.skipped if s["reason"] in AVAILABILITY_REASONS)
     not_evaluated = {"value": None, "unit": None, "status": "not_evaluated"}
@@ -1483,7 +1561,7 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
                  "interpretation": "every unresolved word of a phrasing must occur in one span",
                  "routes": [{"member": m.name, "group": m.group} for m in plan.compiled.members]
                  + [{"member": "similarity", "group": "similarity", "k": K}],
-                 "admission": {"estimate": None, "note": NO_ESTIMATE}, "candidate_offset": offset},
+                 "admission": {"estimate": None, "note": NO_ESTIMATE}, "answered_before": answered},
         "groups": {"exact": [h.revision for h in exact], "similarity_only": [p.ref for p in props]},
         "items": items,
         "absence": ABSENCE if absent else None,

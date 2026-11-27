@@ -133,7 +133,7 @@ class Search(SearchCase):
         w = word()
         revisions = {self.put(f"{w} capped {k}") for k in range(5)}
         self.build()
-        with patch.object(search, "CANDIDATE_CAP", 2):
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1):
             _, result, _ = self.search(query_text=w)
             execution = result["coverage"]["execution"]
             self.assertEqual(execution["total"]["status"], "lower_bound")
@@ -296,9 +296,10 @@ class ConfigurationTwo(SearchCase):
         self.assertEqual(matches[0]["versions"]["embedding"], embedding.VERSIONS[2].identity)
 
     def test_R2_M5_status_reads_the_served_version(self):
-        from upms import embedding, restore_coverage
+        from upms import embedding
         self.assertIs(embedding.served(self.tenant), embedding.VERSIONS[2])
-        self.assertIs(self.jobs.served, embedding.VERSIONS[2])
+        status = self.ok(self.owner, "status")
+        self.assertEqual(status["coverage"]["embedding_version"], embedding.VERSIONS[2].identity)
 
     def test_ORD_1_configuration_2_records_its_versions_and_reports_at_session_open(self):
         from upms import embedding
@@ -470,7 +471,7 @@ class RepairsTwo(SearchCase):
                               tags=((f"{w} first half. ", "en", "Latn"), (f"{w} second half {k}.", "en", "Latn")))
                      for k in range(5)}
         self.build()
-        with patch.object(search, "CANDIDATE_CAP", 2):
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1):
             _, result, _ = self.search(query_text=w, alternatives=[f"{w} half"])
             seen = list(result["groups"]["exact"])
             # The cap never switches ranking statistics off (H3).
@@ -523,12 +524,12 @@ class RepairsTwo(SearchCase):
 class RepairsTwoSimilarity(SearchCase):
     def test_R2_H2_proposals_never_cross_a_window_boundary(self):
         w = word()
-        exact = {self.put(f"{w} windowed {k}") for k in range(3)}
+        exact = {self.put(f"{w} windowed {k}") for k in range(5)}      # more than cap + 1 (N-3)
         for k in range(3):
             self.put(f"other unrelated filler {k}")
         self.build()
         self.build(tier="A")
-        with patch.object(search, "CANDIDATE_CAP", 2):
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1):
             _, result, _ = self.search(query_text=w)
             seen, proposed = list(result["groups"]["exact"]), [p.split(":")[0] for p in result["groups"]["similarity_only"]]
             while result["continuation_token"]:
@@ -553,3 +554,59 @@ class RepairsTwoSimilarity(SearchCase):
                                    intent="prior_discussion")
         refs = recall["groups"]["exact"] + [p.split(":")[0] for p in recall["groups"]["similarity_only"]]
         self.assertIn(target, refs)
+
+
+class RepairsThree(SearchCase):
+    """Fixes from the Claude review round (not independent): N-1, N-2, N-4, N-5, N-10."""
+
+    def walk(self, **args):
+        _, result, _ = self.search(**args)
+        seen = list(result["groups"]["exact"])
+        while result["continuation_token"]:
+            _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+            seen += result["groups"]["exact"]
+        return seen
+
+    def test_R3_N1_candidates_across_segments_and_the_delta_are_each_reached_once(self):
+        from upms.index_jobs import APPEND
+        w = word()
+        revisions = [self.put(f"{w} first {k}") for k in range(3)]
+        self.build()
+        revisions += [self.put(f"{w} appended {k}") for k in range(2)]
+        self.build(mode=APPEND)                      # a second segment
+        revisions += [self.put(f"{w} delta {k}") for k in range(2)]     # and an unindexed delta
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1):
+            seen = self.walk(query_text=w)
+        self.assertEqual(sorted(seen), sorted(revisions))
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_R3_N2_a_structural_conjunction_under_the_cap_still_reaches_its_match(self):
+        w = word()
+        for k in range(3):
+            self.put(f"{w} common {k}")
+        target = self.put(f"{w} see src/n2/target.py now")
+        self.build()
+        self.build(tier="E2")
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "BLOCK_ITEMS", 1):
+            seen = self.walk(query_text="x", routes={"lexical": f"{w} AND path:src/n2/target.py"})
+        self.assertIn(target, seen)
+
+    def test_R3_N4_fixing_eligibility_stops_at_the_checkpoint(self):
+        from upms import index, reads
+        self.put(f"{word()} eligibility")
+        with reads.read_snapshot(self.core_dsn) as conn:
+            snapshot = index.Snapshot(conn, self.tenant, self.scope, caller=None, stop=lambda: "work_budget")
+        self.assertEqual((snapshot.stopped, snapshot.spans), ("work_budget", ()))
+
+
+class RepairsThreeSimilarity(SearchCase):
+    def test_R3_N5_a_structural_member_withholds_absence_over_coordination_records(self):
+        w = word()
+        self.create(key=f"label {w}", kind="commitment", value=f"the {w} zebra report")
+        self.put(f"{word()} filler for the A tier")
+        self.build()
+        self.build(tier="A")
+        _, result, _ = self.search(query_text="x", routes={"lexical": f"{w} OR path:nowhere/n5.py"})
+        self.assertIsNone(result["absence"])
+        self.assertIn("structural_atom_not_evaluated",
+                      {s["reason"] for s in result["coverage"]["execution"]["skipped"]})

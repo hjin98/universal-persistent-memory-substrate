@@ -156,6 +156,10 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
     for segment in segments:
         spans = {s.ref: s for s in snapshot.spans if segment.first <= s.position <= segment.last}
         status, reason = "evaluated", None
+        if not spans:
+            # Nothing of the population is here.
+            result.parts[segment.identity] = index.Part("evaluated", 0)
+            continue
         halt = stop(result.satisfied) if stop is not None else None
         if halt is not None:
             result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt)

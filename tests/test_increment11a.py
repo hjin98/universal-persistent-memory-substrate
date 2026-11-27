@@ -75,3 +75,13 @@ class Configurations(unittest.TestCase):
         for configuration in (1, 2):
             defs = json.dumps(mcp.tools(configuration), ensure_ascii=False, separators=(",", ":"))
             self.assertLessEqual(SIZER.count(defs), 2400)
+
+
+class Budgets(unittest.TestCase):
+    def test_N10_the_work_budget_and_class_caps_are_the_specified_values(self):
+        # D4 §16 and §10.6: the work budget is 2 s; D2 §7.3's proposed class defaults.
+        self.assertEqual(search.WORK_BUDGET, 2.0)
+        self.assertEqual(search.CANDIDATE_CAP, 200)
+        self.assertEqual(search.CLASS_CAPS, {"orientation": (0.2, 2_000, 1_500), "recall": (1.0, 6_000, 4_000),
+                                             "explanation": (2.0, 20_000, 8_000),
+                                             "decision_basis": (2.0, 50_000, 8_000)})
