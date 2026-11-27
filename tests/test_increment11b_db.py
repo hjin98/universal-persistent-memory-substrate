@@ -182,7 +182,7 @@ class Discover(SearchCase):
         _, narrowed, _ = self.search(query_text=w, filters={"kinds": ["event"]}, refines_plan=plan)
         execution = narrowed["coverage"]["execution"]
         self.assertEqual(execution["refines_plan"], plan)
-        left = {(u["scope"], u["kind"]): u["size"] for u in execution["unexplored"]}
+        left = {(u["scope"], u["kind"]): u["size"] for u in execution["unexplored"]["cells"]}
         self.assertIn((self.scope, "coordination"), left)
         self.assertEqual(left[(self.scope, "coordination")]["unit"], "record")
         self.assertNotIn((self.scope, "event"), left)
@@ -231,7 +231,7 @@ class RepairsOne(SearchCase):
         _, second, text = self.search(query_text=w, filters={"kinds": ["event"], "languages": ["en"]},
                                       refines_plan=first["plan_ref"])
         execution = second["coverage"]["execution"]
-        kinds = {u["kind"] for u in execution["unexplored"]}
+        kinds = {u["kind"] for u in execution["unexplored"]["cells"]}
         self.assertIn("coordination", kinds)
         fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (second["plan_ref"],))[0]
         self.assertEqual(fields["root_plan"], root["plan_ref"])
@@ -245,7 +245,7 @@ class RepairsOne(SearchCase):
         _, root, _ = self.discover()
         self.embargo(kept[0])                                   # now hidden: counted no more (F-11B-03)
         _, narrowed, _ = self.search(query_text=w, filters={"languages": ["de"]}, refines_plan=root["plan_ref"])
-        events = [u for u in narrowed["coverage"]["execution"]["unexplored"] if u["kind"] == "event"]
+        events = [u for u in narrowed["coverage"]["execution"]["unexplored"]["cells"] if u["kind"] == "event"]
         _, now, _ = self.discover()
         expected = sum(c["count"]["value"] for c in now["counts"] if c["kind"] == "event")
         self.assertEqual(sum(u["size"]["value"] for u in events), expected)
@@ -318,3 +318,106 @@ class RepairsOne(SearchCase):
         _, result, _ = self.discover(max_content=100000)
         und = self.sql("SELECT count(*) FROM canonical.span WHERE language = 'und'")[0][0]
         self.assertEqual(result["unknown_structure"]["value"], und)
+
+
+class RepairsTwo(SearchCase):
+    """Repairs from the second Claude review of 11b (not independent): F-11B-R2-01 to -08."""
+
+    def discover(self, **args):
+        out = self.send(self.mcp, "discover", **args)
+        return self.envelope(out), (json.loads(out["result"]) if out.get("result") else None), out.get("content")
+
+    def dated(self, revision, when, table="span"):
+        self.sql(f"UPDATE canonical.{table} SET committed_at = %s WHERE revision_id = %s", (when, revision))
+
+    def test_R2_01_a_narrowing_over_many_cells_still_fits_and_summarizes(self):
+        w = word()
+        for k in range(40):
+            revision = self.put(f"{w} month {k}")
+            self.dated(revision, f"20{20 + k // 12}-{k % 12 + 1:02d}-15T12:00:00+00:00")
+        _, root, _ = self.discover()
+        # At recall: a search answer with even one hit does not fit orientation's 1,500 tokens,
+        # narrowing or not (11a's result size), which tests/README.md records.
+        envelope, narrowed, text = self.search(query_text=w,
+                                               filters={"time": {"from": "2023-01-01T00:00:00+00:00"}},
+                                               refines_plan=root["plan_ref"])
+        self.assertIsNotNone(narrowed, envelope)                 # released, not envelope-only
+        left = narrowed["coverage"]["execution"]["unexplored"]
+        self.assertGreaterEqual(left["cells_total"], 36)
+        self.assertLessEqual(len(left["cells"]), 5)
+        events = [u for u in left["by_scope_kind"] if u["kind"] == "event"]
+        self.assertGreaterEqual(events[0]["size"]["value"], 36)
+        self.assertEqual(left["next_calls"][0]["tool"], "upms_discover")
+        self.assertIn("by scope and kind", text)
+
+    def test_R2_02_every_page_counts_the_unexplored_parts_again(self):
+        w = word()
+        old = [self.put(f"{w} october {k}") for k in range(3)]
+        for revision in old:
+            self.dated(revision, "2026-10-10T09:00:00+00:00")
+        for k in range(8):
+            self.put(f"{w} november {k}")
+        self.build()
+        _, root, _ = self.discover(filters={"time": {"from": "2026-10-01T00:00:00+00:00"}})
+        _, first, _ = self.search(query_text=w, page_size=2, filters={"time": {"from": "2026-11-01T00:00:00+00:00"}},
+                                  refines_plan=root["plan_ref"])
+        october = lambda r: sum(u["size"]["value"] for u in r["coverage"]["execution"]["unexplored"]["cells"]
+                                if u["month"] == "2026-10" and u["kind"] == "event")
+        before = october(first)
+        self.embargo(old[0])                                 # now hidden from this reader
+        _, second, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
+        self.assertEqual(october(second), before - 1)
+
+    def test_R2_04_a_budget_stop_in_the_unexplored_counts_is_named(self):
+        from upms import discover
+        w = word()
+        self.put(f"{w} an event")
+        self.build()
+        _, root, _ = self.discover()
+        native = discover.count
+
+        def stopped(*args, **kwargs):
+            kwargs["stop"] = lambda _refs=(): "work_budget"
+            return native(*args, **kwargs)
+        with patch.object(discover, "count", side_effect=stopped):
+            _, narrowed, _ = self.search(query_text=w, filters={"kinds": ["event"]}, refines_plan=root["plan_ref"])
+        skipped = narrowed["coverage"]["execution"]["skipped"]
+        self.assertTrue(any(s["route"] == "unexplored" and s["reason"] == "work_budget" for s in skipped), skipped)
+        left = narrowed["coverage"]["execution"]["unexplored"]
+        self.assertTrue(all(c["size"]["status"] != "exact" for c in left["cells"]), left)
+
+    def test_R2_05_a_narrowing_inside_a_filtered_root_and_utc_months(self):
+        w = word()
+        late = self.put(f"{w} late evening")
+        self.dated(late, "2026-10-31T20:00:00-10:00")          # 2026-11-01 06:00 UTC
+        self.put(f"{w} english")
+        self.build()
+        _, root, _ = self.discover(filters={"kinds": ["event"], "time": {"from": "2026-10-01T00:00:00+00:00"}})
+        months = {c["month"] for c in root["counts"]}
+        self.assertIn("2026-11", months)
+        _, narrowed, _ = self.search(query_text=w, filters={"languages": ["EN"]}, refines_plan=root["plan_ref"])
+        # The root's kind filter holds inside the narrowing, and EN matches en: nothing left out.
+        self.assertEqual(narrowed["coverage"]["execution"]["unexplored"]["cells_total"], 0)
+
+    def test_R2_05_unknown_structure_counts_spans_not_yet_indexed(self):
+        self.put("An unindexed English note.")
+        _, result, _ = self.discover()
+        self.assertGreaterEqual(result["unknown_structure"]["value"], 1)
+
+    def test_R2_06_a_discover_page_after_an_eligibility_change_is_refused_but_not_after_a_write(self):
+        w = word()
+        revisions = []
+        for k in range(30):
+            revision = self.put(f"{w} month {k}")
+            self.dated(revision, f"20{20 + k // 12}-{k % 12 + 1:02d}-15T12:00:00+00:00")
+            revisions.append(revision)
+        _, first, _ = self.discover()
+        token = first["continuation_token"]
+        self.assertTrue(token)
+        self.put(f"{w} written between pages")                  # a later commit does not refuse
+        envelope, second, _ = self.discover(continuation_token=token)
+        self.assertIsNone(envelope["error"], envelope)
+        self.embargo(revisions[0])                               # an eligibility change does
+        envelope, _, _ = self.discover(continuation_token=token)
+        self.assertEqual(envelope["error"], {"error": "position_unsatisfied", "reason": "discover_projection_changed"})
+

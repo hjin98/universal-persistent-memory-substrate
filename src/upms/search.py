@@ -488,6 +488,7 @@ class Outcome:
     resume: tuple | None = None
     carried_unknown: bool = False
     withheld: int = 0
+    unexplored: dict | None = None      # a narrowing's unexplored parts (R14 item 4), counted at release
     generation_stopped: bool = False
     keys: dict = field(default_factory=dict)
     records_complete: bool = True
@@ -723,6 +724,11 @@ def _coordination_population(conn, committer, caller, scopes, filters, bound, ou
         try:
             key = coordination.load_key(conn, committer, caller, key_id)
             if key is None:
+                # A readable record whose key the reader cannot read is not searched: named, without
+                # its scope or any hidden detail, so the search is never reported complete (F-11B-R2-09).
+                out.skipped.append({"route": "coordination", "scope": None, "part": "coordination record",
+                                    "spans": None, "reason": "key_unavailable"})
+                out.complete = False
                 continue
             value = coordination._open(conn, committer, revision, "coordination", sealed)["value"]
         except (UpmsError, KeyError, TypeError):
@@ -1491,11 +1497,10 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             refined = _refined(conn, tenant, caller, args.get("refines_plan"))
             extra = None
             if refined is not None:
-                from . import discover
-                # Narrowing records the plan it refines, its root discover plan, and what it leaves
-                # unexplored, counted now under current eligibility (R14 items 3, 4; F-11B-01 to -03).
-                root, left = discover.unexplored(conn, committer, caller, refined, request.filters)
-                extra = {"refines_plan": args["refines_plan"], "root_plan": root, "unexplored": left}
+                # Narrowing records the plan it refines and its root discover plan; what it leaves
+                # unexplored is counted on every page, at the release (R14 items 3, 4; F-11B-R2-02).
+                root = refined.get("root_plan") if refined.get("operation") != "discover" else args["refines_plan"]
+                extra = {"refines_plan": args["refines_plan"], "root_plan": root}
         plan = record_plan(committer, caller, request, compiled, home_scope, scopes, conf, extra)
     caps = CLASS_CAPS[request.consequence_class]
     class_limit = caps[2] if caller.session_id else 1 << 30
@@ -1508,6 +1513,17 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         with read_snapshot(committer.conninfo) as conn:
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
                               bound=bound, cursor=cursor, answered=answered, unknown=unknown)
+            if plan.fields.get("root_plan") is not None:
+                from . import discover
+                # On execute's snapshot, after the right is held, within the plan's remaining engine
+                # time; a stop is named, never silent (F-11B-R2-02 to -04).
+                cap = min(CLASS_CAPS[request.consequence_class][0], WORK_BUDGET)
+                deadline = time.monotonic() + max(0.0, cap - outcome.elapsed)
+                outcome.unexplored = discover.unexplored(
+                    conn, committer, caller, plan.fields["root_plan"], request.filters,
+                    stop=lambda _refs=(): "work_budget" if time.monotonic() >= deadline else None,
+                    bound=outcome.position)
+                outcome.skipped.extend(outcome.unexplored["skipped"])
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             proposals = order_proposals(outcome.proposals)
@@ -1802,7 +1818,8 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
                                           "exact" if not outcome.skipped else "lower_bound"),
                           "skipped": outcome.skipped, "reason": events[0] if events else None, "events": events,
                           "refines_plan": plan.fields.get("refines_plan"),
-                          "unexplored": plan.fields.get("unexplored", []),
+                          "unexplored": ({k: v for k, v in outcome.unexplored.items() if k != "skipped"}
+                                         if outcome.unexplored is not None else None),
                           "total": total, "returned": _n(len(exact), "item"), "continuation": cont is not None,
                           "similarity": {**outcome.similarity, "proposals": len(props)}},
             "processing": {"by_version": [{"kind": k, "version": v} for k, v in outcome.versions.items()],
@@ -1863,11 +1880,12 @@ def _rendering(plan, request, outcome, exact, props, items, total, events, absen
                         for s in outcome.skipped) or "none"
     lines.append(f"[execution: {total['status']}; events: {','.join(events) or 'none'}; skipped: {skipped};"
                  f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
-    left = plan.fields.get("unexplored") or []
-    if left:
-        # What the narrowing did not pursue is a limitation the agent reads in text (F-49, F-54).
-        parts = "; ".join(f"{u['scope']} {u['month']} {u['kind']} {u['size']['value']} ({u['size']['status']})"
-                          for u in left[:20])
-        more = f"; and {len(left) - 20} more cells" if len(left) > 20 else ""
-        lines.append(f"[unexplored after narrowing plan {plan.fields.get('refines_plan')}: {parts}{more}]")
+    left = outcome.unexplored
+    if left is not None and left["cells_total"]:
+        # What the narrowing did not pursue is a limitation the agent reads in text (F-49, F-54), with
+        # its sizes by scope and kind, bounded whatever the number of cells (F-11B-R2-01).
+        parts = "; ".join(f"{u['scope']} {u['kind'] or 'unknown kind'} {u['size']['value']} ({u['size']['status']})"
+                          for u in left["by_scope_kind"])
+        lines.append(f"[unexplored after narrowing plan {plan.fields.get('refines_plan')}: {left['cells_total']}"
+                     f" cell(s); by scope and kind: {parts}]")
     return "\n".join(lines)

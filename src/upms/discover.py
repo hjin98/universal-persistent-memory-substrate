@@ -78,13 +78,14 @@ def merge(a: dict, b: dict) -> dict:
                 mine["to"] = min(mine.get("to", value["to"]), value["to"], key=lambda v: datetime.fromisoformat(v))
             out["time"] = mine
         elif name in out:
-            out[name] = sorted(set(out[name]) & set(value))
+            fold = (lambda v: v.lower()) if name == "languages" else (lambda v: v)
+            out[name] = sorted({fold(v) for v in out[name]} & {fold(v) for v in value})
         else:
             out[name] = value
     return out
 
 
-def _coordination(conn, tenant, caller, scopes, filters, stop):
+def _coordination(conn, tenant, caller, scopes, filters, stop, bound=None):
     """Readable, active coordination records under the filters, counted without their payloads."""
     kinds = filters.get("kinds")
     if (kinds is not None and "coordination" not in kinds) or "channels" in filters or "languages" in filters:
@@ -93,7 +94,8 @@ def _coordination(conn, tenant, caller, scopes, filters, stop):
         "SELECT c.revision_id, c.scope, c.committed_at, r.source_classes FROM canonical.coordination c"
         " JOIN canonical.record r USING (tenant_id, revision_id)"
         " WHERE c.tenant_id = %s AND c.scope = ANY(%s) AND r.archive_state = 'active'"
-        " ORDER BY c.commit_position, c.revision_id", (tenant, list(scopes))).fetchall()
+        " AND (%s::bigint IS NULL OR c.commit_position <= %s)"
+        " ORDER BY c.commit_position, c.revision_id", (tenant, list(scopes), bound, bound)).fetchall()
     time_filter = filters.get("time") or {}
     found, halted = [], stop()
     if halted is not None:
@@ -113,13 +115,20 @@ def _coordination(conn, tenant, caller, scopes, filters, stop):
     return found, None
 
 
-def count(conn, committer, caller, filters, *, budget=search.WORK_BUDGET, clock=time.monotonic):
-    """The cells, the unknown-structure span count and what was not evaluated, over E0."""
-    tenant = committer.tenant_id
-    deadline = clock() + budget
+def _cap():
+    """This operation's engine cap: its class's, never more than the work budget (D4 §10.6)."""
+    return min(search.CLASS_CAPS[CLASS][0], search.WORK_BUDGET)
 
-    def stop(_refs=()):
-        return "work_budget" if clock() >= deadline else None
+
+def count(conn, committer, caller, filters, *, budget=None, clock=time.monotonic, bound=None, stop=None):
+    """The cells, the unknown-structure span count and what was not evaluated, over E0, at commit
+    positions up to ``bound`` when given. ``stop`` shares a caller's deadline (F-11B-R2-03)."""
+    tenant = committer.tenant_id
+    if stop is None:
+        deadline = clock() + (_cap() if budget is None else budget)
+
+        def stop(_refs=()):
+            return "work_budget" if clock() >= deadline else None
 
     scopes = readable_scopes(conn, tenant, caller)
     position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
@@ -134,6 +143,8 @@ def count(conn, committer, caller, filters, *, budget=search.WORK_BUDGET, clock=
         if snapshot.stopped is not None:
             skipped.append({"scope": scope, "part": "eligibility", "reason": snapshot.stopped})
         spans = search._population(conn, tenant, snapshot, filters)
+        if bound is not None:
+            spans = tuple(s for s in spans if s.position <= bound)
         lexical_mark = max((s.last for s in index.published(conn, tenant, scope, tier="E1")), default=0)
         embedded = embedding.policy(conn, tenant, scope) is not None
         vector_mark = max((s.last for s in index.published(conn, tenant, scope, tier="A")
@@ -147,7 +158,7 @@ def count(conn, committer, caller, filters, *, budget=search.WORK_BUDGET, clock=
                 unknown += 1
         for kind, month in seen.values():
             cells[(scope, month, kind)] = cells.get((scope, month, kind), 0) + 1
-    records, halted = _coordination(conn, tenant, caller, scopes, filters, stop)
+    records, halted = _coordination(conn, tenant, caller, scopes, filters, stop, bound)
     if halted is not None:
         skipped.append({"scope": None, "part": "coordination records", "reason": halted})
     for scope, month in records:
@@ -182,25 +193,59 @@ def _root(conn, tenant, refined: dict):
     return row[0] if row is not None and row[0].get("operation") == PLAN_KIND else None
 
 
-def unexplored(conn, committer, caller, refined: dict, request_filters: dict) -> tuple[str | None, list[dict]]:
-    """The root of a narrowing and the parts of its population this narrowing does not pursue, with
-    their sizes, counted now under the caller's current eligibility (R14 item 4, D1 F-54)."""
-    root = refined if refined.get("operation") == PLAN_KIND else _root(conn, committer.tenant_id, refined)
+UNEXPLORED_CELLS = 5         # cells listed in each answer; the rest are summarized by scope and kind
+
+
+def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=None, bound=None) -> dict:
+    """What a narrowing does not pursue of its root discover plan, with sizes, counted on the caller's
+    connection at commit positions up to ``bound`` under current eligibility, within the caller's
+    deadline (R14 item 4, D1 F-54; F-11B-R2-01 to -04). Bounded: at most ``UNEXPLORED_CELLS`` cells,
+    plus a summary by scope and kind, plus the count of cells and every budget stop."""
+    root = None
+    if root_id is not None:
+        row = conn.execute("SELECT fields FROM canonical.plan WHERE tenant_id = %s AND plan_id = %s",
+                           (committer.tenant_id, root_id)).fetchone()
+        root = row[0] if row is not None and row[0].get("operation") == PLAN_KIND else None
     if root is None:
-        return None, []
+        return {"root_plan": None, "cells": [], "cells_total": 0, "by_scope_kind": [], "skipped": []}
     root_filters = root.get("filters") or {}
-    _, _, whole, _, _ = count(conn, committer, caller, root_filters)
-    _, _, kept, _, _ = count(conn, committer, caller, merge(root_filters, request_filters))
+    _, scopes, whole, _, skipped_whole = count(conn, committer, caller, root_filters, stop=stop, bound=bound)
+    _, _, kept, _, skipped_kept = count(conn, committer, caller, merge(root_filters, request_filters),
+                                        stop=stop, bound=bound)
     narrowed = {(r["scope"], r["month"], r["kind"]): r["count"] for r in kept}
-    out = []
+    kept_limited = bool(skipped_kept)
+    cells = []
     for row in whole:
         key = (row["scope"], row["month"], row["kind"])
-        inside = narrowed.get(key, _n(0, "record"))
+        inside = narrowed.get(key)
+        if inside is None:
+            # Absent from a budget-limited narrowed count: how much was pursued is unknown.
+            inside = _n(0, "record", "unknown" if kept_limited else "exact")
         left = row["count"]["value"] - inside["value"]
-        if left > 0:
-            status = "exact" if row["count"]["status"] == inside["status"] == "exact" else "unknown"
-            out.append({"scope": key[0], "month": key[1], "kind": key[2], "size": _n(left, "record", status)})
-    return root.get("root_plan"), out
+        status = "exact" if row["count"]["status"] == inside["status"] == "exact" else "unknown"
+        if left > 0 or status != "exact":
+            cells.append({"scope": key[0], "month": key[1], "kind": key[2],
+                          "size": _n(max(left, 0), "record", status)})
+    # A scope the root count never reached is unexplored with an unknown size (F-11B-R2-04).
+    for part in skipped_whole:
+        if part.get("scope") is not None:
+            cells.append({"scope": part["scope"], "month": None, "kind": None, "size": _n(0, "record", "unknown")})
+    summary = {}
+    for cell in cells:
+        key = (cell["scope"], cell["kind"])
+        value, status = summary.get(key, (0, "exact"))
+        summary[key] = (value + cell["size"]["value"],
+                        "exact" if status == cell["size"]["status"] == "exact" else "unknown")
+    skipped = ([{"route": "unexplored", "scope": None, "part": "root counts", "spans": None,
+                 "reason": "work_budget"}] if skipped_whole else []) + \
+              ([{"route": "unexplored", "scope": None, "part": "narrowed counts", "spans": None,
+                 "reason": "work_budget"}] if skipped_kept else [])
+    return {"root_plan": root_id, "cells": cells[:UNEXPLORED_CELLS], "cells_total": len(cells),
+            "by_scope_kind": [{"scope": k[0], "kind": k[1], "size": _n(v, "record", st)}
+                              for k, (v, st) in sorted(summary.items(), key=lambda item: tuple(map(str, item[0])))],
+            "skipped": skipped, "next_calls": [{"tool": "upms_discover", "args": {"filters": root_filters},
+                                                "estimated_content_ref": None}] if len(cells) > UNEXPLORED_CELLS
+            else []}
 
 
 def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, skipped, scopes, token):
@@ -234,7 +279,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
     filters = check(args)
     detail = served_layer(args.get("detail"), ("index",), "index")
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
-    offset, expected, plan_id = 0, None, None
+    offset, expected, plan_id, position = 0, None, None, None
     if args.get("continuation_token") is not None:
         token = tokens.verify(server_key, args["continuation_token"], kind="continuation", tenant=tenant,
                               principal=caller.principal, bind=caller.session_id)
@@ -247,21 +292,27 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
                                (tenant, plan_id)).fetchone()
         if row is None or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id):
             raise UpmsError("position_unsatisfied", reason="token")
-        filters = row[0].get("filters") or {}
+        filters, position = row[0].get("filters") or {}, row[0].get("snapshot_position")
     with read_snapshot(committer.conninfo) as conn:
         authz.require_scope(conn, caller, home_scope, "r")
-        # Every page counts again under current eligibility (§10.9); changed counts refuse the page.
-        position, scopes, rows, unknown, skipped = count(conn, committer, caller, filters)
-    fingerprint = hashlib.sha256(render([[r["scope"], r["month"], r["kind"], r["count"]] for r in rows])
-                                 .encode("utf-8")).hexdigest()
-    if expected is not None and fingerprint != expected:
-        raise UpmsError("position_unsatisfied", reason="discover_projection_changed")
+        scopes = readable_scopes(conn, tenant, caller)
+        if position is None:
+            position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
+                                    (tenant,)).fetchone()[0]
     if plan_id is None:
         plan_id = record_plan(committer, caller, filters, home_scope, scopes, position)
 
     def build(bound, release_id):
+        # Counted after the right is held (§13.2), at commit positions up to the first page's, under
+        # current eligibility: only an eligibility change refuses a later page (F-11B-R2-02, -06).
+        with read_snapshot(committer.conninfo) as conn:
+            _, counted_scopes, rows, unknown, skipped = count(conn, committer, caller, filters, bound=position)
+        fingerprint = hashlib.sha256(render([[r["scope"], r["month"], r["kind"], r["count"]] for r in rows])
+                                     .encode("utf-8")).hexdigest()
+        if expected is not None and fingerprint != expected:
+            raise UpmsError("position_unsatisfied", reason="discover_projection_changed")
         snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
-                                scopes=sorted(scopes), position=position)
+                                scopes=sorted(counted_scopes), position=position)
 
         def token(end):
             return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,

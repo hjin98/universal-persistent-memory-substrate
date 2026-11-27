@@ -706,3 +706,20 @@ F-11B-08 (the `detail` enum), F-11B-09 (the next call marked as a template needi
 
 At `90fd222` the wider module set ran 276 tests, all OK (`.dev/logs/wt11b_t2.log`), and 13 of 14 `c11b_` mutants were killed (`tests/review_mutants_result_increment_11b_r1.md`). `c11b_chunk_ignored` survived, because with neighbours counted by chunk number a wrong target still yields a range holding the chunk; the chunk test now requires the exact enclosing section, and the rerun kills it (`tests/review_mutants_result_increment_11b_r1b.md`).
 
+#### Increment 11b repairs from the second Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11b_Repairs_Claude_Review.md`) recommended NO-PASS on F-11B-R2-01 to -04.
+
+| Finding | Test (`tests/test_increment11b_db.py`, class `RepairsTwo`) | Mutant |
+| --- | --- | --- |
+| R2-01 the unexplored list is bounded | `test_R2_01_a_narrowing_over_many_cells_still_fits_and_summarizes` | `c11b_r2_unexplored_unbounded`, `c11b_unexplored_not_in_text` |
+| R2-02 every page counts again | `test_R2_02_every_page_counts_the_unexplored_parts_again` | — |
+| R2-04 a budget stop in the counts is named | `test_R2_04_a_budget_stop_in_the_unexplored_counts_is_named` | `c11b_r2_budget_stop_silent` |
+| R2-05 a filtered root, UTC months, case-blind languages | `test_R2_05_a_narrowing_inside_a_filtered_root_and_utc_months` | `c11b_r2_language_case` |
+| R2-05 unindexed spans are unknown structure | `test_R2_05_unknown_structure_counts_spans_not_yet_indexed` | `c11b_r2_unindexed_not_unknown` |
+| R2-06 a later discover page: refused after an eligibility change, not after a write | `test_R2_06_a_discover_page_after_an_eligibility_change_is_refused_but_not_after_a_write` | `c11b_r2_discover_refusal_off`, `c11b_r2_discover_unbound` |
+
+R2-03 (one engine deadline) and R2-07 to -09 are repaired without dedicated tests; R2-09 (a coordination record whose key the reader cannot read is named as skipped) changes 11a's `search`. The Discover table's X31(n) row is not evidence until SC-11B-01 is answered, and `c11b_counts_ignore_eligibility`'s intended test is `test_T159_counts_only_eligible_records`, not the F02 test.
+
+**Observation for 11a's independent review:** a `search` answer with even one exact item does not fit orientation's 1,500 reference tokens, narrowing or not (`fit_page` finds no page), so an orientation-class search that finds anything is answered envelope-only `budget_limited`. The R2-01 test therefore runs at recall.
+
