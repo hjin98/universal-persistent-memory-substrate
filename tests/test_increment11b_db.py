@@ -201,3 +201,116 @@ class Discover(SearchCase):
         self.assertEqual(mcp.TOOL_OPERATIONS["upms_discover"], "discover")
         envelope, _, _ = self.discover(query_text="no")
         self.assertEqual(envelope["error"], {"error": "plan_invalid", "reason": "argument"})
+
+
+class RepairsOne(SearchCase):
+    """Repairs from the Claude review of 11b (not independent): F-11B-01 to -07, -12."""
+
+    def discover(self, **args):
+        out = self.send(self.mcp, "discover", **args)
+        return self.envelope(out), (json.loads(out["result"]) if out.get("result") else None), out.get("content")
+
+    def expand(self, **args):
+        out = self.send(self.mcp, "expand", **args)
+        return self.envelope(out), (json.loads(out["result"]) if out.get("result") else None)
+
+    def dated(self, revision, when, table="span"):
+        self.sql(f"UPDATE canonical.{table} SET committed_at = %s WHERE revision_id = %s", (when, revision))
+
+    def test_F01_a_second_narrowing_still_reports_what_the_first_left_out(self):
+        w = word()
+        self.put(f"{w} an event")
+        coordination = self.create(key=f"label {w}", kind="commitment", value=f"deliver the {w} report")
+        self.build()
+        _, root, _ = self.discover()
+        _, first, _ = self.search(query_text=w, filters={"kinds": ["event"]}, refines_plan=root["plan_ref"])
+        _, second, text = self.search(query_text=w, filters={"kinds": ["event"], "languages": ["en"]},
+                                      refines_plan=first["plan_ref"])
+        execution = second["coverage"]["execution"]
+        kinds = {u["kind"] for u in execution["unexplored"]}
+        self.assertIn("coordination", kinds)
+        fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (second["plan_ref"],))[0]
+        self.assertEqual(fields["root_plan"], root["plan_ref"])
+        self.assertIn("unexplored after narrowing", text)          # F-11B-04: in the text the agent reads
+        self.assertTrue(coordination)
+
+    def test_F02_a_filter_inside_a_cell_reports_what_it_left_out_and_F03_counts_now(self):
+        w = word()
+        kept = [self.put(f"{w} kept {k}") for k in range(3)]
+        self.build()
+        _, root, _ = self.discover()
+        self.embargo(kept[0])                                   # now hidden: counted no more (F-11B-03)
+        _, narrowed, _ = self.search(query_text=w, filters={"languages": ["de"]}, refines_plan=root["plan_ref"])
+        events = [u for u in narrowed["coverage"]["execution"]["unexplored"] if u["kind"] == "event"]
+        _, now, _ = self.discover()
+        expected = sum(c["count"]["value"] for c in now["counts"] if c["kind"] == "event")
+        self.assertEqual(sum(u["size"]["value"] for u in events), expected)
+        self.assertTrue(all(u["size"]["unit"] == "record" for u in events))
+
+    def test_F05_neighbours_count_chunks_on_one_long_span(self):
+        from upms import chunks, embedding
+        text = " ".join(f"Sentence {k} of a long note about the deployment, its checks and its owners."
+                        for k in range(120))
+        revision = self.put(text)
+        model = embedding.Model(MODEL_DIR)
+        pieces = list(chunks.split(model, text.encode(), [(0, 0, len(text.encode()))],
+                                   embedding.served(self.tenant)))
+        self.assertGreaterEqual(len(pieces), 4)
+        _, zero = self.expand(revision=revision, chunk=1, neighbors=0)
+        self.assertEqual(zero["items"][0]["expansion"]["byte_range"], [pieces[1].start, pieces[1].end])
+        _, one = self.expand(revision=revision, chunk=1, neighbors=1)
+        self.assertEqual(one["items"][0]["expansion"]["byte_range"], [pieces[0].start, pieces[2].end])
+
+    def test_F06_a_chunk_at_full_returns_the_revision(self):
+        revision = self.put("A short note.")
+        envelope, result = self.expand(revision=revision, chunk=0, detail="full")
+        self.assertIsNone(envelope["error"], envelope)
+        self.assertEqual(result["items"][0]["selected_span"]["of"], [0, len("A short note.")])
+
+    def test_F07_discover_pages_its_cells_with_a_continuation(self):
+        w = word()
+        expected = set()
+        for k in range(30):
+            revision = self.put(f"{w} month {k}")
+            month = f"20{20 + k // 12}-{k % 12 + 1:02d}"
+            self.dated(revision, f"{month}-15T12:00:00+00:00")
+            expected.add((self.scope, month, "event"))
+        # The orientation class bounds every page; the cells come in pages, each once (T17).
+        seen, pages = [], 0
+        _, page, _ = self.discover()
+        while page is not None and pages < 60:
+            seen += [(c["scope"], c["month"], c["kind"]) for c in page["counts"]]
+            pages += 1
+            if not page["continuation_token"]:
+                break
+            _, page, _ = self.discover(continuation_token=page["continuation_token"])
+        self.assertGreater(pages, 1)
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertTrue(expected <= set(seen), expected - set(seen))
+        self.assertEqual(page["total"]["value"], len(seen))
+
+    def test_V46_three_months_by_two_kinds_against_a_reference(self):
+        w = word()
+        reference = {}
+        for month, events, records in (("2026-08", 2, 1), ("2026-09", 1, 2), ("2026-10", 3, 1)):
+            for k in range(events):
+                revision = self.put(f"{w} {month} event {k}")
+                self.dated(revision, f"{month}-10T09:00:00+00:00")
+            for k in range(records):
+                revision = self.create(key=f"label {w} {month} {k}", kind="commitment",
+                                       value=f"item {k}")["revision_id"]
+                self.dated(revision, f"{month}-11T09:00:00+00:00", table="coordination")
+            reference[(month, "event")], reference[(month, "coordination")] = events, records
+        _, result, _ = self.discover(filters={"time": {"from": "2026-08-01T00:00:00+00:00",
+                                                       "to": "2026-10-31T23:59:59+00:00"}}, max_content=100000)
+        got = {(c["month"], c["kind"]): c["count"]["value"] for c in result["counts"] if c["scope"] == self.scope}
+        self.assertEqual(got, reference)
+
+    def test_F12_the_unknown_structure_count_has_its_value(self):
+        self.put("An English note about deployment.")
+        self.put("zzq vvx kkp", tags=(("zzq vvx kkp", "und", "Latn"),))
+        self.build()
+        self.build(tier="A")
+        _, result, _ = self.discover(max_content=100000)
+        und = self.sql("SELECT count(*) FROM canonical.span WHERE language = 'und'")[0][0]
+        self.assertEqual(result["unknown_structure"]["value"], und)

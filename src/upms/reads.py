@@ -344,11 +344,25 @@ def _section(text: bytes, lo: int, hi: int) -> tuple[int, int] | None:
     return best
 
 
-def _around(target_lo: int, target_hi: int, neighbors: int, units: list[tuple[int, int]]) -> tuple[int, int]:
-    """The target with ``neighbors`` units (chunks, or spans without a model) on each side."""
-    inside = [i for i, (a, b) in enumerate(units) if a < target_hi and b > target_lo] or [0]
-    first, last = max(0, inside[0] - neighbors), min(len(units) - 1, inside[-1] + neighbors)
-    return min(units[first][0], target_lo), max(units[last][1], target_hi)
+def _around(first: int, last: int, neighbors: int, units: list[tuple[int, int]]) -> tuple[int, int]:
+    """Units ``first`` to ``last`` (chunk numbers, or span numbers without a model) with ``neighbors``
+    units on each side, counted by number: version 1's windows overlap by 32 tokens, so counting by
+    byte overlap would add a unit on each side (F-11B-05)."""
+    a, b = max(0, first - neighbors), min(len(units) - 1, last + neighbors)
+    return units[a][0], units[b][1]
+
+
+def _target_units(pieces, spans, chunk, span_index):
+    """The first and last unit numbers of the target: the chunk itself, or the chunks that cite the
+    span (D4 §9.7 item 5: a chunk records its spans), or the span without a model."""
+    if chunk is not None:
+        return chunk, chunk
+    if pieces:
+        number = spans[span_index][0]
+        citing = [i for i, c in enumerate(pieces) if any(n == number for n, _, _ in c.spans)]
+        if citing:
+            return citing[0], citing[-1]
+    return span_index, span_index
 
 
 def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller: authz.Caller,
@@ -407,11 +421,13 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         if structured:
             lo, hi, chosen = 0, len(text), []
         elif detail == "full" or not spans:
+            # At full the whole revision, whatever the target (D4 §10.8; F-11B-06).
             lo, hi, chosen = 0, len(text), spans
-            if chunk is not None:
+            if chunk is not None and not spans:
                 raise UpmsError("plan_invalid", reason="chunk")
         else:
             pieces = _chunks(committer, tenant, text, spans)
+            i = None
             if chunk is not None:
                 if pieces is None:
                     raise UpmsError("plan_invalid", reason="chunk_unavailable")
@@ -424,7 +440,11 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                     raise UpmsError("plan_invalid", reason="span")
                 target_lo, target_hi = spans[i][1], spans[i][2]
             units = [(c.start, c.end) for c in pieces] if pieces else [(s_[1], s_[2]) for s_ in spans]
-            around = _around(target_lo, target_hi, neighbors, units)
+            first_unit, last_unit = _target_units(pieces, spans, chunk, None if chunk is not None else i)
+            if not pieces:
+                first_unit = last_unit = i
+            around = _around(first_unit, last_unit, neighbors, units)
+            around = (min(around[0], target_lo), max(around[1], target_hi))
             section = _section(text, target_lo, target_hi)
             # The enclosing section when it fits the content bound, otherwise the target with its
             # neighbours (D4 §10.8; reading I-210). A continuation keeps the first page's range.
@@ -519,8 +539,10 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                 hi_n = mid - 1
         if lo_n == 0 or best is None:
             need = min(size(whole if whole is not None else parts(1, True)), CLASS_LIMITS["recall"])
+            target_args = {k: v for k, v in (("span", span), ("chunk", chunk), ("neighbors", neighbors))
+                           if v is not None and not structured}
             raise NothingFits([{"tool": "upms_expand",
-                                "args": {"revision": revision, "detail": detail, "max_content": need},
+                                "args": {"revision": revision, **target_args, "detail": detail, "max_content": need},
                                 "estimated_content_ref": need}],
                               {**counts, "returned_bytes": 0})
         result, rendering, cont = best

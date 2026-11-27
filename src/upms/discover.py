@@ -2,36 +2,43 @@
 
 It returns, over the caller's eligible population and under the request's filters:
 
-- **counts of eligible records** by scope, month of commit time and record kind, each with its
-  unit (``record``) and the snapshot it counted (D-117). They are computed from E0, the canonical
-  rows the caller may read, never from a maintained count (R14 item 1, annex R5): event and
-  rendering records through ``index.Snapshot``'s eligibility, coordination records through
-  ``search``'s readable coordination population;
-- **the count of spans whose structure is unknown**: not yet in a published E1 segment, tagged
-  ``und``, or analyzed only by n-grams (the fallback rule), with unit ``span``;
+- **counts of eligible records** by scope, month of commit time (in UTC) and record kind, each
+  with its unit (``record``), its status and the snapshot it counted (D-117). They are computed
+  from E0, the canonical rows the caller may read, never from a maintained count (R14 item 1,
+  annex R5): event and rendering records through ``index.Snapshot``'s eligibility, coordination
+  records by their readable, active rows, without opening any payload;
+- **the count of spans whose structure is unknown**: not yet in a published E1 segment, not yet
+  embedded where the scope has an embedding policy, tagged ``und``, or analyzed only by n-grams
+  (the fallback rule), with unit ``span``;
 - **similarity proposals**: none. ``discover`` carries no query text, so there is nothing to be
-  similar to; the answer says so (``not_evaluated``, reason ``no_query_text``; reading I-211,
-  an owner question). At most 5 would be returned, labeled (X31(n)).
+  similar to; the answer says so (``not_evaluated``, reason ``no_query_text``). What a query-less
+  sample should be is SC-11B-01, the owner's (reading I-211).
 
-Hub orientation, which R14 item 1 adds, is left to ``get_overview``: D4 §10.7 does not list it
-(reading I-211).
+Hub orientation, which R14 item 1 adds, is left to ``get_overview`` until SC-11B-01 is answered.
 
-Every ``discover`` records a plan like any other caller (annex R3), so a later ``search`` can
-refine it (``refines_plan``, R14 item 3) and report the cells its filters left unexplored with
-their sizes (R14 item 4). It serves only the ``index`` layer (§10.8) and releases through §13.
+Every ``discover`` records a plan like any other caller (annex R3). A later ``search`` refines it
+(``refines_plan``, R14 item 3) and carries it as its root, so a second narrowing still reports
+what the first left out. The unexplored parts (R14 item 4, D1 F-54) are counted again at the
+narrowing search's snapshot under the caller's current eligibility: each root cell's count less
+the count under the narrowing's filters too, with its status. ``discover`` serves only the
+``index`` layer (§10.8), runs at the orientation class (reading I-211), pages its rows with an
+authenticated continuation when they do not fit, and releases through §13.
 """
 from __future__ import annotations
 
+import hashlib
 import time
+from datetime import datetime, timezone
 
-from . import analyzer, authz, index, search, tokens
+from . import analyzer, authz, embedding, index, rendering, search, tokens
 from .delivery import DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
-from .ids import new_id
+from .ids import is_id, new_id
 from .reads import CAPTURE_GAP, SCOPE_NOTE, _n, read_snapshot, readable_scopes, served_layer
 
-ARGUMENTS = {"filters", "task_ref", "max_content", "detail"}
+ARGUMENTS = {"filters", "task_ref", "max_content", "detail", "continuation_token"}
 PLAN_KIND = "discover"
+CLASS = "orientation"
 
 
 def check(args: dict) -> dict:
@@ -51,7 +58,59 @@ def check(args: dict) -> dict:
 
 
 def _month(at) -> str:
-    return at.strftime("%Y-%m") if at is not None else "unknown"
+    if at is None:
+        return "unknown"
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.astimezone(timezone.utc).strftime("%Y-%m")
+
+
+def merge(a: dict, b: dict) -> dict:
+    """The conjunction of two filter sets (a narrowing's filters inside its root's)."""
+    out = dict(a)
+    for name, value in b.items():
+        if name == "time":
+            mine = dict(out.get("time") or {"axis": "commit"})
+            if "from" in value:
+                mine["from"] = max(mine.get("from", value["from"]), value["from"],
+                                   key=lambda v: datetime.fromisoformat(v))
+            if "to" in value:
+                mine["to"] = min(mine.get("to", value["to"]), value["to"], key=lambda v: datetime.fromisoformat(v))
+            out["time"] = mine
+        elif name in out:
+            out[name] = sorted(set(out[name]) & set(value))
+        else:
+            out[name] = value
+    return out
+
+
+def _coordination(conn, tenant, caller, scopes, filters, stop):
+    """Readable, active coordination records under the filters, counted without their payloads."""
+    kinds = filters.get("kinds")
+    if (kinds is not None and "coordination" not in kinds) or "channels" in filters or "languages" in filters:
+        return [], None
+    rows = conn.execute(
+        "SELECT c.revision_id, c.scope, c.committed_at, r.source_classes FROM canonical.coordination c"
+        " JOIN canonical.record r USING (tenant_id, revision_id)"
+        " WHERE c.tenant_id = %s AND c.scope = ANY(%s) AND r.archive_state = 'active'"
+        " ORDER BY c.commit_position, c.revision_id", (tenant, list(scopes))).fetchall()
+    time_filter = filters.get("time") or {}
+    found, halted = [], stop()
+    if halted is not None:
+        return found, halted            # named without a scope or count (R7-1)
+    for number, (revision, scope, at, classes) in enumerate(rows):
+        if number and number % 256 == 0 and (halted := stop()) is not None:
+            return found, halted
+        if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):
+            continue
+        if "source_classes" in filters and not set(classes) & set(filters["source_classes"]):
+            continue
+        if "from" in time_filter and at < datetime.fromisoformat(time_filter["from"]):
+            continue
+        if "to" in time_filter and at > datetime.fromisoformat(time_filter["to"]):
+            continue
+        found.append((scope, _month(at)))
+    return found, None
 
 
 def count(conn, committer, caller, filters, *, budget=search.WORK_BUDGET, clock=time.monotonic):
@@ -65,6 +124,7 @@ def count(conn, committer, caller, filters, *, budget=search.WORK_BUDGET, clock=
     scopes = readable_scopes(conn, tenant, caller)
     position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                             (tenant,)).fetchone()[0]
+    served = embedding.served(tenant)
     cells, unknown, skipped = {}, 0, []
     for scope in scopes:
         if stop() is not None:
@@ -74,36 +134,36 @@ def count(conn, committer, caller, filters, *, budget=search.WORK_BUDGET, clock=
         if snapshot.stopped is not None:
             skipped.append({"scope": scope, "part": "eligibility", "reason": snapshot.stopped})
         spans = search._population(conn, tenant, snapshot, filters)
-        watermark = max((s.last for s in index.published(conn, tenant, scope, tier="E1")), default=0)
+        lexical_mark = max((s.last for s in index.published(conn, tenant, scope, tier="E1")), default=0)
+        embedded = embedding.policy(conn, tenant, scope) is not None
+        vector_mark = max((s.last for s in index.published(conn, tenant, scope, tier="A")
+                           if s.version == served.identity), default=0)
         seen = {}
         for span in spans:
             kind = "rendering" if span.original_revision is not None else "event"
             seen.setdefault(span.revision, (kind, _month(span.committed_at)))
-            if (span.position > watermark or span.language.lower() == "und"
-                    or analyzer.rule(span.language, span.script) == "fallback"):
+            if (span.position > lexical_mark or (embedded and span.position > vector_mark)
+                    or span.language.lower() == "und" or analyzer.rule(span.language, span.script) == "fallback"):
                 unknown += 1
         for kind, month in seen.values():
             cells[(scope, month, kind)] = cells.get((scope, month, kind), 0) + 1
-    probe = search.Outcome(position, scopes)
-    records = search._coordination_population(conn, committer, caller, scopes, filters, None, probe, stop)
-    for record in records:
-        key = (record.scope, _month(record.committed_at), "coordination")
-        cells[key] = cells.get(key, 0) + 1
-    skipped += [{"scope": s["scope"], "part": s["part"], "reason": s["reason"]} for s in probe.skipped]
-    complete = not skipped
-    rows = [{"scope": scope, "month": month, "kind": kind,
-             "count": _n(value, "record", "exact" if complete else "lower_bound")}
-            for (scope, month, kind), value in sorted(cells.items())]
-    return position, scopes, rows, _n(unknown, "span", "exact" if complete else "lower_bound"), skipped
+    records, halted = _coordination(conn, tenant, caller, scopes, filters, stop)
+    if halted is not None:
+        skipped.append({"scope": None, "part": "coordination records", "reason": halted})
+    for scope, month in records:
+        cells[(scope, month, "coordination")] = cells.get((scope, month, "coordination"), 0) + 1
+    status = "exact" if not skipped else "lower_bound"
+    rows = [{"scope": scope, "month": month, "kind": kind, "count": _n(value, "record", status)}
+            for (scope, month, kind), value in sorted(cells.items(), key=lambda item: tuple(map(str, item[0])))]
+    return position, scopes, rows, _n(unknown, "span", status), skipped
 
 
-def record_plan(committer, caller, filters, home_scope, scopes, position, rows) -> str:
-    """The discover plan: its filters, scopes and cells, so a narrowing search can refine it."""
+def record_plan(committer, caller, filters, home_scope, scopes, position) -> str:
+    """The discover plan: its filters and scopes, so a narrowing search can refine it."""
     plan_id = new_id()
-    fields = {"operation": PLAN_KIND, "filters": filters, "scopes": sorted(scopes),
+    fields = {"operation": PLAN_KIND, "filters": filters, "scopes": sorted(scopes), "root_plan": plan_id,
               "principal": caller.principal, "session": caller.session_id, "home_scope": home_scope,
-              "snapshot_position": position,
-              "cells": [[r["scope"], r["month"], r["kind"], r["count"]["value"]] for r in rows]}
+              "snapshot_position": position, "class": CLASS}
 
     def write(txn):
         txn.insert("plan", {"plan_id": plan_id, "fields": fields, "compiler_version": search.COMPILER_VERSION,
@@ -112,25 +172,60 @@ def record_plan(committer, caller, filters, home_scope, scopes, position, rows) 
     return plan_id
 
 
-def unexplored(fields: dict, request_filters: dict) -> list[dict]:
-    """The cells of a refined discover plan that a narrowing request's filters leave out, with their
-    sizes (R14 item 4). Only commit-time and kind filters can exclude a cell; other filters narrow
-    inside a cell, which the narrowing search's own coverage reports."""
-    if fields.get("operation") != PLAN_KIND:
-        return []
-    kinds = set(request_filters.get("kinds") or ())
-    time_filter = request_filters.get("time") or {}
+def _root(conn, tenant, refined: dict):
+    """The discover plan at the root of a refinement chain, or ``None``."""
+    root_id = refined.get("root_plan")
+    if root_id is None:
+        return None
+    row = conn.execute("SELECT fields FROM canonical.plan WHERE tenant_id = %s AND plan_id = %s",
+                       (tenant, root_id)).fetchone()
+    return row[0] if row is not None and row[0].get("operation") == PLAN_KIND else None
+
+
+def unexplored(conn, committer, caller, refined: dict, request_filters: dict) -> tuple[str | None, list[dict]]:
+    """The root of a narrowing and the parts of its population this narrowing does not pursue, with
+    their sizes, counted now under the caller's current eligibility (R14 item 4, D1 F-54)."""
+    root = refined if refined.get("operation") == PLAN_KIND else _root(conn, committer.tenant_id, refined)
+    if root is None:
+        return None, []
+    root_filters = root.get("filters") or {}
+    _, _, whole, _, _ = count(conn, committer, caller, root_filters)
+    _, _, kept, _, _ = count(conn, committer, caller, merge(root_filters, request_filters))
+    narrowed = {(r["scope"], r["month"], r["kind"]): r["count"] for r in kept}
     out = []
-    for scope, month, kind, value in fields.get("cells", []):
-        excluded = bool(kinds) and kind not in kinds
-        if not excluded and month != "unknown":
-            if "from" in time_filter and month < time_filter["from"][:7]:
-                excluded = True
-            if "to" in time_filter and month > time_filter["to"][:7]:
-                excluded = True
-        if excluded:
-            out.append({"scope": scope, "month": month, "kind": kind, "size": _n(value, "record")})
-    return out
+    for row in whole:
+        key = (row["scope"], row["month"], row["kind"])
+        inside = narrowed.get(key, _n(0, "record"))
+        left = row["count"]["value"] - inside["value"]
+        if left > 0:
+            status = "exact" if row["count"]["status"] == inside["status"] == "exact" else "unknown"
+            out.append({"scope": key[0], "month": key[1], "kind": key[2], "size": _n(left, "record", status)})
+    return root.get("root_plan"), out
+
+
+def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, skipped, scopes, token):
+    page = rows[offset:end]
+    result = {
+        "result_kind": "discover", "plan_ref": plan_id, "release_id": release_id, "snapshot": snapshot,
+        "filters": filters, "counts": page, "unknown_structure": unknown,
+        "returned": _n(len(page), "cell"), "total": _n(len(rows), "cell"), "continuation_token": token,
+        "proposals": [], "similarity": {"status": "not_evaluated", "reason": "no_query_text", "k": 0},
+        "coverage": {"execution": {"status": "complete" if not skipped else "budget_limited",
+                                   "skipped": skipped, "scopes": sorted(scopes)}},
+        # A template, not a ready call: the narrowing search needs its query text (F-11B-09).
+        "next_calls": [{"tool": "upms_search", "args": {"refines_plan": plan_id}, "requires": ["query_text"],
+                        "estimated_content_ref": None}],
+    }
+    lines = [f"[discover over {len(scopes)} scope(s); counts are eligible records by commit month (UTC),"
+             f" unit record; cells {offset + 1}-{end} of {len(rows)}; unknown structure:"
+             f" {unknown['value']} span(s) ({unknown['status']})]"]
+    lines += [f"- {r['scope']} {r['month']} {r['kind']}: {r['count']['value']} ({r['count']['status']})"
+              for r in page]
+    lines.append(f"[similarity proposals: none (no query text);"
+                 f" execution: {'complete' if not skipped else 'budget_limited'};"
+                 f"{' more cells: continue with next_calls;' if token else ''}"
+                 f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
+    return render(result), DATA_NOTICE + "\n" + "\n".join(lines)
 
 
 def discover(delivery, server_key, *, caller, connection_id, process_id, args, home_scope):
@@ -139,40 +234,67 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
     filters = check(args)
     detail = served_layer(args.get("detail"), ("index",), "index")
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
+    offset, expected, plan_id = 0, None, None
+    if args.get("continuation_token") is not None:
+        token = tokens.verify(server_key, args["continuation_token"], kind="continuation", tenant=tenant,
+                              principal=caller.principal, bind=caller.session_id)
+        page = token.extra or {}
+        if page.get("op") != PLAN_KIND or type(page.get("o")) is not int or not is_id(page.get("p")):
+            raise UpmsError("position_unsatisfied", reason="token")
+        offset, expected, plan_id = page["o"], page.get("f"), page["p"]
+        with read_snapshot(committer.conninfo) as conn:
+            row = conn.execute("SELECT fields FROM canonical.plan WHERE tenant_id = %s AND plan_id = %s",
+                               (tenant, plan_id)).fetchone()
+        if row is None or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id):
+            raise UpmsError("position_unsatisfied", reason="token")
+        filters = row[0].get("filters") or {}
     with read_snapshot(committer.conninfo) as conn:
         authz.require_scope(conn, caller, home_scope, "r")
+        # Every page counts again under current eligibility (§10.9); changed counts refuse the page.
         position, scopes, rows, unknown, skipped = count(conn, committer, caller, filters)
-    plan_id = record_plan(committer, caller, filters, home_scope, scopes, position, rows)
+    fingerprint = hashlib.sha256(render([[r["scope"], r["month"], r["kind"], r["count"]] for r in rows])
+                                 .encode("utf-8")).hexdigest()
+    if expected is not None and fingerprint != expected:
+        raise UpmsError("position_unsatisfied", reason="discover_projection_changed")
+    if plan_id is None:
+        plan_id = record_plan(committer, caller, filters, home_scope, scopes, position)
 
     def build(bound, release_id):
         snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                                 scopes=sorted(scopes), position=position)
-        result = {
-            "result_kind": "discover", "plan_ref": plan_id, "release_id": release_id, "snapshot": snapshot,
-            "filters": filters, "counts": rows, "unknown_structure": unknown,
-            "proposals": [], "similarity": {"status": "not_evaluated", "reason": "no_query_text", "k": 0},
-            "coverage": {"execution": {"status": "complete" if not skipped else "budget_limited",
-                                       "skipped": skipped, "scopes": sorted(scopes)}},
-            "next_calls": [{"tool": "upms_search", "args": {"refines_plan": plan_id},
-                            "estimated_content_ref": None}],
-        }
-        lines = [f"[discover over {len(scopes)} scope(s); counts are eligible records, unit record;"
-                 f" unknown structure: {unknown['value']} span(s) ({unknown['status']})]"]
-        lines += [f"- {r['scope']} {r['month']} {r['kind']}: {r['count']['value']} ({r['count']['status']})"
-                  for r in rows]
-        lines.append(f"[similarity proposals: none (no query text); execution:"
-                     f" {'complete' if not skipped else 'budget_limited'}; capture gaps: {CAPTURE_GAP};"
-                     f" {SCOPE_NOTE}]")
-        rendering = DATA_NOTICE + "\n" + "\n".join(lines)
-        text = render(result)
-        need = delivery.sizer.count(text) + delivery.sizer.count(rendering)
-        if need > bound:
+
+        def token(end):
+            return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
+                                scopes=[], position=0, bind=caller.session_id,
+                                extra={"op": PLAN_KIND, "p": plan_id, "o": end, "f": fingerprint})
+
+        def size(parts):
+            return delivery.sizer.count(parts[0]) + delivery.sizer.count(parts[1])
+
+        whole = _page(rows, offset, len(rows), unknown, filters, plan_id, release_id, snapshot, skipped, scopes, None)
+        if size(whole) <= bound:
+            return Content(whole[1], [], "complete" if not skipped else "budget_limited", detail,
+                           {"items": len(rows) - offset}, result=whole[0], plan_ref=plan_id)
+        # The longest run of cells that fits, with a continuation for the rest (§10.10, T17).
+        lo, hi, best = offset, len(rows) - 1, None
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            parts = _page(rows, offset, mid, unknown, filters, plan_id, release_id, snapshot, skipped, scopes,
+                          token(mid))
+            if size(parts) <= bound:
+                lo, best = mid, parts
+            else:
+                hi = mid - 1
+        if best is None or lo == offset:
+            need = size(_page(rows, offset, offset + 1, unknown, filters, plan_id, release_id, snapshot, skipped,
+                              scopes, token(offset + 1)))
             raise NothingFits([{"tool": "upms_discover", "args": {"filters": filters, "max_content": need},
                                 "estimated_content_ref": need}], {"items": 0})
-        return Content(rendering, [], "complete" if not skipped else "budget_limited", detail,
-                       {"items": len(rows)}, result=text, plan_ref=plan_id)
+        return Content(best[1], [], "cut", detail, {"items": lo - offset},
+                       [{"tool": "upms_discover", "args": {"continuation_token": token(lo)},
+                         "estimated_content_ref": None}], result=best[0], plan_ref=plan_id)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="discover",
-                         class_limit=search.CLASS_CAPS["orientation"][2] if caller.session_id else 1 << 30,
+                         class_limit=search.CLASS_CAPS[CLASS][2] if caller.session_id else 1 << 30,
                          max_content=max_content, task_ref=task_ref, scopes=sorted(scopes),
                          home_scope=home_scope, build=build)

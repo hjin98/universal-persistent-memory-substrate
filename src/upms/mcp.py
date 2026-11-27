@@ -163,7 +163,7 @@ TOOLS = [
          "min_position": {}, "page_size": {}, "request_id": {}, "refines_plan": {}, **_READ_OPTIONS},
          "required": ["query_text"]}},
     {"name": "upms_discover", "description": _DATA,
-     "inputSchema": {"type": "object", "properties": {"filters": {}, "detail": {"enum": ["index"]},
+     "inputSchema": {"type": "object", "properties": {"filters": {}, "detail": _READ_OPTIONS["detail"],
                                                       "task_ref": {}, "max_content": {}}}},
 ]
 

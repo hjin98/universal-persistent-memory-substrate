@@ -1489,11 +1489,13 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                         server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                         scopes=sorted(scopes), position=reached))
             refined = _refined(conn, tenant, caller, args.get("refines_plan"))
-        extra = None
-        if refined is not None:
-            from . import discover
-            # Narrowing records the plan it refines and the cells it leaves unexplored (R14 items 3, 4).
-            extra = {"refines_plan": args["refines_plan"], "unexplored": discover.unexplored(refined, request.filters)}
+            extra = None
+            if refined is not None:
+                from . import discover
+                # Narrowing records the plan it refines, its root discover plan, and what it leaves
+                # unexplored, counted now under current eligibility (R14 items 3, 4; F-11B-01 to -03).
+                root, left = discover.unexplored(conn, committer, caller, refined, request.filters)
+                extra = {"refines_plan": args["refines_plan"], "root_plan": root, "unexplored": left}
         plan = record_plan(committer, caller, request, compiled, home_scope, scopes, conf, extra)
     caps = CLASS_CAPS[request.consequence_class]
     class_limit = caps[2] if caller.session_id else 1 << 30
@@ -1861,4 +1863,11 @@ def _rendering(plan, request, outcome, exact, props, items, total, events, absen
                         for s in outcome.skipped) or "none"
     lines.append(f"[execution: {total['status']}; events: {','.join(events) or 'none'}; skipped: {skipped};"
                  f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
+    left = plan.fields.get("unexplored") or []
+    if left:
+        # What the narrowing did not pursue is a limitation the agent reads in text (F-49, F-54).
+        parts = "; ".join(f"{u['scope']} {u['month']} {u['kind']} {u['size']['value']} ({u['size']['status']})"
+                          for u in left[:20])
+        more = f"; and {len(left) - 20} more cells" if len(left) > 20 else ""
+        lines.append(f"[unexplored after narrowing plan {plan.fields.get('refines_plan')}: {parts}{more}]")
     return "\n".join(lines)

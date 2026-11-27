@@ -688,3 +688,19 @@ Untested (round nine, R9-3): APPEND with an excluded record, a rendering of an e
 
 `test_overview`'s refusal of `chunk: "slice"` is now `plan_invalid{reason: chunk}`, a chunk being a number.
 
+#### Increment 11b repairs from the Claude review (not independent)
+
+The review (`workplans/active/UPMS_Slice_1a_Core_Increment_11b_Claude_Review.md`) recommended NO-PASS on F-11B-01 to -07 and raised SC-11B-01 (the query-less similarity sample, for the owner). The mutant run at `d33326e` killed 9 of 9 (`tests/review_mutants_result_increment_11b.md`).
+
+| Finding | Test (`tests/test_increment11b_db.py`, class `RepairsOne`) | Mutant |
+| --- | --- | --- |
+| F-11B-01 a second narrowing keeps its root | `test_F01_a_second_narrowing_still_reports_what_the_first_left_out` | `c11b_root_not_carried` |
+| F-11B-02 a filter inside a cell; F-11B-03 counted now | `test_F02_a_filter_inside_a_cell_reports_what_it_left_out_and_F03_counts_now` | `c11b_unexplored_empty`, `c11b_counts_ignore_eligibility` |
+| F-11B-04 the text carries the unexplored parts | the F01 test | `c11b_unexplored_not_in_text` |
+| F-11B-05 neighbours count whole chunks | `test_F05_neighbours_count_chunks_on_one_long_span` | `c11b_neighbors_ignored` |
+| F-11B-06 a chunk at `full` | `test_F06_a_chunk_at_full_returns_the_revision` | `c11b_chunk_refused_at_full` |
+| F-11B-07 `discover` pages | `test_F07_discover_pages_its_cells_with_a_continuation` | `c11b_discover_unpaged` |
+| F-11B-12 V-46 three months by two kinds; the unknown count | `test_V46_three_months_by_two_kinds_against_a_reference`, `test_F12_the_unknown_structure_count_has_its_value` | `c11b_month_dropped`, `c11b_unknown_uncounted` |
+
+F-11B-08 (the `detail` enum), F-11B-09 (the next call marked as a template needing `query_text`) and F-11B-10 (the no-fit next call keeps the target) are repaired without tests. X31(n) and C-10.7-3 stay unevidenced until SC-11B-01 is answered.
+
