@@ -633,3 +633,17 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_6_Claude_R
 | R6-6 the group-cut test is deterministic | `RepairsFive.test_R4_3_a_cap_cut_never_separates_a_rendering_from_its_source` (one block, cap 1, a plain source after the pair whose rendering sorts after its source) | `c11a_r5_cursor_inside_group` |
 
 `c11a_r3_generation_never_stops` was re-anchored on the new cap check. Skipped parts now also carry `candidates` (null where it does not apply).
+
+#### Increment 11a repairs from the seventh Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_7_Claude_Review.md`) recommended NO-PASS on R7-1, the rest of R6-1.
+
+| Finding | Test (`tests/test_increment11a_db.py` unless named) | Mutant |
+| --- | --- | --- |
+| R6-1, R7-1 a stopped coordination population shows nothing of hidden records | `RepairsSix.test_R6_1_R7_1_a_stopped_coordination_population_shows_nothing_of_hidden_records` (two worlds, before and after an embargoed record, in a tenant of its own) | `c11a_r7_hidden_count` (now: the stop checked before the reader's filter, without the check before the rows) |
+| R7-2 an unordered trim counts after the group cut | `RepairsFive.test_R7_2_an_unordered_trim_counts_after_the_group_cut` | `c11a_r8_trim_count_before_cut` |
+| R7-3 the stated texts | I-207, the `_blocks` docstring and owner questions 16 §9 corrected | — |
+| R7-4 tests | the R7-1 test compares two worlds; the R7-2 test reaches the group back-off. The 256-item first block and the doubling itself are pinned by no test (cost only) | — |
+
+`RepairsFive.test_R6_1_a_stopped_coordination_population_counts_no_hidden_record` was replaced by the two-world test. `c11a_r7_unordered_trim_silent` was re-anchored.
+The similarity route now reads and names only A segments that hold some span of the reader's population (O-1, from the round's observation); no test builds an A segment of hidden records only. `RepairsOne.test_F03_the_work_budget_stops_inside_a_route` now passes the deadline on the first canonical read, in the delta scan, instead of counting clock calls.

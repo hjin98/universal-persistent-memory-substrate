@@ -12,6 +12,7 @@ before candidates are read, under the foreground lane and the disk reserve.
 from __future__ import annotations
 
 import hashlib
+import bisect
 import math
 import re
 import time
@@ -682,17 +683,27 @@ def _coordination_population(conn, committer, caller, scopes, filters, bound, ou
         (tenant, list(scopes), bound, bound)).fetchall()
     found = []
     time_filter = filters.get("time")
+
+    def stopped(halt):
+        # Named the same whatever hidden rows exist: no scope, no count, and the check runs once
+        # before the rows and then only at rows the reader may read (R6-1, R7-1; F-46 item 2).
+        out.skipped.append({"route": "coordination", "scope": None, "part": "coordination records",
+                            "spans": None, "records": None, "reason": halt})
+        out.complete = False
+        out.records_complete = False
+        note(halt)
+
+    halt = stop()
+    if halt is not None:
+        stopped(halt)
+        return found
     for revision, scope, kind, status, key_id, sealed, position, at, classes in rows:
-        halt = stop()
-        if halt is not None:
-            out.skipped.append({"route": "coordination", "scope": scope, "part": "coordination records",
-                                "spans": None, "records": None, "reason": halt})   # rows not yet filtered for the reader (R6-1)
-            out.complete = False
-            out.records_complete = False
-            note(halt)
-            break
         if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):
             continue
+        halt = stop()
+        if halt is not None:
+            stopped(halt)
+            break
         if "source_classes" in filters and not set(classes) & set(filters["source_classes"]):
             continue
         if time_filter is not None:
@@ -747,7 +758,7 @@ def _blocks(items):
     a budget stop usually finds a complete earlier block to keep (R5-1). Each block repeats every
     member's fixed work over the segments it touches (a connection, the key check, a segment
     decode), so a window over N items has about log2(N / FIRST_BLOCK_ITEMS) + 1 blocks of that
-    work (R3-4, R6-3)."""
+    work up to about 32,500 items, and one more per ``BLOCK_ITEMS`` beyond (R3-4, R6-3, R7-3)."""
     block, allowed = [], max(1, min(FIRST_BLOCK_ITEMS, BLOCK_ITEMS))
     for item in items:
         if block and item[1] != block[-1][1] and len(block) >= allowed:
@@ -1002,10 +1013,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     # The cap holds in every window. An unordered window has no later window, so what it trims is
     # named in coverage (a stated limit, I-207; R5-1, R6-5).
     trimmed = len(ordered_keys) > CANDIDATE_CAP
-    if trimmed and unordered:
-        out.skipped.append({"route": "candidate generation", "scope": None,
-                            "part": "checked candidates after the cap", "spans": None, "records": None,
-                            "candidates": len(ordered_keys) - CANDIDATE_CAP, "reason": "candidate_cap"})
+    checked = len(ordered_keys)
     inside = False
     if trimmed:
         out.capped = True
@@ -1014,6 +1022,11 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             cut -= 1
         inside = cut == 0          # one group alone over the cap: cut inside it, and resume inside it (R5-5)
         ordered_keys = ordered_keys[:cut or CANDIDATE_CAP]
+        if unordered:
+            # Counted after the cut, which may end before the cap at a group's end (R7-2).
+            out.skipped.append({"route": "candidate generation", "scope": None,
+                                "part": "checked candidates after the cap", "spans": None, "records": None,
+                                "candidates": checked - len(ordered_keys), "reason": "candidate_cap"})
     if out.capped:
         note("candidate_cap")
         out.complete = False
@@ -1116,6 +1129,13 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     continue
                 population = {s.ref for s in snapshot.spans}
                 renderings = {s.revision for s in snapshot.spans if s.original_revision is not None}
+                positions = sorted(s.position for s in snapshot.spans)
+
+                def covers(segment, positions=positions):
+                    # A segment holding nothing of the reader's population is neither read nor
+                    # named, so a problem segment of hidden records shows nothing (O-1, F-46 item 2).
+                    at = bisect.bisect_left(positions, segment.first)
+                    return at < len(positions) and positions[at] <= segment.last
 
                 def eligible(locator, population=population, renderings=renderings):
                     return (all((locator.revision, no) in population for no, *_ in locator.spans)
@@ -1123,6 +1143,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                 try:
                     for segment, problem, segment_rows in similarity.published_vectors(
                             conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible):
+                        if not covers(segment):
+                            continue
                         if budget_only() is not None:
                             problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                              "spans": None, "reason": "work_budget"})

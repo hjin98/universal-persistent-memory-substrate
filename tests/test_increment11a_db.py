@@ -375,9 +375,17 @@ class RepairsOne(SearchCase):
         self.build()
         for k in range(6):
             self.put(f"{w} delta {k}")             # unindexed: scanned canonically, span by span
-        ticks = iter(range(10 ** 6))
-        fake = type("Clock", (), {"monotonic": staticmethod(lambda: next(ticks) * 0.3)})
-        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), self.one_block():
+        # The clock passes the deadline on the first canonical read, which is in the delta scan
+        # (scanned before the segments), so the stop must come from the scan's own checkpoint.
+        now = [0.0]
+        fake = type("Clock", (), {"monotonic": staticmethod(lambda: now[0])})
+        native = self.jobs.read
+
+        def read(conn, span):
+            now[0] = 10 ** 6
+            return native(conn, span)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), self.one_block(), \
+                patch.object(self.jobs, "read", read):
             envelope, result, _ = self.search(query_text=w)
         skipped = result["coverage"]["execution"]["skipped"]
         inside = [s for s in skipped if s["reason"] == "work_budget" and s["part"] == "E1 delta"]
@@ -886,27 +894,6 @@ class RepairsFive(SearchCase):
         self.assertEqual(sorted(seen), sorted(sources))
         self.assertFalse(set(seen) & set(renderings))
 
-    def test_R6_1_a_stopped_coordination_population_counts_no_hidden_record(self):
-        w = word()
-        hidden = self.create(key=f"label {w} a", kind="commitment", value=f"deliver the {w} report")
-        self.create(key=f"label {w} b", kind="commitment", value=f"review the {w} report")
-        self.embargo(hidden["revision_id"])
-        now, fake = self.frozen()
-        native = search._population
-
-        def population(*args, **kwargs):
-            out = native(*args, **kwargs)
-            now[0] = 10 ** 6        # the budget runs out before the coordination population
-            return out
-        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(search, "_population", population):
-            _, result, _ = self.search(query_text=w)
-        parts = [s for s in result["coverage"]["execution"]["skipped"]
-                 if s["route"] == "coordination" and s["part"] == "coordination records"]
-        self.assertTrue(parts, result["coverage"]["execution"]["skipped"])
-        # The rows were not yet filtered for this reader: no count of them is shown (F-46 item 2).
-        self.assertIsNone(parts[0]["records"])
-
     def test_R6_2_identifier_hits_keyed_ahead_do_not_shorten_windows(self):
         w = word()
         plain = [self.put(f"{w} plain {k}") for k in range(6)]
@@ -938,3 +925,61 @@ class RepairsFive(SearchCase):
         self.assertIn("candidate_cap", execution["events"])
         trimmed = [s for s in execution["skipped"] if s["part"] == "checked candidates after the cap"]
         self.assertTrue(trimmed and trimmed[0]["candidates"] == 1, execution["skipped"])
+
+    def test_R7_2_an_unordered_trim_counts_after_the_group_cut(self):
+        plain = self.put("a plain named record")
+        source = self.put("He fixed it yesterday at the office.")
+        rendering = self.rendering(source)
+        self.build()
+        now, fake = self.frozen()
+        native = search._identifiers
+
+        def identifiers(*args, **kwargs):
+            native(*args, **kwargs)
+            now[0] = 10 ** 6        # the budget runs out before the first block
+        # Keys: plain < source < its rendering, the last two one group. A cap of two falls inside
+        # that group, so the cut keeps one and trims two (R7-2).
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "_identifiers", identifiers):
+            _, result, _ = self.search(query_text=f"{plain} {source} {rendering}")
+        execution = result["coverage"]["execution"]
+        self.assertEqual(result["groups"]["exact"], [plain])
+        trimmed = [s for s in execution["skipped"] if s["part"] == "checked candidates after the cap"]
+        self.assertTrue(trimmed and trimmed[0]["candidates"] == 2, execution["skipped"])
+
+
+class RepairsSix(SearchCase):
+    """Repairs from the sixth and seventh (Claude) review rounds, not independent: R6-1, R7-1.
+    A class of its own, so its tenant holds no other coordination record."""
+
+    def stopped_search(self, w):
+        now = [0.0]
+        fake = type("Clock", (), {"monotonic": staticmethod(lambda: now[0])})
+        native = search._population
+
+        def population(*args, **kwargs):
+            out = native(*args, **kwargs)
+            now[0] = 10 ** 6        # the budget runs out before the coordination population
+            return out
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search, "_population", population):
+            _, result, text = self.search(query_text=w)
+        execution = result["coverage"]["execution"]
+        parts = [s for s in execution["skipped"] if s["route"] == "coordination"]
+        return parts, execution["coordination_records"], text
+
+    def test_R6_1_R7_1_a_stopped_coordination_population_shows_nothing_of_hidden_records(self):
+        w = word()
+        self.put(f"{w} authored text")
+        self.build()
+        without = self.stopped_search(w)
+        hidden = self.create(key=f"label {w}", kind="commitment", value=f"deliver the {w} report")
+        self.embargo(hidden["revision_id"])
+        with_hidden = self.stopped_search(w)
+        # The two worlds differ only by a record this reader may not read: coverage is the same,
+        # its presence, scope, count and status alike (F-46 item 2, D2 §7.2 item 3, T167).
+        self.assertEqual(without[0], with_hidden[0])
+        self.assertEqual(without[1], with_hidden[1])
+        self.assertTrue(without[0] and without[0][0]["scope"] is None and without[0][0]["records"] is None,
+                        without[0])
+
