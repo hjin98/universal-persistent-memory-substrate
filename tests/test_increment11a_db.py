@@ -427,7 +427,7 @@ class RepairsOne(SearchCase):
         self.assertEqual(result["groups"]["exact"], [])
         self.assertIsNone(result["absence"])
         self.assertIn({"route": "similarity", "scope": None, "part": "A", "spans": None, "reason": "model_unbound",
-                       "records": None, "chunks": None}, result["coverage"]["execution"]["skipped"])
+                       "records": None, "chunks": None, "candidates": None}, result["coverage"]["execution"]["skipped"])
         self.assertIn("similarity A: model_unbound", text)
         self.assertTrue(result["coverage"]["processing"]["unprocessed"]["embedding"])
         self.assertEqual(result["coverage"]["availability"]["unavailable_bytes"]["status"], "not_evaluated")
@@ -789,13 +789,13 @@ class RepairsFive(SearchCase):
     def test_R5_1_a_stop_in_the_first_window_offers_a_continuation(self):
         w = word()
         revisions = self.five(w)
-        # Blocks grow from one group, so wherever the budget runs out, an earlier block is
+        # Blocks grow (here from one item), so wherever the budget runs out, an earlier block is
         # complete and the window resumes after it (R5-1): every read is a possible stop.
         for at in (1, 2, 3):
             with self.subTest(at=at):
                 fake, read = self.stopping_reads(at)
                 with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                        patch.object(self.jobs, "read", read):
+                        patch.object(search, "FIRST_BLOCK_ITEMS", 1), patch.object(self.jobs, "read", read):
                     _, first, _ = self.search(query_text=w)
                     self.assertIn("work_budget", first["coverage"]["execution"]["events"])
                     self.assertIsNotNone(first["continuation_token"])
@@ -824,7 +824,7 @@ class RepairsFive(SearchCase):
         self.assertEqual(execution["total"]["status"], "lower_bound")
         self.assertIsNone(result["continuation_token"])
         for part in execution["skipped"]:                         # every field present (R4-6)
-            self.assertTrue({"records", "chunks"} <= part.keys(), part)
+            self.assertTrue({"records", "chunks", "candidates"} <= part.keys(), part)
         self.assertIn("withheld_as_exact_elsewhere", execution["similarity"])
 
     def test_R4_1_a_stop_inside_a_block_resumes_at_the_first_undecided_key(self):
@@ -869,18 +869,72 @@ class RepairsFive(SearchCase):
         self.assertEqual(len(seen), len(set(seen)))
 
     def test_R4_3_a_cap_cut_never_separates_a_rendering_from_its_source(self):
-        # Sources with renderings that match only in copied text. Revision IDs are random, so
-        # pairs are made until one rendering sorts after its source: with a cap of one, a cut
-        # falls after every source, so that rendering is left behind unless cuts end groups.
+        # Sources with renderings that match only in copied text; pairs are made until one
+        # rendering sorts after its source, then one more plain source follows. In one block with a
+        # cap of one, every window trims after its first source, so a cut falls after each source
+        # but the last: the rendering is left behind unless every cut ends its group (R6-6).
         sources, renderings = [], []
-        while len(sources) < 2 or not any(r > s for s, r in zip(sources, renderings)):
+        while not any(r > s for s, r in zip(sources, renderings)):
             self.assertLess(len(sources), 30)
             sources.append(self.put(f"He fixed it yesterday at the office, case {len(sources)}."))
             renderings.append(self.rendering(sources[-1]))
+        sources.append(self.put("He fixed it yesterday at the office, the last case."))
         self.build()
-        for cap in (1, 2):
-            with self.subTest(cap=cap), patch.object(search, "CANDIDATE_CAP", cap):
-                _, first, _ = self.search(query_text="fixed yesterday")
-                seen, _ = self.walk_from(first)
-                self.assertEqual(sorted(seen), sorted(sources))
-                self.assertFalse(set(seen) & set(renderings))
+        with patch.object(search, "CANDIDATE_CAP", 1), self.one_block():
+            _, first, _ = self.search(query_text="fixed yesterday")
+            seen, _ = self.walk_from(first)
+        self.assertEqual(sorted(seen), sorted(sources))
+        self.assertFalse(set(seen) & set(renderings))
+
+    def test_R6_1_a_stopped_coordination_population_counts_no_hidden_record(self):
+        w = word()
+        hidden = self.create(key=f"label {w} a", kind="commitment", value=f"deliver the {w} report")
+        self.create(key=f"label {w} b", kind="commitment", value=f"review the {w} report")
+        self.embargo(hidden["revision_id"])
+        now, fake = self.frozen()
+        native = search._population
+
+        def population(*args, **kwargs):
+            out = native(*args, **kwargs)
+            now[0] = 10 ** 6        # the budget runs out before the coordination population
+            return out
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search, "_population", population):
+            _, result, _ = self.search(query_text=w)
+        parts = [s for s in result["coverage"]["execution"]["skipped"]
+                 if s["route"] == "coordination" and s["part"] == "coordination records"]
+        self.assertTrue(parts, result["coverage"]["execution"]["skipped"])
+        # The rows were not yet filtered for this reader: no count of them is shown (F-46 item 2).
+        self.assertIsNone(parts[0]["records"])
+
+    def test_R6_2_identifier_hits_keyed_ahead_do_not_shorten_windows(self):
+        w = word()
+        plain = [self.put(f"{w} plain {k}") for k in range(6)]
+        named = [self.put(f"a later named record {k}") for k in range(3)]
+        self.build()
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "FIRST_BLOCK_ITEMS", 1):
+            _, first, _ = self.search(query_text=" ".join([w] + named))
+            seen, _ = self.walk_from(first)
+            windows = self._walks
+        self.assertEqual(sorted(seen), sorted(plain + named))
+        self.assertEqual(len(seen), len(set(seen)))
+        # Two candidates per window: about five windows, not one per group.
+        self.assertLessEqual(windows, 6, windows)
+
+    def test_R6_5_an_unordered_window_keeps_the_cap_and_names_what_it_trims(self):
+        named = [self.put(f"a named record {k}") for k in range(3)]
+        self.build()
+        now, fake = self.frozen()
+        native = search._identifiers
+
+        def identifiers(*args, **kwargs):
+            native(*args, **kwargs)
+            now[0] = 10 ** 6        # the budget runs out before the first block
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "_identifiers", identifiers):
+            _, result, _ = self.search(query_text=" ".join(named))
+        execution = result["coverage"]["execution"]
+        self.assertEqual(len(result["groups"]["exact"]), 2)
+        self.assertIn("candidate_cap", execution["events"])
+        trimmed = [s for s in execution["skipped"] if s["part"] == "checked candidates after the cap"]
+        self.assertTrue(trimmed and trimmed[0]["candidates"] == 1, execution["skipped"])

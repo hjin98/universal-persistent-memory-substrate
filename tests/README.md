@@ -618,3 +618,18 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_5_Claude_R
 
 `RepairsFive.test_R4_1_a_stop_in_the_only_block_keeps_what_it_checked` was replaced by the two R5-1 tests, since blocks of one group make that layout impossible; the R4-1 resume test was renamed `test_R4_1_a_stop_inside_a_block_resumes_at_the_first_undecided_key`.
 `RepairsOne.test_F03_the_work_budget_stops_inside_a_route` and `RepairsFive.test_R3_8_coordination_matching_stops_at_the_checkpoint` test a checkpoint inside one block, so they generate in one block (`SearchCase.one_block`).
+
+#### Increment 11a repairs from the sixth Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_6_Claude_Review.md`) recommended NO-PASS on R6-1. Blocks now grow by items from `FIRST_BLOCK_ITEMS` (256), so tests of block growth patch it to 1.
+
+| Finding | Test (`tests/test_increment11a_db.py` unless named) | Mutant |
+| --- | --- | --- |
+| R6-1 a stopped coordination population counts no hidden record | `RepairsFive.test_R6_1_a_stopped_coordination_population_counts_no_hidden_record` (an embargoed record; the budget runs out before the population) | `c11a_r7_hidden_count` |
+| R6-2 only candidates generation reached count toward the cap | `RepairsFive.test_R6_2_identifier_hits_keyed_ahead_do_not_shorten_windows` | `c11a_r7_cap_counts_ahead` |
+| R6-3 blocks grow from 256 items | `RepairsFive.test_R5_1_a_stop_in_the_first_window_offers_a_continuation` (growth from one item) | `c11a_r6_blocks_not_growing` (re-anchored) |
+| R6-4 the stated limit and the owner question | I-207 and owner questions 16 §9 restated | — |
+| R6-5 an unordered window keeps the cap and names its trim | `RepairsFive.test_R6_5_an_unordered_window_keeps_the_cap_and_names_what_it_trims` | `c11a_r7_unordered_trim_silent` |
+| R6-6 the group-cut test is deterministic | `RepairsFive.test_R4_3_a_cap_cut_never_separates_a_rendering_from_its_source` (one block, cap 1, a plain source after the pair whose rendering sorts after its source) | `c11a_r5_cursor_inside_group` |
+
+`c11a_r3_generation_never_stops` was re-anchored on the new cap check. Skipped parts now also carry `candidates` (null where it does not apply).

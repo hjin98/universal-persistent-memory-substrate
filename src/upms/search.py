@@ -682,11 +682,11 @@ def _coordination_population(conn, committer, caller, scopes, filters, bound, ou
         (tenant, list(scopes), bound, bound)).fetchall()
     found = []
     time_filter = filters.get("time")
-    for number, (revision, scope, kind, status, key_id, sealed, position, at, classes) in enumerate(rows):
+    for revision, scope, kind, status, key_id, sealed, position, at, classes in rows:
         halt = stop()
         if halt is not None:
             out.skipped.append({"route": "coordination", "scope": scope, "part": "coordination records",
-                                "spans": None, "records": len(rows) - number, "reason": halt})
+                                "spans": None, "records": None, "reason": halt})   # rows not yet filtered for the reader (R6-1)
             out.complete = False
             out.records_complete = False
             note(halt)
@@ -738,19 +738,21 @@ def _span_key(span, spans):
     return (span.position, span.revision, span.revision)
 
 
+FIRST_BLOCK_ITEMS = 256  # a window's first block; each next block doubles, up to BLOCK_ITEMS (I-207)
+
+
 def _blocks(items):
-    """Cut the ordered stream into blocks, never inside one group. The first block of a window
-    holds one group and each next block twice as many, up to about ``BLOCK_ITEMS`` items, so a
-    budget stop almost always finds a complete earlier block to keep (R5-1); the cost is about
-    log2 of the block count in repeated segment decoding (R3-4)."""
-    block, groups, allowed = [], 0, 1
+    """Cut the ordered stream into blocks, never inside one group. A window's first block holds
+    about ``FIRST_BLOCK_ITEMS`` items and each next block twice as many, up to ``BLOCK_ITEMS``, so
+    a budget stop usually finds a complete earlier block to keep (R5-1). Each block repeats every
+    member's fixed work over the segments it touches (a connection, the key check, a segment
+    decode), so a window over N items has about log2(N / FIRST_BLOCK_ITEMS) + 1 blocks of that
+    work (R3-4, R6-3)."""
+    block, allowed = [], max(1, min(FIRST_BLOCK_ITEMS, BLOCK_ITEMS))
     for item in items:
-        new_group = not block or item[1] != block[-1][1]
-        if new_group and block and (groups >= allowed or len(block) >= BLOCK_ITEMS):
+        if block and item[1] != block[-1][1] and len(block) >= allowed:
             yield block
-            block, groups, allowed = [], 0, min(allowed * 2, max(BLOCK_ITEMS, 1))
-        if new_group:
-            groups += 1
+            block, allowed = [], min(allowed * 2, max(BLOCK_ITEMS, 1))
         block.append(item)
     if block:
         yield block
@@ -953,7 +955,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             stopped_early = True
             break
         frontier = block[-1][:3]
-        if len(out.hits) >= CANDIDATE_CAP and index_of_block + 1 < len(blocks):
+        # Only candidates generation has reached count toward the cap: identifier hits keyed past
+        # this block wait for their own block (R6-2).
+        if (sum(1 for revision in out.hits if keys[revision] <= frontier) >= CANDIDATE_CAP
+                and index_of_block + 1 < len(blocks)):
             # Generation stops after the block that reached the cap (D4 §16); what it did not
             # reach is named, and the continuation resumes there.
             stopped_early = True
@@ -994,9 +999,13 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     # The window: the first CANDIDATE_CAP candidates by key, never cut inside a group; the rest
     # wait for the continuation.
     ordered_keys = sorted(keys[revision] for revision in out.hits)
-    # An unordered window has no later window, so it is never trimmed: what it checked is all
-    # released (R5-1).
-    trimmed = len(ordered_keys) > CANDIDATE_CAP and not unordered
+    # The cap holds in every window. An unordered window has no later window, so what it trims is
+    # named in coverage (a stated limit, I-207; R5-1, R6-5).
+    trimmed = len(ordered_keys) > CANDIDATE_CAP
+    if trimmed and unordered:
+        out.skipped.append({"route": "candidate generation", "scope": None,
+                            "part": "checked candidates after the cap", "spans": None, "records": None,
+                            "candidates": len(ordered_keys) - CANDIDATE_CAP, "reason": "candidate_cap"})
     inside = False
     if trimmed:
         out.capped = True
@@ -1182,6 +1191,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     for part in out.skipped:
         part.setdefault("records", None)
         part.setdefault("chunks", None)
+        part.setdefault("candidates", None)
     if out.similarity is not None:
         out.similarity.setdefault("withheld_as_exact_elsewhere", None)
     out.elapsed = clock() - started
