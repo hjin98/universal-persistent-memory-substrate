@@ -723,3 +723,5 @@ R2-03 (one engine deadline) and R2-07 to -09 are repaired without dedicated test
 
 **Observation for 11a's independent review:** a `search` answer with even one exact item does not fit orientation's 1,500 reference tokens, narrowing or not (`fit_page` finds no page), so an orientation-class search that finds anything is answered envelope-only `budget_limited`. The R2-01 test therefore runs at recall.
 
+At `5fee060` the wider module set ran 282 tests, all OK (`.dev/logs/wt11b_t2.log`), and 19 of 20 `c11b_` mutants were killed (`tests/review_mutants_result_increment_11b_r2.md`). `c11b_r2_language_case` survived because the test's root had no language filter; the root now filters `en` and the narrowing `EN`, and the rerun kills it (`tests/review_mutants_result_increment_11b_r2b.md`).
+

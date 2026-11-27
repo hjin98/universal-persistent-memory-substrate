@@ -392,11 +392,13 @@ class RepairsTwo(SearchCase):
         self.dated(late, "2026-10-31T20:00:00-10:00")          # 2026-11-01 06:00 UTC
         self.put(f"{w} english")
         self.build()
-        _, root, _ = self.discover(filters={"kinds": ["event"], "time": {"from": "2026-10-01T00:00:00+00:00"}})
+        _, root, _ = self.discover(filters={"kinds": ["event"], "languages": ["en"],
+                                            "time": {"from": "2026-10-01T00:00:00+00:00"}})
         months = {c["month"] for c in root["counts"]}
         self.assertIn("2026-11", months)
         _, narrowed, _ = self.search(query_text=w, filters={"languages": ["EN"]}, refines_plan=root["plan_ref"])
-        # The root's kind filter holds inside the narrowing, and EN matches en: nothing left out.
+        # The root's kind and language filters hold inside the narrowing, and EN matches en (the
+        # merge folds case, as the population does): nothing left out.
         self.assertEqual(narrowed["coverage"]["execution"]["unexplored"]["cells_total"], 0)
 
     def test_R2_05_unknown_structure_counts_spans_not_yet_indexed(self):
