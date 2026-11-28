@@ -800,3 +800,15 @@ Notes on the tests:
 - **Specification only.** SC-I11AR4-01 is the specification's (D4 0.54 R-35); the code already cut inside an oversized group. F-I11AR4-03 and -05 are the evidence's and the change maps'.
 - **Re-anchored.** `c11a_r10_recovery_page_size` and `c11a_d186r_escalate_without_structure` follow the changed recovery.
 - **Runs.** The affected modules: 306 tests OK (`.dev/logs/i11r_d186e_mod.log`). 21 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186d.md`).
+
+**Astra round five** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_5_Astra_Review.md`, independent) recommended NO-PASS for both, and judged the deferred escalation an acceptable 11a limit. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| SC-I11AR5-01 a search's `task_ref` over 32 reference tokens is refused; at the bound, in the densest text, the recovery call still fits | `OwnerD186.test_SC_I11AR5_01_a_task_reference_over_its_token_bound_is_refused`, `OwnerD186.test_F_I11AR4_01_a_recovery_keeps_the_callers_task` | `c11a_r5a_task_ref_unbounded` |
+| F-I11AR5-01 a recovery allows for the re-issued page | `OwnerD186.test_F_I11AR5_01_a_recovery_allows_for_the_reissued_page` | `c11a_r5a_no_reissue_margin` |
+| F-I11AR5-02 an inference refused for its tokens counts none | `OwnerD186.test_F_I11AR5_02_an_inference_refused_for_its_tokens_counts_none` | `c11a_r5a_refused_tokens_counted` |
+
+- **The recovery test's fixed task.** `test_F_I11AR4_01_a_recovery_keeps_the_callers_task` used a random 128-character reference, which made it depend on the sizer (Astra saw it fail). It now builds the densest reference at the token bound.
+- **Re-anchored.** `c11a_r4a_allowance_judged_last` and `c11a_d186_recovery_structure_ignored` follow the margin.
+- **Runs.** The affected modules: 309 tests OK (`.dev/logs/i11r_d186f_mod.log`). 24 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186e.md`).

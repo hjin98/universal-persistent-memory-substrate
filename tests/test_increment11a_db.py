@@ -1779,8 +1779,12 @@ class OwnerD186(SearchCase):
         w = word()
         target = self.put(f"{w} note")
         self.build()
-        # The longest task reference a call may carry: the re-issue still fits the envelope.
-        task = (new_id() * 6)[:128]
+        # A task reference at its token bound, as dense as text gets: the re-issue still fits the
+        # envelope (SC-I11AR5-01).
+        task = ""
+        while self.sizer.count(task + "\U0001f9ec") <= search.TASK_REF_TOKENS:
+            task += "\U0001f9ec"
+        self.assertGreater(self.sizer.count(task), search.TASK_REF_TOKENS - 4)
         envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1, task_ref=task)
         self.assertIsNone(result)
         call, = envelope["next_calls"]
@@ -1802,6 +1806,43 @@ class OwnerD186(SearchCase):
         self.assertIsNone(result)
         call, = envelope["next_calls"]
         self.assertEqual(call["call"], "escalate", call)
+
+    def test_SC_I11AR5_01_a_task_reference_over_its_token_bound_is_refused(self):
+        task = "\U0001f9ec" * 128             # 128 characters, far over the token bound
+        self.assertGreater(self.sizer.count(task), search.TASK_REF_TOKENS)
+        self.assertEqual(self.refusal(query_text=word(), task_ref=task), {"error": "plan_invalid", "reason": "task_ref"})
+
+    def test_F_I11AR5_01_a_recovery_allows_for_the_reissued_page(self):
+        w = word()
+        self.put(f"{w} note")
+        self.build()
+        measured, _, _ = self.search(query_text=w, page_size=1, task_ref=new_id())
+        memory, structure = measured["sizes"]["content_ref"], measured["sizes"]["structure_ref"]
+        # The allowance holds the measured page, but not with the re-issue's margin: the call is the
+        # owner's escalation, not a re-issue that may not fit.
+        with patch.object(self.inst.delivery, "initial_allowance", memory + structure + 1):
+            envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1, task_ref=new_id())
+        self.assertIsNone(result)
+        call, = envelope["next_calls"]
+        self.assertEqual(call["call"], "escalate", call)
+
+    def test_F_I11AR5_02_an_inference_refused_for_its_tokens_counts_none(self):
+        w = word()
+        self.put(f"{w} note")
+        self.build()
+        self.build(tier="A")
+        native = search.embedding.request_vector
+        calls = []
+
+        def inference(*args, **kwargs):
+            calls.append(1)
+            return native(*args, **kwargs)
+        with patch.object(search.embedding, "request_vector", inference):
+            _, result, _ = self.search(query_text=" ".join(["word"] * 2001), routes={"lexical": w},
+                                       consequence_class="orientation")
+        self.assertEqual(calls, [])
+        self.assertEqual(result["coverage"]["execution"]["similarity"]["reason"], "internal_tokens")
+        self.assertEqual(result["budget"]["internal_tokens"]["value"], 0)
 
     def test_F_I11AR4_04_an_answer_without_memory_text_names_its_content_parts(self):
         envelope, result, _ = self.search(query_text=word("absent"))
