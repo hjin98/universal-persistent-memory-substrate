@@ -112,6 +112,10 @@ def _coordination(conn, tenant, caller, scopes, filters, stop, bound=None):
         if "to" in time_filter and at > datetime.fromisoformat(time_filter["to"]):
             continue
         found.append((scope, _month(at)))
+    # The count's last check, at its end, whatever rows came last: a deadline passed by then is
+    # reported alike whether or not hidden rows followed it to a 256th-row check (F-I11AR2-01).
+    if (halted := stop()) is not None:
+        return found, halted
     return found, None
 
 
@@ -120,10 +124,11 @@ def _cap():
     return min(search.CLASS_CAPS[CLASS][0], search.WORK_BUDGET)
 
 
-def count(conn, committer, caller, filters, *, budget=None, clock=time.monotonic, bound=None, stop=None):
+def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=None, stop=None):
     """The cells, the unknown-structure span count and what was not evaluated, over E0, at commit
     positions up to ``bound`` when given. ``stop`` shares a caller's deadline (F-11B-R2-03)."""
     tenant = committer.tenant_id
+    clock = clock or time.monotonic
     if stop is None:
         deadline = clock() + (_cap() if budget is None else budget)
 
@@ -243,9 +248,12 @@ def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=
     return {"root_plan": root_id, "cells": cells[:UNEXPLORED_CELLS], "cells_total": len(cells),
             "by_scope_kind": [{"scope": k[0], "kind": k[1], "size": _n(v, "record", st)}
                               for k, (v, st) in sorted(summary.items(), key=lambda item: tuple(map(str, item[0])))],
-            "skipped": skipped, "next_calls": [{"tool": "upms_discover", "args": {"filters": root_filters},
-                                                "estimated_content_ref": None}] if len(cells) > UNEXPLORED_CELLS
-            else []}
+            # Beyond the listed cells, a cell's unexplored size is its root count less its narrowed
+            # count: the two calls give both (F-11B-R3-03).
+            "skipped": skipped, "next_calls": [
+                {"tool": "upms_discover", "args": {"filters": root_filters}, "estimated_content_ref": None},
+                {"tool": "upms_discover", "args": {"filters": merge(root_filters, request_filters)},
+                 "estimated_content_ref": None}] if len(cells) > UNEXPLORED_CELLS else []}
 
 
 def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, skipped, scopes, token):

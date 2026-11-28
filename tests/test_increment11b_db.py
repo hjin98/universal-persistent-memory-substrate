@@ -423,3 +423,124 @@ class RepairsTwo(SearchCase):
         envelope, _, _ = self.discover(continuation_token=token)
         self.assertEqual(envelope["error"], {"error": "position_unsatisfied", "reason": "discover_projection_changed"})
 
+
+
+class RepairsThree(SearchCase):
+    """Repairs from the third Claude review of 11b (not independent): F-11B-R3-01 and -03, and
+    F-I11AR2-01's rule in ``discover``'s coordination count. A tenant of its own, so the dated
+    months below hold only these records."""
+
+    discover = RepairsTwo.discover
+    dated = RepairsTwo.dated
+
+    def cell(self, narrowed, month, kind="event"):
+        left = narrowed["coverage"]["execution"]["unexplored"]
+        found = [c for c in left["cells"] if c["month"] == month and c["kind"] == kind]
+        return found[0]["size"] if found else None
+
+    def test_R3_01_a_narrowing_keeps_the_roots_filters_inside_its_cells(self):
+        w = word()
+        early = self.put(f"{w} early march")
+        self.dated(early, "2019-03-05T12:00:00+00:00")        # outside the root's time
+        late = self.put(f"{w} late march")
+        self.dated(late, "2019-03-25T12:00:00+00:00")          # inside the root, outside the request
+        self.build()
+        _, root, _ = self.discover(filters={"time": {"from": "2019-03-15T00:00:00+00:00",
+                                                     "to": "2019-03-31T23:59:59+00:00"}})
+        _, narrowed, _ = self.search(query_text=w, filters={"time": {"to": "2019-03-20T00:00:00+00:00"}},
+                                     refines_plan=root["plan_ref"])
+        # Root March: the late record. Under the root's time and the request's, nothing: one left out.
+        # Under the request's alone, the early record would count as pursued and hide it.
+        self.assertEqual(self.cell(narrowed, "2019-03"), {"value": 1, "unit": "record", "status": "exact"})
+
+    def test_R3_01_a_narrowing_takes_the_later_start_and_the_earlier_end(self):
+        w = word()
+        for day in (5, 15, 25):
+            revision = self.put(f"{w} may {day}")
+            self.dated(revision, f"2019-05-{day:02d}T12:00:00+00:00")
+        self.build()
+        _, root, _ = self.discover(filters={"time": {"from": "2019-05-01T00:00:00+00:00",
+                                                     "to": "2019-05-31T23:59:59+00:00"}})
+        _, narrowed, _ = self.search(query_text=w, filters={"time": {"from": "2019-05-10T00:00:00+00:00",
+                                                                     "to": "2019-05-20T00:00:00+00:00"}},
+                                     refines_plan=root["plan_ref"])
+        # Only the 15th is pursued: the 5th and the 25th are left out.
+        self.assertEqual(self.cell(narrowed, "2019-05"), {"value": 2, "unit": "record", "status": "exact"})
+
+    def test_R3_01_months_are_utc_months(self):
+        from datetime import datetime, timedelta, timezone
+        from upms import discover
+        # 21:00 on 31 July at UTC-6 is 03:00 on 1 August in UTC, and the reverse east of UTC.
+        self.assertEqual(discover._month(datetime(2019, 7, 31, 21, tzinfo=timezone(timedelta(hours=-6)))), "2019-08")
+        self.assertEqual(discover._month(datetime(2019, 8, 1, 2, tzinfo=timezone(timedelta(hours=5)))), "2019-07")
+
+    def test_R3_01_a_partly_stopped_narrowed_count_leaves_its_sizes_unknown(self):
+        from upms import discover
+        w = word()
+        event = self.put(f"{w} september note")
+        self.dated(event, "2019-09-10T12:00:00+00:00")
+        made = self.create(key=f"label {w}", kind="commitment", value=f"the {w} september commitment")
+        self.dated(made["revision_id"], "2019-09-12T12:00:00+00:00", table="coordination")
+        self.build()
+        window = {"time": {"from": "2019-09-01T00:00:00+00:00", "to": "2019-09-30T23:59:59+00:00"}}
+        _, root, _ = self.discover(filters=window)
+        native, calls = discover.count, []
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            if len(calls) % 2 == 0:
+                # The narrowed count stops at its coordination records, after counting the events.
+                with patch.object(discover, "_coordination", lambda *a, **k: ([], "work_budget")):
+                    return native(*args, **kwargs)
+            return native(*args, **kwargs)
+        with patch.object(discover, "count", side_effect=counted):
+            _, narrowed, _ = self.search(query_text=w, refines_plan=root["plan_ref"])
+        # The event cell was counted alike in both, but the narrowed count is a lower bound: its
+        # size is 0 and unknown, and it is listed. The coordination cell is missing from the
+        # stopped count: how much of it was pursued is unknown (F-11B-R2-04's partial paths).
+        self.assertEqual(self.cell(narrowed, "2019-09"), {"value": 0, "unit": "record", "status": "unknown"})
+        self.assertEqual(self.cell(narrowed, "2019-09", "coordination")["status"], "unknown")
+
+    def test_R3_03_past_the_listed_cells_both_counts_are_offered(self):
+        w = word()
+        for k in range(8):
+            revision = self.put(f"{w} month {k}")
+            self.dated(revision, f"2018-{k + 1:02d}-15T12:00:00+00:00")
+        self.build()
+        window = {"time": {"from": "2018-01-01T00:00:00+00:00", "to": "2018-12-31T23:59:59+00:00"}}
+        _, root, _ = self.discover(filters=window)
+        _, narrowed, _ = self.search(query_text=w, filters={"languages": ["de"]}, refines_plan=root["plan_ref"])
+        calls = narrowed["coverage"]["execution"]["unexplored"]["next_calls"]
+        self.assertEqual([c["args"]["filters"] for c in calls],
+                         [root["filters"], {**root["filters"], "languages": ["de"]}])
+
+
+class RepairsThreeHidden(SearchCase):
+    """F-I11AR2-01's rule in ``discover``: a tenant of its own, since it adds 257 coordination records."""
+
+    discover = RepairsTwo.discover
+
+    def stopped_counts(self, readable):
+        from upms import discover
+        now = [0.0]
+        fake = type("Clock", (), {"monotonic": staticmethod(lambda: now[0])})
+        native = discover.rendering.inactive
+
+        def inactive(conn, tenant, revisions):
+            if list(revisions) == [readable]:
+                now[0] = 10 ** 6     # the deadline passes at the readable record, nowhere else
+            return native(conn, tenant, revisions)
+        with patch.object(discover, "time", fake), patch.object(discover.rendering, "inactive", inactive):
+            _, result, _ = self.discover(filters={"kinds": ["coordination"]})
+        return result["counts"], result["coverage"]["execution"]
+
+    def test_F_I11AR2_01_trailing_hidden_rows_leave_a_stopped_count_unchanged(self):
+        w = word()
+        readable = self.create(key=f"label {w}", kind="commitment", value=f"deliver the {w} report")
+        without = self.stopped_counts(readable["revision_id"])
+        for k in range(256):
+            hidden = self.create(self.owner, key=f"hidden {w} {k}", kind="commitment", value=f"hidden {k}")
+            self.embargo(hidden["revision_id"])
+        with_hidden = self.stopped_counts(readable["revision_id"])
+        self.assertEqual(without, with_hidden)
+        self.assertEqual(without[1]["status"], "budget_limited", without)

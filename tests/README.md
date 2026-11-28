@@ -715,7 +715,7 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11b_Repairs_Claude_Rev
 | R2-01 the unexplored list is bounded | `test_R2_01_a_narrowing_over_many_cells_still_fits_and_summarizes` | `c11b_r2_unexplored_unbounded`, `c11b_unexplored_not_in_text` |
 | R2-02 every page counts again | `test_R2_02_every_page_counts_the_unexplored_parts_again` | — |
 | R2-04 a budget stop in the counts is named | `test_R2_04_a_budget_stop_in_the_unexplored_counts_is_named` | `c11b_r2_budget_stop_silent` |
-| R2-05 a filtered root, UTC months, case-blind languages | `test_R2_05_a_narrowing_inside_a_filtered_root_and_utc_months` | `c11b_r2_language_case` |
+| R2-05 case-blind languages (the filtered root and UTC months: the R3-01 rows below) | `test_R2_05_a_narrowing_inside_a_filtered_root_and_utc_months` | `c11b_r2_language_case` |
 | R2-05 unindexed spans are unknown structure | `test_R2_05_unknown_structure_counts_spans_not_yet_indexed` | `c11b_r2_unindexed_not_unknown` |
 | R2-06 a later discover page: refused after an eligibility change, not after a write | `test_R2_06_a_discover_page_after_an_eligibility_change_is_refused_but_not_after_a_write` | `c11b_r2_discover_refusal_off`, `c11b_r2_discover_unbound` |
 
@@ -724,4 +724,19 @@ R2-03 (one engine deadline) and R2-07 to -09 are repaired without dedicated test
 **Observation for 11a's independent review:** a `search` answer with even one exact item does not fit orientation's 1,500 reference tokens, narrowing or not (`fit_page` finds no page), so an orientation-class search that finds anything is answered envelope-only `budget_limited`. The R2-01 test therefore runs at recall.
 
 At `5fee060` the wider module set ran 282 tests, all OK (`.dev/logs/wt11b_t2.log`), and 19 of 20 `c11b_` mutants were killed (`tests/review_mutants_result_increment_11b_r2.md`). `c11b_r2_language_case` survived because the test's root had no language filter; the root now filters `en` and the narrowing `EN`, and the rerun kills it (`tests/review_mutants_result_increment_11b_r2b.md`).
+
+#### Increment 11b repairs from the third Claude review round (not independent)
+
+The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11b_Repairs_2_Claude_Review.md`) recommended PASS with F-11B-R3-01 to repair before the independent pass. The tests are in `RepairsThree` (dated months of their own) and `RepairsThreeHidden` (a tenant of its own, 257 coordination records).
+
+| Finding | Test (`tests/test_increment11b_db.py`) | Mutant |
+| --- | --- | --- |
+| R3-01 a narrowing keeps the root's filters inside its cells | `RepairsThree.test_R3_01_a_narrowing_keeps_the_roots_filters_inside_its_cells` | `c11b_r3_merge_request_only` |
+| R3-01 a merged time range: the later start, the earlier end | `RepairsThree.test_R3_01_a_narrowing_takes_the_later_start_and_the_earlier_end` | `c11b_r3_earlier_start`, `c11b_r3_later_end` |
+| R3-01 cells are by UTC month | `RepairsThree.test_R3_01_months_are_utc_months` (the month function at UTC-6 and UTC+5) | `c11b_r3_local_month` |
+| R3-01 a partly stopped narrowed count leaves its sizes unknown | `RepairsThree.test_R3_01_a_partly_stopped_narrowed_count_leaves_its_sizes_unknown` | `c11b_r3_absent_cell_exact`, `c11b_r3_zero_unknown_dropped` |
+| R3-03 past the listed cells, both counts are offered | `RepairsThree.test_R3_03_past_the_listed_cells_both_counts_are_offered` | `c11b_r3_root_call_only` |
+| F-I11AR2-01's rule in `discover`: a stopped coordination count is reported alike with trailing hidden rows | `RepairsThreeHidden.test_F_I11AR2_01_trailing_hidden_rows_leave_a_stopped_count_unchanged` | `c11b_r3_no_final_check` |
+
+Still owed from R3-01, all in `search`, where 11a's round-ten repairs (`649e6b9`, not merged here) change the same code: the shared engine deadline (11a now keeps one search deadline, so the narrowing's counts should take what is left of it), the search-side `bound` between pages, and a `key_unavailable` test (11a's `AstraTwoOther` has one). Also owed: R3-04 (the envelope status of a stopped unexplored count), R3-06 (count only the right's scopes, here and in 11a's `search`) and three EXP-1 branches (a chunk in a section that does not fit, a chunk of a revision that became unreadable, chunk identity under embedding version 2). `count` now takes its clock at call time, so a test can substitute it.
 
