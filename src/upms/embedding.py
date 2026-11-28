@@ -185,8 +185,9 @@ def policy(conn, tenant, scope):
     return row[0] if row else None
 
 
-def request_vector(local_model, processing, label, version=None):
-    """Admit a request outside the committer and cancel native inference at the deadline."""
+def request_vector(local_model, processing, label, version=None, remaining=None):
+    """Admit a request outside the committer and cancel native inference at the deadline: the
+    foreground limit, or less when the caller's own deadline leaves less (``remaining`` seconds)."""
     model = local_model.get()  # Daemon startup has already loaded the model.
     options = model.run_options()
     done = Event()
@@ -211,7 +212,8 @@ def request_vector(local_model, processing, label, version=None):
     except RuntimeError:
         processing.leave("ordinary", time.monotonic() - started)
         raise UpmsError("processing_deferred", reason="worker_saturated") from None
-    if not done.wait(FOREGROUND_SECONDS):
+    limit = FOREGROUND_SECONDS if remaining is None else max(0.0, min(FOREGROUND_SECONDS, remaining))
+    if not done.wait(limit):
         options.terminate = True
         raise UpmsError("processing_deferred", reason="embedding_timeout")
     if isinstance(result[0], UpmsError):

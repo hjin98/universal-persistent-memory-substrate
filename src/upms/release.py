@@ -95,11 +95,15 @@ def _move(conn: psycopg.Connection, tenant: str, right_id: str, frm: tuple[str, 
 
 @dataclass(frozen=True)
 class Sizes:
-    """A result's two parts in reference tokens, and the unit they are counted in (§10.10)."""
+    """A result's parts in reference tokens, and the unit they are counted in (§10.10).
+
+    ``c_ref`` is the memory text; ``g_ref`` the structure around it, for a result that counts
+    the two apart (a search answer, D-186, I-213), else 0, its whole content being ``c_ref``."""
 
     c_ref: int
     e_ref: int
     unit: str
+    g_ref: int = 0
 
 
 @dataclass(frozen=True)
@@ -125,7 +129,7 @@ class Reassemble(Exception):
 def allowance_remaining(conn: psycopg.Connection, tenant: str, session_id: str, allowance: Allowance,
                         txn: Txn | None = None) -> int:
     """What is left of the task's returned-content allowance: its grant less every committed
-    release's ``C_ref`` for the task. Inside a release's transaction (``txn``) the task's row is
+    release's ``C_ref`` and structure part for the task (D-186). Inside a release's transaction (``txn``) the task's row is
     created if new and locked, so concurrent releases of one task draw down one after another
     (§10.10)."""
     keys = [allowance.task_key]
@@ -145,7 +149,8 @@ def allowance_remaining(conn: psycopg.Connection, tenant: str, session_id: str, 
             "INSERT INTO canonical.task_allowance (tenant_id, session_id, task_key, commit_position,"
             " committed_at, content_ref_tokens) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             (tenant, session_id, allowance.task_key, txn.position, txn.committed_at, granted))
-    spent = conn.execute("SELECT coalesce(sum(c_ref), 0) FROM canonical.release WHERE tenant_id = %s"
+    spent = conn.execute("SELECT coalesce(sum(coalesce(c_ref, 0) + g_ref), 0) FROM canonical.release"
+                         " WHERE tenant_id = %s"
                          " AND session_id = %s AND task_key = ANY(%s)",
                          (tenant, session_id, keys)).fetchone()[0]
     return max(0, granted - int(spent))
@@ -245,7 +250,7 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
         if caller.session_id is None or sizes is None:
             raise ValueError("a task allowance belongs to a session's sized release")
         left = allowance_remaining(txn.conn, txn.tenant_id, caller.session_id, allowance, txn)
-        if sizes.c_ref > left:
+        if sizes.c_ref + sizes.g_ref > left:
             raise Overdrawn(left)
     release_id = release_id or new_id()
     _release_row(txn, release_id, sorted(scopes)[0], caller, operation, "content", released, plan_ref,
@@ -271,7 +276,7 @@ def _release_row(txn: Txn, release_id: str, home_scope: str, caller: authz.Calle
     if key_offer_ref is not None:
         row["key_offer_ref"] = key_offer_ref
     if sizes is not None:
-        row.update(c_ref=sizes.c_ref, e_ref=sizes.e_ref, size_unit=sizes.unit)
+        row.update(c_ref=sizes.c_ref, e_ref=sizes.e_ref, size_unit=sizes.unit, g_ref=sizes.g_ref)
     if allowance is not None:
         row["task_key"] = allowance.task_key
     txn.insert("release", row)

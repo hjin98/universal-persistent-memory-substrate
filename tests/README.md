@@ -670,6 +670,161 @@ Three 10a tests of tag propagation into E2 (`test_index_e2`: `test_T142_exact_E2
 
 Untested (round nine, R9-3): APPEND with an excluded record, a rendering of an excluded source, a tag added after a build, caller-less evaluation of an excluded record (R9-1), R8-1's every-256th-row checkpoint and R8-3's skip before fetching.
 
+#### Increment 11a repairs from the independent (Astra) round two review
+
+The review (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_Astra_Review.md`) recommended NO-PASS on F-I11AR2-01 to -05. The tests run in three classes with tenants of their own: `AstraTwo` adds 257 coordination records, and `AstraTwoWindows` needs a stream of only its own records.
+
+| Finding | Test (`tests/test_increment11a_db.py`) | Mutant |
+| --- | --- | --- |
+| F-I11AR2-01 a stopped coordination population is reported alike whether or not hidden rows meet a 256th-row check | `AstraTwo.test_F_I11AR2_01_trailing_hidden_rows_leave_a_stopped_population_unchanged` (two worlds: none and 256 embargoed records after the readable one; the deadline passes as its value is opened) | `c11a_r10_no_final_check` |
+| F-I11AR2-02 a readable record whose key is unreadable is named `key_unavailable` | `AstraTwoOther.test_F_I11AR2_02_a_readable_record_whose_key_is_unreadable_is_never_a_silent_absence` | `c11a_r10_key_silent` |
+| F-I11AR2-03 a page no item fits offers an executable re-issue (I-212) | `AstraTwoOther.test_F_I11AR2_03_a_page_no_item_fits_offers_a_call_that_obtains_it` (orientation, then `max_content`; re-issue refusals) | `c11a_r10_recovery_page_size`, `c11a_r10_reissue_any_arguments` |
+| F-I11AR2-04, R10-1 the query embedding gets only what the exact routes left | `AstraTwoOther.test_F_I11AR2_04_the_query_embedding_gets_only_what_the_exact_routes_left` (a slow inference and a cut one at orientation, a cut one at recall; the exact record is found each time) | `c11a_r11_inference_unbounded_in_execute`, `c11a_r10_inference_unbounded` |
+| F-I11AR2-05 a stop in the first group continues with a smaller first block | `AstraTwoWindows.test_F_I11AR2_05_a_stop_in_the_first_group_continues_with_a_smaller_first_block`, `AstraTwoWindows.test_F_I11AR2_05_every_window_stopping_in_its_first_group_still_ends` (with a spy on each window's first block) | `c11a_r10_no_shrink`, `c11a_r10_shrink_not_carried` |
+| R10-2 a stop in the fixed work is not halved | `AstraTwoWindows.test_R10_2_a_stop_in_the_fixed_work_is_not_halved` | `c11a_r11_halve_before_first` |
+| R10-4 the window after one that served no proposals serves them | `AstraTwoWindows.test_F_I11AR2_05_a_stop_in_the_first_group_…` (its second window) | `c11a_r11_owed_ignored`, `c11a_r11_owed_not_carried` |
+| R5-1 blocks grow and never cut a group | `test_increment11a.Blocks.test_R5_1_blocks_grow_from_the_first_block_and_never_cut_a_group` | `c11a_r6_blocks_not_growing` (its R5-1 walk test no longer discriminates it: a halving continuation now absorbs a one-block stream) |
+
+Three earlier tests of the unordered window (`RepairsFive.test_R5_1_a_stop_before_generation_keeps_what_it_found`, `test_R6_5_…`, `test_R7_2_…`) now set `FIRST_BLOCK_ITEMS` to 1, so their first block is one group and the window is the terminal case that I-207 still states; with more groups it now continues. The `one_block` helper takes the new `first` argument. The F-I11AR2-04 test sets orientation's content limit to 50,000 so that the coverage can be read (F-I11AR2-03 is the size question). Mutant anchors moved by these repairs: `c11a_r3_proposals_in_later_windows`, `c11a_r4_unknown_not_carried`, `c11a_r6_blocks_not_growing`, `c11a_configuration_not_recorded` (now: the plan recorded with configuration 1).
+
+**Round ten** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_10_Claude_Review.md`, Claude, not independent) recommended NO-PASS on `649e6b9`. At `649e6b9` the modules ran 178 tests OK (`.dev/logs/i11r_r10_mod.log`) and 11 of 13 mutants were killed (`tests/review_mutants_result_increment_11a_r10.md`: `c11a_r6_blocks_not_growing` incidental, `c11a_r10_shrink_not_carried` survived; both now have discriminating tests). The round-eleven repairs: the query vector is computed inside `execute` after the exact routes, with what they left of the cap (R10-1; each build runs under the whole cap, R10-7); a budget stop before the first block is evaluated is not halved (R10-2); a window after one whose proposals the budget stopped is the proposal window (token `q`, R10-4); readable records whose key the reader cannot read are one aggregated part with their count, and the coordination count becomes a lower bound (R10-5). `c11a_r10_fresh_deadline` is retired with the search-level deadline; `c11a_r10_shrunk_window_first` is replaced by `c11a_r11_owed_ignored`. Still untested: `issue()` carrying `b` into a later shrunk window's page tokens, and the `UpmsError` to `work_budget` mapping on its own (R10-6).
+
+**Round eleven** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_11_Claude_Review.md`, Claude, not independent) recommended NO-PASS on `49f9d51` for R11-1. At `49f9d51` the modules ran 180 tests OK (`.dev/logs/i11r_r11_mod.log`) and 14 of 15 mutants were killed (`tests/review_mutants_result_increment_11a_r11.md`); `c11a_r10_key_silent` was incidental because its replacement left an empty block, and now replaces the body with `pass`. The round-twelve repairs, tested in `AstraTwoProposals` (an A tier built, a tenant of its own):
+
+| Finding | Test | Mutant |
+| --- | --- | --- |
+| R12-1 past the first cursor no window serves proposals, and each says none was served (replacing R11-1's confirmation and R11-2's proposals-only window) | `test_R12_1_past_the_first_cursor_no_window_proposes_and_each_says_so` (with an identifier-only record), `test_R12_1_a_window_whose_proposals_were_cut_ends_with_them_unevaluated` | `c11a_r13_unserved_silent`, `c11a_r13_owed_past_first_cursor`; `c11a_r3_proposal_unconfirmed` and `c11a_r3_proposals_in_later_windows` re-anchored |
+| R11-3 the pages of a window whose vector was cut replay the cut | `test_R11_3_the_pages_of_a_window_whose_vector_was_cut_replay_the_cut` | `c11a_r12_cut_not_replayed` |
+| R13-2 a vector refused for another cause is replayed on pages and stated by later windows; no tokens for an inference that never started (R13-3) | `test_R13_2_a_vector_refused_for_another_cause_is_replayed_and_stated_by_later_windows` | `c11a_r14_never_served_ignored`, `c11a_r14_tokens_before_inference` |
+| R13-5 a shrunk window at the first cursor serves the cut proposals, with records like the matches that no exact route finds | `test_R13_5_a_shrunk_window_at_the_first_cursor_serves_the_cut_proposals` | — |
+| R13-5 later windows past the second, paged, keep the unserved mark | `test_R12_1_past_the_first_cursor_…` (a cap of two, one item per page) | `c11a_r14_unserved_not_paged` |
+| R10-5 readable records with unreadable keys are one part | `AstraTwoOther.test_F_I11AR2_02_…` now with two such records (`records: 2`) | `c11a_r10_key_silent` |
+
+**Round twelve** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_12_Claude_Review.md`, Claude, not independent) recommended NO-PASS on `56dbb5a` for R12-1: an owed window past the first cursor proposed an identifier-route exact item of an earlier window. At `56dbb5a` the modules ran 183 tests OK (`.dev/logs/i11r_r12_mod.log`) and 20 of 20 mutants were killed (`tests/review_mutants_result_increment_11a_r12.md`). Since three rounds each found a new defect in owing proposals past the first cursor, the round-thirteen change simplifies rather than repairs: proposals are owed only to a shrunk window still at the first cursor (nothing has been released before it), every later window says that none was served (`first_window_cut`), the proposals-only window and the query-vector cache are withdrawn (R12-3, R12-5 fall away), and a page replays its window's vector (`v` cut, `w` served). The `c11a_r12_` mutants of the withdrawn paths are retired.
+
+**Round thirteen** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_13_Claude_Review.md`, Claude, not independent) recommended PASS on `a86cd4a`, with two Medium findings to fix or state. At `a86cd4a` the modules ran 184 tests OK (`.dev/logs/i11r_r13_mod.log`) and 20 of 20 mutants were killed (`tests/review_mutants_result_increment_11a_r13.md`). The round-fourteen changes: the served-vector page mode `w` is withdrawn, since it only let a page's inference run past the cap (R13-1, now a stated limit in I-204; `c11a_r13_served_not_replayed` retired); a page replays its window's missing vector for any reason in a closed set (`v` now carries the reason), and later windows state `first_window_unevaluated` whatever kept the proposal window from evaluating similarity (R13-2); tokens are counted only for an inference that started, and only `embedding_timeout` maps to the cap's stop (R13-3); a shrink token carries only what earlier windows left unknown (R13-4). Untested: the 5 ms timeout slack, R13-4's carried unknown, and fixed-work stops in the coordination population or identifiers (R11-6).
+
+**Run at `f01af69`** (after round fourteen's repairs): the whole suite ran 957 tests OK (`.dev/logs/wt11a_unix8.log`, the control for the shards), and every `c11a_` mutant ran in four shards (`tests/review_mutants_result_increment_11a_r14_shard1-4.md`). 72 of 74 were killed by their intended tests. `c11a_r5_block_boundary_clamp` was killed only by a neighbouring test. Since F-I11AR2-05, a stop whose clamp falls at the block start halves the block instead of releasing nothing, and `RepairsFive.test_R4_1_a_stop_inside_a_block_…` asserted nothing that told those apart. It now requires the first window to release the groups decided before the first undecided key; it passes at the tip and fails against the mutant (`.dev/logs/i11r_r15_tip.log`, `.dev/logs/i11r_r15_clamp.log`). `c11a_r7_hidden_count` survived and is moved to `EQUIVALENT`. Since F-I11AR2-01 the coordination scan checks the deadline once more at its end, and the deadline is a monotonic clock. A stop at a hidden row therefore answers as the original's stop at the next readable row or at the end: hidden rows add nothing, and no readable row passes in between. The only difference is the number of clock reads. `RepairsSix.test_R6_1_R7_1_…` and `AstraTwo` still test that the answer does not depend on hidden rows.
+
+**Astra round three** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_3_Astra_Review.md`, independent) recommended NO-PASS on `8a53773`, on three grounds:
+- F-I11AR2-03's orientation residue (SC-R10-A);
+- F-I11AR2-05's terminal window (owner questions 17 §4);
+- the new F-I11AR3-01.
+
+The first two are owner items. Astra confirmed the `c11a_r7_hidden_count` equivalence within its observation model, and the strengthened clamp test. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| F-I11AR3-01 a proposal window that read no A segment, though its vector succeeded, is unevaluated for every later window | `AstraThree.test_F_I11AR3_01_an_unbuilt_A_tier_is_stated_by_every_later_window` | `c11a_r15_nothing_read_partial` |
+| F-I11AR3-01 a proposal window that read part of the A tier is partial for every later window and its pages (token `y`) | `AstraThree.test_F_I11AR3_01_a_partly_read_A_tier_is_stated_by_every_later_window` | `c11a_r15_partial_not_carried`, `c11a_r15_partial_not_paged`, `c11a_r15_partial_ignored` |
+| F-I11AR3-01's converse: an evaluated proposal window without proposals leaves later windows `first_window_only` | `AstraThreeEvaluated.test_F_I11AR3_01_an_evaluated_first_window_without_proposals_stays_first_window_only` | `c11a_r15_evaluated_as_partial` |
+| F-I11AR3-02 a page whose recomputed vector fails is refused, though no proposal was served | `AstraThreePage.test_F_I11AR3_02_a_page_whose_recomputed_vector_fails_is_refused_without_proposals` | `c11a_r15_fingerprint_without_similarity` |
+
+Notes on the tests:
+- **Separate classes.** The zero-proposal tests each have a class of their own, since any other record in the tenant would become a proposal.
+- **No ready A tier.** The unbuilt-tier test patches `similarity.ready_scopes` to return no scope, since other tests of its class build the A tier.
+- **R4-1 in the module run.** `test_R4_1_a_stop_inside_a_block_…` moved to a class of its own, `RepairsFiveAlone`. In `RepairsFive`, another test's coordination record held a lower key and was left undecided too, so the first window rightly halved. That failed round fourteen's new assertion in the module run, though not in isolation (`.dev/logs/i11r_r16_mod.log`). In its own tenant the first undecided key is the test's own, and the clamp mutant is told apart (`.dev/logs/i11r_r16b_mod.log`, `tests/review_mutants_result_increment_11a_r16b.md`).
+- **Re-anchored mutants.** `c11a_r11_owed_not_carried` and `c11a_r14_unserved_not_paged` are re-anchored to the marks with `y`.
+
+**Untested:** a token carrying more than one of `q`, `x` and `y`, which the verifier now refuses.
+
+**Round sixteen** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_16_Claude_Review.md`, Claude, not independent) recommended NO-PASS for the F-I11AR3-01 repair and PASS for -02. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| R16-1 a scope is reached once a vector is read, or once its rows are read to the end; a segment whose key or body fails while read reaches nothing | `AstraThree.test_R16_1_a_segment_that_fails_while_read_leaves_later_windows_unevaluated` | `c11a_r16_reached_before_read` |
+| R16-2 a ready tier whose every covering body is missing is unevaluated for later windows | `AstraThree.test_R16_2_every_covering_segment_missing_leaves_later_windows_unevaluated` | `c11a_r16_reached_before_problem` |
+| R16-2 a partly read window that served proposals is partial for later windows | `AstraThreeServed.test_R16_2_a_partly_read_window_that_served_proposals_is_partial_for_later_windows` | `c11a_r16_partial_only_without_proposals` |
+| R16-2 a page whose exact items' similarity matches changed is refused, the status staying `evaluated` | `AstraThreeMatches.test_R16_2_a_page_whose_similarity_matches_changed_is_refused` | `c11a_r16_matches_unbound` |
+
+- **R16-3** is stated, not changed. A budget-cut window that served no proposals stays unevaluated past the first cursor, under the conservative R12-1 rule, and I-207 now says so.
+- **R16-4.** The fingerprint binds the normalized reason a page replays. It is untested, since no reachable reason falls outside `REPLAY_REASONS`.
+- **`AstraThreeServed` has a class of its own.** In `AstraThree`'s shared tenant, the proposal window paged through up to 50 proposals one at a time, and the walk ran out of the session's task allowance at the 23rd call.
+- **`walk_checked`** fails at the first refused or envelope-only call, with its envelope.
+- **Re-anchored.** `c11a_r15_fingerprint_without_similarity` is re-anchored to the three-line similarity field.
+
+**Round sixteen's addendum** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_16_Claude_Review_Addendum.md`, Claude, not independent) recommended PASS for both F-I11AR3 repairs and found R16-1 to R16-4 repaired. Its one new Low finding:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| R16A-1 a scope whose segment is read to its end without an eligible vector is evaluated, if vacuously, so later windows say `first_window_partial` | `AstraThree.test_R16A_1_a_segment_read_to_its_end_without_a_vector_is_partial_for_later_windows` | `c11a_r16a_reached_at_end` |
+
+- **Whole suite at `263a629`:** 965 tests OK (`.dev/logs/wt11a_unix9.log`).
+- **Run:** `AstraThree`, 5 tests OK (`.dev/logs/i11r_r18_mod.log`); the mutant is killed by its intended test (`tests/review_mutants_result_increment_11a_r18.md`).
+
+**Owner decisions D-186 and D-187** (`workplans/active/UPMS_Owner_Decisions_Increment_11a_Search_2026-11-28.md`). A search answer counts only its memory text as `C_ref`. Its structure part, `G_ref`, has a per-class bound and is charged to the task allowance with it (I-213, schema version 23). A terminal window offers one re-issue at the class with the next larger engine cap (I-207).
+
+| Decision | Test | Mutants |
+| --- | --- | --- |
+| D-186 a one-item orientation answer is served; `C_ref` is the excerpt's two copies, `G_ref` the rest, both in the envelope and the release record | `OwnerD186.test_D186_1_a_one_item_orientation_answer_is_served` | `c11a_d186_whole_as_memory`, `c11a_d186_content_bounds_whole`, `c11a_d186_g_ref_unrecorded` |
+| D-186 the task allowance is charged with `C_ref + G_ref` | `OwnerD186.test_D186_2_the_task_allowance_is_charged_with_memory_text_and_structure` | `c11a_d186_allowance_memory_only` |
+| D-186 a structure over its limit re-issues at a class that holds it | `OwnerD186.test_D186_3_a_structure_over_its_limit_reissues_at_a_class_that_holds_it` | `c11a_d186_structure_unbounded`, `c11a_d186_recovery_structure_ignored` |
+| D-186 memory text over the class limit re-issues at a larger class | `OwnerD186.test_D186_4_memory_text_over_the_class_limit_reissues_at_a_larger_class` | — |
+| D-186 `max_content` bounds the memory text only | `OwnerD186.test_D186_5_max_content_bounds_the_memory_text_only` | — |
+| D-187 a terminal window re-issues at the next larger class | `OwnerD187.test_D187_1_a_terminal_window_reissues_at_the_next_larger_class` | `c11a_d187_no_escalation`, `c11a_d187_terminal_unset` |
+| D-187 a terminal window at the largest cap offers nothing | `OwnerD187.test_D187_2_a_terminal_window_at_the_largest_cap_offers_nothing` | `c11a_d187_escalation_same_cap` |
+
+- **Changed test.** `test_F_I11AR2_03_…` now patches orientation's structure limit, since a one-item orientation answer fits.
+- **Re-anchored.** `c8b_allowance_unchecked`, `c8b_result_unsized` and `c11a_r10_recovery_page_size` follow the changed lines.
+- **The test harness's sizer** is the stand-in sizer, so the tests check sizes against `self.sizer`. The limits' rationale (a one-item structure of about 1,950) is the pinned tokenizer's (`.dev/logs/i11r_measure.log`).
+- **Runs.** The affected modules: 158 tests OK (`.dev/logs/i11r_d186b_mod.log`). The 12 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186.md`). After the size was renamed `g_ref`, the three renamed mutants were run again (`.dev/logs/i11r_d186c_mod.log`, `tests/review_mutants_result_increment_11a_d186b.md`).
+
+**The Claude review of `a32291a`** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_D186_D187_Claude_Review.md`, not independent) recommended NO-PASS. The package review (`..._D4_0_52_D2_1_12_Evidence_1_54_Claude_Review.md`) found SC-P52-01, repaired in core candidate 6.30 and D4 0.53. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| SC-D186R-A the structure limit grows by 600 per further scope | `tests.test_increment11a.StructureLimit.test_the_structure_limit_grows_per_scope` | `c11a_d186r_per_scope_dropped` |
+| D186R-1 a page only the task allowance keeps out is the owner's escalation, stating `estimated_structure_ref` (D186R-2); an envelope-only search states its structure fields (D186R-4) and the scope note | `OwnerD186.test_D186R_1_a_page_only_the_task_allowance_keeps_out_is_the_owners_escalation` | `c11a_d186r_escalate_without_structure`, `c11a_d186r_whole_unbounded`, `c11a_d186r_envelope_only_unstructured` |
+| R-34 every read of records states `scope_note` in its envelope (D1 F-46.2) | `OwnerD186.test_D186_1_a_one_item_orientation_answer_is_served` | `c11a_r34_scope_note_missing` |
+| D187R-1 a fixed-work stop with nothing ordered is terminal | `OwnerD187.test_D187R_1_a_fixed_work_stop_with_nothing_ordered_is_terminal` | `c11a_d187r_fixed_work_not_terminal` |
+| D187R-2 only a terminal window's last page offers the re-issue | `OwnerD187.test_D187R_2_only_a_terminal_windows_last_page_offers_the_reissue` | `c11a_d187r_reissue_every_page` |
+
+- **Stated, not tested.** D186R-3, D186R-5, D186R-6 and D187R-3 are stated in I-207, I-212 and I-213.
+- **The per-scope term** has a unit test only, since the 11a tests read one scope.
+- **The one-key-group route to a terminal window** (a stop inside the first block) is untested (D187R-2).
+- **`explain_access` carries no scope note.** It reports the reader's own rights in its envelope, and its full answer would not fit 256 tokens beside the note.
+- **The first page's continuation** can be dropped from an orientation envelope beside the new fields. It stays in the JSON (I-77).
+- **Re-anchored.** The D-186 mutants follow `accept`'s and `_recovery`'s `limit`.
+- **Runs.** The affected modules: 302 tests OK (`.dev/logs/i11r_d186d_mod.log`). The 17 targeted mutants of D-186, D-187 and this round were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186c.md`).
+
+**Astra round four** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_4_Astra_Review.md`, independent) recommended NO-PASS for both the package and 11a at `8ea7507`. The code repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| F-I11AR4-01 a recovery keeps the caller's task, also at the longest `task_ref` | `OwnerD186.test_F_I11AR4_01_a_recovery_keeps_the_callers_task` | `c11a_r4a_recovery_task_dropped` |
+| F-I11AR4-01 an allowance short of the page is escalated before `max_content` | `OwnerD186.test_F_I11AR4_01_an_allowance_short_of_the_page_is_escalated_before_max_content` | `c11a_r4a_allowance_judged_last` |
+| F-I11AR4-01 a terminal re-issue keeps the caller's task | `OwnerD187.test_F_I11AR4_01_a_terminal_reissue_keeps_the_callers_task` | `c11a_r4a_terminal_task_dropped` |
+| F-I11AR4-04 an answer without memory text names its content parts | `OwnerD186.test_F_I11AR4_04_an_answer_without_memory_text_names_its_content_parts` | `c11a_r4a_parts_from_memory` |
+
+- **Stated, not built: F-I11AR4-02.** The escalation is a notice without an `approval_ref` until increment 16 builds `upms approve` (I-212).
+- **Specification only.** SC-I11AR4-01 is the specification's (D4 0.54 R-35); the code already cut inside an oversized group. F-I11AR4-03 and -05 are the evidence's and the change maps'.
+- **Re-anchored.** `c11a_r10_recovery_page_size` and `c11a_d186r_escalate_without_structure` follow the changed recovery.
+- **Runs.** The affected modules: 306 tests OK (`.dev/logs/i11r_d186e_mod.log`). 21 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186d.md`).
+
+**Astra round five** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_5_Astra_Review.md`, independent) recommended NO-PASS for both, and judged the deferred escalation an acceptable 11a limit. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| SC-I11AR5-01 a search's `task_ref` over 32 reference tokens is refused; at the bound, in the densest text, the recovery call still fits | `OwnerD186.test_SC_I11AR5_01_a_task_reference_over_its_token_bound_is_refused`, `OwnerD186.test_F_I11AR4_01_a_recovery_keeps_the_callers_task` | `c11a_r5a_task_ref_unbounded` |
+| F-I11AR5-01 a recovery allows for the re-issued page | `OwnerD186.test_F_I11AR5_01_a_recovery_allows_for_the_reissued_page` | `c11a_r5a_no_reissue_margin` |
+| F-I11AR5-02 an inference refused for its tokens counts none | `OwnerD186.test_F_I11AR5_02_an_inference_refused_for_its_tokens_counts_none` | `c11a_r5a_refused_tokens_counted` |
+
+- **The recovery test's fixed task.** `test_F_I11AR4_01_a_recovery_keeps_the_callers_task` used a random 128-character reference, which made it depend on the sizer (Astra saw it fail). It now builds the densest reference at the token bound.
+- **Re-anchored.** `c11a_r4a_allowance_judged_last` and `c11a_d186_recovery_structure_ignored` follow the margin.
+- **Runs.** The affected modules: 309 tests OK (`.dev/logs/i11r_d186f_mod.log`). 24 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186e.md`).
+
+**Astra round six** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_6_Astra_Review.md`, independent) recommended NO-PASS for both. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| SC-I11AR6-01 a task reference is bounded by its JSON string: quotes, newlines, tabs and dense text over the bound are refused | `OwnerD186.test_SC_I11AR5_01_a_task_reference_over_its_token_bound_is_refused` | `c11a_r6a_raw_task_count` |
+| SC-I11AR6-01 references at the bound, escaped ones included, keep the recovery call | `OwnerD186.test_SC_I11AR6_01_escaped_references_at_the_bound_keep_the_recovery_call` | — |
+| F-I11AR6-02 the dispatcher's check covers `expand`, whose recovery keeps its call and task | `OwnerD186.test_F_I11AR6_02_an_expand_recovery_keeps_its_call_and_task` | `c11a_r6a_dispatch_unchecked` |
+| F-I11AR6-01 the margin over a page of fixed sizes | `tests.test_increment11a.ReissueMargin.test_the_margin_decides_between_a_reissue_and_the_escalation` | `c11a_r5a_no_reissue_margin` |
+
+- **One rule in one place.** `search`'s own raw-count check is withdrawn, with its mutant `c11a_r5a_task_ref_unbounded`. That mutant survived once the dispatcher refused first, so the check was redundant.
+- **Runs.** The affected modules: 312 tests OK (`.dev/logs/i11r_d186g_mod.log`). 25 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186f.md`).
+
 ### Increment 11b (written by Claude under D-147)
 
 | Case | Test (`tests/test_increment11b_db.py`) | Mutant |

@@ -160,8 +160,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "query_text": {}, "semantic_text": {}, "alternatives": {"type": "array"},
          "intent": {}, "consequence_class": {}, "filters": {}, "routes": {},
-         "min_position": {}, "page_size": {}, "request_id": {}, "refines_plan": {}, **_READ_OPTIONS},
-         "required": ["query_text"]}},
+         "min_position": {}, "page_size": {}, "request_id": {}, "refines_plan": {}, "plan_ref": {}, **_READ_OPTIONS}}},
     {"name": "upms_discover", "description": _DATA,
      "inputSchema": {"type": "object", "properties": {"filters": {}, **_READ_OPTIONS}}},
 ]
