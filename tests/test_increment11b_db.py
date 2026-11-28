@@ -544,3 +544,110 @@ class RepairsThreeHidden(SearchCase):
         with_hidden = self.stopped_counts(readable["revision_id"])
         self.assertEqual(without, with_hidden)
         self.assertEqual(without[1]["status"], "budget_limited", without)
+
+
+class RepairsThreeSearch(SearchCase):
+    """The search-side repairs of the third Claude review of 11b (not independent), after 11a was
+    merged (D-189): F-11B-R3-01 items 3 and 5, F-11B-R3-04 and F-11B-R3-06."""
+
+    discover = RepairsTwo.discover
+    dated = RepairsTwo.dated
+
+    def narrowed_after(self, spent):
+        """A narrowing whose ``execute`` reports ``spent`` seconds of engine time."""
+        from upms import search as search_module
+        w = word()
+        self.put(f"{w} an event")
+        self.build()
+        self.build(tier="A")             # the similarity tier too, so the search itself is complete
+        _, root, _ = self.discover()
+        native = search_module.execute
+
+        def timed(*args, **kwargs):
+            outcome = native(*args, **kwargs)
+            outcome.elapsed = spent
+            return outcome
+        with patch.object(search_module, "execute", side_effect=timed):
+            return self.search(query_text=w, filters={"kinds": ["event"]}, refines_plan=root["plan_ref"])
+
+    def test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left(self):
+        # The class's whole cap spent by the search: the counts stop at once (F-11B-R2-03), and
+        # the stop is reported as R3-04 asks: status, every field, the search's own coverage kept.
+        envelope, narrowed, text = self.narrowed_after(1e6)
+        execution = narrowed["coverage"]["execution"]
+        self.assertEqual(execution["unexplored"]["status"], "budget_limited")
+        stops = [s for s in execution["skipped"] if s["route"] == "unexplored"]
+        self.assertEqual({s["part"] for s in stops}, {"root counts", "narrowed counts"})
+        for part in stops:
+            self.assertEqual(set(part), {"route", "scope", "part", "spans", "records", "chunks", "candidates",
+                                         "reason"})
+        self.assertEqual(envelope["status"], "budget_limited")
+        self.assertEqual(execution["evaluated"]["status"], "exact")      # the search evaluated everything
+        self.assertNotIn("work_budget", execution["events"])           # the search's own events
+        self.assertNotIn("work_budget", narrowed["budget"]["omissions"])
+        self.assertIn("counts budget_limited", text)
+
+    def test_R3_04_unstopped_counts_are_complete(self):
+        envelope, narrowed, _ = self.narrowed_after(0.0)
+        execution = narrowed["coverage"]["execution"]
+        self.assertEqual(execution["unexplored"]["status"], "complete")
+        self.assertEqual(envelope["status"], "complete")
+        self.assertEqual(execution["evaluated"]["status"], "exact")
+
+    def test_R3_01_a_write_between_pages_leaves_the_unexplored_size_unchanged(self):
+        w = word()
+        for k in range(3):
+            self.dated(self.put(f"{w} october {k}"), "2017-10-10T09:00:00+00:00")
+        for k in range(4):
+            self.dated(self.put(f"{w} november {k}"), "2017-11-10T09:00:00+00:00")
+        self.build()
+        _, root, _ = self.discover(filters={"time": {"from": "2017-10-01T00:00:00+00:00",
+                                                     "to": "2017-11-30T23:59:59+00:00"}})
+        _, first, _ = self.search(query_text=w, page_size=2, filters={"time": {"from": "2017-11-01T00:00:00+00:00"}},
+                                  refines_plan=root["plan_ref"])
+        october = lambda r: [c["size"] for c in r["coverage"]["execution"]["unexplored"]["cells"]
+                             if c["month"] == "2017-10" and c["kind"] == "event"]
+        self.assertEqual(october(first), [{"value": 3, "unit": "record", "status": "exact"}])
+        # A record committed into the left-out cell after the first page: later pages count to
+        # the first page's position, so the size stays (bound=outcome.position).
+        self.dated(self.put(f"unrelated {word()} october"), "2017-10-20T09:00:00+00:00")
+        _, second, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
+        self.assertEqual(october(second), october(first))
+
+    LATE = "scope-readable-late"
+
+    def late_scope(self, module, *, first_native=False):
+        """A scope readable when the answer is built but outside the held right: F-11B-R3-06's
+        window. Slice 1a-core has one scope per tenant, so the scope is a name only; a count that
+        honours the held set never reaches it."""
+        from upms import reads
+        native, calls = reads.readable_scopes, []
+
+        def readable(*args, **kwargs):
+            calls.append(1)
+            scopes = native(*args, **kwargs)
+            return scopes if first_native and len(calls) == 1 else scopes + [self.LATE]
+        return patch.object(module, "readable_scopes", side_effect=readable)
+
+    def test_R3_06_discover_counts_only_the_scopes_its_right_holds(self):
+        from upms import discover
+        self.put(f"{word()} a note")
+        with self.late_scope(discover, first_native=True):        # the pre-check is the first call
+            envelope, held, _ = self.discover()
+        self.assertIsNotNone(held, envelope)
+        self.assertNotIn(self.LATE, held["coverage"]["execution"]["scopes"])
+        self.assertEqual(held["coverage"]["execution"]["scopes"], [self.ids["scope"]])
+
+    def test_R3_06_search_counts_only_the_scopes_its_right_holds(self):
+        from upms import search as search_module
+        w = word()
+        self.put(f"{w} a note")
+        self.build()
+        native = search_module._scopes_of
+        with self.late_scope(search_module), \
+                patch.object(search_module, "_scopes_of", side_effect=lambda committer, caller: [
+                    s for s in native(committer, caller) if s != self.LATE]):
+            envelope, held, _ = self.search(query_text=w)
+        self.assertIsNotNone(held, envelope)
+        self.assertEqual(held["effective_scope"], [self.ids["scope"]])
+        self.assertTrue(held["groups"]["exact"])

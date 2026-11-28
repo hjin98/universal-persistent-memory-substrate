@@ -124,9 +124,10 @@ def _cap():
     return min(search.CLASS_CAPS[CLASS][0], search.WORK_BUDGET)
 
 
-def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=None, stop=None):
+def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=None, stop=None, within=None):
     """The cells, the unknown-structure span count and what was not evaluated, over E0, at commit
-    positions up to ``bound`` when given. ``stop`` shares a caller's deadline (F-11B-R2-03)."""
+    positions up to ``bound`` when given. ``stop`` shares a caller's deadline (F-11B-R2-03). With
+    ``within``, only the readable scopes in it: those the held release right covers (F-11B-R3-06)."""
     tenant = committer.tenant_id
     clock = clock or time.monotonic
     if stop is None:
@@ -136,6 +137,8 @@ def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=No
             return "work_budget" if clock() >= deadline else None
 
     scopes = readable_scopes(conn, tenant, caller)
+    if within is not None:
+        scopes = [s for s in scopes if s in within]
     position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                             (tenant,)).fetchone()[0]
     served = embedding.served(tenant)
@@ -201,7 +204,8 @@ def _root(conn, tenant, refined: dict):
 UNEXPLORED_CELLS = 5         # cells listed in each answer; the rest are summarized by scope and kind
 
 
-def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=None, bound=None) -> dict:
+def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=None, bound=None,
+               within=None) -> dict:
     """What a narrowing does not pursue of its root discover plan, with sizes, counted on the caller's
     connection at commit positions up to ``bound`` under current eligibility, within the caller's
     deadline (R14 item 4, D1 F-54; F-11B-R2-01 to -04). Bounded: at most ``UNEXPLORED_CELLS`` cells,
@@ -212,11 +216,13 @@ def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=
                            (committer.tenant_id, root_id)).fetchone()
         root = row[0] if row is not None and row[0].get("operation") == PLAN_KIND else None
     if root is None:
-        return {"root_plan": None, "cells": [], "cells_total": 0, "by_scope_kind": [], "skipped": []}
+        return {"root_plan": None, "status": "complete", "cells": [], "cells_total": 0, "by_scope_kind": [],
+                "skipped": []}
     root_filters = root.get("filters") or {}
-    _, scopes, whole, _, skipped_whole = count(conn, committer, caller, root_filters, stop=stop, bound=bound)
+    _, scopes, whole, _, skipped_whole = count(conn, committer, caller, root_filters, stop=stop, bound=bound,
+                                               within=within)
     _, _, kept, _, skipped_kept = count(conn, committer, caller, merge(root_filters, request_filters),
-                                        stop=stop, bound=bound)
+                                        stop=stop, bound=bound, within=within)
     narrowed = {(r["scope"], r["month"], r["kind"]): r["count"] for r in kept}
     kept_limited = bool(skipped_kept)
     cells = []
@@ -241,11 +247,12 @@ def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=
         value, status = summary.get(key, (0, "exact"))
         summary[key] = (value + cell["size"]["value"],
                         "exact" if status == cell["size"]["status"] == "exact" else "unknown")
-    skipped = ([{"route": "unexplored", "scope": None, "part": "root counts", "spans": None,
-                 "reason": "work_budget"}] if skipped_whole else []) + \
-              ([{"route": "unexplored", "scope": None, "part": "narrowed counts", "spans": None,
-                 "reason": "work_budget"}] if skipped_kept else [])
-    return {"root_plan": root_id, "cells": cells[:UNEXPLORED_CELLS], "cells_total": len(cells),
+    # Every field of a skipped part present, null where it does not apply (D4 §10.5; F-11B-R3-04).
+    stop_part = {"route": "unexplored", "scope": None, "spans": None, "records": None, "chunks": None,
+                 "candidates": None, "reason": "work_budget"}
+    skipped = ([{**stop_part, "part": "root counts"}] if skipped_whole else []) + \
+              ([{**stop_part, "part": "narrowed counts"}] if skipped_kept else [])
+    return {"root_plan": root_id, "status": "budget_limited" if skipped else "complete", "cells": cells[:UNEXPLORED_CELLS], "cells_total": len(cells),
             "by_scope_kind": [{"scope": k[0], "kind": k[1], "size": _n(v, "record", st)}
                               for k, (v, st) in sorted(summary.items(), key=lambda item: tuple(map(str, item[0])))],
             # Beyond the listed cells, a cell's unexplored size is its root count less its narrowed
@@ -314,7 +321,8 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         # Counted after the right is held (§13.2), at commit positions up to the first page's, under
         # current eligibility: only an eligibility change refuses a later page (F-11B-R2-02, -06).
         with read_snapshot(committer.conninfo) as conn:
-            _, counted_scopes, rows, unknown, skipped = count(conn, committer, caller, filters, bound=position)
+            _, counted_scopes, rows, unknown, skipped = count(conn, committer, caller, filters, bound=position,
+                                                              within=frozenset(scopes))
         fingerprint = hashlib.sha256(render([[r["scope"], r["month"], r["kind"], r["count"]] for r in rows])
                                      .encode("utf-8")).hexdigest()
         if expected is not None and fingerprint != expected:
@@ -330,7 +338,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         def size(parts):
             return delivery.sizer.count(parts[0]) + delivery.sizer.count(parts[1])
 
-        whole = _page(rows, offset, len(rows), unknown, filters, plan_id, release_id, snapshot, skipped, scopes, None)
+        whole = _page(rows, offset, len(rows), unknown, filters, plan_id, release_id, snapshot, skipped, counted_scopes, None)
         if size(whole) <= bound:
             return Content(whole[1], [], "complete" if not skipped else "budget_limited", detail,
                            {"items": len(rows) - offset}, result=whole[0], plan_ref=plan_id)
@@ -338,7 +346,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         lo, hi, best = offset, len(rows) - 1, None
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            parts = _page(rows, offset, mid, unknown, filters, plan_id, release_id, snapshot, skipped, scopes,
+            parts = _page(rows, offset, mid, unknown, filters, plan_id, release_id, snapshot, skipped, counted_scopes,
                           token(mid))
             if size(parts) <= bound:
                 lo, best = mid, parts
@@ -346,7 +354,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
                 hi = mid - 1
         if best is None or lo == offset:
             need = size(_page(rows, offset, offset + 1, unknown, filters, plan_id, release_id, snapshot, skipped,
-                              scopes, token(offset + 1)))
+                              counted_scopes, token(offset + 1)))
             raise NothingFits([{"tool": "upms_discover", "args": {"filters": filters, "max_content": need},
                                 "estimated_content_ref": need}], {"items": 0})
         return Content(best[1], [], "cut", detail, {"items": lo - offset},

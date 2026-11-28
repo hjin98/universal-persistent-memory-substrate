@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import shutil
 import tempfile
 import unittest
 
@@ -99,6 +100,7 @@ class TenantCase(DbCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.committer.close()
+        shutil.rmtree(cls.keydir, ignore_errors=True)       # the class's key file and credentials
 
 
 def second_tenant(core_dsn: str) -> dict:

@@ -859,8 +859,9 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             conf: Configuration = CONFIGURATIONS[1], clock=None, budget: float | None = None,
             bound: int | None = None, cursor=None, answered: int = 0, unknown: bool = False,
             first_block: int | None = None, proposals_owed: bool = False, unserved: bool = False,
-            partial: bool = False, replay: str | None = None) -> Outcome:
-    """Run the plan over every readable scope, eligibility first (§10.3).
+            partial: bool = False, replay: str | None = None, within=None) -> Outcome:
+    """Run the plan over every readable scope, eligibility first (§10.3). With ``within``, only
+    over the readable scopes in it: those the held release right covers (F-11B-R3-06).
 
     Candidates are ordered by their key, ``(commit position, revision)``, across every scope.
     Generation runs over the population after ``cursor`` in blocks of that order and stops
@@ -890,6 +891,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         from dataclasses import replace as _replace
         caller = _replace(caller, route="proactive")
     scopes = readable_scopes(conn, tenant, caller)
+    if within is not None:
+        # A scope readable only since the right was held is not counted: no barrier of it fences
+        # the right, so nothing of it may be sent (§13.2; F-11B-R3-06).
+        scopes = [s for s in scopes if s in within]
     current = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s", (tenant,)).fetchone()[0]
     out = Outcome(current if bound is None else bound, scopes, versions=_versions(conf))
     out.cursor, out.answered, out.carried_unknown = (tuple(cursor) if cursor is not None else None), answered, unknown
@@ -1688,7 +1693,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
                               bound=bound, cursor=cursor, answered=answered, unknown=unknown,
                               first_block=first_block, proposals_owed=owed, unserved=unserved,
-                              partial=partial, replay=replay)
+                              partial=partial, replay=replay, within=frozenset(readable))
             if plan.fields.get("root_plan") is not None:
                 from . import discover
                 # On execute's snapshot, after the right is held, within the plan's remaining engine
@@ -1698,7 +1703,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                 outcome.unexplored = discover.unexplored(
                     conn, committer, caller, plan.fields["root_plan"], request.filters,
                     stop=lambda _refs=(): "work_budget" if time.monotonic() >= deadline else None,
-                    bound=outcome.position)
+                    bound=outcome.position, within=frozenset(readable))
                 outcome.skipped.extend(outcome.unexplored["skipped"])
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
@@ -1948,7 +1953,10 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
     absent = (exact_routes and not ordered and cursor is None and outcome.complete and not outcome.events
               and outcome.similarity.get("status") == "evaluated")
     total = _total(outcome)
-    limited = any(e in outcome.events for e in LIMITING_EVENTS)
+    # A stop in the unexplored counts makes the answer budget-limited; its events and hit total
+    # stay the search's own (I-211; F-11B-R3-04).
+    limited = (any(e in outcome.events for e in LIMITING_EVENTS)
+               or (outcome.unexplored or {}).get("status") == "budget_limited")
     capped = outcome.capped
 
     def issue(extra):
@@ -2100,6 +2108,7 @@ AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_in
 def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props, items, total,
                    events, cont, absent, requested, answered):
     skipped_spans = sum(s["spans"] or 0 for s in outcome.skipped)
+    own = [s for s in outcome.skipped if s["route"] != "unexplored"]      # the search's own parts
     unavailable_parts = sum(1 for s in outcome.skipped if s["reason"] in AVAILABILITY_REASONS)
     not_evaluated = {"value": None, "unit": None, "status": "not_evaluated"}
     return {
@@ -2124,7 +2133,7 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
                           "coordination_records": _n(outcome.population_records, "record",
                                                      "exact" if outcome.records_complete else "lower_bound"),
                           "evaluated": _n(max(0, outcome.population - skipped_spans), "span",
-                                          "exact" if not outcome.skipped else "lower_bound"),
+                                          "exact" if not own else "lower_bound"),
                           "skipped": outcome.skipped, "reason": events[0] if events else None, "events": events,
                           "refines_plan": plan.fields.get("refines_plan"),
                           "unexplored": ({k: v for k, v in outcome.unexplored.items() if k != "skipped"}
@@ -2190,11 +2199,11 @@ def _rendering(plan, request, outcome, exact, props, items, total, events, absen
     lines.append(f"[execution: {total['status']}; events: {','.join(events) or 'none'}; skipped: {skipped};"
                  f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
     left = outcome.unexplored
-    if left is not None and left["cells_total"]:
+    if left is not None and (left["cells_total"] or left["status"] != "complete"):
         # What the narrowing did not pursue is a limitation the agent reads in text (F-49, F-54), with
         # its sizes by scope and kind, bounded whatever the number of cells (F-11B-R2-01).
         parts = "; ".join(f"{u['scope']} {u['kind'] or 'unknown kind'} {u['size']['value']} ({u['size']['status']})"
                           for u in left["by_scope_kind"])
         lines.append(f"[unexplored after narrowing plan {plan.fields.get('refines_plan')}: {left['cells_total']}"
-                     f" cell(s); by scope and kind: {parts}]")
+                     f" cell(s), counts {left['status']}; by scope and kind: {parts or 'none'}]")
     return "\n".join(lines)

@@ -4059,11 +4059,11 @@ MUTANTS += [
      'upms/search.py', [('                root = refined.get("root_plan") if refined.get("operation") != "discover" else args["refines_plan"]\n', '                root = None if refined.get("operation") != "discover" else args["refines_plan"]\n')],
      ['test_F01_a_second_narrowing_still_reports_what_the_first_left_out']),
     ('c11b_unexplored_not_in_text', 'F-11B-04: the text carries the unexplored parts',
-     'upms/search.py', [('    if left is not None and left["cells_total"]:\n', '    if False:\n')],
+     'upms/search.py', [('    if left is not None and (left["cells_total"] or left["status"] != "complete"):\n', '    if False:\n')],
      ['test_F01_a_second_narrowing_still_reports_what_the_first_left_out',
       'test_R2_01_a_narrowing_over_many_cells_still_fits_and_summarizes']),
     ('c11b_r2_unexplored_unbounded', 'F-11B-R2-01: the unexplored list is bounded',
-     'upms/discover.py', [('    return {"root_plan": root_id, "cells": cells[:UNEXPLORED_CELLS], "cells_total": len(cells),\n', '    return {"root_plan": root_id, "cells": cells, "cells_total": len(cells),\n')],
+     'upms/discover.py', [('"status": "budget_limited" if skipped else "complete", "cells": cells[:UNEXPLORED_CELLS], "cells_total": len(cells),\n', '"status": "budget_limited" if skipped else "complete", "cells": cells, "cells_total": len(cells),\n')],
      ['test_R2_01_a_narrowing_over_many_cells_still_fits_and_summarizes']),
     ('c11b_r2_budget_stop_silent', 'F-11B-R2-04: a budget stop in the unexplored counts is named',
      'upms/search.py', [('                outcome.skipped.extend(outcome.unexplored["skipped"])\n', '                pass\n')],
@@ -4078,7 +4078,7 @@ MUTANTS += [
      'upms/discover.py', [('        if expected is not None and fingerprint != expected:\n', '        if False:\n')],
      ['test_R2_06_a_discover_page_after_an_eligibility_change_is_refused_but_not_after_a_write']),
     ('c11b_r2_discover_unbound', 'F-11B-R2-06: later pages count up to the first page position',
-     'upms/discover.py', [('            _, counted_scopes, rows, unknown, skipped = count(conn, committer, caller, filters, bound=position)\n', '            _, counted_scopes, rows, unknown, skipped = count(conn, committer, caller, filters)\n')],
+     'upms/discover.py', [('count(conn, committer, caller, filters, bound=position,\n', 'count(conn, committer, caller, filters,\n')],
      ['test_R2_06_a_discover_page_after_an_eligibility_change_is_refused_but_not_after_a_write']),
     ('c11b_chunk_refused_at_full', 'F-11B-06: a chunk at full returns the revision',
      'upms/reads.py', [('            if chunk is not None and not spans:\n', '            if chunk is not None:\n')],
@@ -4279,6 +4279,45 @@ MUTANTS += [
     ('c11a_r10_shrink_not_carried', 'F-I11AR2-05: a resumed window keeps the shrunk first block',
      'upms/search.py', [('                     "b": None if capped else outcome.first_block}', '                     "b": None}')],
      ['test_F_I11AR2_05_every_window_stopping_in_its_first_group_still_ends']),
+]
+
+
+
+# The search-side repairs of 11b's third Claude review, after the 11a merge (D-189): each c11b_r3s_
+# mutant undoes one repair.
+MUTANTS += [
+    ('c11b_r3s_deadline_whole_cap', "F-11B-R2-03: the unexplored counts get only the engine time the search left",
+     'upms/search.py', [('                deadline = time.monotonic() + max(0.0, cap - outcome.elapsed)\n',
+                         '                deadline = time.monotonic() + cap\n')],
+     ['test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left']),
+    ('c11b_r3s_own_clock', "F-11B-R2-03: the unexplored counts share the search's deadline",
+     'upms/search.py', [('                    stop=lambda _refs=(): "work_budget" if time.monotonic() >= deadline else None,\n', '')],
+     ['test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left']),
+    ('c11b_r3s_unbounded', "F-11B-R3-01: later pages count the unexplored parts to the first page's position",
+     'upms/search.py', [('                    bound=outcome.position, within=frozenset(readable))\n',
+                         '                    bound=None, within=frozenset(readable))\n')],
+     ['test_R3_01_a_write_between_pages_leaves_the_unexplored_size_unchanged']),
+    ('c11b_r3s_status_ignored', 'F-11B-R3-04: a stop in the unexplored counts makes the answer budget-limited',
+     'upms/search.py', [('               or (outcome.unexplored or {}).get("status") == "budget_limited")\n',
+                         '               or False)\n')],
+     ['test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left']),
+    ('c11b_r3s_evaluated_all_skipped', "F-11B-R3-04: the search's evaluated count ignores the unexplored stop",
+     'upms/search.py', [('"exact" if not own else "lower_bound"', '"exact" if not outcome.skipped else "lower_bound"')],
+     ['test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left']),
+    ('c11b_r3s_no_status', 'F-11B-R3-04: the unexplored counts carry their status',
+     'upms/discover.py', [('"status": "budget_limited" if skipped else "complete"', '"status": "complete"')],
+     ['test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left']),
+    ('c11b_r3s_stop_fields', 'F-11B-R3-04: a stop part has every field (D4 §10.5)',
+     'upms/discover.py', [('"spans": None, "records": None, "chunks": None,\n                 "candidates": None, "reason": "work_budget"}',
+                           '"spans": None, "reason": "work_budget"}')],
+     ['test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left']),
+    ('c11b_r3s_search_all_scopes', 'F-11B-R3-06: search counts only the scopes its right holds',
+     'upms/search.py', [('        scopes = [s for s in scopes if s in within]\n    current', '        pass\n    current')],
+     ['test_R3_06_search_counts_only_the_scopes_its_right_holds']),
+    ('c11b_r3s_discover_all_scopes', 'F-11B-R3-06: discover counts only the scopes its right holds',
+     'upms/discover.py', [('                                                              within=frozenset(scopes))\n',
+                           '                                                              within=None)\n')],
+     ['test_R3_06_discover_counts_only_the_scopes_its_right_holds']),
 ]
 
 

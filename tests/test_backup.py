@@ -84,6 +84,11 @@ class BackupCase(TenantCase):
                                               {"who": "other", "rights": "----"}]})
             assert r.outcome == "committed", r.result
 
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)          # the store, logs, staging and targets
+        super().tearDownClass()
+
     def dir(self, name: str) -> str:
         d = os.path.join(self.tmp, name + "-" + new_id()[:6])
         os.mkdir(d, 0o700)
