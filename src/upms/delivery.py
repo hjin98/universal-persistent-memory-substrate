@@ -250,7 +250,8 @@ class Delivery:
         return {"operation": operation, "status": status, "detail": detail, **fields,
                 "sizes": sizes, "bounds": bounds,
                 "counts": counts, "next_calls": next_calls, "release_record_ref": release_id,
-                "content_parts": ["memory_result", "rendering"] if c_ref else [],
+                # The texts actually sent: a search answer can hold structure and no memory text (F-I11AR4-04).
+                "content_parts": ["memory_result", "rendering"] if c_ref or g_ref else [],
                 "result": result, "error": error}
 
     # -------------------------------------------------- content-bearing results

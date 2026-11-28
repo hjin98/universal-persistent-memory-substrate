@@ -786,3 +786,17 @@ Notes on the tests:
 - **The first page's continuation** can be dropped from an orientation envelope beside the new fields. It stays in the JSON (I-77).
 - **Re-anchored.** The D-186 mutants follow `accept`'s and `_recovery`'s `limit`.
 - **Runs.** The affected modules: 302 tests OK (`.dev/logs/i11r_d186d_mod.log`). The 17 targeted mutants of D-186, D-187 and this round were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186c.md`).
+
+**Astra round four** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_4_Astra_Review.md`, independent) recommended NO-PASS for both the package and 11a at `8ea7507`. The code repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| F-I11AR4-01 a recovery keeps the caller's task, also at the longest `task_ref` | `OwnerD186.test_F_I11AR4_01_a_recovery_keeps_the_callers_task` | `c11a_r4a_recovery_task_dropped` |
+| F-I11AR4-01 an allowance short of the page is escalated before `max_content` | `OwnerD186.test_F_I11AR4_01_an_allowance_short_of_the_page_is_escalated_before_max_content` | `c11a_r4a_allowance_judged_last` |
+| F-I11AR4-01 a terminal re-issue keeps the caller's task | `OwnerD187.test_F_I11AR4_01_a_terminal_reissue_keeps_the_callers_task` | `c11a_r4a_terminal_task_dropped` |
+| F-I11AR4-04 an answer without memory text names its content parts | `OwnerD186.test_F_I11AR4_04_an_answer_without_memory_text_names_its_content_parts` | `c11a_r4a_parts_from_memory` |
+
+- **Stated, not built: F-I11AR4-02.** The escalation is a notice without an `approval_ref` until increment 16 builds `upms approve` (I-212).
+- **Specification only.** SC-I11AR4-01 is the specification's (D4 0.54 R-35); the code already cut inside an oversized group. F-I11AR4-03 and -05 are the evidence's and the change maps'.
+- **Re-anchored.** `c11a_r10_recovery_page_size` and `c11a_d186r_escalate_without_structure` follow the changed recovery.
+- **Runs.** The affected modules: 306 tests OK (`.dev/logs/i11r_d186e_mod.log`). 21 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186d.md`).

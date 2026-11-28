@@ -1684,7 +1684,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                                 scopes=sorted(outcome.scopes), position=outcome.position)
         return _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts,
                         suppressed, start, cursor, fingerprint, snapshot, watermarks, release_id, bound_tokens,
-                        detail, max_content)
+                        detail, max_content, task_ref)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="search",
                          class_limit=class_limit, max_content=max_content, task_ref=task_ref,
@@ -1880,9 +1880,11 @@ def _total(outcome):
 
 
 def _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts, suppressed,
-             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content):
+             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content, task_ref=None):
     """One page of a window, under ``bound`` (``delivery.Bounds``: memory text, structure and the
-    whole apart, D-186)."""
+    whole apart, D-186). Every next call it offers carries the caller's ``task_ref``, so following it
+    draws on the same task allowance (F-I11AR4-01)."""
+    context = {} if task_ref is None else {"task_ref": task_ref}
     sizer = delivery.sizer
     tenant = delivery.committer.tenant_id
     e0, s0 = start
@@ -1978,19 +1980,21 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
 
     fit = fit_page(sizer, None, 0, len(entries), page, accept=accept)
     if fit is None:
-        raise NothingFits(_recovery(sizer, page, plan, request, max_content, limit, caller.session_id is not None),
+        raise NothingFits(_recovery(sizer, page, plan, request, max_content, limit, caller.session_id is not None,
+                                    bound.whole, context),
                           {"returned": 0, "total": len(ordered)})
     n, (result, text, cont, events, n_exact, n_props, memory) = fit
     status = "budget_limited" if limited else ("cut" if "content_cut" in events else "complete")
     counts = {"returned": n_exact, "total": total["value"], "total_status": total["status"],
               "proposals": n_props, "remaining": len(ordered) - e0 - n_exact}
-    next_calls = [{"tool": "upms_search", "args": {"continuation_token": cont},
+    next_calls = [{"tool": "upms_search", "args": {"continuation_token": cont, **context},
                    "estimated_content_ref": None}] if cont else []
     larger = _escalation(request.consequence_class)
     if cont is None and outcome.terminal and larger is not None:
         # A first group no budget decided ends the search; it is re-issued once at the class with
         # the next larger engine cap, from its first window (D-187, I-207, I-212).
-        next_calls = [{"tool": "upms_search", "args": {"plan_ref": plan.plan_id, "consequence_class": larger},
+        next_calls = [{"tool": "upms_search", "args": {"plan_ref": plan.plan_id, "consequence_class": larger,
+                                                        **context},
                        "estimated_content_ref": None}]
     shown = [e[1].revision if e[0] == "exact" else e[1].locator.revision for e in entries[:n]]
     return Content(text, list(dict.fromkeys(shown)), status, detail, counts, next_calls, result=result,
@@ -2004,7 +2008,7 @@ def _escalation(cls):
     return min(larger, key=lambda name: (CLASS_CAPS[name][0], CLASSES.index(name))) if larger else None
 
 
-def _recovery(sizer, page, plan, request, max_content, limit, session):
+def _recovery(sizer, page, plan, request, max_content, limit, session, remaining=None, context=None):
     """The executable call that obtains a page none of whose items fits (D4 §10.10; F-I11AR2-03).
 
     It re-issues the recorded plan by reference, one item per page, with the one-item page's
@@ -2015,13 +2019,17 @@ def _recovery(sizer, page, plan, request, max_content, limit, session):
     whose limits hold both, and nothing is offered when none does; otherwise the task allowance
     bound it, and the call is the owner's escalation (§10.6). A re-issue starts the plan again at
     its first window (I-212). Memory text and structure are counted apart, and each call states
-    both; the allowance a page needs is their sum (D-186, I-213, D186R-2)."""
+    both; the allowance a page needs is their sum (D-186, I-213, D186R-2). The bounds are judged
+    together: a page the remaining task allowance cannot hold is the owner's escalation whatever
+    else keeps it out, and a re-issue carries the caller's task (F-I11AR4-01)."""
     result, text, *_, memory = page(1)
     structure = sizer.count(text) + sizer.count(result) - memory
     cls = request.consequence_class
     content_limit = CLASS_CAPS[cls][2] if session else 1 << 30
     sizes = {"estimated_content_ref": memory, "estimated_structure_ref": structure}
-    args = {"plan_ref": plan.plan_id, "page_size": 1}
+    args = {"plan_ref": plan.plan_id, "page_size": 1, **(context or {})}
+    if remaining is not None and memory + structure > remaining:
+        return [{"call": "escalate", "by": "owner_direct_entry", **sizes}]
     if memory > content_limit or structure > limit:
         extra = limit - STRUCTURE_LIMITS[cls]            # the per-scope part, the same at every class
         larger = [name for name in CLASSES

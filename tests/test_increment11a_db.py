@@ -1770,6 +1770,47 @@ class OwnerD186(SearchCase):
         self.assertEqual(envelope["scope_note"], delivery.SCOPE_STATEMENT)
 
 
+    def task_key(self, envelope):
+        row, = self.sql("SELECT task_key FROM canonical.release WHERE release_id = %s",
+                        (envelope["release_record_ref"],))
+        return row[0]
+
+    def test_F_I11AR4_01_a_recovery_keeps_the_callers_task(self):
+        w = word()
+        target = self.put(f"{w} note")
+        self.build()
+        # The longest task reference a call may carry: the re-issue still fits the envelope.
+        task = (new_id() * 6)[:128]
+        envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1, task_ref=task)
+        self.assertIsNone(result)
+        call, = envelope["next_calls"]
+        self.assertEqual(call["args"]["task_ref"], task, call)
+        followed, result, _ = self.search(**call["args"])
+        self.assertEqual(result["groups"]["exact"], [target], followed)
+        # Both releases draw on the caller's task, not the session's default one.
+        self.assertEqual(self.task_key(followed), self.task_key(envelope))
+        self.assertNotEqual(self.task_key(followed), "default")
+
+    def test_F_I11AR4_01_an_allowance_short_of_the_page_is_escalated_before_max_content(self):
+        w = word()
+        self.put(f"{w} note")
+        self.build()
+        measured, _, _ = self.search(query_text=w, page_size=1, task_ref=new_id())
+        memory, structure = measured["sizes"]["content_ref"], measured["sizes"]["structure_ref"]
+        with patch.object(self.inst.delivery, "initial_allowance", memory + structure // 2):
+            envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1, task_ref=new_id())
+        self.assertIsNone(result)
+        call, = envelope["next_calls"]
+        self.assertEqual(call["call"], "escalate", call)
+
+    def test_F_I11AR4_04_an_answer_without_memory_text_names_its_content_parts(self):
+        envelope, result, _ = self.search(query_text=word("absent"))
+        self.assertEqual(result["groups"]["exact"], [], envelope)
+        self.assertEqual(envelope["sizes"]["content_ref"], 0)
+        self.assertGreater(envelope["sizes"]["structure_ref"], 0)
+        self.assertEqual(envelope["content_parts"], ["memory_result", "rendering"])
+
+
 class OwnerD187(SearchCase):
     """D-187: a first group no budget decides ends its search with one re-issue at the class
     with the next larger engine cap, where one exists. A tenant of its own."""
@@ -1777,7 +1818,7 @@ class OwnerD187(SearchCase):
     frozen = RepairsFive.frozen
     five = RepairsFive.five
 
-    def terminal(self, w, cls):
+    def terminal(self, w, cls, **extra):
         now, fake = self.frozen()
         native = search._population
 
@@ -1787,7 +1828,7 @@ class OwnerD187(SearchCase):
             return out
         with patch.dict(search.CLASS_CAPS, REAL_CAPS), patch.object(search, "time", fake), \
                 patch.object(search, "_population", population):
-            return self.search(query_text=w, consequence_class=cls)
+            return self.search(query_text=w, consequence_class=cls, **extra)
 
     def test_D187_1_a_terminal_window_reissues_at_the_next_larger_class(self):
         w = word()
@@ -1846,6 +1887,15 @@ class OwnerD187(SearchCase):
         self.assertEqual(len(envelope["next_calls"]), 1, (envelope, last["coverage"]["execution"]))
         call, = envelope["next_calls"]
         self.assertEqual(call["args"], {"plan_ref": first["plan_ref"], "consequence_class": "recall"})
+
+    def test_F_I11AR4_01_a_terminal_reissue_keeps_the_callers_task(self):
+        w = word()
+        self.five(w)
+        task = new_id()
+        envelope, result, _ = self.terminal(w, "orientation", task_ref=task)
+        call, = envelope["next_calls"]
+        self.assertEqual(call["args"], {"plan_ref": result["plan_ref"], "consequence_class": "recall",
+                                        "task_ref": task})
 
     def test_D187_2_a_terminal_window_at_the_largest_cap_offers_nothing(self):
         w = word()
