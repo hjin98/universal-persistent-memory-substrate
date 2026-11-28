@@ -226,6 +226,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Retrieval_Method_D2_Candidate_1_12_Change_History.md` | Change map | D2 1.11 → 1.12 |
 | `UPMS_Retrieval_Method_D2_Candidate_1_13.md` | D2 candidate 1.13 | D2 1.12 repaired after its Claude review: `E` and `G` rest on core 6.30, the task charge of `G` marked as a proposal, `G` in admission, the cut and `k*`, D-188 in §7.4; not reviewed |
 | `UPMS_Retrieval_Method_D2_Candidate_1_13_Change_History.md` | Change map | D2 1.12 → 1.13 |
+| `UPMS_Retrieval_Method_D2_Candidate_1_14.md` | D2 candidate 1.14 | D2 1.13 with the §14 handoff reconciled with `G` (Astra round four); no method rule changes; not reviewed |
+| `UPMS_Retrieval_Method_D2_Candidate_1_14_Change_History.md` | Change map | D2 1.13 → 1.14 |
 | `UPMS_Retrieval_Method_D2_Candidate_1_8.md` to `_1_10.md`, with change histories `_1_8_` to `_1_11_Change_History.md` | Superseded D2 candidates | Revisions 1.8 to 1.10 and the change maps to 1.11 |
 | `UPMS_Review_Request_Candidate_6_22.md` to `_6_25.md`, `UPMS_Candidate_6_22_Independent_Review.md` to `_6_25_Independent_Review.md` | Review requests and records (outside the Claude family) | Codex (same reviewer, not blind): NO-PASS for 6.22 to 6.24 with D2 1.8 to 1.10; PASS for core 6.25 with D2 1.11 |
 | `UPMS_Gate0_Probe_P11_OMP_2026-11-06_Revision_3.md` | Probe evidence record | P-11: the OMP harness as an assembled-mode candidate; scripts and outputs in `probes/gate0/`; revisions 1 and 2 and the change maps are kept beside it |
@@ -475,6 +477,12 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_53_Change_History.md` | Change map | D4 0.52 → 0.53 |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_55.md` | Evidence specification candidate | Evidence 1.55: bound with D4 0.53, D2 1.13 and core 6.30; discriminating cases for every new row, Q3-6 for `key_unavailable`, pages of 30 by direct entry; not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_55_Change_History.md` | Change map | Evidence 1.54 → 1.55 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_53_Change_History_Corrected.md` | Change map | D4 0.52 → 0.53, corrected to replay byte for byte (F-I11AR4-05); the reviewed map stays |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_55_Change_History_Corrected.md` | Change map | Evidence 1.54 → 1.55, corrected to replay byte for byte (F-I11AR4-05); the reviewed map stays |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_54.md` | D4 specification candidate | D4 0.54: Astra round four repaired; the oversized-group cut (R-35), next calls keep the task, the recovery judges the allowance first, §10.6's escalation form, `content_parts`; not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_54_Change_History.md` | Change map | D4 0.53 → 0.54 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_56.md` | Evidence specification candidate | Evidence 1.56: bound with D4 0.54 and D2 1.14; Q3-7 for the oversized group, task-context and timing trajectories, unreachable or unbuilt branches partial, planted-marker oracle; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_56_Change_History.md` | Change map | Evidence 1.55 → 1.56 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
