@@ -483,6 +483,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_54_Change_History.md` | Change map | D4 0.53 → 0.54 |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_56.md` | Evidence specification candidate | Evidence 1.56: bound with D4 0.54 and D2 1.14; Q3-7 for the oversized group, task-context and timing trajectories, unreachable or unbuilt branches partial, planted-marker oracle; not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_56_Change_History.md` | Change map | Evidence 1.55 → 1.56 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_55.md` | D4 specification candidate | D4 0.55: Astra round five repaired; a search's `task_ref` bounded at 32 reference tokens, the recovery's re-issue margin (R-36); not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_55_Change_History.md` | Change map | D4 0.54 → 0.55 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_57.md` | Evidence specification candidate | Evidence 1.57: bound with D4 0.55; task-reference bound, re-issue margin and refused-inference trajectories; Q3-1's quantifier corrected; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_57_Change_History.md` | Change map | Evidence 1.56 → 1.57 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
