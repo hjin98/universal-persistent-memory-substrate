@@ -845,26 +845,6 @@ class RepairsFive(SearchCase):
             self.assertTrue({"records", "chunks", "candidates"} <= part.keys(), part)
         self.assertIn("withheld_as_exact_elsewhere", execution["similarity"])
 
-    def test_R4_1_a_stop_inside_a_block_resumes_at_the_first_undecided_key(self):
-        w = word()
-        revisions = self.five(w)
-        # Reads: r3, r4 (delta), then r0, r1; the budget runs out on the fourth, leaving r2.
-        fake, read = self.stopping_reads(4)
-        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(self.jobs, "read", read):
-            _, first, _ = self.search(query_text=w)
-            # Records of earlier tests in this database may hold lower keys, left undecided too:
-            # the first window is a prefix of r0, r1, and the walk reaches everything once.
-            self.assertTrue(set(first["groups"]["exact"]) <= set(revisions[:2]), first["groups"]["exact"])
-            self.assertIsNotNone(first["continuation_token"])
-            # The groups decided before the first undecided key are released, not re-found by a
-            # halved first block: clamping at the block start would release nothing (R4-1; since
-            # F-I11AR2-05 a stop at the block start halves it).
-            self.assertTrue(first["groups"]["exact"], first)
-            seen, _ = self.walk_from(first)
-        self.assertEqual(sorted(seen), sorted(revisions))
-        self.assertEqual(len(seen), len(set(seen)))
-
     def test_R4_2_an_identifier_below_the_cursor_is_released_after_a_budget_stop(self):
         w = word()
         target = self.put("a record without the search word")
@@ -962,6 +942,37 @@ class RepairsFive(SearchCase):
         self.assertEqual(result["groups"]["exact"], [plain])
         trimmed = [s for s in execution["skipped"] if s["part"] == "checked candidates after the cap"]
         self.assertTrue(trimmed and trimmed[0]["candidates"] == 2, execution["skipped"])
+
+
+class RepairsFiveAlone(SearchCase):
+    """R4-1 in a tenant of its own: no other test's record holds a lower key, so the first
+    undecided key is this test's, and a clamp at the block start is told apart (round fourteen)."""
+
+    frozen = RepairsFive.frozen
+    stopping_reads = RepairsFive.stopping_reads
+    walk_from = RepairsFive.walk_from
+    five = RepairsFive.five
+    bounded = SearchCase.bounded
+
+    def test_R4_1_a_stop_inside_a_block_resumes_at_the_first_undecided_key(self):
+        w = word()
+        revisions = self.five(w)
+        # Reads: r3, r4 (delta), then r0, r1; the budget runs out on the fourth, leaving r2.
+        fake, read = self.stopping_reads(4)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(self.jobs, "read", read):
+            _, first, _ = self.search(query_text=w)
+            # The tenant holds only these records, so r2 is the first undecided key: the first
+            # window is r0, r1, and the walk reaches everything once.
+            self.assertTrue(set(first["groups"]["exact"]) <= set(revisions[:2]), first["groups"]["exact"])
+            self.assertIsNotNone(first["continuation_token"])
+            # The groups decided before the first undecided key are released, not re-found by a
+            # halved first block: clamping at the block start would release nothing (R4-1; since
+            # F-I11AR2-05 a stop at the block start halves it).
+            self.assertTrue(first["groups"]["exact"], first)
+            seen, _ = self.walk_from(first)
+        self.assertEqual(sorted(seen), sorted(revisions))
+        self.assertEqual(len(seen), len(set(seen)))
 
 
 class RepairsSix(SearchCase):
@@ -1400,3 +1411,115 @@ class AstraTwoProposals(SearchCase):
         self.assertIsNone(envelope["error"], envelope)
         self.assertEqual(second["coverage"]["execution"]["similarity"]["reason"], "work_budget")
         self.assertEqual(len(set(first["groups"]["exact"]) | set(second["groups"]["exact"])), 2)
+
+
+class AstraThree(SearchCase):
+    """Repairs from the independent (Astra) round three review of 11a: F-I11AR3-01 and -02.
+    A class of its own, so its tenant holds only these records."""
+
+    bounded = SearchCase.bounded
+    corpus = AstraTwoProposals.corpus
+    walk = AstraTwoProposals.walk
+    assert_never_both = AstraTwoProposals.assert_never_both
+
+    @staticmethod
+    def similarity_of(window):
+        execution = window["coverage"]["execution"]
+        return (execution["similarity"]["status"], execution["similarity"]["reason"],
+                [s["reason"] for s in execution["skipped"] if s["route"] == "similarity"])
+
+    def test_F_I11AR3_01_an_unbuilt_A_tier_is_stated_by_every_later_window(self):
+        w = word()
+        revisions = [self.put(f"{w} deployment note {k}") for k in range(6)]
+        self.build()
+        # No ready A tier (other tests of this class build one): the vector succeeds, nothing is compared.
+        with patch.object(search, "CANDIDATE_CAP", 2), \
+                patch.object(search.similarity, "ready_scopes", lambda *args, **kwargs: set()):
+            _, first, _ = self.search(query_text=w, page_size=1)
+            self.assertEqual(self.similarity_of(first), ("partial", None, ["a_unbuilt"]))
+            self.assertGreater(first["budget"]["internal_tokens"]["value"], 0)      # inference ran
+            windows = self.walk(first)
+        # Pages of the first window recompute it and name the unbuilt tier; every later window
+        # says that the proposal window evaluated no similarity, never "first window only", down
+        # to the last, complete exact window (F-I11AR3-01).
+        states = [self.similarity_of(window) for window in windows]
+        later = [s for s in states if s[0] != "partial"]
+        self.assertGreaterEqual(len(later), 3, states)
+        for state in states:
+            self.assertIn(state, [("partial", None, ["a_unbuilt"]),
+                                  ("unevaluated", "first_window_unevaluated", ["first_window_unevaluated"])], states)
+        self.assertEqual(states[-1][0], "unevaluated", states)
+        self.assert_never_both(windows, revisions)
+
+    def test_F_I11AR3_01_a_partly_read_A_tier_is_stated_by_every_later_window(self):
+        w = word()
+        revisions = self.corpus(w)
+        native = search.similarity.published_vectors
+
+        def vectors(*args, **kwargs):
+            yield from native(*args, **kwargs)
+            yield None, "missing", ()      # one more segment whose body is missing
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
+            _, first, _ = self.search(query_text=w, page_size=1)
+            self.assertEqual(self.similarity_of(first), ("partial", None, ["missing"]))
+            windows = self.walk(first)
+        # Part of the A tier was compared: later windows say the proposal window was partial.
+        states = [self.similarity_of(window) for window in windows]
+        later = [s for s in states if s[2] != ["missing"]]
+        self.assertGreaterEqual(len(later), 3, states)
+        for state in later:
+            self.assertEqual(state, ("partial", "first_window_partial", ["first_window_partial"]), states)
+        self.assert_never_both(windows, revisions)
+
+
+class AstraThreeEvaluated(SearchCase):
+    """F-I11AR3-01's converse, in a tenant of its own: every similarity hit is an exact item."""
+
+    bounded = SearchCase.bounded
+    corpus = AstraTwoProposals.corpus
+    walk = AstraTwoProposals.walk
+    assert_never_both = AstraTwoProposals.assert_never_both
+    similarity_of = staticmethod(AstraThree.similarity_of)
+
+    def test_F_I11AR3_01_an_evaluated_first_window_without_proposals_stays_first_window_only(self):
+        w = word()
+        revisions = self.corpus(w, n=4)
+        with patch.object(search, "CANDIDATE_CAP", 2):
+            _, first, _ = self.search(query_text=w, page_size=1)
+            self.assertEqual(self.similarity_of(first)[0], "evaluated")
+            self.assertEqual(first["groups"]["similarity_only"], [])          # every hit is exact
+            windows = self.walk(first)
+        # A similarity tier evaluated with no proposals is not an omission (F-I11AR3-01).
+        later = [self.similarity_of(window) for window in windows if self.similarity_of(window)[0] != "evaluated"]
+        self.assertTrue(later)
+        for state in later:
+            self.assertEqual(state, ("first_window_only", None, []))
+        self.assert_never_both(windows, revisions)
+
+
+class AstraThreePage(SearchCase):
+    """F-I11AR3-02, in a tenant of its own: every similarity hit is an exact item."""
+
+    bounded = SearchCase.bounded
+    corpus = AstraTwoProposals.corpus
+    walk = AstraTwoProposals.walk
+    assert_never_both = AstraTwoProposals.assert_never_both
+    similarity_of = staticmethod(AstraThree.similarity_of)
+
+    def test_F_I11AR3_02_a_page_whose_recomputed_vector_fails_is_refused_without_proposals(self):
+        w = word()
+        self.corpus(w, n=2)              # every similarity hit is one of the two exact items
+        with patch.object(search, "CANDIDATE_CAP", 2):
+            _, first, _ = self.search(query_text=w, page_size=1)
+        self.assertEqual(self.similarity_of(first)[0], "evaluated")
+        self.assertEqual(first["groups"]["similarity_only"], [])
+        self.assertIsNotNone(first["continuation_token"])
+
+        def inference(binding, processing, text, version=None, remaining=None):
+            raise search.UpmsError("processing_deferred", reason="capture_priority")
+        # Page two recomputes the served vector, and a capture now holds the lane: the exact items
+        # and the (empty) proposals are unchanged, but its similarity projection is not, so the
+        # page is refused rather than answered without its route matches (F-I11AR3-02, I-204).
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.embedding, "request_vector", inference):
+            envelope, _, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
+        self.assertEqual(envelope["error"], {"error": "position_unsatisfied", "reason": "search_projection_changed"})

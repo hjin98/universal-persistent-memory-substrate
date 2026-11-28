@@ -705,3 +705,25 @@ Three earlier tests of the unordered window (`RepairsFive.test_R5_1_a_stop_befor
 **Round thirteen** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_13_Claude_Review.md`, Claude, not independent) recommended PASS on `a86cd4a`, with two Medium findings to fix or state. At `a86cd4a` the modules ran 184 tests OK (`.dev/logs/i11r_r13_mod.log`) and 20 of 20 mutants were killed (`tests/review_mutants_result_increment_11a_r13.md`). The round-fourteen changes: the served-vector page mode `w` is withdrawn, since it only let a page's inference run past the cap (R13-1, now a stated limit in I-204; `c11a_r13_served_not_replayed` retired); a page replays its window's missing vector for any reason in a closed set (`v` now carries the reason), and later windows state `first_window_unevaluated` whatever kept the proposal window from evaluating similarity (R13-2); tokens are counted only for an inference that started, and only `embedding_timeout` maps to the cap's stop (R13-3); a shrink token carries only what earlier windows left unknown (R13-4). Untested: the 5 ms timeout slack, R13-4's carried unknown, and fixed-work stops in the coordination population or identifiers (R11-6).
 
 **Run at `f01af69`** (after round fourteen's repairs): the whole suite ran 957 tests OK (`.dev/logs/wt11a_unix8.log`, the control for the shards), and every `c11a_` mutant ran in four shards (`tests/review_mutants_result_increment_11a_r14_shard1-4.md`). 72 of 74 were killed by their intended tests. `c11a_r5_block_boundary_clamp` was killed only by a neighbouring test. Since F-I11AR2-05, a stop whose clamp falls at the block start halves the block instead of releasing nothing, and `RepairsFive.test_R4_1_a_stop_inside_a_block_…` asserted nothing that told those apart. It now requires the first window to release the groups decided before the first undecided key; it passes at the tip and fails against the mutant (`.dev/logs/i11r_r15_tip.log`, `.dev/logs/i11r_r15_clamp.log`). `c11a_r7_hidden_count` survived and is moved to `EQUIVALENT`. Since F-I11AR2-01 the coordination scan checks the deadline once more at its end, and the deadline is a monotonic clock. A stop at a hidden row therefore answers as the original's stop at the next readable row or at the end: hidden rows add nothing, and no readable row passes in between. The only difference is the number of clock reads. `RepairsSix.test_R6_1_R7_1_…` and `AstraTwo` still test that the answer does not depend on hidden rows.
+
+**Astra round three** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_3_Astra_Review.md`, independent) recommended NO-PASS on `8a53773`, on three grounds:
+- F-I11AR2-03's orientation residue (SC-R10-A);
+- F-I11AR2-05's terminal window (owner questions 17 §4);
+- the new F-I11AR3-01.
+
+The first two are owner items. Astra confirmed the `c11a_r7_hidden_count` equivalence within its observation model, and the strengthened clamp test. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| F-I11AR3-01 a proposal window that read no A segment, though its vector succeeded, is unevaluated for every later window | `AstraThree.test_F_I11AR3_01_an_unbuilt_A_tier_is_stated_by_every_later_window` | `c11a_r15_nothing_read_partial` |
+| F-I11AR3-01 a proposal window that read part of the A tier is partial for every later window and its pages (token `y`) | `AstraThree.test_F_I11AR3_01_a_partly_read_A_tier_is_stated_by_every_later_window` | `c11a_r15_partial_not_carried`, `c11a_r15_partial_not_paged`, `c11a_r15_partial_ignored` |
+| F-I11AR3-01's converse: an evaluated proposal window without proposals leaves later windows `first_window_only` | `AstraThreeEvaluated.test_F_I11AR3_01_an_evaluated_first_window_without_proposals_stays_first_window_only` | `c11a_r15_evaluated_as_partial` |
+| F-I11AR3-02 a page whose recomputed vector fails is refused, though no proposal was served | `AstraThreePage.test_F_I11AR3_02_a_page_whose_recomputed_vector_fails_is_refused_without_proposals` | `c11a_r15_fingerprint_without_similarity` |
+
+Notes on the tests:
+- **Separate classes.** The zero-proposal tests each have a class of their own, since any other record in the tenant would become a proposal.
+- **No ready A tier.** The unbuilt-tier test patches `similarity.ready_scopes` to return no scope, since other tests of its class build the A tier.
+- **R4-1 in the module run.** `test_R4_1_a_stop_inside_a_block_…` moved to a class of its own, `RepairsFiveAlone`. In `RepairsFive`, another test's coordination record held a lower key and was left undecided too, so the first window rightly halved. That failed round fourteen's new assertion in the module run, though not in isolation (`.dev/logs/i11r_r16_mod.log`). In its own tenant the first undecided key is the test's own, and the clamp mutant is told apart (`.dev/logs/i11r_r16b_mod.log`, `tests/review_mutants_result_increment_11a_r16b.md`).
+- **Re-anchored mutants.** `c11a_r11_owed_not_carried` and `c11a_r14_unserved_not_paged` are re-anchored to the marks with `y`.
+
+**Untested:** a token carrying more than one of `q`, `x` and `y`, which the verifier now refuses.

@@ -493,8 +493,10 @@ class Outcome:
     first_block: int | None = None   # this window's first block, when a continuation shrank it
     owed_in: bool = False            # a shrunk first-cursor window owed the proposals (R10-4)
     unserved_in: bool = False        # no earlier window of this search served proposals (R12-1)
+    partial_in: bool = False         # the proposal window evaluated only part of similarity (F-I11AR3-01)
     replay: str | None = None        # why this window has no query vector, replayed on its pages (R13-2)
     never_served: bool = False       # this proposal window served none: similarity was not evaluated
+    partial_first: bool = False      # this proposal window evaluated only part of the A population
     proposals_owed: bool = False     # the cap cut this window's proposals and it served none
     shrink: int | None = None        # the next window's smaller first block (F-I11AR2-05)
     withheld: int = 0
@@ -833,7 +835,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             conf: Configuration = CONFIGURATIONS[1], clock=None, budget: float | None = None,
             bound: int | None = None, cursor=None, answered: int = 0, unknown: bool = False,
             first_block: int | None = None, proposals_owed: bool = False, unserved: bool = False,
-            replay: str | None = None) -> Outcome:
+            partial: bool = False, replay: str | None = None) -> Outcome:
     """Run the plan over every readable scope, eligibility first (§10.3).
 
     Candidates are ordered by their key, ``(commit position, revision)``, across every scope.
@@ -849,7 +851,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     function of the remaining-time function that computes it. ``proposals_owed`` makes a shrunk
     window at the first cursor the proposal window when the budget kept the first from serving
     any; past the first cursor no window serves proposals, and ``unserved`` makes it say that none
-    was served (R10-4, R12-1). ``replay`` is a page of a window that had no query vector: the
+    was served (R10-4, R12-1); ``partial`` makes it say that the proposal window evaluated only part
+    of the similarity population (F-I11AR3-01). ``replay`` is a page of a window that had no query vector: the
     same reason, without a new inference, so paging reproduces it (R11-3, R13-2). A page of a
     window whose vector was served recomputes it under the cap, as the window did, and reproduces
     the window only when the exact routes and the inference fit the cap again (R13-1)."""
@@ -866,7 +869,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     current = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s", (tenant,)).fetchone()[0]
     out = Outcome(current if bound is None else bound, scopes, versions=_versions(conf))
     out.cursor, out.answered, out.carried_unknown = (tuple(cursor) if cursor is not None else None), answered, unknown
-    out.first_block, out.owed_in, out.unserved_in = first_block, proposals_owed, unserved
+    out.first_block, out.owed_in, out.unserved_in, out.partial_in = first_block, proposals_owed, unserved, partial
     after = out.cursor
     # A window after the first: proposals and the query vector belong to the first window only.
     # A shrunk window still at the first cursor, after a first window whose proposals the budget
@@ -1198,12 +1201,20 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     out.internal_tokens = used
     if reason == "internal_tokens":
         out.events.append("internal_tokens")
+    reached_any = False
     if later and unserved:
         # No window of this search served proposals: similarity was not evaluated in the window
         # that serves them, whatever the cause (R12-1, R13-2).
         out.similarity = {"status": "unevaluated", "reason": "first_window_unevaluated", "k": K}
         out.skipped.append({"route": "similarity", "scope": None, "part": "A", "spans": None,
                             "reason": "first_window_unevaluated"})
+    elif later and partial:
+        # The proposal window evaluated only part of the A population (an unbuilt tier, an
+        # ineligible processor, a failed segment, a budget stop): every later window says so, so
+        # the search's last window never reads as fully evaluated (F-I11AR3-01).
+        out.similarity = {"status": "partial", "reason": "first_window_partial", "k": K}
+        out.skipped.append({"route": "similarity", "scope": None, "part": "A", "spans": None,
+                            "reason": "first_window_partial"})
     elif later:
         # Proposals are served with the first candidate window only (R-17).
         out.similarity = {"status": "first_window_only", "reason": None, "k": K}
@@ -1218,7 +1229,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     else:
         scopes_of, problems = {}, []
         ready = similarity.ready_scopes(conn, tenant, embedding.VERSIONS[conf.embedding])
-        visited = set()
+        visited, reached = set(), set()
 
         def rows():
             seen = 0
@@ -1263,6 +1274,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                             problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                              "spans": None, "reason": problem})
                             continue
+                        reached.add(scope)       # a segment of its A tier is read
                         for locator, vec in segment_rows:
                             seen += 1
                             if seen % 256 == 0 and budget_only() is not None:
@@ -1277,6 +1289,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                                      "reason": error.fields.get("reason") or error.code})
 
         best = similarity.best(vector, rows(), K)
+        reached_any = bool(reached)
         for scope in scopes:
             if scope not in visited:
                 # Left when the budget ran out in an earlier scope: named, never silent (M4).
@@ -1323,7 +1336,15 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     out.proposals_owed = not later and not out.proposals and (
         (vector is None and reason == "work_budget")
         or any(p["route"] == "similarity" and p["reason"] == "work_budget" for p in out.skipped))
-    out.never_served = not later and not out.proposals and out.similarity.get("status") == "unevaluated"
+    # The proposal window evaluated no similarity when it had no vector, or when no A segment was
+    # read (each scope's tier was unbuilt, ineligible, failed or cut before it): a status of ``partial`` with nothing
+    # compared is unevaluated for every later window (F-I11AR3-01). One that read some of it but
+    # not all is partial for them, whether or not it served proposals; an evaluated window, with
+    # or without proposals, is neither.
+    status = out.similarity.get("status") if out.similarity else None
+    evaluated_nothing = status == "unevaluated" or (status == "partial" and not reached_any)
+    out.never_served = not later and not out.proposals and evaluated_nothing
+    out.partial_first = not later and status == "partial" and not out.never_served
     # Every field present, null where it does not apply (D4 §10.5, R4-6).
     for part in out.skipped:
         part.setdefault("records", None)
@@ -1540,7 +1561,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     continuation = args.get("continuation_token")
     minimum = args.get("min_position")
     start, cursor, answered, expected, bound, unknown = (0, 0), None, 0, None, None, False
-    floor, first_block, owed, unserved, replay = None, None, False, False, None
+    floor, first_block, owed, unserved, partial, replay = None, None, False, False, False, None
     if minimum is not None:
         floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)
     if continuation is not None:
@@ -1553,7 +1574,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                                          and is_id(mark[1]) and is_id(mark[2])))
                 or type(page.get("u", False)) is not bool
                 or not (page.get("b") is None or (type(page["b"]) is int and page["b"] >= 1))
-                or any(page.get(k, 1) != 1 for k in ("q", "x")) or page.get("v", "work_budget") not in REPLAY_REASONS):
+                or any(page.get(k, 1) != 1 for k in ("q", "x", "y")) or sum(k in page for k in ("q", "x", "y")) > 1
+                or page.get("v", "work_budget") not in REPLAY_REASONS):
             raise UpmsError("position_unsatisfied", reason="token")
         with read_snapshot(committer.conninfo) as conn:
             plan = load_plan(conn, committer, caller, page.get("p"))
@@ -1571,7 +1593,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                 scopes=list(token.scopes), position=bound))
         start, answered, expected, unknown = (page["e"], page["s"]), page["n"], page.get("f"), page.get("u", False)
         cursor = tuple(page["c"]) if page.get("c") is not None else None
-        first_block, owed, unserved = page.get("b"), "q" in page, "x" in page
+        first_block, owed, unserved, partial = page.get("b"), "q" in page, "x" in page, "y" in page
         replay = page.get("v")
         request, compiled = plan.request, plan.compiled
     else:
@@ -1604,15 +1626,20 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
                               bound=bound, cursor=cursor, answered=answered, unknown=unknown,
                               first_block=first_block, proposals_owed=owed, unserved=unserved,
-                              replay=replay)
+                              partial=partial, replay=replay)
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             proposals = order_proposals(outcome.proposals)
             fingerprint = hashlib.sha256(render({
                 "cursor": list(cursor) if cursor else None, "first_block": first_block, "owed": owed,
-                "unserved": unserved,
+                "unserved": unserved, "partial": partial,
                 "exact": [h.revision for h in ordered],
                 "proposals": [p.ref for p in proposals],
+                # The similarity projection too: its state and each exact item's route matches, so
+                # a page whose recomputed vector failed, or matched otherwise, is refused even when
+                # no proposal was served (F-I11AR3-02).
+                "similarity": [(outcome.similarity or {}).get("status"), (outcome.similarity or {}).get("reason")],
+                "matches": [sorted(str(m["chunk"]) for m in h.similarity) for h in ordered],
                 "events": outcome.events}).encode("utf-8")).hexdigest()
             if expected is not None and fingerprint != expected:
                 raise UpmsError("position_unsatisfied", reason="search_projection_changed")
@@ -1847,15 +1874,16 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         same = "f" in extra          # a page of this same window
         if same:
             # A page keeps its window's roles, and replays its query vector (R11-3).
-            marks = {"q": outcome.owed_in, "x": outcome.unserved_in}
+            marks = {"q": outcome.owed_in, "x": outcome.unserved_in, "y": outcome.partial_in}
             if outcome.replay is not None:
                 extra = {**extra, "v": outcome.replay}
         else:
             # The next window: a shrunk one at the first cursor owes the cut proposals; any window
             # past it says none was served (R10-4, R12-1).
             unserved_next = outcome.unserved_in or outcome.proposals_owed or outcome.never_served
+            partial_next = (outcome.partial_in or outcome.partial_first) and not unserved_next
             owe = outcome.proposals_owed and extra.get("c") is None
-            marks = {"q": owe, "x": unserved_next and not owe}
+            marks = {"q": owe, "x": unserved_next and not owe, "y": partial_next and not owe}
         extra = {**extra, **{k: 1 for k, on in marks.items() if on}}
         return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
                             scopes=sorted(outcome.scopes), position=outcome.position, bind=caller.session_id,
