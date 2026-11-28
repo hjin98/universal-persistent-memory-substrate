@@ -1956,6 +1956,9 @@ class OwnerD187(SearchCase):
             self.assertIsNotNone(first["continuation_token"])
             # Its continuation may be dropped from the envelope (I-77), but no re-issue is offered.
             self.assertFalse([c for c in envelope["next_calls"] if "plan_ref" in c.get("args", {})], envelope)
+            # A dropped continuation is counted, and its token stays in the result (SC-I11AR8-01).
+            if not [c for c in envelope["next_calls"] if "continuation_token" in c.get("args", {})]:
+                self.assertGreaterEqual(envelope.get("next_calls_omitted", 0), 1, envelope)
             envelope, last, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
         self.assertEqual(len(last["groups"]["exact"]), 1, envelope)
         self.assertIsNone(last["continuation_token"])
