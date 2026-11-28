@@ -488,6 +488,13 @@ class Connection:
                     copy = "offsite" if inst.logged is not None and inst.logged.log.pending else "local"
                     raise UpmsError("recovery_log_unavailable", pending=True, copy=copy, reason="copy_pending")
                 raise UpmsError("recovery_log_unavailable", pending=True)
+            task = args.get("task_ref") if isinstance(args, dict) else None
+            if (self.transmitter_name == "mcp" and isinstance(task, str) and inst is not None
+                    and inst.delivery is not None and not delivery.task_ref_fits(inst.delivery.sizer, task)):
+                # Every agent operation: a reference whose JSON string exceeds the bound could not ride
+                # in a next call inside the envelope (SC-I11AR6-01, F-I11AR6-02).
+                return {"id": rid, "result": self._refusal(self._caller(), op,
+                                                           UpmsError("plan_invalid", reason="task_ref"), None)}
             if op in ("capture_direct", "capture_turn", "save_note", "save_checkpoint",
                       "add_rendering"):
                 with self.daemon.processing.capture():

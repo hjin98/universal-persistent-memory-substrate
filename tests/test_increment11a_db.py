@@ -1779,12 +1779,9 @@ class OwnerD186(SearchCase):
         w = word()
         target = self.put(f"{w} note")
         self.build()
-        # A task reference at its token bound, as dense as text gets: the re-issue still fits the
-        # envelope (SC-I11AR5-01).
-        task = ""
-        while self.sizer.count(task + "\U0001f9ec") <= search.TASK_REF_TOKENS:
-            task += "\U0001f9ec"
-        self.assertGreater(self.sizer.count(task), search.TASK_REF_TOKENS - 4)
+        # A task reference at its bound, counted as the envelope serializes it: the re-issue still
+        # fits (SC-I11AR6-01).
+        task = self.at_bound("\U0001f9ec")
         envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1, task_ref=task)
         self.assertIsNone(result)
         call, = envelope["next_calls"]
@@ -1807,10 +1804,47 @@ class OwnerD186(SearchCase):
         call, = envelope["next_calls"]
         self.assertEqual(call["call"], "escalate", call)
 
+    def at_bound(self, unit):
+        """The longest repetition of ``unit`` whose JSON string fits the task reference's bound."""
+        task = unit
+        while delivery.task_ref_fits(self.sizer, task + unit) and len(task) < 128:
+            task += unit
+        self.assertTrue(delivery.task_ref_fits(self.sizer, task))
+        return task
+
     def test_SC_I11AR5_01_a_task_reference_over_its_token_bound_is_refused(self):
-        task = "\U0001f9ec" * 128             # 128 characters, far over the token bound
-        self.assertGreater(self.sizer.count(task), search.TASK_REF_TOKENS)
-        self.assertEqual(self.refusal(query_text=word(), task_ref=task), {"error": "plan_invalid", "reason": "task_ref"})
+        # Dense text, and text the JSON string escapes: each is over the bound when serialized.
+        for task in ("\U0001f9ec" * 128, '"' * 128, "\n" * 128, "\t" * 128):
+            with self.subTest(task=task[:2]):
+                self.assertFalse(delivery.task_ref_fits(self.sizer, task))
+                self.assertEqual(self.refusal(query_text=word(), task_ref=task),
+                                 {"error": "plan_invalid", "reason": "task_ref"})
+
+    def test_SC_I11AR6_01_escaped_references_at_the_bound_keep_the_recovery_call(self):
+        w = word()
+        self.put(f"{w} note")
+        self.build()
+        for unit in ('"', "\n", "x"):
+            with self.subTest(unit=repr(unit)):
+                task = self.at_bound(unit)
+                envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1, task_ref=task)
+                self.assertIsNone(result)
+                call, = envelope["next_calls"]
+                self.assertEqual(call["args"]["task_ref"], task)
+
+    def test_F_I11AR6_02_an_expand_recovery_keeps_its_call_and_task(self):
+        created = self.create(key=f"label {word()}", kind="commitment", value="distinct word " * 400)
+        for task, refused in (("\U0001f9ec" * 128, True), ('"' * 128, True), (self.at_bound("\U0001f9ec"), False)):
+            with self.subTest(task=task[:2], refused=refused):
+                out = self.send(self.mcp, "expand", revision=created["revision_id"], detail="full", max_content=1,
+                                task_ref=task)
+                envelope = self.envelope(out)
+                if refused:
+                    self.assertEqual(envelope["error"], {"error": "plan_invalid", "reason": "task_ref"})
+                    continue
+                self.assertEqual(envelope["status"], "budget_limited", envelope)
+                call, = envelope["next_calls"]
+                self.assertEqual(call["args"]["task_ref"], task, call)
 
     def test_F_I11AR5_01_a_recovery_allows_for_the_reissued_page(self):
         w = word()

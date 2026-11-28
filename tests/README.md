@@ -812,3 +812,15 @@ Notes on the tests:
 - **The recovery test's fixed task.** `test_F_I11AR4_01_a_recovery_keeps_the_callers_task` used a random 128-character reference, which made it depend on the sizer (Astra saw it fail). It now builds the densest reference at the token bound.
 - **Re-anchored.** `c11a_r4a_allowance_judged_last` and `c11a_d186_recovery_structure_ignored` follow the margin.
 - **Runs.** The affected modules: 309 tests OK (`.dev/logs/i11r_d186f_mod.log`). 24 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186e.md`).
+
+**Astra round six** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_6_Astra_Review.md`, independent) recommended NO-PASS for both. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| SC-I11AR6-01 a task reference is bounded by its JSON string: quotes, newlines, tabs and dense text over the bound are refused | `OwnerD186.test_SC_I11AR5_01_a_task_reference_over_its_token_bound_is_refused` | `c11a_r6a_raw_task_count` |
+| SC-I11AR6-01 references at the bound, escaped ones included, keep the recovery call | `OwnerD186.test_SC_I11AR6_01_escaped_references_at_the_bound_keep_the_recovery_call` | — |
+| F-I11AR6-02 the dispatcher's check covers `expand`, whose recovery keeps its call and task | `OwnerD186.test_F_I11AR6_02_an_expand_recovery_keeps_its_call_and_task` | `c11a_r6a_dispatch_unchecked` |
+| F-I11AR6-01 the margin over a page of fixed sizes | `tests.test_increment11a.ReissueMargin.test_the_margin_decides_between_a_reissue_and_the_escalation` | `c11a_r5a_no_reissue_margin` |
+
+- **One rule in one place.** `search`'s own raw-count check is withdrawn, with its mutant `c11a_r5a_task_ref_unbounded`. That mutant survived once the dispatcher refused first, so the check was redundant.
+- **Runs.** The affected modules: 312 tests OK (`.dev/logs/i11r_d186g_mod.log`). 25 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186f.md`).

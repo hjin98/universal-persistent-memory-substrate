@@ -59,6 +59,15 @@ MAX_REASSEMBLY = 4
 # reader's own rights, in its envelope (D4 0.53 R-34).
 READ_OPERATIONS = ("search", "discover", "get_context", "get_overview", "expand", "get_evidence", "get_history")
 SCOPE_STATEMENT = "results cover only records you may read"
+# A next call carries the request's task reference inside the 256-token envelope, as its JSON
+# string. So the reference is bounded by that serialization's reference tokens, escapes included
+# (SC-I11AR5-01, SC-I11AR6-01; D4 0.56 §10.6). Proposed initial default.
+TASK_REF_TOKENS = 32
+
+
+def task_ref_fits(sizer, value) -> bool:
+    """Whether ``value``'s JSON string, as the envelope renders it, is within ``TASK_REF_TOKENS``."""
+    return sizer.count(json.dumps(value, ensure_ascii=False)) <= TASK_REF_TOKENS
 
 
 class Failpoints:

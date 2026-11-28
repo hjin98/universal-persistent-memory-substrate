@@ -74,12 +74,6 @@ STRUCTURE_LIMITS = {"orientation": 2_500, "recall": 6_000, "explanation": 12_000
 # Each scope beyond the first adds its watermark tokens, identity and coverage entries, so a fixed
 # limit could not hold an answer over many scopes (SC-D186R-A; core candidate 6.30 §14.2).
 STRUCTURE_PER_SCOPE = 600
-# Every next call of a search answer carries the request's task reference inside the 256-token
-# envelope, so a search's task reference is bounded in reference tokens, not only in characters
-# (SC-I11AR5-01; D4 0.55 §10.10). Proposed initial default.
-TASK_REF_TOKENS = 32
-
-
 def reissue_margin(structure):
     """What a re-issued page's structure may add to the measured one: its opaque tokens (snapshot,
     watermarks, continuation, plan) are issued again, and their reference-token counts vary
@@ -1596,8 +1590,6 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             count = None
     detail = served_layer(args.get("detail"), ("index",), "index")
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
-    if task_ref is not None and delivery.sizer.count(task_ref) > TASK_REF_TOKENS:
-        raise _invalid("task_ref")             # it would not fit beside a recovery call (SC-I11AR5-01)
     continuation = args.get("continuation_token")
     minimum = args.get("min_position")
     start, cursor, answered, expected, bound, unknown = (0, 0), None, 0, None, None, False
