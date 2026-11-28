@@ -7,7 +7,7 @@ Revision 0.53 repairs `UPMS_D4_0_52_D2_1_12_Evidence_1_54_Claude_Review.md` and 
 | Input | SHA-256 |
 | --- | --- |
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_52.md` | `36424df9b0cf9a4d1ceafd54b582bd988cc435089adda03b0366bda878309948` |
-| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_53.md` | `33e29ce48ac87535373d83b9369eb69669b2071a0411fbb46d6d2b97f9463710` |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_53.md` | `db1e2829fe70044c13ed61ca3c5ebe72c009c3481d36a893091bdff562a50d90` |
 
 ## Dispositions
 
@@ -28,7 +28,7 @@ Revision 0.53 repairs `UPMS_D4_0_52_D2_1_12_Evidence_1_54_Claude_Review.md` and 
 | D186R-4 | Every `search` envelope states the structure fields |
 | D186R-6 | `C_ref`'s meaning before and after schema version 23 is stated |
 | D187R-1 | The terminal case includes a fixed-work stop with nothing ordered |
-| D1 F-46.2 | Every read's envelope states the scope statement (R-34) |
+| D1 F-46.2 | Every read of records states the scope statement in its envelope (R-34) |
 
 P52-7 and P52-8 are D2's (D2 1.13); P52-9 to P52-11 are the evidence's (evidence 1.55). D186R-1, D186R-5, D187R-2 and D187R-3 are the implementation's.
 
@@ -63,7 +63,7 @@ Now:
 - The structure part rests on core candidate 6.30 instead of contradicting core's two-part rule (SC-P52-01).
 - Its limit grows with the scopes an answer covers (SC-D186R-A).
 - Candidate windows are defined (§10.3 step 9). The terminal window, the page cut by structure and the re-issue are stated completely.
-- Every read's envelope carries the scope statement (D1 F-46.2).
+- Every read of records carries the scope statement in its envelope (D1 F-46.2).
 
 It is bound with core candidate 6.30, D2 candidate 1.13 and evidence candidate 1.55. Change maps: `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_2_Change_History.md` to `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_53_Change_History.md`.
 ````
@@ -243,7 +243,7 @@ Was:
 Now:
 
 ````text
-- The **control envelope** (§10.5), of size `E_ref`, carries no memory text, is at most 256 reference tokens (**initial default**, core §14.2), is not charged to the task allowance, and is always sent. Every read's envelope, an envelope-only one included, states `scope_note: "results cover only records you may read"` (D1 F-46.2, core candidate 6.30 §10.4.2 item 2). Every `search` envelope, an envelope-only one included, states `sizes.structure_ref` and `bounds.structure_limit`.
+- The **control envelope** (§10.5), of size `E_ref`, carries no memory text, is at most 256 reference tokens (**initial default**, core §14.2), is not charged to the task allowance, and is always sent. The envelope of every read of records (every read but `explain_access`, whose envelope reports the reader's own rights), an envelope-only one included, states `scope_note: "results cover only records you may read"` (D1 F-46.2, core candidate 6.30 §10.4.2 item 2). Every `search` envelope, an envelope-only one included, states `sizes.structure_ref` and `bounds.structure_limit`.
 ````
 
 ### 0.53.15 §10.10 zero allowance
@@ -428,7 +428,7 @@ Was:
 Now:
 
 ````text
-| R-34 | Every read's envelope carries the scope statement, so an envelope-only answer states that results cover only records the reader may read | D1 F-46.2: the statement is made "whether or not hidden matches exist"; D4 0.51's envelope-only answers omitted it | A reader-facing rendering of envelope-only answers that states it instead |
+| R-34 | The envelope of every read of records (all but `explain_access`) carries the scope statement, so an envelope-only answer states that results cover only records the reader may read | D1 F-46.2: the statement is made "whether or not hidden matches exist"; D4 0.51's envelope-only answers omitted it | A reader-facing rendering of envelope-only answers that states it instead |
 
 ## 25. Reopen triggers
 ````

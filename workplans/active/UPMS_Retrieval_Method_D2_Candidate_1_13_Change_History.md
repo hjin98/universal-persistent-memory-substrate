@@ -7,7 +7,7 @@ Revision 1.13 repairs the Claude review `UPMS_D4_0_52_D2_1_12_Evidence_1_54_Clau
 | Input | SHA-256 |
 | --- | --- |
 | `UPMS_Retrieval_Method_D2_Candidate_1_12.md` | `43d9d6ef548e6e67978b65190576cb0c8999dafcad126f5e6087c8e1bff625f6` |
-| `UPMS_Retrieval_Method_D2_Candidate_1_13.md` | `de36b191889e01d65249f5795b09977e910c921d109132d79d9fe6c58df16a61` |
+| `UPMS_Retrieval_Method_D2_Candidate_1_13.md` | `bb6487c66c80180f3627b9a17d864dab3cff854571aced0b39604c0af2be766a` |
 
 ## Dispositions
 
@@ -131,7 +131,7 @@ Was:
 Now:
 
 ````text
-(status, error codes, sizes and bounds, summary counts, the cut statement, next-call hints and, for a read, the scope statement), which carries no memory text (core candidate 6.30 §10.4.2 item 2);
+(status, error codes, sizes and bounds, summary counts, the cut statement, next-call hints and, for a read of records, the scope statement), which carries no memory text (core candidate 6.30 §10.4.2 item 2);
 ````
 
 ### 1.13.9 §7.3 G

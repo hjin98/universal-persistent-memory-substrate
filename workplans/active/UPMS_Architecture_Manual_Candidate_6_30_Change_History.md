@@ -11,7 +11,7 @@ Revision 6.30 realizes owner decisions D-186 and D-188 (`UPMS_Owner_Decisions_In
 | **SC-P52-01** | A response may have a structure part beside its content: no memory text, bounded per class and per scope covered, charged with the content to the task budget's returned-context component, recorded in the release accounting. The envelope keeps status, sizes, summary counts, the cut statement, the cheapest next call and the scope statement | §10.4.2 items 2, 7; §14.2; T169 |
 | **Charging the structure to the task budget** | Proposed by the author (Claude), not decided by D-186, which put the structure "in a bounded part of their own, outside the content limit". It keeps the per-task bound on what a task releases besides envelopes; the owner's ratification decides it | §10.4.2 item 2; §14.2 |
 | **SC-D186R-A** (Claude review of 11a's realization) | The structure limit grows by 600 reference units per further scope, since each scope adds its watermarks, identity and coverage entries | §14.2 |
-| **D1 F-46.2** | Every read's envelope states "results cover only records you may read", so an envelope-only answer states it too | §10.4.2 item 2; T169 |
+| **D1 F-46.2** | Every read of records states "results cover only records you may read" in its envelope, so an envelope-only answer states it too | §10.4.2 item 2; T169 |
 | **D-188** | The work budget bounds each build of a response, the query embedding included | §14.2 |
 
 **Predecessor tensions:** A.37's assessments, as A.38 corrected them, stand unchanged (assessed by Claude, AI, Opus 5.5; proposed until acceptance).
@@ -19,7 +19,7 @@ Revision 6.30 realizes owner decisions D-186 and D-188 (`UPMS_Owner_Decisions_In
 | Input | SHA-256 |
 | --- | --- |
 | `UPMS_Architecture_Manual_Review_Candidate_6_29.md` | `d25d5440f047dfae7456a8cb7e0eecb0e21886f6841a4fa5f91e70336d25912b` |
-| `UPMS_Architecture_Manual_Review_Candidate_6_30.md` | `77e8c766fb777fe226a75f0b6636d1e553834ebc1bac7c130a4d8f48a74f1128` |
+| `UPMS_Architecture_Manual_Review_Candidate_6_30.md` | `2b7c93b77637aac64f436f7086d12cc0759d42ca820740f544a809476b4d19f7` |
 
 ## Edits
 
@@ -80,7 +80,7 @@ Now:
 ````text
 Its edits are in change history A.39 (`UPMS_Architecture_Manual_Candidate_6_29_Change_History.md`). **Revision 6.30** realizes owner decisions D-186 and D-188 (`UPMS_Owner_Decisions_Increment_11a_Search_2026-11-28.md`) at D3, answering SERIOUS CHALLENGE SC-P52-01 of the Claude review `UPMS_D4_0_52_D2_1_12_Evidence_1_54_Claude_Review.md`:
 - a response whose identities, counts and coverage do not fit the control envelope sends them as a bounded **structure part** beside its content (§10.4.2 items 2 and 7, §14.2, T169);
-- the envelope of every read states the scope statement of D1 F-46.2;
+- the envelope of every read of records states the scope statement of D1 F-46.2;
 - the work budget applies to each build of a response, the query embedding included (§14.2).
 
 Its edits are in change history A.40 (`UPMS_Architecture_Manual_Candidate_6_30_Change_History.md`).
@@ -101,9 +101,9 @@ Now:
    - Its **content** (memory text: excerpts, renderings, evidence, previews, key offers, result records) is at most the smallest of its consequence class's per-response limit (D2 §7.3) and the limit the agent asks for in the call.
    - Its **structure part** is sent with the content and carries no memory text. It holds the identities, counts and coverage, the cut statement and the continuation. It is at most a profile size per consequence class, which grows with the number of scopes the response covers (§14.2).
    - Content and structure together are at most what remains of the task budget's returned-context component (annex R9), which therefore bounds the content and structure released over a task (D2 1.13 §7.3).
-   - Its **control envelope** carries no memory text: status, error codes, sizes and bounds, summary counts, the cut statement, the cheapest call that would obtain the rest, and, for a read, the scope statement "results cover only records you may read". It is at most a profile size (§14.2), is not charged to the task's allowance, and is always sent, so that a limitation is stated even when no content fits (D1 F-46).
+   - Its **control envelope** carries no memory text: status, error codes, sizes and bounds, summary counts, the cut statement, the cheapest call that would obtain the rest, and, for a read of records (every read but `explain_access`, which reports the reader's own rights), the scope statement "results cover only records you may read". It is at most a profile size (§14.2), is not charged to the task's allowance, and is always sent, so that a limitation is stated even when no content fits (D1 F-46).
    - All three parts are recorded in the release accounting; the envelopes' total grows with the number of calls and is measured, not capped (item 7).
-   - When the allowance is zero, because the task budget is spent or the agent asked for less than any item needs, the response is the envelope alone, with status `budget_limited`, the counts, the scope statement for a read and the cheapest way forward (a narrower request, a smaller layer, a re-issue at a larger class, or escalation, annex R9 item 3);
+   - When the allowance is zero, because the task budget is spent or the agent asked for less than any item needs, the response is the envelope alone, with status `budget_limited`, the counts, the scope statement for a read of records and the cheapest way forward (a narrower request, a smaller layer, a re-issue at a larger class, or escalation, annex R9 item 3);
 ````
 
 ### A.40.6 §10.4.2 item 7
@@ -159,7 +159,7 @@ the content is within the smallest bound and the control envelope within its siz
 Now:
 
 ````text
-the content is within the smallest bound, the structure part within its class's structure limit and the control envelope within its size, all counted in reference units; every read's envelope states the scope statement; at a zero allowance the response is the envelope alone with `budget_limited`, counts, the scope statement for a read and the cheapest way forward,
+the content is within the smallest bound, the structure part within its class's structure limit and the control envelope within its size, all counted in reference units; every read of records states the scope statement in its envelope; at a zero allowance the response is the envelope alone with `budget_limited`, counts, the scope statement for a read of records and the cheapest way forward,
 ````
 
 ### A.40.10 T169 over a task

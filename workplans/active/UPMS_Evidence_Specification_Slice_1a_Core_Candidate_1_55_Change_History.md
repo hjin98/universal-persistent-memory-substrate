@@ -7,7 +7,7 @@ Revision 1.55 binds the evidence to D4 0.53, D2 candidate 1.13 and core candidat
 | Input | SHA-256 |
 | --- | --- |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_54.md` | `a122cfa20d8e05e6d16e571288a1541bb30dcbc9c711dadb06e8c647b64fde55` |
-| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_55.md` | `3c81e5210b89195d5b688559c41d99cbfb94f085ed41b0bcd6fd8fec3786b877` |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_55.md` | `291af3e94eec8a764ad8358888e81d8bfb92fc97eea1ca9ecfdabfd65729584a` |
 
 ## Dispositions
 
@@ -145,7 +145,7 @@ Was:
 Now:
 
 ````text
-| Q3-1 STRUCT-1 | D4 §10.5, §10.10, §13.1, §22; D2 1.13 §2; core 6.30 §10.4.2 | A one-item `upms_search` in the orientation class over F-MIX, with the pinned tokenizer; the same over two readable scopes; the same with `max_content: 10`; two searches under one `task_ref`; an envelope-only `search` and an envelope-only answer of each other read | The first returns its item: `C_ref` equals the oracle's count of the excerpt's two copies, `G_ref` the texts' count less `C_ref`, `G_ref` ≤ 2,500, and the release record and the envelope state both; with the excerpts removed from both texts, no substring of 12 or more characters of any released record's body remains (the structure carries no memory text); over two scopes the envelope's `structure_limit` is 3,100; with `max_content: 10` the item is served when its memory text fits, though `G_ref` far exceeds 10; the second search's remaining allowance is the first's less `C_ref + G_ref`; every read's envelope states `scope_note`, and every `search` envelope states `structure_ref` and `structure_limit` | Count the whole content as `C_ref`; leave `G_ref` unbounded; drop the per-scope term; charge the allowance with `C_ref` only; leave `G_ref` out of the release record; omit `scope_note` from envelope-only answers |
+| Q3-1 STRUCT-1 | D4 §10.5, §10.10, §13.1, §22; D2 1.13 §2; core 6.30 §10.4.2 | A one-item `upms_search` in the orientation class over F-MIX, with the pinned tokenizer; the same over two readable scopes; the same with `max_content: 10`; two searches under one `task_ref`; an envelope-only `search` and an envelope-only answer of each other read | The first returns its item: `C_ref` equals the oracle's count of the excerpt's two copies, `G_ref` the texts' count less `C_ref`, `G_ref` ≤ 2,500, and the release record and the envelope state both; with the excerpts removed from both texts, no substring of 12 or more characters of any released record's body remains (the structure carries no memory text); over two scopes the envelope's `structure_limit` is 3,100; with `max_content: 10` the item is served when its memory text fits, though `G_ref` far exceeds 10; the second search's remaining allowance is the first's less `C_ref + G_ref`; every read of records (all but `explain_access`) states `scope_note` in its envelope, and every `search` envelope states `structure_ref` and `structure_limit` | Count the whole content as `C_ref`; leave `G_ref` unbounded; drop the per-scope term; charge the allowance with `C_ref` only; leave `G_ref` out of the release record; omit `scope_note` from envelope-only answers |
 ````
 
 ### 1.55.10 Q3-2
@@ -305,7 +305,7 @@ Now:
 
 ````text
 | C-10.10-15 | No `search` item fits: the envelope alone with one executable re-issue by `plan_ref` stating the page's `C_ref` and `G_ref`: at the smallest class whose limits hold the page when the class's own do not, none when no class does, at the same class without `max_content` when only `max_content` keeps it out, the owner's escalation when only the allowance does | Q3-2 | covered | D4 0.52; completed for D4 0.53 |
-| C-10.10-16 | Every read's envelope, an envelope-only one included, states `scope_note` | Q3-1, T17 | covered | D4 0.53 (R-34) |
+| C-10.10-16 | Every read of records but `explain_access` states `scope_note` in its envelope, an envelope-only one included | Q3-1, T17 | covered | D4 0.53 (R-34) |
 | C-10.10-17 | The structure limit grows by 600 per further scope of `effective_scope`; every `search` envelope states `structure_ref` and `structure_limit` | Q3-1 | covered | D4 0.53 |
 | C-10.10-18 | `max_content` bounds a `search` answer's memory text only | Q3-1 | covered | D4 0.53 |
 ````
