@@ -4318,6 +4318,14 @@ MUTANTS += [
      'upms/discover.py', [('                                                              within=frozenset(scopes))\n',
                            '                                                              within=None)\n')],
      ['test_R3_06_discover_counts_only_the_scopes_its_right_holds']),
+    ('c11b_r3s_chunk_version_one', 'F-11B-R3-01 item 7: a chunk is numbered by the served embedding version (I-210)',
+     'upms/reads.py', [('        version = embedding.served(tenant)\n        return list(chunks.split(',
+                        '        version = embedding.VERSIONS[1]\n        return list(chunks.split(')],
+     ['test_EXP_1_chunk_identity_follows_the_served_embedding_version']),
+    ('c11b_r3s_chunk_section_always', 'F-11B-R3-01 item 7: a chunk whose section does not fit gets its neighbours',
+     'upms/reads.py', [('        if rule == "section" and fixed is None and size(parts(len(body), False)) > bound:\n',
+                        '        if rule == "section" and fixed is None and chunk is None and size(parts(len(body), False)) > bound:\n')],
+     ['test_EXP_1_a_chunk_in_a_section_that_does_not_fit_returns_the_chunk_with_its_neighbours']),
 ]
 
 

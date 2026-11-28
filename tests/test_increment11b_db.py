@@ -113,6 +113,51 @@ class Expand(SearchCase):
             _, result, _ = self.expand(revision=revision, span=5)
         self.assertEqual(result["items"][0]["expansion"]["rule"], "neighbor_spans")
 
+    def chunk_pieces(self, raw, revision, version):
+        return list(chunks.split(embedding.Model(MODEL_DIR), raw, self.spans_of(revision), version))
+
+    def in_root(self, raw, pieces):
+        """Chunk numbers that lie in the long root section, before "## Risks"."""
+        risks = raw.index(b"## Risks")
+        return [n for n, p in enumerate(pieces) if p.end <= risks]
+
+    def test_EXP_1_a_chunk_in_a_section_that_does_not_fit_returns_the_chunk_with_its_neighbours(self):
+        revision, raw = self.sectioned()
+        pieces = self.chunk_pieces(raw, revision, embedding.served(self.tenant))
+        number = self.in_root(raw, pieces)[1]
+        _, result, _ = self.expand(revision=revision, chunk=number, neighbors=0)
+        expansion = result["items"][0]["expansion"]
+        # The root section is over the limit: the chunk alone, by its own bytes (D4 §10.8).
+        self.assertEqual((expansion["rule"], expansion["chunk"]), ("neighbors", number))
+        self.assertEqual(expansion["byte_range"], [pieces[number].start, pieces[number].end])
+
+    def test_EXP_1_a_chunk_of_a_revision_that_became_unreadable_is_refused_like_any_unreadable_target(self):
+        from upms.ids import new_id
+        revision, raw = self.sectioned()
+        self.assertIsNotNone(self.expand(revision=revision, chunk=0)[1])
+        self.embargo(revision)
+        refusals = [self.expand(revision=revision, chunk=0)[0]["error"],
+                    self.expand(revision=revision, chunk=10 ** 6)[0]["error"],
+                    self.expand(revision=revision, span=0)[0]["error"],
+                    self.expand(revision=new_id(), chunk=0)[0]["error"]]
+        # The same refusal for a chunk in range, out of range, a span and an absent revision: the
+        # chunk number reveals nothing of a revision the reader cannot read.
+        self.assertIsNotNone(refusals[0])
+        self.assertEqual(refusals, [refusals[0]] * 4)
+
+    def test_EXP_1_chunk_identity_follows_the_served_embedding_version(self):
+        revision, raw = self.sectioned()
+        one = self.chunk_pieces(raw, revision, embedding.VERSIONS[1])
+        two = self.chunk_pieces(raw, revision, embedding.VERSIONS[2])
+        differing = [n for n in self.in_root(raw, two) if n < len(one)
+                     and (one[n].start, one[n].end) != (two[n].start, two[n].end)]
+        self.assertTrue(differing, "the two chunkers agree on every root chunk")
+        number = differing[0]
+        with patch.dict(embedding._SERVED_BY_TENANT, {self.tenant: embedding.VERSIONS[2]}):
+            _, result, _ = self.expand(revision=revision, chunk=number, neighbors=0)
+        # A proposal's chunk number names version 2's bytes when version 2 is served (I-210).
+        self.assertEqual(result["items"][0]["expansion"]["byte_range"], [two[number].start, two[number].end])
+
     def test_EXP_1_a_continuation_keeps_the_first_pages_range(self):
         revision, raw = self.sectioned()
         first = None
