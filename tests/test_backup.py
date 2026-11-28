@@ -86,8 +86,8 @@ class BackupCase(TenantCase):
 
     @classmethod
     def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)          # the store, logs, staging and targets
-        super().tearDownClass()
+        super().tearDownClass()                             # close first (F-11B-R4-04)
+        shutil.rmtree(cls.tmp, ignore_errors=True)          # then the store, logs, staging and targets
 
     def dir(self, name: str) -> str:
         d = os.path.join(self.tmp, name + "-" + new_id()[:6])

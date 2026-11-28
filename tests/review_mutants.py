@@ -4114,7 +4114,7 @@ MUTANTS += [
      'upms/discover.py', [('    if (halted := stop()) is not None:\n        return found, halted\n    return found, None\n', '    return found, None\n')],
      ['test_F_I11AR2_01_trailing_hidden_rows_leave_a_stopped_count_unchanged']),
     ('c11b_r3_root_call_only', 'F-11B-R3-03: both the root and the narrowed counts are offered',
-     'upms/discover.py', [('                {"tool": "upms_discover", "args": {"filters": merge(root_filters, request_filters)},\n                 "estimated_content_ref": None}', '')],
+     'upms/discover.py', [('                {"tool": "upms_discover", "args": {"filters": merge(root_filters, request_filters), **context},\n                 "estimated_content_ref": None}', '')],
      ['test_R3_03_past_the_listed_cells_both_counts_are_offered']),
     ('c11b_refine_any_plan', "C-10.7-5: only the caller's own plan is refined",
      'upms/search.py', [('    if row is None or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id):\n', '    if row is None:\n')],
@@ -4294,8 +4294,8 @@ MUTANTS += [
      'upms/search.py', [('                    stop=lambda _refs=(): "work_budget" if time.monotonic() >= deadline else None,\n', '')],
      ['test_R3_01_the_unexplored_counts_get_only_the_engine_time_the_search_left']),
     ('c11b_r3s_unbounded', "F-11B-R3-01: later pages count the unexplored parts to the first page's position",
-     'upms/search.py', [('                    bound=outcome.position, within=frozenset(readable))\n',
-                         '                    bound=None, within=frozenset(readable))\n')],
+     'upms/search.py', [('                    bound=outcome.position, within=frozenset(readable),\n',
+                         '                    bound=None, within=frozenset(readable),\n')],
      ['test_R3_01_a_write_between_pages_leaves_the_unexplored_size_unchanged']),
     ('c11b_r3s_status_ignored', 'F-11B-R3-04: a stop in the unexplored counts makes the answer budget-limited',
      'upms/search.py', [('               or (outcome.unexplored or {}).get("status") == "budget_limited")\n',
@@ -4326,6 +4326,35 @@ MUTANTS += [
      'upms/reads.py', [('        if rule == "section" and fixed is None and size(parts(len(body), False)) > bound:\n',
                         '        if rule == "section" and fixed is None and chunk is None and size(parts(len(body), False)) > bound:\n')],
      ['test_EXP_1_a_chunk_in_a_section_that_does_not_fit_returns_the_chunk_with_its_neighbours']),
+]
+
+
+# The repairs of 11b's fourth Claude review: each c11b_r4_ mutant undoes one repair.
+MUTANTS += [
+    ('c11b_r4_unexplored_no_task', "F-11B-R4-01: a narrowing's unexplored calls keep the search's task (D4 §10.3)",
+     'upms/search.py', [('                    context={} if task_ref is None else {"task_ref": task_ref})\n',
+                         '                    context=None)\n')],
+     ['test_R4_01_a_narrowings_unexplored_calls_keep_the_task']),
+    ('c11b_r4_template_no_task', "F-11B-R4-01: discover's narrowing template keeps the task",
+     'upms/discover.py', [('"args": {"refines_plan": plan_id, **context}', '"args": {"refines_plan": plan_id}')],
+     ['test_R4_01_discover_offers_its_template_and_continuation_with_the_task']),
+    ('c11b_r4_recovery_no_task', "F-11B-R4-01: discover's recovery keeps the task",
+     'upms/discover.py', [('"max_content": ask, **context}', '"max_content": ask}')],
+     ['test_R4_01_a_recovery_keeps_the_task']),
+    ('c11b_r4_no_margin', "F-11B-R4-02: discover's recovery allows the re-issue margin (R-36)",
+     'upms/discover.py', [('    ask = min(need + search.reissue_margin(need), class_limit)\n', '    ask = need\n')],
+     ['test_R4_01_a_recovery_keeps_the_task']),
+    ('c11b_r4_allowance_ignored', "F-11B-R4-02: a page the task allowance cannot hold is the owner's escalation",
+     'upms/discover.py', [('    if remaining is not None and ask > remaining:\n', '    if False:\n')],
+     ['test_R4_02_a_page_the_task_allowance_cannot_hold_is_the_owners_escalation']),
+    ('c11b_r4_over_class_offered', "F-11B-R4-02: a page over the class limit has no executable call",
+     'upms/discover.py', [('    if need > class_limit or max_content is None or max_content >= need:\n',
+                           '    if max_content is None or max_content >= need:\n')],
+     ['test_R4_02_a_page_over_the_class_limit_offers_no_call']),
+    ('c11b_r4_unexplored_within', "F-11B-R4-03: the unexplored counts stay within the held right's scopes",
+     'upms/search.py', [('                    bound=outcome.position, within=frozenset(readable),\n',
+                         '                    bound=outcome.position, within=None,\n')],
+     ['test_R4_03_a_narrowings_unexplored_counts_stay_within_the_held_right']),
 ]
 
 

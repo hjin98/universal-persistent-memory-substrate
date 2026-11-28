@@ -205,11 +205,13 @@ UNEXPLORED_CELLS = 5         # cells listed in each answer; the rest are summari
 
 
 def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=None, bound=None,
-               within=None) -> dict:
+               within=None, context=None) -> dict:
     """What a narrowing does not pursue of its root discover plan, with sizes, counted on the caller's
     connection at commit positions up to ``bound`` under current eligibility, within the caller's
     deadline (R14 item 4, D1 F-54; F-11B-R2-01 to -04). Bounded: at most ``UNEXPLORED_CELLS`` cells,
-    plus a summary by scope and kind, plus the count of cells and every budget stop."""
+    plus a summary by scope and kind, plus the count of cells and every budget stop. The calls it
+    offers carry ``context``, the search's ``task_ref`` (D4 §10.3; F-11B-R4-01)."""
+    context = context or {}
     root = None
     if root_id is not None:
         row = conn.execute("SELECT fields FROM canonical.plan WHERE tenant_id = %s AND plan_id = %s",
@@ -258,12 +260,32 @@ def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=
             # Beyond the listed cells, a cell's unexplored size is its root count less its narrowed
             # count: the two calls give both (F-11B-R3-03).
             "skipped": skipped, "next_calls": [
-                {"tool": "upms_discover", "args": {"filters": root_filters}, "estimated_content_ref": None},
-                {"tool": "upms_discover", "args": {"filters": merge(root_filters, request_filters)},
+                {"tool": "upms_discover", "args": {"filters": root_filters, **context}, "estimated_content_ref": None},
+                {"tool": "upms_discover", "args": {"filters": merge(root_filters, request_filters), **context},
                  "estimated_content_ref": None}] if len(cells) > UNEXPLORED_CELLS else []}
 
 
-def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, skipped, scopes, token):
+def _recovery(need, class_limit, max_content, remaining, filters, context):
+    """The executable call that obtains a page none of whose cells fits (D4 §10.10; F-11B-R4-02).
+
+    The task allowance is judged first: a page it cannot hold is the owner's escalation (§10.6).
+    A page over the class's limit has no executable call, since ``discover`` has one class. A page
+    only ``max_content`` keeps out is obtained by the same filters with ``max_content`` raised; it
+    starts again at the first page, since a continuation token does not fit the envelope beside
+    its fixed fields (as a ``search`` re-issue does, I-212). The page is assembled again with new
+    plan, release and token identities, whose reference-token counts vary, so the call asks for
+    the measured size plus ``search.reissue_margin`` (R-36), within the class's limit. Every call
+    keeps the task (§10.3)."""
+    ask = min(need + search.reissue_margin(need), class_limit)
+    if remaining is not None and ask > remaining:
+        return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": need}]
+    if need > class_limit or max_content is None or max_content >= need:
+        return []
+    return [{"tool": "upms_discover", "args": {"filters": filters, "max_content": ask, **context},
+             "estimated_content_ref": need}]
+
+
+def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, skipped, scopes, token, context):
     page = rows[offset:end]
     result = {
         "result_kind": "discover", "plan_ref": plan_id, "release_id": release_id, "snapshot": snapshot,
@@ -273,7 +295,7 @@ def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, sk
         "coverage": {"execution": {"status": "complete" if not skipped else "budget_limited",
                                    "skipped": skipped, "scopes": sorted(scopes)}},
         # A template, not a ready call: the narrowing search needs its query text (F-11B-09).
-        "next_calls": [{"tool": "upms_search", "args": {"refines_plan": plan_id}, "requires": ["query_text"],
+        "next_calls": [{"tool": "upms_search", "args": {"refines_plan": plan_id, **context}, "requires": ["query_text"],
                         "estimated_content_ref": None}],
     }
     lines = [f"[discover over {len(scopes)} scope(s); counts are eligible records by commit month (UTC),"
@@ -294,6 +316,8 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
     filters = check(args)
     detail = served_layer(args.get("detail"), ("index",), "index")
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
+    context = {} if task_ref is None else {"task_ref": task_ref}      # every offered call keeps it (§10.3)
+    class_limit = search.CLASS_CAPS[CLASS][2] if caller.session_id else 1 << 30
     offset, expected, plan_id, position = 0, None, None, None
     if args.get("continuation_token") is not None:
         token = tokens.verify(server_key, args["continuation_token"], kind="continuation", tenant=tenant,
@@ -338,7 +362,8 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         def size(parts):
             return delivery.sizer.count(parts[0]) + delivery.sizer.count(parts[1])
 
-        whole = _page(rows, offset, len(rows), unknown, filters, plan_id, release_id, snapshot, skipped, counted_scopes, None)
+        whole = _page(rows, offset, len(rows), unknown, filters, plan_id, release_id, snapshot, skipped, counted_scopes,
+                      None, context)
         if size(whole) <= bound:
             return Content(whole[1], [], "complete" if not skipped else "budget_limited", detail,
                            {"items": len(rows) - offset}, result=whole[0], plan_ref=plan_id)
@@ -347,21 +372,21 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         while lo < hi:
             mid = (lo + hi + 1) // 2
             parts = _page(rows, offset, mid, unknown, filters, plan_id, release_id, snapshot, skipped, counted_scopes,
-                          token(mid))
+                          token(mid), context)
             if size(parts) <= bound:
                 lo, best = mid, parts
             else:
                 hi = mid - 1
         if best is None or lo == offset:
             need = size(_page(rows, offset, offset + 1, unknown, filters, plan_id, release_id, snapshot, skipped,
-                              counted_scopes, token(offset + 1)))
-            raise NothingFits([{"tool": "upms_discover", "args": {"filters": filters, "max_content": need},
-                                "estimated_content_ref": need}], {"items": 0})
+                              counted_scopes, token(offset + 1), context))
+            remaining = delivery.remaining(caller, delivery.allowance(caller, task_ref))
+            raise NothingFits(_recovery(need, class_limit, max_content, remaining, filters, context), {"items": 0})
         return Content(best[1], [], "cut", detail, {"items": lo - offset},
-                       [{"tool": "upms_discover", "args": {"continuation_token": token(lo)},
+                       [{"tool": "upms_discover", "args": {"continuation_token": token(lo), **context},
                          "estimated_content_ref": None}], result=best[0], plan_ref=plan_id)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="discover",
-                         class_limit=search.CLASS_CAPS[CLASS][2] if caller.session_id else 1 << 30,
+                         class_limit=class_limit,
                          max_content=max_content, task_ref=task_ref, scopes=sorted(scopes),
                          home_scope=home_scope, build=build)

@@ -106,7 +106,9 @@ class TenantCase(DbCase):
 def second_tenant(core_dsn: str) -> dict:
     """Bootstrap another tenant in the same database, for tenant-binding tests."""
     tenant = "other-" + new_id()[:6]
-    kms = crypto.LocalKeyStore(os.path.join(tempfile.mkdtemp(prefix="upmskeys"), "k.json"))
+    keydir = tempfile.mkdtemp(prefix="upmskeys")
+    atexit.register(shutil.rmtree, keydir, ignore_errors=True)      # F-11B-R4-04: nothing else removes it
+    kms = crypto.LocalKeyStore(os.path.join(keydir, "k.json"))
     c = Committer(core_dsn, tenant, kms, os.urandom(32))
     c.acquire()
     ids = bootstrap.init_tenant(c, server_key=os.urandom(32), owner_credential=os.urandom(32),

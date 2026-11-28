@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from upms import chunks, embedding
+from upms import chunks, embedding, search
 
 from .test_increment10b import MODEL_DIR, NO_MODEL
 from .test_increment11a_db import SearchCase, word
@@ -696,3 +696,124 @@ class RepairsThreeSearch(SearchCase):
         self.assertIsNotNone(held, envelope)
         self.assertEqual(held["effective_scope"], [self.ids["scope"]])
         self.assertTrue(held["groups"]["exact"])
+
+
+class RepairsFour(SearchCase):
+    """The repairs of the fourth Claude review of 11b (not independent): F-11B-R4-01 (every call
+    `discover` or a narrowing's unexplored part offers keeps the task, D4 0.58 §10.3), F-11B-R4-02
+    (discover's recovery) and F-11B-R4-03 (the unexplored counts' own ``within``)."""
+
+    discover = RepairsTwo.discover
+    dated = RepairsTwo.dated
+    late_scope = RepairsThreeSearch.late_scope
+    LATE = RepairsThreeSearch.LATE
+
+    def task_key(self, envelope):
+        row, = self.sql("SELECT task_key FROM canonical.release WHERE release_id = %s",
+                        (envelope["release_record_ref"],))
+        return row[0]
+
+    def months(self, n):
+        w = word()
+        for k in range(n):
+            self.dated(self.put(f"{w} month {k}"), f"20{20 + k // 12}-{k % 12 + 1:02d}-15T12:00:00+00:00")
+        return w
+
+    def test_R4_01_discover_offers_its_template_and_continuation_with_the_task(self):
+        from upms.ids import new_id
+        self.months(30)
+        task = new_id()
+        envelope, page, _ = self.discover(task_ref=task)
+        self.assertIsNotNone(page, envelope)
+        self.assertTrue(page["continuation_token"])                 # a cut page (T17)
+        template, = page["next_calls"]
+        self.assertEqual(template["args"], {"refines_plan": page["plan_ref"], "task_ref": task})
+        # The continuation call keeps the task where the envelope holds it; else it is counted as
+        # dropped and the token stays in the result (D4 0.58 §10.3 step 9).
+        calls = [c for c in envelope["next_calls"] if "continuation_token" in c.get("args", {})]
+        if calls:
+            self.assertEqual(calls[0]["args"]["task_ref"], task)
+        else:
+            self.assertGreaterEqual(envelope.get("next_calls_omitted", 0), 1, envelope)
+        followed, second, _ = self.discover(continuation_token=page["continuation_token"], task_ref=task)
+        self.assertIsNotNone(second, followed)
+        self.assertEqual(self.task_key(followed), self.task_key(envelope))
+        self.assertNotEqual(self.task_key(followed), "default")
+
+    def test_R4_01_a_recovery_keeps_the_task(self):
+        from upms.ids import new_id
+        self.months(1)
+        task = new_id()
+        reference, _, _ = self.discover(task_ref=task)
+        envelope, result, _ = self.discover(task_ref=task, max_content=1)
+        self.assertIsNone(result)
+        call, = envelope["next_calls"]
+        self.assertEqual(call["tool"], "upms_discover")
+        need = call["estimated_content_ref"]
+        # The page is assembled again with new identities: the call allows the re-issue margin (R-36).
+        self.assertEqual(call["args"], {"filters": {}, "max_content": need + search.reissue_margin(need),
+                                        "task_ref": task})
+        followed, page, _ = self.discover(**call["args"])
+        self.assertIsNotNone(page, followed)
+        self.assertEqual(self.task_key(followed), self.task_key(reference))
+        self.assertNotEqual(self.task_key(followed), "default")
+
+    def test_R4_02_a_page_the_task_allowance_cannot_hold_is_the_owners_escalation(self):
+        from upms.ids import new_id
+        self.months(1)
+        # An allowance below any one-cell page (the class's records share one tenant).
+        with patch.object(self.inst.delivery, "initial_allowance", 50):
+            envelope, result, _ = self.discover(task_ref=new_id())
+        self.assertIsNone(result)
+        self.assertEqual(envelope["status"], "budget_limited")
+        call, = envelope["next_calls"]
+        self.assertEqual(call["call"], "escalate", call)
+
+    def test_R4_02_a_page_over_the_class_limit_offers_no_call(self):
+        from upms.ids import new_id
+        self.months(1)
+        # Caller-supplied filters the result echoes: no page fits orientation's limit, and no
+        # executable call exists, since discover has one class (a stated limit, R-33).
+        filters = {"channels": [" ".join(new_id() for _ in range(10)) for _ in range(12)]}
+        envelope, result, _ = self.discover(filters=filters, max_content=1)
+        self.assertIsNone(result)
+        self.assertEqual(envelope["status"], "budget_limited")
+        self.assertEqual(envelope["next_calls"], [])
+        self.assertFalse(envelope.get("next_calls_omitted"), envelope)
+
+    def test_R4_01_a_narrowings_unexplored_calls_keep_the_task(self):
+        from upms.ids import new_id
+        w = word()
+        for k in range(8):
+            self.dated(self.put(f"{w} month {k}"), f"2018-{k + 1:02d}-15T12:00:00+00:00")
+        self.build()
+        _, root, _ = self.discover()
+        task = new_id()
+        _, narrowed, _ = self.search(query_text=w, filters={"languages": ["de"]}, refines_plan=root["plan_ref"],
+                                     task_ref=task)
+        calls = narrowed["coverage"]["execution"]["unexplored"]["next_calls"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c["args"]["task_ref"] for c in calls], [task, task])
+
+    def test_R4_03_a_narrowings_unexplored_counts_stay_within_the_held_right(self):
+        from upms import discover as discover_module, search as search_module
+        w = word()
+        self.put(f"{w} an event")
+        self.build()
+        _, root, _ = self.discover()
+        native_count, within = discover_module.count, []
+
+        def counted(*args, **kwargs):
+            within.append(kwargs.get("within"))
+            return native_count(*args, **kwargs)
+        native = search_module._scopes_of
+        with self.late_scope(search_module), \
+                patch.object(search_module, "_scopes_of", side_effect=lambda committer, caller: [
+                    s for s in native(committer, caller) if s != self.LATE]), \
+                patch.object(discover_module, "count", side_effect=counted):
+            envelope, narrowed, _ = self.search(query_text=w, filters={"kinds": ["event"]},
+                                                refines_plan=root["plan_ref"])
+        self.assertIsNotNone(narrowed, envelope)
+        # Both unexplored counts (root and narrowed) are bounded by the held right's scopes.
+        self.assertEqual(len(within), 2)
+        self.assertEqual(within, [frozenset([self.ids["scope"]])] * 2)
