@@ -1155,26 +1155,25 @@ class AstraTwoOther(SearchCase):
         w = word()
         target = self.put(f"{w} note")
         self.build()
-        # At orientation's 1,500 reference tokens a one-item answer does not fit (measured); the
-        # recovery call re-issues the recorded plan by reference, at the smallest class whose
-        # content limit holds the page, and states the page's size (I-212).
-        envelope, result, _ = self.search(query_text=w, consequence_class="orientation", page_size=1)
+        # With orientation's structure limit below a one-item answer's structure (about 1,950,
+        # measured), the recovery call re-issues the recorded plan by reference, at the smallest
+        # class whose limits hold the page, and states the page's memory text (I-212, D-186).
+        with patch.dict(search.STRUCTURE_LIMITS, {"orientation": 1_500}):
+            envelope, result, _ = self.search(query_text=w, consequence_class="orientation", page_size=1)
         self.assertIsNone(result)
         self.assertEqual(envelope["status"], "budget_limited")
         call, = envelope["next_calls"]
         self.assertEqual(call["tool"], "upms_search")
         self.assertEqual(set(call["args"]), {"plan_ref", "page_size", "consequence_class"})
         self.assertEqual(call["args"]["consequence_class"], "recall")
-        self.assertGreater(call["estimated_content_ref"], 1_500)
         envelope, result, _ = self.search(**call["args"])
         self.assertEqual(result["groups"]["exact"], [target], envelope)
         self.assertEqual(envelope["bounds"]["class_limit"], search.CLASS_CAPS["recall"][2])
-        self.assertLess(abs(envelope["sizes"]["content_ref"] - call["estimated_content_ref"]),
-                        call["estimated_content_ref"] // 20)
+        self.assertEqual(envelope["sizes"]["content_ref"], call["estimated_content_ref"])
         plan, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (result["plan_ref"],))[0]
         self.assertEqual(plan["reissue_of"], call["args"]["plan_ref"])
-        # A max_content below the page: the re-issue at the class's own limit.
-        envelope, result, _ = self.search(query_text=w, page_size=1, max_content=100)
+        # A max_content below the page's memory text: the re-issue at the class's own limits.
+        envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1)
         self.assertIsNone(result)
         call, = envelope["next_calls"]
         self.assertNotIn("consequence_class", call["args"])
@@ -1655,3 +1654,142 @@ class AstraThreeMatches(SearchCase):
         self.build(tier="A")             # now it has one: the window's route matches differ
         envelope, _, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
         self.assertEqual(envelope["error"], {"error": "position_unsatisfied", "reason": "search_projection_changed"})
+
+
+REAL_CAPS = {"orientation": (0.2, 2_000, 1_500), "recall": (1.0, 6_000, 4_000),
+             "explanation": (2.0, 20_000, 8_000), "decision_basis": (2.0, 50_000, 8_000)}
+
+
+class OwnerD186(SearchCase):
+    """D-186 (SC-R10-A, option a): a search answer counts only its memory text as ``C_ref``; the
+    structure around it has a per-class bound of its own, and the task allowance is charged
+    with both (I-213). A tenant of its own, so each search finds only its own record."""
+
+    def released(self, envelope):
+        row, = self.sql("SELECT c_ref, g_ref, e_ref FROM canonical.release WHERE release_id = %s",
+                        (envelope["release_record_ref"],))
+        return row
+
+    def test_D186_1_a_one_item_orientation_answer_is_served(self):
+        w = word()
+        target = self.put(f"{w} note")
+        self.build()
+        envelope, result, text = self.search(query_text=w, consequence_class="orientation", page_size=1)
+        self.assertIsNotNone(result, envelope)
+        self.assertEqual(result["groups"]["exact"], [target])
+        sizes, bounds = envelope["sizes"], envelope["bounds"]
+        self.assertEqual(bounds["class_limit"], search.CLASS_CAPS["orientation"][2])
+        self.assertEqual(bounds["structure_limit"], search.STRUCTURE_LIMITS["orientation"])
+        # The structure alone is over orientation's 1,500 (measured about 1,950): it was never
+        # memory text, and now has its own bound.
+        self.assertGreater(sizes["structure_ref"], search.CLASS_CAPS["orientation"][2])
+        self.assertLessEqual(sizes["structure_ref"], search.STRUCTURE_LIMITS["orientation"])
+        excerpt = result["items"][0]["excerpt"]
+        sizer = self.sizer             # the instance's sizer
+        # The memory text: the excerpt, once in the JSON and once in the rendering.
+        self.assertEqual(sizes["content_ref"],
+                         sizer.count(excerpt) + sizer.count(json.dumps(excerpt, ensure_ascii=False)))
+        self.assertEqual(sizes["content_ref"] + sizes["structure_ref"],
+                         sizer.count(text) + sizer.count(json.dumps(result, sort_keys=True, ensure_ascii=False,
+                                                                   separators=(",", ":"))))
+        self.assertEqual(self.released(envelope), (sizes["content_ref"], sizes["structure_ref"], sizes["envelope_ref"]))
+
+    def test_D186_2_the_task_allowance_is_charged_with_memory_text_and_structure(self):
+        w = word()
+        self.put(f"{w} note")
+        self.build()
+        task = new_id()
+        first, _, _ = self.search(query_text=w, page_size=1, task_ref=task)
+        second, _, _ = self.search(query_text=w, page_size=1, task_ref=task)
+        spent = first["sizes"]["content_ref"] + first["sizes"]["structure_ref"]
+        self.assertEqual(first["bounds"]["task_remaining"] - second["bounds"]["task_remaining"], spent)
+
+    def test_D186_3_a_structure_over_its_limit_reissues_at_a_class_that_holds_it(self):
+        w = word()
+        target = self.put(f"{w} note")
+        self.build()
+        with patch.dict(search.STRUCTURE_LIMITS, {"orientation": 1_000}):
+            envelope, result, _ = self.search(query_text=w, consequence_class="orientation", page_size=1)
+            self.assertIsNone(result)
+            self.assertEqual(envelope["status"], "budget_limited")
+            call, = envelope["next_calls"]
+            self.assertEqual(call["args"]["consequence_class"], "recall")
+            envelope, result, _ = self.search(**call["args"])
+        self.assertEqual(result["groups"]["exact"], [target], envelope)
+        self.assertEqual(envelope["sizes"]["content_ref"], call["estimated_content_ref"])
+
+    def test_D186_4_memory_text_over_the_class_limit_reissues_at_a_larger_class(self):
+        w = word()
+        target = self.put(f"{w} note")
+        self.build()
+        with patch.dict(search.CLASS_CAPS, {"orientation": (60.0, 2_000, 3)}):
+            envelope, result, _ = self.search(query_text=w, consequence_class="orientation", page_size=1)
+            self.assertIsNone(result)
+            call, = envelope["next_calls"]
+            self.assertEqual(call["args"]["consequence_class"], "recall")
+            self.assertGreater(call["estimated_content_ref"], 3)
+            envelope, result, _ = self.search(**call["args"])
+        self.assertEqual(result["groups"]["exact"], [target], envelope)
+
+    def test_D186_5_max_content_bounds_the_memory_text_only(self):
+        w = word()
+        target = self.put(f"{w} note")
+        self.build()
+        envelope, result, _ = self.search(query_text=w, page_size=1, max_content=100)
+        self.assertEqual(result["groups"]["exact"], [target], envelope)
+        self.assertLessEqual(envelope["sizes"]["content_ref"], 100)
+        self.assertGreater(envelope["sizes"]["structure_ref"], 100)
+        # Below the memory text: the re-issue at the class's own limits.
+        envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1)
+        self.assertIsNone(result)
+        call, = envelope["next_calls"]
+        self.assertNotIn("consequence_class", call["args"])
+        envelope, result, _ = self.search(**call["args"])
+        self.assertEqual(result["groups"]["exact"], [target], envelope)
+
+
+class OwnerD187(SearchCase):
+    """D-187: a first group no budget decides ends its search with one re-issue at the class
+    with the next larger engine cap, where one exists. A tenant of its own."""
+
+    frozen = RepairsFive.frozen
+    five = RepairsFive.five
+
+    def terminal(self, w, cls):
+        now, fake = self.frozen()
+        native = search._population
+
+        def population(*args, **kwargs):
+            out = native(*args, **kwargs)
+            now[0] = 10 ** 6        # eligibility uses up the cap, before any block is evaluated
+            return out
+        with patch.dict(search.CLASS_CAPS, REAL_CAPS), patch.object(search, "time", fake), \
+                patch.object(search, "_population", population):
+            return self.search(query_text=w, consequence_class=cls)
+
+    def test_D187_1_a_terminal_window_reissues_at_the_next_larger_class(self):
+        w = word()
+        revisions = self.five(w)
+        for cls, larger in (("orientation", "recall"), ("recall", "explanation")):
+            with self.subTest(cls=cls):
+                envelope, result, _ = self.terminal(w, cls)
+                self.assertIn("work_budget", result["coverage"]["execution"]["events"])
+                self.assertIsNone(result["continuation_token"])
+                self.assertEqual(envelope["status"], "budget_limited")
+                call, = envelope["next_calls"]
+                self.assertEqual(call["args"], {"plan_ref": result["plan_ref"], "consequence_class": larger})
+                envelope, again, _ = self.search(**call["args"])
+                self.assertEqual(again["consequence_class"], larger, envelope)
+                plan, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (again["plan_ref"],))[0]
+                self.assertEqual(plan["reissue_of"], result["plan_ref"])
+                self.assertTrue(set(again["groups"]["exact"]) <= set(revisions))
+
+    def test_D187_2_a_terminal_window_at_the_largest_cap_offers_nothing(self):
+        w = word()
+        self.five(w)
+        for cls in ("explanation", "decision_basis"):
+            with self.subTest(cls=cls):
+                envelope, result, _ = self.terminal(w, cls)
+                self.assertIn("work_budget", result["coverage"]["execution"]["events"])
+                self.assertIsNone(result["continuation_token"])
+                self.assertEqual(envelope["next_calls"], [])

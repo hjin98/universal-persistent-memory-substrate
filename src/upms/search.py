@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import bisect
+import json
 import math
 import re
 import time
@@ -65,6 +66,11 @@ CLASSES = ("orientation", "recall", "explanation", "decision_basis")
 # D2 §7.3's proposed class defaults: engine seconds, internal tokens, returned content.
 CLASS_CAPS = {"orientation": (0.2, 2_000, 1_500), "recall": (1.0, 6_000, 4_000),
               "explanation": (2.0, 20_000, 8_000), "decision_basis": (2.0, 50_000, 8_000)}
+# The structure part's per-response limit, in reference tokens: what a search answer holds besides
+# its memory text (identities, counts, coverage, continuations; owner decision D-186, I-213).
+# Proposed initial defaults until the owner sets them: a one-item answer's structure measures
+# about 1,950, so orientation holds one item; recall about eight.
+STRUCTURE_LIMITS = {"orientation": 2_500, "recall": 6_000, "explanation": 12_000, "decision_basis": 12_000}
 ARGUMENTS = {"query_text", "semantic_text", "alternatives", "intent", "consequence_class", "filters", "routes",
              "min_position", "continuation_token", "page_size", "request_id", "task_ref", "max_content", "detail",
              "plan_ref"}
@@ -499,6 +505,7 @@ class Outcome:
     partial_first: bool = False      # this proposal window evaluated only part of the A population
     proposals_owed: bool = False     # the cap cut this window's proposals and it served none
     shrink: int | None = None        # the next window's smaller first block (F-I11AR2-05)
+    terminal: bool = False           # a first group no budget decided: no continuation (D-187)
     withheld: int = 0
     generation_stopped: bool = False
     keys: dict = field(default_factory=dict)
@@ -1095,6 +1102,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                 frontier = None          # nothing is released: the next window finds it all again
             else:
                 frontier, unordered = None, True
+                out.terminal = True      # offered a re-issue at a larger class, where one exists (D-187)
     if stopped_early and not unordered:
         # Nothing keyed past what generation covered is released: it is found again later.
         out.hits = {revision: hit for revision, hit in out.hits.items()
@@ -1661,11 +1669,13 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                                 scopes=sorted(outcome.scopes), position=outcome.position)
         return _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts,
                         suppressed, start, cursor, fingerprint, snapshot, watermarks, release_id, bound_tokens,
-                        detail, max_content, class_limit=class_limit)
+                        detail, max_content)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="search",
                          class_limit=class_limit, max_content=max_content, task_ref=task_ref,
-                         scopes=_scopes_of(committer, caller), home_scope=home_scope, build=build)
+                         scopes=_scopes_of(committer, caller), home_scope=home_scope, build=build,
+                         structure_limit=STRUCTURE_LIMITS[request.consequence_class] if caller.session_id
+                         else 1 << 30)
 
 
 def _reissued(committer, caller, args) -> Request:
@@ -1855,8 +1865,9 @@ def _total(outcome):
 
 
 def _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts, suppressed,
-             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content,
-             class_limit=None):
+             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content):
+    """One page of a window, under ``bound`` (``delivery.Bounds``: memory text, structure and the
+    whole apart, D-186)."""
     sizer = delivery.sizer
     tenant = delivery.committer.tenant_id
     e0, s0 = start
@@ -1934,45 +1945,72 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         result = _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props,
                                 items, total, events, cont, absent, max_content, outcome.answered)
         text = _rendering(plan, request, outcome, exact, props, items, total, events, absent)
-        return render(result), text, cont, events, len(exact), len(props)
+        # The memory text is each item's excerpt, once in the JSON and once in the rendering (D-186).
+        memory = sum(sizer.count(item["excerpt"]) + sizer.count(json.dumps(item["excerpt"], ensure_ascii=False))
+                     for item in items if item["excerpt"] is not None)
+        return render(result), text, cont, events, len(exact), len(props), memory
 
-    fit = fit_page(sizer, bound, 0, len(entries), page)
+    def accept(parts):
+        # The memory text under the class's limit and ``max_content``, the structure under its own
+        # limit, and the whole under the task allowance (D-186, I-213).
+        result, text, *_, memory = parts
+        whole = sizer.count(result) + sizer.count(text)
+        return (memory <= bound.content and whole - memory <= bound.structure
+                and (bound.whole is None or whole <= bound.whole))
+
+    fit = fit_page(sizer, None, 0, len(entries), page, accept=accept)
     if fit is None:
-        raise NothingFits(_recovery(sizer, page, plan, max_content, bound if class_limit is None else class_limit),
+        raise NothingFits(_recovery(sizer, page, plan, request, max_content, caller.session_id is not None),
                           {"returned": 0, "total": len(ordered)})
-    n, (result, text, cont, events, n_exact, n_props) = fit
+    n, (result, text, cont, events, n_exact, n_props, memory) = fit
     status = "budget_limited" if limited else ("cut" if "content_cut" in events else "complete")
     counts = {"returned": n_exact, "total": total["value"], "total_status": total["status"],
               "proposals": n_props, "remaining": len(ordered) - e0 - n_exact}
     next_calls = [{"tool": "upms_search", "args": {"continuation_token": cont},
                    "estimated_content_ref": None}] if cont else []
+    larger = _escalation(request.consequence_class)
+    if cont is None and outcome.terminal and larger is not None:
+        # A first group no budget decided ends the search; it is re-issued once at the class with
+        # the next larger engine cap, from its first window (D-187, I-207, I-212).
+        next_calls = [{"tool": "upms_search", "args": {"plan_ref": plan.plan_id, "consequence_class": larger},
+                       "estimated_content_ref": None}]
     shown = [e[1].revision if e[0] == "exact" else e[1].locator.revision for e in entries[:n]]
     return Content(text, list(dict.fromkeys(shown)), status, detail, counts, next_calls, result=result,
-                   plan_ref=plan.plan_id)
+                   plan_ref=plan.plan_id, memory_ref=memory)
 
 
-def _recovery(sizer, page, plan, max_content, class_limit):
+def _escalation(cls):
+    """The class with the next larger engine cap, or None (D-187; D4 §10.6)."""
+    cap = CLASS_CAPS[cls][0]
+    larger = [name for name in CLASSES if CLASS_CAPS[name][0] > cap]
+    return min(larger, key=lambda name: (CLASS_CAPS[name][0], CLASSES.index(name))) if larger else None
+
+
+def _recovery(sizer, page, plan, request, max_content, session):
     """The executable call that obtains a page none of whose items fits (D4 §10.10; F-I11AR2-03).
 
     It re-issues the recorded plan by reference, one item per page, with the one-item page's
-    measured size: a continuation token does not fit the 256-token envelope beside its fixed
-    fields, a plan reference does. When the page fits the class's content limit but not
-    ``max_content``, the re-issue alone serves (``max_content`` is delivery context); when it does
-    not fit the class's limit, the re-issue names the smallest class whose content limit holds it,
-    and nothing is offered when none does; otherwise the task allowance bound it, and the call is
-    the owner's escalation (§10.6). A re-issue starts the plan again at its first window (I-212)."""
-    result, text, *_ = page(1)
-    size = sizer.count(text) + sizer.count(result)
+    measured memory text: a continuation token does not fit the 256-token envelope beside its
+    fixed fields, a plan reference does. When the page's memory text and structure fit the
+    class's limits but not ``max_content``, the re-issue alone serves (``max_content`` is delivery
+    context); when either does not fit the class's limit, the re-issue names the smallest class
+    whose limits hold both, and nothing is offered when none does; otherwise the task allowance
+    bound it, and the call is the owner's escalation (§10.6). A re-issue starts the plan again at
+    its first window (I-212). Memory text and structure are counted apart (D-186, I-213)."""
+    result, text, *_, memory = page(1)
+    structure = sizer.count(text) + sizer.count(result) - memory
+    cls = request.consequence_class
+    content_limit, structure_limit = (CLASS_CAPS[cls][2], STRUCTURE_LIMITS[cls]) if session else (1 << 30, 1 << 30)
     args = {"plan_ref": plan.plan_id, "page_size": 1}
-    if size > class_limit:
-        larger = [name for name in CLASSES if CLASS_CAPS[name][2] >= size]
+    if memory > content_limit or structure > structure_limit:
+        larger = [name for name in CLASSES if CLASS_CAPS[name][2] >= memory and STRUCTURE_LIMITS[name] >= structure]
         if not larger:
             return []
-        args["consequence_class"] = min(larger, key=lambda name: CLASS_CAPS[name][2])
-        return [{"tool": "upms_search", "args": args, "estimated_content_ref": size}]
-    if max_content is not None and max_content < size:
-        return [{"tool": "upms_search", "args": args, "estimated_content_ref": size}]
-    return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": size}]
+        args["consequence_class"] = min(larger, key=lambda name: (CLASS_CAPS[name][2], STRUCTURE_LIMITS[name]))
+        return [{"tool": "upms_search", "args": args, "estimated_content_ref": memory}]
+    if max_content is not None and max_content < memory:
+        return [{"tool": "upms_search", "args": args, "estimated_content_ref": memory}]
+    return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": memory}]
 
 
 AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_integrity", "postings_integrity",

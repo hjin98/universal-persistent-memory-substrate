@@ -159,8 +159,11 @@ def readable_scopes(conn, tenant, caller):
     return scopes
 
 
-def fit_page(sizer, bound, start, total, page, *, check=None):
-    """Fit a contiguous page and preserve the exact rendering measured for release."""
+def fit_page(sizer, bound, start, total, page, *, check=None, accept=None):
+    """Fit a contiguous page and preserve the exact rendering measured for release.
+
+    ``accept(parts)``, when given, decides whether a page fits instead of ``bound`` (a result
+    that counts its memory text apart from its structure, D-186)."""
     if not 0 <= start <= total:
         raise UpmsError("position_unsatisfied", reason="token")
     def fits(parts):
@@ -168,6 +171,8 @@ def fit_page(sizer, bound, start, total, page, *, check=None):
             return False
         if check is not None:
             check()
+        if accept is not None:
+            return accept(parts)
         json_size = sizer.count(parts[0])
         if check is not None:
             check()

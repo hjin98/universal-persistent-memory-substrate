@@ -751,3 +751,20 @@ Notes on the tests:
 
 - **Whole suite at `263a629`:** 965 tests OK (`.dev/logs/wt11a_unix9.log`).
 - **Run:** `AstraThree`, 5 tests OK (`.dev/logs/i11r_r18_mod.log`); the mutant is killed by its intended test (`tests/review_mutants_result_increment_11a_r18.md`).
+
+**Owner decisions D-186 and D-187** (`workplans/active/UPMS_Owner_Decisions_Increment_11a_Search_2026-11-28.md`). A search answer counts only its memory text as `C_ref`. Its structure part, `G_ref`, has a per-class bound and is charged to the task allowance with it (I-213, schema version 23). A terminal window offers one re-issue at the class with the next larger engine cap (I-207).
+
+| Decision | Test | Mutants |
+| --- | --- | --- |
+| D-186 a one-item orientation answer is served; `C_ref` is the excerpt's two copies, `G_ref` the rest, both in the envelope and the release record | `OwnerD186.test_D186_1_a_one_item_orientation_answer_is_served` | `c11a_d186_whole_as_memory`, `c11a_d186_content_bounds_whole`, `c11a_d186_g_ref_unrecorded` |
+| D-186 the task allowance is charged with `C_ref + G_ref` | `OwnerD186.test_D186_2_the_task_allowance_is_charged_with_memory_text_and_structure` | `c11a_d186_allowance_memory_only` |
+| D-186 a structure over its limit re-issues at a class that holds it | `OwnerD186.test_D186_3_a_structure_over_its_limit_reissues_at_a_class_that_holds_it` | `c11a_d186_structure_unbounded`, `c11a_d186_recovery_structure_ignored` |
+| D-186 memory text over the class limit re-issues at a larger class | `OwnerD186.test_D186_4_memory_text_over_the_class_limit_reissues_at_a_larger_class` | — |
+| D-186 `max_content` bounds the memory text only | `OwnerD186.test_D186_5_max_content_bounds_the_memory_text_only` | — |
+| D-187 a terminal window re-issues at the next larger class | `OwnerD187.test_D187_1_a_terminal_window_reissues_at_the_next_larger_class` | `c11a_d187_no_escalation`, `c11a_d187_terminal_unset` |
+| D-187 a terminal window at the largest cap offers nothing | `OwnerD187.test_D187_2_a_terminal_window_at_the_largest_cap_offers_nothing` | `c11a_d187_escalation_same_cap` |
+
+- **Changed test.** `test_F_I11AR2_03_…` now patches orientation's structure limit, since a one-item orientation answer fits.
+- **Re-anchored.** `c8b_allowance_unchecked`, `c8b_result_unsized` and `c11a_r10_recovery_page_size` follow the changed lines.
+- **The test harness's sizer** is the stand-in sizer, so the tests check sizes against `self.sizer`. The limits' rationale (a one-item structure of about 1,950) is the pinned tokenizer's (`.dev/logs/i11r_measure.log`).
+- **Runs.** The affected modules: 158 tests OK (`.dev/logs/i11r_d186b_mod.log`). The 12 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186.md`). After the size was renamed `g_ref`, the three renamed mutants were run again (`.dev/logs/i11r_d186c_mod.log`, `tests/review_mutants_result_increment_11a_d186b.md`).
