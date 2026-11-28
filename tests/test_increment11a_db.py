@@ -1679,7 +1679,8 @@ class OwnerD186(SearchCase):
         self.assertEqual(result["groups"]["exact"], [target])
         sizes, bounds = envelope["sizes"], envelope["bounds"]
         self.assertEqual(bounds["class_limit"], search.CLASS_CAPS["orientation"][2])
-        self.assertEqual(bounds["structure_limit"], search.STRUCTURE_LIMITS["orientation"])
+        self.assertEqual(bounds["structure_limit"], search.structure_limit("orientation", result["effective_scope"]))
+        self.assertEqual(envelope["scope_note"], delivery.SCOPE_STATEMENT)
         # The structure alone is over orientation's 1,500 (measured about 1,950): it was never
         # memory text, and now has its own bound.
         self.assertGreater(sizes["structure_ref"], search.CLASS_CAPS["orientation"][2])
@@ -1748,6 +1749,27 @@ class OwnerD186(SearchCase):
         self.assertEqual(result["groups"]["exact"], [target], envelope)
 
 
+    def test_D186R_1_a_page_only_the_task_allowance_keeps_out_is_the_owners_escalation(self):
+        w = word()
+        self.put(f"{w} note")
+        self.build()
+        measured, _, _ = self.search(query_text=w, page_size=1, task_ref=new_id())
+        memory, structure = measured["sizes"]["content_ref"], measured["sizes"]["structure_ref"]
+        # The allowance holds the memory text but not the structure around it.
+        with patch.object(self.inst.delivery, "initial_allowance", memory + structure // 2):
+            envelope, result, _ = self.search(query_text=w, page_size=1, task_ref=new_id())
+        self.assertIsNone(result)
+        self.assertEqual(envelope["status"], "budget_limited")
+        call, = envelope["next_calls"]
+        self.assertEqual(call["call"], "escalate", call)
+        self.assertEqual(call["estimated_content_ref"], memory)
+        self.assertLess(abs(call["estimated_structure_ref"] - structure), structure // 20)
+        # An envelope-only search answer states its structure fields and the scope note (D186R-4, R-34).
+        self.assertEqual(envelope["sizes"]["structure_ref"], 0)
+        self.assertEqual(envelope["bounds"]["structure_limit"], search.STRUCTURE_LIMITS["recall"])
+        self.assertEqual(envelope["scope_note"], delivery.SCOPE_STATEMENT)
+
+
 class OwnerD187(SearchCase):
     """D-187: a first group no budget decides ends its search with one re-issue at the class
     with the next larger engine cap, where one exists. A tenant of its own."""
@@ -1783,6 +1805,47 @@ class OwnerD187(SearchCase):
                 plan, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (again["plan_ref"],))[0]
                 self.assertEqual(plan["reissue_of"], result["plan_ref"])
                 self.assertTrue(set(again["groups"]["exact"]) <= set(revisions))
+
+    def test_D187R_1_a_fixed_work_stop_with_nothing_ordered_is_terminal(self):
+        w = word()
+        self.five(w)
+        now, fake = self.frozen()
+
+        def population(*args, **kwargs):
+            now[0] += 10 ** 6       # the cap runs out while the population is fixed, and it is empty
+            return ()
+        with patch.dict(search.CLASS_CAPS, REAL_CAPS), patch.object(search, "time", fake), \
+                patch.object(search, "_population", population):
+            envelope, result, _ = self.search(query_text=w, consequence_class="orientation")
+        self.assertIn("work_budget", result["coverage"]["execution"]["events"])
+        self.assertEqual(result["groups"]["exact"], [])
+        self.assertIsNone(result["continuation_token"])
+        call, = envelope["next_calls"]
+        self.assertEqual(call["args"], {"plan_ref": result["plan_ref"], "consequence_class": "recall"})
+
+    def test_D187R_2_only_a_terminal_windows_last_page_offers_the_reissue(self):
+        named = [self.put(f"a named record {k}") for k in range(3)]
+        self.build()
+        now, fake = self.frozen()
+        native = search._identifiers
+
+        def identifiers(*args, **kwargs):
+            native(*args, **kwargs)
+            now[0] += 10 ** 6       # the budget runs out before the first block, in every run of the window
+        with patch.dict(search.CLASS_CAPS, REAL_CAPS), patch.object(search, "time", fake), \
+                patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "_identifiers", identifiers), \
+                patch.object(search, "FIRST_BLOCK_ITEMS", 1):
+            envelope, first, _ = self.search(query_text=" ".join(named), consequence_class="orientation", page_size=1)
+            self.assertEqual(len(first["groups"]["exact"]), 1, first["coverage"]["execution"])
+            self.assertIsNotNone(first["continuation_token"])
+            # Its continuation may be dropped from the envelope (I-77), but no re-issue is offered.
+            self.assertFalse([c for c in envelope["next_calls"] if "plan_ref" in c.get("args", {})], envelope)
+            envelope, last, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
+        self.assertEqual(len(last["groups"]["exact"]), 1, envelope)
+        self.assertIsNone(last["continuation_token"])
+        self.assertEqual(len(envelope["next_calls"]), 1, (envelope, last["coverage"]["execution"]))
+        call, = envelope["next_calls"]
+        self.assertEqual(call["args"], {"plan_ref": first["plan_ref"], "consequence_class": "recall"})
 
     def test_D187_2_a_terminal_window_at_the_largest_cap_offers_nothing(self):
         w = word()

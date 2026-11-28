@@ -140,3 +140,15 @@ class Blocks(unittest.TestCase):
             self.assertEqual(len({item[1] for item in block}) * 2, len(block))
         # A continuation's smaller first block starts the growth there (F-I11AR2-05).
         self.assertEqual([len(b) for b in search._blocks(items, 3)], [4, 6, 12, 18])
+
+
+class StructureLimit(unittest.TestCase):
+    """SC-D186R-A: the structure limit grows by a fixed amount per scope beyond the first."""
+
+    def test_the_structure_limit_grows_per_scope(self):
+        self.assertEqual(search.structure_limit("orientation", ["a"]), search.STRUCTURE_LIMITS["orientation"])
+        self.assertEqual(search.structure_limit("recall", ["a", "b", "c"]),
+                         search.STRUCTURE_LIMITS["recall"] + 2 * search.STRUCTURE_PER_SCOPE)
+        self.assertEqual(search.STRUCTURE_PER_SCOPE, 600)
+        self.assertEqual(search.structure_limit("recall", ["a", "b"], session=False), 1 << 30)
+

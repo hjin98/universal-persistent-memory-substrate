@@ -768,3 +768,21 @@ Notes on the tests:
 - **Re-anchored.** `c8b_allowance_unchecked`, `c8b_result_unsized` and `c11a_r10_recovery_page_size` follow the changed lines.
 - **The test harness's sizer** is the stand-in sizer, so the tests check sizes against `self.sizer`. The limits' rationale (a one-item structure of about 1,950) is the pinned tokenizer's (`.dev/logs/i11r_measure.log`).
 - **Runs.** The affected modules: 158 tests OK (`.dev/logs/i11r_d186b_mod.log`). The 12 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186.md`). After the size was renamed `g_ref`, the three renamed mutants were run again (`.dev/logs/i11r_d186c_mod.log`, `tests/review_mutants_result_increment_11a_d186b.md`).
+
+**The Claude review of `a32291a`** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_D186_D187_Claude_Review.md`, not independent) recommended NO-PASS. The package review (`..._D4_0_52_D2_1_12_Evidence_1_54_Claude_Review.md`) found SC-P52-01, repaired in core candidate 6.30 and D4 0.53. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| SC-D186R-A the structure limit grows by 600 per further scope | `tests.test_increment11a.StructureLimit.test_the_structure_limit_grows_per_scope` | `c11a_d186r_per_scope_dropped` |
+| D186R-1 a page only the task allowance keeps out is the owner's escalation, stating `estimated_structure_ref` (D186R-2); an envelope-only search states its structure fields (D186R-4) and the scope note | `OwnerD186.test_D186R_1_a_page_only_the_task_allowance_keeps_out_is_the_owners_escalation` | `c11a_d186r_escalate_without_structure`, `c11a_d186r_whole_unbounded`, `c11a_d186r_envelope_only_unstructured` |
+| R-34 every read of records states `scope_note` in its envelope (D1 F-46.2) | `OwnerD186.test_D186_1_a_one_item_orientation_answer_is_served` | `c11a_r34_scope_note_missing` |
+| D187R-1 a fixed-work stop with nothing ordered is terminal | `OwnerD187.test_D187R_1_a_fixed_work_stop_with_nothing_ordered_is_terminal` | `c11a_d187r_fixed_work_not_terminal` |
+| D187R-2 only a terminal window's last page offers the re-issue | `OwnerD187.test_D187R_2_only_a_terminal_windows_last_page_offers_the_reissue` | `c11a_d187r_reissue_every_page` |
+
+- **Stated, not tested.** D186R-3, D186R-5, D186R-6 and D187R-3 are stated in I-207, I-212 and I-213.
+- **The per-scope term** has a unit test only, since the 11a tests read one scope.
+- **The one-key-group route to a terminal window** (a stop inside the first block) is untested (D187R-2).
+- **`explain_access` carries no scope note.** It reports the reader's own rights in its envelope, and its full answer would not fit 256 tokens beside the note.
+- **The first page's continuation** can be dropped from an orientation envelope beside the new fields. It stays in the JSON (I-77).
+- **Re-anchored.** The D-186 mutants follow `accept`'s and `_recovery`'s `limit`.
+- **Runs.** The affected modules: 302 tests OK (`.dev/logs/i11r_d186d_mod.log`). The 17 targeted mutants of D-186, D-187 and this round were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186c.md`).

@@ -71,6 +71,16 @@ CLASS_CAPS = {"orientation": (0.2, 2_000, 1_500), "recall": (1.0, 6_000, 4_000),
 # Proposed initial defaults until the owner sets them: a one-item answer's structure measures
 # about 1,950, so orientation holds one item; recall about eight.
 STRUCTURE_LIMITS = {"orientation": 2_500, "recall": 6_000, "explanation": 12_000, "decision_basis": 12_000}
+# Each scope beyond the first adds its watermark tokens, identity and coverage entries, so a fixed
+# limit could not hold an answer over many scopes (SC-D186R-A; core candidate 6.30 §14.2).
+STRUCTURE_PER_SCOPE = 600
+
+
+def structure_limit(cls, scopes, session=True):
+    """The structure limit of a ``cls`` answer over ``scopes`` (D-186, I-213); none at direct entry."""
+    if not session:
+        return 1 << 30
+    return STRUCTURE_LIMITS[cls] + STRUCTURE_PER_SCOPE * max(0, len(scopes) - 1)
 ARGUMENTS = {"query_text", "semantic_text", "alternatives", "intent", "consequence_class", "filters", "routes",
              "min_position", "continuation_token", "page_size", "request_id", "task_ref", "max_content", "detail",
              "plan_ref"}
@@ -1103,6 +1113,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             else:
                 frontier, unordered = None, True
                 out.terminal = True      # offered a re-issue at a larger class, where one exists (D-187)
+    if not blocks and "work_budget" in out.events:
+        # The fixed work ran out of budget and nothing was ordered: no smaller block can help, and no
+        # cursor exists to continue from (D187R-1; D4 0.53 §16).
+        out.terminal = True
     if stopped_early and not unordered:
         # Nothing keyed past what generation covered is released: it is found again later.
         out.hits = {revision: hit for revision, hit in out.hits.items()
@@ -1627,6 +1641,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                            None if reissue is None else {"reissue_of": reissue})
     caps = CLASS_CAPS[request.consequence_class]
     class_limit = caps[2] if caller.session_id else 1 << 30
+    readable = _scopes_of(committer, caller)
     # The query embedding is request-local. ``execute`` computes it after the exact routes, within
     # the same engine cap, and only in the window that serves proposals (N-9; F-I11AR2-04, R10-1).
     def query(remaining):
@@ -1673,9 +1688,9 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="search",
                          class_limit=class_limit, max_content=max_content, task_ref=task_ref,
-                         scopes=_scopes_of(committer, caller), home_scope=home_scope, build=build,
-                         structure_limit=STRUCTURE_LIMITS[request.consequence_class] if caller.session_id
-                         else 1 << 30)
+                         scopes=readable, home_scope=home_scope, build=build,
+                         structure_limit=structure_limit(request.consequence_class, readable,
+                                                         caller.session_id is not None))
 
 
 def _reissued(committer, caller, args) -> Request:
@@ -1950,17 +1965,20 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
                      for item in items if item["excerpt"] is not None)
         return render(result), text, cont, events, len(exact), len(props), memory
 
+    # The structure limit of this window's own scopes (SC-D186R-A).
+    limit = structure_limit(request.consequence_class, outcome.scopes, caller.session_id is not None)
+
     def accept(parts):
         # The memory text under the class's limit and ``max_content``, the structure under its own
         # limit, and the whole under the task allowance (D-186, I-213).
         result, text, *_, memory = parts
         whole = sizer.count(result) + sizer.count(text)
-        return (memory <= bound.content and whole - memory <= bound.structure
+        return (memory <= bound.content and whole - memory <= limit
                 and (bound.whole is None or whole <= bound.whole))
 
     fit = fit_page(sizer, None, 0, len(entries), page, accept=accept)
     if fit is None:
-        raise NothingFits(_recovery(sizer, page, plan, request, max_content, caller.session_id is not None),
+        raise NothingFits(_recovery(sizer, page, plan, request, max_content, limit, caller.session_id is not None),
                           {"returned": 0, "total": len(ordered)})
     n, (result, text, cont, events, n_exact, n_props, memory) = fit
     status = "budget_limited" if limited else ("cut" if "content_cut" in events else "complete")
@@ -1976,7 +1994,7 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
                        "estimated_content_ref": None}]
     shown = [e[1].revision if e[0] == "exact" else e[1].locator.revision for e in entries[:n]]
     return Content(text, list(dict.fromkeys(shown)), status, detail, counts, next_calls, result=result,
-                   plan_ref=plan.plan_id, memory_ref=memory)
+                   plan_ref=plan.plan_id, memory_ref=memory, structure_limit=limit)
 
 
 def _escalation(cls):
@@ -1986,7 +2004,7 @@ def _escalation(cls):
     return min(larger, key=lambda name: (CLASS_CAPS[name][0], CLASSES.index(name))) if larger else None
 
 
-def _recovery(sizer, page, plan, request, max_content, session):
+def _recovery(sizer, page, plan, request, max_content, limit, session):
     """The executable call that obtains a page none of whose items fits (D4 §10.10; F-I11AR2-03).
 
     It re-issues the recorded plan by reference, one item per page, with the one-item page's
@@ -1996,21 +2014,25 @@ def _recovery(sizer, page, plan, request, max_content, session):
     context); when either does not fit the class's limit, the re-issue names the smallest class
     whose limits hold both, and nothing is offered when none does; otherwise the task allowance
     bound it, and the call is the owner's escalation (§10.6). A re-issue starts the plan again at
-    its first window (I-212). Memory text and structure are counted apart (D-186, I-213)."""
+    its first window (I-212). Memory text and structure are counted apart, and each call states
+    both; the allowance a page needs is their sum (D-186, I-213, D186R-2)."""
     result, text, *_, memory = page(1)
     structure = sizer.count(text) + sizer.count(result) - memory
     cls = request.consequence_class
-    content_limit, structure_limit = (CLASS_CAPS[cls][2], STRUCTURE_LIMITS[cls]) if session else (1 << 30, 1 << 30)
+    content_limit = CLASS_CAPS[cls][2] if session else 1 << 30
+    sizes = {"estimated_content_ref": memory, "estimated_structure_ref": structure}
     args = {"plan_ref": plan.plan_id, "page_size": 1}
-    if memory > content_limit or structure > structure_limit:
-        larger = [name for name in CLASSES if CLASS_CAPS[name][2] >= memory and STRUCTURE_LIMITS[name] >= structure]
+    if memory > content_limit or structure > limit:
+        extra = limit - STRUCTURE_LIMITS[cls]            # the per-scope part, the same at every class
+        larger = [name for name in CLASSES
+                  if CLASS_CAPS[name][2] >= memory and STRUCTURE_LIMITS[name] + extra >= structure]
         if not larger:
             return []
         args["consequence_class"] = min(larger, key=lambda name: (CLASS_CAPS[name][2], STRUCTURE_LIMITS[name]))
-        return [{"tool": "upms_search", "args": args, "estimated_content_ref": memory}]
+        return [{"tool": "upms_search", "args": args, **sizes}]
     if max_content is not None and max_content < memory:
-        return [{"tool": "upms_search", "args": args, "estimated_content_ref": memory}]
-    return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": memory}]
+        return [{"tool": "upms_search", "args": args, **sizes}]
+    return [{"call": "escalate", "by": "owner_direct_entry", **sizes}]
 
 
 AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_integrity", "postings_integrity",
