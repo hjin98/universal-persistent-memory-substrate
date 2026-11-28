@@ -493,7 +493,8 @@ class Outcome:
     first_block: int | None = None   # this window's first block, when a continuation shrank it
     owed_in: bool = False            # a shrunk first-cursor window owed the proposals (R10-4)
     unserved_in: bool = False        # no earlier window of this search served proposals (R12-1)
-    vector_mode: str | None = None   # "cut" or "served": what this window's query vector was (R11-3)
+    replay: str | None = None        # why this window has no query vector, replayed on its pages (R13-2)
+    never_served: bool = False       # this proposal window served none: similarity was not evaluated
     proposals_owed: bool = False     # the cap cut this window's proposals and it served none
     shrink: int | None = None        # the next window's smaller first block (F-I11AR2-05)
     withheld: int = 0
@@ -670,13 +671,22 @@ def _query_vector(committer, processing, text, cap_tokens, version=None, remaini
             return None, "work_budget", 0
         return embedding.request_vector(binding, processing, text, version, remaining=left), None, count
     except UpmsError as error:
-        # A wait the cap shortened ends at the deadline, give or take the clock's resolution.
-        if remaining is not None and remaining() <= CUT_SLACK:
+        reason = error.fields.get("reason") or error.code
+        # A wait the cap shortened ends at the deadline, give or take the clock's resolution. At
+        # orientation and recall the wait is always the cap's remainder, so a hung model there is
+        # reported as the cap's stop (a reading under SC-R10-B; R13-3).
+        if reason == "embedding_timeout" and remaining is not None and remaining() <= CUT_SLACK:
             return None, "work_budget", count
-        return None, error.fields.get("reason") or error.code, count
+        # Tokens are counted only for an inference that started (R13-3).
+        return None, reason, count if reason in STARTED_REASONS else 0
 
 
 CUT_SLACK = 0.005      # seconds: a timeout this close to the cap's deadline is the cap's stop (R11-4)
+STARTED_REASONS = ("embedding_timeout", "embedding_inference", "embedding_input_too_long")
+# What a window's missing query vector is replayed as on its pages (R11-3, R13-2): a closed set.
+REPLAY_REASONS = ("work_budget", "model_unbound", "internal_tokens", "capture_priority", "worker_saturated",
+                  "embedding_timeout", "embedding_inference", "embedding_model", "embedding_input_too_long",
+                  "embedding_digest", "disk_reserve", "measurement_unavailable", "query_vector_unavailable")
 
 
 @dataclass
@@ -823,7 +833,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             conf: Configuration = CONFIGURATIONS[1], clock=None, budget: float | None = None,
             bound: int | None = None, cursor=None, answered: int = 0, unknown: bool = False,
             first_block: int | None = None, proposals_owed: bool = False, unserved: bool = False,
-            vector_mode: str | None = None) -> Outcome:
+            replay: str | None = None) -> Outcome:
     """Run the plan over every readable scope, eligibility first (§10.3).
 
     Candidates are ordered by their key, ``(commit position, revision)``, across every scope.
@@ -839,8 +849,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     function of the remaining-time function that computes it. ``proposals_owed`` makes a shrunk
     window at the first cursor the proposal window when the budget kept the first from serving
     any; past the first cursor no window serves proposals, and ``unserved`` makes it say that none
-    was served (R10-4, R12-1). ``vector_mode`` replays a page of this window: ``"cut"`` without a
-    new inference, ``"served"`` with the foreground limit only, so paging reproduces it (R11-3)."""
+    was served (R10-4, R12-1). ``replay`` is a page of a window that had no query vector: the
+    same reason, without a new inference, so paging reproduces it (R11-3, R13-2). A page of a
+    window whose vector was served recomputes it under the cap, as the window did, and reproduces
+    the window only when the exact routes and the inference fit the cap again (R13-1)."""
     tenant = committer.tenant_id
     clock = clock or time.monotonic
     engine_cap = min(CLASS_CAPS[request.consequence_class][0], WORK_BUDGET) if budget is None else budget
@@ -1175,25 +1187,23 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     # The query vector is computed here, after the exact routes, with what they left of the cap.
     if later:
         vector, reason, used = None, "first_window_only", 0
-    elif vector_mode == "cut":
-        vector, reason, used = None, "work_budget", 0          # a page replays its window's cut
+    elif replay is not None:
+        vector, reason, used = None, replay, 0                 # a page replays its window's reason
     elif not callable(query):
         vector, reason, used = query
-    elif vector_mode == "served":
-        vector, reason, used = query(None)                     # a page recomputes the served vector
     else:
         vector, reason, used = query(lambda: deadline - clock())
-    if not later:
-        out.vector_mode = "cut" if vector is None and reason == "work_budget" else "served" if vector is not None \
-            else None
+    if not later and vector is None:
+        out.replay = reason if reason in REPLAY_REASONS else "query_vector_unavailable"
     out.internal_tokens = used
     if reason == "internal_tokens":
         out.events.append("internal_tokens")
     if later and unserved:
-        # No window of this search served proposals: the budget cut them in the first (R12-1).
-        out.similarity = {"status": "unevaluated", "reason": "first_window_cut", "k": K}
+        # No window of this search served proposals: similarity was not evaluated in the window
+        # that serves them, whatever the cause (R12-1, R13-2).
+        out.similarity = {"status": "unevaluated", "reason": "first_window_unevaluated", "k": K}
         out.skipped.append({"route": "similarity", "scope": None, "part": "A", "spans": None,
-                            "reason": "first_window_cut"})
+                            "reason": "first_window_unevaluated"})
     elif later:
         # Proposals are served with the first candidate window only (R-17).
         out.similarity = {"status": "first_window_only", "reason": None, "k": K}
@@ -1313,6 +1323,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     out.proposals_owed = not later and not out.proposals and (
         (vector is None and reason == "work_budget")
         or any(p["route"] == "similarity" and p["reason"] == "work_budget" for p in out.skipped))
+    out.never_served = not later and not out.proposals and out.similarity.get("status") == "unevaluated"
     # Every field present, null where it does not apply (D4 §10.5, R4-6).
     for part in out.skipped:
         part.setdefault("records", None)
@@ -1529,7 +1540,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     continuation = args.get("continuation_token")
     minimum = args.get("min_position")
     start, cursor, answered, expected, bound, unknown = (0, 0), None, 0, None, None, False
-    floor, first_block, owed, unserved, mode = None, None, False, False, None
+    floor, first_block, owed, unserved, replay = None, None, False, False, None
     if minimum is not None:
         floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)
     if continuation is not None:
@@ -1542,7 +1553,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                                          and is_id(mark[1]) and is_id(mark[2])))
                 or type(page.get("u", False)) is not bool
                 or not (page.get("b") is None or (type(page["b"]) is int and page["b"] >= 1))
-                or any(page.get(k, 1) != 1 for k in ("q", "x", "v", "w")) or ("v" in page and "w" in page)):
+                or any(page.get(k, 1) != 1 for k in ("q", "x")) or page.get("v", "work_budget") not in REPLAY_REASONS):
             raise UpmsError("position_unsatisfied", reason="token")
         with read_snapshot(committer.conninfo) as conn:
             plan = load_plan(conn, committer, caller, page.get("p"))
@@ -1561,7 +1572,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         start, answered, expected, unknown = (page["e"], page["s"]), page["n"], page.get("f"), page.get("u", False)
         cursor = tuple(page["c"]) if page.get("c") is not None else None
         first_block, owed, unserved = page.get("b"), "q" in page, "x" in page
-        mode = "cut" if "v" in page else "served" if "w" in page else None
+        replay = page.get("v")
         request, compiled = plan.request, plan.compiled
     else:
         reissue = args.get("plan_ref")
@@ -1593,7 +1604,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
                               bound=bound, cursor=cursor, answered=answered, unknown=unknown,
                               first_block=first_block, proposals_owed=owed, unserved=unserved,
-                              vector_mode=mode)
+                              replay=replay)
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             proposals = order_proposals(outcome.proposals)
@@ -1836,14 +1847,15 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         same = "f" in extra          # a page of this same window
         if same:
             # A page keeps its window's roles, and replays its query vector (R11-3).
-            marks = {"q": outcome.owed_in, "x": outcome.unserved_in,
-                     "v": outcome.vector_mode == "cut", "w": outcome.vector_mode == "served"}
+            marks = {"q": outcome.owed_in, "x": outcome.unserved_in}
+            if outcome.replay is not None:
+                extra = {**extra, "v": outcome.replay}
         else:
             # The next window: a shrunk one at the first cursor owes the cut proposals; any window
             # past it says none was served (R10-4, R12-1).
-            unserved_next = outcome.unserved_in or outcome.proposals_owed
-            at_first = extra.get("c") is None
-            marks = {"q": outcome.proposals_owed and at_first, "x": unserved_next and not at_first}
+            unserved_next = outcome.unserved_in or outcome.proposals_owed or outcome.never_served
+            owe = outcome.proposals_owed and extra.get("c") is None
+            marks = {"q": owe, "x": unserved_next and not owe}
         extra = {**extra, **{k: 1 for k, on in marks.items() if on}}
         return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
                             scopes=sorted(outcome.scopes), position=outcome.position, bind=caller.session_id,
@@ -1872,7 +1884,9 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
             # A budget stop left this window's first group undecided: the search continues at the
             # same place with a smaller first block, releasing nothing twice (F-I11AR2-05).
             extra = {"op": "search", "p": plan.plan_id, "c": list(cursor) if cursor else None, "e": 0, "s": 0,
-                     "n": outcome.answered + len(ordered), "u": _unknown_so_far(outcome), "b": outcome.shrink}
+                     # It released nothing, and the next window evaluates the same items again: only
+                     # what earlier windows left unknown is carried (R13-4).
+                     "n": outcome.answered + len(ordered), "u": outcome.carried_unknown, "b": outcome.shrink}
         else:
             extra = None
         if extra is not None:

@@ -1263,8 +1263,11 @@ class AstraTwoProposals(SearchCase):
     stopping_reads = RepairsFive.stopping_reads
     bounded = SearchCase.bounded
 
-    def corpus(self, w, n=6):
+    def corpus(self, w, n=6, similar=0):
+        """``n`` records the query word matches, and ``similar`` like them that no exact route does."""
         revisions = [self.put(f"{w} deployment note {k}") for k in range(n)]
+        for k in range(similar):
+            self.put(f"deployment note about the staging rollout {k}")
         self.build()
         self.build(tier="A")
         return revisions
@@ -1301,20 +1304,27 @@ class AstraTwoProposals(SearchCase):
         named = self.put("budget figures for the quarter")          # found by the identifier route only
         self.build()
         self.build(tier="A")
-        fake, read = self.stopping_reads(2)
-        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(search, "FIRST_BLOCK_ITEMS", 1), patch.object(self.jobs, "read", read):
-            _, first, _ = self.search(query_text=f"{w} {named}")
+        fake, inference = self.cutting(1)
+        # The cap cuts the first window's vector; a cap of two candidates and one item per page give
+        # several windows past the first cursor, each paged. (A page of a window a read stop cut
+        # re-runs without that stop and is refused, as I-207 states, so the cut is the vector's.)
+        with patch.object(search, "time", fake), patch.object(search.embedding, "request_vector", inference), \
+                patch.object(search, "CANDIDATE_CAP", 2):
+            _, first, _ = self.search(query_text=f"{w} {named}", page_size=1)
             self.assertTrue(first["groups"]["exact"], first["coverage"]["execution"])
             self.assertEqual(first["coverage"]["execution"]["similarity"]["reason"], "work_budget")
             windows = self.walk(first)
         # The first window's proposals were cut, and every later window is past the first cursor:
         # none proposes, and each says that no window served proposals (R11-1, R12-1).
-        self.assertGreater(len(windows), 1)
-        for window in windows[1:]:
+        # The first window's pages replay its cut; every page after them is a later window's.
+        reasons = [window["coverage"]["execution"]["similarity"]["reason"] for window in windows]
+        first_pages = next(k for k, reason in enumerate(reasons) if reason != "work_budget")
+        self.assertGreaterEqual(len(windows) - first_pages, 3, reasons)        # later windows, paged
+        for window in windows:
             self.assertEqual(window["groups"]["similarity_only"], [])
+        for window in windows[first_pages:]:
             similarity = window["coverage"]["execution"]["similarity"]
-            self.assertEqual((similarity["status"], similarity["reason"]), ("unevaluated", "first_window_cut"))
+            self.assertEqual((similarity["status"], similarity["reason"]), ("unevaluated", "first_window_unevaluated"))
         self.assert_never_both(windows, revisions + [named])
 
     def test_R12_1_a_window_whose_proposals_were_cut_ends_with_them_unevaluated(self):
@@ -1331,26 +1341,48 @@ class AstraTwoProposals(SearchCase):
             self.assertEqual(window["coverage"]["execution"]["similarity"]["reason"], "work_budget")
         self.assert_never_both(windows, revisions)
 
-    def test_R12_2_the_pages_of_a_served_window_recompute_its_vector_without_the_cap(self):
+    def test_R13_2_a_vector_refused_for_another_cause_is_replayed_and_stated_by_later_windows(self):
         w = word()
-        self.corpus(w, n=3)
+        revisions = self.corpus(w, n=4)
         native, calls = search.embedding.request_vector, [0]
-        now, fake = self.frozen()
 
         def inference(binding, processing, text, version=None, remaining=None):
             calls[0] += 1
-            if calls[0] > 1 and remaining is not None:
-                now[0] += remaining                       # under the cap, a later inference is cut
-                raise search.UpmsError("processing_deferred", reason="embedding_timeout")
+            if calls[0] == 1:          # a capture holds the ordinary lane during the first window
+                raise search.UpmsError("processing_deferred", reason="capture_priority")
             return native(binding, processing, text, version, remaining=None)
-        with patch.object(search, "time", fake), patch.object(search.embedding, "request_vector", inference):
-            envelope, first, _ = self.search(query_text=w, page_size=1)
-            self.assertNotEqual(first["coverage"]["execution"]["similarity"]["status"], "unevaluated")
-            envelope, second, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
-        # Page 2 recomputed the vector under the foreground limit, as its window did: not refused.
-        self.assertIsNone(envelope["error"], envelope)
-        self.assertEqual(second["coverage"]["execution"]["similarity"]["status"],
-                         first["coverage"]["execution"]["similarity"]["status"])
+        with patch.object(search.embedding, "request_vector", inference), patch.object(search, "CANDIDATE_CAP", 2):
+            _, first, _ = self.search(query_text=w, page_size=1)
+            self.assertEqual(first["coverage"]["execution"]["similarity"]["reason"], "capture_priority")
+            self.assertEqual(first["budget"]["internal_tokens"]["value"], 0)    # refused before it ran
+            windows = self.walk(first)
+        # The window's second page replays the refusal rather than serving the vector now; every
+        # later window says no window served proposals (R13-2).
+        self.assertEqual(windows[1]["coverage"]["execution"]["similarity"]["reason"], "capture_priority")
+        later = [window for window in windows if window["coverage"]["execution"]["similarity"]["reason"]
+                 not in ("capture_priority",)]
+        self.assertTrue(later)
+        for window in later:
+            self.assertEqual(window["coverage"]["execution"]["similarity"]["reason"], "first_window_unevaluated")
+        self.assert_never_both(windows, revisions)
+
+    def test_R13_5_a_shrunk_window_at_the_first_cursor_serves_the_cut_proposals(self):
+        w = word()
+        revisions = self.corpus(w, n=3, similar=3)
+        revisions += [self.put(f"{w} deployment delta {k}") for k in range(2)]      # read on evaluation
+        fake, read = self.stopping_reads(1)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(self.jobs, "read", read):
+            _, first, _ = self.search(query_text=w)
+            self.assertEqual(first["groups"]["exact"], [])                      # shrunk: nothing released
+            windows = self.walk(first)
+        # The next window, still at the first cursor, serves the proposals the cap cut: records
+        # like the matches that no exact route finds; and no later window serves any (R10-4).
+        served = [k for k, window in enumerate(windows) if window["groups"]["similarity_only"]]
+        self.assertTrue(served, [window["coverage"]["execution"]["similarity"] for window in windows])
+        self.assertEqual(windows[served[0]]["coverage"]["execution"]["similarity"]["status"] in
+                         ("evaluated", "partial"), True)
+        self.assert_never_both(windows, revisions)
 
     def test_R11_3_the_pages_of_a_window_whose_vector_was_cut_replay_the_cut(self):
         w = word()
