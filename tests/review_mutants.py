@@ -4072,7 +4072,7 @@ MUTANTS += [
      'upms/discover.py', [('            fold = (lambda v: v.lower()) if name == "languages" else (lambda v: v)\n', '            fold = (lambda v: v)\n')],
      ['test_R2_05_a_narrowing_inside_a_filtered_root_and_utc_months']),
     ('c11b_r2_unindexed_not_unknown', 'F-11B-11, R2-05: spans not yet indexed have unknown structure',
-     'upms/discover.py', [('            if (span.position > lexical_mark or (embedded and span.position > vector_mark)\n', '            if (False\n')],
+     'upms/discover.py', [('            if (span.position > lexical_mark or unembedded\n', '            if (False\n')],
      ['test_R2_05_unknown_structure_counts_spans_not_yet_indexed']),
     ('c11b_r2_discover_refusal_off', 'F-11B-R2-06: a later page after an eligibility change is refused',
      'upms/discover.py', [('        if expected is not None and fingerprint != expected:\n', '        if False:\n')],
@@ -4355,6 +4355,34 @@ MUTANTS += [
      'upms/search.py', [('                    bound=outcome.position, within=frozenset(readable),\n',
                          '                    bound=outcome.position, within=None,\n')],
      ['test_R4_03_a_narrowings_unexplored_counts_stay_within_the_held_right']),
+]
+
+
+# The repairs of Astra's independent round one of 11b: each c11b_a1_ mutant undoes one repair.
+MUTANTS += [
+    ('c11b_a1_recovery_copies_filters', "F-I11B-01: discover's recovery names the plan, not a copy of its filters",
+     'upms/discover.py', [('"args": {"plan_ref": plan_id, "max_content": ask, **context}',
+                           '"args": {"filters": plan_id, "max_content": ask, **context}'),
+                          ('remaining, plan_id, context), {"items": 0})', 'remaining, filters, context), {"items": 0})')],
+     ['test_I11B_01_a_recovery_fits_the_envelope_whatever_the_filters']),
+    ('c11b_a1_plan_any_session', "F-I11B-01: a plan reference names a discover plan of the caller's session",
+     'upms/discover.py', [('        if (row is None or row[0].get("operation") != PLAN_KIND\n'
+                           '                or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id)):\n',
+                           '        if row is None:\n')],
+     ['test_I11B_01_a_plan_reference_names_a_discover_plan_of_the_session_by_itself']),
+    ('c11b_a1_watermark_only', "F-I11B-02: unknown structure counts records the served version excluded",
+     'upms/discover.py', [('            unembedded = embedded and (span.revision in excluded\n'
+                           '                                       or not any(a <= span.position <= b for a, b in covered))\n',
+                           '            unembedded = embedded and not any(a <= span.position <= b for a, b in covered)\n')],
+     ['test_I11B_02_a_record_the_served_version_excluded_is_unknown_structure']),
+    ('c11b_a1_no_final_check', "F-I11B-03: the count's last check runs on every path",
+     'upms/discover.py', [('    if not skipped and (halted := stop()) is not None:\n        skipped.append({"scope": None, "part": "counts", "reason": halted})\n', '')],
+     ['test_I11B_03_an_event_only_count_past_its_deadline_is_budget_limited']),
+    ('c11b_a1_no_loop_check', "F-I11B-03: the count checks its deadline while counting",
+     'upms/discover.py', [('            if number and number % 256 == 0 and (halted := stop()) is not None:\n'
+                           '                skipped.append({"scope": scope, "part": "counts", "reason": halted})\n'
+                           '                break\n', '')],
+     ['test_I11B_03_the_count_checks_its_deadline_while_counting']),
 ]
 
 

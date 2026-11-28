@@ -162,7 +162,7 @@ TOOLS = [
          "intent": {}, "consequence_class": {}, "filters": {}, "routes": {},
          "min_position": {}, "page_size": {}, "request_id": {}, "refines_plan": {}, "plan_ref": {}, **_READ_OPTIONS}}},
     {"name": "upms_discover", "description": _DATA,
-     "inputSchema": {"type": "object", "properties": {"filters": {}, **_READ_OPTIONS}}},
+     "inputSchema": {"type": "object", "properties": {"filters": {}, "plan_ref": {}, **_READ_OPTIONS}}},
 ]
 
 _LIFECYCLE_FIELDS = {

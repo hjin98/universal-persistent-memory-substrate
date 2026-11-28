@@ -36,7 +36,7 @@ from .errors import UpmsError
 from .ids import is_id, new_id
 from .reads import CAPTURE_GAP, SCOPE_NOTE, _n, read_snapshot, readable_scopes, served_layer
 
-ARGUMENTS = {"filters", "task_ref", "max_content", "detail", "continuation_token"}
+ARGUMENTS = {"filters", "task_ref", "max_content", "detail", "continuation_token", "plan_ref"}
 PLAN_KIND = "discover"
 CLASS = "orientation"
 
@@ -54,6 +54,10 @@ def check(args: dict) -> dict:
     t = args.get("task_ref")
     if t is not None and not (isinstance(t, str) and 0 < len(t) <= 128):
         raise UpmsError("plan_invalid", reason="task_ref")
+    # A re-issue names a recorded plan of the caller's session, by itself (F-I11B-01).
+    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args
+                               or args.get("continuation_token") is not None):
+        raise UpmsError("plan_invalid", reason="plan_ref")
     return filters
 
 
@@ -155,13 +159,24 @@ def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=No
             spans = tuple(s for s in spans if s.position <= bound)
         lexical_mark = max((s.last for s in index.published(conn, tenant, scope, tier="E1")), default=0)
         embedded = embedding.policy(conn, tenant, scope) is not None
-        vector_mark = max((s.last for s in index.published(conn, tenant, scope, tier="A")
-                           if s.version == served.identity), default=0)
+        # The served version's published ranges, less the records it excluded as unprocessed:
+        # a watermark alone hides both (F-I11B-02).
+        covered = [(s.first, s.last) for s in index.published(conn, tenant, scope, tier="A")
+                   if s.version == served.identity]
+        excluded = {row[0] for row in conn.execute(
+            "SELECT revision_id FROM serving.a_unprocessed WHERE tenant_id = %s AND scope_id = %s"
+            " AND embedding_version = %s", (tenant, scope, served.identity))} if embedded else set()
         seen = {}
-        for span in spans:
+        for number, span in enumerate(spans):
+            # The deadline is checked while counting too, not only around it (F-I11B-03).
+            if number and number % 256 == 0 and (halted := stop()) is not None:
+                skipped.append({"scope": scope, "part": "counts", "reason": halted})
+                break
             kind = "rendering" if span.original_revision is not None else "event"
             seen.setdefault(span.revision, (kind, _month(span.committed_at)))
-            if (span.position > lexical_mark or (embedded and span.position > vector_mark)
+            unembedded = embedded and (span.revision in excluded
+                                       or not any(a <= span.position <= b for a, b in covered))
+            if (span.position > lexical_mark or unembedded
                     or span.language.lower() == "und" or analyzer.rule(span.language, span.script) == "fallback"):
                 unknown += 1
         for kind, month in seen.values():
@@ -171,6 +186,10 @@ def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=No
         skipped.append({"scope": None, "part": "coordination records", "reason": halted})
     for scope, month in records:
         cells[(scope, month, "coordination")] = cells.get((scope, month, "coordination"), 0) + 1
+    # The count's last check, on every path: one that skips the coordination records too, whose own
+    # last check then never runs (F-I11B-03, F-I11AR2-01's rule).
+    if not skipped and (halted := stop()) is not None:
+        skipped.append({"scope": None, "part": "counts", "reason": halted})
     status = "exact" if not skipped else "lower_bound"
     rows = [{"scope": scope, "month": month, "kind": kind, "count": _n(value, "record", status)}
             for (scope, month, kind), value in sorted(cells.items(), key=lambda item: tuple(map(str, item[0])))]
@@ -265,14 +284,15 @@ def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=
                  "estimated_content_ref": None}] if len(cells) > UNEXPLORED_CELLS else []}
 
 
-def _recovery(need, class_limit, max_content, remaining, filters, context):
+def _recovery(need, class_limit, max_content, remaining, plan_id, context):
     """The executable call that obtains a page none of whose cells fits (D4 §10.10; F-11B-R4-02).
 
     The task allowance is judged first: a page it cannot hold is the owner's escalation (§10.6).
     A page over the class's limit has no executable call, since ``discover`` has one class. A page
-    only ``max_content`` keeps out is obtained by the same filters with ``max_content`` raised; it
-    starts again at the first page, since a continuation token does not fit the envelope beside
-    its fixed fields (as a ``search`` re-issue does, I-212). The page is assembled again with new
+    only ``max_content`` keeps out is obtained by re-issuing the recorded plan by reference with
+    ``max_content`` raised: the reference fits the envelope whatever the filters are, which a copy
+    of them does not (F-I11B-01). It starts again at the first page, since a continuation token
+    does not fit the envelope beside its fixed fields (as a ``search`` re-issue does, I-212). The page is assembled again with new
     plan, release and token identities, whose reference-token counts vary, so the call asks for
     the measured size plus ``search.reissue_margin`` (R-36), within the class's limit. Every call
     keeps the task (§10.3)."""
@@ -281,7 +301,7 @@ def _recovery(need, class_limit, max_content, remaining, filters, context):
         return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": need}]
     if need > class_limit or max_content is None or max_content >= need:
         return []
-    return [{"tool": "upms_discover", "args": {"filters": filters, "max_content": ask, **context},
+    return [{"tool": "upms_discover", "args": {"plan_ref": plan_id, "max_content": ask, **context},
              "estimated_content_ref": need}]
 
 
@@ -332,6 +352,15 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         if row is None or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id):
             raise UpmsError("position_unsatisfied", reason="token")
         filters, position = row[0].get("filters") or {}, row[0].get("snapshot_position")
+    elif args.get("plan_ref") is not None:
+        # A re-issue: the recorded plan's filters, counted afresh under a new plan (F-I11B-01).
+        with read_snapshot(committer.conninfo) as conn:
+            row = conn.execute("SELECT fields FROM canonical.plan WHERE tenant_id = %s AND plan_id = %s",
+                               (tenant, args["plan_ref"])).fetchone()
+        if (row is None or row[0].get("operation") != PLAN_KIND
+                or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id)):
+            raise UpmsError("plan_invalid", reason="plan_ref")
+        filters = row[0].get("filters") or {}
     with read_snapshot(committer.conninfo) as conn:
         authz.require_scope(conn, caller, home_scope, "r")
         scopes = readable_scopes(conn, tenant, caller)
@@ -381,7 +410,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
             need = size(_page(rows, offset, offset + 1, unknown, filters, plan_id, release_id, snapshot, skipped,
                               counted_scopes, token(offset + 1), context))
             remaining = delivery.remaining(caller, delivery.allowance(caller, task_ref))
-            raise NothingFits(_recovery(need, class_limit, max_content, remaining, filters, context), {"items": 0})
+            raise NothingFits(_recovery(need, class_limit, max_content, remaining, plan_id, context), {"items": 0})
         return Content(best[1], [], "cut", detail, {"items": lo - offset},
                        [{"tool": "upms_discover", "args": {"continuation_token": token(lo), **context},
                          "estimated_content_ref": None}], result=best[0], plan_ref=plan_id)

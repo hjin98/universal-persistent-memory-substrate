@@ -750,9 +750,11 @@ class RepairsFour(SearchCase):
         call, = envelope["next_calls"]
         self.assertEqual(call["tool"], "upms_discover")
         need = call["estimated_content_ref"]
-        # The page is assembled again with new identities: the call allows the re-issue margin (R-36).
-        self.assertEqual(call["args"], {"filters": {}, "max_content": need + search.reissue_margin(need),
-                                        "task_ref": task})
+        # The page is assembled again with new identities: the call allows the re-issue margin (R-36),
+        # and names the recorded plan rather than copying its filters (F-I11B-01).
+        self.assertEqual(set(call["args"]), {"plan_ref", "max_content", "task_ref"})
+        self.assertEqual((call["args"]["max_content"], call["args"]["task_ref"]),
+                         (need + search.reissue_margin(need), task))
         followed, page, _ = self.discover(**call["args"])
         self.assertIsNotNone(page, followed)
         self.assertEqual(self.task_key(followed), self.task_key(reference))
@@ -817,3 +819,100 @@ class RepairsFour(SearchCase):
         # Both unexplored counts (root and narrowed) are bounded by the held right's scopes.
         self.assertEqual(len(within), 2)
         self.assertEqual(within, [frozenset([self.ids["scope"]])] * 2)
+
+
+class RepairsAstraOne(SearchCase):
+    """The repairs of Astra's independent round one of 11b: F-I11B-01 (a recovery that fits the
+    envelope whatever the filters), F-I11B-02 (unknown structure counts what the served version
+    excluded) and F-I11B-03 (the count checks its deadline while counting and on every path)."""
+
+    discover = RepairsTwo.discover
+    months = RepairsFour.months
+    dated = RepairsTwo.dated
+
+    def at_bound(self, unit):
+        from upms import delivery
+        task = unit
+        while delivery.task_ref_fits(self.sizer, task + unit) and len(task) < 128:
+            task += unit
+        return task
+
+    def test_I11B_01_a_recovery_fits_the_envelope_whatever_the_filters(self):
+        self.months(1)
+        filters = {"channels": ["direct_entry"] + ["channel" + str(i) for i in range(63)]}
+        task = self.at_bound("\U0001f9ec")
+        complete, page, _ = self.discover(filters=filters, task_ref=task)
+        self.assertIsNotNone(page, complete)                  # the page itself fits orientation
+        envelope, result, _ = self.discover(filters=filters, task_ref=task, max_content=1)
+        self.assertIsNone(result)
+        self.assertFalse(envelope.get("next_calls_omitted"), envelope)
+        call, = envelope["next_calls"]
+        self.assertEqual((call["tool"], set(call["args"])), ("upms_discover", {"plan_ref", "max_content", "task_ref"}))
+        followed, again, _ = self.discover(**call["args"])
+        self.assertIsNotNone(again, followed)
+        self.assertEqual(again["filters"], page["filters"])   # the recorded plan's filters
+        self.assertNotEqual(again["plan_ref"], call["args"]["plan_ref"])   # counted afresh
+
+    def test_I11B_01_a_plan_reference_names_a_discover_plan_of_the_session_by_itself(self):
+        from upms.ids import new_id
+        self.months(1)
+        w = word()
+        self.put(f"{w} a note")
+        self.build()
+        _, page, _ = self.discover()
+        _, found, _ = self.search(query_text=w)
+        for args in ({"plan_ref": new_id()}, {"plan_ref": found["plan_ref"]}, {"plan_ref": "not an id"},
+                     {"plan_ref": page["plan_ref"], "filters": {}},
+                     {"plan_ref": page["plan_ref"], "continuation_token": "x"}):
+            with self.subTest(args=args):
+                envelope, _, _ = self.discover(**args)
+                self.assertEqual(envelope["error"], {"error": "plan_invalid", "reason": "plan_ref"})
+
+    @unittest.skipUnless(MODEL_DIR, NO_MODEL)
+    def test_I11B_02_a_record_the_served_version_excluded_is_unknown_structure(self):
+        revision = self.put(f"{word()} a note the model cannot embed")
+        self.build()
+        self.build(tier="A")
+        before = self.discover()[1]["unknown_structure"]
+        spans = self.sql("SELECT count(*) FROM canonical.span WHERE revision_id = %s", (revision,))[0][0]
+        self.sql("INSERT INTO serving.a_unprocessed (tenant_id, scope_id, embedding_version, revision_id, reason)"
+                 " VALUES (%s, %s, %s, %s, 'embedding_input_too_long')",
+                 (self.tenant, self.scope, embedding.served(self.tenant).identity, revision))
+        after = self.discover()[1]["unknown_structure"]
+        # Below every published watermark, yet not embedded: its spans are unknown structure.
+        self.assertEqual(after["value"] - before["value"], spans)
+        self.assertEqual(after["status"], "exact")
+
+    def crossing(self, repeat=1):
+        """A discover whose clock passes the deadline while its events are counted."""
+        from upms import discover as discover_module, search as search_module
+        now = [0.0]
+        native_count, native_population = discover_module.count, search_module._population
+
+        def counted(*args, **kwargs):
+            return native_count(*args, clock=lambda: now[0], **kwargs)
+
+        def population(*args, **kwargs):
+            spans = native_population(*args, **kwargs)
+            now[0] = 1e6                     # the work of counting them takes the budget (any cap)
+            return tuple(spans) * repeat
+        with patch.object(discover_module, "count", side_effect=counted), \
+                patch.object(search_module, "_population", side_effect=population):
+            return self.discover(filters={"kinds": ["event"]})
+
+    def test_I11B_03_an_event_only_count_past_its_deadline_is_budget_limited(self):
+        self.months(1)
+        envelope, page, _ = self.crossing()
+        self.assertIsNotNone(page, envelope)
+        execution = page["coverage"]["execution"]
+        self.assertEqual(execution["status"], "budget_limited")
+        self.assertIn({"scope": None, "part": "counts", "reason": "work_budget"}, execution["skipped"])
+        self.assertEqual(page["unknown_structure"]["status"], "lower_bound")
+
+    def test_I11B_03_the_count_checks_its_deadline_while_counting(self):
+        self.months(1)
+        envelope, page, _ = self.crossing(repeat=300)
+        self.assertIsNotNone(page, envelope)
+        # Stopped inside the scope's span loop, at the 256th span: named with its scope.
+        self.assertIn({"scope": self.scope, "part": "counts", "reason": "work_budget"},
+                      page["coverage"]["execution"]["skipped"])
