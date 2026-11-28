@@ -44,6 +44,11 @@ CLASS = "orientation"
 def check(args: dict) -> dict:
     if set(args) - ARGUMENTS:
         raise UpmsError("plan_invalid", reason="argument")
+    # A re-issue names a recorded plan of the caller's session, by itself, and is judged before
+    # the filters, so one beside any filters reads alike (F-I11B-01, F-I11BR2-01).
+    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args
+                               or args.get("continuation_token") is not None):
+        raise UpmsError("plan_invalid", reason="plan_ref")
     filters = search._filters(args.get("filters"))
     detail = args.get("detail")
     if detail is not None and detail not in ("index", "excerpt", "full"):
@@ -54,10 +59,6 @@ def check(args: dict) -> dict:
     t = args.get("task_ref")
     if t is not None and not (isinstance(t, str) and 0 < len(t) <= 128):
         raise UpmsError("plan_invalid", reason="task_ref")
-    # A re-issue names a recorded plan of the caller's session, by itself (F-I11B-01).
-    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args
-                               or args.get("continuation_token") is not None):
-        raise UpmsError("plan_invalid", reason="plan_ref")
     return filters
 
 
@@ -196,12 +197,15 @@ def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=No
     return position, scopes, rows, _n(unknown, "span", status), skipped
 
 
-def record_plan(committer, caller, filters, home_scope, scopes, position) -> str:
-    """The discover plan: its filters and scopes, so a narrowing search can refine it."""
+def record_plan(committer, caller, filters, home_scope, scopes, position, reissue_of=None) -> str:
+    """The discover plan: its filters and scopes, so a narrowing search can refine it. A re-issue
+    records the plan it re-issues, as a search re-issue does (D4 §10.1; F-I11BR2-01's review)."""
     plan_id = new_id()
     fields = {"operation": PLAN_KIND, "filters": filters, "scopes": sorted(scopes), "root_plan": plan_id,
               "principal": caller.principal, "session": caller.session_id, "home_scope": home_scope,
               "snapshot_position": position, "class": CLASS}
+    if reissue_of is not None:
+        fields["reissue_of"] = reissue_of
 
     def write(txn):
         txn.insert("plan", {"plan_id": plan_id, "fields": fields, "compiler_version": search.COMPILER_VERSION,
@@ -338,7 +342,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
     context = {} if task_ref is None else {"task_ref": task_ref}      # every offered call keeps it (§10.3)
     class_limit = search.CLASS_CAPS[CLASS][2] if caller.session_id else 1 << 30
-    offset, expected, plan_id, position = 0, None, None, None
+    offset, expected, plan_id, position, reissue = 0, None, None, None, None
     if args.get("continuation_token") is not None:
         token = tokens.verify(server_key, args["continuation_token"], kind="continuation", tenant=tenant,
                               principal=caller.principal, bind=caller.session_id)
@@ -360,7 +364,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         if (row is None or row[0].get("operation") != PLAN_KIND
                 or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id)):
             raise UpmsError("plan_invalid", reason="plan_ref")
-        filters = row[0].get("filters") or {}
+        filters, reissue = row[0].get("filters") or {}, args["plan_ref"]
     with read_snapshot(committer.conninfo) as conn:
         authz.require_scope(conn, caller, home_scope, "r")
         scopes = readable_scopes(conn, tenant, caller)
@@ -368,7 +372,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
             position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                                     (tenant,)).fetchone()[0]
     if plan_id is None:
-        plan_id = record_plan(committer, caller, filters, home_scope, scopes, position)
+        plan_id = record_plan(committer, caller, filters, home_scope, scopes, position, reissue)
 
     def build(bound, release_id):
         # Counted after the right is held (§13.2), at commit positions up to the first page's, under

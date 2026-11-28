@@ -4386,6 +4386,29 @@ MUTANTS += [
 ]
 
 
+# The repairs of Astra's independent round two of 11b: each c11b_a2_ mutant undoes one repair.
+MUTANTS += [
+    ('c11b_a2_filters_first', "F-I11BR2-01: plan_ref is judged before the filters",
+     'upms/discover.py', [('    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args\n'
+                           '                               or args.get("continuation_token") is not None):\n'
+                           '        raise UpmsError("plan_invalid", reason="plan_ref")\n    filters = search._filters(',
+                           '    filters = search._filters('),
+                          ('        raise UpmsError("plan_invalid", reason="task_ref")\n    return filters',
+                           '        raise UpmsError("plan_invalid", reason="task_ref")\n'
+                           '    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args\n'
+                           '                               or args.get("continuation_token") is not None):\n'
+                           '        raise UpmsError("plan_invalid", reason="plan_ref")\n    return filters')],
+     ['test_I11B_01_a_plan_reference_names_a_discover_plan_of_the_session_by_itself']),
+    ('c11b_a2_any_session', "F-I11B-01: a plan reference names a plan of the caller's own session",
+     'upms/discover.py', [('                or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id)):\n',
+                           '                or False):\n')],
+     ['test_I11B_01_a_plan_reference_names_a_discover_plan_of_the_session_by_itself']),
+    ('c11b_a2_no_reissue_of', "Astra round two: a discover re-issue records the plan it re-issues",
+     'upms/discover.py', [('    if reissue_of is not None:\n        fields["reissue_of"] = reissue_of\n', '')],
+     ['test_I11B_01_a_recovery_fits_the_envelope_whatever_the_filters']),
+]
+
+
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")
     if not check_anchors(src):

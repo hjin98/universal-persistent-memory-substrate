@@ -826,7 +826,7 @@ class RepairsAstraOne(SearchCase):
     envelope whatever the filters), F-I11B-02 (unknown structure counts what the served version
     excluded) and F-I11B-03 (the count checks its deadline while counting and on every path)."""
 
-    discover = RepairsTwo.discover
+    discover = Discover.discover            # takes another session's connection
     months = RepairsFour.months
     dated = RepairsTwo.dated
 
@@ -852,6 +852,9 @@ class RepairsAstraOne(SearchCase):
         self.assertIsNotNone(again, followed)
         self.assertEqual(again["filters"], page["filters"])   # the recorded plan's filters
         self.assertNotEqual(again["plan_ref"], call["args"]["plan_ref"])   # counted afresh
+        # The new plan records the plan it re-issues, as a search re-issue does (Astra round two).
+        fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (again["plan_ref"],))[0]
+        self.assertEqual(fields["reissue_of"], call["args"]["plan_ref"])
 
     def test_I11B_01_a_plan_reference_names_a_discover_plan_of_the_session_by_itself(self):
         from upms.ids import new_id
@@ -861,12 +864,18 @@ class RepairsAstraOne(SearchCase):
         self.build()
         _, page, _ = self.discover()
         _, found, _ = self.search(query_text=w)
-        for args in ({"plan_ref": new_id()}, {"plan_ref": found["plan_ref"]}, {"plan_ref": "not an id"},
-                     {"plan_ref": page["plan_ref"], "filters": {}},
-                     {"plan_ref": page["plan_ref"], "continuation_token": "x"}):
-            with self.subTest(args=args):
-                envelope, _, _ = self.discover(**args)
+        other = self.session()
+        for conn, args in ((None, {"plan_ref": new_id()}), (None, {"plan_ref": found["plan_ref"]}),
+                           (None, {"plan_ref": "not an id"}), (other, {"plan_ref": page["plan_ref"]}),
+                           (None, {"plan_ref": page["plan_ref"], "filters": {}}),
+                           (None, {"plan_ref": page["plan_ref"], "filters": {"bogus": []}}),
+                           (None, {"plan_ref": new_id(), "filters": {"bogus": []}}),
+                           (None, {"plan_ref": page["plan_ref"], "continuation_token": "x"})):
+            with self.subTest(conn=conn is not None, args=args):
+                envelope, _, _ = self.discover(conn, **args)
                 self.assertEqual(envelope["error"], {"error": "plan_invalid", "reason": "plan_ref"})
+        # The session's own plan is re-issued.
+        self.assertIsNotNone(self.discover(plan_ref=page["plan_ref"])[1])
 
     @unittest.skipUnless(MODEL_DIR, NO_MODEL)
     def test_I11B_02_a_record_the_served_version_excluded_is_unknown_structure(self):
