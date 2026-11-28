@@ -502,3 +502,17 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the owner's choice "(b) Kit replaces credentials" over archiving the server key, after the increment-6 review raised SC-R6A-01.
 - **Affected:** D4 §§4.2, 5.2, 14.1, 14.4, 14.5, 14.7, 15 and R-26; evidence BK-11; profile P-13. Core 6.29, D1 1.22 and D2 1.11 unchanged.
 - **Disposition:** ratified by the owner on 20 November 2026 (`UPMS_Owner_Ratification_D4_0_51_Evidence_1_53_Profile_0_60_2026-11-20.md`) after three Astra rounds (`UPMS_D4_0_51_Evidence_1_53_Astra_Review.md`, PASS). SC-R6A-01 stays open until §14.7 is implemented.
+
+## A response's structure is bounded beside its memory text (28 November 2026)
+
+- **Previous:** core 6.29, D2 1.11 and D4 0.51 counted a search answer's whole rendering, its ids, scores, paths and envelope included, as returned content against one content bound. An orientation answer could fail its content limit on structure alone (SC-R10-A). The engine cap's scope was unsettled (SC-R10-B).
+- **Replacement:** core 6.30, D2 1.14, D4 0.58 and evidence 1.60.
+  - **Content.** Content `C` is memory text only: each item excerpt, counted once in the JSON and once in the rendering (D-186).
+  - **Structure.** The rest is a bounded structure part `G`, with limits per response class and per scope.
+  - **Task allowance.** It is charged with `C + G`.
+  - **Scope statement.** Every read of records states its scope.
+  - **Engine cap.** The work budget binds per build (D-188, with R13-1 accepted).
+  - **Re-issue.** A cursor can be re-issued by `plan_ref`. The terminal path re-issues at the next larger engine cap (D-187).
+- **Trigger:** the owner's rulings D-186 to D-190 on Owner Questions 17 and 18, after SC-R10-A and SC-R10-B.
+- **Affected:** core §§10.4.2 and 14.2 and test T169; D2's `X` and task budget; D4 §§10.3, 10.6 and 10.10 and readings R-27 to R-37; evidence C-10.3 rows. D1 1.22, annexes 6.28 and 6.7, bench plan 1.2 and profile 0.60 are unchanged.
+- **Disposition:** ratified by the owner on 28 November 2026 with increment 11a accepted at `fdf9689` (D-191, D-192, `UPMS_Owner_Ratification_Core_6_30_D2_1_14_D4_0_58_Evidence_1_60_2026-11-28.md`). This followed two Claude reviews and Astra rounds four to nine, the last PASS and PASS (`UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_9_Astra_Review.md`). The recovery defects that other operations carry are routed (Owner Questions 19 §3), and C-10.3-22 stays partial.
