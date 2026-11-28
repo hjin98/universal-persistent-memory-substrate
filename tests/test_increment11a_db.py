@@ -1422,6 +1422,16 @@ class AstraThree(SearchCase):
     walk = AstraTwoProposals.walk
     assert_never_both = AstraTwoProposals.assert_never_both
 
+    def walk_checked(self, first):
+        """The walk, failing on the first refused call with its envelope."""
+        windows, result, self._walks = [first], first, 0
+        while result["continuation_token"] and self.bounded():
+            envelope, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+            self.assertIsNone(envelope["error"], (len(windows), envelope))
+            self.assertIsNotNone(result, (len(windows), envelope))
+            windows.append(result)
+        return windows
+
     @staticmethod
     def similarity_of(window):
         execution = window["coverage"]["execution"]
@@ -1469,6 +1479,83 @@ class AstraThree(SearchCase):
         self.assertGreaterEqual(len(later), 3, states)
         for state in later:
             self.assertEqual(state, ("partial", "first_window_partial", ["first_window_partial"]), states)
+        self.assert_never_both(windows, revisions)
+
+
+    def test_R16_1_a_segment_that_fails_while_read_leaves_later_windows_unevaluated(self):
+        w = word()
+        revisions = self.corpus(w)
+        native = search.similarity.published_vectors
+
+        def vectors(*args, **kwargs):
+            for segment, problem, rows in native(*args, **kwargs):
+                def failing():
+                    # The rows are read lazily: the segment's key or body fails before any vector.
+                    raise search.UpmsError("payload_unavailable", reason="embedding_segment")
+                    yield
+                yield segment, problem, (rows if problem is not None else failing())
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
+            _, first, _ = self.search(query_text=w, page_size=1)
+            status, _, reasons = self.similarity_of(first)
+            self.assertEqual((status, set(reasons)), ("partial", {"embedding_segment"}), first["coverage"]["execution"])
+            windows = self.walk(first)
+        # No vector was read, so every later window says that none was evaluated (R16-1).
+        states = [self.similarity_of(window) for window in windows]
+        later = [s for s in states if s[0] != "partial"]
+        self.assertGreaterEqual(len(later), 3, states)
+        for state in later:
+            self.assertEqual(state, ("unevaluated", "first_window_unevaluated", ["first_window_unevaluated"]), states)
+        self.assert_never_both(windows, revisions)
+
+    def test_R16_2_every_covering_segment_missing_leaves_later_windows_unevaluated(self):
+        w = word()
+        revisions = self.corpus(w)
+        native = search.similarity.published_vectors
+
+        def vectors(*args, **kwargs):
+            for segment, _, _ in native(*args, **kwargs):
+                yield segment, "missing", ()       # a ready tier whose every covering body is missing
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
+            _, first, _ = self.search(query_text=w, page_size=1)
+            status, _, reasons = self.similarity_of(first)
+            self.assertEqual((status, set(reasons)), ("partial", {"missing"}))
+            windows = self.walk(first)
+        states = [self.similarity_of(window) for window in windows]
+        later = [s for s in states if s[0] != "partial"]
+        self.assertGreaterEqual(len(later), 3, states)
+        for state in later:
+            self.assertEqual(state, ("unevaluated", "first_window_unevaluated", ["first_window_unevaluated"]), states)
+        self.assert_never_both(windows, revisions)
+
+class AstraThreeServed(SearchCase):
+    """R16-2: a partly read proposal window that served proposals, in a tenant of its own, so only
+    the three similar records are proposed and the walk stays within the task allowance."""
+
+    bounded = SearchCase.bounded
+    corpus = AstraTwoProposals.corpus
+    assert_never_both = AstraTwoProposals.assert_never_both
+    walk_checked = AstraThree.walk_checked
+    similarity_of = staticmethod(AstraThree.similarity_of)
+
+    def test_R16_2_a_partly_read_window_that_served_proposals_is_partial_for_later_windows(self):
+        w = word()
+        revisions = self.corpus(w, similar=3)
+        native = search.similarity.published_vectors
+
+        def vectors(*args, **kwargs):
+            yield from native(*args, **kwargs)
+            yield None, "missing", ()
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
+            _, first, _ = self.search(query_text=w, page_size=1)
+            self.assertTrue(first["groups"]["similarity_only"], first["coverage"]["execution"]["similarity"])
+            windows = self.walk_checked(first)
+        # Proposals were served from part of the A tier: later windows still say it was partial.
+        states = [self.similarity_of(window) for window in windows]
+        later = [s for s in states if s[1] == "first_window_partial"]
+        self.assertGreaterEqual(len(later), 3, states)
+        for state in states:
+            self.assertIn(state, [("partial", None, ["missing"]),
+                                  ("partial", "first_window_partial", ["first_window_partial"])], states)
         self.assert_never_both(windows, revisions)
 
 
@@ -1522,4 +1609,26 @@ class AstraThreePage(SearchCase):
         # page is refused rather than answered without its route matches (F-I11AR3-02, I-204).
         with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.embedding, "request_vector", inference):
             envelope, _, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
+        self.assertEqual(envelope["error"], {"error": "position_unsatisfied", "reason": "search_projection_changed"})
+
+
+class AstraThreeMatches(SearchCase):
+    """R16-2: a page whose exact items' similarity matches changed is refused, the status staying
+    evaluated. A tenant of its own, so every similarity hit is one of the two exact items."""
+
+    similarity_of = staticmethod(AstraThree.similarity_of)
+
+    def test_R16_2_a_page_whose_similarity_matches_changed_is_refused(self):
+        w = word()
+        self.put(f"{w} deployment note 0")
+        self.build()
+        self.build(tier="A")
+        self.put(f"{w} deployment note 1")
+        self.build()                     # the second record has no A vector yet
+        _, first, _ = self.search(query_text=w, page_size=1)
+        self.assertEqual(self.similarity_of(first)[0], "evaluated", first["coverage"]["execution"])
+        self.assertEqual(first["groups"]["similarity_only"], [])
+        self.assertIsNotNone(first["continuation_token"])
+        self.build(tier="A")             # now it has one: the window's route matches differ
+        envelope, _, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
         self.assertEqual(envelope["error"], {"error": "position_unsatisfied", "reason": "search_projection_changed"})

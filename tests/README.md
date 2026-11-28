@@ -727,3 +727,18 @@ Notes on the tests:
 - **Re-anchored mutants.** `c11a_r11_owed_not_carried` and `c11a_r14_unserved_not_paged` are re-anchored to the marks with `y`.
 
 **Untested:** a token carrying more than one of `q`, `x` and `y`, which the verifier now refuses.
+
+**Round sixteen** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_16_Claude_Review.md`, Claude, not independent) recommended NO-PASS for the F-I11AR3-01 repair and PASS for -02. The repairs:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| R16-1 a scope is reached once a vector is read, or once its rows are read to the end; a segment whose key or body fails while read reaches nothing | `AstraThree.test_R16_1_a_segment_that_fails_while_read_leaves_later_windows_unevaluated` | `c11a_r16_reached_before_read` |
+| R16-2 a ready tier whose every covering body is missing is unevaluated for later windows | `AstraThree.test_R16_2_every_covering_segment_missing_leaves_later_windows_unevaluated` | `c11a_r16_reached_before_problem` |
+| R16-2 a partly read window that served proposals is partial for later windows | `AstraThreeServed.test_R16_2_a_partly_read_window_that_served_proposals_is_partial_for_later_windows` | `c11a_r16_partial_only_without_proposals` |
+| R16-2 a page whose exact items' similarity matches changed is refused, the status staying `evaluated` | `AstraThreeMatches.test_R16_2_a_page_whose_similarity_matches_changed_is_refused` | `c11a_r16_matches_unbound` |
+
+- **R16-3** is stated, not changed. A budget-cut window that served no proposals stays unevaluated past the first cursor, under the conservative R12-1 rule, and I-207 now says so.
+- **R16-4.** The fingerprint binds the normalized reason a page replays. It is untested, since no reachable reason falls outside `REPLAY_REASONS`.
+- **`AstraThreeServed` has a class of its own.** In `AstraThree`'s shared tenant, the proposal window paged through up to 50 proposals one at a time, and the walk ran out of the session's task allowance at the 23rd call.
+- **`walk_checked`** fails at the first refused or envelope-only call, with its envelope.
+- **Re-anchored.** `c11a_r15_fingerprint_without_similarity` is re-anchored to the three-line similarity field.

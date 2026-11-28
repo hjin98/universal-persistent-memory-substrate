@@ -1274,8 +1274,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                             problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                              "spans": None, "reason": problem})
                             continue
-                        reached.add(scope)       # a segment of its A tier is read
                         for locator, vec in segment_rows:
+                            # Reached once a vector is read: the rows are read lazily, so a key or
+                            # body that fails is a problem before any vector (R16-1).
+                            reached.add(scope)
                             seen += 1
                             if seen % 256 == 0 and budget_only() is not None:
                                 problems.append({"route": "similarity", "scope": scope, "part": "A segment",
@@ -1284,6 +1286,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                                 return
                             scopes_of[locator.revision, locator.chunk] = scope
                             yield locator, vec
+                        # Read to its end without a failure: evaluated, if vacuously (R16-1).
+                        reached.add(scope)
                 except UpmsError as error:
                     problems.append({"route": "similarity", "scope": scope, "part": "A segment", "spans": None,
                                      "reason": error.fields.get("reason") or error.code})
@@ -1337,7 +1341,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         (vector is None and reason == "work_budget")
         or any(p["route"] == "similarity" and p["reason"] == "work_budget" for p in out.skipped))
     # The proposal window evaluated no similarity when it had no vector, or when no A segment was
-    # read (each scope's tier was unbuilt, ineligible, failed or cut before it): a status of ``partial`` with nothing
+    # read to a vector or to its end (each scope's tier was unbuilt, ineligible, failed or cut
+    # before it, R16-1): a status of ``partial`` with nothing
     # compared is unevaluated for every later window (F-I11AR3-01). One that read some of it but
     # not all is partial for them, whether or not it served proposals; an evaluated window, with
     # or without proposals, is neither.
@@ -1638,7 +1643,9 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                 # The similarity projection too: its state and each exact item's route matches, so
                 # a page whose recomputed vector failed, or matched otherwise, is refused even when
                 # no proposal was served (F-I11AR3-02).
-                "similarity": [(outcome.similarity or {}).get("status"), (outcome.similarity or {}).get("reason")],
+                # A window without a vector is bound by the reason its pages replay (R16-4).
+                "similarity": [(outcome.similarity or {}).get("status"),
+                               outcome.replay if outcome.replay is not None else (outcome.similarity or {}).get("reason")],
                 "matches": [sorted(str(m["chunk"]) for m in h.similarity) for h in ordered],
                 "events": outcome.events}).encode("utf-8")).hexdigest()
             if expected is not None and fingerprint != expected:
