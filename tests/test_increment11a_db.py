@@ -857,6 +857,10 @@ class RepairsFive(SearchCase):
             # the first window is a prefix of r0, r1, and the walk reaches everything once.
             self.assertTrue(set(first["groups"]["exact"]) <= set(revisions[:2]), first["groups"]["exact"])
             self.assertIsNotNone(first["continuation_token"])
+            # The groups decided before the first undecided key are released, not re-found by a
+            # halved first block: clamping at the block start would release nothing (R4-1; since
+            # F-I11AR2-05 a stop at the block start halves it).
+            self.assertTrue(first["groups"]["exact"], first)
             seen, _ = self.walk_from(first)
         self.assertEqual(sorted(seen), sorted(revisions))
         self.assertEqual(len(seen), len(set(seen)))

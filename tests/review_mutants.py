@@ -454,6 +454,12 @@ EQUIVALENT = [
      "defence in depth."),
     ("i2_06_copy_entry", "F-I2-06", "Copying the permission entry instead of rebuilding it: `validate` has already "
      "required exactly the keys `who` and `rights`, so the copy and the rebuild are equal."),
+    ("c11a_r7_hidden_count", "R6-1, R7-1", "Checking the coordination scan's deadline at every row, "
+     "hidden ones too, instead of once before the rows and at readable rows: since F-I11AR2-01 the scan "
+     "checks once more at its end, and the deadline is a monotonic clock, so a stop at a hidden row "
+     "answers as the original's stop at the next readable row or at the end (no readable row passes in "
+     "between, and hidden rows add nothing). Only the number of clock reads differs. The answer's "
+     "independence from hidden rows is still tested by `RepairsSix.test_R6_1_R7_1_...` and `AstraTwo`."),
 ]
 
 _FAIL = re.compile(r"^(FAIL|ERROR): (\w+) \(([\w.]+)\)", re.M)
@@ -4014,10 +4020,6 @@ MUTANTS += [
     ('c11a_r6_blocks_not_growing', 'R5-1: blocks grow, so a stop keeps an earlier block',
      'upms/search.py', [('    block, allowed = [], max(1, min(FIRST_BLOCK_ITEMS if first is None else first, BLOCK_ITEMS))\n', '    block, allowed = [], max(BLOCK_ITEMS, 1)\n')],
      ['test_R5_1_blocks_grow_from_the_first_block_and_never_cut_a_group']),
-    ('c11a_r7_hidden_count', 'R6-1, R7-1: a stopped coordination population shows nothing of hidden records',
-     'upms/search.py', [('    halt = stop()\n    if halt is not None:\n        stopped(halt)\n        return found\n', ''),
-                        ('        if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):\n            continue\n        halt = stop()\n        if halt is not None:\n            stopped(halt)\n            break\n', '        halt = stop()\n        if halt is not None:\n            stopped(halt)\n            break\n        if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):\n            continue\n')],
-     ['test_R6_1_R7_1_a_stopped_coordination_population_shows_nothing_of_hidden_records']),
     ('c11a_r8_trim_count_before_cut', 'R7-2: an unordered trim counts what the group cut leaves out',
      'upms/search.py', [('"candidates": checked - len(ordered_keys), "reason": "candidate_cap"})', '"candidates": checked - CANDIDATE_CAP, "reason": "candidate_cap"})')],
      ['test_R7_2_an_unordered_trim_counts_after_the_group_cut']),
