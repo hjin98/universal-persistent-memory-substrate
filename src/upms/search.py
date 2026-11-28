@@ -66,7 +66,11 @@ CLASSES = ("orientation", "recall", "explanation", "decision_basis")
 CLASS_CAPS = {"orientation": (0.2, 2_000, 1_500), "recall": (1.0, 6_000, 4_000),
               "explanation": (2.0, 20_000, 8_000), "decision_basis": (2.0, 50_000, 8_000)}
 ARGUMENTS = {"query_text", "semantic_text", "alternatives", "intent", "consequence_class", "filters", "routes",
-             "min_position", "continuation_token", "page_size", "request_id", "task_ref", "max_content", "detail"}
+             "min_position", "continuation_token", "page_size", "request_id", "task_ref", "max_content", "detail",
+             "plan_ref"}
+# A re-issue names a recorded plan and may change only its class and page size (I-212).
+REISSUE_ARGUMENTS = {"plan_ref", "consequence_class", "page_size", "min_position", "request_id", "task_ref",
+                     "max_content", "detail"}
 FILTERS = {"time", "kinds", "channels", "source_classes", "languages", "archive_included"}
 ROUTE_KINDS = ("key", "path", "url", "issue", "tag", "declared")
 EXTRACTED_KINDS = ("path", "url", "issue")
@@ -486,6 +490,8 @@ class Outcome:
     capped: bool = False
     resume: tuple | None = None
     carried_unknown: bool = False
+    first_block: int | None = None   # this window's first block, when a continuation shrank it
+    shrink: int | None = None        # the next window's smaller first block (F-I11AR2-05)
     withheld: int = 0
     generation_stopped: bool = False
     keys: dict = field(default_factory=dict)
@@ -634,8 +640,12 @@ def _bm25(units, tf, length, stats):
     return score
 
 
-def _query_vector(committer, processing, text, cap_tokens, version=None):
-    """The similarity route's query vector, or a reason it was not computed (request-local)."""
+def _query_vector(committer, processing, text, cap_tokens, version=None, deadline=None):
+    """The similarity route's query vector, or a reason it was not computed (request-local).
+
+    The inference runs inside the search's own deadline, not beside it: it is given what is left
+    of the class's engine cap, and an inference that this deadline cuts is a work-budget stop
+    (D2 §7.4, D4 §10.3 item 7; F-I11AR2-04)."""
     binding = getattr(committer, "label_model", None)
     if binding is None or processing is None:
         return None, "model_unbound", 0
@@ -648,8 +658,13 @@ def _query_vector(committer, processing, text, cap_tokens, version=None):
     try:
         if getattr(committer, "disk", None) is not None:
             committer.disk.require()
-        return embedding.request_vector(binding, processing, text, version), None, count
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            return None, "work_budget", count
+        return embedding.request_vector(binding, processing, text, version, remaining=remaining), None, count
     except UpmsError as error:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, "work_budget", count
         return None, error.fields.get("reason") or error.code, count
 
 
@@ -722,6 +737,11 @@ def _coordination_population(conn, committer, caller, scopes, filters, bound, ou
         try:
             key = coordination.load_key(conn, committer, caller, key_id)
             if key is None:
+                # A readable record whose key the reader cannot read is not searched: named, without
+                # its scope or any hidden detail, so the search is never reported complete (F-I11AR2-02).
+                out.skipped.append({"route": "coordination", "scope": None, "part": "coordination record",
+                                    "spans": None, "reason": "key_unavailable"})
+                out.complete = False
                 continue
             value = coordination._open(conn, committer, revision, "coordination", sealed)["value"]
         except (UpmsError, KeyError, TypeError):
@@ -732,6 +752,13 @@ def _coordination_population(conn, committer, caller, scopes, filters, bound, ou
             continue
         text = "\n".join([*key.labels.values(), key.identifier, value])
         found.append(Coordinated(revision, scope, kind, status, key_id, text, position, at, list(classes)))
+    else:
+        # The scan's last check, at its end, whatever rows came last: a deadline the readable work
+        # passed is reported the same whether or not hidden rows followed it to a 256th-row check,
+        # so the completion state never depends on them (F-I11AR2-01).
+        halt = stop()
+        if halt is not None:
+            stopped(halt)
     return found
 
 
@@ -759,14 +786,15 @@ def _span_key(span, spans):
 FIRST_BLOCK_ITEMS = 256  # a window's first block; each next block doubles, up to BLOCK_ITEMS (I-207)
 
 
-def _blocks(items):
+def _blocks(items, first=None):
     """Cut the ordered stream into blocks, never inside one group. A window's first block holds
     about ``FIRST_BLOCK_ITEMS`` items and each next block twice as many, up to ``BLOCK_ITEMS``, so
-    a budget stop usually finds a complete earlier block to keep (R5-1). Each block repeats every
+    a budget stop usually finds a complete earlier block to keep (R5-1); a continuation may start
+    with a smaller first block, ``first`` items (F-I11AR2-05). Each block repeats every
     member's fixed work over the segments it touches (a connection, the key check, a segment
     decode), so a window over N items has about log2(N / FIRST_BLOCK_ITEMS) + 1 blocks of that
     work up to about 32,500 items, and one more per ``BLOCK_ITEMS`` beyond (R3-4, R6-3, R7-3)."""
-    block, allowed = [], max(1, min(FIRST_BLOCK_ITEMS, BLOCK_ITEMS))
+    block, allowed = [], max(1, min(FIRST_BLOCK_ITEMS if first is None else first, BLOCK_ITEMS))
     for item in items:
         if block and item[1] != block[-1][1] and len(block) >= allowed:
             yield block
@@ -778,7 +806,8 @@ def _blocks(items):
 
 def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled, query, *,
             conf: Configuration = CONFIGURATIONS[1], clock=None, budget: float | None = None,
-            bound: int | None = None, cursor=None, answered: int = 0, unknown: bool = False) -> Outcome:
+            bound: int | None = None, cursor=None, answered: int = 0, unknown: bool = False,
+            first_block: int | None = None) -> Outcome:
     """Run the plan over every readable scope, eligibility first (§10.3).
 
     Candidates are ordered by their key, ``(commit position, revision)``, across every scope.
@@ -787,7 +816,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     first ``CANDIDATE_CAP`` by key and its continuation resumes after the last one kept, so no
     earlier window is ever evaluated again and no layout or scan order can move a candidate
     between windows (F-I11A-02). ``bound`` pins the population to the plan's original snapshot
-    position (F-I11A-08); ``answered`` is how many candidates earlier windows released."""
+    position (F-I11A-08); ``answered`` is how many candidates earlier windows released.
+    ``first_block`` is a continuation's smaller first block: a window that a budget stop left with
+    its first group undecided resumes at the same place with half its first block's groups, so
+    each such continuation strictly progresses (F-I11AR2-05)."""
     tenant = committer.tenant_id
     clock = clock or time.monotonic
     engine_cap = min(CLASS_CAPS[request.consequence_class][0], WORK_BUDGET) if budget is None else budget
@@ -801,7 +833,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     current = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s", (tenant,)).fetchone()[0]
     out = Outcome(current if bound is None else bound, scopes, versions=_versions(conf))
     out.cursor, out.answered, out.carried_unknown = (tuple(cursor) if cursor is not None else None), answered, unknown
+    out.first_block = first_block
     after = out.cursor
+    # A window after the first: proposals and the query vector belong to the first window only.
+    later = after is not None or first_block is not None
 
     def budget_only(_refs=()):
         return "work_budget" if clock() >= deadline else None
@@ -876,7 +911,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         if after is None or key > after:
             items.append((*key, -1, "coordination", r.scope, r))
     items.sort(key=lambda item: item[:4])
-    blocks = list(_blocks(items))
+    blocks = list(_blocks(items) if first_block is None else _blocks(items, first_block))
     plans, stopped_early, budget_block = {}, False, None
     lexical_plans = {m.name: lexical.compile_plan(m.predicate, "und") for m in compiled.members
                      if m.group == "lexical" and not _has_structural(m.predicate)}
@@ -997,8 +1032,11 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
 
     # A budget stop leaves part of its block undecided, in no key order. The window keeps the
     # groups before the smallest undecided key and resumes there (R3-1, R4-1). When even the
-    # first group is undecided, nothing can be kept in key order: the window keeps what it
-    # checked, reports itself budget-limited and offers no continuation (D2 §7.4).
+    # first group is undecided, nothing can be kept in key order. If the first block holds more
+    # than one group, the window releases nothing and continues at the same place with a first
+    # block of half its groups, so the chain strictly progresses (F-I11AR2-05). Only when one
+    # group alone cannot be decided within the budget does the window keep what it checked,
+    # report itself budget-limited and offer no continuation (D2 §7.4; a stated limit, I-207).
     unordered = False
     if budget_block is not None:
         first = starts[min(lowest)[:2]] if lowest else None
@@ -1007,7 +1045,13 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         elif first > 0:
             frontier = items[first - 1][:3]
         else:
-            frontier, unordered = None, True
+            groups = list(dict.fromkeys(item[:2] for item in blocks[0]))
+            if len(groups) > 1:
+                kept_groups = set(groups[:len(groups) // 2])
+                out.shrink = sum(1 for item in blocks[0] if item[:2] in kept_groups)
+                frontier = None          # nothing is released: the next window finds it all again
+            else:
+                frontier, unordered = None, True
     if stopped_early and not unordered:
         # Nothing keyed past what generation covered is released: it is found again later.
         out.hits = {revision: hit for revision, hit in out.hits.items()
@@ -1104,11 +1148,15 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     out.internal_tokens = used
     if reason == "internal_tokens":
         out.events.append("internal_tokens")
-    if after is not None:
+    if later:
         # Proposals are served with the first candidate window only (R-17).
         out.similarity = {"status": "first_window_only", "reason": None, "k": K}
     elif vector is None:
         out.similarity = {"status": "unevaluated", "reason": reason, "k": K}
+        if reason == "work_budget":
+            # The deadline cut the query's embedding: a budget stop like any other (F-I11AR2-04).
+            out.complete = False
+            note("work_budget")
         # A tier that did not run is named in the skipped parts and the text, never silent.
         out.skipped.append({"route": "similarity", "scope": None, "part": "A", "spans": None, "reason": reason})
     else:
@@ -1373,7 +1421,7 @@ class Plan:
 
 
 def record_plan(committer, caller, request: Request, compiled: Compiled, home_scope: str, scopes,
-                conf: Configuration = CONFIGURATIONS[1]) -> Plan:
+                conf: Configuration = CONFIGURATIONS[1], extra: dict | None = None) -> Plan:
     plan_id = new_id()
     fields = {
         "compiler_version": COMPILER_VERSION, "configuration": conf.number, "ordering_version": conf.ordering,
@@ -1390,6 +1438,7 @@ def record_plan(committer, caller, request: Request, compiled: Compiled, home_sc
         "escalation": None, "home_scope": home_scope,
         # An ordering the configuration does not bind serves only for evaluation (N-8).
         "evaluation_ordering": conf.ordering != CONFIGURATIONS[conf.number].ordering,
+        **(extra or {}),
     }
     sealed_doc = {**request.text(), "resolved": compiled.resolved, "unresolved": compiled.unresolved}
 
@@ -1429,7 +1478,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     continuation = args.get("continuation_token")
     minimum = args.get("min_position")
     start, cursor, answered, expected, bound, unknown = (0, 0), None, 0, None, None, False
-    floor = None
+    floor, first_block = None, None
     if minimum is not None:
         floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)
     if continuation is not None:
@@ -1440,7 +1489,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         if (page.get("op") != "search" or not all(type(page.get(k)) is int and page[k] >= 0 for k in ("e", "s", "n"))
                 or not (mark is None or (isinstance(mark, list) and len(mark) == 3 and type(mark[0]) is int
                                          and is_id(mark[1]) and is_id(mark[2])))
-                or type(page.get("u", False)) is not bool):
+                or type(page.get("u", False)) is not bool
+                or not (page.get("b") is None or (type(page["b"]) is int and page["b"] >= 1))):
             raise UpmsError("position_unsatisfied", reason="token")
         with read_snapshot(committer.conninfo) as conn:
             plan = load_plan(conn, committer, caller, page.get("p"))
@@ -1458,9 +1508,11 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                 scopes=list(token.scopes), position=bound))
         start, answered, expected, unknown = (page["e"], page["s"]), page["n"], page.get("f"), page.get("u", False)
         cursor = tuple(page["c"]) if page.get("c") is not None else None
+        first_block = page.get("b")
         request, compiled = plan.request, plan.compiled
     else:
-        request = check(args, delivery.sizer, count)
+        reissue = args.get("plan_ref")
+        request = check(args, delivery.sizer, count) if reissue is None else _reissued(committer, caller, args)
         compiled = compile_request(request, caller)
         with read_snapshot(committer.conninfo) as conn:
             scopes = readable_scopes(conn, tenant, caller)
@@ -1472,23 +1524,31 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                     raise UpmsError("position_unsatisfied", reached=tokens.issue(
                         server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                         scopes=sorted(scopes), position=reached))
-        plan = record_plan(committer, caller, request, compiled, home_scope, scopes, conf)
+        plan = record_plan(committer, caller, request, compiled, home_scope, scopes, conf,
+                           None if reissue is None else {"reissue_of": reissue})
     caps = CLASS_CAPS[request.consequence_class]
     class_limit = caps[2] if caller.session_id else 1 << 30
+    # One deadline for the whole search, set before any of its work: the query embedding and the
+    # execution share the class's engine cap (F-I11AR2-04).
+    deadline = time.monotonic() + min(caps[0], WORK_BUDGET)
     # The query embedding is request-local: it runs before any candidate is read.
     # Later windows serve no proposals, so they compute no query vector (N-9).
-    query = (None, "first_window_only", 0) if cursor is not None else _query_vector(
-        committer, processing, request.semantic_text or request.query_text, caps[1], embedding.VERSIONS[conf.embedding])
+    query = (None, "first_window_only", 0) if cursor is not None or first_block is not None else _query_vector(
+        committer, processing, request.semantic_text or request.query_text, caps[1], embedding.VERSIONS[conf.embedding],
+        deadline=deadline)
 
     def build(bound_tokens, release_id):
         with read_snapshot(committer.conninfo) as conn:
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
-                              bound=bound, cursor=cursor, answered=answered, unknown=unknown)
+                              budget=max(0.0, deadline - time.monotonic()),
+                              bound=bound, cursor=cursor, answered=answered, unknown=unknown,
+                              first_block=first_block)
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             proposals = order_proposals(outcome.proposals)
             fingerprint = hashlib.sha256(render({
-                "cursor": list(cursor) if cursor else None, "exact": [h.revision for h in ordered],
+                "cursor": list(cursor) if cursor else None, "first_block": first_block,
+                "exact": [h.revision for h in ordered],
                 "proposals": [p.ref for p in proposals],
                 "events": outcome.events}).encode("utf-8")).hexdigest()
             if expected is not None and fingerprint != expected:
@@ -1504,11 +1564,31 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                                 scopes=sorted(outcome.scopes), position=outcome.position)
         return _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts,
                         suppressed, start, cursor, fingerprint, snapshot, watermarks, release_id, bound_tokens,
-                        detail, max_content)
+                        detail, max_content, class_limit=class_limit)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="search",
                          class_limit=class_limit, max_content=max_content, task_ref=task_ref,
                          scopes=_scopes_of(committer, caller), home_scope=home_scope, build=build)
+
+
+def _reissued(committer, caller, args) -> Request:
+    """A re-issue of a recorded plan of this session: its request, with only its class and page
+    size changed if given (I-212). A plan this caller cannot load is refused as invalid."""
+    if set(args) - REISSUE_ARGUMENTS or not is_id(args["plan_ref"]):
+        raise _invalid("plan_ref")
+    with read_snapshot(committer.conninfo) as conn:
+        try:
+            old = load_plan(conn, committer, caller, args["plan_ref"])
+        except UpmsError:
+            raise _invalid("plan_ref") from None
+    cls = args.get("consequence_class", old.request.consequence_class)
+    if cls not in CLASSES:
+        raise _invalid("consequence_class")
+    page = args.get("page_size", old.request.page_size)
+    if type(page) is not int or not 1 <= page <= PAGE_MAX:
+        raise _invalid("page_size")
+    from dataclasses import replace as _replace
+    return _replace(old.request, consequence_class=cls, page_size=page)
 
 
 def _scopes_of(committer, caller):
@@ -1678,7 +1758,8 @@ def _total(outcome):
 
 
 def _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts, suppressed,
-             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content):
+             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content,
+             class_limit=None):
     sizer = delivery.sizer
     tenant = delivery.committer.tenant_id
     e0, s0 = start
@@ -1697,6 +1778,13 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
     limited = any(e in outcome.events for e in LIMITING_EVENTS)
     capped = outcome.capped
 
+    def issue(extra):
+        if outcome.first_block is not None and "b" not in extra:
+            extra = {**extra, "b": outcome.first_block}     # the same window, paged (F-I11AR2-05)
+        return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
+                            scopes=sorted(outcome.scopes), position=outcome.position, bind=caller.session_id,
+                            extra={k: v for k, v in extra.items() if v is not None or k == "c"})
+
     def page(n):
         shown = entries[:n]
         exact = [h for kind, h in shown if kind == "exact"]
@@ -1712,13 +1800,19 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
             # The next window starts after the last candidate this one released; proposals were
             # all served with the first window.
             extra = {"op": "search", "p": plan.plan_id, "c": list(outcome.next_cursor), "e": 0, "s": 0,
-                     "n": outcome.answered + len(ordered), "u": _unknown_so_far(outcome)}
+                     "n": outcome.answered + len(ordered), "u": _unknown_so_far(outcome),
+                     # After a budget stop the next window starts with this window's first block, not
+                     # the default again, so a shrunk chain is not re-halved (F-I11AR2-05).
+                     "b": None if capped else outcome.first_block}
+        elif outcome.shrink is not None:
+            # A budget stop left this window's first group undecided: the search continues at the
+            # same place with a smaller first block, releasing nothing twice (F-I11AR2-05).
+            extra = {"op": "search", "p": plan.plan_id, "c": list(cursor) if cursor else None, "e": 0, "s": 0,
+                     "n": outcome.answered + len(ordered), "u": _unknown_so_far(outcome), "b": outcome.shrink}
         else:
             extra = None
         if extra is not None:
-            cont = tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
-                                scopes=sorted(outcome.scopes), position=outcome.position, bind=caller.session_id,
-                                extra=extra)
+            cont = issue(extra)
         cut = n < len(entries)
         more = next_e < len(ordered) or next_s < len(proposals)
         events = list(outcome.events) + (["page_limit"] if more and not cut else []) + (["content_cut"] if cut else [])
@@ -1731,7 +1825,7 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
 
     fit = fit_page(sizer, bound, 0, len(entries), page)
     if fit is None:
-        raise NothingFits([{"tool": "upms_search", "args": {"page_size": 1}, "estimated_content_ref": None}],
+        raise NothingFits(_recovery(sizer, page, plan, max_content, bound if class_limit is None else class_limit),
                           {"returned": 0, "total": len(ordered)})
     n, (result, text, cont, events, n_exact, n_props) = fit
     status = "budget_limited" if limited else ("cut" if "content_cut" in events else "complete")
@@ -1742,6 +1836,30 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
     shown = [e[1].revision if e[0] == "exact" else e[1].locator.revision for e in entries[:n]]
     return Content(text, list(dict.fromkeys(shown)), status, detail, counts, next_calls, result=result,
                    plan_ref=plan.plan_id)
+
+
+def _recovery(sizer, page, plan, max_content, class_limit):
+    """The executable call that obtains a page none of whose items fits (D4 §10.10; F-I11AR2-03).
+
+    It re-issues the recorded plan by reference, one item per page, with the one-item page's
+    measured size: a continuation token does not fit the 256-token envelope beside its fixed
+    fields, a plan reference does. When the page fits the class's content limit but not
+    ``max_content``, the re-issue alone serves (``max_content`` is delivery context); when it does
+    not fit the class's limit, the re-issue names the smallest class whose content limit holds it,
+    and nothing is offered when none does; otherwise the task allowance bound it, and the call is
+    the owner's escalation (§10.6). A re-issue starts the plan again at its first window (I-212)."""
+    result, text, *_ = page(1)
+    size = sizer.count(text) + sizer.count(result)
+    args = {"plan_ref": plan.plan_id, "page_size": 1}
+    if size > class_limit:
+        larger = [name for name in CLASSES if CLASS_CAPS[name][2] >= size]
+        if not larger:
+            return []
+        args["consequence_class"] = min(larger, key=lambda name: CLASS_CAPS[name][2])
+        return [{"tool": "upms_search", "args": args, "estimated_content_ref": size}]
+    if max_content is not None and max_content < size:
+        return [{"tool": "upms_search", "args": args, "estimated_content_ref": size}]
+    return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": size}]
 
 
 AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_integrity", "postings_integrity",

@@ -40,7 +40,7 @@ class SearchCase(EmbeddingCase):
     def one_block():
         """Generation in a single block: for tests of a checkpoint inside one block, not of the
         block layout (blocks grow from one group, R5-1)."""
-        return patch.object(search, "_blocks", lambda items: iter([list(items)] if items else []))
+        return patch.object(search, "_blocks", lambda items, first=None: iter([list(items)] if items else []))
 
     def bounded(self, limit=40):
         """A continuation walk that never ends is a failure, not a hang (R3-7)."""
@@ -830,12 +830,13 @@ class RepairsFive(SearchCase):
         def identifiers(*args, **kwargs):
             native(*args, **kwargs)
             now[0] = 10 ** 6        # the budget runs out before the first block
+        # A first block of one group: nothing of the stream was decided and there is no smaller
+        # block to continue with, so the window keeps what it found and is budget-limited (a
+        # stated limit, I-207; F-I11AR2-05 halves a first block of more groups).
         with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(search, "_identifiers", identifiers):
+                patch.object(search, "_identifiers", identifiers), patch.object(search, "FIRST_BLOCK_ITEMS", 1):
             _, result, _ = self.search(query_text=f"{w} {target}")
         execution = result["coverage"]["execution"]
-        # Nothing of the stream was decided, so nothing can resume in key order: the window keeps
-        # what it found and is budget-limited (a stated limit, I-207).
         self.assertEqual(result["groups"]["exact"], [target])
         self.assertIn("work_budget", execution["events"])
         self.assertEqual(execution["total"]["status"], "lower_bound")
@@ -927,7 +928,8 @@ class RepairsFive(SearchCase):
             native(*args, **kwargs)
             now[0] = 10 ** 6        # the budget runs out before the first block
         with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "_identifiers", identifiers):
+                patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "_identifiers", identifiers), \
+                patch.object(search, "FIRST_BLOCK_ITEMS", 1):       # a one-group first block: terminal
             _, result, _ = self.search(query_text=" ".join(named))
         execution = result["coverage"]["execution"]
         self.assertEqual(len(result["groups"]["exact"]), 2)
@@ -949,7 +951,8 @@ class RepairsFive(SearchCase):
         # Keys: plain < source < its rendering, the last two one group. A cap of two falls inside
         # that group, so the cut keeps one and trims two (R7-2).
         with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "_identifiers", identifiers):
+                patch.object(search, "CANDIDATE_CAP", 2), patch.object(search, "_identifiers", identifiers), \
+                patch.object(search, "FIRST_BLOCK_ITEMS", 1):       # a one-group first block: terminal
             _, result, _ = self.search(query_text=f"{plain} {source} {rendering}")
         execution = result["coverage"]["execution"]
         self.assertEqual(result["groups"]["exact"], [plain])
@@ -1017,3 +1020,201 @@ class RepairsSix(SearchCase):
             " JOIN canonical.input_manifest m ON p.input_manifest_ref = m.manifest_id"
             " WHERE p.processing_kind = 'e2_rule_extraction' ORDER BY m.commit_position DESC LIMIT 1")[0]
         self.assertIn(hidden, [e["revision_id"] for e in manifest.get("excluded", [])], manifest)
+
+
+class AstraTwo(SearchCase):
+    """Repairs from the independent (Astra) round two review of 11a: F-I11AR2-01 to -05.
+    A class of its own, so its tenant holds no other coordination record."""
+
+    frozen = RepairsFive.frozen
+    stopping_reads = RepairsFive.stopping_reads
+    walk_from = RepairsFive.walk_from
+    five = RepairsFive.five
+
+    def coverage_when_the_open_passes_the_deadline(self, w):
+        """Search with the clock passing the deadline as the readable record's value is opened."""
+        now, fake = self.frozen()
+        native = search.coordination._open
+
+        def opened(conn, committer, revision, kind, sealed):
+            out = native(conn, committer, revision, kind, sealed)
+            if kind == "coordination":
+                now[0] = 10 ** 6
+            return out
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search.coordination, "_open", opened):
+            envelope, result, _ = self.search(query_text=w)
+        execution = result["coverage"]["execution"]
+        return (envelope["status"], execution["events"], execution["coordination_records"], execution["total"],
+                [s for s in execution["skipped"] if s["route"] == "coordination"], result["absence"],
+                result["continuation_token"] is None)
+
+    def test_F_I11AR2_01_trailing_hidden_rows_leave_a_stopped_population_unchanged(self):
+        w = word()
+        self.create(key=f"label {w}", kind="commitment", value=f"deliver the {w} report")
+        without = self.coverage_when_the_open_passes_the_deadline(w)
+        # 256 records this reader may not read, after the readable one: the scan's 256th-row check
+        # falls among them. The deadline was passed at the same readable operation, so the
+        # coverage must not show whether that check ran (F-46 item 2, T167; F-I11AR2-01).
+        for k in range(256):
+            # Written by direct entry, which no task allowance bounds (§10.10), so the session's
+            # allowance is left for the searches.
+            hidden = self.create(self.owner, key=f"hidden {w} {k}", kind="commitment", value=f"hidden {k}")
+            self.embargo(hidden["revision_id"])
+        with_hidden = self.coverage_when_the_open_passes_the_deadline(w)
+        self.assertEqual(without, with_hidden)
+        self.assertEqual(without[2]["status"], "lower_bound", without)
+        parts = without[4]
+        self.assertTrue(parts and parts[0]["scope"] is None and parts[0]["records"] is None, parts)
+
+
+
+class AstraTwoOther(SearchCase):
+    """F-I11AR2-02 to -04, in a tenant of their own (the -01 test adds 257 coordination records)."""
+
+    frozen = RepairsFive.frozen
+
+    def test_F_I11AR2_02_a_readable_record_whose_key_is_unreadable_is_never_a_silent_absence(self):
+        w = word()
+        made = self.create(key=f"label {w}", kind="commitment", value=f"deliver the {w} report")
+        _, shown, _ = self.search(query_text=w)
+        self.assertIn(made["revision_id"], shown["groups"]["exact"])
+        key_revision, = self.sql("SELECT revision_id FROM canonical.key_registry_entry WHERE key_id = %s",
+                                 (made["key_id"],))[0]
+        self.embargo(key_revision)
+        envelope, result, text = self.search(query_text=w)
+        execution = result["coverage"]["execution"]
+        self.assertEqual(result["groups"]["exact"], [])
+        self.assertIsNone(result["absence"])
+        self.assertEqual(execution["total"]["status"], "unknown")        # incomplete, no cap (I-204)
+        part = [s for s in execution["skipped"] if s["reason"] == "key_unavailable"]
+        # Named without its scope or anything of the hidden key (F-I11AR2-02).
+        self.assertEqual(part, [{"candidates": None, "chunks": None, "part": "coordination record", "reason":
+                                 "key_unavailable", "records": None, "route": "coordination", "scope": None,
+                                 "spans": None}], execution["skipped"])
+        self.assertNotIn(f"label {w}", text)
+
+    def test_F_I11AR2_04_the_query_embedding_spends_the_search_deadline(self):
+        w = word()
+        self.put(f"{w} note")
+        self.build()
+        now, fake = self.frozen()
+        native = search.embedding.request_vector
+        given = []
+
+        def slow(binding, processing, text, version=None, remaining=None):
+            given.append(remaining)
+            out = native(binding, processing, text, version, remaining=None)
+            now[0] += 0.8                 # the inference takes longer than orientation's 0.2 s cap
+            return out
+
+        def cut(binding, processing, text, version=None, remaining=None):
+            given.append(remaining)
+            now[0] += remaining           # the inference runs out the remaining allowance
+            raise search.UpmsError("processing_deferred", reason="embedding_timeout")
+        caps = {**search.CLASS_CAPS, "orientation": (0.2, 2_000, 50_000)}
+        for inference, reason in ((slow, None), (cut, "work_budget")):
+            with self.subTest(reason=reason), patch.object(search, "time", fake), \
+                    patch.object(search, "WORK_BUDGET", 2.0), patch.dict(search.CLASS_CAPS, caps), \
+                    patch.object(search.embedding, "request_vector", inference):
+                given.clear()
+                envelope, result, _ = self.search(query_text=w, consequence_class="orientation")
+            execution = result["coverage"]["execution"]
+            # One deadline: the inference was given at most the class's cap, and what it spent is
+            # not given again to the execution (D2 §7.4; F-I11AR2-04).
+            self.assertTrue(given and 0 < given[0] <= 0.2, given)
+            self.assertIn("work_budget", execution["events"])
+            self.assertEqual(envelope["status"], "budget_limited")
+            self.assertEqual(execution["total"]["status"], "lower_bound")
+            if reason is not None:
+                self.assertEqual(execution["similarity"]["reason"], reason)
+
+    def test_F_I11AR2_03_a_page_no_item_fits_offers_a_call_that_obtains_it(self):
+        w = word()
+        target = self.put(f"{w} note")
+        self.build()
+        # At orientation's 1,500 reference tokens a one-item answer does not fit (measured); the
+        # recovery call re-issues the recorded plan by reference, at the smallest class whose
+        # content limit holds the page, and states the page's size (I-212).
+        envelope, result, _ = self.search(query_text=w, consequence_class="orientation", page_size=1)
+        self.assertIsNone(result)
+        self.assertEqual(envelope["status"], "budget_limited")
+        call, = envelope["next_calls"]
+        self.assertEqual(call["tool"], "upms_search")
+        self.assertEqual(set(call["args"]), {"plan_ref", "page_size", "consequence_class"})
+        self.assertEqual(call["args"]["consequence_class"], "recall")
+        self.assertGreater(call["estimated_content_ref"], 1_500)
+        envelope, result, _ = self.search(**call["args"])
+        self.assertEqual(result["groups"]["exact"], [target], envelope)
+        self.assertEqual(envelope["bounds"]["class_limit"], search.CLASS_CAPS["recall"][2])
+        self.assertLess(abs(envelope["sizes"]["content_ref"] - call["estimated_content_ref"]),
+                        call["estimated_content_ref"] // 20)
+        plan, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (result["plan_ref"],))[0]
+        self.assertEqual(plan["reissue_of"], call["args"]["plan_ref"])
+        # A max_content below the page: the re-issue at the class's own limit.
+        envelope, result, _ = self.search(query_text=w, page_size=1, max_content=100)
+        self.assertIsNone(result)
+        call, = envelope["next_calls"]
+        self.assertNotIn("consequence_class", call["args"])
+        envelope, result, _ = self.search(**call["args"])
+        self.assertEqual(result["groups"]["exact"], [target], envelope)
+        # A re-issue changes only the class and page size, of a plan this session recorded.
+        self.assertEqual(self.refusal(plan_ref=call["args"]["plan_ref"], query_text=w),
+                         {"error": "plan_invalid", "reason": "plan_ref"})
+        self.assertEqual(self.refusal(plan_ref=new_id()), {"error": "plan_invalid", "reason": "plan_ref"})
+
+
+
+class AstraTwoWindows(SearchCase):
+    """F-I11AR2-05, in a tenant of its own so its stream holds only these tests' records."""
+
+    frozen = RepairsFive.frozen
+    stopping_reads = RepairsFive.stopping_reads
+    walk_from = RepairsFive.walk_from
+    five = RepairsFive.five
+
+    def test_F_I11AR2_05_a_stop_in_the_first_group_continues_with_a_smaller_first_block(self):
+        w = word()
+        revisions = self.five(w)
+        # The budget runs out on the first read (the delta's first span): every group of the first
+        # block is left undecided, the first group too. The window releases nothing and continues
+        # at the same place with half the block's groups, so the walk reaches everything once.
+        fake, read = self.stopping_reads(1)
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(self.jobs, "read", read):
+            _, first, _ = self.search(query_text=w)
+            execution = first["coverage"]["execution"]
+            self.assertIn("work_budget", execution["events"])
+            self.assertEqual(first["groups"]["exact"], [])
+            self.assertIsNotNone(first["continuation_token"])
+            # The next window is a later window, though it starts where the first did: its
+            # proposals were the first window's (R-17).
+            _, second, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
+            self.assertEqual(second["coverage"]["execution"]["similarity"]["status"], "first_window_only")
+            seen, _ = self.walk_from(first)
+        self.assertEqual(sorted(seen), sorted(revisions))
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_F_I11AR2_05_every_window_stopping_in_its_first_group_still_ends(self):
+        w = word()
+        revisions = self.five(w)
+        # Every window stops on its first read: a stop in the first group halves the first block,
+        # a later stop resumes with that smaller block, so the chain ends, never repeating a window.
+        now, fake = self.frozen()
+        native = self.jobs.read
+
+        def read(conn, span):
+            now[0] += 10 ** 6
+            return native(conn, span)
+        tokens_seen = []
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(self.jobs, "read", read):
+            _, result, _ = self.search(query_text=w)
+            seen = list(result["groups"]["exact"])
+            while result["continuation_token"] and self.bounded(30):
+                tokens_seen.append(result["continuation_token"])
+                _, result, _ = self.search(query_text="ignored", continuation_token=result["continuation_token"])
+                seen += result["groups"]["exact"]
+        self.assertIsNone(result["continuation_token"])
+        self.assertEqual(len(tokens_seen), len(set(tokens_seen)))
+        self.assertEqual(sorted(seen), sorted(revisions))

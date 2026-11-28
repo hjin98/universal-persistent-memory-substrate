@@ -160,8 +160,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "query_text": {}, "semantic_text": {}, "alternatives": {"type": "array"},
          "intent": {}, "consequence_class": {}, "filters": {}, "routes": {},
-         "min_position": {}, "page_size": {}, "request_id": {}, **_READ_OPTIONS},
-         "required": ["query_text"]}},
+         "min_position": {}, "page_size": {}, "request_id": {}, "plan_ref": {}, **_READ_OPTIONS}}},
 ]
 
 _LIFECYCLE_FIELDS = {
