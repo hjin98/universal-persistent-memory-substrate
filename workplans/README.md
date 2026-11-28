@@ -224,6 +224,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Retrieval_Method_D2_Candidate_1_11.md` | D2 candidate 1.11 | D2 1.7 with reference tokens, content and envelope sizes with units, per-response limits in tool-mediated mode and context cost per task (§10.7); **technical PASS** with core 6.25; F625-01 editorial debt (D-135); **ratified, accepted-current** |
 | `UPMS_Retrieval_Method_D2_Candidate_1_12.md` | D2 candidate 1.12 | D2 1.11 with the structure part `G` (D-186): `C` stays the memory text, `G` is bounded per class and enters `X` and the task budget's returned-context component; not reviewed |
 | `UPMS_Retrieval_Method_D2_Candidate_1_12_Change_History.md` | Change map | D2 1.11 → 1.12 |
+| `UPMS_Retrieval_Method_D2_Candidate_1_13.md` | D2 candidate 1.13 | D2 1.12 repaired after its Claude review: `E` and `G` rest on core 6.30, the task charge of `G` marked as a proposal, `G` in admission, the cut and `k*`, D-188 in §7.4; not reviewed |
+| `UPMS_Retrieval_Method_D2_Candidate_1_13_Change_History.md` | Change map | D2 1.12 → 1.13 |
 | `UPMS_Retrieval_Method_D2_Candidate_1_8.md` to `_1_10.md`, with change histories `_1_8_` to `_1_11_Change_History.md` | Superseded D2 candidates | Revisions 1.8 to 1.10 and the change maps to 1.11 |
 | `UPMS_Review_Request_Candidate_6_22.md` to `_6_25.md`, `UPMS_Candidate_6_22_Independent_Review.md` to `_6_25_Independent_Review.md` | Review requests and records (outside the Claude family) | Codex (same reviewer, not blind): NO-PASS for 6.22 to 6.24 with D2 1.8 to 1.10; PASS for core 6.25 with D2 1.11 |
 | `UPMS_Gate0_Probe_P11_OMP_2026-11-06_Revision_3.md` | Probe evidence record | P-11: the OMP harness as an assembled-mode candidate; scripts and outputs in `probes/gate0/`; revisions 1 and 2 and the change maps are kept beside it |
@@ -315,6 +317,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Core_6_28_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for core 6.28: SC628-01 (a revoked local processor survives containment); F628-02 (lost copy inventory), F628-03, F628-04 |
 | `UPMS_Architecture_Manual_Review_Candidate_6_29.md` | Core candidate (proposed D3) | Core 6.29: no processor before restore review; unresolved-copy entry |
 | `UPMS_Architecture_Manual_Candidate_6_29_Change_History.md` | Change history A.39 | 6.28 → 6.29 |
+| `UPMS_Architecture_Manual_Review_Candidate_6_30.md` | Core candidate (proposed D3) | Core 6.30: D-186 and D-188 at D3 (SC-P52-01): a response's bounded structure part beside its content, the scope statement in every read's envelope, the work budget per build; not reviewed |
+| `UPMS_Architecture_Manual_Candidate_6_30_Change_History.md` | Change history A.40 | 6.29 → 6.30 |
 | `UPMS_Review_Request_Core_6_29_Backup_Repairs.md` | Review request (OpenAI Astra) | Core 6.29 with annex 6.28 |
 | `UPMS_Core_6_29_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for core 6.29 with retrieval annex 6.28 as the successor of core 6.26 with annex 6.26; nonblocking F629-01 (T177's attestation wording weaker than §12.7) |
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_42.md` | D4 candidate | D4 0.42: optional backup (§14.5 archives, targets, copy policy, triggers, protection statement; §14.6 containment); conditional on ratification of core 6.29 |
@@ -467,6 +471,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_52_Change_History.md` | Change map | D4 0.51 → 0.52 |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_54.md` | Evidence specification candidate | Evidence 1.54: bound with D4 0.52 and D2 1.12; T17 and CM-5 count memory text and structure apart; cases Q3-1 to Q3-5; Appendix B rows for D4 0.52; not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_54_Change_History.md` | Change map | Evidence 1.53 → 1.54 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_53.md` | D4 specification candidate | D4 0.53: both Claude reviews of 0.52 and its realization repaired; structure part on core 6.30, per-scope structure limit, candidate windows defined, terminal window, page cut and re-issue completed, scope statement (R-34); not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_53_Change_History.md` | Change map | D4 0.52 → 0.53 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_55.md` | Evidence specification candidate | Evidence 1.55: bound with D4 0.53, D2 1.13 and core 6.30; discriminating cases for every new row, Q3-6 for `key_unavailable`, pages of 30 by direct entry; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_55_Change_History.md` | Change map | Evidence 1.54 → 1.55 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
