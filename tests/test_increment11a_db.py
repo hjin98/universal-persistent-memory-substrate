@@ -1089,14 +1089,15 @@ class AstraTwoOther(SearchCase):
         self.assertEqual(execution["total"]["status"], "unknown")        # incomplete, no cap (I-204)
         part = [s for s in execution["skipped"] if s["reason"] == "key_unavailable"]
         # Named without its scope or anything of the hidden key (F-I11AR2-02).
-        self.assertEqual(part, [{"candidates": None, "chunks": None, "part": "coordination record", "reason":
-                                 "key_unavailable", "records": None, "route": "coordination", "scope": None,
+        self.assertEqual(part, [{"candidates": None, "chunks": None, "part": "coordination records", "reason":
+                                 "key_unavailable", "records": 1, "route": "coordination", "scope": None,
                                  "spans": None}], execution["skipped"])
+        self.assertEqual(execution["coordination_records"]["status"], "lower_bound")     # R10-5
         self.assertNotIn(f"label {w}", text)
 
-    def test_F_I11AR2_04_the_query_embedding_spends_the_search_deadline(self):
+    def test_F_I11AR2_04_the_query_embedding_gets_only_what_the_exact_routes_left(self):
         w = word()
-        self.put(f"{w} note")
+        target = self.put(f"{w} note")
         self.build()
         now, fake = self.frozen()
         native = search.embedding.request_vector
@@ -1105,27 +1106,29 @@ class AstraTwoOther(SearchCase):
         def slow(binding, processing, text, version=None, remaining=None):
             given.append(remaining)
             out = native(binding, processing, text, version, remaining=None)
-            now[0] += 0.8                 # the inference takes longer than orientation's 0.2 s cap
+            now[0] += 0.8                 # longer than orientation's whole 0.2 s cap
             return out
 
         def cut(binding, processing, text, version=None, remaining=None):
             given.append(remaining)
             now[0] += remaining           # the inference runs out the remaining allowance
             raise search.UpmsError("processing_deferred", reason="embedding_timeout")
-        caps = {**search.CLASS_CAPS, "orientation": (0.2, 2_000, 50_000)}
-        for inference, reason in ((slow, None), (cut, "work_budget")):
-            with self.subTest(reason=reason), patch.object(search, "time", fake), \
+        caps = {**search.CLASS_CAPS, "orientation": (0.2, 2_000, 50_000), "recall": (1.0, 6_000, 50_000)}
+        for cls, inference, reason in (("orientation", slow, None), ("orientation", cut, "work_budget"),
+                                       ("recall", cut, "work_budget")):
+            with self.subTest(cls=cls, reason=reason), patch.object(search, "time", fake), \
                     patch.object(search, "WORK_BUDGET", 2.0), patch.dict(search.CLASS_CAPS, caps), \
                     patch.object(search.embedding, "request_vector", inference):
                 given.clear()
-                envelope, result, _ = self.search(query_text=w, consequence_class="orientation")
+                envelope, result, _ = self.search(query_text=w, consequence_class=cls)
             execution = result["coverage"]["execution"]
-            # One deadline: the inference was given at most the class's cap, and what it spent is
-            # not given again to the execution (D2 §7.4; F-I11AR2-04).
-            self.assertTrue(given and 0 < given[0] <= 0.2, given)
+            # The exact routes ran first under the whole cap and found the record; the inference
+            # was given only what they left, and what it spent stops the similarity route alone
+            # (D2 §7.4; F-I11AR2-04, R10-1).
+            self.assertIn(target, result["groups"]["exact"], execution)
+            self.assertTrue(given and 0 < given[0] <= caps[cls][0], given)
             self.assertIn("work_budget", execution["events"])
             self.assertEqual(envelope["status"], "budget_limited")
-            self.assertEqual(execution["total"]["status"], "lower_bound")
             if reason is not None:
                 self.assertEqual(execution["similarity"]["reason"], reason)
 
@@ -1187,10 +1190,11 @@ class AstraTwoWindows(SearchCase):
             self.assertIn("work_budget", execution["events"])
             self.assertEqual(first["groups"]["exact"], [])
             self.assertIsNotNone(first["continuation_token"])
-            # The next window is a later window, though it starts where the first did: its
-            # proposals were the first window's (R-17).
+            # The first window served no proposals (the budget had run out), so the next window,
+            # at the same place, is the proposal window (R10-4).
+            self.assertEqual(execution["similarity"]["reason"], "work_budget")
             _, second, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
-            self.assertEqual(second["coverage"]["execution"]["similarity"]["status"], "first_window_only")
+            self.assertNotEqual(second["coverage"]["execution"]["similarity"]["status"], "first_window_only")
             seen, _ = self.walk_from(first)
         self.assertEqual(sorted(seen), sorted(revisions))
         self.assertEqual(len(seen), len(set(seen)))
@@ -1206,9 +1210,13 @@ class AstraTwoWindows(SearchCase):
         def read(conn, span):
             now[0] += 10 ** 6
             return native(conn, span)
-        tokens_seen = []
+        tokens_seen, first_blocks, execute = [], [], search.execute
+
+        def spied(*args, **kwargs):
+            first_blocks.append(kwargs.get("first_block"))
+            return execute(*args, **kwargs)
         with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
-                patch.object(self.jobs, "read", read):
+                patch.object(self.jobs, "read", read), patch.object(search, "execute", spied):
             _, result, _ = self.search(query_text=w)
             seen = list(result["groups"]["exact"])
             while result["continuation_token"] and self.bounded(30):
@@ -1218,3 +1226,28 @@ class AstraTwoWindows(SearchCase):
         self.assertIsNone(result["continuation_token"])
         self.assertEqual(len(tokens_seen), len(set(tokens_seen)))
         self.assertEqual(sorted(seen), sorted(revisions))
+        # Once a first block was halved, every later window starts with a set first block: a
+        # resumed window keeps the smaller block rather than the default (no cap stop here).
+        shrunk = [b is not None for b in first_blocks]
+        self.assertIn(True, shrunk, first_blocks)
+        self.assertNotIn(False, shrunk[shrunk.index(True):], first_blocks)
+
+    def test_R10_2_a_stop_in_the_fixed_work_is_not_halved(self):
+        w = word()
+        self.five(w)
+        now, fake = self.frozen()
+        native = search._population
+
+        def population(*args, **kwargs):
+            out = native(*args, **kwargs)
+            now[0] = 10 ** 6        # eligibility uses up the cap, before any block is evaluated
+            return out
+        with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
+                patch.object(search, "_population", population):
+            _, result, _ = self.search(query_text=w)
+        execution = result["coverage"]["execution"]
+        # A smaller first block costs the same fixed work, so halving would not progress: the
+        # window is the terminal, budget-limited one that I-207 states (R10-2).
+        self.assertIn("work_budget", execution["events"])
+        self.assertIsNone(result["continuation_token"])
+        self.assertEqual(execution["total"]["status"], "lower_bound")

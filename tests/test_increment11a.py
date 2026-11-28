@@ -126,3 +126,17 @@ class Ranking(unittest.TestCase):
         self.assertAlmostEqual(fallback, one_gram)
         self.assertLess(fallback, 2 * english)
 
+
+
+class Blocks(unittest.TestCase):
+    def test_R5_1_blocks_grow_from_the_first_block_and_never_cut_a_group(self):
+        from unittest.mock import patch
+        items = [(k, k // 2, k) for k in range(40)]           # groups of two items
+        with patch.object(search, "FIRST_BLOCK_ITEMS", 1):
+            blocks = list(search._blocks(items))
+        # Each block at least doubles the last, cut only at a group's end (R5-1).
+        self.assertEqual([len(b) for b in blocks], [2, 2, 4, 8, 16, 8])
+        for block in blocks:
+            self.assertEqual(len({item[1] for item in block}) * 2, len(block))
+        # A continuation's smaller first block starts the growth there (F-I11AR2-05).
+        self.assertEqual([len(b) for b in search._blocks(items, 3)], [4, 6, 12, 18])
