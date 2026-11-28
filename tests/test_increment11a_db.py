@@ -1124,7 +1124,6 @@ class AstraTwoOther(SearchCase):
                     patch.object(search, "WORK_BUDGET", 2.0), patch.dict(search.CLASS_CAPS, caps), \
                     patch.object(search.embedding, "request_vector", inference):
                 given.clear()
-                search._VECTORS.clear()          # each case runs its own inference (R11-3's cache)
                 envelope, result, _ = self.search(query_text=w, consequence_class=cls)
             execution = result["coverage"]["execution"]
             # The exact routes ran first under the whole cap and found the record; the inference
@@ -1264,10 +1263,6 @@ class AstraTwoProposals(SearchCase):
     stopping_reads = RepairsFive.stopping_reads
     bounded = SearchCase.bounded
 
-    def setUp(self):
-        super().setUp()
-        search._VECTORS.clear()
-
     def corpus(self, w, n=6):
         revisions = [self.put(f"{w} deployment note {k}") for k in range(n)]
         self.build()
@@ -1300,45 +1295,62 @@ class AstraTwoProposals(SearchCase):
         self.assertEqual(sorted(exact), sorted(revisions))
         self.assertFalse(proposed & set(exact), (proposed, exact))
 
-    def test_R11_1_an_owed_window_after_a_cursor_never_proposes_an_earlier_exact_item(self):
+    def test_R12_1_past_the_first_cursor_no_window_proposes_and_each_says_so(self):
         w = word()
         revisions = self.corpus(w)
+        named = self.put("budget figures for the quarter")          # found by the identifier route only
+        self.build()
+        self.build(tier="A")
         fake, read = self.stopping_reads(2)
         with patch.object(search, "time", fake), patch.object(search, "WORK_BUDGET", 1.0), \
                 patch.object(search, "FIRST_BLOCK_ITEMS", 1), patch.object(self.jobs, "read", read):
-            _, first, _ = self.search(query_text=w)
+            _, first, _ = self.search(query_text=f"{w} {named}")
             self.assertTrue(first["groups"]["exact"], first["coverage"]["execution"])
             self.assertEqual(first["coverage"]["execution"]["similarity"]["reason"], "work_budget")
             windows = self.walk(first)
-        # The second window served the owed proposals, each checked against the exact plan.
-        self.assertNotEqual(windows[1]["coverage"]["execution"]["similarity"]["status"], "first_window_only")
-        self.assert_never_both(windows, revisions)
+        # The first window's proposals were cut, and every later window is past the first cursor:
+        # none proposes, and each says that no window served proposals (R11-1, R12-1).
+        self.assertGreater(len(windows), 1)
+        for window in windows[1:]:
+            self.assertEqual(window["groups"]["similarity_only"], [])
+            similarity = window["coverage"]["execution"]["similarity"]
+            self.assertEqual((similarity["status"], similarity["reason"]), ("unevaluated", "first_window_cut"))
+        self.assert_never_both(windows, revisions + [named])
 
-    def test_R11_2_owed_proposals_with_no_next_window_get_one_proposals_only_window(self):
+    def test_R12_1_a_window_whose_proposals_were_cut_ends_with_them_unevaluated(self):
         w = word()
         revisions = self.corpus(w)
-        for times, ends in ((1, "served"), (2, "cut again")):
-            with self.subTest(ends=ends):
-                search._VECTORS.clear()
-                fake, inference = self.cutting(times)
-                with patch.object(search, "time", fake), patch.object(search.embedding, "request_vector", inference):
-                    _, first, _ = self.search(query_text=w)
-                    # The cap cut only the proposals: every exact item is in this window (paged by
-                    # the content bound), and a continuation is offered for the proposals.
-                    self.assertEqual(first["coverage"]["execution"]["similarity"]["reason"], "work_budget")
-                    self.assertIsNotNone(first["continuation_token"])
-                    windows = self.walk(first)
-                # The window's pages, then the pages of one proposals-only window, then the end.
-                self.assertIsNone(windows[-1]["continuation_token"])
-                split = next(k for k, window in enumerate(windows) if not window["groups"]["exact"])
-                self.assertTrue(all(window["groups"]["exact"] for window in windows[:split]), windows)
-                self.assertFalse(any(window["groups"]["exact"] for window in windows[split:]), windows)
-                last = windows[-1]["coverage"]["execution"]["similarity"]
-                if ends == "served":
-                    self.assertIn(last["status"], ("evaluated", "partial"), last)
-                else:
-                    self.assertEqual(last["reason"], "work_budget")
-                self.assert_never_both(windows, revisions)
+        fake, inference = self.cutting(1)
+        with patch.object(search, "time", fake), patch.object(search.embedding, "request_vector", inference):
+            _, first, _ = self.search(query_text=w)
+            windows = self.walk(first)
+        # The window's pages (the content bound pages it) replay the cut; no window serves the
+        # proposals afterwards, and the walk ends with every exact item (R11-2 withdrawn, R12-1).
+        for window in windows:
+            self.assertEqual(window["groups"]["similarity_only"], [])
+            self.assertEqual(window["coverage"]["execution"]["similarity"]["reason"], "work_budget")
+        self.assert_never_both(windows, revisions)
+
+    def test_R12_2_the_pages_of_a_served_window_recompute_its_vector_without_the_cap(self):
+        w = word()
+        self.corpus(w, n=3)
+        native, calls = search.embedding.request_vector, [0]
+        now, fake = self.frozen()
+
+        def inference(binding, processing, text, version=None, remaining=None):
+            calls[0] += 1
+            if calls[0] > 1 and remaining is not None:
+                now[0] += remaining                       # under the cap, a later inference is cut
+                raise search.UpmsError("processing_deferred", reason="embedding_timeout")
+            return native(binding, processing, text, version, remaining=None)
+        with patch.object(search, "time", fake), patch.object(search.embedding, "request_vector", inference):
+            envelope, first, _ = self.search(query_text=w, page_size=1)
+            self.assertNotEqual(first["coverage"]["execution"]["similarity"]["status"], "unevaluated")
+            envelope, second, _ = self.search(query_text="ignored", continuation_token=first["continuation_token"])
+        # Page 2 recomputed the vector under the foreground limit, as its window did: not refused.
+        self.assertIsNone(envelope["error"], envelope)
+        self.assertEqual(second["coverage"]["execution"]["similarity"]["status"],
+                         first["coverage"]["execution"]["similarity"]["status"])
 
     def test_R11_3_the_pages_of_a_window_whose_vector_was_cut_replay_the_cut(self):
         w = word()

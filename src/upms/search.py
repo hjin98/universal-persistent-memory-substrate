@@ -491,11 +491,10 @@ class Outcome:
     resume: tuple | None = None
     carried_unknown: bool = False
     first_block: int | None = None   # this window's first block, when a continuation shrank it
-    owed_in: bool = False            # this window serves proposals the budget kept from earlier ones
-    vector_cut: bool = False         # the cap cut this window's query vector (R11-3)
-    stream_end: tuple | None = None  # the last key of this window's stream (R11-2)
-    empty_stream: bool = False
-    proposals_owed: bool = False     # the next window owes proposals (R10-4)
+    owed_in: bool = False            # a shrunk first-cursor window owed the proposals (R10-4)
+    unserved_in: bool = False        # no earlier window of this search served proposals (R12-1)
+    vector_mode: str | None = None   # "cut" or "served": what this window's query vector was (R11-3)
+    proposals_owed: bool = False     # the cap cut this window's proposals and it served none
     shrink: int | None = None        # the next window's smaller first block (F-I11AR2-05)
     withheld: int = 0
     generation_stopped: bool = False
@@ -645,20 +644,15 @@ def _bm25(units, tf, length, stats):
     return score
 
 
-QUERY_VECTOR_SECONDS = 60.0   # a cached query vector lives at most this long (core §14.2's plaintext limit)
-_VECTORS = {}                 # (text, embedding version) -> (vector, expiry); D4 §10.9 allows this cache
-
-
 def _query_vector(committer, processing, text, cap_tokens, version=None, remaining=None):
     """The similarity route's query vector, or a reason it was not computed (request-local).
 
     It is computed inside the window's execution, after the exact routes, and is given only what
     they left of the engine cap (``remaining()`` seconds): the inference never runs beside the cap,
     and it never starves the exact routes. An inference the cap cuts is a work-budget stop
-    (D2 §7.4, D4 §10.3 item 7; F-I11AR2-04, R10-1). A computed vector is kept for
-    ``QUERY_VECTOR_SECONDS`` by text and embedding version (D4 §10.9), so a page or a reassembled
-    build of the same window reuses it instead of racing the cap again (R11-3, R11-4). The
-    internal-token count is reported only for an inference that ran (R11-4)."""
+    (D2 §7.4, D4 §10.3 item 7; F-I11AR2-04, R10-1). ``remaining`` None leaves only the foreground
+    limit: a page of a window whose vector was served recomputes it so (I-204). The
+    internal-token count is reported only for an inference that ran (R11-4, R12-4)."""
     binding = getattr(committer, "label_model", None)
     if binding is None or processing is None:
         return None, "model_unbound", 0
@@ -668,29 +662,21 @@ def _query_vector(committer, processing, text, cap_tokens, version=None, remaini
         return None, error.fields.get("reason") or error.code, 0
     if count > cap_tokens:
         return None, "internal_tokens", count
-    key = (text, getattr(version, "identity", None))
-    now = time.monotonic()
-    for stale in [k for k, (_, expiry) in _VECTORS.items() if expiry <= now]:
-        del _VECTORS[stale]
-    if key in _VECTORS:
-        return _VECTORS[key][0], None, count
-    left = None
     try:
         if getattr(committer, "disk", None) is not None:
             committer.disk.require()
         left = None if remaining is None else remaining()
         if left is not None and left <= 0:
             return None, "work_budget", 0
-        vector = embedding.request_vector(binding, processing, text, version, remaining=left)
+        return embedding.request_vector(binding, processing, text, version, remaining=left), None, count
     except UpmsError as error:
-        reason = error.fields.get("reason") or error.code
-        # A timeout under a limit the cap shortened is the cap's stop, however close the wait came.
-        if remaining is not None and (remaining() <= 0 or (
-                reason == "embedding_timeout" and left is not None and left < embedding.FOREGROUND_SECONDS)):
+        # A wait the cap shortened ends at the deadline, give or take the clock's resolution.
+        if remaining is not None and remaining() <= CUT_SLACK:
             return None, "work_budget", count
-        return None, reason, count
-    _VECTORS[key] = (vector, time.monotonic() + QUERY_VECTOR_SECONDS)
-    return vector, None, count
+        return None, error.fields.get("reason") or error.code, count
+
+
+CUT_SLACK = 0.005      # seconds: a timeout this close to the cap's deadline is the cap's stop (R11-4)
 
 
 @dataclass
@@ -836,7 +822,8 @@ def _blocks(items, first=None):
 def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled, query, *,
             conf: Configuration = CONFIGURATIONS[1], clock=None, budget: float | None = None,
             bound: int | None = None, cursor=None, answered: int = 0, unknown: bool = False,
-            first_block: int | None = None, proposals_owed: bool = False, vector_cut: bool = False) -> Outcome:
+            first_block: int | None = None, proposals_owed: bool = False, unserved: bool = False,
+            vector_mode: str | None = None) -> Outcome:
     """Run the plan over every readable scope, eligibility first (§10.3).
 
     Candidates are ordered by their key, ``(commit position, revision)``, across every scope.
@@ -849,10 +836,11 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     ``first_block`` is a continuation's smaller first block: a window that a budget stop left with
     its first group undecided resumes at the same place with half its first block's groups, so
     each such continuation strictly progresses (F-I11AR2-05). ``query`` is the query vector, or a
-    function of the remaining-time function that computes it; ``proposals_owed`` makes a later
-    window the proposal window when the budget kept the earlier ones from serving any (R10-4);
-    ``vector_cut`` replays a page of a window whose query vector the cap cut, without a new
-    inference, so paging reproduces the window (R11-3)."""
+    function of the remaining-time function that computes it. ``proposals_owed`` makes a shrunk
+    window at the first cursor the proposal window when the budget kept the first from serving
+    any; past the first cursor no window serves proposals, and ``unserved`` makes it say that none
+    was served (R10-4, R12-1). ``vector_mode`` replays a page of this window: ``"cut"`` without a
+    new inference, ``"served"`` with the foreground limit only, so paging reproduces it (R11-3)."""
     tenant = committer.tenant_id
     clock = clock or time.monotonic
     engine_cap = min(CLASS_CAPS[request.consequence_class][0], WORK_BUDGET) if budget is None else budget
@@ -866,11 +854,13 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     current = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s", (tenant,)).fetchone()[0]
     out = Outcome(current if bound is None else bound, scopes, versions=_versions(conf))
     out.cursor, out.answered, out.carried_unknown = (tuple(cursor) if cursor is not None else None), answered, unknown
-    out.first_block, out.owed_in = first_block, proposals_owed
+    out.first_block, out.owed_in, out.unserved_in = first_block, proposals_owed, unserved
     after = out.cursor
-    # A window after the first: proposals and the query vector belong to the first window only,
-    # unless the budget kept every earlier window from serving them (R10-4).
-    later = (after is not None or first_block is not None) and not proposals_owed
+    # A window after the first: proposals and the query vector belong to the first window only.
+    # A shrunk window still at the first cursor, after a first window whose proposals the budget
+    # cut, serves them: nothing has been released before it (R10-4). Past the first cursor no
+    # window does, since an exact item released earlier could then be proposed (R11-1, R12-1).
+    later = (after is not None or first_block is not None) and not (proposals_owed and after is None)
 
     def budget_only(_refs=()):
         return "work_budget" if clock() >= deadline else None
@@ -945,8 +935,6 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
         if after is None or key > after:
             items.append((*key, -1, "coordination", r.scope, r))
     items.sort(key=lambda item: item[:4])
-    out.stream_end = items[-1][:3] if items else after      # where a proposals-only window starts (R11-2)
-    out.empty_stream = not items
     blocks = list(_blocks(items) if first_block is None else _blocks(items, first_block))
     plans, stopped_early, budget_block = {}, False, None
     lexical_plans = {m.name: lexical.compile_plan(m.predicate, "und") for m in compiled.members
@@ -1187,15 +1175,26 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     # The query vector is computed here, after the exact routes, with what they left of the cap.
     if later:
         vector, reason, used = None, "first_window_only", 0
-    elif vector_cut:
-        vector, reason, used = None, "work_budget", 0
+    elif vector_mode == "cut":
+        vector, reason, used = None, "work_budget", 0          # a page replays its window's cut
+    elif not callable(query):
+        vector, reason, used = query
+    elif vector_mode == "served":
+        vector, reason, used = query(None)                     # a page recomputes the served vector
     else:
-        vector, reason, used = query(lambda: deadline - clock()) if callable(query) else query
-    out.vector_cut = not later and vector is None and reason == "work_budget"
+        vector, reason, used = query(lambda: deadline - clock())
+    if not later:
+        out.vector_mode = "cut" if vector is None and reason == "work_budget" else "served" if vector is not None \
+            else None
     out.internal_tokens = used
     if reason == "internal_tokens":
         out.events.append("internal_tokens")
-    if later:
+    if later and unserved:
+        # No window of this search served proposals: the budget cut them in the first (R12-1).
+        out.similarity = {"status": "unevaluated", "reason": "first_window_cut", "k": K}
+        out.skipped.append({"route": "similarity", "scope": None, "part": "A", "spans": None,
+                            "reason": "first_window_cut"})
+    elif later:
         # Proposals are served with the first candidate window only (R-17).
         out.similarity = {"status": "first_window_only", "reason": None, "k": K}
     elif vector is None:
@@ -1288,11 +1287,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             else:
                 unconfirmed.append((score, locator))
         # While generation was cut short, a proposal's record may be an exact item of a later
-        # window, and in a window after a cursor (owed proposals, R10-4) of an earlier one: it is
-        # confirmed against the exact plan before it is proposed (N-3, R11-1).
+        # window: it is confirmed against the exact plan before it is proposed (N-3).
         exact_later, uncertain, reasons = _exact_elsewhere(
             snapshots, full, jobs, compiled, plans, unconfirmed, out, budget_only) \
-            if out.capped or stopped_early or after is not None else (set(), set(), set())
+            if out.capped or stopped_early else (set(), set(), set())
         unconfirmed_withheld = 0
         for score, locator in unconfirmed:
             revisions = {locator.revision} | ({locator.rendering} if locator.rendering else set())
@@ -1310,7 +1308,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
             out.skipped.append({"route": "similarity", "scope": None, "part": "proposals", "spans": None,
                                 "chunks": unconfirmed_withheld, "reason": reason})
             note(reason)
-    # Proposals the budget kept from the proposal window are owed to the next window (R10-4).
+    # Proposals the budget kept from the proposal window: owed to a shrunk window at the first
+    # cursor, otherwise stated as never served by every later window (R10-4, R12-1).
     out.proposals_owed = not later and not out.proposals and (
         (vector is None and reason == "work_budget")
         or any(p["route"] == "similarity" and p["reason"] == "work_budget" for p in out.skipped))
@@ -1530,7 +1529,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     continuation = args.get("continuation_token")
     minimum = args.get("min_position")
     start, cursor, answered, expected, bound, unknown = (0, 0), None, 0, None, None, False
-    floor, first_block, owed, cut = None, None, False, False
+    floor, first_block, owed, unserved, mode = None, None, False, False, None
     if minimum is not None:
         floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)
     if continuation is not None:
@@ -1543,7 +1542,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                                          and is_id(mark[1]) and is_id(mark[2])))
                 or type(page.get("u", False)) is not bool
                 or not (page.get("b") is None or (type(page["b"]) is int and page["b"] >= 1))
-                or page.get("q", 1) != 1 or page.get("v", 1) != 1):
+                or any(page.get(k, 1) != 1 for k in ("q", "x", "v", "w")) or ("v" in page and "w" in page)):
             raise UpmsError("position_unsatisfied", reason="token")
         with read_snapshot(committer.conninfo) as conn:
             plan = load_plan(conn, committer, caller, page.get("p"))
@@ -1561,7 +1560,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                 scopes=list(token.scopes), position=bound))
         start, answered, expected, unknown = (page["e"], page["s"]), page["n"], page.get("f"), page.get("u", False)
         cursor = tuple(page["c"]) if page.get("c") is not None else None
-        first_block, owed, cut = page.get("b"), "q" in page, "v" in page
+        first_block, owed, unserved = page.get("b"), "q" in page, "x" in page
+        mode = "cut" if "v" in page else "served" if "w" in page else None
         request, compiled = plan.request, plan.compiled
     else:
         reissue = args.get("plan_ref")
@@ -1592,12 +1592,14 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             # Each build, a reassembled one too, runs under the class's whole engine cap (R10-7).
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
                               bound=bound, cursor=cursor, answered=answered, unknown=unknown,
-                              first_block=first_block, proposals_owed=owed, vector_cut=cut)
+                              first_block=first_block, proposals_owed=owed, unserved=unserved,
+                              vector_mode=mode)
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             proposals = order_proposals(outcome.proposals)
             fingerprint = hashlib.sha256(render({
                 "cursor": list(cursor) if cursor else None, "first_block": first_block, "owed": owed,
+                "unserved": unserved,
                 "exact": [h.revision for h in ordered],
                 "proposals": [p.ref for p in proposals],
                 "events": outcome.events}).encode("utf-8")).hexdigest()
@@ -1832,12 +1834,17 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         if outcome.first_block is not None and "b" not in extra:
             extra = {**extra, "b": outcome.first_block}     # the same window, paged (F-I11AR2-05)
         same = "f" in extra          # a page of this same window
-        if "q" not in extra:
-            # Paged, the window keeps its own proposal role; a next window owes them if this one did.
-            if (outcome.owed_in if same else outcome.proposals_owed):
-                extra = {**extra, "q": 1}
-        if same and outcome.vector_cut:
-            extra = {**extra, "v": 1}    # a page replays the cut, not a new inference (R11-3)
+        if same:
+            # A page keeps its window's roles, and replays its query vector (R11-3).
+            marks = {"q": outcome.owed_in, "x": outcome.unserved_in,
+                     "v": outcome.vector_mode == "cut", "w": outcome.vector_mode == "served"}
+        else:
+            # The next window: a shrunk one at the first cursor owes the cut proposals; any window
+            # past it says none was served (R10-4, R12-1).
+            unserved_next = outcome.unserved_in or outcome.proposals_owed
+            at_first = extra.get("c") is None
+            marks = {"q": outcome.proposals_owed and at_first, "x": unserved_next and not at_first}
+        extra = {**extra, **{k: 1 for k, on in marks.items() if on}}
         return tokens.issue(server_key, kind="continuation", tenant=tenant, principal=caller.principal,
                             scopes=sorted(outcome.scopes), position=outcome.position, bind=caller.session_id,
                             extra={k: v for k, v in extra.items() if v is not None or k == "c"})
@@ -1866,13 +1873,6 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
             # same place with a smaller first block, releasing nothing twice (F-I11AR2-05).
             extra = {"op": "search", "p": plan.plan_id, "c": list(cursor) if cursor else None, "e": 0, "s": 0,
                      "n": outcome.answered + len(ordered), "u": _unknown_so_far(outcome), "b": outcome.shrink}
-        elif outcome.proposals_owed and not outcome.generation_stopped and not (outcome.owed_in and outcome.empty_stream):
-            # Every exact item is released, but the cap cut the proposals: one proposals-only window
-            # after the stream's end serves them, confirmed against the exact plan; if the cap cuts
-            # them there too, the search ends with similarity unevaluated (R11-2).
-            extra = {"op": "search", "p": plan.plan_id, "c": list(outcome.stream_end) if outcome.stream_end else None,
-                     "e": 0, "s": 0, "n": outcome.answered + len(ordered), "u": _unknown_so_far(outcome),
-                     "b": outcome.first_block}
         else:
             extra = None
         if extra is not None:
