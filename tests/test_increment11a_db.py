@@ -1527,6 +1527,29 @@ class AstraThree(SearchCase):
             self.assertEqual(state, ("unevaluated", "first_window_unevaluated", ["first_window_unevaluated"]), states)
         self.assert_never_both(windows, revisions)
 
+    def test_R16A_1_a_segment_read_to_its_end_without_a_vector_is_partial_for_later_windows(self):
+        w = word()
+        revisions = self.corpus(w)
+        native = search.similarity.published_vectors
+
+        def vectors(*args, **kwargs):
+            for segment, problem, rows in native(*args, **kwargs):
+                # Read to its end, no row eligible: evaluated, if vacuously.
+                yield segment, problem, (rows if problem is not None else iter(()))
+            yield None, "missing", ()
+        with patch.object(search, "CANDIDATE_CAP", 2), patch.object(search.similarity, "published_vectors", vectors):
+            _, first, _ = self.search(query_text=w, page_size=1)
+            self.assertEqual(self.similarity_of(first), ("partial", None, ["missing"]))
+            self.assertEqual(first["groups"]["similarity_only"], [])
+            windows = self.walk_checked(first)
+        # A segment read to its end counts as evaluated, so later windows say partial (R16A-1).
+        states = [self.similarity_of(window) for window in windows]
+        later = [s for s in states if s[1] is not None]
+        self.assertGreaterEqual(len(later), 3, states)
+        for state in later:
+            self.assertEqual(state, ("partial", "first_window_partial", ["first_window_partial"]), states)
+        self.assert_never_both(windows, revisions)
+
 class AstraThreeServed(SearchCase):
     """R16-2: a partly read proposal window that served proposals, in a tenant of its own, so only
     the three similar records are proposed and the walk stays within the task allowance."""

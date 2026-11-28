@@ -742,3 +742,12 @@ Notes on the tests:
 - **`AstraThreeServed` has a class of its own.** In `AstraThree`'s shared tenant, the proposal window paged through up to 50 proposals one at a time, and the walk ran out of the session's task allowance at the 23rd call.
 - **`walk_checked`** fails at the first refused or envelope-only call, with its envelope.
 - **Re-anchored.** `c11a_r15_fingerprint_without_similarity` is re-anchored to the three-line similarity field.
+
+**Round sixteen's addendum** (`workplans/active/UPMS_Slice_1a_Core_Increment_11a_Repairs_16_Claude_Review_Addendum.md`, Claude, not independent) recommended PASS for both F-I11AR3 repairs and found R16-1 to R16-4 repaired. Its one new Low finding:
+
+| Finding | Test | Mutants |
+| --- | --- | --- |
+| R16A-1 a scope whose segment is read to its end without an eligible vector is evaluated, if vacuously, so later windows say `first_window_partial` | `AstraThree.test_R16A_1_a_segment_read_to_its_end_without_a_vector_is_partial_for_later_windows` | `c11a_r16a_reached_at_end` |
+
+- **Whole suite at `263a629`:** 965 tests OK (`.dev/logs/wt11a_unix9.log`).
+- **Run:** `AstraThree`, 5 tests OK (`.dev/logs/i11r_r18_mod.log`); the mutant is killed by its intended test (`tests/review_mutants_result_increment_11a_r18.md`).
