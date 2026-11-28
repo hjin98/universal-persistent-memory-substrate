@@ -222,6 +222,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Architecture_Manual_Review_Candidate_6_25.md` | Manual, review candidate 6.25 (core) | Core 6.21 with §10.4 split into assembled and tool-mediated modes, §14.1 mode per runtime, §14.2 context row, T169 to T173; **technical PASS** with D2 1.11 (`UPMS_Candidate_6_25_Independent_Review.md`); **ratified, accepted-current** with the unchanged annexes |
 | `UPMS_Architecture_Manual_Review_Candidate_6_22.md` to `_6_24.md`, with change histories `UPMS_Architecture_Manual_Candidate_6_22_` to `_6_25_Change_History.md` (A.32 to A.35) | Superseded core candidates | Revisions 6.22 to 6.24 and the change maps to 6.25 |
 | `UPMS_Retrieval_Method_D2_Candidate_1_11.md` | D2 candidate 1.11 | D2 1.7 with reference tokens, content and envelope sizes with units, per-response limits in tool-mediated mode and context cost per task (§10.7); **technical PASS** with core 6.25; F625-01 editorial debt (D-135); **ratified, accepted-current** |
+| `UPMS_Retrieval_Method_D2_Candidate_1_12.md` | D2 candidate 1.12 | D2 1.11 with the structure part `G` (D-186): `C` stays the memory text, `G` is bounded per class and enters `X` and the task budget's returned-context component; not reviewed |
+| `UPMS_Retrieval_Method_D2_Candidate_1_12_Change_History.md` | Change map | D2 1.11 → 1.12 |
 | `UPMS_Retrieval_Method_D2_Candidate_1_8.md` to `_1_10.md`, with change histories `_1_8_` to `_1_11_Change_History.md` | Superseded D2 candidates | Revisions 1.8 to 1.10 and the change maps to 1.11 |
 | `UPMS_Review_Request_Candidate_6_22.md` to `_6_25.md`, `UPMS_Candidate_6_22_Independent_Review.md` to `_6_25_Independent_Review.md` | Review requests and records (outside the Claude family) | Codex (same reviewer, not blind): NO-PASS for 6.22 to 6.24 with D2 1.8 to 1.10; PASS for core 6.25 with D2 1.11 |
 | `UPMS_Gate0_Probe_P11_OMP_2026-11-06_Revision_3.md` | Probe evidence record | P-11: the OMP harness as an assembled-mode candidate; scripts and outputs in `probes/gate0/`; revisions 1 and 2 and the change maps are kept beside it |
@@ -461,6 +463,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_51_Change_History.md` | Change map | D4 0.50 → 0.51 |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_53.md` | Evidence specification candidate | Evidence 1.53: BK-11 checkpoints C1 to C4, scratch branch oracle, P planted before its canonical commit, start-up trace against the mutant |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_53_Change_History.md` | Change map | Evidence 1.52 → 1.53 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_52.md` | D4 specification candidate | D4 0.52: owner decisions D-186 to D-190; a `search` answer's memory text and bounded structure part (§10.10), `plan_ref` (§10.1), the engine cap over inference per build (§10.3 step 7), the terminal window's escalating re-issue and no similarity past the first cursor (§16), readings R-27 to R-33; not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_52_Change_History.md` | Change map | D4 0.51 → 0.52 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_54.md` | Evidence specification candidate | Evidence 1.54: bound with D4 0.52 and D2 1.12; T17 and CM-5 count memory text and structure apart; cases Q3-1 to Q3-5; Appendix B rows for D4 0.52; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_54_Change_History.md` | Change map | Evidence 1.53 → 1.54 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
