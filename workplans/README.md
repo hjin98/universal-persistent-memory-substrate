@@ -515,6 +515,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_61_Change_History.md` | Change map | D4 0.60 → 0.61 |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_63.md` | Evidence specification candidate | Evidence 1.63: bound with D4 0.61; T159, X31(n) and C-10.7-3 restated for D-196, SUPP-1 and C-12.4-1 no longer name `discover` samples; Appendix B's counts unchanged; Claude review repaired, not independently reviewed |
 | `UPMS_D4_0_61_Evidence_1_63_Increment_11b_Claude_Review.md` | Review record (Claude, not independent) | First drafts of D4 0.61 and evidence 1.63 (`b3366b9`) and 11b at `ecbcf7d`: F1 (annex T159 unnamed), F2 ("structure part" undefined for `discover`), F3 to F5 (Low); all repaired, the drafts rebuilt before any independent review; no SERIOUS CHALLENGE |
+| `UPMS_Review_Request_D4_0_61_Evidence_1_63_Increment_11b_Independent_5.md` | Review request (to Astra) | D4 0.61, evidence 1.63 and 11b at `dce85c8` (D-196 realized, D-195 ratified); round five |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_63_Change_History.md` | Change map | Evidence 1.62 → 1.63 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
