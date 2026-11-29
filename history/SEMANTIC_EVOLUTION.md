@@ -516,3 +516,19 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the owner's rulings D-186 to D-190 on Owner Questions 17 and 18, after SC-R10-A and SC-R10-B.
 - **Affected:** core §§10.4.2 and 14.2 and test T169; D2's `X` and task budget; D4 §§10.3, 10.6 and 10.10 and readings R-27 to R-37; evidence C-10.3 rows. D1 1.22, annexes 6.28 and 6.7, bench plan 1.2 and profile 0.60 are unchanged.
 - **Disposition:** ratified by the owner on 28 November 2026 with increment 11a accepted at `fdf9689` (D-191, D-192, `UPMS_Owner_Ratification_Core_6_30_D2_1_14_D4_0_58_Evidence_1_60_2026-11-28.md`). This followed two Claude reviews and Astra rounds four to nine, the last PASS and PASS (`UPMS_Slice_1a_Core_Increment_11a_Repairs_Independent_9_Astra_Review.md`). The recovery defects that other operations carry are routed (Owner Questions 19 §3), and C-10.3-22 stays partial.
+
+## `discover` re-issues by reference, bounds its filters and proposes nothing without query text (29 November 2026)
+
+- **Previous:** D4 0.58 §10.7 had no `plan_ref` for `discover` and left its filters unbounded. A recovery that copied the caller's filters could exceed the 256-token envelope, and the envelope then dropped the only call (F-I11B-01). §10.7 and annex R14 item 1 also asked for "at most 5 similarity proposals, labeled" and hub orientation. A proposal is defined only against a query vector, and `discover` has no query text (SC-11B-01).
+- **Replacement:**
+  - **D4 0.60 and evidence 1.62 (D-193, D-194):**
+    - `discover` re-issues a recorded plan by `plan_ref`, and that re-issue is its recovery;
+    - filters are at most 256 reference tokens in their normalized JSON, judged again for stored plans;
+    - every offered `discover` call stays within the bound.
+  - **D-196:**
+    - no similarity proposals without query text, stated as `not_evaluated`, `no_query_text`;
+    - hub orientation is served by `get_overview` and named, labeled, in the `discover` answer;
+    - this is the owner's reading of annex R14 item 1 for Slice 1a-core.
+- **Trigger:** Astra's F-I11B-01, Claude's SC-11B-01, and the owner's rulings on Owner Questions 20 and 21.
+- **Affected:** D4 §10.7 and readings R-33, R-37 and R-38; evidence Q3-8, X31(n), T159 and rows C-10.7. D1 1.22, D2 1.14, core 6.30 and annexes 6.28 and 6.7 are unchanged; the annex is to state the R14 reading at its next revision.
+- **Disposition:** D4 0.60 and evidence 1.62 were ratified by the owner on 29 November 2026 (D-195, `UPMS_Owner_Ratification_D4_0_60_Evidence_1_62_2026-11-29.md`), after Astra rounds three and four, the last PASS for the texts. D-196 is ruled. D4 0.61 and evidence 1.63, which are to state it, bind only when ratified.
