@@ -510,6 +510,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_62.md` | Evidence specification candidate | Evidence 1.62: bound with D4 0.60; Q3-8 discriminates snapshot, eligibility, task, the clipped allowance and stored filters, with self-built boundary filters (F-I11BR3-03, -04); not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_62_Change_History.md` | Change map | Evidence 1.61 → 1.62 |
 | `UPMS_Review_Request_D4_0_60_Evidence_1_62_Increment_11b_Independent_4.md` | Review request (to Astra) | D4 0.60, evidence 1.62 and 11b at `20ec19f` (round three repaired); round four, delta |
+| `UPMS_D4_0_60_Evidence_1_62_Increment_11b_Independent_4_Astra_Review.md` | Review record (OpenAI Astra) | **(a) PASS** for D4 0.60 and evidence 1.62 as fit for owner ratification; **(b) NO-PASS** for 11b at `20ec19f` pending a completed whole suite, SC-11B-01 and ratification; F-I11BR3-01 to -04 resolved; F-I11BR4-01 Low, nonblocking (cross-task test oracle) |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
