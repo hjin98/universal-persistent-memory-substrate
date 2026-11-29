@@ -547,6 +547,11 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_68.md` | Evidence specification candidate | Evidence 1.68: bound with D4 0.66; Q3-9 (m) and (n); new row C-10.10-21; Appendix B recounted (781); not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_68_Change_History.md` | Change map | Evidence 1.67 → 1.68, 7 edits |
 | `UPMS_Review_Request_D4_0_66_Evidence_1_68_Independent_5.md` | Review request | Astra's independent round five of the recovery-fit texts, D4 0.66 and evidence 1.68 (delta) |
+| `UPMS_D4_0_66_Evidence_1_68_Independent_5_Astra_Review.md` | Independent review record (Astra) | NO-PASS for D4 0.66 and evidence 1.68: SC-D466-01 Medium (a positive allowance below the smallest page), F-D466-01 (structure-only `search` at zero `max_content`), F-D466-02 (undefined coverage bound); F-D465-01 partly repaired; repaired in D4 0.67 and evidence 1.69 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_67.md` | D4 specification candidate | D4 0.67: the task allowance judged first for every operation (escalation); zero `max_content` gets the recovery directly; `coverage_unavailable` only for unreadable coverage; not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_67_Change_History.md` | Change map | D4 0.66 → 0.67, 7 edits |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_69.md` | Evidence specification candidate | Evidence 1.69: bound with D4 0.67; Q3-9 (o) escalation, (m) empty `search`, (n) coverage per D4 0.67; C-10.10-21 restated; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_69_Change_History.md` | Change map | Evidence 1.68 → 1.69, 6 edits |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
