@@ -529,16 +529,22 @@ def _offer(txn, caller, scope, kind, key, semantic, tags, unevaluated=None, appl
     return {"offer": offer}
 
 
-def _load_offer(conn, committer, caller, offer_id):
+def _load_offer(conn, committer, caller, offer_id, *, by_reference=False):
+    refused = UpmsError("not_found_or_unauthorized") if by_reference else _invalid("key_offer")
     if not is_id(offer_id) or conn.execute(
             "SELECT 1 FROM canonical.idempotency WHERE tenant_id = %s AND principal = %s"
             " AND operation = 'record_coordination' AND result_ref = %s AND outcome = 'committed'",
             (committer.tenant_id, caller.principal, offer_id)).fetchone() is None:
-        raise _invalid("key_offer")
+        raise refused
+    if by_reference and conn.execute(
+            "SELECT 1 FROM canonical.release WHERE tenant_id = %s AND key_offer_ref = %s"
+            " AND principal = %s AND session_id IS NOT DISTINCT FROM %s LIMIT 1",
+            (committer.tenant_id, offer_id, caller.principal, caller.session_id)).fetchone() is None:
+        raise refused
     result = committer.open_result(conn, offer_id)
     offer = result.get("offer")
     if offer is None or offer["session_id"] != caller.session_id:
-        raise _invalid("key_offer")
+        raise refused
     return result
 
 
@@ -553,6 +559,12 @@ def continued_offer(committer, server_key, caller, continuation):
     return CommitResult(None, "committed", result, True, offer_id)
 
 
+def referenced_offer(committer, caller, offer_id):
+    with reads_snapshot(committer) as conn:
+        result = _load_offer(conn, committer, caller, offer_id, by_reference=True)
+    return CommitResult(None, "committed", result, True, offer_id)
+
+
 def _admit_offer(txn, caller, scope, kind, key, offer_id):
     offer = _load_offer(txn.conn, txn._committer, caller, offer_id)["offer"]
     if (offer["scope"], offer["kind"], offer["key"]) != (scope, kind, key):
@@ -561,7 +573,7 @@ def _admit_offer(txn, caller, scope, kind, key, offer_id):
         txn.conn, txn._committer, caller, kind, set(offer["similar_open_records"]))}
     pages = txn.conn.execute(
         "SELECT released_revisions FROM canonical.release WHERE tenant_id = %s AND key_offer_ref = %s"
-        " AND principal = %s AND session_id IS NOT DISTINCT FROM %s",
+        " AND principal = %s AND session_id IS NOT DISTINCT FROM %s AND entry_kind = 'content'",
         (txn.tenant_id, offer_id, caller.principal, caller.session_id)).fetchall()
     if not pages or not current <= {revision for (page,) in pages for revision in page}:
         raise _invalid("key_offer_incomplete")
@@ -734,6 +746,9 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
     with reads_snapshot(committer) as conn:
         scopes = reads.readable_scopes(conn, tenant, caller)
         authz.require_scope(conn, caller, scope, "r")
+    task_args = {"task_ref": task_ref} if task_ref is not None else {}
+    recovery = [{"tool": "upms_record_coordination",
+                 "args": {"offer_ref": offer_id, "max_content": CLASS_LIMITS["recall"], **task_args}}]
     start, expected = 0, None
     if continuation is not None:
         token = tokens.verify(server_key, continuation, kind="continuation", tenant=tenant,
@@ -770,7 +785,7 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
 
         fit = reads.fit_page(delivery.sizer, bound, start, total, page)
         if fit is None:
-            raise NothingFits([], {"returned": 0, "total": total, "remaining": total - start})
+            raise NothingFits(recovery, {"returned": 0, "total": total, "remaining": total - start})
         end, (result, text, token, counts) = fit
         refs = list(dict.fromkeys(ref for _, sources in items[start:end] for ref in sources))
 
@@ -784,12 +799,15 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
             if fresh != offer or current_print != fingerprint:
                 raise release.Reassemble()
 
-        return Content(text, refs, "cut" if token else "complete", None, counts, result=result,
+        calls = [{"tool": "upms_record_coordination",
+                  "args": {"continuation_token": token, **task_args}}] if token else []
+        return Content(text, refs, "cut" if token else "complete", None, counts, calls, result=result,
                        key_offer_ref=offer_id, validate=validate)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
                          operation="record_coordination", class_limit=CLASS_LIMITS["recall"],
-                         max_content=max_content, task_ref=task_ref, scopes=scopes, home_scope=scope, build=build)
+                         max_content=max_content, task_ref=task_ref, scopes=scopes, home_scope=scope, build=build,
+                         budget_next_calls=recovery, budget_key_offer_ref=offer_id)
 
 
 LINE_RELATION_LIMIT = 8

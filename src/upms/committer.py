@@ -370,6 +370,10 @@ class Committer:
         preview = result.get("preview") or result.get("fresh_preview")
         offer = result.get("offer")
         related = {row[1] for row in preview["visible"]} if isinstance(preview, dict) else set()
+        binding = None
+        if isinstance(preview, dict) and "actor_session" in preview:
+            binding = {k: preview[k] for k in ("scope", "selection", "digest", "bulk", "actor_session")}
+            binding.update(principal=principal, requires_release=True)
         if isinstance(offer, dict):
             related.update(offer["similar_open_records"])
             if "key_id" in offer["key"]:
@@ -377,7 +381,7 @@ class Committer:
         txn.insert("result_record", {
             "result_id": result_id, "operation": operation, "outcome": outcome,
             "related_revisions": sorted(related),
-            "error_code": error_code,
+            "error_code": error_code, "deletion_binding": binding,
             "deletion_receipt": deletion_receipt, "sealed": sealed})
         txn.insert("idempotency", {
             "principal": principal, "request_ref": ref, "operation": operation,

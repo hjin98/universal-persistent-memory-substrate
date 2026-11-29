@@ -187,7 +187,8 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
            items: list[str], plan_ref: str | None = None, release_id: str | None = None,
            sizes: Sizes | None = None, allowance: Allowance | None = None,
            require_all: bool = False, hub_lines: list[str] | None = None,
-           key_offer_ref: str | None = None, validate: Callable | None = None) -> dict:
+           key_offer_ref: str | None = None, validate: Callable | None = None,
+           deletion_preview_ref: str | None = None) -> dict:
     """Commit the release record for ``items`` (record revisions) under ``held`` (§13.1, §13.2).
 
     Each item must still be readable by the caller at this commit; an item that
@@ -205,7 +206,7 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
     try:
         return _internal(committer, lambda txn: _commit(txn, held, caller, operation, items, plan_ref,
                                                         release_id, sizes, allowance, require_all,
-                                                        hub_lines, key_offer_ref, validate))
+                                                        hub_lines, key_offer_ref, validate, deletion_preview_ref))
     except UpmsError:
         raise
     except psycopg.Error:
@@ -215,7 +216,7 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
 def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: list[str],
             plan_ref: str | None, release_id: str | None, sizes: Sizes | None,
             allowance: Allowance | None, require_all: bool, hub_lines: list[str] | None,
-            key_offer_ref: str | None, validate: Callable | None) -> dict:
+            key_offer_ref: str | None, validate: Callable | None, deletion_preview_ref: str | None) -> dict:
     state, scopes, recorded, _ = _state(txn.conn, txn.tenant_id, held.right_id)
     if state != "held":
         raise UpmsError("release_revoked")
@@ -254,7 +255,7 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
             raise Overdrawn(left)
     release_id = release_id or new_id()
     _release_row(txn, release_id, sorted(scopes)[0], caller, operation, "content", released, plan_ref,
-                 sizes, allowance, hub_lines, key_offer_ref)
+                 sizes, allowance, hub_lines, key_offer_ref, deletion_preview_ref)
     txn.conn.execute("UPDATE canonical.release_right SET state = 'committed', release_id = %s"
                      " WHERE right_id = %s", (release_id, held.right_id))
     return {"release_id": release_id, "released": released,
@@ -264,7 +265,7 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
 def _release_row(txn: Txn, release_id: str, home_scope: str, caller: authz.Caller, operation: str,
                  kind: str, released: list[str], plan_ref: str | None, sizes: Sizes | None,
                  allowance: Allowance | None, hub_lines: list[str] | None = None,
-                 key_offer_ref: str | None = None) -> None:
+                 key_offer_ref: str | None = None, deletion_preview_ref: str | None = None) -> None:
     txn.insert("record", {"revision_id": release_id, "logical_id": release_id, "kind": "release",
                           "home_scope": home_scope, "owner": caller.principal, "schema_version": 1,
                           "source_classes": ["M"] if caller.session_id else ["A"]})
@@ -275,6 +276,8 @@ def _release_row(txn: Txn, release_id: str, home_scope: str, caller: authz.Calle
         row["released_hub_lines"] = hub_lines
     if key_offer_ref is not None:
         row["key_offer_ref"] = key_offer_ref
+    if deletion_preview_ref is not None:
+        row["deletion_preview_ref"] = deletion_preview_ref
     if sizes is not None:
         row.update(c_ref=sizes.c_ref, e_ref=sizes.e_ref, size_unit=sizes.unit, g_ref=sizes.g_ref)
     if allowance is not None:
@@ -284,7 +287,8 @@ def _release_row(txn: Txn, release_id: str, home_scope: str, caller: authz.Calle
 
 def account(committer: Committer, *, caller: authz.Caller, operation: str, home_scope: str,
             release_id: str, e_ref: int, unit: str, allowance: Allowance | None = None,
-            validate: Callable | None = None) -> dict:
+            validate: Callable | None = None, deletion_preview_ref: str | None = None,
+            key_offer_ref: str | None = None) -> dict:
     """A size-only accounting entry for a result without memory content (§13.1): no item,
     ``C_ref`` 0 and the envelope's ``E_ref``. If it cannot commit, the caller gets
     ``release_unavailable`` and nothing else."""
@@ -293,7 +297,8 @@ def account(committer: Committer, *, caller: authz.Caller, operation: str, home_
         if validate is not None:
             validate(txn)
         _release_row(txn, release_id, home_scope, caller, operation, "size_only", [], None,
-                     Sizes(0, e_ref, unit), allowance if caller.session_id is not None else None)
+                     Sizes(0, e_ref, unit), allowance if caller.session_id is not None else None,
+                     deletion_preview_ref=deletion_preview_ref, key_offer_ref=key_offer_ref)
         return {"release_id": release_id, "position": txn.position}
     try:
         return _internal(committer, fn)

@@ -955,17 +955,16 @@ The search-side items, repaired after 11a was merged at `fdf9689` (D-189) and li
 
 ### Increment 11c recovery fit
 
-`tests.test_increment11c_db` implements RF-1 under D-199 and Rule R. It uses the daemon, the script's MCP argument conversion, PostgreSQL release accounting and the pinned `o200k_base` tokenizer. The limits are checked on the rendered envelope, including a task reference measuring exactly 32 tokens as a JSON string.
+Evidence 1.66 Q3-9 (RF-1) exercises D4 0.64. `tests.test_increment11c_db` uses the daemon, MCP argument conversion, PostgreSQL release accounting and the pinned tokenizer. `tests.test_restore_assembly.PreviewReferenceRestore` and `PreviewReferenceContained` use the local archive/replica restore fixture with resumable per-session binding and the pinned tokenizer in both daemons.
 
-| RF-1 branch | Evidence |
+| Q3-9 branch | Evidence |
 | --- | --- |
-| (a) Large explicit preview | 180 targets, envelope-only recovery by reference, first page followed by continuations, confirmation capability on the final page and successful scheduling. |
-| (b) Confirmation's fresh preview | Selection changes between preview and confirmation. The envelope recovery serves the recorded fresh preview with `preview_changed`, and its final token can be confirmed. |
-| (c) Preview continuation | A nonfitting later page offers a compact recovery that begins at the original first page. |
-| (d) Deletion status | A nonfitting later page restarts status. The scheduled cancellation's fresh-preview call keeps the task, and its nonfitting delivery recovers by reference. |
-| (e) Preview reference | Other session, other principal, absent and non-preview references receive the same refusal. Mixed arguments are refused. Re-delivery rechecks eligibility and leaves the result-record count unchanged. An accounting failpoint leaves the reference unavailable until a successful retry. |
-| (f) Task attribution | Event expansion recovery and continuation, overview/context layer and content-limit fallbacks, and scan expiry with no fitting partial projection keep the task and charge delivered content to it. The access explanation's fallback uses the same task key and consumes zero content allowance. |
-| (g) History and evidence | The continuation stays in the result. Recovery drops the token, keeps the task, fits, and begins at the first page. |
-| (h) Task-reference boundary | A 33-token escaped reference shorter than 128 characters is refused alike by both `explain_access` and `search`. |
+| (a)–(c) Preview recovery | 180 explicit targets, compact recovery by reference, first-page restart and a final-page-only token. Each re-delivered page leaves deletion, schedule, barrier, result and idempotency state unchanged. A changed confirmation uses its stored fresh preview. |
+| (d) Deletion status | Cut-page restart, task-bound fresh-preview retrieval, and both complete paths to the cancelled schedule's fresh preview. Every page checks unchanged schedule state and stored-result bytes. |
+| (e), (i) Preview admission | Unknown, non-preview and foreign references have the same refusal. Invalid pairings are rejected first, including with foreign references. Revoking target visibility or adding an authored descendant yields `preview_changed` with no token. |
+| (f)–(h) Reads | Task-bound expansion and overview fallbacks. History and evidence restart, retain the cut token, and offer executable continuations at the served layer. A 33-token escaped reference is refused by access explanation and search. |
+| (j1)–(j4) Restore | Proven restore resumes a surviving session with replacement credentials. The surviving preview re-delivers and the result missing since restore is refused. Old credentials fail authentication. A new session before review of an unproven restore receives `scope_contained`. |
+| (k) Call matrix | Each offered call uses its emitted arguments. The named task's allowance and release ledger are compared with the default task. Access explanation accounts to the named task with zero content. For otherwise omitted continuations the case widens the envelope cap. See I-214 for reachability. |
+| (l) Key offer | A compact recovery publishes `offer_ref`. Its verbatim continuations count toward the second call, and every re-delivered page leaves non-release state unchanged. Foreign, unknown and non-offer references are rejected. Mixed arguments are checked first. |
 
-C-10.3-22 gains evidence for recovery fit and task attribution on the listed operations. C-10.3-21 gains the escaped-bound and over-bound checks for these routes. Continuation calls may be omitted under the C-10.3-23 rule. CM-7 is exercised by `tests.test_skeleton.Tokenizer` for both MCP tool configurations. The `c11c_` definitions in `tests/review_mutants.py` map each deliberate regression to its intended RF-1 assertion. See `tests/review_mutants_result_increment_11c.md` for the run.
+This covers C-10.3-21, C-10.3-22, C-12.1-25 and C-12.6-31 under Q3-9, with cut-token retention under C-10.3-23. CM-7 measures both MCP tool configurations. The `c11c_` mutants and their intended assertions are linked in `tests/review_mutants_result_increment_11c.md`.

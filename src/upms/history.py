@@ -27,7 +27,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
         raise UpmsError("plan_invalid", reason="argument")
     if not is_id(identity):
         raise UpmsError("not_found_or_unauthorized")
-    detail = reads.served_layer(args.get("detail"), reads.LAYERS if history else ("full",), "index")
+    detail = reads.served_layer(args.get("detail"), reads.LAYERS, "index") if history else "full"
     minimum = args.get("min_position")
     if minimum is not None:
         minimum = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant,
@@ -43,7 +43,9 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
         token = tokens.verify(server_key, args["continuation_token"], kind="continuation",
                               tenant=tenant, principal=caller.principal, bind=caller.session_id)
         extra = token.extra or {}
-        if extra.get("selection") != selection or type(extra.get("start")) is not int:
+        previous = extra.get("selection")
+        legacy_evidence = not history and previous == [operation, identity, "index", args.get("task_ref")]
+        if (previous != selection and not legacy_evidence) or type(extra.get("start")) is not int:
             raise UpmsError("position_unsatisfied", reason="token")
         start, fingerprint = extra["start"], extra.get("fingerprint")
     with reads.read_snapshot(committer.conninfo) as conn:

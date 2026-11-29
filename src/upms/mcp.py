@@ -141,7 +141,7 @@ TOOLS = [
          "key": {"description": "Label, key_id, label + language, or system + identifier."},
          "value": {}, "due": {}, "supersedes": {},
          "decision": {},
-         "key_offer_ref": {}, "key_choice": {"type": "object",
+         "offer_ref": {}, "key_offer_ref": {}, "key_choice": {"type": "object",
                            "description": "{reuse:key_id}, {supersede:revision}, or {new:{label,language}}"},
          **_WRITE_OPTIONS, **_READ_OPTIONS}}},
     {"name": "upms_close_coordination",
@@ -245,7 +245,8 @@ def tool_args(name: str, arguments: object) -> dict:
     if name in ("upms_save_note", "upms_add_rendering", "upms_save_checkpoint",
                 "upms_record_coordination", "upms_close_coordination",
                 *("upms_" + op for op in (*_LIFECYCLE_FIELDS, "delete_preview", "delete_confirm", "cancel_deletion"))) \
-            and "request_id" not in args and not (name == "upms_delete_preview" and "preview_ref" in args):
+            and "request_id" not in args and not (name == "upms_delete_preview" and "preview_ref" in args) \
+            and not (name == "upms_record_coordination" and ("offer_ref" in args or "continuation_token" in args)):
         args["request_id"] = new_id()
     return args
 

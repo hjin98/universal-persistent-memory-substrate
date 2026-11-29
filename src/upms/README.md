@@ -598,9 +598,11 @@ Increment 11b starts at `acce18d`, 11a's tip awaiting its independent review, un
 
 ### Increment 11c
 
-**I-214 · Recovery fit (D-199, Rule R, D4 §§10.3, 10.5–10.10, 12.6, 19 and R-32, R-36–R-38).** A recovery starts at the first page. Earlier pages may be sent and charged again. The shared MCP dispatch check measures the JSON string of a task reference using the reference tokenizer, with a 32-token limit alongside the operation's 128-character limit. The compact single-call recoveries below use fixed keys and operation or layer names, fixed-length identifiers, bounded numeric fields and one task reference. The RF-1 tests measure their actual envelopes at the escaped-string boundary. A continuation call may fall out of the envelope and be counted in `next_calls_omitted`. Its token remains in the result, and the caller passes the original `task_ref` if following the token directly.
+**I-214 · Recovery fit (D-199, D4 0.64 and evidence 1.66, D4 §§10.3, 10.5–10.10, 12.6, 19 and R-32, R-36–R-38).** A recovery starts at the first page. Earlier pages may be sent and charged again. The shared MCP dispatch check measures the JSON string of a task reference using the reference tokenizer, with a 32-token limit alongside the operation's 128-character limit. The compact single-call recoveries below use fixed keys and operation or layer names, fixed-length identifiers, bounded numeric fields and one task reference. The RF-1 tests measure their actual envelopes at the escaped-string boundary. A continuation call may fall out of the envelope and be counted in `next_calls_omitted`. Its token remains in the result, and the caller passes the original `task_ref` if following the token directly.
 
-`upms_delete_preview` accepts `preview_ref` with optional `task_ref`, `max_content`, `detail` and `continuation_token`. A reference names the existing sealed result for a preview, a confirmation that yielded a fresh preview, or a scheduled deletion's fresh preview. The accounting transaction records the principal and session binding on the first page or recovery that offers the reference. Completed previews retain their existing confirmation binding. A scheduled fresh preview uses the originating deletion's principal and session. Unknown, missing, foreign and non-preview records receive `not_found_or_unauthorized`. Other arguments, including `targets` and `request_id`, produce `plan_invalid{reason: argument}`. Reading a reference uses ordinary preview release, revalidates the recorded selection and eligibility, keeps a fresh preview's `preview_changed` status and issues a confirmation token on the completing page only. It records delivery against the requested task and reuses the existing result record.
+`upms_delete_preview` accepts `preview_ref` with optional `task_ref`, `max_content`, `detail` and `continuation_token`. It validates the argument shape before looking up the reference. Migration 24 records publication by reference on the canonical release, including on a size-only recovery. Each new preview stores its existing confirmation binding at result creation. Earlier published previews retain their legacy binding. Neither reference delivery nor scheduled fresh-preview retrieval writes a result or deletion record. Both recheck the recorded selection and eligibility and issue a confirmation token only on the final page. A fresh preview keeps its `preview_changed` status. A reference after proven restore requires both the preview and the resumed session to survive. A missing result receives the unknown-reference refusal. After an unproven restore, a readable contained home scope refuses the operation before reference lookup, including an unknown reference, because the earlier sessions have ended.
+
+`upms_record_coordination{offer_ref, task_ref?, max_content?}` uses the offer's existing principal and session checks and requires a release that published it. Shape validation precedes lookup. The recovery envelope publishes the reference in a size-only release. The committing `key_offer_ref` and `key_choice` path counts content releases only. Reference re-delivery runs the same projection and pagination, and separate token-only calls continue a cut page. Those content releases satisfy the second call's existing completeness check.
 
 The inventory covers calls in the control envelope and calls embedded in results. Fields marked `task_ref` are carried when supplied.
 
@@ -637,13 +639,31 @@ The inventory covers calls in the control envelope and calls embedded in results
 | `history.get`, `budget_next_calls` | Recovery | `logical_id` or `item`, `detail, max_content` | `task_ref` | Same compact fields for a zero requested limit while task allowance remains. |
 | `history.get`, cut history or evidence | Continuation | `logical_id` or `item`, `detail, continuation_token` | `task_ref` | May be omitted. The token is also present in the result. |
 | `daemon.op_explain_access`, `EnvelopeTooLarge` via `envelope_only` | Fallback | `target, detail: index` | `task_ref` | Compact rights fallback. Accounting names the task with `C_ref: 0` because the explanation stays in the envelope. |
-| `coordination.offer_result`, `NothingFits([])` | No recovery | None | None | There is no read-only argument for restarting a recorded key offer by reference. Its existing token works for continuing a released page. |
+| `coordination.offer_result`, `NothingFits` | Recovery | `offer_ref, max_content` | `task_ref` | Compact read-only retry from page one. |
+| `coordination.offer_result`, `budget_next_calls` | Recovery | `offer_ref, max_content` | `task_ref` | Same retry when the requested limit is zero and task allowance remains. |
+| `coordination.offer_result`, cut page | Continuation | `continuation_token` | `task_ref` | May be omitted. The token remains in `key_offer`. |
 | `delivery.read`, zero bound via `envelope_only` | Recovery or owner notice | Route `budget_next_calls`; otherwise empty. At spent task allowance, `call: escalate, by: owner_direct_entry` | As above, none on the notice | Delivers the route's compact call or the existing owner notice. Search/discover's requested-zero branch supplies no call. |
 | `delivery.read`, `NothingFits` via `envelope_only` | Recovery or fallback | Route's exception fields | As above | Applies the envelope size and accounts for the release without content. |
 | `delivery.envelope_only` via `_size_only` | Shared output | Calls from the originating route | As above | Uses the same formatter and envelope cap. |
 | Other agent-facing write acknowledgements and refusals | No call | None | None | Size-only accounting. |
 
-**Open.** The key offer requires a bounded read-only selector for a first-page recovery. An index-layer overview may have no usable fallback at its class limit or when required restore coverage cannot be established. At a zero requested limit, search, discover and coordination expansion already at index retain their existing no-hint behavior. The owner escalation entries are notices pending an approval reference and executable owner path (I-212). RF-1(f)'s allowance-debit wording needs to distinguish the size-only `explain_access` result from content-bearing reads. If the index-layer rights evaluation itself exceeds the envelope, the current fallback can repeat. A further projection or separate content would require a contract decision.
+**Q3-9(k) reachability.** Recovery, continuation, smaller-layer fallback and fresh-preview retrieval are the four columns. Tests follow envelope calls verbatim. When the production envelope omits a continuation, the matrix widens only the envelope cap to observe and follow that call. Compact recovery and fallback fit are checked with the 256-token cap.
+
+| Operation | Recovery | Continuation | Smaller layer | Fresh-preview retrieval |
+| --- | --- | --- | --- | --- |
+| `get_context`, `get_overview` | Raise a lower explicit index limit | Result token only. No call is emitted | Index from excerpt, including after scan expiry when no partial page fits | No preview |
+| Event `expand` | Bounded restart | Cut event or checkpoint | No separate layer fallback | No preview |
+| Coordination `expand` | Index fallback | One projection, no continuation call | Index, including scan expiry | No preview |
+| `get_history` | First-page restart | Cut revision history | Index when a richer page cannot fit at recall | No preview |
+| `get_evidence` | First-page restart | Cut evidence | Full is the only layer | No preview |
+| `explain_access` | Index fallback | No paginated rights result | Index if the envelope is too large. Its release names the task with zero content debit | No preview |
+| Key offer | `offer_ref` | Token-only continuation call | One projection | No preview |
+| Deletion preview | `preview_ref` | Original or reference route | One projection | No fresh-preview retrieval on this route |
+| Fresh preview | `preview_ref` | Confirmation, scheduled retrieval or reference route | One projection | Offered by deletion status |
+| Deletion status | `deletion_id` | Cut status | One projection | `fresh_preview: true` when available |
+
+**Open.** An index-layer overview at the class limit and unreadable restore coverage may leave no call. Search, discover and coordination expansion already at index retain their requested-zero no-hint branches. Owner escalation entries remain notices pending the executable approval path (I-212). An index-layer rights evaluation larger than the envelope still has no smaller supported layer.
+
 
 ## Review repairs (increment 6a)
 

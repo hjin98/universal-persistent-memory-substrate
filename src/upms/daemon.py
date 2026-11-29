@@ -1041,6 +1041,13 @@ class Connection:
         try:
             bound = _content_bound(args)
             task = _budget_task(args.get("task_ref"))
+            if operation == "record_coordination" and "offer_ref" in args:
+                if set(args) - {"offer_ref", "task_ref", "max_content"}:
+                    raise UpmsError("plan_invalid", reason="argument")
+                result = coordination.referenced_offer(inst.committer, caller, args["offer_ref"])
+                return self._give(coordination.offer_result(
+                    inst.delivery, inst.server_key, caller, self.connection_id, str(self.peer.pid), result,
+                    scope=result.result["offer"]["scope"], task_ref=task, max_content=bound, continuation=None))
             if args.get("detail") not in (None, *reads.LAYERS):
                 raise UpmsError("plan_invalid", reason="detail")
             delivery_context = {"request_id", "max_content", "task_ref", "detail", "continuation_token"}

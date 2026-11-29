@@ -203,6 +203,7 @@ def snapshot(conn, committer, caller, home, selection):
         # is enough to rule out a whole-scope deletion.
         bulk = not any(authz.readable(conn, caller, ref) for ref in metadata if ref not in targets)
     return {"scope": scope, "selection": selection, "targets": selected, "units": affected, "bulk": bulk,
+            "actor_session": caller.session_id,
             "visible": [list(item) for item in visible], "ancestry_truncated": truncated,
             "digest": _digest([selected, affected, visible, rights, bulk])}
 
@@ -261,25 +262,42 @@ def historical_confirmation(conn, ops, caller, request_id):
             "scope_id": state["scope_id"]}
 
 
+def _released_preview(conn, tenant, caller, identity):
+    return conn.execute(
+        "SELECT 1 FROM canonical.release WHERE tenant_id = %s AND deletion_preview_ref = %s"
+        " AND principal = %s AND session_id IS NOT DISTINCT FROM %s LIMIT 1",
+        (tenant, identity, caller.principal, caller.session_id)).fetchone() is not None
+
+
 def referenced_preview(delivery, server_key, caller, home, connection_id, process_id, args):
     identity = args["preview_ref"]
     if not is_id(identity):
         raise _absent()
     committer = delivery.committer
     with reads.read_snapshot(committer.conninfo) as conn:
+        if caller.session_id is not None and conn.execute(
+                "SELECT 1 FROM canonical.scope s JOIN canonical.restore_record r ON r.restore_id = s.containment"
+                " WHERE s.scope_id = %s AND r.proof = 'unproven_acknowledged'", (home,)).fetchone():
+            # An unproven restore ended the old sessions and contained all scopes.
+            # Gate the operation before looking up the reference, so its existence is never disclosed.
+            authz.require_scope(conn, caller, home, "r")
         row = conn.execute(
-            "SELECT r.deletion_binding, r.operation, d.principal, d.actor_session"
+            "SELECT r.deletion_binding, r.operation, d.principal, d.actor_session, r.missing_since_restore"
             " FROM canonical.result_record r LEFT JOIN canonical.deletion d"
             " ON d.tenant_id = r.tenant_id AND d.fresh_result_ref = r.result_id"
             " WHERE r.tenant_id = %s AND r.result_id = %s"
             " AND r.operation IN ('delete_preview', 'deletion_barrier', 'deletion_schedule', 'deletion_cancel')",
             (committer.tenant_id, identity)).fetchone()
-        if row is None or row[0] is None:
+        if row is None or row[4] is not None:
             raise _absent()
-        binding, operation, principal, session = row
-        if operation != "deletion_cancel":
+        binding, operation, principal, session, _ = row
+        if operation != "deletion_cancel" and binding is not None:
             principal, session = binding["principal"], binding["actor_session"]
-        if principal != caller.principal or session != caller.session_id:
+        if (operation == "deletion_cancel" or binding is not None) and (
+                principal != caller.principal or session != caller.session_id):
+            raise _absent()
+        if (binding is None or binding.get("requires_release")) and not _released_preview(
+                conn, committer.tenant_id, caller, identity):
             raise _absent()
         stored = committer.open_result(conn, identity)
     document = stored.get("preview") or stored.get("fresh_preview")
@@ -332,18 +350,6 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
         else:
             require_current(conn)
 
-    def bind_reference(txn):
-        # Size-only and partial replies expose the reference before a confirmation
-        # can be issued. Keep the full confirmation binding if one already exists.
-        binding = {"principal": caller.principal, "actor_session": caller.session_id}
-        txn.conn.execute("UPDATE canonical.result_record SET deletion_binding = %s"
-                         " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL"
-                         " AND deletion_binding IS NULL", (Jsonb(binding), tenant, result_id))
-
-    def bind_budget_reference(txn):
-        check(txn.conn)
-        bind_reference(txn)
-
     def build(bound, release_id):
         issue = not historical
         with reads.read_snapshot(committer.conninfo) as conn:
@@ -394,12 +400,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
             if end == len(rows) and issue:
                 if historical:
                     require_current(txn.conn)
-                binding = {k: document[k] for k in ("scope", "selection", "digest", "bulk")}
-                binding.update(principal=caller.principal, actor_session=caller.session_id)
-                txn.conn.execute("UPDATE canonical.result_record SET deletion_binding = %s"
-                                 " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL",
-                                 (Jsonb(binding), tenant, result_id))
-                if confirm_refusal:
+                if operation == "delete_confirm" and confirm_refusal:
                     saved = committer.open_result(txn.conn, result_id)
                     if saved.get("fresh_preview") is not None and "confirmation_token" not in saved:
                         saved["confirmation_token"] = body["confirmation_token"]
@@ -407,8 +408,6 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                         txn.conn.execute("UPDATE canonical.result_record SET sealed = %s"
                                          " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL",
                                          (sealed, tenant, result_id))
-            else:
-                bind_reference(txn)
 
         return Content(text, sorted({row[1] for row in rows[start:end]}),
                        "complete" if end == len(rows) else "cut", None,
@@ -419,7 +418,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                          operation=operation, class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
                          max_content=args.get("max_content"), task_ref=args.get("task_ref"),
                          scopes=scopes, home_scope=home, build=build, budget_next_calls=recovery,
-                         budget_validate=bind_budget_reference)
+                         budget_validate=lambda txn: check(txn.conn), deletion_preview_ref=result_id)
 
 
 def _row(conn, tenant, deletion_id):
@@ -583,11 +582,22 @@ class Operation:
                                   " WHERE tenant_id = %s AND result_id = %s",
                                   (tenant, state["preview_id"])).fetchone()
             bound = record[0] if record else None
-            if bound is None or bound["principal"] != principal or bound["actor_session"] != caller.session_id:
+            if bound is not None and (bound["principal"] != principal or bound["actor_session"] != caller.session_id):
                 raise _absent()
+            if bound is None or "scope" not in bound:
+                # A pre-24 preview may have been archived before its final page.
+                if not _released_preview(conn, tenant, caller, state["preview_id"]):
+                    raise _absent()
+                stored = self.committer.open_result(conn, state["preview_id"])
+                document = stored.get("preview") or stored.get("fresh_preview")
+                if document is None:
+                    raise _absent()
+                bound = {k: document[k] for k in ("scope", "selection", "digest", "bulk")}
+                bound.update(principal=principal, actor_session=caller.session_id)
             if bound.get("bulk") != (self.kind == "deletion_schedule") or bound.get("scope") != state["scope_id"]:
                 raise _absent()
-            bound = {**bound, "scope_id": bound["scope"]}
+            bound = {k: v for k, v in bound.items() if k != "requires_release"}
+            bound["scope_id"] = bound["scope"]
             fresh = _fresh(conn, self.committer, caller, bound)
             if fresh is None or fresh["digest"] != bound["digest"]:
                 raise UpmsError("preview_changed", fresh_preview=fresh)

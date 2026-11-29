@@ -60,20 +60,53 @@ class RecoveryFixture(test_deletion.DeletionFixture):
         return self.inst.delivery.remaining(caller, allowance)
 
     def follow_same_task(self, limited, call, *, charged=True):
+        self.assertIn("task_ref", call["args"])
         task = call["args"]["task_ref"]
         before = self.remaining(task)
+        default_before = self.remaining(None)
         out = self.follow(call)
         envelope = self.envelope(out)
         amount = envelope["sizes"]["content_ref"]
         self.assertIn(envelope["status"], {"complete", "cut"})
         self.assertEqual(envelope["bounds"]["task_remaining"], before)
         self.assertEqual(self.remaining(task), before - amount)
+        self.assertEqual(self.remaining(None), default_before)
         self.assertEqual(amount > 0, charged)
         probe = self.release_row(self.envelope(limited)["release_record_ref"])
         followed = self.release_row(envelope["release_record_ref"])
         self.assertIsNotNone(probe[4])
         self.assertTrue(probe[4] == followed[4], "release was attributed to another task")
+        default_key = self.inst.delivery.allowance(authz.Caller(self.ids["owner"], self.mcp.session_id), None)
+        self.assertNotEqual(followed[4], default_key.task_key)
         return out
+
+    def deletion_state(self):
+        tables = ("deletion", "tombstone", "result_record", "idempotency")
+        counts = [self.sql(f"SELECT count(*) FROM canonical.{table} WHERE tenant_id = %s", (self.tenant,))[0][0]
+                  for table in tables]
+        schedules = self.sql("SELECT deletion_id, state, execute_at, barrier_position, fresh_result_ref"
+                             " FROM canonical.deletion WHERE tenant_id = %s ORDER BY deletion_id", (self.tenant,))
+        previews = self.sql("SELECT result_id, sealed, deletion_binding FROM canonical.result_record"
+                            " WHERE tenant_id = %s AND operation IN"
+                            " ('delete_preview', 'deletion_barrier', 'deletion_schedule', 'deletion_cancel')"
+                            " ORDER BY result_id", (self.tenant,))
+        return counts, schedules, previews
+
+    def check_preview_pages(self, out, task, status, state):
+        rows = []
+        for _ in range(30):
+            self.assertTrue(self.deletion_state() == state, "preview delivery changed deletion state")
+            page = self.page(out)
+            self.assertEqual(page["status"], status)
+            rows.extend(item["revision_id"] for item in page["items"])
+            if "continuation_token" not in page:
+                self.assertIn("confirmation_token", page)
+                return rows, page["confirmation_token"]
+            self.assertNotIn("confirmation_token", page)
+            call, = self.envelope(out)["next_calls"]
+            self.assertTrue(call["args"].get("task_ref") == task)
+            out = self.follow_same_task(out, call)
+        self.fail("preview did not complete")
 
 
 class PreviewFixture(RecoveryFixture):
@@ -93,20 +126,17 @@ class LargePreviewRecovery(PreviewFixture):
         task = self.escaped_task()
         targets, _, out = self.initial(180, task, 1)
         call = self.preview_recovery(out, task)
-        followed = self.follow_same_task(out, call)
-        page = self.page(followed)
-        self.assertTrue(page["result_id"] == call["args"]["preview_ref"])
-        self.assertTrue(page["items"][0]["revision_id"] == min(targets))
-        seen = []
-        self.assertIn("continuation_token", page)
-        while "continuation_token" in page:
-            self.assertNotIn("confirmation_token", page)
-            seen.extend(item["revision_id"] for item in page["items"])
-            page = self.page(self.tool("delete_preview", **call["args"],
-                                       continuation_token=page["continuation_token"]))
-        seen.extend(item["revision_id"] for item in page["items"])
+        state = self.deletion_state()
+        # The production envelope can omit continuations. Expose the genuine call for the matrix.
+        with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
+            followed = self.follow_same_task(out, call)
+            page = self.page(followed)
+            self.assertTrue(page["result_id"] == call["args"]["preview_ref"])
+            self.assertTrue(page["items"][0]["revision_id"] == min(targets))
+            self.assertIn("continuation_token", page)
+            seen, token = self.check_preview_pages(followed, task, "preview", state)
         self.assertTrue(seen == sorted(targets))
-        self.assertEqual(self.envelope(self.confirm(page["confirmation_token"], self.mcp,
+        self.assertEqual(self.envelope(self.confirm(token, self.mcp,
                                                     task_ref=task))["result"]["status"], "scheduled")
 
 
@@ -117,23 +147,39 @@ class PreviewRecovery(PreviewFixture):
             first = self.own("first eligible record")
             self.sql("UPDATE canonical.record SET restriction_tags = %s WHERE revision_id = %s", ([tag], first))
             token, _, _ = self.preview({"plan": {"tag": tag}}, self.mcp)
-            added = self.own("second eligible record")
-            self.sql("UPDATE canonical.record SET restriction_tags = %s WHERE revision_id = %s", ([tag], added))
-            out = self.confirm(token, self.mcp, task_ref=task, max_content=1)
+            added = [self.own("new eligible record") for _ in range(20)]
+            self.sql("UPDATE canonical.record SET restriction_tags = %s WHERE revision_id = ANY(%s)", ([tag], added))
+            request = new_id()
+            out = self.confirm(token, self.mcp, request=request, task_ref=task, max_content=1)
             call = self.preview_recovery(out, task)
+            state = self.deletion_state()
             followed = self.follow_same_task(out, call)
             page = self.page(followed)
+            self.assertTrue(self.deletion_state() == state)
             self.assertEqual(self.envelope(followed)["error"], {"error": "preview_changed"})
             self.assertEqual(page["status"], "preview_changed")
-            self.assertTrue({item["revision_id"] for item in page["items"]} == {first, added})
+            self.assertTrue({item["revision_id"] for item in page["items"]} == {first, *added})
+            with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
+                replay = self.confirm(token, self.mcp, request=request, task_ref=task, max_content=580)
+                self.assertIn("continuation_token", self.page(replay))
+                legacy_call, = self.envelope(replay)["next_calls"]
+                self.assertEqual(legacy_call["tool"], "upms_delete_confirm")
+                self.assertTrue(legacy_call["args"].get("task_ref") == task)
+                self.assertEqual(self.page(self.follow_same_task(replay, legacy_call))["status"], "preview_changed")
+                self.assertTrue(self.deletion_state()[:2] == state[:2])
             self.assertEqual(self.envelope(self.confirm(page["confirmation_token"], self.mcp))["result"]["status"],
                              "scheduled")
 
     def test_RF1_c_preview_recovery_from_continuation_starts_again(self):
         task = self.escaped_task()
-        _, args, original = self.initial(24, task, 550)
+        with mock.patch.object(delivery, "ENVELOPE_LIMIT", 2048):
+            _, args, original = self.initial(24, task, 550)
         first = self.page(original)
         self.assertIn("continuation_token", first)
+        continuation, = self.envelope(original)["next_calls"]
+        self.assertTrue(continuation["args"].get("task_ref") == task)
+        second = self.page(self.follow_same_task(original, continuation))
+        self.assertTrue(second["items"][0] != first["items"][0])
         next_page = self.tool("delete_preview", **{**args, "max_content": 1},
                               continuation_token=first["continuation_token"])
         call = self.preview_recovery(next_page, task)
@@ -161,9 +207,10 @@ class PreviewRecovery(PreviewFixture):
             refused = self.tool("delete_preview", conn, preview_ref=ref, task_ref=task)
             self.assertEqual(self.envelope(refused)["error"], absent)
             self.assertIsNone(refused["result"])
-        for args in ({"targets": [target]}, {"request_id": new_id()}, {"unknown": True}):
-            refused = self.tool("delete_preview", preview_ref=identity, **args)
-            self.assertEqual(self.envelope(refused)["error"], {"error": "plan_invalid", "reason": "argument"})
+        for conn, ref in ((self.mcp, identity), (peer, identity), (self.mcp, new_id())):
+            for args in ({"targets": [target]}, {"request_id": new_id()}, {"unknown": True}):
+                refused = self.tool("delete_preview", conn, preview_ref=ref, **args)
+                self.assertEqual(self.envelope(refused)["error"], {"error": "plan_invalid", "reason": "argument"})
         query = "SELECT count(*) FROM canonical.result_record WHERE tenant_id = %s"
         before = self.sql(query, (self.tenant,))
         view = self.page(self.tool("delete_preview", preview_ref=identity, task_ref=task))
@@ -173,6 +220,19 @@ class PreviewRecovery(PreviewFixture):
         stale = self.tool("delete_preview", preview_ref=identity, task_ref=task)
         self.assertEqual(self.envelope(stale)["error"], {"error": "preview_changed"})
         self.assertIsNone(stale["result"])
+
+    def test_RF1_i_changed_effect_is_refused_without_a_token(self):
+        task = self.escaped_task()
+        target = self.own("target fixture")
+        out = self.tool("delete_preview", targets=[target], task_ref=task, max_content=1)
+        call = self.preview_recovery(out, task)
+        self.own("authored descendant fixture", declarations=[
+            {"kind": "referent", "referent_ref": target, "mention": "descendant"}])
+        state = self.deletion_state()
+        refused = self.follow(call)
+        self.assertEqual(self.envelope(refused)["error"], {"error": "preview_changed"})
+        self.assertIsNone(refused["result"])
+        self.assertTrue(self.deletion_state() == state)
 
     def test_RF1_e_reference_is_unavailable_when_its_first_accounting_fails(self):
         task = self.escaped_task()
@@ -199,8 +259,13 @@ class StatusRecovery(RecoveryFixture):
         for _ in range(10):
             self.page(self.tool("expand", revision=revision))
         identity = self.drop([revision], self.mcp)["deletion_id"]
-        first = self.page(self.tool("deletion_status", deletion_id=identity, task_ref=task, max_content=750))
+        with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
+            first_out = self.tool("deletion_status", deletion_id=identity, task_ref=task, max_content=750)
+        first = self.page(first_out)
         self.assertIsNotNone(first["continuation_token"])
+        continuation, = self.envelope(first_out)["next_calls"]
+        self.assertTrue(continuation["args"].get("task_ref") == task)
+        self.page(self.follow_same_task(first_out, continuation))
         out = self.tool("deletion_status", deletion_id=identity, task_ref=task, max_content=1,
                         continuation_token=first["continuation_token"])
         call = self.recovery(out, "deletion_status", task, {"deletion_id", "max_content"})
@@ -214,23 +279,41 @@ class StatusRecovery(RecoveryFixture):
             a, b = self.own("scheduled fixture"), self.own("changed scheduled fixture")
             self.sql("UPDATE canonical.record SET restriction_tags = %s WHERE revision_id = %s", ([tag], a))
             scheduled = self.drop({"plan": {"tag": tag}}, self.mcp)["deletion_id"]
-            self.sql("UPDATE canonical.record SET restriction_tags = %s WHERE revision_id = %s", ([tag], b))
+            for _ in range(10):
+                self.page(self.tool("expand", revision=a))
+            targets = [a, b, *(self.own("changed scheduled fixture") for _ in range(22))]
+            self.sql("UPDATE canonical.record SET restriction_tags = %s WHERE revision_id = ANY(%s)",
+                     ([tag], targets))
             self.sql("UPDATE canonical.deletion SET execute_at = now() - interval '1 second' WHERE deletion_id = %s",
                      (scheduled,))
             self.inst.purge.tick()
-            status = self.tool("deletion_status", deletion_id=scheduled, task_ref=task)
+            with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
+                limit = self.tool("deletion_status", deletion_id=scheduled, task_ref=task, max_content=750)
+            continued = next(c for c in self.envelope(limit)["next_calls"]
+                             if "continuation_token" in c["args"])
+            exhausted = self.tool("deletion_status", **{**continued["args"], "max_content": 1})
+            restart = self.recovery(exhausted, "deletion_status", task, {"deletion_id", "max_content"})
+            status = self.follow_same_task(exhausted, restart)
             retrieve, = self.envelope(status)["next_calls"]
             self.assertEqual(retrieve["tool"], "upms_deletion_status")
             self.assertTrue(retrieve["args"] == {"deletion_id": scheduled, "fresh_preview": True, "task_ref": task})
-            fresh = self.page(self.follow_same_task(status, retrieve))
-            self.assertEqual(fresh["status"], "preview_changed")
-            empty = self.follow({**retrieve, "args": {**retrieve["args"], "max_content": 1}})
-            call = self.recovery(empty, "delete_preview", task, {"preview_ref", "max_content"})
-            self.assertTrue(call["args"]["preview_ref"] == fresh["result_id"])
-            page = self.page(self.follow_same_task(empty, call))
-            self.assertEqual(page["status"], "preview_changed")
-            self.assertTrue({item["revision_id"] for item in page["items"]} == {a, b})
-            other = self.tool("delete_preview", self.connection("cli"), preview_ref=page["result_id"])
+            state = self.deletion_state()
+            with mock.patch.dict(delivery.CLASS_LIMITS, {"recall": 700}):
+                with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
+                    fresh = self.follow_same_task(status, retrieve)
+                    initial = self.page(fresh)
+                    self.assertIn("continuation_token", initial)
+                    seen, _ = self.check_preview_pages(fresh, task, "preview_changed", state)
+                    self.assertTrue(seen == sorted(targets))
+                empty = self.tool("deletion_status", **retrieve["args"], max_content=1)
+                call = self.recovery(empty, "delete_preview", task, {"preview_ref", "max_content"})
+                self.assertTrue(call["args"]["preview_ref"] == initial["result_id"])
+                with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
+                    fresh = self.follow_same_task(empty, call)
+                    self.assertIn("continuation_token", self.page(fresh))
+                    seen, _ = self.check_preview_pages(fresh, task, "preview_changed", state)
+                    self.assertTrue(seen == sorted(targets))
+            other = self.tool("delete_preview", self.connection("cli"), preview_ref=initial["result_id"])
             self.assertEqual(self.envelope(other)["error"], {"error": "not_found_or_unauthorized"})
 
 
@@ -304,6 +387,21 @@ class ReadRecovery(RecoveryFixture):
                     self.assertEqual(call["args"]["max_content"], overview.LEVEL_LIMITS["L0"])
                     self.assertEqual(self.page(self.follow_same_task(out, call))["level"], "L0")
 
+    @mock.patch.object(overview, "time", SCAN_CLOCK)
+    def test_RF1_k_coordination_expand_fallback_preserves_task(self):
+        revision = self.create()["revision_id"]
+        task = self.escaped_task()
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                if expired:
+                    with mock.patch.object(overview.Scan, "check", side_effect=overview.ScanExpired):
+                        out = self.tool("expand", revision=revision, detail="full", task_ref=task)
+                else:
+                    out = self.tool("expand", revision=revision, detail="full", max_content=0, task_ref=task)
+                call = self.recovery(out, "expand", task, {"revision", "detail"})
+                self.assertEqual(call["args"]["detail"], "index")
+                self.assertTrue(self.page(self.follow_same_task(out, call))["lines"])
+
 
 class InspectionRecovery(RecoveryFixture):
     def test_RF1_g_history_and_evidence_continuation_recoveries_restart(self):
@@ -319,11 +417,19 @@ class InspectionRecovery(RecoveryFixture):
             ("get_evidence", {"item": evidence}, "evidence", 620),
         ):
             with self.subTest(operation=operation):
-                original = self.tool(operation, **args, max_content=maximum, task_ref=task)
+                with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
+                    original = self.tool(operation, **args, max_content=maximum, task_ref=task)
                 page = self.page(original)
                 self.assertGreater(len(page[name]), 0)
-                self.assertGreater(self.envelope(original)["counts"]["remaining"], 0)
+                envelope = self.envelope(original)
+                self.assertGreater(envelope["counts"]["remaining"], 0)
+                self.assertEqual(envelope["detail"], "index" if operation == "get_history" else "full")
                 self.assertIn("continuation_token", page)
+                continuation, = envelope["next_calls"]
+                self.assertEqual(continuation["args"]["detail"], envelope["detail"])
+                self.assertTrue(continuation["args"].get("task_ref") == task)
+                continued = self.page(self.follow_same_task(original, continuation))
+                self.assertTrue(continued[name][0] != page[name][0])
                 later = self.tool(operation, **args, max_content=1, task_ref=task,
                                   continuation_token=page["continuation_token"])
                 call = self.recovery(later, operation, task, {*args, "detail", "max_content"})
@@ -333,6 +439,14 @@ class InspectionRecovery(RecoveryFixture):
                 call = self.recovery(zero, operation, task, {*args, "detail", "max_content"})
                 self.page(self.follow_same_task(zero, call))
 
+    def test_RF1_k_history_full_falls_back_to_index(self):
+        revision = self.own("full history fixture " * 1700)
+        task = self.escaped_task()
+        out = self.tool("get_history", logical_id=self.logical(revision), detail="full", task_ref=task)
+        call = self.recovery(out, "get_history", task, {"logical_id", "detail", "max_content"})
+        self.assertEqual(call["args"]["detail"], "index")
+        self.page(self.follow_same_task(out, call))
+
     def test_RF1_h_explain_access_enforces_shared_escaped_task_bound(self):
         task = self.escaped_task(over=True)
         for operation, args in (("explain_access", {}), ("search", {"query_text": "fixture"})):
@@ -340,3 +454,67 @@ class InspectionRecovery(RecoveryFixture):
                 out = self.tool(operation, **args, task_ref=task)
                 self.assertEqual(self.envelope(out)["error"], {"error": "plan_invalid", "reason": "task_ref"})
                 self.assertIsNone(out["result"])
+
+
+class OfferRecovery(RecoveryFixture):
+    def offer_state(self):
+        counts = [self.sql(f"SELECT count(*) FROM canonical.{table} WHERE tenant_id = %s", (self.tenant,))[0][0]
+                  for table in ("coordination", "key_registry_entry", "result_record", "idempotency")]
+        non_release = self.sql("SELECT count(*) FROM canonical.record WHERE tenant_id = %s AND kind <> 'release'",
+                               (self.tenant,))[0][0]
+        return [*counts, non_release]
+
+    def test_RF1_l_key_offer_recovers_and_all_released_pages_admit_the_second_call(self):
+        task = self.escaped_task()
+        label = "shared offer fixture"
+        with mock.patch.dict(delivery.CLASS_LIMITS, {"recall": 16000}):
+            first = self.create(key=label)
+            for _ in range(14):
+                self.create(key=label, choice={"reuse": first["key_id"]})
+        args = {"kind": "commitment", "key": label, "value": "offer fixture", "declarations": [{"kind": "none"}]}
+        with mock.patch.dict(delivery.CLASS_LIMITS, {"recall": 1300}):
+            out = self.tool("record_coordination", **args, task_ref=task, max_content=1)
+            call = self.recovery(out, "record_coordination", task, {"offer_ref", "max_content"})
+            self.assertEqual(call["args"]["max_content"], 1300)
+            before = self.offer_state()
+            with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
+                page_out = self.follow_same_task(out, call)
+                self.assertIsNotNone(self.page(page_out)["key_offer"]["continuation_token"])
+                shown = 0
+                for _ in range(15):
+                    self.assertEqual(self.offer_state(), before)
+                    page = self.page(page_out)["key_offer"]
+                    self.assertTrue(page["offer_id"] == call["args"]["offer_ref"])
+                    shown += len(page["similar_open_records"])
+                    if page["continuation_token"] is None:
+                        self.assertEqual(shown, page["total"])
+                        break
+                    next_call, = self.envelope(page_out)["next_calls"]
+                    self.assertTrue(next_call["args"].get("task_ref") == task)
+                    page_out = self.follow_same_task(page_out, next_call)
+                else:
+                    self.fail("key offer did not complete")
+        offer_ref = call["args"]["offer_ref"]
+        peer = self.session()
+        latest, = self.sql("SELECT result_id FROM canonical.result_record WHERE tenant_id = %s "
+                           "AND operation = 'session_open' ORDER BY commit_position DESC LIMIT 1",
+                           (self.tenant,))[0]
+        for conn, identity in ((peer, offer_ref), (self.mcp, new_id()), (self.mcp, latest)):
+            refused = self.tool("record_coordination", conn, offer_ref=identity)
+            self.assertEqual(self.envelope(refused)["error"], {"error": "not_found_or_unauthorized"})
+        for conn, identity in ((self.mcp, offer_ref), (peer, offer_ref), (self.mcp, new_id())):
+            for extra in ({"kind": "commitment"}, {"request_id": new_id()}, {"declarations": []},
+                          {"continuation_token": "forbidden"}):
+                refused = self.tool("record_coordination", conn, offer_ref=identity, **extra)
+                self.assertEqual(self.envelope(refused)["error"], {"error": "plan_invalid", "reason": "argument"})
+        committed = self.tool("record_coordination", **args, key_offer_ref=offer_ref,
+                              key_choice={"reuse": first["key_id"]})
+        self.assertIsNone(self.envelope(committed)["error"])
+        self.assertIn("revision_id", self.envelope(committed)["result"])
+        direct = self.connection("cli")
+        own_offer = self.page(self.tool("record_coordination", direct, **args))["key_offer"]["offer_id"]
+        other = self.connection("cli")
+        other._home = self.ids["scope"]
+        other.owner = self.ids["services"]["cli"]
+        refused = self.tool("record_coordination", other, offer_ref=own_offer)
+        self.assertEqual(self.envelope(refused)["error"], {"error": "not_found_or_unauthorized"})

@@ -268,7 +268,8 @@ class Delivery:
              class_limit: int, max_content: int | None, task_ref: str | None, scopes: list[str],
              home_scope: str, build: Callable[[int, str], Content],
              budget_next_calls: list[dict] | None = None, proactive: bool = False,
-             structure_limit: int | None = None, budget_validate: Callable | None = None) -> Outbound:
+             structure_limit: int | None = None, budget_validate: Callable | None = None,
+             deletion_preview_ref: str | None = None, budget_key_offer_ref: str | None = None) -> Outbound:
         """Assemble, bound, record and hand over one content-bearing result (§10.10, §13.1).
 
         ``build(bound, release_id)`` assembles the content under the bound after the right is
@@ -297,7 +298,9 @@ class Delivery:
                                           max_content=max_content, remaining=remaining, counts={},
                                           next_calls=calls, home_scope=home_scope, task_ref=task_ref,
                                           structure_limit=structure_limit,
-                                          validate=budget_validate if remaining != 0 else None)
+                                          validate=budget_validate if remaining != 0 else None,
+                                          deletion_preview_ref=deletion_preview_ref if remaining != 0 else None,
+                                          key_offer_ref=budget_key_offer_ref if remaining != 0 else None)
             held = release.hold(self.committer, scopes=scopes, connection_id=connection_id,
                                 process_id=process_id, proactive=proactive or caller.route == "proactive")
             release_id = new_id()
@@ -308,7 +311,8 @@ class Delivery:
                 return self.envelope_only(caller=caller, operation=operation, class_limit=class_limit,
                                           max_content=max_content, remaining=remaining, counts=nf.counts,
                                           next_calls=nf.next_calls, home_scope=home_scope, task_ref=task_ref,
-                                          structure_limit=structure_limit, validate=budget_validate)
+                                          structure_limit=structure_limit, validate=budget_validate,
+                                          deletion_preview_ref=deletion_preview_ref, key_offer_ref=budget_key_offer_ref)
             except BaseException:
                 release.cancel(self.committer, held.right_id)
                 raise
@@ -338,7 +342,8 @@ class Delivery:
                 release.commit(self.committer, held, caller=caller, operation=operation, items=content.items,
                                release_id=release_id, sizes=sizes, allowance=allowance, require_all=True,
                                hub_lines=content.hub_lines, key_offer_ref=content.key_offer_ref,
-                               validate=content.validate, plan_ref=content.plan_ref)
+                               validate=content.validate, plan_ref=content.plan_ref,
+                               deletion_preview_ref=deletion_preview_ref)
             except (release.Overdrawn, release.Reassemble):
                 release.cancel(self.committer, held.right_id)
                 continue                                   # assembled again under the new state
@@ -358,14 +363,16 @@ class Delivery:
     def envelope_only(self, *, caller: authz.Caller, operation: str, class_limit: int,
                       max_content: int | None, remaining: int | None, counts: dict, next_calls: list[dict],
                       home_scope: str, task_ref: str | None, structure_limit: int | None = None,
-                      validate: Callable | None = None) -> Outbound:
+                      validate: Callable | None = None, deletion_preview_ref: str | None = None,
+                      key_offer_ref: str | None = None) -> Outbound:
         """At a zero content allowance: the envelope alone, ``budget_limited`` (§10.10). A result that
         counts its structure apart states its structure fields here too (D186R-4)."""
         extra = {} if structure_limit is None else {"g_ref": 0, "structure_limit": structure_limit}
         return self._size_only(caller=caller, operation=operation, home_scope=home_scope, task_ref=task_ref,
                                fields=dict(status="budget_limited", detail=None, class_limit=class_limit,
                                            max_content=max_content, remaining=remaining, counts=counts,
-                                           next_calls=next_calls, **extra), validate=validate)
+                                           next_calls=next_calls, **extra), validate=validate,
+                               deletion_preview_ref=deletion_preview_ref, key_offer_ref=key_offer_ref)
 
     def acknowledge(self, *, caller: authz.Caller, operation: str, home_scope: str, task_ref: str | None,
                     result: dict | None = None, error: dict | None = None,
@@ -380,7 +387,8 @@ class Delivery:
                                            error=error))
 
     def _size_only(self, *, caller: authz.Caller, operation: str, home_scope: str, task_ref: str | None,
-                   fields: dict, validate: Callable | None = None) -> Outbound:
+                   fields: dict, validate: Callable | None = None, deletion_preview_ref: str | None = None,
+                   key_offer_ref: str | None = None) -> Outbound:
         release_id = new_id()
         envelope = self._fields(operation=operation, c_ref=0, release_id=release_id, **fields)
         if caller.session_id is None and operation == "explain_access":
@@ -392,7 +400,8 @@ class Delivery:
             self.failpoints.hit("account.before_commit")
             release.account(self.committer, caller=caller, operation=operation, home_scope=home_scope,
                             release_id=release_id, e_ref=e_ref, unit=self.sizer.identity,
-                            allowance=self.allowance(caller, task_ref), validate=validate)
+                            allowance=self.allowance(caller, task_ref), validate=validate,
+                            deletion_preview_ref=deletion_preview_ref, key_offer_ref=key_offer_ref)
         except _Injected:
             raise UpmsError("release_unavailable") from None
         return Outbound(text, None, None, release_id, release.Sizes(0, e_ref, self.sizer.identity))

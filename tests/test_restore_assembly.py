@@ -24,7 +24,7 @@ import psycopg
 import upms
 
 from upms import archive, backup, bootstrap, config, credentials, daemon, delivery, disable_marker
-from upms import authz, deletion, physical_restore, recovery_log, restore, restore_command
+from upms import authz, deletion, physical_restore, recovery_log, refsize, restore, restore_command
 from upms.cli import init
 from upms.client import Client
 from upms.errors import UpmsError, restore_diagnostic
@@ -1599,6 +1599,136 @@ class VoidedHistoricalCut(TerminalRestoreFixture):
                          [(0,)])
         self.assertEqual(self.sql_target("SELECT revision_id FROM canonical.record WHERE logical_id = %s",
                                          (logical,)), [(correction_target,)])
+
+
+class PreviewReferenceRestoreBase(ReplicaArchiveContinuityBase):
+    session_binding = "per_session"
+    task = '"' * 29 + "x"
+
+    def setUp(self):
+        self.tokenizer_path = refsize.default_path(os.environ.get("UPMS_TOKENIZER_DIR", "/nonexistent"))
+        if not os.path.isfile(self.tokenizer_path):
+            self.skipTest("requires the pinned reference tokenizer")
+        super().setUp()
+        self.inst.delivery.sizer = refsize.ReferenceTokens(self.tokenizer_path)
+        self.assertEqual(self.inst.delivery.sizer.count(json.dumps(self.task)), 32)
+
+    def child_env(self):
+        env = super().child_env()
+        env.pop("UPMS_TEST_SIZER", None)
+        return env
+
+    def start(self):
+        tokenizer = Path(refsize.default_path(self.product_cfg.data_dir))
+        tokenizer.parent.mkdir(exist_ok=True)
+        shutil.copyfile(self.tokenizer_path, tokenizer)
+        super().start()
+
+
+class PreviewReferenceRestore(PreviewReferenceRestoreBase):
+    """Q3-9(j1–j3) through archive restore, credential rotation and a surviving log."""
+
+    def test_RF1_j_proven_restore_releases_surviving_preview_and_refuses_missing(self):
+        self.enable()
+        task = self.task
+        session_args = {"session_key": "preview-fixture", "integration": {"name": "fixture", "build": "1"}}
+        agent = self.connection("mcp")
+        opened = self.call("session_open", conn=agent, request_id=new_id(), **session_args)["result"]
+        session = opened["result"]["session_id"]
+
+        def note():
+            return json.loads(self.send("save_note", conn=agent, request_id=new_id(),
+                                       declarations=[{"kind": "none"}], text="Synthetic preview fixture.")["envelope"]
+                              )["result"]["revision_id"]
+
+        targets = [note() for _ in range(20)]
+        note()
+        before = self.send("delete_preview", conn=agent, request_id=new_id(), targets=targets,
+                           task_ref=task, max_content=650)
+        first = json.loads(before["result"])
+        self.assertIn("continuation_token", first)
+        old_owner = credentials.read_credential(self.places().path("owner"))
+        old_service = credentials.read_credential(self.places().path("mcp"))
+        source, kit = self.make_archive()
+        original = self.send("delete_preview", conn=agent, request_id=new_id(),
+                             targets={"plan": {"scope": self.ids["scope"]}}, task_ref=task)
+        token = json.loads(original["result"])["confirmation_token"]
+
+        def change_after_prepare(point):
+            if point == "replica.before_canonical":
+                note()
+
+        self.inst.replica.hook = change_after_prepare
+        fresh = self.send("delete_confirm", conn=agent, request_id=new_id(), confirmation_token=token,
+                          task_ref=task)
+        self.inst.replica.hook = lambda _: None
+        self.assertEqual(json.loads(fresh["envelope"])["error"], {"error": "preview_changed"})
+        missing_ref = json.loads(fresh["result"])["result_id"]
+        self.lose_primary(lose_local=True)
+        rid = self.stage_archive(source, kit)
+        with self.client() as client:
+            self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
+            self.disable_restored_replica(client)
+
+        with self.assertRaises(UpmsError) as error:
+            with Client(self.product_cfg.socket, old_owner, old_service):
+                self.fail("old credentials authenticated")
+        self.assertEqual(error.exception.code, "unauthenticated")
+        self.assertEqual(self.sql_target("SELECT missing_since_restore FROM canonical.result_record WHERE result_id = %s",
+                                         (missing_ref,)), [(rid,)])
+        self.assertEqual(self.sql_target("SELECT session_key_hmac IS NOT NULL AND ended_by_restore IS NULL"
+                                         " FROM canonical.session WHERE session_id = %s", (session,)), [(True,)])
+        with self.client("mcp") as client:
+            resumed = client.call("session_open", request_id=new_id(), **session_args)["result"]
+            self.assertTrue(resumed["resumed"])
+            self.assertTrue(resumed["session_id"] == session)
+            missing = released(client, client.call("delete_preview", preview_ref=missing_ref, task_ref=task))
+            self.assertEqual(missing, {"error": "not_found_or_unauthorized"})
+            fields = {"preview_ref": first["result_id"], "task_ref": task, "max_content": 650}
+            seen = []
+            for n in range(20):
+                page = released(client, client.call("delete_preview", **fields))
+                self.assertEqual(page.get("status"), "preview")
+                seen.extend(row["revision_id"] for row in page["items"])
+                if "continuation_token" not in page:
+                    self.assertGreater(n, 0)
+                    self.assertIn("confirmation_token", page)
+                    break
+                self.assertNotIn("confirmation_token", page)
+                fields["continuation_token"] = page["continuation_token"]
+            else:
+                self.fail("restored preview did not complete")
+            self.assertTrue(seen == sorted(targets))
+
+
+class PreviewReferenceContained(PreviewReferenceRestoreBase):
+    """Q3-9(j4) after acknowledging an unproven restore and before scope review."""
+
+    def test_RF1_j_unproven_restore_refuses_before_scope_review(self):
+        self.enable()
+        who = self.connection("mcp")
+        session_args = {"session_key": "contained-preview", "integration": {"name": "fixture", "build": "1"}}
+        session = self.call("session_open", conn=who, request_id=new_id(), **session_args)["result"]["result"]
+        note = self.send("save_note", conn=who, request_id=new_id(),
+                         declarations=[{"kind": "none"}], text="Synthetic preview fixture.")
+        target = json.loads(note["envelope"])["result"]["revision_id"]
+        task = self.task
+        preview = json.loads(self.send("delete_preview", conn=who, request_id=new_id(),
+                                      targets=[target], task_ref=task)["result"])
+        source, kit = self.make_archive()
+        self.lose_primary(lose_local=True)
+        rid = self.stage_archive(source, kit)
+        with self.client() as client:
+            opened = client.call("restore_acknowledge", **self.authorization(), restore_id=rid, confirmed=True)
+            self.assertEqual(opened["proof"], "unproven_acknowledged")
+            self.disable_restored_replica(client)
+        with self.client("mcp") as client:
+            current = client.call("session_open", request_id=new_id(), **session_args)["result"]
+            self.assertFalse(current.get("resumed", False))
+            self.assertTrue(current["session_id"] != session["session_id"])
+            for ref in (preview["result_id"], new_id()):
+                refused = released(client, client.call("delete_preview", preview_ref=ref, task_ref=task))
+                self.assertEqual(refused.get("error"), "scope_contained")
 
 
 class RestoreVersusRestart(ReplicaRecoveryCommands):

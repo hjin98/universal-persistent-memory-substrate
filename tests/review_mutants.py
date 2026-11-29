@@ -4588,13 +4588,19 @@ MUTANTS += [
      ["test_RF1_d_status_continuation_restarts_and_fresh_retrieval_keeps_task"]),
     ("c11c_preview_crosses_sessions", "RF-1(e) a preview reference is session-bound",
      "upms/deletion.py",
-     [('    if principal != caller.principal or session != caller.session_id:',
-       '    if principal != caller.principal:')],
+     [('                principal != caller.principal or session != caller.session_id):',
+       '                principal != caller.principal):'),
+      ('" AND principal = %s AND session_id IS NOT DISTINCT FROM %s LIMIT 1",\n'
+       '        (tenant, identity, caller.principal, caller.session_id))',
+       '" AND principal = %s LIMIT 1",\n        (tenant, identity, caller.principal))')],
      ["test_RF1_e_preview_ref_authorization_shape_and_idempotency"]),
     ("c11c_preview_crosses_principals", "RF-1(e) a preview reference is principal-bound",
      "upms/deletion.py",
-     [('    if principal != caller.principal or session != caller.session_id:',
-       '    if session != caller.session_id:')],
+     [('                principal != caller.principal or session != caller.session_id):',
+       '                session != caller.session_id):'),
+      ('" AND principal = %s AND session_id IS NOT DISTINCT FROM %s LIMIT 1",\n'
+       '        (tenant, identity, caller.principal, caller.session_id))',
+       '" AND session_id IS NOT DISTINCT FROM %s LIMIT 1",\n        (tenant, identity, caller.session_id))')],
      ["test_RF1_e_preview_ref_authorization_shape_and_idempotency"]),
     ("c11c_preview_mixed_arguments", "RF-1(e) only delivery arguments may accompany the reference",
      "upms/daemon.py",
@@ -4618,11 +4624,14 @@ MUTANTS += [
      "upms/deletion.py",
      [('        else:\n            require_current(conn)\n', '        elif "preview_ref" not in args:\n'
        '            require_current(conn)\n')],
-     ["test_RF1_e_preview_ref_authorization_shape_and_idempotency"]),
+     ["test_RF1_e_preview_ref_authorization_shape_and_idempotency", "test_RF1_i_changed_effect_is_refused_without_a_token"]),
     ("c11c_preview_reference_before_accounting", "RF-1(e) a failed release leaves a new reference unavailable",
      "upms/delivery.py",
      [('        try:\n            self.failpoints.hit("account.hold_commit")\n',
-       '        if validate is not None:\n            self.committer.internal(validate)\n'
+       '        if deletion_preview_ref is not None and self.failpoints.armed.get("account.before_commit"):\n'
+       '            release.account(self.committer, caller=caller, operation=operation, home_scope=home_scope,\n'
+       '                            release_id=release_id, e_ref=e_ref, unit=self.sizer.identity,\n'
+       '                            deletion_preview_ref=deletion_preview_ref)\n'
        '        try:\n            self.failpoints.hit("account.hold_commit")\n')],
      ["test_RF1_e_reference_is_unavailable_when_its_first_accounting_fails"]),
     ("c11c_event_recovery_drops_task", "RF-1(f) event expansion recovery keeps the task",
@@ -4674,6 +4683,99 @@ MUTANTS += [
        '            if (op != "explain_access" and self.transmitter_name == "mcp"'
        ' and isinstance(task, str) and inst is not None')],
      ["test_RF1_h_explain_access_enforces_shared_escaped_task_bound"]),
+]
+
+
+# D4 0.64 and evidence 1.66, Q3-9.
+MUTANTS += [
+    ("c11c_r2_preview_continuation_drops_task", "Q3-9(k) a preview continuation retains the original task",
+     "upms/deletion.py",
+     [('"args": {**delivery_args, "continuation_token": body["continuation_token"]}',
+       '"args": {**{k: v for k, v in delivery_args.items() if k != "task_ref"},\n'
+       '                                        "continuation_token": body["continuation_token"]}')],
+     ["test_RF1_a_large_preview_restarts_and_confirms_only_after_last_page"]),
+    ("c11c_r2_inspection_continuation_drops_task", "Q3-9(k) history and evidence continuations retain task",
+     "upms/history.py",
+     [('"args": {**next_base, "continuation_token": continuation}',
+       '"args": {**{k: v for k, v in next_base.items() if k != "task_ref"}, '
+       '"continuation_token": continuation}')],
+     ["test_RF1_g_history_and_evidence_continuation_recoveries_restart"]),
+    ("c11c_r2_evidence_unstable_layer", "Q3-9(k) the evidence continuation names the layer of its page",
+     "upms/history.py",
+     [('    detail = reads.served_layer(args.get("detail"), reads.LAYERS, "index") if history else "full"',
+       '    detail = reads.served_layer(args.get("detail"), reads.LAYERS if history else ("full",), "index")')],
+     ["test_RF1_g_history_and_evidence_continuation_recoveries_restart"]),
+    ("c11c_r2_preview_resolves_arguments_late", "Q3-9(e) preview arguments are checked before authorization",
+     "upms/daemon.py",
+     [('                if set(args) - (page_fields | {"preview_ref"}):\n',
+       '                if set(args) - (page_fields | {"preview_ref"}):\n'
+       '                    deletion.referenced_preview(inst.delivery, inst.server_key, caller, home,\n'
+       '                                                self.connection_id, str(self.peer.pid), args)\n')],
+     ["test_RF1_e_preview_ref_authorization_shape_and_idempotency"]),
+    ("c11c_r2_preview_schedules_on_replay", "Q3-9(a) re-delivery cannot schedule a deletion",
+     "upms/deletion.py",
+     [('        def validate(txn):\n            check(txn.conn)\n',
+       '        def validate(txn):\n            check(txn.conn)\n'
+       '            if "preview_ref" in args and not changed:\n'
+       '                state = {**document, "scope_id": scope, "preview_id": result_id}\n'
+       '                _new_request(txn, state, new_id(), caller.principal, None, True, txn.committed_at + DELAY)\n')],
+     ["test_RF1_a_large_preview_restarts_and_confirms_only_after_last_page"]),
+    ("c11c_r2_cancelled_preview_schedules_on_replay", "Q3-9(d) scheduled fresh-preview delivery cannot schedule again",
+     "upms/deletion.py",
+     [('        def validate(txn):\n            check(txn.conn)\n',
+       '        def validate(txn):\n            check(txn.conn)\n'
+       '            if operation == "deletion_status" and changed:\n'
+       '                state = {**document, "scope_id": scope, "preview_id": result_id}\n'
+       '                _new_request(txn, state, new_id(), caller.principal, None, True, txn.committed_at + DELAY)\n')],
+     ["test_RF1_d_status_continuation_restarts_and_fresh_retrieval_keeps_task"]),
+    ("c11c_r2_serve_missing_preview_receipt", "Q3-9(j2) a restore receipt cannot be served as a preview",
+     "upms/deletion.py",
+     [('        if row is None or row[4] is not None:\n            raise _absent()\n',
+       '        if row is None:\n            raise _absent()\n'
+       '        if row[4] is not None:\n'
+       '            return delivery.acknowledge(caller=caller, operation="delete_preview", home_scope=home,\n'
+       '                                        task_ref=args.get("task_ref"), result={"result_id": identity})\n')],
+     ["test_RF1_j_proven_restore_releases_surviving_preview_and_refuses_missing"]),
+    ("c11c_r2_offer_committing_recovery", "Q3-9(l) key-offer recovery is read-only",
+     "upms/coordination.py",
+     [('"args": {"offer_ref": offer_id, "max_content": CLASS_LIMITS["recall"], **task_args}',
+       '"args": {"key_offer_ref": offer_id, "key_choice": {"new": offer["key"]}, '
+       '"max_content": CLASS_LIMITS["recall"], **task_args}')],
+     ["test_RF1_l_key_offer_recovers_and_all_released_pages_admit_the_second_call"]),
+    ("c11c_r2_offer_resolves_arguments_late", "Q3-9(l) offer reference arguments are checked first",
+     "upms/daemon.py",
+     [('                if set(args) - {"offer_ref", "task_ref", "max_content"}:\n',
+       '                if set(args) - {"offer_ref", "task_ref", "max_content"}:\n'
+       '                    coordination.referenced_offer(inst.committer, caller, args["offer_ref"])\n')],
+     ["test_RF1_l_key_offer_recovers_and_all_released_pages_admit_the_second_call"]),
+    ("c11c_r2_offer_replay_writes_record", "Q3-9(l) offer reference re-delivery creates release records only",
+     "upms/coordination.py",
+     [('        def validate(txn):\n            live = list(offer_items',
+       '        def validate(txn):\n'
+       '            if result.replayed:\n'
+       '                revision = new_id()\n'
+       '                txn.insert("record", {"revision_id": revision, "logical_id": revision, "kind": "control",\n'
+       '                                      "home_scope": scope, "owner": caller.principal, "schema_version": 1,\n'
+       '                                      "source_classes": ["M"]})\n'
+       '            live = list(offer_items')],
+     ["test_RF1_l_key_offer_recovers_and_all_released_pages_admit_the_second_call"]),
+    ("c11c_r2_offer_crosses_sessions", "Q3-9(l) offer re-delivery is session-bound",
+     "upms/coordination.py",
+     [('    if offer is None or offer["session_id"] != caller.session_id:',
+       '    if offer is None or (not by_reference and offer["session_id"] != caller.session_id):'),
+      ('" AND principal = %s AND session_id IS NOT DISTINCT FROM %s LIMIT 1",\n'
+       '            (committer.tenant_id, offer_id, caller.principal, caller.session_id)).fetchone() is None:',
+       '" AND principal = %s LIMIT 1",\n'
+       '            (committer.tenant_id, offer_id, caller.principal)).fetchone() is None:'),
+      ('    if offer["session_id"] != caller.session_id:\n        raise UpmsError("not_found_or_unauthorized")',
+       '    if not result.replayed and offer["session_id"] != caller.session_id:\n'
+       '        raise UpmsError("not_found_or_unauthorized")')],
+     ["test_RF1_l_key_offer_recovers_and_all_released_pages_admit_the_second_call"]),
+    ("c11c_r2_offer_replay_unaccounted", "Q3-9(l) re-delivered pages count toward offer completion",
+     "upms/coordination.py",
+     [('                       key_offer_ref=offer_id, validate=validate)',
+       '                       key_offer_ref=None if result.replayed else offer_id, validate=validate)')],
+     ["test_RF1_l_key_offer_recovers_and_all_released_pages_admit_the_second_call"]),
 ]
 
 
