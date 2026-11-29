@@ -499,6 +499,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_58_Change_History.md` | Change map | D4 0.57 → 0.58 |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_60.md` | Evidence specification candidate | Evidence 1.60: bound with D4 0.58; C-10.3-21 narrowed, C-10.3-23 for the dropped continuation; not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_60_Change_History.md` | Change map | Evidence 1.59 → 1.60 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_59.md` | D4 specification candidate | D4 0.59: states D-193 (`discover` takes `plan_ref`; its recovery re-issues by reference) and D-194 (filters bounded at 256 reference tokens) in §10.7, R-33, R-37 and the new R-38; not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_59_Change_History.md` | Change map | D4 0.58 → 0.59 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_61.md` | Evidence specification candidate | Evidence 1.61: bound with D4 0.59; case Q3-8 and rows C-10.7-6 to -8; C-10.3-21 names `discover`'s recovery; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_61_Change_History.md` | Change map | Evidence 1.60 → 1.61 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
