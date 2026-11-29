@@ -400,6 +400,10 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
     structured = selected.channel == "task_checkpoint"
     detail = served_layer(detail, LAYERS if structured else SERVED)
     scope = selected.scope
+    task_args = {"task_ref": task_ref} if task_ref is not None else {}
+    target_args = {k: v for k, v in (("span", span), ("chunk", chunk), ("neighbors", neighbors))
+                   if v is not None and not structured}
+    retry = {"revision": revision, **target_args, "detail": detail, **task_args}
 
     def build(bound: int, release_id: str) -> Content:
         # The eligibility check runs here, after the release right was taken (§13.2).
@@ -544,20 +548,21 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                 hi_n = mid - 1
         if lo_n == 0 or best is None:
             need = min(size(whole if whole is not None else parts(1, True)), CLASS_LIMITS["recall"])
-            target_args = {k: v for k, v in (("span", span), ("chunk", chunk), ("neighbors", neighbors))
-                           if v is not None and not structured}
             raise NothingFits([{"tool": "upms_expand",
-                                "args": {"revision": revision, **target_args, "detail": detail, "max_content": need},
+                                "args": {**retry, "max_content": CLASS_LIMITS["recall"]},
                                 "estimated_content_ref": need}],
                               {**counts, "returned_bytes": 0})
         result, rendering, cont = best
         end = a + len(body[:lo_n].encode("utf-8"))
         rest = min(delivery.sizer.count(text[end:hi].decode("utf-8")), CLASS_LIMITS["recall"])
         return Content(rendering, [revision], "cut", detail, {**counts, "returned_bytes": end - a},
-                       [{"tool": "upms_expand", "args": {"continuation": cont}, "estimated_content_ref": rest}],
+                       [{"tool": "upms_expand", "args": {"continuation": cont, **task_args},
+                         "estimated_content_ref": rest}],
                        result=result)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="expand",
                          class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
                          max_content=max_content, task_ref=task_ref,
-                         scopes=[scope], home_scope=home_scope, build=build)
+                         scopes=[scope], home_scope=home_scope, build=build,
+                         budget_next_calls=[{"tool": "upms_expand",
+                                             "args": {**retry, "max_content": CLASS_LIMITS["recall"]}}])

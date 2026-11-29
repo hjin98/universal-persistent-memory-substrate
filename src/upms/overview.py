@@ -313,13 +313,19 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             or maximum is not None and (type(maximum) is not int or maximum < 0)):
         raise UpmsError("plan_invalid", reason="argument")
     detail = reads.served_layer(requested, reads.LAYERS if revision is not None else ("index", "excerpt"))
+    class_limit = LEVEL_LIMITS[level] if revision is None else CLASS_LIMITS["recall"]
     index_calls = None
     if revision is not None:
         next_args = {"revision": revision, "detail": "index"}
         if task_ref is not None:
             next_args["task_ref"] = task_ref
         index_calls = [{"tool": "upms_expand", "args": next_args}]
-    budget_next_calls = index_calls if detail != "index" else None
+    elif detail != "index" or (maximum is not None and maximum < class_limit):
+        index_args = {k: args[k] for k in ("level", "scope", "task_ref") if args.get(k) is not None}
+        if detail == "index":
+            index_args["max_content"] = class_limit
+        index_calls = [{"tool": "upms_" + operation, "args": {**index_args, "detail": "index"}}]
+    budget_next_calls = index_calls if detail != "index" or revision is None else None
     with reads.read_snapshot(committer.conninfo) as conn:
         if revision is not None:
             authz.require(conn, caller, revision, "r")
@@ -419,13 +425,15 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                     raise NothingFits([]) from None
                 if len(restore_lines) > max_lines:
                     raise NothingFits([])
-            result = partial_page(lines, known_total, position, as_of, level, operation, selection,
-                                  opaque, release_id, bound, delivery.sizer, restore_lines=restore_lines)
+            try:
+                result = partial_page(lines, known_total, position, as_of, level, operation, selection,
+                                      opaque, release_id, bound, delivery.sizer, restore_lines=restore_lines)
+            except NothingFits as nf:
+                raise NothingFits(index_calls or [], nf.counts) from None
         if epochs is not None:
             result.validate = lambda txn: _accounting_check(txn, scopes, epochs)
         return result
 
-    class_limit = LEVEL_LIMITS[level] if revision is None else CLASS_LIMITS["recall"]
     return delivery.read(caller=replace(caller, route="inspection"),
                          connection_id=connection_id, process_id=process_id, operation=operation,
                          class_limit=class_limit, max_content=maximum, task_ref=task_ref,

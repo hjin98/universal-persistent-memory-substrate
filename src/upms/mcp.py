@@ -189,7 +189,7 @@ for operation, field in _INSPECTION_FIELDS.items():
                       field: {}, "min_position": {}, **_READ_OPTIONS}}})
 
 _DELETION_FIELDS = {
-    "delete_preview": {"targets": {}},
+    "delete_preview": {"targets": {}, "preview_ref": {}, "detail": {}},
     "delete_confirm": {"confirmation_token": {}},
     "cancel_deletion": {"deletion_id": {}},
     "deletion_status": {"deletion_id": {}, "fresh_preview": {"type": "boolean"}},
@@ -245,7 +245,7 @@ def tool_args(name: str, arguments: object) -> dict:
     if name in ("upms_save_note", "upms_add_rendering", "upms_save_checkpoint",
                 "upms_record_coordination", "upms_close_coordination",
                 *("upms_" + op for op in (*_LIFECYCLE_FIELDS, "delete_preview", "delete_confirm", "cancel_deletion"))) \
-            and "request_id" not in args:
+            and "request_id" not in args and not (name == "upms_delete_preview" and "preview_ref" in args):
         args["request_id"] = new_id()
     return args
 

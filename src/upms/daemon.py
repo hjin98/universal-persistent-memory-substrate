@@ -1158,6 +1158,14 @@ class Connection:
             task, bound = _budget_task(args.get("task_ref")), _content_bound(args)
             home = self._home_scope()
             page_fields = {"max_content", "task_ref", "continuation_token", "detail"}
+            if operation == "delete_preview" and "preview_ref" in args:
+                if set(args) - (page_fields | {"preview_ref"}):
+                    raise UpmsError("plan_invalid", reason="argument")
+                if args.get("detail") not in (None, *reads.LAYERS):
+                    raise UpmsError("plan_invalid", reason="detail")
+                return self._give(deletion.referenced_preview(
+                    inst.delivery, inst.server_key, caller, home, self.connection_id,
+                    str(self.peer.pid), args))
             fields = {k: v for k, v in args.items() if k not in page_fields | {"request_id"}}
             try:
                 canonical.dumps(fields)
@@ -1299,7 +1307,7 @@ class Connection:
         recipient = self._caller() if agent else authz.Caller(self.owner)
         if inst.delivery is None:
             raise UpmsError("release_unavailable")
-        target, task = args.get("target"), args.get("task_ref")
+        target, task = args.get("target"), None
         maximum = None
         try:
             allowed = {"target", "detail", "task_ref", "max_content"}
@@ -1312,8 +1320,7 @@ class Connection:
                 raise UpmsError("not_found_or_unauthorized")
             if target is not None and not is_id(target):
                 raise UpmsError("not_found_or_unauthorized")
-            if task is not None and not (isinstance(task, str) and 0 < len(task) <= 128):
-                raise UpmsError("plan_invalid", reason="task_ref")
+            task = _budget_task(args.get("task_ref"))
             requested = args.get("detail")
             if requested is not None and requested not in reads.LAYERS:
                 raise UpmsError("plan_invalid", reason="detail")
@@ -1325,10 +1332,14 @@ class Connection:
                 caller=recipient, operation="explain_access", home_scope=self._home_scope(),
                 task_ref=task, max_content=maximum, detail=detail, result=result).frame()
         except delivery.EnvelopeTooLarge:
+            next_args = {"target": target, "detail": "index"}
+            if task is not None:
+                next_args["task_ref"] = task
+            remaining = inst.delivery.remaining(recipient, inst.delivery.allowance(recipient, task))
             return inst.delivery.envelope_only(
                 caller=recipient, operation="explain_access", home_scope=self._home_scope(),
-                class_limit=0, max_content=maximum, remaining=None, counts={},
-                next_calls=[{"tool": "upms_explain_access", "args": {"target": target, "detail": "index"}}],
+                class_limit=0, max_content=maximum, remaining=remaining, counts={},
+                next_calls=[{"tool": "upms_explain_access", "args": next_args}],
                 task_ref=task).frame()
         except UpmsError as e:
             return self._refusal(recipient, "explain_access", e, task, maximum)

@@ -283,19 +283,24 @@ def _release_row(txn: Txn, release_id: str, home_scope: str, caller: authz.Calle
 
 
 def account(committer: Committer, *, caller: authz.Caller, operation: str, home_scope: str,
-            release_id: str, e_ref: int, unit: str, allowance: Allowance | None = None) -> dict:
+            release_id: str, e_ref: int, unit: str, allowance: Allowance | None = None,
+            validate: Callable | None = None) -> dict:
     """A size-only accounting entry for a result without memory content (§13.1): no item,
     ``C_ref`` 0 and the envelope's ``E_ref``. If it cannot commit, the caller gets
     ``release_unavailable`` and nothing else."""
     def fn(txn: Txn) -> dict:
         txn._committer.require_local(txn.conn, principal=caller.principal, session=caller.session_id)
+        if validate is not None:
+            validate(txn)
         _release_row(txn, release_id, home_scope, caller, operation, "size_only", [], None,
                      Sizes(0, e_ref, unit), allowance if caller.session_id is not None else None)
         return {"release_id": release_id, "position": txn.position}
     try:
         return _internal(committer, fn)
     except UpmsError:
-        raise
+        if validate is not None:
+            raise
+        raise UpmsError("release_unavailable") from None
     except psycopg.Error:
         raise UpmsError("release_unavailable") from None
 

@@ -261,8 +261,38 @@ def historical_confirmation(conn, ops, caller, request_id):
             "scope_id": state["scope_id"]}
 
 
+def referenced_preview(delivery, server_key, caller, home, connection_id, process_id, args):
+    identity = args["preview_ref"]
+    if not is_id(identity):
+        raise _absent()
+    committer = delivery.committer
+    with reads.read_snapshot(committer.conninfo) as conn:
+        row = conn.execute(
+            "SELECT r.deletion_binding, r.operation, d.principal, d.actor_session"
+            " FROM canonical.result_record r LEFT JOIN canonical.deletion d"
+            " ON d.tenant_id = r.tenant_id AND d.fresh_result_ref = r.result_id"
+            " WHERE r.tenant_id = %s AND r.result_id = %s"
+            " AND r.operation IN ('delete_preview', 'deletion_barrier', 'deletion_schedule', 'deletion_cancel')",
+            (committer.tenant_id, identity)).fetchone()
+        if row is None or row[0] is None:
+            raise _absent()
+        binding, operation, principal, session = row
+        if operation != "deletion_cancel":
+            principal, session = binding["principal"], binding["actor_session"]
+        if principal != caller.principal or session != caller.session_id:
+            raise _absent()
+        stored = committer.open_result(conn, identity)
+    document = stored.get("preview") or stored.get("fresh_preview")
+    if document is None:
+        raise _absent()
+    return preview_page(delivery, server_key, caller, home, connection_id, process_id, args,
+                        "delete_preview", identity, document, changed="fresh_preview" in stored,
+                        confirm_refusal=stored.get("error") == "preview_changed")
+
+
 def preview_page(delivery, server_key, caller, home, connection_id, process_id, args, operation,
-                 result_id, document, *, changed=False, historical=False, prior_token=None):
+                 result_id, document, *, changed=False, historical=False, prior_token=None,
+                 confirm_refusal=False):
     committer = delivery.committer
     tenant = committer.tenant_id
     caller = _caller(caller.principal, caller.session_id)
@@ -279,6 +309,10 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
     rows = document["visible"]
     scopes = sorted({scope, *(row[2] for row in rows)})
     delivery_args = {k: v for k, v in args.items() if k not in ("max_content", "continuation_token")}
+    task_args = {"task_ref": args["task_ref"]} if args.get("task_ref") is not None else {}
+    recovery = [{"tool": "upms_delete_preview",
+                 "args": {"preview_ref": result_id, "max_content": CLASS_LIMITS["recall"], **task_args}}]
+    confirm_refusal = confirm_refusal or (changed and operation == "delete_confirm")
 
     def require_current(conn):
         try:
@@ -298,6 +332,18 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
         else:
             require_current(conn)
 
+    def bind_reference(txn):
+        # Size-only and partial replies expose the reference before a confirmation
+        # can be issued. Keep the full confirmation binding if one already exists.
+        binding = {"principal": caller.principal, "actor_session": caller.session_id}
+        txn.conn.execute("UPDATE canonical.result_record SET deletion_binding = %s"
+                         " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL"
+                         " AND deletion_binding IS NULL", (Jsonb(binding), tenant, result_id))
+
+    def bind_budget_reference(txn):
+        check(txn.conn)
+        bind_reference(txn)
+
     def build(bound, release_id):
         issue = not historical
         with reads.read_snapshot(committer.conninfo) as conn:
@@ -313,6 +359,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
         def page(end):
             final = end == len(rows)
             body = {"status": "preview_changed" if changed else "preview", "bulk": document["bulk"],
+                    "result_id": result_id,
                     "items": [{"effect": effect, "revision_id": ref, "kind_or_label": label}
                               for effect, ref, _, label in rows[start:end]],
                     "notice": NOTICE, "total": len(rows),
@@ -335,9 +382,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
-            raise NothingFits([{"tool": "upms_" + operation,
-                                "args": {**args, "max_content": CLASS_LIMITS["recall"]}}],
-                              {"total": len(rows)})
+            raise NothingFits(recovery, {"total": len(rows)})
         end, (result, text, body) = fitted
         next_calls = []
         if end != len(rows):
@@ -354,7 +399,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                 txn.conn.execute("UPDATE canonical.result_record SET deletion_binding = %s"
                                  " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL",
                                  (Jsonb(binding), tenant, result_id))
-                if operation == "delete_confirm" and changed:
+                if confirm_refusal:
                     saved = committer.open_result(txn.conn, result_id)
                     if saved.get("fresh_preview") is not None and "confirmation_token" not in saved:
                         saved["confirmation_token"] = body["confirmation_token"]
@@ -362,16 +407,19 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                         txn.conn.execute("UPDATE canonical.result_record SET sealed = %s"
                                          " WHERE tenant_id = %s AND result_id = %s AND sealed IS NOT NULL",
                                          (sealed, tenant, result_id))
+            else:
+                bind_reference(txn)
 
         return Content(text, sorted({row[1] for row in rows[start:end]}),
                        "complete" if end == len(rows) else "cut", None,
                        {"total": len(rows), "returned": end - start}, next_calls, result=result, validate=validate,
-                       error={"error": "preview_changed"} if changed and operation == "delete_confirm" else None)
+                       error={"error": "preview_changed"} if confirm_refusal else None)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
                          operation=operation, class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
                          max_content=args.get("max_content"), task_ref=args.get("task_ref"),
-                         scopes=scopes, home_scope=home, build=build)
+                         scopes=scopes, home_scope=home, build=build, budget_next_calls=recovery,
+                         budget_validate=bind_budget_reference)
 
 
 def _row(conn, tenant, deletion_id):
@@ -537,7 +585,7 @@ class Operation:
             bound = record[0] if record else None
             if bound is None or bound["principal"] != principal or bound["actor_session"] != caller.session_id:
                 raise _absent()
-            if bound["bulk"] != (self.kind == "deletion_schedule") or bound["scope"] != state["scope_id"]:
+            if bound.get("bulk") != (self.kind == "deletion_schedule") or bound.get("scope") != state["scope_id"]:
                 raise _absent()
             bound = {**bound, "scope_id": bound["scope"]}
             fresh = _fresh(conn, self.committer, caller, bound)
@@ -889,6 +937,9 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
         if args.get("fresh_preview") is True:
             return preview_page(delivery, server_key, caller, home, connection_id, process_id, args,
                                 "deletion_status", row["fresh_result_ref"], stored["fresh_preview"], changed=True)
+    task_args = {"task_ref": args["task_ref"]} if args.get("task_ref") is not None else {}
+    recovery = [{"tool": "upms_deletion_status",
+                 "args": {"deletion_id": identity, "max_content": CLASS_LIMITS["recall"], **task_args}}]
     selection = [identity, args.get("task_ref")]
     start, fingerprint = 0, None
     if args.get("continuation_token"):
@@ -925,15 +976,15 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(entries), page)
         if fitted is None:
-            raise NothingFits([{"tool": "upms_deletion_status",
-                                "args": {**args, "max_content": CLASS_LIMITS["recall"]}}])
+            raise NothingFits(recovery)
         end, (result, text, body) = fitted
         calls = []
         if body["continuation_token"]:
             calls.append({"tool": "upms_deletion_status",
                           "args": {**args, "continuation_token": body["continuation_token"]}})
         if row["fresh_result_ref"]:
-            calls.append({"tool": "upms_deletion_status", "args": {"deletion_id": identity, "fresh_preview": True}})
+            calls.append({"tool": "upms_deletion_status",
+                          "args": {"deletion_id": identity, "fresh_preview": True, **task_args}})
 
         def validate(txn):
             if _digest(projection(txn.conn)) != digest:
@@ -945,7 +996,7 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
                          operation="deletion_status", class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
                          max_content=args.get("max_content"), task_ref=args.get("task_ref"),
-                         scopes=[scope], home_scope=home, build=build)
+                         scopes=[scope], home_scope=home, build=build, budget_next_calls=recovery)
 
 
 def scheduled(conn, tenant):

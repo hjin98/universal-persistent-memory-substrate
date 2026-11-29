@@ -34,6 +34,10 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                                 principal=caller.principal).position
     caller = authz.Caller(caller.principal, caller.session_id, "inspection")
     selection = [operation, identity, detail, args.get("task_ref")]
+    next_base = {field: identity, "detail": detail}
+    if args.get("task_ref") is not None:
+        next_base["task_ref"] = args["task_ref"]
+    recovery = {**next_base, "max_content": CLASS_LIMITS["recall"]}
     start, fingerprint = 0, None
     if args.get("continuation_token") is not None:
         token = tokens.verify(server_key, args["continuation_token"], kind="continuation",
@@ -82,33 +86,28 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
         if fingerprint is not None and fingerprint != digest:
             raise UpmsError("position_unsatisfied", reason="history_changed")
         name = "revisions" if history else "evidence"
-        next_base = {field: identity, "detail": detail}
-        if args.get("task_ref") is not None:
-            next_base["task_ref"] = args["task_ref"]
 
         def page(end):
+            selected = [row for row, _ in rows[start:end]]
+            body = {name: selected, "snapshot": snapshot, "release_record_ref": release_id}
+            body["logical_id"] = identity if history else logical
             next_calls = []
             if end < len(rows):
                 continuation = tokens.issue(
                     server_key, kind="continuation", tenant=tenant, principal=caller.principal, scopes=scopes,
                     bind=caller.session_id, position=position,
                     extra={"selection": selection, "start": end, "fingerprint": digest})
+                body["continuation_token"] = continuation
                 next_calls = [{"tool": "upms_" + operation,
                                "args": {**next_base, "continuation_token": continuation}}]
-            selected = [row for row, _ in rows[start:end]]
-            body = {name: selected, "snapshot": snapshot, "release_record_ref": release_id}
-            body["logical_id"] = identity if history else logical
             if restore_lines:
                 body["restore_coverage"] = restore_lines
             return render(body), DATA_NOTICE + "\n" + "\n".join([*restore_lines, *map(render, selected)]), next_calls
 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
-            retry = {**next_base, "max_content": CLASS_LIMITS["recall"]}
-            if args.get("continuation_token"):
-                retry["continuation_token"] = args["continuation_token"]
+            retry = dict(recovery)
             if history and bound == CLASS_LIMITS["recall"] and detail != "index":
-                retry.pop("continuation_token", None)
                 retry["detail"] = "index"
             raise NothingFits([{"tool": "upms_" + operation, "args": retry}])
         end, (result, text, next_calls) = fitted
@@ -119,7 +118,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation=operation,
                          class_limit=CLASS_LIMITS["recall"], max_content=args.get("max_content"),
-                         task_ref=args.get("task_ref"), scopes=scopes, home_scope=home_scope, build=build)
+                         task_ref=args.get("task_ref"), scopes=scopes, home_scope=home_scope, build=build,
+                         budget_next_calls=[{"tool": "upms_" + operation, "args": recovery}])
 
 
 def _revisions(conn, committer, store, caller, logical, detail):
