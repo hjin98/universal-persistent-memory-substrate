@@ -523,6 +523,11 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_64.md` | Evidence specification candidate | Evidence 1.64: bound with D4 0.62; case Q3-9 (RF-1) for every other operation's next calls and `preview_ref`; C-10.3-22 covered, C-12.6-31 added, Appendix B recounted; not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_64_Change_History.md` | Change map | Evidence 1.63 → 1.64, 11 edits |
 | `UPMS_Review_Request_D4_0_62_Evidence_1_64_Independent.md` | Review request | Astra's independent review of D4 0.62 and evidence 1.64 (the recovery fit, D-199); texts only, 11c's code reviewed separately |
+| `UPMS_D4_0_62_Evidence_1_64_Independent_Astra_Review.md` | Independent review record (Astra) | NO-PASS for D4 0.62 and evidence 1.64: SERIOUS CHALLENGE SC-D462-01 (key offers omitted from the recovery rule); F-D462-01 to -03 (next-call coverage, an argument oracle absent from D4, "commits nothing" undiscriminated); repaired in D4 0.63 and evidence 1.65 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_63.md` | D4 specification candidate | D4 0.63: repairs Astra's review of 0.62; key offers named (no recovery call when no row fits); `preview_ref` argument refusal judged first, re-delivery commits no deletion and is refused `preview_changed` when the preview no longer holds; not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_63_Change_History.md` | Change map | D4 0.62 → 0.63, 9 edits |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_65.md` | Evidence specification candidate | Evidence 1.65: bound with D4 0.63; Q3-9 gains the next-call matrix (k), key offers (l), visibility and restore (i, j) and no-deletion-state assertions; C-10.3-22 and C-12.6-31 restated; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_65_Change_History.md` | Change map | Evidence 1.64 → 1.65, 8 edits |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
