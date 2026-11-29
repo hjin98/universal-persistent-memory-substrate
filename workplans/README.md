@@ -535,6 +535,11 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_66.md` | Evidence specification candidate | Evidence 1.66: bound with D4 0.64; Q3-9 (l) the key offer's recovery, (j) four restore fixtures, (d) no deletion state on either route; new row C-12.1-25; Appendix B recounted (780); not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_66_Change_History.md` | Change map | Evidence 1.65 → 1.66, 9 edits |
 | `UPMS_Review_Request_D4_0_64_Evidence_1_66_Independent_3.md` | Review request | Astra's independent round three of the recovery-fit texts, D4 0.64 and evidence 1.66 (delta) |
+| `UPMS_D4_0_64_Evidence_1_66_Independent_3_Astra_Review.md` | Independent review record (Astra) | NO-PASS for D4 0.64 and evidence 1.66: SC-D462-01 partly repaired (the `offer_ref` argument rule refused its own recovery call); F-D464-01 (unproven-restore oracle underdetermined), F-D464-02 Low (declarations rows); F-D463-02 repaired; repaired in D4 0.65 and evidence 1.67 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_65.md` | D4 specification candidate | D4 0.65: `offer_ref` and `preview_ref` name the arguments they take, continuations included; after an unproven restore a reference is refused as another session's, before containment; not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_65_Change_History.md` | Change map | D4 0.64 → 0.65, 7 edits |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_67.md` | Evidence specification candidate | Evidence 1.67: bound with D4 0.65; Q3-9 (l) verbatim through continuations, (j3)/(j4) states fixed; T150, C-8.4-3 and C-19-8 confine declarations to the record-writing form; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_67_Change_History.md` | Change map | Evidence 1.66 → 1.67, 9 edits |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
