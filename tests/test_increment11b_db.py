@@ -1107,9 +1107,21 @@ class RepairsAstraThree(SearchCase):
         self.months(1)
         first_task, second_task = new_id(), new_id()
         envelope, page, _ = self.discover(task_ref=first_task)
+        baseline, _, _ = self.discover(task_ref=second_task)   # the second task's key, by the ordinary path
         followed, again, _ = self.discover(plan_ref=page["plan_ref"], task_ref=second_task)
         self.assertIsNotNone(again, followed)
+        self.assertEqual(self.task_key(followed), self.task_key(baseline))
         self.assertNotIn(self.task_key(followed), (self.task_key(envelope), "default"))
         content, = self.sql("SELECT c_ref FROM canonical.release WHERE release_id = %s",
                             (followed["release_record_ref"],))[0]
         self.assertGreater(content, 0)                         # the re-issue's release draws content
+        # ... from the second task's allowance: a later call of that task has that much less left
+        # (an envelope states the allowance remaining before its own release).
+        probe, _, _ = self.discover(task_ref=second_task)
+        self.assertEqual(probe["bounds"]["task_remaining"], followed["bounds"]["task_remaining"] - content)
+        # F-I11BR4-01: the first task's allowance is not drawn by the re-issue.
+        first_probe, _, _ = self.discover(task_ref=first_task)
+        first_content, = self.sql("SELECT c_ref FROM canonical.release WHERE release_id = %s",
+                                  (envelope["release_record_ref"],))[0]
+        self.assertEqual(first_probe["bounds"]["task_remaining"],
+                         envelope["bounds"]["task_remaining"] - first_content)
