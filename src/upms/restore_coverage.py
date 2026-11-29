@@ -10,10 +10,12 @@ class CoverageUnavailable(Exception):
     """Required restore coverage could not be read."""
 
 
-def required(read, *args):
+def required(read, *args, retry_query_cancel=False):
     try:
         return read(*args)
-    except psycopg.Error:
+    except psycopg.Error as error:
+        if retry_query_cancel and isinstance(error, psycopg.errors.QueryCanceled):
+            raise
         raise CoverageUnavailable() from None
 
 

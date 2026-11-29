@@ -381,7 +381,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 snapshot, snapshot_time = scan.execute(
                     "SELECT last_position, last_committed_at FROM upms_meta.tenant WHERE tenant_id = %s",
                     (tenant,)).fetchone()
-                restore_lines = restore_coverage.required(restore_coverage.gap_lines, scan, tenant)
+                restore_lines = restore_coverage.required(
+                    restore_coverage.gap_lines, scan, tenant, retry_query_cancel=True)
                 epochs = scan.execute(
                     "SELECT scope_id, evidence_epoch, barrier_epoch FROM canonical.epoch WHERE tenant_id = %s"
                     " AND scope_id = ANY(%s) ORDER BY scope_id", (tenant, scopes)).fetchall()
@@ -428,7 +429,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                     raise restore_coverage.CoverageUnavailable() from None
             try:
                 result = partial_page(lines, known_total, position, as_of, level, operation, selection,
-                                      opaque, release_id, 0 if revision is not None else bound, delivery.sizer,
+                                      opaque, release_id, bound, delivery.sizer,
                                       restore_lines=restore_lines)
             except NothingFits as nf:
                 raise NothingFits(index_calls or [], nf.counts, minimum=nf.minimum) from None
@@ -538,7 +539,7 @@ def _fingerprint_line(digest, value, check):
 
 def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level, operation, selection, opaque,
          release_id, bound, sizer, *, as_of=None, check=None, partial_total=None, enumerated=None,
-         budget_next_calls=None, restore_lines=()):
+         budget_next_calls=(), restore_lines=()):
     public, selected = [], []
     digest = hashlib.sha256()
     has_coordination = False
@@ -623,8 +624,6 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         # Smaller-layer requests restart enumeration; their pagination identity
         # differs because they project a different set of fields.
         calls = budget_next_calls
-        if calls is None:
-            calls = [{"tool": "upms_" + operation, "args": {"detail": "index"}}] if detail != "index" else []
         counts = {"returned": 0, "remaining": remaining_total - start if remaining_total is not None else None}
         if dependency_omitted:
             counts["omitted"] = dependency_omitted

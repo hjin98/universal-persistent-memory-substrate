@@ -2126,7 +2126,7 @@ MUTANTS += [
      [['reads.LAYERS if revision is not None else ("index", "excerpt")', '("index", "excerpt")']],
      ["test_R3_hub_excerpt_is_capped_and_expand_serves_whole_value"]),
     ("c13a_r3_expand_missing_budget_hint", "R3-1 nonfitting expansion gives a usable index call", "upms/overview.py",
-     [["        calls = budget_next_calls","        calls = None"]],
+     [["        calls = budget_next_calls","        calls = []"]],
      ["test_R3_full_value_that_does_not_fit_has_no_truncated_page",
       "test_R3_large_expansion_is_budget_limited_with_a_usable_next_call"]),
     ("c13a_r3_omitted_conflict_loses_support", "F-I13AR2-A01 counted conflicts keep all sources",
@@ -2185,12 +2185,13 @@ MUTANTS += [
        "            self.duplicates.append(peer)"]],
      ["test_R4_duplicate_overflow_has_no_count_or_dependencies",
       "test_R4_shared_word_leaves_33_records_in_hub_and_expand"]),
-    ("c13a_r4_expired_expand_refuses", "R4-1 targeted expiry returns an accounted budget hint", "upms/overview.py",
-     [["                raise NothingFits(index_calls or [], nf.counts, minimum=nf.minimum) from None",
-       "                if revision is not None:\n"
-       "                    raise UpmsError(\"position_unsatisfied\", reason=\"projection_budget\") from None\n"
-       "                raise NothingFits(index_calls or [], nf.counts, minimum=nf.minimum) from None"]],
-     ["test_R4_expired_targeted_expand_returns_only_a_budget_hint"]),
+    ("c13a_r4_expired_expand_refuses", "R4-1 targeted expiry returns an accounted answer", "upms/overview.py",
+     [["        except (ScanExpired, psycopg.errors.QueryCanceled):\n            if restore_lines is None:",
+       "        except (ScanExpired, psycopg.errors.QueryCanceled):\n"
+       "            if revision is not None:\n"
+       "                raise UpmsError(\"position_unsatisfied\", reason=\"projection_budget\") from None\n"
+       "            if restore_lines is None:"]],
+     ["test_R4_expired_targeted_expand_serves_a_bounded_partial_index"]),
     ("c13a_r4_drop_task_from_expand_hint", "F-I13AR3-A01 expansion retry preserves the named task",
      "upms/overview.py",
      [['        if task_ref is not None:\n            next_args["task_ref"] = task_ref\n', ""]],
@@ -3224,9 +3225,9 @@ MUTANTS += [
      ], ["test_BK3_iii_owner_attestation_is_durable_before_serve_and_replays"]),
     ("c16a_r1_deadline_drops_restore_coverage", "D-123: carry the restore gap through overview deadline fallback",
      "upms/overview.py", [
-         ("opaque, release_id, 0 if revision is not None else bound, delivery.sizer,\n"
+         ("opaque, release_id, bound, delivery.sizer,\n"
           "                                      restore_lines=restore_lines)",
-          "opaque, release_id, 0 if revision is not None else bound, delivery.sizer)"),
+          "opaque, release_id, bound, delivery.sizer)"),
      ], ["test_D123_deadline_after_reading_restore_gap_keeps_coverage"]),
     ("c16a_r1_empty_locator_drops_restore_coverage", "D-123: mandatory restore gap fits even with zero locators",
      "upms/overview.py", [
@@ -4572,13 +4573,13 @@ MUTANTS += [
      ["test_RF1_b_confirm_fresh_preview_recovery_keeps_preview_changed"]),
     ("c11c_preview_recovery_continues", "RF-1(c) preview recovery starts at the first page",
      "upms/deletion.py",
-     [('            raise NothingFits(recovery, {"total": len(rows)}, minimum=need)',
+     [('            raise NothingFits([] if blocked else recovery, {"total": len(rows)}, minimum=need)',
        '            recovery[0]["args"].update({k: v for k, v in args.items() if k == "continuation_token"})\n'
-       '            raise NothingFits(recovery, {"total": len(rows)}, minimum=need)')],
+       '            raise NothingFits([] if blocked else recovery, {"total": len(rows)}, minimum=need)')],
      ["test_RF1_c_preview_recovery_from_continuation_starts_again"]),
     ("c11c_status_recovery_continues", "RF-1(d) status recovery starts at the first page",
      "upms/deletion.py",
-     [('            raise NothingFits(recovery, minimum=need)\n',
+     [('            raise NothingFits([] if blocked else recovery, minimum=need)\n',
        '            raise NothingFits([{"tool": "upms_deletion_status",\n'
        '                                "args": {**args, "max_content": CLASS_LIMITS["recall"]}}], minimum=need)\n')],
      ["test_RF1_d_status_continuation_restarts_and_fresh_retrieval_keeps_task"]),
@@ -4759,7 +4760,7 @@ MUTANTS += [
      "upms/coordination.py",
      [('        def validate(txn):\n            live = list(offer_items',
        '        def validate(txn):\n'
-       '            if result.replayed:\n'
+       '            if by_reference:\n'
        '                revision = new_id()\n'
        '                txn.insert("record", {"revision_id": revision, "logical_id": revision, "kind": "control",\n'
        '                                      "home_scope": scope, "owner": caller.principal, "schema_version": 1,\n'
@@ -4781,7 +4782,7 @@ MUTANTS += [
     ("c11c_r2_offer_replay_unaccounted", "Q3-9(l) re-delivered pages count toward offer completion",
      "upms/coordination.py",
      [('                       key_offer_ref=offer_id, validate=validate)',
-       '                       key_offer_ref=None if result.replayed else offer_id, validate=validate)')],
+       '                       key_offer_ref=None if by_reference else offer_id, validate=validate)')],
      ["test_RF1_l_key_offer_recovers_and_all_released_pages_admit_the_second_call"]),
 ]
 
@@ -4870,6 +4871,84 @@ MUTANTS += [
      "upms/restore_coverage.py",
      [('        raise CoverageUnavailable() from None', '        return []')],
      ["test_RF1_n_overview_reports_terminal_page_and_unreadable_coverage"]),
+]
+
+# Increment 11c, independent code review (F-11C-C01 to F-11C-C08).
+MUTANTS += [
+    ("c11c_r4_history_steps_down_only_for_first_page", "F-11C-C01 full history steps down for an oversized later row",
+     "upms/history.py",
+     [('            if history and detail != "index" and (blocked or need > class_limit',
+       '            if history and detail != "index" and (need > class_limit')],
+     ["test_C01_history_later_full_row_over_limit_steps_down"]),
+    ("c11c_r4_later_page_not_measured", "F-11C-C01 first-page sizing alone cannot prevent a retry loop",
+     "upms/reads.py",
+     [('    return 0 < start < total and page_size(sizer, page(start + 1)) > class_limit', '    return False')],
+     ["test_C01_later_evidence_row_over_limit_is_terminal"]),
+    ("c11c_r4_targeted_partial_forced_to_zero", "F-11C-C02 targeted scan expiry serves a bounded partial index",
+     "upms/overview.py",
+     [('opaque, release_id, bound, delivery.sizer,\n                                      restore_lines=restore_lines)',
+       'opaque, release_id, 0 if revision is not None else bound, delivery.sizer,\n'
+       '                                      restore_lines=restore_lines)')],
+     ["test_R4_expired_targeted_expand_serves_a_bounded_partial_index"]),
+    ("c11c_r4_gap_timeout_skips_retry", "F-11C-C03 gap read statement timeout reaches the independent retry",
+     "upms/overview.py",
+     [('restore_coverage.gap_lines, scan, tenant, retry_query_cancel=True)',
+       'restore_coverage.gap_lines, scan, tenant)')],
+     ["test_C03_gap_query_timeout_retries_in_an_independent_snapshot"]),
+    ("c11c_r4_recovery_omits_estimate", "F-11C-C04 recovery reports the measured minimum",
+     "upms/delivery.py",
+     [('return [{"estimated_content_ref": self.minimum, **call} for call in self.next_calls], None',
+       'return self.next_calls, None')],
+     ["test_RF1_a_large_preview_restarts_and_confirms_only_after_last_page",
+      "test_RF1_l_key_offer_recovers_and_all_released_pages_admit_the_second_call"]),
+    ("c11c_r4_escalation_omits_estimate", "F-11C-C04 escalation reports the measured minimum",
+     "upms/delivery.py",
+     [('                return [{"call": "escalate", "by": "owner_direct_entry",\n'
+       '                         "estimated_content_ref": self.minimum}], None',
+       '                return [{"call": "escalate", "by": "owner_direct_entry"}], None')],
+     ["test_RF1_o_short_allowance_escalates_before_retry_or_class_reason"]),
+    ("c11c_r4_legacy_preview_without_release", "F-11C-C05 a legacy preview needs a reference release",
+     "upms/deletion.py",
+     [('if (binding is None or binding.get("requires_release")) and not _released_preview(',
+       'if binding is not None and binding.get("requires_release") and not _released_preview(')],
+     ["test_C05_legacy_preview_needs_a_release_then_redelivers_and_confirms"]),
+    ("c11c_r4_legacy_confirmation_without_release", "F-11C-C05 legacy confirmation needs a reference release",
+     "upms/deletion.py",
+     [('                if not _released_preview(conn, tenant, caller, state["preview_id"]):\n'
+       '                    raise _absent()\n', '')],
+     ["test_C05_legacy_preview_needs_a_release_then_redelivers_and_confirms"]),
+    ("c11c_r4_offer_counts_size_only", "F-11C-C06 only a content release can complete an empty offer",
+     "upms/coordination.py",
+     [('        " AND principal = %s AND session_id IS NOT DISTINCT FROM %s AND entry_kind = \'content\'",',
+       '        " AND principal = %s AND session_id IS NOT DISTINCT FROM %s",')],
+     ["test_C06_size_only_publication_does_not_complete_an_empty_offer"]),
+    ("c11c_r4_reference_ignores_requires_release", "F-11C-C06 a bound preview still needs to have been published",
+     "upms/deletion.py",
+     [('if (binding is None or binding.get("requires_release")) and not _released_preview(',
+       'if binding is None and not _released_preview(')],
+     ["test_RF1_e_reference_is_unavailable_when_its_first_accounting_fails"]),
+    ("c11c_r4_explain_index_retries_itself", "F-11C-C06 access explanation has no smaller layer after index overflow",
+     "upms/daemon.py",
+     [('                             "estimated_content_ref": 0}] if detail != "index" else [],\n'
+       '                recovery_unavailable="page_over_limits" if detail == "index" else None,',
+       '                             "estimated_content_ref": 0}],')],
+     ["test_C06_explain_access_index_overflow_has_no_retry"]),
+    ("c11c_r4_account_flattens_validation_error", "F-11C-C06 size-only accounting preserves validation refusal",
+     "upms/release.py",
+     [('    except UpmsError:\n        if validate is not None:\n            raise\n'
+       '        raise UpmsError("release_unavailable") from None',
+       '    except UpmsError:\n        raise UpmsError("release_unavailable") from None')],
+     ["test_C06_accounting_validation_preserves_preview_changed"]),
+    ("c11c_r4_explain_refuses_before_task_validation", "F-11C-C07 access refusal belongs to the validated task",
+     "upms/daemon.py",
+     [('            task = _budget_task(args.get("task_ref"))\n'
+       '            inspected = recipient if agent else authz.Caller(self.owner, args.get("session_id"))',
+       '            inspected = recipient if agent else authz.Caller(self.owner, args.get("session_id"))'),
+      ('            if target is not None and not is_id(target):\n                raise UpmsError("not_found_or_unauthorized")\n'
+       '            requested = args.get("detail")',
+       '            if target is not None and not is_id(target):\n                raise UpmsError("not_found_or_unauthorized")\n'
+       '            task = _budget_task(args.get("task_ref"))\n            requested = args.get("detail")')],
+     ["test_C07_explain_access_refusal_accounts_to_validated_task"]),
 ]
 
 

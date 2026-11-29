@@ -7,7 +7,8 @@ from unittest import SkipTest, mock
 
 import psycopg
 
-from upms import authz, delivery, discover, mcp, overview, refsize, restore_coverage, search
+from upms import authz, deletion, delivery, discover, mcp, overview, refsize, restore_coverage, search
+from upms.errors import UpmsError
 from upms.ids import new_id
 
 from . import test_deletion
@@ -51,6 +52,8 @@ class RecoveryFixture(test_deletion.DeletionFixture):
         self.assertEqual(call["tool"], "upms_" + operation)
         self.assertEqual(set(call["args"]), {*fields, "task_ref"})
         self.assertTrue(call["args"]["task_ref"] == task, "recovery lost the task reference")
+        self.assertIs(type(call.get("estimated_content_ref")), int)
+        self.assertGreaterEqual(call["estimated_content_ref"], 0)
         size = self.sizer.count(out["envelope"])
         self.assertEqual(size, envelope["sizes"]["envelope_ref"])
         self.assertLessEqual(size, 256)
@@ -128,6 +131,7 @@ class LargePreviewRecovery(PreviewFixture):
         task = self.escaped_task()
         targets, _, out = self.initial(180, task, 1)
         call = self.preview_recovery(out, task)
+        self.assertGreater(call["estimated_content_ref"], 1)
         state = self.deletion_state()
         # The production envelope can omit continuations. Expose the genuine call for the matrix.
         with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
@@ -251,6 +255,53 @@ class PreviewRecovery(PreviewFixture):
         call = self.preview_recovery(resumed, task)
         self.assertTrue(call["args"]["preview_ref"] == ref)
         self.page(self.follow_same_task(resumed, call))
+
+    def test_C05_legacy_preview_needs_a_release_then_redelivers_and_confirms(self):
+        task = self.escaped_task()
+        target = self.own("legacy preview fixture")
+        self.own("unselected fixture")
+        args = {"targets": [target], "request_id": new_id(), "task_ref": task}
+        original = self.page(self.tool("delete_preview", **args))
+        ref, token = original["result_id"], original["confirmation_token"]
+        self.sql("UPDATE canonical.result_record SET deletion_binding = NULL WHERE result_id = %s", (ref,))
+        self.sql("UPDATE canonical.release SET deletion_preview_ref = NULL WHERE deletion_preview_ref = %s", (ref,))
+        absent = {"error": "not_found_or_unauthorized"}
+        before = self.deletion_state()
+        self.assertEqual(self.envelope(self.tool("delete_preview", preview_ref=ref, task_ref=task))["error"], absent)
+        self.assertEqual(self.envelope(self.confirm(token, self.mcp, task_ref=task))["error"], absent)
+        after_refusals = self.deletion_state()
+        self.assertEqual(after_refusals[0][:2], before[0][:2])
+        self.assertTrue(after_refusals[1] == before[1])
+
+        # Retry the original operation to publish a release for the legacy preview.
+        replay = self.tool("delete_preview", **args)
+        self.assertTrue(self.page(replay)["result_id"] == ref)
+        replayed = self.tool("delete_preview", preview_ref=ref, task_ref=task)
+        page = self.page(replayed)
+        self.assertTrue(page["items"] == original["items"])
+        self.assertTrue(self.deletion_state() == after_refusals)
+        confirmed = self.envelope(self.confirm(page["confirmation_token"], self.mcp, task_ref=task))
+        self.assertIsNone(confirmed["error"])
+        self.assertIn("deletion_id", confirmed["result"])
+
+    def test_C06_accounting_validation_preserves_preview_changed(self):
+        task = self.escaped_task()
+        _, _, original = self.initial(1, task, 0)
+        call = self.preview_recovery(original, task)
+        read = deletion.snapshot
+        calls = 0
+
+        def change_before_accounting(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise UpmsError("not_found_or_unauthorized")
+            return read(*args)
+
+        with mock.patch.object(deletion, "snapshot", side_effect=change_before_accounting):
+            out = self.tool("delete_preview", preview_ref=call["args"]["preview_ref"], task_ref=task, max_content=0)
+        self.assertEqual(calls, 2)
+        self.assertEqual(self.envelope(out)["error"], {"error": "preview_changed"})
 
 
 class StatusRecovery(RecoveryFixture):
@@ -397,7 +448,7 @@ class ReadRecovery(RecoveryFixture):
             with self.subTest(expired=expired):
                 if expired:
                     with mock.patch.object(overview.Scan, "check", side_effect=overview.ScanExpired):
-                        out = self.tool("expand", revision=revision, detail="full", task_ref=task)
+                        out = self.tool("expand", revision=revision, detail="full", max_content=0, task_ref=task)
                 else:
                     out = self.tool("expand", revision=revision, detail="full", max_content=0, task_ref=task)
                 call = self.recovery(out, "expand", task, {"revision", "detail"})
@@ -449,6 +500,30 @@ class InspectionRecovery(RecoveryFixture):
         self.assertEqual(call["args"]["detail"], "index")
         self.page(self.follow_same_task(out, call))
 
+    def test_C01_history_later_full_row_over_limit_steps_down(self):
+        first = self.own("small revision fixture")
+        second = self.applied("correct", first, replacement="large revised fixture " * 1700)["revision_id"]
+        args = {"logical_id": self.logical(first), "task_ref": self.escaped_task(), "detail": "full"}
+        initial = self.tool("get_history", **args)
+        page = self.page(initial)
+        self.assertTrue([row["revision_id"] for row in page["revisions"]] == [first])
+        self.assertEqual(self.envelope(initial)["status"], "cut")
+
+        later = self.tool("get_history", **args, continuation_token=page["continuation_token"])
+        retry = self.recovery(later, "get_history", args["task_ref"], {"logical_id", "detail", "max_content"})
+        self.assertEqual(retry["args"]["detail"], "index")
+        rows = self.page(self.follow_same_task(later, retry))["revisions"]
+        self.assertTrue([row["revision_id"] for row in rows] == [first, second])
+
+    def test_C07_explain_access_refusal_accounts_to_validated_task(self):
+        task = self.escaped_task()
+        out = self.tool("explain_access", target="invalid", task_ref=task)
+        env = self.envelope(out)
+        self.assertEqual(env["error"], {"error": "not_found_or_unauthorized"})
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        task_key = self.inst.delivery.allowance(caller, task).task_key
+        self.assertTrue(self.release_row(env["release_record_ref"])[4] == task_key)
+
     def test_RF1_h_explain_access_enforces_shared_escaped_task_bound(self):
         task = self.escaped_task(over=True)
         for operation, args in (("explain_access", {}), ("search", {"query_text": "fixture"})):
@@ -478,6 +553,7 @@ class OfferRecovery(RecoveryFixture):
             out = self.tool("record_coordination", **args, task_ref=task, max_content=1)
             call = self.recovery(out, "record_coordination", task, {"offer_ref", "max_content"})
             self.assertEqual(call["args"]["max_content"], 1300)
+            self.assertGreater(call["estimated_content_ref"], 1)
             before = self.offer_state()
             with mock.patch.object(delivery, "ENVELOPE_LIMIT", 1024):
                 page_out = self.follow_same_task(out, call)
@@ -525,6 +601,22 @@ class OfferRecovery(RecoveryFixture):
         other.owner = self.ids["services"]["cli"]
         refused = self.tool("record_coordination", other, offer_ref=own_offer)
         self.assertEqual(self.envelope(refused)["error"], {"error": "not_found_or_unauthorized"})
+
+    def test_C06_size_only_publication_does_not_complete_an_empty_offer(self):
+        args = {"kind": "commitment", "key": "empty offer fixture", "value": "fixture",
+                "declarations": [{"kind": "none"}]}
+        task = self.escaped_task()
+        out = self.tool("record_coordination", **args, task_ref=task, max_content=0)
+        call = self.recovery(out, "record_coordination", task, {"offer_ref", "max_content"})
+        choice = {"key_offer_ref": call["args"]["offer_ref"],
+                  "key_choice": {"new": {"label": args["key"], "language": "en"}}}
+        refused = self.tool("record_coordination", **args, **choice)
+        self.assertEqual(self.envelope(refused)["error"], {"error": "plan_invalid", "reason": "key_offer_incomplete"})
+        offer = self.page(self.follow_same_task(out, call))["key_offer"]
+        self.assertEqual(offer["similar_open_records"], [])
+        committed = self.tool("record_coordination", **args, **choice)
+        self.assertIsNone(self.envelope(committed)["error"])
+        self.assertIn("revision_id", self.envelope(committed)["result"])
 
 
 class ZeroRecovery(RecoveryFixture):
@@ -578,9 +670,48 @@ class TerminalRecovery(RecoveryFixture):
         self.assertIsNone(out["right_id"])
         self.assertEqual(envelope["next_calls"], [])
         self.assertNotIn("next_calls_omitted", envelope)
-        self.assertEqual(envelope["recovery_unavailable"], {"reason": reason})
+        self.assertEqual(envelope.get("recovery_unavailable"), {"reason": reason})
         self.assertEqual(envelope["sizes"]["envelope_ref"], self.sizer.count(out["envelope"]))
         self.assertLessEqual(envelope["sizes"]["envelope_ref"], 256)
+
+    def test_C01_later_evidence_row_over_limit_is_terminal(self):
+        source = self.own("evidence source fixture")
+        revision = self.own("evidence target fixture", declarations=[
+            {"kind": "referent", "referent_ref": source, "mention": "long evidence fixture " * 1700}])
+        args = {"item": revision, "task_ref": self.escaped_task()}
+        initial = self.tool("get_evidence", **args)
+        page = self.page(initial)
+        self.assertEqual([row["kind"] for row in page["evidence"]], ["span"])
+        self.assertEqual(self.envelope(initial)["status"], "cut")
+        later = self.tool("get_evidence", **args, continuation_token=page["continuation_token"])
+        self.check_terminal(later, "page_over_limits")
+        caller = authz.Caller(self.ids["owner"], self.mcp.session_id)
+        task_key = self.inst.delivery.allowance(caller, args["task_ref"]).task_key
+        spent = self.envelope(initial)["sizes"]["content_ref"]
+        self.sql("UPDATE canonical.task_allowance SET content_ref_tokens = %s"
+                 " WHERE tenant_id = %s AND session_id = %s AND task_key = %s",
+                 (spent + 1, self.tenant, self.mcp.session_id, task_key))
+        short = self.tool("get_evidence", **args, continuation_token=page["continuation_token"])
+        envelope = self.envelope(short)
+        self.assertEqual(envelope["bounds"]["task_remaining"], 1)
+        self.assertEqual(len(envelope["next_calls"]), 1)
+        call, = envelope["next_calls"]
+        self.assertEqual(call["call"], "escalate")
+        self.assertLess(call["estimated_content_ref"], delivery.CLASS_LIMITS["recall"])
+
+    def test_C06_explain_access_index_overflow_has_no_retry(self):
+        task = self.escaped_task()
+        target = self.own("access fixture")
+        real_envelope = self.inst.delivery.envelope
+
+        def index_overflows(fields):
+            if fields["detail"] == "index":
+                raise delivery.EnvelopeTooLarge()
+            return real_envelope(fields)
+
+        with mock.patch.object(self.inst.delivery, "envelope", side_effect=index_overflows):
+            out = self.tool("explain_access", target=target, detail="index", task_ref=task)
+        self.check_terminal(out, "page_over_limits")
 
     @mock.patch.object(overview, "time", SCAN_CLOCK)
     def test_RF1_n_overview_reports_terminal_page_and_unreadable_coverage(self):
@@ -639,8 +770,11 @@ class AllowanceRecovery(RecoveryFixture):
         self.assertIsNone(out["result"])
         self.assertIsNone(out["content"])
         self.assertNotIn("recovery_unavailable", envelope)
+        self.assertEqual(len(envelope["next_calls"]), 1)
         call, = envelope["next_calls"]
-        self.assertEqual((call["call"], call["by"]), ("escalate", "owner_direct_entry"))
+        self.assertEqual((call.get("call"), call.get("by")), ("escalate", "owner_direct_entry"))
+        self.assertIs(type(call.get("estimated_content_ref")), int)
+        self.assertGreater(call["estimated_content_ref"], 1)
         self.assertLessEqual(self.sizer.count(out["envelope"]), 256)
         return call
 

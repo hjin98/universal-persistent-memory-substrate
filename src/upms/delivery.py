@@ -133,9 +133,12 @@ class NothingFits(Exception):
     def recovery(self, remaining, class_limit):
         if self.minimum is not None:
             if remaining is not None and remaining < self.minimum:
-                return [{"call": "escalate", "by": "owner_direct_entry"}], None
+                return [{"call": "escalate", "by": "owner_direct_entry",
+                         "estimated_content_ref": self.minimum}], None
             if self.minimum > class_limit:
                 return [], "page_over_limits"
+            if self.next_calls:
+                return [{"estimated_content_ref": self.minimum, **call} for call in self.next_calls], None
         return self.next_calls, None if self.next_calls else "page_over_limits"
 
 
@@ -375,8 +378,8 @@ class Delivery:
                       home_scope: str, task_ref: str | None, structure_limit: int | None = None,
                       validate: Callable | None = None, deletion_preview_ref: str | None = None,
                       key_offer_ref: str | None = None, recovery_unavailable: str | None = None) -> Outbound:
-        """At a zero content allowance: the envelope alone, ``budget_limited`` (§10.10). A result that
-        counts its structure apart states its structure fields here too (D186R-4)."""
+        """Record an envelope-only ``budget_limited`` answer (§10.10) with its recovery or reason.
+        A result that counts its structure apart states its structure fields here too (D186R-4)."""
         extra = {} if structure_limit is None else {"g_ref": 0, "structure_limit": structure_limit}
         if recovery_unavailable is not None:
             extra["recovery_unavailable"] = recovery_unavailable

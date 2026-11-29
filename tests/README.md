@@ -972,4 +972,6 @@ Evidence 1.70 Q3-9 (RF-1) exercises D4 0.68. `tests.test_increment11c_db` uses t
 
 T150 exercises missing declarations on the committing key-offer form. The 11a D186-5 regression and 11b R4-01 regression exercise recovery at a zero requested limit. The 11b R4-02 over-class test checks the terminal reason. The D-123 overview regression retains its bounded SQL timeout and uses the page limit for restore coverage.
 
+The independent code-review regressions exercise the later-page history fallback and evidence terminal outcome (F-11C-C01), targeted stale/partial index delivery and gap-query timeout retry (C02–C03), and measured estimates in compact recovery and escalation envelopes (C04). They use a migration-24 legacy preview row and a size-only offer receipt to check release admission, force index access-explanation overflow, check refusal attribution, and drive a validation refusal through size-only accounting (C05–C07). The mutant report records unittest assertion failures and errors separately.
+
 This covers C-10.10-21, C-10.3-21, C-10.3-22, C-12.1-25 and C-12.6-31 under Q3-9, with cut-token retention under C-10.3-23. CM-7 measures both MCP tool configurations. The `c11c_` mutants and their intended assertions are linked in `tests/review_mutants_result_increment_11c.md`.

@@ -198,13 +198,19 @@ def fit_page(sizer, bound, start, total, page, *, check=None, accept=None):
     return best
 
 
+def page_size(sizer, parts):
+    return sizer.count(parts[0]) + sizer.count(parts[1]) if parts is not None else float("inf")
+
+
 def first_page_size(sizer, total, page):
     """Measure a restart at the first row, including required metadata and any paging token."""
-    def size(parts):
-        return sizer.count(parts[0]) + sizer.count(parts[1]) if parts is not None else float("inf")
+    first = page_size(sizer, page(min(1, total)))
+    return min(first, page_size(sizer, page(total))) if total == 2 else first
 
-    first = size(page(min(1, total)))
-    return min(first, size(page(total))) if total == 2 else first
+
+def later_page_over_limit(sizer, class_limit, start, total, page):
+    """Check whether restarting unchanged would hit the same oversized row again."""
+    return 0 < start < total and page_size(sizer, page(start + 1)) > class_limit
 
 
 def _eligible(committer: Committer, caller: authz.Caller, revision: object) -> Target:

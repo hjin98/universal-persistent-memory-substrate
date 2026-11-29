@@ -789,7 +789,9 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
         fit = reads.fit_page(delivery.sizer, bound, start, total, page)
         if fit is None:
             need = reads.first_page_size(delivery.sizer, total, lambda end: page(end, 0))
-            raise NothingFits(recovery, {"returned": 0, "total": total, "remaining": total - start}, minimum=need)
+            blocked = reads.later_page_over_limit(delivery.sizer, CLASS_LIMITS["recall"], start, total, page)
+            counts = {"returned": 0, "total": total, "remaining": total - start}
+            raise NothingFits([] if blocked else recovery, counts, minimum=need)
         end, (result, text, token, counts) = fit
         refs = list(dict.fromkeys(ref for _, sources in items[start:end] for ref in sources))
 

@@ -1323,12 +1323,12 @@ class Connection:
                 allowed.add("session_id")
             if set(args) - allowed:
                 raise UpmsError("plan_invalid", reason="argument")
+            task = _budget_task(args.get("task_ref"))
             inspected = recipient if agent else authz.Caller(self.owner, args.get("session_id"))
             if inspected.session_id is not None and not is_id(inspected.session_id):
                 raise UpmsError("not_found_or_unauthorized")
             if target is not None and not is_id(target):
                 raise UpmsError("not_found_or_unauthorized")
-            task = _budget_task(args.get("task_ref"))
             requested = args.get("detail")
             if requested is not None and requested not in reads.LAYERS:
                 raise UpmsError("plan_invalid", reason="detail")
@@ -1347,7 +1347,8 @@ class Connection:
             return inst.delivery.envelope_only(
                 caller=recipient, operation="explain_access", home_scope=self._home_scope(),
                 class_limit=0, max_content=maximum, remaining=remaining, counts={},
-                next_calls=[{"tool": "upms_explain_access", "args": next_args}] if detail != "index" else [],
+                next_calls=[{"tool": "upms_explain_access", "args": next_args,
+                             "estimated_content_ref": 0}] if detail != "index" else [],
                 recovery_unavailable="page_over_limits" if detail == "index" else None,
                 task_ref=task).frame()
         except UpmsError as e:

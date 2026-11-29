@@ -369,6 +369,31 @@ class DeadlineFallback(CoordinationCase):
             self.assertIsNone(refused["result"])
             self.assertIsNone(refused["right_id"])
 
+    def test_C03_gap_query_timeout_retries_in_an_independent_snapshot(self):
+        from psycopg import errors
+
+        from upms import restore_coverage
+
+        line = "Synthetic restore coverage fixture"
+        observed = []
+
+        def read_gap(conn, tenant):
+            if isinstance(conn, overview.Scan):
+                observed.append("scan")
+                raise errors.QueryCanceled()
+            observed.append(conn.execute("SHOW statement_timeout").fetchone()[0])
+            return [line]
+
+        with mock.patch.object(overview, "time", SCAN_CLOCK), \
+                mock.patch.object(restore_coverage, "gap_lines", side_effect=read_gap):
+            out = self.send(self.mcp, "get_overview", level="L1")
+        self.assertEqual(observed, ["scan", "200ms"])
+        self.assertIsNotNone(out["result"])
+        data = json.loads(out["result"])
+        self.assertTrue(data["stale"] and data["partial"])
+        self.assertEqual(data["restore_coverage"], [line])
+        self.assertIn(line, out["content"])
+
     def test_D123_deadline_after_reading_restore_gap_keeps_coverage(self):
         from upms import restore_coverage
 
@@ -468,7 +493,7 @@ class QualifiedFallback(CoordinationCase):
         self.assertTrue(data["stale"] and data["partial"])
         self.assertEqual(data["enumerated"], 0)
 
-    def test_R4_expired_targeted_expand_returns_only_a_budget_hint(self):
+    def test_R4_expired_targeted_expand_serves_a_bounded_partial_index(self):
         first = self.create(kind="ownership_claim")
         label = self.line(first["revision_id"])["key"]["labels"]["en"]
         for _ in range(2):
@@ -485,20 +510,23 @@ class QualifiedFallback(CoordinationCase):
             with self.subTest(detail=detail), \
                     mock.patch.object(overview, "time", SimpleNamespace(monotonic=lambda: point[0])), \
                     mock.patch.object(coordination.Relationships, "conflict", conflict_then_expire):
-                point[0] = 0.0
-                out = self.send(self.mcp, "expand", revision=revision, detail=detail, task_ref=task)
-                env = self.envelope(out)
-                self.assertEqual(env["status"], "budget_limited")
-                self.assertIsNone(out["result"])
-                self.assertIsNone(out["content"])
-                self.assertIsNone(out["right_id"])
-                if detail == "full":
-                    self.assertEqual(env["next_calls"], [
-                        {"tool": "upms_expand", "args": {"revision": revision, "detail": "index", "task_ref": task}}])
-                else:
-                    self.assertEqual(env["next_calls"], [])
-                    self.assertEqual(env["recovery_unavailable"], {"reason": "page_over_limits"})
-                self.assertEqual(self.release_row(env["release_record_ref"])[5], [])
+                for class_limit in (4000, 1):
+                    with self.subTest(class_limit=class_limit), \
+                            mock.patch.dict(delivery.CLASS_LIMITS, {"recall": class_limit}):
+                        point[0] = 0.0
+                        out = self.send(self.mcp, "expand", revision=revision, detail=detail, task_ref=task)
+                        env = self.envelope(out)
+                        if class_limit == 4000:
+                            self.assertIsNotNone(out["result"])
+                            data = json.loads(out["result"])
+                            self.assertTrue(data["stale"] and data["partial"])
+                            self.assertEqual(env["detail"], "index")
+                            self.assertGreater(env["sizes"]["content_ref"], 0)
+                            self.assertNotIn("recovery_unavailable", env)
+                        else:
+                            self.assertIsNone(out["result"])
+                            self.assertEqual(env["next_calls"], [])
+                            self.assertEqual(env["recovery_unavailable"], {"reason": "page_over_limits"})
 
 
 class MissingCoordinationRelationships(CoordinationCase):
@@ -530,8 +558,10 @@ class MissingCoordinationRelationships(CoordinationCase):
                 self.assertEqual(env["status"], "budget_limited")
                 self.assertIsNone(out["content"])
                 self.assertIsNone(out["result"])
-                self.assertIn({"tool": "upms_expand", "args": {"revision": revision, "detail": "index"}},
-                              env["next_calls"])
+                call, = env["next_calls"]
+                self.assertEqual(call["tool"], "upms_expand")
+                self.assertEqual(call["args"], {"revision": revision, "detail": "index"})
+                self.assertGreater(call["estimated_content_ref"], 0)
         line = self.line(revision, detail="index")
         self.assertEqual(line["sources"][0]["revision_id"], revision)
 

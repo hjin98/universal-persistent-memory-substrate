@@ -324,6 +324,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
     if "preview_ref" in args and args.get("max_content") is not None:
         delivery_args["max_content"] = args["max_content"]
     task_args = {"task_ref": args["task_ref"]} if args.get("task_ref") is not None else {}
+    class_limit = CLASS_LIMITS["recall"] if caller.session_id else 1 << 30
     recovery = [{"tool": "upms_delete_preview",
                  "args": {"preview_ref": result_id, "max_content": CLASS_LIMITS["recall"], **task_args}}]
     confirm_refusal = confirm_refusal or (changed and operation == "delete_confirm")
@@ -385,7 +386,8 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
             need = reads.first_page_size(delivery.sizer, len(rows), lambda end: page(end, 0))
-            raise NothingFits(recovery, {"total": len(rows)}, minimum=need)
+            blocked = reads.later_page_over_limit(delivery.sizer, class_limit, start, len(rows), page)
+            raise NothingFits([] if blocked else recovery, {"total": len(rows)}, minimum=need)
         end, (result, text, body) = fitted
         next_calls = []
         if end != len(rows):
@@ -412,7 +414,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                        error={"error": "preview_changed"} if confirm_refusal else None)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
-                         operation=operation, class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
+                         operation=operation, class_limit=class_limit,
                          max_content=args.get("max_content"), task_ref=args.get("task_ref"),
                          scopes=scopes, home_scope=home, build=build,
                          budget_validate=lambda txn: check(txn.conn), deletion_preview_ref=result_id)
@@ -945,6 +947,7 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
             return preview_page(delivery, server_key, caller, home, connection_id, process_id, args,
                                 "deletion_status", row["fresh_result_ref"], stored["fresh_preview"], changed=True)
     task_args = {"task_ref": args["task_ref"]} if args.get("task_ref") is not None else {}
+    class_limit = CLASS_LIMITS["recall"] if caller.session_id else 1 << 30
     recovery = [{"tool": "upms_deletion_status",
                  "args": {"deletion_id": identity, "max_content": CLASS_LIMITS["recall"], **task_args}}]
     selection = [identity, args.get("task_ref")]
@@ -984,7 +987,8 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
         fitted = reads.fit_page(delivery.sizer, bound, start, len(entries), page)
         if fitted is None:
             need = reads.first_page_size(delivery.sizer, len(entries), lambda end: page(end, 0))
-            raise NothingFits(recovery, minimum=need)
+            blocked = reads.later_page_over_limit(delivery.sizer, class_limit, start, len(entries), page)
+            raise NothingFits([] if blocked else recovery, minimum=need)
         end, (result, text, body) = fitted
         calls = []
         if body["continuation_token"]:
@@ -1002,7 +1006,7 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
                        {"total": len(entries), "returned": end - start}, calls, result=result, validate=validate)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
-                         operation="deletion_status", class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
+                         operation="deletion_status", class_limit=class_limit,
                          max_content=args.get("max_content"), task_ref=args.get("task_ref"),
                          scopes=[scope], home_scope=home, build=build)
 
