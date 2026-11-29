@@ -553,6 +553,11 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_69.md` | Evidence specification candidate | Evidence 1.69: bound with D4 0.67; Q3-9 (o) escalation, (m) empty `search`, (n) coverage per D4 0.67; C-10.10-21 restated; not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_69_Change_History.md` | Change map | Evidence 1.68 → 1.69, 6 edits |
 | `UPMS_Review_Request_D4_0_67_Evidence_1_69_Independent_6.md` | Review request | Astra's independent round six of the recovery-fit texts, D4 0.67 and evidence 1.69 (delta) |
+| `UPMS_D4_0_67_Evidence_1_69_Independent_6_Astra_Review.md` | Independent review record (Astra) | NO-PASS for D4 0.67 and evidence 1.69: SC-D467-01 Medium (unreadable coverage leaves the allowance check undecidable), F-D467-01 (margin omitted in Q3-9 (m)), F-D467-02 Low (R-41); round-five findings repaired; repaired in D4 0.68 and evidence 1.70 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_68.md` | D4 specification candidate | D4 0.68: unreadable coverage judged before the allowance; R-41 restated; `release` names `key_offer_ref?` and `deletion_preview_ref?` (§5.2); not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_68_Change_History.md` | Change map | D4 0.67 → 0.68, 6 edits |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_70.md` | Evidence specification candidate | Evidence 1.70: bound with D4 0.68; Q3-9 (m), (n), (o), (f) per round six; C-10.10-21 restated; not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_70_Change_History.md` | Change map | Evidence 1.69 → 1.70, 6 edits |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
