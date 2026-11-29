@@ -1042,12 +1042,13 @@ class Connection:
             bound = _content_bound(args)
             task = _budget_task(args.get("task_ref"))
             if operation == "record_coordination" and "offer_ref" in args:
-                if set(args) - {"offer_ref", "task_ref", "max_content"}:
+                if set(args) - {"offer_ref", "task_ref", "max_content", "continuation_token"}:
                     raise UpmsError("plan_invalid", reason="argument")
                 result = coordination.referenced_offer(inst.committer, caller, args["offer_ref"])
                 return self._give(coordination.offer_result(
                     inst.delivery, inst.server_key, caller, self.connection_id, str(self.peer.pid), result,
-                    scope=result.result["offer"]["scope"], task_ref=task, max_content=bound, continuation=None))
+                    scope=result.result["offer"]["scope"], task_ref=task, max_content=bound,
+                    continuation=args.get("continuation_token"), by_reference=True))
             if args.get("detail") not in (None, *reads.LAYERS):
                 raise UpmsError("plan_invalid", reason="detail")
             delivery_context = {"request_id", "max_content", "task_ref", "detail", "continuation_token"}
@@ -1346,7 +1347,8 @@ class Connection:
             return inst.delivery.envelope_only(
                 caller=recipient, operation="explain_access", home_scope=self._home_scope(),
                 class_limit=0, max_content=maximum, remaining=remaining, counts={},
-                next_calls=[{"tool": "upms_explain_access", "args": next_args}],
+                next_calls=[{"tool": "upms_explain_access", "args": next_args}] if detail != "index" else [],
+                recovery_unavailable="page_over_limits" if detail == "index" else None,
                 task_ref=task).frame()
         except UpmsError as e:
             return self._refusal(recipient, "explain_access", e, task, maximum)

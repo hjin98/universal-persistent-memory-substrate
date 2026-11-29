@@ -5,7 +5,9 @@ import json
 import os
 from unittest import SkipTest, mock
 
-from upms import authz, delivery, mcp, overview, refsize
+import psycopg
+
+from upms import authz, delivery, discover, mcp, overview, refsize, restore_coverage, search
 from upms.ids import new_id
 
 from . import test_deletion
@@ -66,7 +68,7 @@ class RecoveryFixture(test_deletion.DeletionFixture):
         default_before = self.remaining(None)
         out = self.follow(call)
         envelope = self.envelope(out)
-        amount = envelope["sizes"]["content_ref"]
+        amount = envelope["sizes"]["content_ref"] + envelope["sizes"].get("structure_ref", 0)
         self.assertIn(envelope["status"], {"complete", "cut"})
         self.assertEqual(envelope["bounds"]["task_remaining"], before)
         self.assertEqual(self.remaining(task), before - amount)
@@ -344,7 +346,7 @@ class ReadRecovery(RecoveryFixture):
         self.own("overview fixture")
         task, scope = self.escaped_task(), self.ids["scope"]
         for operation in ("get_overview", "get_context"):
-            for maximum, expired in ((0, False), (1, False), (1, True)):
+            for maximum, expired in ((0, False), (0, True), (1, False), (1, True)):
                 with self.subTest(operation=operation, maximum=maximum, expired=expired):
                     with mock.patch.object(overview, "time", SCAN_CLOCK):
                         if expired:
@@ -491,6 +493,9 @@ class OfferRecovery(RecoveryFixture):
                         break
                     next_call, = self.envelope(page_out)["next_calls"]
                     self.assertTrue(next_call["args"].get("task_ref") == task)
+                    self.assertEqual(set(next_call["args"]), {"offer_ref", "continuation_token", "max_content", "task_ref"})
+                    self.assertTrue(next_call["args"]["offer_ref"] == call["args"]["offer_ref"])
+                    self.assertEqual(next_call["args"]["max_content"], call["args"]["max_content"])
                     page_out = self.follow_same_task(page_out, next_call)
                 else:
                     self.fail("key offer did not complete")
@@ -502,10 +507,12 @@ class OfferRecovery(RecoveryFixture):
         for conn, identity in ((peer, offer_ref), (self.mcp, new_id()), (self.mcp, latest)):
             refused = self.tool("record_coordination", conn, offer_ref=identity)
             self.assertEqual(self.envelope(refused)["error"], {"error": "not_found_or_unauthorized"})
+        forbidden = {"kind": "commitment", "key": label, "value": "fixture", "due": None, "supersedes": new_id(),
+                     "decision": {}, "key_offer_ref": offer_ref, "key_choice": {}, "declarations": [],
+                     "request_id": new_id(), "unknown": True}
         for conn, identity in ((self.mcp, offer_ref), (peer, offer_ref), (self.mcp, new_id())):
-            for extra in ({"kind": "commitment"}, {"request_id": new_id()}, {"declarations": []},
-                          {"continuation_token": "forbidden"}):
-                refused = self.tool("record_coordination", conn, offer_ref=identity, **extra)
+            for field, value in forbidden.items():
+                refused = self.tool("record_coordination", conn, offer_ref=identity, **{field: value})
                 self.assertEqual(self.envelope(refused)["error"], {"error": "plan_invalid", "reason": "argument"})
         committed = self.tool("record_coordination", **args, key_offer_ref=offer_ref,
                               key_choice={"reuse": first["key_id"]})
@@ -518,3 +525,149 @@ class OfferRecovery(RecoveryFixture):
         other.owner = self.ids["services"]["cli"]
         refused = self.tool("record_coordination", other, offer_ref=own_offer)
         self.assertEqual(self.envelope(refused)["error"], {"error": "not_found_or_unauthorized"})
+
+
+class ZeroRecovery(RecoveryFixture):
+    def check_recovery_allowance(self, operation, task, call, class_limit):
+        args = call["args"]
+        if "max_content" in args:
+            self.assertEqual(args["max_content"], class_limit)
+        need = call.get("estimated_content_ref", class_limit)
+        if operation == "search":
+            structure = call["estimated_structure_ref"]
+            need += structure + search.reissue_margin(structure)
+        if operation == "discover":
+            need += search.reissue_margin(need)
+        self.assertGreaterEqual(self.remaining(task), need)
+
+    @mock.patch.object(overview, "time", SCAN_CLOCK)
+    def test_RF1_m_zero_bound_recovers_each_route_and_empty_search(self):
+        task = self.escaped_task()
+        revision = self.own("zero-limit fixture")
+        coordination = self.create()["revision_id"]
+        routes = (
+            ("search", {"query_text": revision, "consequence_class": "recall"}, {"plan_ref", "page_size"}),
+            ("discover", {}, {"plan_ref", "max_content"}),
+            ("expand", {"revision": coordination, "detail": "index"}, {"revision", "detail", "max_content"}),
+            ("get_history", {"logical_id": self.logical(revision)}, {"logical_id", "detail", "max_content"}),
+            ("delete_preview", {"targets": [revision]}, {"preview_ref", "max_content"}),
+        )
+        for operation, args, fields in routes:
+            with self.subTest(operation=operation):
+                out = self.tool(operation, **args, task_ref=task, max_content=0)
+                call = self.recovery(out, operation, task, fields)
+                self.check_recovery_allowance(operation, task, call, self.envelope(out)["bounds"]["class_limit"])
+                page = self.page(self.follow_same_task(out, call))
+                if operation == "search":
+                    self.assertTrue(page["groups"]["exact"] == [revision])
+        empty = self.tool("search", query_text=new_id(), consequence_class="recall", task_ref=task, max_content=0)
+        call = self.recovery(empty, "search", task, {"plan_ref", "page_size"})
+        self.check_recovery_allowance("search", task, call, self.envelope(empty)["bounds"]["class_limit"])
+        out = self.follow_same_task(empty, call)
+        self.assertEqual(self.page(out)["items"], [])
+        self.assertEqual(self.envelope(out)["sizes"]["content_ref"], 0)
+        self.assertGreater(self.envelope(out)["sizes"]["structure_ref"], 0)
+
+
+class TerminalRecovery(RecoveryFixture):
+    def check_terminal(self, out, reason):
+        envelope = self.envelope(out)
+        self.assertEqual(envelope["status"], "budget_limited")
+        self.assertIsNone(out["result"])
+        self.assertIsNone(out["content"])
+        self.assertIsNone(out["right_id"])
+        self.assertEqual(envelope["next_calls"], [])
+        self.assertNotIn("next_calls_omitted", envelope)
+        self.assertEqual(envelope["recovery_unavailable"], {"reason": reason})
+        self.assertEqual(envelope["sizes"]["envelope_ref"], self.sizer.count(out["envelope"]))
+        self.assertLessEqual(envelope["sizes"]["envelope_ref"], 256)
+
+    @mock.patch.object(overview, "time", SCAN_CLOCK)
+    def test_RF1_n_overview_reports_terminal_page_and_unreadable_coverage(self):
+        self.create()
+        task = self.escaped_task()
+        probe = self.tool("get_overview", detail="index")
+        self.assertTrue(self.page(probe)["lines"])
+        with mock.patch.dict(overview.LEVEL_LIMITS, {"L0": 1}):
+            over = self.tool("get_overview", detail="index", max_content=1, task_ref=task)
+        self.check_terminal(over, "page_over_limits")
+        lines = ["Synthetic mandatory restore coverage fixture " * 20] * 100
+        with mock.patch.object(restore_coverage, "gap_lines", return_value=lines):
+            over = self.tool("get_overview", detail="index", task_ref=task)
+        self.check_terminal(over, "page_over_limits")
+        for allowance in (50_000, 1, 0):
+            with self.subTest(allowance=allowance), \
+                    mock.patch.object(self.inst.delivery, "initial_allowance", allowance), \
+                    mock.patch.object(restore_coverage, "gap_lines",
+                                      side_effect=psycopg.OperationalError) as failed:
+                out = self.tool("get_overview", detail="index", max_content=0, task_ref=task)
+                failed.assert_called_once()
+                self.check_terminal(out, "coverage_unavailable")
+
+    def test_RF1_n_search_and_discover_report_page_over_limits(self):
+        revision = self.own("terminal search fixture")
+        task = self.escaped_task()
+        search_args = {"query_text": revision, "consequence_class": "recall"}
+        probe = self.tool("search", **search_args)
+        self.assertTrue(self.page(probe)["groups"]["exact"] == [revision])
+        with mock.patch.dict(search.STRUCTURE_LIMITS, dict.fromkeys(search.STRUCTURE_LIMITS, 24)):
+            self.check_terminal(self.tool("search", **search_args, task_ref=task), "page_over_limits")
+        with mock.patch.dict(search.CLASS_CAPS, {"orientation": (10, 2000, 24)}):
+            self.check_terminal(self.tool("discover", task_ref=task), "page_over_limits")
+
+    def test_RF1_n_retrieval_reads_required_coverage_before_sizing(self):
+        task = self.escaped_task()
+        self.own("coverage fixture")
+        lines = ["Synthetic required restore coverage."]
+        for operation, args in (("search", {"query_text": new_id(), "consequence_class": "recall"}),
+                                ("discover", {})):
+            with self.subTest(operation=operation):
+                with mock.patch.object(restore_coverage, "gap_lines", return_value=lines):
+                    out = self.tool(operation, **args, task_ref=task)
+                self.assertEqual(self.page(out)["coverage"]["restore"], lines)
+                self.assertIn(lines[0], out["content"])
+                with mock.patch.object(restore_coverage, "gap_lines", side_effect=psycopg.OperationalError), \
+                        mock.patch.object(self.inst.delivery, "initial_allowance", 0):
+                    out = self.tool(operation, **args, task_ref=task, max_content=0)
+                self.check_terminal(out, "coverage_unavailable")
+
+
+class AllowanceRecovery(RecoveryFixture):
+    def escalation(self, out):
+        envelope = self.envelope(out)
+        self.assertEqual(envelope["status"], "budget_limited")
+        self.assertIsNone(out["result"])
+        self.assertIsNone(out["content"])
+        self.assertNotIn("recovery_unavailable", envelope)
+        call, = envelope["next_calls"]
+        self.assertEqual((call["call"], call["by"]), ("escalate", "owner_direct_entry"))
+        self.assertLessEqual(self.sizer.count(out["envelope"]), 256)
+        return call
+
+    @mock.patch.object(overview, "time", SCAN_CLOCK)
+    def test_RF1_o_short_allowance_escalates_before_retry_or_class_reason(self):
+        task = self.escaped_task()
+        revision = self.own("short-allowance fixture")
+        for operation, args in (
+            ("get_history", {"logical_id": self.logical(revision), "detail": "index"}),
+            ("delete_preview", {"targets": [revision]}),
+        ):
+            with self.subTest(operation=operation), mock.patch.object(self.inst.delivery, "initial_allowance", 1):
+                self.escalation(self.tool(operation, **args, task_ref=task, max_content=0))
+        with mock.patch.object(self.inst.delivery, "initial_allowance", 0):
+            self.escalation(self.tool("get_overview", task_ref=task))
+
+    def test_RF1_o_discover_allowance_includes_reissue_margin(self):
+        self.own("discover margin fixture")
+        task = self.escaped_task()
+        with mock.patch.object(discover.tokens, "issue", return_value="fixture-token"):
+            probe = self.tool("discover", task_ref=task, max_content=0)
+            call = self.recovery(probe, "discover", task, {"plan_ref", "max_content"})
+            need = call["estimated_content_ref"]
+            allowance = need + search.reissue_margin(need) // 2
+            self.assertLess(allowance, need + search.reissue_margin(need))
+            with mock.patch.object(self.inst.delivery, "initial_allowance", allowance):
+                out = self.tool("discover", task_ref=task, max_content=0)
+            retry = self.escalation(out)
+            self.assertLessEqual(retry["estimated_content_ref"], allowance)
+            self.assertLess(allowance, retry["estimated_content_ref"] + search.reissue_margin(retry["estimated_content_ref"]))

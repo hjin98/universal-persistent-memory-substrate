@@ -732,7 +732,7 @@ def _released_unevaluated(conn, committer, caller, offer, scopes):
 
 
 def offer_result(delivery, server_key, caller, connection_id, process_id, result, *,
-                 scope, task_ref, max_content, continuation):
+                 scope, task_ref, max_content, continuation, by_reference=False):
     """Release a stored offer under current eligibility, recording each page as proof."""
     from . import reads, tokens
     from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
@@ -749,6 +749,9 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
     task_args = {"task_ref": task_ref} if task_ref is not None else {}
     recovery = [{"tool": "upms_record_coordination",
                  "args": {"offer_ref": offer_id, "max_content": CLASS_LIMITS["recall"], **task_args}}]
+    context = {**task_args, **({"offer_ref": offer_id} if by_reference else {})}
+    if by_reference and max_content is not None:
+        context["max_content"] = max_content
     start, expected = 0, None
     if continuation is not None:
         token = tokens.verify(server_key, continuation, kind="continuation", tenant=tenant,
@@ -769,12 +772,12 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
             raise UpmsError("position_unsatisfied", reason="offer_projection_changed")
         total = len(items)
 
-        def page(end):
+        def page(end, first=start):
             last = end == total
             token = None if last else tokens.issue(
                 server_key, kind="continuation", tenant=tenant, principal=caller.principal, scopes=scopes,
                 position=0, bind=caller.session_id, extra={"o": offer_id, "n": end, "f": fingerprint})
-            rows = [item for item, _ in items[start:end]]
+            rows = [item for item, _ in items[first:end]]
             counts = {"returned": len(rows), "total": total, "remaining": total - end}
             result = render({"key_offer": {"offer_id": offer_id, "similar_open_records": rows,
                                            "continuation_token": token, **counts,
@@ -785,7 +788,8 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
 
         fit = reads.fit_page(delivery.sizer, bound, start, total, page)
         if fit is None:
-            raise NothingFits(recovery, {"returned": 0, "total": total, "remaining": total - start})
+            need = reads.first_page_size(delivery.sizer, total, lambda end: page(end, 0))
+            raise NothingFits(recovery, {"returned": 0, "total": total, "remaining": total - start}, minimum=need)
         end, (result, text, token, counts) = fit
         refs = list(dict.fromkeys(ref for _, sources in items[start:end] for ref in sources))
 
@@ -800,14 +804,14 @@ def offer_result(delivery, server_key, caller, connection_id, process_id, result
                 raise release.Reassemble()
 
         calls = [{"tool": "upms_record_coordination",
-                  "args": {"continuation_token": token, **task_args}}] if token else []
+                  "args": {"continuation_token": token, **context}}] if token else []
         return Content(text, refs, "cut" if token else "complete", None, counts, calls, result=result,
                        key_offer_ref=offer_id, validate=validate)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
                          operation="record_coordination", class_limit=CLASS_LIMITS["recall"],
                          max_content=max_content, task_ref=task_ref, scopes=scopes, home_scope=scope, build=build,
-                         budget_next_calls=recovery, budget_key_offer_ref=offer_id)
+                         budget_key_offer_ref=offer_id)
 
 
 LINE_RELATION_LIMIT = 8

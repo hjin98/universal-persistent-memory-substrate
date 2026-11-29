@@ -351,21 +351,20 @@ class DeadlineFallback(CoordinationCase):
         observed = []
         gap_lines = restore_coverage.gap_lines
 
-        def observe_timeout(conn, tenant, *, limit):
-            observed.append((conn.execute("SHOW statement_timeout").fetchone()[0], limit))
-            return gap_lines(conn, tenant, limit=limit)
+        def observe_timeout(conn, tenant):
+            observed.append(conn.execute("SHOW statement_timeout").fetchone()[0])
+            return gap_lines(conn, tenant)
 
         with mock.patch.object(overview.Scan, "check", side_effect=overview.ScanExpired):
             with mock.patch.object(restore_coverage, "gap_lines", side_effect=observe_timeout):
                 result = self.send(self.mcp, "get_overview", level="L1")
             self.assertEqual(json.loads(result["result"])["restore_coverage"], [line])
             self.assertIn(line, result["content"])
-            self.assertEqual(len(observed), 1)
-            self.assertEqual(observed[0][0], "200ms")
-            self.assertGreater(observed[0][1], 0)
+            self.assertEqual(observed, ["200ms"])
             with mock.patch.object(restore_coverage, "gap_lines", side_effect=errors.QueryCanceled):
                 refused = self.send(self.mcp, "get_overview", level="L1")
             self.assertEqual(self.envelope(refused)["status"], "budget_limited")
+            self.assertEqual(self.envelope(refused)["recovery_unavailable"], {"reason": "coverage_unavailable"})
             self.assertIsNone(refused["content"])
             self.assertIsNone(refused["result"])
             self.assertIsNone(refused["right_id"])
@@ -493,8 +492,12 @@ class QualifiedFallback(CoordinationCase):
                 self.assertIsNone(out["result"])
                 self.assertIsNone(out["content"])
                 self.assertIsNone(out["right_id"])
-                self.assertEqual(env["next_calls"], [
-                    {"tool": "upms_expand", "args": {"revision": revision, "detail": "index", "task_ref": task}}])
+                if detail == "full":
+                    self.assertEqual(env["next_calls"], [
+                        {"tool": "upms_expand", "args": {"revision": revision, "detail": "index", "task_ref": task}}])
+                else:
+                    self.assertEqual(env["next_calls"], [])
+                    self.assertEqual(env["recovery_unavailable"], {"reason": "page_over_limits"})
                 self.assertEqual(self.release_row(env["release_record_ref"])[5], [])
 
 

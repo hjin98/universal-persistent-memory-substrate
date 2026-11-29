@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import analyzer, authz, coordination, embedding, eq, index, lexical, rendering, similarity, tokens
+from . import restore_coverage
 from .delivery import DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -1731,11 +1732,12 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             watermarks = {scope: {tier: None if pos is None else tokens.issue(
                 server_key, kind="watermark", tenant=tenant, principal=caller.principal, scopes=[scope], position=pos)
                 for tier, pos in tiers.items()} for scope, tiers in outcome.watermarks.items()}
+            restore_lines = restore_coverage.required(restore_coverage.gap_lines, conn, tenant)
         snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                                 scopes=sorted(outcome.scopes), position=outcome.position)
         return _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts,
                         suppressed, start, cursor, fingerprint, snapshot, watermarks, release_id, bound_tokens,
-                        detail, max_content, task_ref)
+                        detail, max_content, task_ref, restore_lines)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="search",
                          class_limit=class_limit, max_content=max_content, task_ref=task_ref,
@@ -1934,7 +1936,8 @@ def _total(outcome):
 
 
 def _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts, suppressed,
-             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content, task_ref=None):
+             start, cursor, fingerprint, snapshot, watermarks, release_id, bound, detail, max_content, task_ref=None,
+             restore_lines=()):
     """One page of a window, under ``bound`` (``delivery.Bounds``: memory text, structure and the
     whole apart, D-186). Every next call it offers carries the caller's ``task_ref``, so following it
     draws on the same task allowance (F-I11AR4-01)."""
@@ -2019,6 +2022,9 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         result = _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props,
                                 items, total, events, cont, absent, max_content, outcome.answered)
         text = _rendering(plan, request, outcome, exact, props, items, total, events, absent)
+        if restore_lines:
+            result["coverage"]["restore"] = restore_lines
+            text += "\n" + "\n".join(restore_lines)
         # The memory text is each item's excerpt, once in the JSON and once in the rendering (D-186).
         memory = sum(sizer.count(item["excerpt"]) + sizer.count(json.dumps(item["excerpt"], ensure_ascii=False))
                      for item in items if item["excerpt"] is not None)
@@ -2035,7 +2041,7 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         return (memory <= bound.content and whole - memory <= limit
                 and (bound.whole is None or whole <= bound.whole))
 
-    fit = fit_page(sizer, None, 0, len(entries), page, accept=accept)
+    fit = None if max_content == 0 else fit_page(sizer, None, 0, len(entries), page, accept=accept)
     if fit is None:
         raise NothingFits(_recovery(sizer, page, plan, request, max_content, limit, caller.session_id is not None,
                                     bound.whole, context),
@@ -2097,9 +2103,9 @@ def _recovery(sizer, page, plan, request, max_content, limit, session, remaining
             return []
         args["consequence_class"] = min(larger, key=lambda name: (CLASS_CAPS[name][2], STRUCTURE_LIMITS[name]))
         return [{"tool": "upms_search", "args": args, **sizes}]
-    if max_content is not None and max_content < memory:
+    if max_content == 0 or max_content is not None and max_content < memory:
         return [{"tool": "upms_search", "args": args, **sizes}]
-    return [{"call": "escalate", "by": "owner_direct_entry", **sizes}]
+    return []
 
 
 AVAILABILITY_REASONS = ("canonical_or_key_unavailable", "index_key", "segment_integrity", "postings_integrity",

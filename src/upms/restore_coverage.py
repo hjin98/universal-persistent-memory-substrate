@@ -1,7 +1,20 @@
 """The restore gap and tier availability on assembled inspection surfaces (D-123)."""
 from datetime import timezone
 
+import psycopg
+
 from . import similarity
+
+
+class CoverageUnavailable(Exception):
+    """Required restore coverage could not be read."""
+
+
+def required(read, *args):
+    try:
+        return read(*args)
+    except psycopg.Error:
+        raise CoverageUnavailable() from None
 
 
 def gap_lines(conn, tenant, *, limit=None):

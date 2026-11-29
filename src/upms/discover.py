@@ -31,6 +31,7 @@ import time
 from datetime import datetime, timezone
 
 from . import analyzer, authz, embedding, index, rendering, search, tokens
+from . import restore_coverage
 from .delivery import DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
 from .ids import is_id, new_id
@@ -320,12 +321,13 @@ def _recovery(need, class_limit, max_content, remaining, plan_id, context):
         return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": need}]
     if need > class_limit or max_content is None or max_content >= need:
         return []
-    ask = min(full, class_limit)
+    ask = class_limit if max_content == 0 else min(full, class_limit)
     return [{"tool": "upms_discover", "args": {"plan_ref": plan_id, "max_content": ask, **context},
              "estimated_content_ref": need}]
 
 
-def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, skipped, scopes, token, context):
+def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, skipped, scopes, token, context,
+          *, restore_lines=()):
     page = rows[offset:end]
     result = {
         "result_kind": "discover", "plan_ref": plan_id, "release_id": release_id, "snapshot": snapshot,
@@ -348,6 +350,9 @@ def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, sk
                  f" execution: {'complete' if not skipped else 'budget_limited'};"
                  f"{' more cells: continue with next_calls;' if token else ''}"
                  f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
+    if restore_lines:
+        result["coverage"]["restore"] = restore_lines
+        lines.extend(restore_lines)
     return render(result), DATA_NOTICE + "\n" + "\n".join(lines)
 
 
@@ -399,6 +404,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         # Counted after the right is held (§13.2), at commit positions up to the first page's, under
         # current eligibility: only an eligibility change refuses a later page (F-11B-R2-02, -06).
         with read_snapshot(committer.conninfo) as conn:
+            restore_lines = restore_coverage.required(restore_coverage.gap_lines, conn, tenant)
             _, counted_scopes, rows, unknown, skipped = count(conn, committer, caller, filters, bound=position,
                                                               within=frozenset(scopes))
         fingerprint = hashlib.sha256(render([[r["scope"], r["month"], r["kind"], r["count"]] for r in rows])
@@ -416,8 +422,9 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         def size(parts):
             return delivery.sizer.count(parts[0]) + delivery.sizer.count(parts[1])
 
+        coverage = {"restore_lines": restore_lines} if restore_lines else {}
         whole = _page(rows, offset, len(rows), unknown, filters, plan_id, release_id, snapshot, skipped, counted_scopes,
-                      None, context)
+                      None, context, **coverage)
         if size(whole) <= bound:
             return Content(whole[1], [], "complete" if not skipped else "budget_limited", detail,
                            {"items": len(rows) - offset}, result=whole[0], plan_ref=plan_id)
@@ -426,16 +433,18 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         while lo < hi:
             mid = (lo + hi + 1) // 2
             parts = _page(rows, offset, mid, unknown, filters, plan_id, release_id, snapshot, skipped, counted_scopes,
-                          token(mid), context)
+                          token(mid), context, **coverage)
             if size(parts) <= bound:
                 lo, best = mid, parts
             else:
                 hi = mid - 1
         if best is None or lo == offset:
-            need = size(_page(rows, offset, offset + 1, unknown, filters, plan_id, release_id, snapshot, skipped,
-                              counted_scopes, token(offset + 1), context))
+            end = min(1, len(rows))
+            need = size(_page(rows, 0, end, unknown, filters, plan_id, release_id, snapshot, skipped,
+                              counted_scopes, token(end) if end < len(rows) else None, context, **coverage))
             remaining = delivery.remaining(caller, delivery.allowance(caller, task_ref))
-            raise NothingFits(_recovery(need, class_limit, max_content, remaining, plan_id, context), {"items": 0})
+            raise NothingFits(_recovery(need, class_limit, 0 if offset else max_content, remaining, plan_id, context),
+                              {"items": 0})
         return Content(best[1], [], "cut", detail, {"items": lo - offset},
                        [{"tool": "upms_discover", "args": {"continuation_token": token(lo), **context},
                          "estimated_content_ref": None}], result=best[0], plan_ref=plan_id)

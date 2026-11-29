@@ -1670,6 +1670,8 @@ class PreviewReferenceRestore(PreviewReferenceRestoreBase):
             self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
             self.disable_restored_replica(client)
 
+        self.assertFalse(credentials.read_credential(self.places().path("owner")) == old_owner)
+        self.assertFalse(credentials.read_credential(self.places().path("mcp")) == old_service)
         with self.assertRaises(UpmsError) as error:
             with Client(self.product_cfg.socket, old_owner, old_service):
                 self.fail("old credentials authenticated")
@@ -1728,7 +1730,10 @@ class PreviewReferenceContained(PreviewReferenceRestoreBase):
             self.assertTrue(current["session_id"] != session["session_id"])
             for ref in (preview["result_id"], new_id()):
                 refused = released(client, client.call("delete_preview", preview_ref=ref, task_ref=task))
-                self.assertEqual(refused.get("error"), "scope_contained")
+                self.assertEqual(refused, {"error": "not_found_or_unauthorized"})
+            refused = released(client, client.call("delete_preview", targets=[target],
+                                                   request_id=new_id(), task_ref=task))
+            self.assertEqual(refused, {"error": "scope_contained", "restore_id": rid})
 
 
 class RestoreVersusRestart(ReplicaRecoveryCommands):

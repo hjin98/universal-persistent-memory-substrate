@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 import psycopg
+from .restore_coverage import CoverageUnavailable
 
 from . import authz, canonical, release
 from .committer import Committer
@@ -123,9 +124,19 @@ class _Injected(Exception):
 class NothingFits(Exception):
     """No item fits the content bound; ``next_calls`` says how to obtain it."""
 
-    def __init__(self, next_calls: list[dict], counts: dict | None = None) -> None:
+    def __init__(self, next_calls: list[dict], counts: dict | None = None, *,
+                 minimum: int | None = None) -> None:
         self.next_calls = next_calls
         self.counts = counts or {}
+        self.minimum = minimum
+
+    def recovery(self, remaining, class_limit):
+        if self.minimum is not None:
+            if remaining is not None and remaining < self.minimum:
+                return [{"call": "escalate", "by": "owner_direct_entry"}], None
+            if self.minimum > class_limit:
+                return [], "page_over_limits"
+        return self.next_calls, None if self.next_calls else "page_over_limits"
 
 
 class EnvelopeTooLarge(RuntimeError):
@@ -244,7 +255,8 @@ class Delivery:
     def _fields(*, operation: str, status: str, detail: str | None, c_ref: int, class_limit: int,
                 max_content: int | None, remaining: int | None, counts: dict, next_calls: list[dict],
                 release_id: str, result: dict | None = None, error: dict | None = None,
-                g_ref: int | None = None, structure_limit: int | None = None) -> dict:
+                g_ref: int | None = None, structure_limit: int | None = None,
+                recovery_unavailable: str | None = None) -> dict:
         sizes = {"content_ref": c_ref, "envelope_ref": 0}
         bounds = {"class_limit": class_limit, "requested_limit": max_content, "task_remaining": remaining}
         if g_ref is not None:
@@ -252,6 +264,8 @@ class Delivery:
             sizes["structure_ref"] = g_ref
             bounds["structure_limit"] = structure_limit
         fields = {}
+        if recovery_unavailable is not None:
+            fields["recovery_unavailable"] = {"reason": recovery_unavailable}
         if operation in READ_OPERATIONS:
             # Coverage speaks only of what the reader may read, and says so, also when no content
             # fits (D1 F-46.2; core candidate 6.30 §10.4.2 item 2; reading R-34).
@@ -267,17 +281,15 @@ class Delivery:
     def read(self, *, caller: authz.Caller, connection_id: str, process_id: str, operation: str,
              class_limit: int, max_content: int | None, task_ref: str | None, scopes: list[str],
              home_scope: str, build: Callable[[int, str], Content],
-             budget_next_calls: list[dict] | None = None, proactive: bool = False,
+             proactive: bool = False,
              structure_limit: int | None = None, budget_validate: Callable | None = None,
              deletion_preview_ref: str | None = None, budget_key_offer_ref: str | None = None) -> Outbound:
         """Assemble, bound, record and hand over one content-bearing result (§10.10, §13.1).
 
         ``build(bound, release_id)`` assembles the content under the bound after the right is
         held, naming the release record it will be recorded under, or raises ``NothingFits``; any
-        ``UpmsError`` it raises is the caller's to turn into a refusal. A route may suggest
-        ``budget_next_calls`` when the requested content limit is zero. A route that publishes
-        a reference in its recovery can bind that reference in the accounting transaction
-        with ``budget_validate``.
+        ``UpmsError`` it raises is the caller's to turn into a refusal. Even at a zero bound,
+        the builder reads coverage and measures a page before deciding recovery.
 
         With a ``structure_limit`` the result counts its memory text (``Content.memory_ref``)
         apart from the structure around it (D-186, I-213): ``build`` is given ``Bounds``, the
@@ -291,28 +303,26 @@ class Delivery:
             if structure_limit is not None:
                 split = Bounds(min(x for x in (class_limit, max_content) if x is not None), structure_limit,
                                remaining)
-            if bound <= 0:
-                calls = [{"call": "escalate", "by": "owner_direct_entry"}] if remaining == 0 else (
-                    budget_next_calls or [])
-                return self.envelope_only(caller=caller, operation=operation, class_limit=class_limit,
-                                          max_content=max_content, remaining=remaining, counts={},
-                                          next_calls=calls, home_scope=home_scope, task_ref=task_ref,
-                                          structure_limit=structure_limit,
-                                          validate=budget_validate if remaining != 0 else None,
-                                          deletion_preview_ref=deletion_preview_ref if remaining != 0 else None,
-                                          key_offer_ref=budget_key_offer_ref if remaining != 0 else None)
             held = release.hold(self.committer, scopes=scopes, connection_id=connection_id,
                                 process_id=process_id, proactive=proactive or caller.route == "proactive")
             release_id = new_id()
             try:
                 content = build(bound if split is None else split, release_id)
-            except NothingFits as nf:
+            except (CoverageUnavailable, NothingFits) as failure:
                 release.cancel(self.committer, held.right_id)
+                if isinstance(failure, CoverageUnavailable):
+                    calls, reason, counts = [], "coverage_unavailable", {}
+                else:
+                    calls, reason = failure.recovery(remaining, class_limit)
+                    counts = failure.counts
+                publishes_ref = any("tool" in call for call in calls)
                 return self.envelope_only(caller=caller, operation=operation, class_limit=class_limit,
-                                          max_content=max_content, remaining=remaining, counts=nf.counts,
-                                          next_calls=nf.next_calls, home_scope=home_scope, task_ref=task_ref,
-                                          structure_limit=structure_limit, validate=budget_validate,
-                                          deletion_preview_ref=deletion_preview_ref, key_offer_ref=budget_key_offer_ref)
+                                          max_content=max_content, remaining=remaining, counts=counts,
+                                          next_calls=calls, home_scope=home_scope, task_ref=task_ref,
+                                          structure_limit=structure_limit, recovery_unavailable=reason,
+                                          validate=budget_validate if publishes_ref else None,
+                                          deletion_preview_ref=deletion_preview_ref if publishes_ref else None,
+                                          key_offer_ref=budget_key_offer_ref if publishes_ref else None)
             except BaseException:
                 release.cancel(self.committer, held.right_id)
                 raise
@@ -364,10 +374,12 @@ class Delivery:
                       max_content: int | None, remaining: int | None, counts: dict, next_calls: list[dict],
                       home_scope: str, task_ref: str | None, structure_limit: int | None = None,
                       validate: Callable | None = None, deletion_preview_ref: str | None = None,
-                      key_offer_ref: str | None = None) -> Outbound:
+                      key_offer_ref: str | None = None, recovery_unavailable: str | None = None) -> Outbound:
         """At a zero content allowance: the envelope alone, ``budget_limited`` (§10.10). A result that
         counts its structure apart states its structure fields here too (D186R-4)."""
         extra = {} if structure_limit is None else {"g_ref": 0, "structure_limit": structure_limit}
+        if recovery_unavailable is not None:
+            extra["recovery_unavailable"] = recovery_unavailable
         return self._size_only(caller=caller, operation=operation, home_scope=home_scope, task_ref=task_ref,
                                fields=dict(status="budget_limited", detail=None, class_limit=class_limit,
                                            max_content=max_content, remaining=remaining, counts=counts,

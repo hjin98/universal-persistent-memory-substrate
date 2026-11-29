@@ -306,6 +306,12 @@ class ExposureViews(CoordinationCase):
 
 
 class AgentWrites(CoordinationCase):
+    def test_T150_committing_record_coordination_requires_declarations(self):
+        args, offer = self.offer()
+        del args["declarations"]
+        env = self.write(args, offer, {"new": {"label": args["key"], "language": "en"}})
+        self.assertEqual(env["error"], {"error": "declarations_required"})
+
     def test_X1_DECL_M_both_coordination_writes_and_equal_refusals(self):
         ref = self.direct("tagged reference")
         self.sql("UPDATE canonical.record SET restriction_tags = ARRAY['embargo'] WHERE revision_id = %s", (ref,))

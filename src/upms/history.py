@@ -37,7 +37,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
     next_base = {field: identity, "detail": detail}
     if args.get("task_ref") is not None:
         next_base["task_ref"] = args["task_ref"]
-    recovery = {**next_base, "max_content": CLASS_LIMITS["recall"]}
+    class_limit = CLASS_LIMITS["recall"]
+    recovery = {**next_base, "max_content": class_limit}
     start, fingerprint = 0, None
     if args.get("continuation_token") is not None:
         token = tokens.verify(server_key, args["continuation_token"], kind="continuation",
@@ -75,6 +76,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             epochs = conn.execute(
                 "SELECT scope_id, evidence_epoch, barrier_epoch FROM canonical.epoch WHERE tenant_id = %s"
                 " AND scope_id = ANY(%s) ORDER BY scope_id", (tenant, scopes)).fetchall()
+            restore_lines = restore_coverage.required(restore_coverage.gap_lines, conn, tenant)
             if history:
                 rows = _revisions(conn, committer, store, caller, identity, detail)
             else:
@@ -83,18 +85,18 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 logical, = conn.execute("SELECT logical_id FROM canonical.record WHERE tenant_id = %s"
                                         " AND revision_id = %s", (tenant, identity)).fetchone()
                 rows = _evidence(conn, committer, caller, identity, visible)
-            restore_lines = restore_coverage.gap_lines(conn, tenant)
         digest = hashlib.sha256(canonical.dumps([row for row, _ in rows])).hexdigest()
         if fingerprint is not None and fingerprint != digest:
             raise UpmsError("position_unsatisfied", reason="history_changed")
         name = "revisions" if history else "evidence"
 
-        def page(end):
-            selected = [row for row, _ in rows[start:end]]
+        def page(end, first=start, projected=None):
+            projected = rows if projected is None else projected
+            selected = [row for row, _ in projected[first:end]]
             body = {name: selected, "snapshot": snapshot, "release_record_ref": release_id}
             body["logical_id"] = identity if history else logical
             next_calls = []
-            if end < len(rows):
+            if end < len(projected):
                 continuation = tokens.issue(
                     server_key, kind="continuation", tenant=tenant, principal=caller.principal, scopes=scopes,
                     bind=caller.session_id, position=position,
@@ -109,9 +111,16 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
         fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
             retry = dict(recovery)
-            if history and bound == CLASS_LIMITS["recall"] and detail != "index":
+            need = reads.first_page_size(delivery.sizer, len(rows), lambda end: page(end, 0))
+            remaining = delivery.remaining(caller, delivery.allowance(caller, args.get("task_ref")))
+            if history and detail != "index" and (need > class_limit or remaining is not None and need > remaining):
+                with reads.read_snapshot(committer.conninfo) as conn:
+                    index_rows = _revisions(conn, committer, store, caller, identity, "index")
+                index_need = reads.first_page_size(
+                    delivery.sizer, len(index_rows), lambda end: page(end, 0, index_rows))
+                need = min(need, index_need)
                 retry["detail"] = "index"
-            raise NothingFits([{"tool": "upms_" + operation, "args": retry}])
+            raise NothingFits([{"tool": "upms_" + operation, "args": retry}], minimum=need)
         end, (result, text, next_calls) = fitted
         refs = support | {ref for _, used in rows[start:end] for ref in used}
         return Content(text, sorted(refs), "cut" if next_calls else "complete", detail,
@@ -119,9 +128,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                        result=result, validate=lambda txn: overview._accounting_check(txn, scopes, epochs))
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation=operation,
-                         class_limit=CLASS_LIMITS["recall"], max_content=args.get("max_content"),
-                         task_ref=args.get("task_ref"), scopes=scopes, home_scope=home_scope, build=build,
-                         budget_next_calls=[{"tool": "upms_" + operation, "args": recovery}])
+                         class_limit=class_limit, max_content=args.get("max_content"),
+                         task_ref=args.get("task_ref"), scopes=scopes, home_scope=home_scope, build=build)
 
 
 def _revisions(conn, committer, store, caller, logical, detail):

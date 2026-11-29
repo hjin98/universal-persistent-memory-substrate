@@ -198,6 +198,15 @@ def fit_page(sizer, bound, start, total, page, *, check=None, accept=None):
     return best
 
 
+def first_page_size(sizer, total, page):
+    """Measure a restart at the first row, including required metadata and any paging token."""
+    def size(parts):
+        return sizer.count(parts[0]) + sizer.count(parts[1]) if parts is not None else float("inf")
+
+    first = size(page(min(1, total)))
+    return min(first, size(page(total))) if total == 2 else first
+
+
 def _eligible(committer: Committer, caller: authz.Caller, revision: object) -> Target:
     with read_snapshot(committer.conninfo) as c:
         return target(c, caller, committer.tenant_id, revision)
@@ -404,6 +413,7 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
     target_args = {k: v for k, v in (("span", span), ("chunk", chunk), ("neighbors", neighbors))
                    if v is not None and not structured}
     retry = {"revision": revision, **target_args, "detail": detail, **task_args}
+    class_limit = CLASS_LIMITS["recall"] if caller.session_id else 1 << 30
 
     def build(bound: int, release_id: str) -> Content:
         # The eligibility check runs here, after the release right was taken (§13.2).
@@ -411,8 +421,8 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         with read_snapshot(committer.conninfo) as conn:
             t = target(conn, caller, tenant, revision)
             text = _text(committer, store, t)
-            restore_lines = restore_coverage.gap_lines(conn, tenant)
-            tiers = restore_coverage.tiers(conn, tenant, [t.scope])
+            restore_lines = restore_coverage.required(restore_coverage.gap_lines, conn, tenant)
+            tiers = restore_coverage.required(restore_coverage.tiers, conn, tenant, [t.scope])
             if structured:
                 author, document = checkpoint.attributed(conn, caller, text, witness=t.witness, session=t.session_id)
                 position = document.pop("watermark_position")
@@ -547,11 +557,14 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
             else:
                 hi_n = mid - 1
         if lo_n == 0 or best is None:
-            need = min(size(whole if whole is not None else parts(1, True)), CLASS_LIMITS["recall"])
+            a = lo
+            body = text[a:hi].decode("utf-8")
+            need = size(parts(len(body), False)) if len(body) <= 1 else (
+                min(size(parts(len(body), False)), size(parts(1, True))))
             raise NothingFits([{"tool": "upms_expand",
                                 "args": {**retry, "max_content": CLASS_LIMITS["recall"]},
-                                "estimated_content_ref": need}],
-                              {**counts, "returned_bytes": 0})
+                                "estimated_content_ref": min(need, class_limit)}],
+                              {**counts, "returned_bytes": 0}, minimum=need)
         result, rendering, cont = best
         end = a + len(body[:lo_n].encode("utf-8"))
         rest = min(delivery.sizer.count(text[end:hi].decode("utf-8")), CLASS_LIMITS["recall"])
@@ -561,8 +574,6 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                        result=result)
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="expand",
-                         class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
+                         class_limit=class_limit,
                          max_content=max_content, task_ref=task_ref,
-                         scopes=[scope], home_scope=home_scope, build=build,
-                         budget_next_calls=[{"tool": "upms_expand",
-                                             "args": {**retry, "max_content": CLASS_LIMITS["recall"]}}])
+                         scopes=[scope], home_scope=home_scope, build=build)

@@ -955,7 +955,7 @@ The search-side items, repaired after 11a was merged at `fdf9689` (D-189) and li
 
 ### Increment 11c recovery fit
 
-Evidence 1.66 Q3-9 (RF-1) exercises D4 0.64. `tests.test_increment11c_db` uses the daemon, MCP argument conversion, PostgreSQL release accounting and the pinned tokenizer. `tests.test_restore_assembly.PreviewReferenceRestore` and `PreviewReferenceContained` use the local archive/replica restore fixture with resumable per-session binding and the pinned tokenizer in both daemons.
+Evidence 1.70 Q3-9 (RF-1) exercises D4 0.68. `tests.test_increment11c_db` uses the daemon, MCP argument conversion, PostgreSQL release accounting and the pinned tokenizer. `tests.test_restore_assembly.PreviewReferenceRestore` and `PreviewReferenceContained` use the local archive/replica restore fixture with resumable per-session binding and the pinned tokenizer in both daemons.
 
 | Q3-9 branch | Evidence |
 | --- | --- |
@@ -963,8 +963,13 @@ Evidence 1.66 Q3-9 (RF-1) exercises D4 0.64. `tests.test_increment11c_db` uses t
 | (d) Deletion status | Cut-page restart, task-bound fresh-preview retrieval, and both complete paths to the cancelled schedule's fresh preview. Every page checks unchanged schedule state and stored-result bytes. |
 | (e), (i) Preview admission | Unknown, non-preview and foreign references have the same refusal. Invalid pairings are rejected first, including with foreign references. Revoking target visibility or adding an authored descendant yields `preview_changed` with no token. |
 | (f)–(h) Reads | Task-bound expansion and overview fallbacks. History and evidence restart, retain the cut token, and offer executable continuations at the served layer. A 33-token escaped reference is refused by access explanation and search. |
-| (j1)–(j4) Restore | Proven restore resumes a surviving session with replacement credentials. The surviving preview re-delivers and the result missing since restore is refused. Old credentials fail authentication. A new session before review of an unproven restore receives `scope_contained`. |
+| (j1)–(j4) Restore | Proven restore resumes a surviving session with replacement credentials. The surviving preview re-delivers and the result missing since restore is refused. Old credentials fail authentication. A new session before review of an unproven restore receives the same refusal for the old reference and an unknown reference. A new readable preview receives `scope_contained`. |
 | (k) Call matrix | Each offered call uses its emitted arguments. The named task's allowance and release ledger are compared with the default task. Access explanation accounts to the named task with zero content. For otherwise omitted continuations the case widens the envelope cap. See I-214 for reachability. |
-| (l) Key offer | A compact recovery publishes `offer_ref`. Its verbatim continuations count toward the second call, and every re-delivered page leaves non-release state unchanged. Foreign, unknown and non-offer references are rejected. Mixed arguments are checked first. |
+| (l) Key offer | A compact recovery publishes `offer_ref`. Its verbatim continuations keep `offer_ref`, `max_content` and `task_ref` and count toward the second call, and every re-delivered page leaves non-release state unchanged. Foreign, unknown and non-offer references are rejected. Mixed arguments are checked first. |
+| (m) Zero limit | Search with and without a hit, discover, coordination expansion, history and preview all recover at class capacity. An empty search releases and charges structure when its offered call is followed. |
+| (n) Terminal reason | Overview, search and discover report `page_over_limits`. Overview coverage that exceeds the page limit stays mandatory. A failed coverage read yields `coverage_unavailable` at ample, short and zero allowances. Search and discover also exercise failed coverage reads and preserved coverage on successful pages. |
+| (o) Allowance order | Short history and preview budgets and a spent overview task escalate. Discover's allowance fits its measured page and falls short of the R-36 margin, so it escalates. |
 
-This covers C-10.3-21, C-10.3-22, C-12.1-25 and C-12.6-31 under Q3-9, with cut-token retention under C-10.3-23. CM-7 measures both MCP tool configurations. The `c11c_` mutants and their intended assertions are linked in `tests/review_mutants_result_increment_11c.md`.
+T150 exercises missing declarations on the committing key-offer form. The 11a D186-5 regression and 11b R4-01 regression exercise recovery at a zero requested limit. The 11b R4-02 over-class test checks the terminal reason. The D-123 overview regression retains its bounded SQL timeout and uses the page limit for restore coverage.
+
+This covers C-10.10-21, C-10.3-21, C-10.3-22, C-12.1-25 and C-12.6-31 under Q3-9, with cut-token retention under C-10.3-23. CM-7 measures both MCP tool configurations. The `c11c_` mutants and their intended assertions are linked in `tests/review_mutants_result_increment_11c.md`.

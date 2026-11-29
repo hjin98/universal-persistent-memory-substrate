@@ -762,6 +762,14 @@ class RepairsFour(SearchCase):
         self.assertEqual(self.task_key(followed), self.task_key(reference))
         self.assertNotEqual(self.task_key(followed), "default")
 
+        zero, result, _ = self.discover(task_ref=task, max_content=0)
+        self.assertIsNone(result)
+        call, = zero["next_calls"]
+        self.assertEqual(call["args"]["max_content"], zero["bounds"]["class_limit"])
+        self.assertEqual(call["args"]["task_ref"], task)
+        followed, page, _ = self.discover(**call["args"])
+        self.assertIsNotNone(page, followed)
+
     def test_R4_02_a_page_the_task_allowance_cannot_hold_is_the_owners_escalation(self):
         from upms.ids import new_id
         self.months(1)
@@ -783,6 +791,7 @@ class RepairsFour(SearchCase):
         self.assertIsNone(result)
         self.assertEqual(envelope["status"], "budget_limited")
         self.assertEqual(envelope["next_calls"], [])
+        self.assertEqual(envelope["recovery_unavailable"], {"reason": "page_over_limits"})
         self.assertFalse(envelope.get("next_calls_omitted"), envelope)
 
     def test_R4_01_a_narrowings_unexplored_calls_keep_the_task(self):

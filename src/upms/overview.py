@@ -315,17 +315,23 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
     detail = reads.served_layer(requested, reads.LAYERS if revision is not None else ("index", "excerpt"))
     class_limit = LEVEL_LIMITS[level] if revision is None else CLASS_LIMITS["recall"]
     index_calls = None
-    if revision is not None:
+    if revision is not None and detail != "index":
         next_args = {"revision": revision, "detail": "index"}
         if task_ref is not None:
             next_args["task_ref"] = task_ref
         index_calls = [{"tool": "upms_expand", "args": next_args}]
-    elif detail != "index" or (maximum is not None and maximum < class_limit):
+    elif revision is not None and (page_token is not None or maximum is not None and maximum < class_limit):
+        index_args = {"revision": revision, "detail": "index", "max_content": class_limit}
+        if task_ref is not None:
+            index_args["task_ref"] = task_ref
+        index_calls = [{"tool": "upms_expand", "args": index_args}]
+    elif revision is None and (detail != "index" or page_token is not None
+                               or maximum is not None and maximum < class_limit):
         index_args = {k: args[k] for k in ("level", "scope", "task_ref") if args.get(k) is not None}
         if detail == "index":
             index_args["max_content"] = class_limit
         index_calls = [{"tool": "upms_" + operation, "args": {**index_args, "detail": "index"}}]
-    budget_next_calls = index_calls if detail != "index" or revision is None else None
+    budget_next_calls = index_calls or []
     with reads.read_snapshot(committer.conninfo) as conn:
         if revision is not None:
             authz.require(conn, caller, revision, "r")
@@ -375,7 +381,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 snapshot, snapshot_time = scan.execute(
                     "SELECT last_position, last_committed_at FROM upms_meta.tenant WHERE tenant_id = %s",
                     (tenant,)).fetchone()
-                restore_lines = restore_coverage.gap_lines(scan, tenant)
+                restore_lines = restore_coverage.required(restore_coverage.gap_lines, scan, tenant)
                 epochs = scan.execute(
                     "SELECT scope_id, evidence_epoch, barrier_epoch FROM canonical.epoch WHERE tenant_id = %s"
                     " AND scope_id = ANY(%s) ORDER BY scope_id", (tenant, scopes)).fetchall()
@@ -409,27 +415,23 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                           restore_lines=restore_lines)
             scan.check()
         except (ScanExpired, psycopg.errors.QueryCanceled):
-            if revision is not None:
-                raise NothingFits(index_calls) from None
             if restore_lines is None:
                 # The main snapshot may have timed out before reading the gap.
                 # Retry coverage alone with independent connection and SQL bounds.
                 conninfo = psycopg.conninfo.make_conninfo(committer.conninfo, connect_timeout=2)
-                max_lines = PAGE_CHARS // len("records committed after ")
                 try:
                     with reads.read_snapshot(conninfo) as conn:
                         conn.execute("SELECT set_config('statement_timeout', %s, true)",
                                      (str(int(SCAN_SECONDS * 1000)),))
-                        restore_lines = restore_coverage.gap_lines(conn, tenant, limit=max_lines + 1)
-                except psycopg.OperationalError:
-                    raise NothingFits([]) from None
-                if len(restore_lines) > max_lines:
-                    raise NothingFits([])
+                        restore_lines = restore_coverage.gap_lines(conn, tenant)
+                except psycopg.Error:
+                    raise restore_coverage.CoverageUnavailable() from None
             try:
                 result = partial_page(lines, known_total, position, as_of, level, operation, selection,
-                                      opaque, release_id, bound, delivery.sizer, restore_lines=restore_lines)
+                                      opaque, release_id, 0 if revision is not None else bound, delivery.sizer,
+                                      restore_lines=restore_lines)
             except NothingFits as nf:
-                raise NothingFits(index_calls or [], nf.counts) from None
+                raise NothingFits(index_calls or [], nf.counts, minimum=nf.minimum) from None
         if epochs is not None:
             result.validate = lambda txn: _accounting_check(txn, scopes, epochs)
         return result
@@ -437,7 +439,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
     return delivery.read(caller=replace(caller, route="inspection"),
                          connection_id=connection_id, process_id=process_id, operation=operation,
                          class_limit=class_limit, max_content=maximum, task_ref=task_ref,
-                         scopes=scopes, home_scope=home_scope, build=build, budget_next_calls=budget_next_calls,
+                         scopes=scopes, home_scope=home_scope, build=build,
                          proactive=revision is None)
 
 
@@ -519,7 +521,7 @@ def _render(value, check, *, limit=PAGE_CHARS):
     parts, length = [], 0
     for part in _json_parts(value, check):
         length += len(part)
-        if length > limit:
+        if limit is not None and length > limit:
             raise ProjectionTooLarge()
         parts.append(part)
     return "".join(parts)
@@ -564,20 +566,21 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
     consistent = None if stale else opaque("snapshot", position)
     checkpoint_watermark = None if cp_cut is None else opaque("watermark", cp_cut)
     coverage = COVERAGE if operation != "expand" and (level == "L0" or has_coordination) else None
+    coverage_chars = len(_render(restore_lines, check, limit=None)) + 32 if restore_lines else 0
 
-    def page(end):
+    def page(end, first=start, *, measure=False):
         if check is not None:
             check()
         token = None if end == total or enumerated is not None else opaque("continuation", position,
                                                  {"s": selection, "f": fingerprint, "n": end})
-        counts = {"returned": end - start, "total": known_total,
+        counts = {"returned": end - first, "total": known_total,
                   "remaining": remaining_total - end if remaining_total is not None else None}
         if enumerated is not None:
             counts["enumerated"] = enumerated
             counts["omitted"] = enumerated - counts["returned"]
         elif dependency_omitted:
             counts["omitted"] = dependency_omitted
-        content = {"level": level, "projection_version": PROJECTION_VERSION, "lines": public[start:end],
+        content = {"level": level, "projection_version": PROJECTION_VERSION, "lines": public[first:end],
                    "continuation_token": token, "coverage": coverage, "watermark": watermark,
                    "as_of": _utc(as_of), "consistency_token": consistent, "checkpoint_watermark": checkpoint_watermark,
                    "stale": stale, "partial": partial, "earlier_changes": earlier,
@@ -594,23 +597,23 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             text.append("Overview stale and partial.")
         elif dependency_omitted:
             text.append(f"Lines omitted because of the source dependency limit: {dependency_omitted}.")
-        text_length = sum(len(part) + 1 for part in text)
+        text_length = sum(len(part) + 1 for part in text) - sum(len(line) + 1 for line in restore_lines)
         try:
-            for i in range(start, end):
+            for i in range(first, end):
                 if check is not None:
                     check()
                 line = public[i]
-                if len(line.get("value", "")) > PAGE_CHARS:
+                if not measure and len(line.get("value", "")) > PAGE_CHARS:
                     return None
                 if line.get("kind") == "backup_warning":
                     part = line["status"]
                 else:
                     part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
                 text_length += len(part) + 1
-                if text_length > PAGE_CHARS:
+                if not measure and text_length > PAGE_CHARS:
                     return None
                 text.append(part)
-            result = _render(content, check)
+            result = _render(content, check, limit=None if measure else PAGE_CHARS + coverage_chars)
         except ProjectionTooLarge:
             return None
         return result, "\n".join(text), token, counts
@@ -625,7 +628,15 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         counts = {"returned": 0, "remaining": remaining_total - start if remaining_total is not None else None}
         if dependency_omitted:
             counts["omitted"] = dependency_omitted
-        raise NothingFits(calls, counts)
+        need = reads.first_page_size(sizer, total, lambda end: page(end, 0, measure=True))
+        if detail != "index" and calls:
+            try:
+                pack(lines, earlier, cp_cut, position, stale, 0, None, "index", level, operation, selection,
+                     opaque, release_id, 0, sizer, as_of=as_of, check=check, partial_total=partial_total,
+                     enumerated=enumerated, budget_next_calls=[], restore_lines=restore_lines)
+            except NothingFits as index:
+                need = index.minimum
+        raise NothingFits(calls, counts, minimum=need)
     end, (result, text, token, counts) = fit
     returned = selected[start:end]
     seen, refs = set(), []

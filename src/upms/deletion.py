@@ -275,12 +275,6 @@ def referenced_preview(delivery, server_key, caller, home, connection_id, proces
         raise _absent()
     committer = delivery.committer
     with reads.read_snapshot(committer.conninfo) as conn:
-        if caller.session_id is not None and conn.execute(
-                "SELECT 1 FROM canonical.scope s JOIN canonical.restore_record r ON r.restore_id = s.containment"
-                " WHERE s.scope_id = %s AND r.proof = 'unproven_acknowledged'", (home,)).fetchone():
-            # An unproven restore ended the old sessions and contained all scopes.
-            # Gate the operation before looking up the reference, so its existence is never disclosed.
-            authz.require_scope(conn, caller, home, "r")
         row = conn.execute(
             "SELECT r.deletion_binding, r.operation, d.principal, d.actor_session, r.missing_since_restore"
             " FROM canonical.result_record r LEFT JOIN canonical.deletion d"
@@ -327,6 +321,8 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
     rows = document["visible"]
     scopes = sorted({scope, *(row[2] for row in rows)})
     delivery_args = {k: v for k, v in args.items() if k not in ("max_content", "continuation_token")}
+    if "preview_ref" in args and args.get("max_content") is not None:
+        delivery_args["max_content"] = args["max_content"]
     task_args = {"task_ref": args["task_ref"]} if args.get("task_ref") is not None else {}
     recovery = [{"tool": "upms_delete_preview",
                  "args": {"preview_ref": result_id, "max_content": CLASS_LIMITS["recall"], **task_args}}]
@@ -362,12 +358,12 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                     if error.code != "preview_changed":
                         raise
 
-        def page(end):
+        def page(end, first=start):
             final = end == len(rows)
             body = {"status": "preview_changed" if changed else "preview", "bulk": document["bulk"],
                     "result_id": result_id,
                     "items": [{"effect": effect, "revision_id": ref, "kind_or_label": label}
-                              for effect, ref, _, label in rows[start:end]],
+                              for effect, ref, _, label in rows[first:end]],
                     "notice": NOTICE, "total": len(rows),
                     "ancestry_coverage": "bounded. Unreached derivatives are treated as affected."}
             if document.get("ancestry_truncated"):
@@ -388,7 +384,8 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
-            raise NothingFits(recovery, {"total": len(rows)})
+            need = reads.first_page_size(delivery.sizer, len(rows), lambda end: page(end, 0))
+            raise NothingFits(recovery, {"total": len(rows)}, minimum=need)
         end, (result, text, body) = fitted
         next_calls = []
         if end != len(rows):
@@ -417,7 +414,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
                          operation=operation, class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
                          max_content=args.get("max_content"), task_ref=args.get("task_ref"),
-                         scopes=scopes, home_scope=home, build=build, budget_next_calls=recovery,
+                         scopes=scopes, home_scope=home, build=build,
                          budget_validate=lambda txn: check(txn.conn), deletion_preview_ref=result_id)
 
 
@@ -973,9 +970,9 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
             raise UpmsError("position_unsatisfied", reason="deletion_status_changed")
         entries = [(name, item) for name, values in categories.items() for item in values]
 
-        def page(end):
+        def page(end, first=start):
             body = {**summary, **{name: [] for name in categories}, "continuation_token": None}
-            for name, item in entries[start:end]:
+            for name, item in entries[first:end]:
                 body[name].append(item)
             if end < len(entries):
                 body["continuation_token"] = tokens.issue(
@@ -986,7 +983,8 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(entries), page)
         if fitted is None:
-            raise NothingFits(recovery)
+            need = reads.first_page_size(delivery.sizer, len(entries), lambda end: page(end, 0))
+            raise NothingFits(recovery, minimum=need)
         end, (result, text, body) = fitted
         calls = []
         if body["continuation_token"]:
@@ -1006,7 +1004,7 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id,
                          operation="deletion_status", class_limit=CLASS_LIMITS["recall"] if caller.session_id else 1 << 30,
                          max_content=args.get("max_content"), task_ref=args.get("task_ref"),
-                         scopes=[scope], home_scope=home, build=build, budget_next_calls=recovery)
+                         scopes=[scope], home_scope=home, build=build)
 
 
 def scheduled(conn, tenant):

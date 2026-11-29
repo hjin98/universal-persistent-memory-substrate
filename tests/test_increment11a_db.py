@@ -1740,13 +1740,16 @@ class OwnerD186(SearchCase):
         self.assertEqual(result["groups"]["exact"], [target], envelope)
         self.assertLessEqual(envelope["sizes"]["content_ref"], 100)
         self.assertGreater(envelope["sizes"]["structure_ref"], 100)
-        # Below the memory text: the re-issue at the class's own limits.
-        envelope, result, _ = self.search(query_text=w, page_size=1, max_content=1)
-        self.assertIsNone(result)
-        call, = envelope["next_calls"]
-        self.assertNotIn("consequence_class", call["args"])
-        envelope, result, _ = self.search(**call["args"])
-        self.assertEqual(result["groups"]["exact"], [target], envelope)
+        # Below the memory text, including zero: re-issue at the class's limits (R-41).
+        for maximum in (0, 1):
+            with self.subTest(maximum=maximum):
+                envelope, result, _ = self.search(query_text=w, page_size=1, max_content=maximum)
+                self.assertIsNone(result)
+                call, = envelope["next_calls"]
+                self.assertNotIn("consequence_class", call["args"])
+                self.assertNotIn("max_content", call["args"])
+                envelope, result, _ = self.search(**call["args"])
+                self.assertEqual(result["groups"]["exact"], [target], envelope)
 
 
     def test_D186R_1_a_page_only_the_task_allowance_keeps_out_is_the_owners_escalation(self):
