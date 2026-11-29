@@ -1704,7 +1704,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                     conn, committer, caller, plan.fields["root_plan"], request.filters,
                     stop=lambda _refs=(): "work_budget" if time.monotonic() >= deadline else None,
                     bound=outcome.position, within=frozenset(readable),
-                    context={} if task_ref is None else {"task_ref": task_ref})
+                    context={} if task_ref is None else {"task_ref": task_ref}, sizer=delivery.sizer)
                 outcome.skipped.extend(outcome.unexplored["skipped"])
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)

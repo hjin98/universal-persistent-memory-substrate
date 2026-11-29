@@ -774,10 +774,10 @@ class RepairsFour(SearchCase):
     def test_R4_02_a_page_over_the_class_limit_offers_no_call(self):
         from upms.ids import new_id
         self.months(1)
-        # Caller-supplied filters the result echoes: no page fits orientation's limit, and no
-        # executable call exists, since discover has one class (a stated limit, R-33).
-        filters = {"channels": [" ".join(new_id() for _ in range(10)) for _ in range(12)]}
-        envelope, result, _ = self.discover(filters=filters, max_content=1)
+        # A one-cell page over orientation's limit: no executable call exists, since discover has
+        # one class. Bounded filters (D-194) no longer reach it, so the limit is lowered here.
+        with patch.dict(search.CLASS_CAPS, {"orientation": (0.2, 2_000, 200)}):
+            envelope, result, _ = self.discover(task_ref=new_id(), max_content=1)
         self.assertIsNone(result)
         self.assertEqual(envelope["status"], "budget_limited")
         self.assertEqual(envelope["next_calls"], [])
@@ -839,7 +839,7 @@ class RepairsAstraOne(SearchCase):
 
     def test_I11B_01_a_recovery_fits_the_envelope_whatever_the_filters(self):
         self.months(1)
-        filters = {"channels": ["direct_entry"] + ["channel" + str(i) for i in range(63)]}
+        filters = OwnerD193D194.at_filter_bound(self)
         task = self.at_bound("\U0001f9ec")
         complete, page, _ = self.discover(filters=filters, task_ref=task)
         self.assertIsNotNone(page, complete)                  # the page itself fits orientation
@@ -925,3 +925,96 @@ class RepairsAstraOne(SearchCase):
         # Stopped inside the scope's span loop, at the 256th span: named with its scope.
         self.assertIn({"scope": self.scope, "part": "counts", "reason": "work_budget"},
                       page["coverage"]["execution"]["skipped"])
+
+
+class OwnerD193D194(SearchCase):
+    """The owner's decisions on increment 11b (D-193, D-194; D4 0.59 §10.7, evidence Q3-8):
+    ``discover``'s filters are bounded at 256 reference tokens as echoed, refused beyond as
+    ``plan_invalid{reason: filters}``; a narrowing offers its merged-filter call only within the
+    bound; and the recovery judges the task allowance first, within the re-issue margin."""
+
+    discover = Discover.discover
+    months = RepairsFour.months
+    dated = RepairsTwo.dated
+
+    def at_filter_bound(self, base=("direct_entry",), name="channels", room=None):
+        """The longest list of distinct strings after ``base`` whose filters fit the bound, beside
+        ``room``, filters the measure includes but the result leaves out."""
+        from upms import discover as discover_module
+        from upms.ids import new_id
+        values = sorted(base)
+        for _ in range(64):                             # a list holds at most 64 entries
+            more = sorted(values + [new_id()])          # as normalized: sorted and distinct
+            if not discover_module.filters_fit(self.sizer, {**(room or {}), name: more}):
+                break
+            values = more
+        else:
+            self.fail("64 entries never reached the filter bound")
+        return {name: values}
+
+    def plans(self):
+        return self.sql("SELECT count(*) FROM canonical.plan")[0][0]
+
+    def test_D194_filters_at_the_bound_run_and_over_it_are_refused_before_the_operation(self):
+        from upms import discover as discover_module
+        from upms.delivery import render
+        from upms.ids import new_id
+        self.months(1)
+        at = self.at_filter_bound()
+        over = {"channels": sorted(at["channels"] + [new_id()])}
+        self.assertLessEqual(self.sizer.count(render(at)), discover_module.FILTER_TOKENS)
+        self.assertGreater(self.sizer.count(render(over)), discover_module.FILTER_TOKENS)
+        envelope, page, _ = self.discover(filters=at)
+        self.assertIsNotNone(page, envelope)
+        self.assertEqual(page["filters"], at)
+        before = self.plans()
+        envelope, page, _ = self.discover(filters=over)
+        self.assertIsNone(page)
+        self.assertEqual(envelope["error"], {"error": "plan_invalid", "reason": "filters"})
+        self.assertEqual(self.plans(), before)            # refused before the operation runs
+        # plan_ref is judged first, beside filters over the bound too (D-193).
+        envelope, _, _ = self.discover(plan_ref=new_id(), filters=over)
+        self.assertEqual(envelope["error"], {"error": "plan_invalid", "reason": "plan_ref"})
+
+    def test_D194_a_narrowing_offers_the_merged_filter_call_only_within_the_bound(self):
+        from upms import discover as discover_module
+        from upms.ids import new_id
+        w = word()
+        for k in range(8):
+            self.dated(self.put(f"{w} month {k}"), f"2018-{k + 1:02d}-15T12:00:00+00:00")
+        self.build()
+        small = {"languages": ["de"]}
+        large = {"languages": ["de"] + [new_id() for _ in range(6)]}
+        _, root, _ = self.discover(filters=self.at_filter_bound(room=small))
+        self.assertIsNotNone(root)
+        # Merged with the root's: the small narrowing within the bound, both calls; the large one
+        # over it, the root's call only.
+        self.assertTrue(discover_module.filters_fit(self.sizer, discover_module.merge(root["filters"], small)))
+        self.assertFalse(discover_module.filters_fit(self.sizer, discover_module.merge(root["filters"], large)))
+        for filters, expected in ((small, 2), (large, 1)):
+            with self.subTest(filters=filters):
+                _, narrowed, _ = self.search(query_text=w, filters=filters, refines_plan=root["plan_ref"])
+                left = narrowed["coverage"]["execution"]["unexplored"]
+                self.assertGreater(left["cells_total"], len(left["cells"]))
+                calls = left["next_calls"]
+                self.assertEqual(len(calls), expected, calls)
+                self.assertEqual(calls[0]["args"]["filters"], root["filters"])
+                for call in calls:
+                    self.assertTrue(discover_module.filters_fit(self.sizer, call["args"]["filters"]))
+
+    def test_D193_within_the_re_issue_margin_the_allowance_is_the_owners_escalation(self):
+        from upms.ids import new_id
+        self.months(1)
+        envelope, _, _ = self.discover(task_ref=new_id(), max_content=1)
+        call, = envelope["next_calls"]
+        need = call["estimated_content_ref"]
+        margin = search.reissue_margin(need)
+        # Between the one-cell page and that plus the margin (the margin dwarfs the page's
+        # variation between builds): the escalation; well above it: the re-issue by reference.
+        for allowance, kind in ((need + 2, "escalate"), (need + margin + 64, "upms_discover")):
+            with self.subTest(allowance=allowance):
+                with patch.object(self.inst.delivery, "initial_allowance", allowance):
+                    envelope, result, _ = self.discover(task_ref=new_id(), max_content=1)
+                self.assertIsNone(result)
+                call, = envelope["next_calls"]
+                self.assertEqual(call.get("call") or call.get("tool"), kind, call)

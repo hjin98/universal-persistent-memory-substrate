@@ -4114,7 +4114,8 @@ MUTANTS += [
      'upms/discover.py', [('    if (halted := stop()) is not None:\n        return found, halted\n    return found, None\n', '    return found, None\n')],
      ['test_F_I11AR2_01_trailing_hidden_rows_leave_a_stopped_count_unchanged']),
     ('c11b_r3_root_call_only', 'F-11B-R3-03: both the root and the narrowed counts are offered',
-     'upms/discover.py', [('                {"tool": "upms_discover", "args": {"filters": merge(root_filters, request_filters), **context},\n                 "estimated_content_ref": None}', '')],
+     'upms/discover.py', [('        calls.append({"tool": "upms_discover", "args": {"filters": merged, **context},\n'
+                           '                      "estimated_content_ref": None})\n', '        pass\n')],
      ['test_R3_03_past_the_listed_cells_both_counts_are_offered']),
     ('c11b_refine_any_plan', "C-10.7-5: only the caller's own plan is refined",
      'upms/search.py', [('    if row is None or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id):\n', '    if row is None:\n')],
@@ -4332,8 +4333,8 @@ MUTANTS += [
 # The repairs of 11b's fourth Claude review: each c11b_r4_ mutant undoes one repair.
 MUTANTS += [
     ('c11b_r4_unexplored_no_task', "F-11B-R4-01: a narrowing's unexplored calls keep the search's task (D4 §10.3)",
-     'upms/search.py', [('                    context={} if task_ref is None else {"task_ref": task_ref})\n',
-                         '                    context=None)\n')],
+     'upms/search.py', [('                    context={} if task_ref is None else {"task_ref": task_ref}, sizer=delivery.sizer)\n',
+                         '                    context=None, sizer=delivery.sizer)\n')],
      ['test_R4_01_a_narrowings_unexplored_calls_keep_the_task']),
     ('c11b_r4_template_no_task', "F-11B-R4-01: discover's narrowing template keeps the task",
      'upms/discover.py', [('"args": {"refines_plan": plan_id, **context}', '"args": {"refines_plan": plan_id}')],
@@ -4406,6 +4407,28 @@ MUTANTS += [
     ('c11b_a2_no_reissue_of', "Astra round two: a discover re-issue records the plan it re-issues",
      'upms/discover.py', [('    if reissue_of is not None:\n        fields["reissue_of"] = reissue_of\n', '')],
      ['test_I11B_01_a_recovery_fits_the_envelope_whatever_the_filters']),
+]
+
+
+# The owner's decisions D-193 and D-194 on 11b (D4 candidate 0.59 §10.7): each c11b_d19_ mutant
+# undoes one part of their realization.
+MUTANTS += [
+    ('c11b_d19_filters_unbounded', "D-194: discover's filters are bounded as echoed",
+     'upms/discover.py', [('    return sizer.count(render(filters)) <= FILTER_TOKENS\n', '    return True\n')],
+     ['test_D194_filters_at_the_bound_run_and_over_it_are_refused_before_the_operation']),
+    ('c11b_d19_merged_always', "D-194: a narrowing offers its merged-filter call only within the bound",
+     'upms/discover.py', [('    if sizer is None or filters_fit(sizer, merged):\n', '    if True:\n')],
+     ['test_D194_a_narrowing_offers_the_merged_filter_call_only_within_the_bound']),
+    ('c11b_d19_size_before_plan_ref', "D-193: plan_ref is judged before the filters' size",
+     'upms/discover.py', [('    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args\n',
+                           '    if sizer is not None and not filters_fit(sizer, search._filters(args.get("filters"))):\n'
+                           '        raise UpmsError("plan_invalid", reason="filters")\n'
+                           '    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args\n')],
+     ['test_D194_filters_at_the_bound_run_and_over_it_are_refused_before_the_operation']),
+    ('c11b_d19_allowance_without_margin', "D-193: the allowance is judged with the re-issue margin",
+     'upms/discover.py', [('    if remaining is not None and ask > remaining:\n',
+                           '    if remaining is not None and need > remaining:\n')],
+     ['test_D193_within_the_re_issue_margin_the_allowance_is_the_owners_escalation']),
 ]
 
 

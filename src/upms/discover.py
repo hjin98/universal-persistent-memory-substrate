@@ -38,10 +38,17 @@ from .reads import CAPTURE_GAP, SCOPE_NOTE, _n, read_snapshot, readable_scopes, 
 
 ARGUMENTS = {"filters", "task_ref", "max_content", "detail", "continuation_token", "plan_ref"}
 PLAN_KIND = "discover"
+# The echoed filters' bound, in reference tokens of their normalized JSON (D4 0.59 §10.7, D-194).
+FILTER_TOKENS = 256
 CLASS = "orientation"
 
 
-def check(args: dict) -> dict:
+def filters_fit(sizer, filters: dict) -> bool:
+    """Whether filters, as a ``discover`` answer echoes them, are within the bound (D-194)."""
+    return sizer.count(render(filters)) <= FILTER_TOKENS
+
+
+def check(args: dict, sizer=None) -> dict:
     if set(args) - ARGUMENTS:
         raise UpmsError("plan_invalid", reason="argument")
     # A re-issue names a recorded plan of the caller's session, by itself, and is judged before
@@ -50,6 +57,9 @@ def check(args: dict) -> dict:
                                or args.get("continuation_token") is not None):
         raise UpmsError("plan_invalid", reason="plan_ref")
     filters = search._filters(args.get("filters"))
+    # Bounded as echoed, so filters alone cannot put every page over the class's limit (D-194).
+    if sizer is not None and not filters_fit(sizer, filters):
+        raise UpmsError("plan_invalid", reason="filters")
     detail = args.get("detail")
     if detail is not None and detail not in ("index", "excerpt", "full"):
         raise UpmsError("plan_invalid", reason="detail")
@@ -228,12 +238,14 @@ UNEXPLORED_CELLS = 5         # cells listed in each answer; the rest are summari
 
 
 def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=None, bound=None,
-               within=None, context=None) -> dict:
+               within=None, context=None, sizer=None) -> dict:
     """What a narrowing does not pursue of its root discover plan, with sizes, counted on the caller's
     connection at commit positions up to ``bound`` under current eligibility, within the caller's
     deadline (R14 item 4, D1 F-54; F-11B-R2-01 to -04). Bounded: at most ``UNEXPLORED_CELLS`` cells,
     plus a summary by scope and kind, plus the count of cells and every budget stop. The calls it
-    offers carry ``context``, the search's ``task_ref`` (D4 §10.3; F-11B-R4-01)."""
+    offers carry ``context``, the search's ``task_ref`` (D4 §10.3; F-11B-R4-01). The call on the merged
+    filters is offered only when they are within ``discover``'s filter bound, which ``sizer``
+    measures (D4 0.59 §10.7, D-194)."""
     context = context or {}
     root = None
     if root_id is not None:
@@ -277,15 +289,17 @@ def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=
                  "candidates": None, "reason": "work_budget"}
     skipped = ([{**stop_part, "part": "root counts"}] if skipped_whole else []) + \
               ([{**stop_part, "part": "narrowed counts"}] if skipped_kept else [])
+    merged = merge(root_filters, request_filters)
+    calls = [{"tool": "upms_discover", "args": {"filters": root_filters, **context}, "estimated_content_ref": None}]
+    if sizer is None or filters_fit(sizer, merged):
+        calls.append({"tool": "upms_discover", "args": {"filters": merged, **context},
+                      "estimated_content_ref": None})
     return {"root_plan": root_id, "status": "budget_limited" if skipped else "complete", "cells": cells[:UNEXPLORED_CELLS], "cells_total": len(cells),
             "by_scope_kind": [{"scope": k[0], "kind": k[1], "size": _n(v, "record", st)}
                               for k, (v, st) in sorted(summary.items(), key=lambda item: tuple(map(str, item[0])))],
             # Beyond the listed cells, a cell's unexplored size is its root count less its narrowed
             # count: the two calls give both (F-11B-R3-03).
-            "skipped": skipped, "next_calls": [
-                {"tool": "upms_discover", "args": {"filters": root_filters, **context}, "estimated_content_ref": None},
-                {"tool": "upms_discover", "args": {"filters": merge(root_filters, request_filters), **context},
-                 "estimated_content_ref": None}] if len(cells) > UNEXPLORED_CELLS else []}
+            "skipped": skipped, "next_calls": calls if len(cells) > UNEXPLORED_CELLS else []}
 
 
 def _recovery(need, class_limit, max_content, remaining, plan_id, context):
@@ -337,7 +351,7 @@ def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, sk
 def discover(delivery, server_key, *, caller, connection_id, process_id, args, home_scope):
     committer = delivery.committer
     tenant = committer.tenant_id
-    filters = check(args)
+    filters = check(args, delivery.sizer)
     detail = served_layer(args.get("detail"), ("index",), "index")
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
     context = {} if task_ref is None else {"task_ref": task_ref}      # every offered call keeps it (§10.3)
