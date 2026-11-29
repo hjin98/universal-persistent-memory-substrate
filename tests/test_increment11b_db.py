@@ -200,9 +200,11 @@ class Discover(SearchCase):
         self.assertTrue(all(len(c["month"]) == 7 for c in result["counts"]))
         self.assertTrue(result["snapshot"])
         self.assertEqual(result["unknown_structure"]["unit"], "span")
-        # X31(n): at most 5 proposals, labeled; with no query text there are none, and it says so.
+        # T159 as evidence 1.63 states it (D-196): no proposal, similarity not evaluated for want of
+        # query text, and get_overview named as hub orientation.
         self.assertEqual(result["proposals"], [])
         self.assertEqual(result["similarity"], {"status": "not_evaluated", "reason": "no_query_text", "k": 0})
+        self.assertEqual(result["hub_orientation"], {"served_by": "upms_get_overview"})
         self.assertIn("eligible records", text)
 
     def test_T159_counts_only_eligible_records(self):
@@ -1125,3 +1127,30 @@ class RepairsAstraThree(SearchCase):
                                   (envelope["release_record_ref"],))[0]
         self.assertEqual(first_probe["bounds"]["task_remaining"],
                          envelope["bounds"]["task_remaining"] - first_content)
+
+
+class OwnerD196(SearchCase):
+    """The owner's ruling D-196 on SC-11B-01 (D4 0.61 §10.7, R-39; evidence 1.63 X31(n)):
+    ``discover`` carries no query text, so it lists no similarity proposal, though many spans are
+    similar, and states similarity as not evaluated; it names ``get_overview``, labeled, as hub
+    orientation, in its result and its rendering, not among its next calls."""
+
+    discover = Discover.discover
+
+    def test_X31_n_no_proposal_over_many_similar_spans_and_get_overview_named_as_hub(self):
+        w = word()
+        for k in range(8):
+            self.put(f"{w} the database migration may run long, attempt {k}")
+        self.build()
+        self.build(tier="A")
+        # The population has similar spans: a search with text to be similar to proposes them.
+        _, searched, _ = self.search(query_text=word(), semantic_text="the database migration may run long")
+        self.assertTrue(searched["groups"]["similarity_only"], searched["groups"])
+        envelope, result, text = self.discover()
+        self.assertIsNone(envelope["error"], envelope)
+        self.assertEqual(result["proposals"], [])
+        self.assertEqual(result["similarity"], {"status": "not_evaluated", "reason": "no_query_text", "k": 0})
+        self.assertEqual(result["hub_orientation"], {"served_by": "upms_get_overview"})
+        self.assertIn("similarity proposals: none (no query text); hub orientation: upms_get_overview;", text)
+        offered = [c.get("tool") for c in envelope["next_calls"]] + [c.get("tool") for c in result["next_calls"]]
+        self.assertNotIn("upms_get_overview", offered)

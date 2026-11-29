@@ -4467,6 +4467,18 @@ MUTANTS += [
 ]
 
 
+# The owner's ruling D-196 on SC-11B-01 (D4 0.61 §10.7, R-39; evidence 1.63 X31(n)).
+MUTANTS += [
+    ('c11b_d196_proposal_served', "D-196: no similarity proposal without query text",
+     'upms/discover.py', [('        "proposals": [], "similarity"',
+                           '        "proposals": [r["scope"] for r in page][:5], "similarity"')],
+     ['test_X31_n_no_proposal_over_many_similar_spans_and_get_overview_named_as_hub']),
+    ('c11b_d196_hub_dropped', "D-196: get_overview named, labeled, as hub orientation",
+     'upms/discover.py', [('        "hub_orientation": {"served_by": "upms_get_overview"},           # D-196, R-39\n', '')],
+     ['test_X31_n_no_proposal_over_many_similar_spans_and_get_overview_named_as_hub']),
+]
+
+
 def main(out: str) -> int:
     src = os.path.join(ROOT, "src")
     if not check_anchors(src):

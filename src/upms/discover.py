@@ -1,4 +1,4 @@
-"""``discover{filters}``: the broad step of stepwise discovery (D4 0.51 §10.7; annex R14 item 1).
+"""``discover{filters}``: the broad step of stepwise discovery (D4 0.61 §10.7; annex R14 item 1).
 
 It returns, over the caller's eligible population and under the request's filters:
 
@@ -11,10 +11,10 @@ It returns, over the caller's eligible population and under the request's filter
   embedded where the scope has an embedding policy, tagged ``und``, or analyzed only by n-grams
   (the fallback rule), with unit ``span``;
 - **similarity proposals**: none. ``discover`` carries no query text, so there is nothing to be
-  similar to; the answer says so (``not_evaluated``, reason ``no_query_text``). What a query-less
-  sample should be is SC-11B-01, the owner's (reading I-211).
-
-Hub orientation, which R14 item 1 adds, is left to ``get_overview`` until SC-11B-01 is answered.
+  similar to; the answer says so (``not_evaluated``, reason ``no_query_text``; D-196, R-39);
+- **hub orientation**, which R14 item 1 adds: ``get_overview`` serves it, and ``discover`` does not
+  recompute it. The answer names ``upms_get_overview``, labeled ``hub_orientation``, in its result
+  and its rendering, not among its next calls, so the envelope is unchanged (D-196, R-39).
 
 Every ``discover`` records a plan like any other caller (annex R3). A later ``search`` refines it
 (``refines_plan``, R14 item 3) and carries it as its root, so a second narrowing still reports
@@ -332,6 +332,7 @@ def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, sk
         "filters": filters, "counts": page, "unknown_structure": unknown,
         "returned": _n(len(page), "cell"), "total": _n(len(rows), "cell"), "continuation_token": token,
         "proposals": [], "similarity": {"status": "not_evaluated", "reason": "no_query_text", "k": 0},
+        "hub_orientation": {"served_by": "upms_get_overview"},           # D-196, R-39
         "coverage": {"execution": {"status": "complete" if not skipped else "budget_limited",
                                    "skipped": skipped, "scopes": sorted(scopes)}},
         # A template, not a ready call: the narrowing search needs its query text (F-11B-09).
@@ -343,7 +344,7 @@ def _page(rows, offset, end, unknown, filters, plan_id, release_id, snapshot, sk
              f" {unknown['value']} span(s) ({unknown['status']})]"]
     lines += [f"- {r['scope']} {r['month']} {r['kind']}: {r['count']['value']} ({r['count']['status']})"
               for r in page]
-    lines.append(f"[similarity proposals: none (no query text);"
+    lines.append(f"[similarity proposals: none (no query text); hub orientation: upms_get_overview;"
                  f" execution: {'complete' if not skipped else 'budget_limited'};"
                  f"{' more cells: continue with next_calls;' if token else ''}"
                  f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
