@@ -558,6 +558,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_68_Change_History.md` | Change map | D4 0.67 → 0.68, 6 edits |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_70.md` | Evidence specification candidate | Evidence 1.70: bound with D4 0.68; Q3-9 (m), (n), (o), (f) per round six; C-10.10-21 restated; not reviewed |
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_70_Change_History.md` | Change map | Evidence 1.69 → 1.70, 6 edits |
+| `UPMS_Review_Request_D4_0_68_Evidence_1_70_Independent_7.md` | Review request | Astra's independent round seven of the recovery-fit texts, D4 0.68 and evidence 1.70 (delta) |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
