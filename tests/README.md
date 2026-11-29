@@ -880,9 +880,17 @@ The rest of Q3-8 is in the round-one rows above: (a) the recovery by reference a
 
 The stored-filter test writes the oversized filters into a recorded plan directly, as a plan recorded under no bound would hold them; no supported path records one. The eligibility step of F-I11BR3-03 has no mutant of its own: eligibility is computed at every count and a plan records none to restore, so the clause-deletion principle applies to it; the old-snapshot mutant fails at the snapshot step first. F-I11BR3-01's test calls the recovery directly, since a one-cell page near the class's limit is not reached with the fixtures' sizes.
 
+**The owner's ruling D-196 on SC-11B-01 (D4 candidate 0.61 §10.7, R-39; evidence candidate 1.63 X31(n), C-10.7-3).**
+
+| Claim | Test | Mutants |
+| --- | --- | --- |
+| X31(n) over eight similar events, which a search with text proposes, `discover` lists no proposal, states similarity `not_evaluated` with reason `no_query_text`, and names `upms_get_overview` as hub orientation in its result and its rendering, not among its next calls | `OwnerD196.test_X31_n_no_proposal_over_many_similar_spans_and_get_overview_named_as_hub` | `c11b_d196_proposal_served`, `c11b_d196_hub_dropped` |
+
+Runs: at `c6c4371`, `test_increment11b_db` and `test_overview` ran 103 tests OK (`.dev/logs/i11b_d196_mod.log`); both mutants were killed by their intended test (`tests/review_mutants_result_increment_11b_d196.md`).
+
 F-I11B-01's test of `plan_ref` refuses an absent plan, a `search` plan, a malformed reference, the plan from another session, and a reference beside valid or malformed filters or a continuation token, all alike; it also re-issues the session's own plan. A plan of another principal takes the same check and has no test of its own, since a session belongs to one principal. F-I11B-02's test inserts the exclusion row directly, as `index_jobs` writes it for an overlong rendering (`test_increment10b_db`), rather than embedding an overlong input. F-I11B-03's tests drive the count's clock past the cap during the span population.
 | continuation keeps its range | `Expand.test_EXP_1_a_continuation_keeps_the_first_pages_range` | — (in this layout the recomputed range is the same) |
-| T159 counts with units and a snapshot; X31(n) | `Discover.test_T159_counts_by_scope_month_and_kind_with_units_and_a_snapshot` | `c11b_coordination_uncounted` |
+| T159 counts with units and a snapshot; no proposal, and `get_overview` named as hub orientation (D-196) | `Discover.test_T159_counts_by_scope_month_and_kind_with_units_and_a_snapshot` | `c11b_coordination_uncounted` |
 | T159 eligible records only | `Discover.test_T159_counts_only_eligible_records` | `c11b_counts_ignore_eligibility` |
 | T159 narrowing, unexplored with sizes | `Discover.test_T159_a_narrowing_search_reports_the_unexplored_cells_with_their_sizes` | `c11b_unexplored_empty` |
 | C-10.7-5 only the caller's plan | `Discover.test_C_10_7_5_only_the_callers_own_plan_can_be_refined` | `c11b_refine_any_plan` |
@@ -921,7 +929,7 @@ The round (`workplans/active/UPMS_Slice_1a_Core_Increment_11b_Repairs_Claude_Rev
 | R2-05 unindexed spans are unknown structure | `test_R2_05_unknown_structure_counts_spans_not_yet_indexed` | `c11b_r2_unindexed_not_unknown` |
 | R2-06 a later discover page: refused after an eligibility change, not after a write | `test_R2_06_a_discover_page_after_an_eligibility_change_is_refused_but_not_after_a_write` | `c11b_r2_discover_refusal_off`, `c11b_r2_discover_unbound` |
 
-R2-03 (one engine deadline) and R2-07 to -09 are repaired without dedicated tests; R2-09 (a coordination record whose key the reader cannot read is named as skipped) changes 11a's `search`. The Discover table's X31(n) row is not evidence until SC-11B-01 is answered, and `c11b_counts_ignore_eligibility`'s intended test is `test_T159_counts_only_eligible_records`, not the F02 test.
+R2-03 (one engine deadline) and R2-07 to -09 are repaired without dedicated tests; R2-09 (a coordination record whose key the reader cannot read is named as skipped) changes 11a's `search`. The owner ruled SC-11B-01 on 29 November (D-196), so the Discover table's T159 row and the D-196 table below evidence X31(n) as evidence candidate 1.63 states it; and `c11b_counts_ignore_eligibility`'s intended test is `test_T159_counts_only_eligible_records`, not the F02 test.
 
 **Observation for 11a's independent review:** a `search` answer with even one exact item does not fit orientation's 1,500 reference tokens, narrowing or not (`fit_page` finds no page), so an orientation-class search that finds anything is answered envelope-only `budget_limited`. The R2-01 test therefore runs at recall.
 
