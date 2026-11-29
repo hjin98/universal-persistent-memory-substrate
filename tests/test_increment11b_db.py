@@ -955,18 +955,28 @@ class OwnerD193D194(SearchCase):
     def plans(self):
         return self.sql("SELECT count(*) FROM canonical.plan")[0][0]
 
+    LIMIT = 256          # D-194's bound, fixed here rather than read from the code under test
+
+    def exact(self, tokens):
+        """A raw filter object with duplicates and escaped text whose normalized JSON (sorted, distinct,
+        compact, unescaped Unicode) measures exactly ``tokens`` pinned reference tokens, built and
+        measured by the test itself (F-I11BR3-04)."""
+        for k in range(400):
+            pad = 'q"\\\t' + " x" * k                 # a quote, a backslash and a tab, escaped in JSON
+            normalized = {"channels": sorted({"direct_entry", pad})}
+            text = json.dumps(normalized, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if self.sizer.count(text) == tokens:
+                return {"channels": [pad, "direct_entry", pad, "direct_entry"]}, normalized
+        self.fail(f"no fixture of exactly {tokens} tokens")
+
     def test_D194_filters_at_the_bound_run_and_over_it_are_refused_before_the_operation(self):
-        from upms import discover as discover_module
-        from upms.delivery import render
         from upms.ids import new_id
         self.months(1)
-        at = self.at_filter_bound()
-        over = {"channels": sorted(at["channels"] + [new_id()])}
-        self.assertLessEqual(self.sizer.count(render(at)), discover_module.FILTER_TOKENS)
-        self.assertGreater(self.sizer.count(render(over)), discover_module.FILTER_TOKENS)
+        at, normalized = self.exact(self.LIMIT)
+        over, _ = self.exact(self.LIMIT + 1)
         envelope, page, _ = self.discover(filters=at)
         self.assertIsNotNone(page, envelope)
-        self.assertEqual(page["filters"], at)
+        self.assertEqual(page["filters"], normalized)         # echoed as normalized: duplicates gone
         before = self.plans()
         envelope, page, _ = self.discover(filters=over)
         self.assertIsNone(page)
@@ -1018,3 +1028,88 @@ class OwnerD193D194(SearchCase):
                 self.assertIsNone(result)
                 call, = envelope["next_calls"]
                 self.assertEqual(call.get("call") or call.get("tool"), kind, call)
+
+
+class RepairsAstraThree(SearchCase):
+    """The repairs of Astra's independent round three (D4 0.59, evidence 1.61, 11b at 304c527):
+    F-I11BR3-01 (the allowance is judged before the class's limit clips the call), F-I11BR3-02
+    (a stored plan's filters are judged again, and no offered call carries filters over the bound)
+    and F-I11BR3-03 (a re-issue counts afresh, under current eligibility, charged to its own task)."""
+
+    discover = Discover.discover
+    months = RepairsFour.months
+    dated = RepairsTwo.dated
+    task_key = RepairsFour.task_key
+
+    def test_I11BR3_01_the_allowance_is_judged_before_the_class_limit_clips(self):
+        from upms import discover as discover_module
+        recovery = discover_module._recovery
+        # Astra's two cases: a page near the class's limit and one over it, each with an allowance
+        # that cannot hold the page plus the margin, are the owner's escalation.
+        for need, remaining in ((1490, 1500), (1600, 1550)):
+            with self.subTest(need=need, remaining=remaining):
+                call, = recovery(need, 1500, 1, remaining, "p", {})
+                self.assertEqual(call["call"], "escalate")
+        # With room in the allowance: over the class's limit, no call; near it, the re-issue asks
+        # for no more than the limit; below it, the page plus the margin.
+        self.assertEqual(recovery(1600, 1500, 1, 10 ** 6, "p", {}), [])
+        call, = recovery(1490, 1500, 1, 10 ** 6, "p", {})
+        self.assertEqual(call["args"]["max_content"], 1500)
+        call, = recovery(100, 1500, 1, 10 ** 6, "p", {})
+        self.assertEqual(call["args"]["max_content"], 100 + search.reissue_margin(100))
+
+    def oversized(self, plan_id):
+        """Store filters over the bound in a recorded plan, as a plan recorded before D-194 holds them."""
+        big = {"channels": ["direct_entry", " x" * 300]}
+        self.sql("UPDATE canonical.plan SET fields = jsonb_set(fields, '{filters}', %s::jsonb) WHERE plan_id = %s",
+                 (json.dumps(big), plan_id))
+
+    def test_I11BR3_02_a_stored_plan_over_the_bound_is_refused_and_never_offered(self):
+        w = word()
+        for k in range(30):
+            self.dated(self.put(f"{w} month {k}"), f"20{20 + k // 12}-{k % 12 + 1:02d}-15T12:00:00+00:00")
+        self.build()
+        _, first, _ = self.discover()
+        token = first["continuation_token"]
+        self.assertTrue(token)
+        self.oversized(first["plan_ref"])
+        for args in ({"plan_ref": first["plan_ref"]}, {"continuation_token": token}):
+            with self.subTest(args=list(args)):
+                envelope, page, _ = self.discover(**args)
+                self.assertIsNone(page)
+                self.assertEqual(envelope["error"], {"error": "plan_invalid", "reason": "filters"})
+        # A narrowing of it still counts what it leaves out, but offers no call over the bound.
+        _, narrowed, _ = self.search(query_text=w, filters={"languages": ["de"]}, refines_plan=first["plan_ref"])
+        left = narrowed["coverage"]["execution"]["unexplored"]
+        self.assertGreater(left["cells_total"], len(left["cells"]))
+        self.assertEqual(left["next_calls"], [])
+
+    def total(self, page):
+        return sum(r["count"]["value"] for r in page["counts"])
+
+    def test_I11BR3_03_a_reissue_counts_what_was_committed_since_and_drops_what_became_ineligible(self):
+        w = word()
+        kept = self.put(f"{w} kept")
+        self.dated(kept, "2016-03-15T12:00:00+00:00")
+        window = {"time": {"from": "2016-03-01T00:00:00+00:00", "to": "2016-03-31T23:59:59+00:00"}}
+        _, page, _ = self.discover(filters=window)
+        self.assertEqual(self.total(page), 1)
+        later = self.put(f"{w} later")
+        self.dated(later, "2016-03-20T12:00:00+00:00")
+        _, again, _ = self.discover(plan_ref=page["plan_ref"])
+        self.assertEqual(self.total(again), 2)                 # the current snapshot, not the plan's
+        self.embargo(kept)
+        _, third, _ = self.discover(plan_ref=page["plan_ref"])
+        self.assertEqual(self.total(third), 1)                 # current eligibility
+
+    def test_I11BR3_03_a_reissue_under_another_task_is_charged_to_that_task(self):
+        from upms.ids import new_id
+        self.months(1)
+        first_task, second_task = new_id(), new_id()
+        envelope, page, _ = self.discover(task_ref=first_task)
+        followed, again, _ = self.discover(plan_ref=page["plan_ref"], task_ref=second_task)
+        self.assertIsNotNone(again, followed)
+        self.assertNotIn(self.task_key(followed), (self.task_key(envelope), "default"))
+        content, = self.sql("SELECT c_ref FROM canonical.release WHERE release_id = %s",
+                            (followed["release_record_ref"],))[0]
+        self.assertGreater(content, 0)                         # the re-issue's release draws content

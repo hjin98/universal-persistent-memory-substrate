@@ -289,11 +289,11 @@ def unexplored(conn, committer, caller, root_id, request_filters: dict, *, stop=
                  "candidates": None, "reason": "work_budget"}
     skipped = ([{**stop_part, "part": "root counts"}] if skipped_whole else []) + \
               ([{**stop_part, "part": "narrowed counts"}] if skipped_kept else [])
+    # Each call only within discover's filter bound, the root's too: a stored plan's filters are
+    # not trusted to be bounded (D-194; F-I11BR3-02).
     merged = merge(root_filters, request_filters)
-    calls = [{"tool": "upms_discover", "args": {"filters": root_filters, **context}, "estimated_content_ref": None}]
-    if sizer is None or filters_fit(sizer, merged):
-        calls.append({"tool": "upms_discover", "args": {"filters": merged, **context},
-                      "estimated_content_ref": None})
+    calls = [{"tool": "upms_discover", "args": {"filters": f, **context}, "estimated_content_ref": None}
+             for f in (root_filters, merged) if sizer is None or filters_fit(sizer, f)]
     return {"root_plan": root_id, "status": "budget_limited" if skipped else "complete", "cells": cells[:UNEXPLORED_CELLS], "cells_total": len(cells),
             "by_scope_kind": [{"scope": k[0], "kind": k[1], "size": _n(v, "record", st)}
                               for k, (v, st) in sorted(summary.items(), key=lambda item: tuple(map(str, item[0])))],
@@ -313,12 +313,14 @@ def _recovery(need, class_limit, max_content, remaining, plan_id, context):
     does not fit the envelope beside its fixed fields (as a ``search`` re-issue does, I-212). The page is assembled again with new
     plan, release and token identities, whose reference-token counts vary, so the call asks for
     the measured size plus ``search.reissue_margin`` (R-36), within the class's limit. Every call
-    keeps the task (§10.3)."""
-    ask = min(need + search.reissue_margin(need), class_limit)
-    if remaining is not None and ask > remaining:
+    keeps the task (§10.3). The allowance is judged against the page plus the margin before the
+    class's limit clips what the call asks for, as ``search``'s recovery judges it (F-I11BR3-01)."""
+    full = need + search.reissue_margin(need)
+    if remaining is not None and full > remaining:
         return [{"call": "escalate", "by": "owner_direct_entry", "estimated_content_ref": need}]
     if need > class_limit or max_content is None or max_content >= need:
         return []
+    ask = min(full, class_limit)
     return [{"tool": "upms_discover", "args": {"plan_ref": plan_id, "max_content": ask, **context},
              "estimated_content_ref": need}]
 
@@ -370,6 +372,8 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         if row is None or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id):
             raise UpmsError("position_unsatisfied", reason="token")
         filters, position = row[0].get("filters") or {}, row[0].get("snapshot_position")
+        if not filters_fit(delivery.sizer, filters):            # a stored plan's too (F-I11BR3-02)
+            raise UpmsError("plan_invalid", reason="filters")
     elif args.get("plan_ref") is not None:
         # A re-issue: the recorded plan's filters, counted afresh under a new plan (F-I11B-01).
         with read_snapshot(committer.conninfo) as conn:
@@ -379,6 +383,8 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
                 or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id)):
             raise UpmsError("plan_invalid", reason="plan_ref")
         filters, reissue = row[0].get("filters") or {}, args["plan_ref"]
+        if not filters_fit(delivery.sizer, filters):            # a re-issued plan's too (F-I11BR3-02)
+            raise UpmsError("plan_invalid", reason="filters")
     with read_snapshot(committer.conninfo) as conn:
         authz.require_scope(conn, caller, home_scope, "r")
         scopes = readable_scopes(conn, tenant, caller)

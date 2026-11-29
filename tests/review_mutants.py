@@ -4114,8 +4114,7 @@ MUTANTS += [
      'upms/discover.py', [('    if (halted := stop()) is not None:\n        return found, halted\n    return found, None\n', '    return found, None\n')],
      ['test_F_I11AR2_01_trailing_hidden_rows_leave_a_stopped_count_unchanged']),
     ('c11b_r3_root_call_only', 'F-11B-R3-03: both the root and the narrowed counts are offered',
-     'upms/discover.py', [('        calls.append({"tool": "upms_discover", "args": {"filters": merged, **context},\n'
-                           '                      "estimated_content_ref": None})\n', '        pass\n')],
+     'upms/discover.py', [('             for f in (root_filters, merged) if sizer', '             for f in (root_filters,) if sizer')],
      ['test_R3_03_past_the_listed_cells_both_counts_are_offered']),
     ('c11b_refine_any_plan', "C-10.7-5: only the caller's own plan is refined",
      'upms/search.py', [('    if row is None or (row[0].get("principal"), row[0].get("session")) != (caller.principal, caller.session_id):\n', '    if row is None:\n')],
@@ -4343,10 +4342,10 @@ MUTANTS += [
      'upms/discover.py', [('"max_content": ask, **context}', '"max_content": ask}')],
      ['test_R4_01_a_recovery_keeps_the_task']),
     ('c11b_r4_no_margin', "F-11B-R4-02: discover's recovery allows the re-issue margin (R-36)",
-     'upms/discover.py', [('    ask = min(need + search.reissue_margin(need), class_limit)\n', '    ask = need\n')],
+     'upms/discover.py', [('    full = need + search.reissue_margin(need)\n', '    full = need\n')],
      ['test_R4_01_a_recovery_keeps_the_task']),
     ('c11b_r4_allowance_ignored', "F-11B-R4-02: a page the task allowance cannot hold is the owner's escalation",
-     'upms/discover.py', [('    if remaining is not None and ask > remaining:\n', '    if False:\n')],
+     'upms/discover.py', [('    if remaining is not None and full > remaining:\n', '    if False:\n')],
      ['test_R4_02_a_page_the_task_allowance_cannot_hold_is_the_owners_escalation']),
     ('c11b_r4_over_class_offered', "F-11B-R4-02: a page over the class limit has no executable call",
      'upms/discover.py', [('    if need > class_limit or max_content is None or max_content >= need:\n',
@@ -4417,7 +4416,7 @@ MUTANTS += [
      'upms/discover.py', [('    return sizer.count(render(filters)) <= FILTER_TOKENS\n', '    return True\n')],
      ['test_D194_filters_at_the_bound_run_and_over_it_are_refused_before_the_operation']),
     ('c11b_d19_merged_always', "D-194: a narrowing offers its merged-filter call only within the bound",
-     'upms/discover.py', [('    if sizer is None or filters_fit(sizer, merged):\n', '    if True:\n')],
+     'upms/discover.py', [(' if sizer is None or filters_fit(sizer, f)]\n', ']\n')],
      ['test_D194_a_narrowing_offers_the_merged_filter_call_only_within_the_bound']),
     ('c11b_d19_size_before_plan_ref', "D-193: plan_ref is judged before the filters' size",
      'upms/discover.py', [('    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args\n',
@@ -4426,9 +4425,45 @@ MUTANTS += [
                            '    if "plan_ref" in args and (not is_id(args["plan_ref"]) or "filters" in args\n')],
      ['test_D194_filters_at_the_bound_run_and_over_it_are_refused_before_the_operation']),
     ('c11b_d19_allowance_without_margin', "D-193: the allowance is judged with the re-issue margin",
-     'upms/discover.py', [('    if remaining is not None and ask > remaining:\n',
+     'upms/discover.py', [('    if remaining is not None and full > remaining:\n',
                            '    if remaining is not None and need > remaining:\n')],
      ['test_D193_within_the_re_issue_margin_the_allowance_is_the_owners_escalation']),
+]
+
+
+# The repairs of Astra's independent round three (D4 0.59, evidence 1.61, 11b at 304c527): each
+# c11b_a3_ mutant undoes one repair, or one duty Q3-8 now discriminates.
+MUTANTS += [
+    ('c11b_a3_allowance_clipped', "F-I11BR3-01: the allowance is judged before the class's limit clips the call",
+     'upms/discover.py', [('    if remaining is not None and full > remaining:\n',
+                           '    if remaining is not None and min(full, class_limit) > remaining:\n')],
+     ['test_I11BR3_01_the_allowance_is_judged_before_the_class_limit_clips']),
+    ('c11b_a3_reissue_unchecked', "F-I11BR3-02: a re-issued plan's stored filters are judged again",
+     'upms/discover.py', [('        if not filters_fit(delivery.sizer, filters):            # a re-issued plan\'s too (F-I11BR3-02)\n'
+                           '            raise UpmsError("plan_invalid", reason="filters")\n', '')],
+     ['test_I11BR3_02_a_stored_plan_over_the_bound_is_refused_and_never_offered']),
+    ('c11b_a3_continuation_unchecked', "F-I11BR3-02: a continued plan's stored filters are judged again",
+     'upms/discover.py', [('        if not filters_fit(delivery.sizer, filters):            # a stored plan\'s too (F-I11BR3-02)\n'
+                           '            raise UpmsError("plan_invalid", reason="filters")\n', '')],
+     ['test_I11BR3_02_a_stored_plan_over_the_bound_is_refused_and_never_offered']),
+    ('c11b_a3_root_unchecked', "F-I11BR3-02: the root's call too only within the bound",
+     'upms/discover.py', [(' if sizer is None or filters_fit(sizer, f)]\n',
+                           ' if sizer is None or f is root_filters or filters_fit(sizer, f)]\n')],
+     ['test_I11BR3_02_a_stored_plan_over_the_bound_is_refused_and_never_offered']),
+    ('c11b_a3_reissue_old_snapshot', "F-I11BR3-03: a re-issue counts at the current snapshot",
+     'upms/discover.py', [('        filters, reissue = row[0].get("filters") or {}, args["plan_ref"]\n',
+                           '        filters, reissue = row[0].get("filters") or {}, args["plan_ref"]\n'
+                           '        position = row[0].get("snapshot_position")\n')],
+     ['test_I11BR3_03_a_reissue_counts_what_was_committed_since_and_drops_what_became_ineligible']),
+    ('c11b_a3_reissue_no_task', "F-I11BR3-03: a re-issue is charged to its own task",
+     'upms/discover.py', [('                         max_content=max_content, task_ref=task_ref, scopes=sorted(scopes),\n',
+                           '                         max_content=max_content, task_ref=None if reissue else task_ref,'
+                           ' scopes=sorted(scopes),\n')],
+     ['test_I11BR3_03_a_reissue_under_another_task_is_charged_to_that_task']),
+    ('c11b_a3_request_unchecked', "F-I11BR3-04: the request's filters are refused over the bound, at its consumer",
+     'upms/discover.py', [('    if sizer is not None and not filters_fit(sizer, filters):\n'
+                           '        raise UpmsError("plan_invalid", reason="filters")\n', '')],
+     ['test_D194_filters_at_the_bound_run_and_over_it_are_refused_before_the_operation']),
 ]
 
 
