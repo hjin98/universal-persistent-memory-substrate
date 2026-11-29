@@ -505,6 +505,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_61_Change_History.md` | Change map | Evidence 1.60 → 1.61 |
 | `UPMS_Review_Request_D4_0_59_Evidence_1_61_Increment_11b_Independent_3.md` | Review request (to Astra) | D4 0.59, evidence 1.61 and 11b at `304c527` (D-193, D-194 realized); round three |
 | `UPMS_D4_0_59_Evidence_1_61_Increment_11b_Independent_3_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** (a) for the candidates and (b) for 11b at `304c527`: F-I11BR3-01 (recovery clips the allowance requirement), -02 (stored filters bypass D-194), -03 (Q3-8 does not discriminate every clause), -04 (fixture follows the implementation); no SERIOUS CHALLENGE |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_60.md` | D4 specification candidate | D4 0.60: Astra round three repaired; stored filters judged again on continuation and re-issue, every offered `discover` call within the bound (F-I11BR3-02); not reviewed |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_60_Change_History.md` | Change map | D4 0.59 → 0.60 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_62.md` | Evidence specification candidate | Evidence 1.62: bound with D4 0.60; Q3-8 discriminates snapshot, eligibility, task, the clipped allowance and stored filters, with self-built boundary filters (F-I11BR3-03, -04); not reviewed |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_62_Change_History.md` | Change map | Evidence 1.61 → 1.62 |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60.md` | Profile candidate | Profile 0.60: §6 summary names P-13's library-level run and P-15's pass; no binding change |
 | `UPMS_Pilot_Profile_Binding_Candidate_0_60_Change_History.md` | Change map | Profile 0.59 → 0.60 |
 | `UPMS_Review_Request_D4_0_51_Evidence_1_53_Profile_0_60.md` | Review request (OpenAI Astra) | The repair of the D4 0.50 review |
