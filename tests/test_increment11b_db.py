@@ -1019,9 +1019,9 @@ class OwnerD193D194(SearchCase):
         call, = envelope["next_calls"]
         need = call["estimated_content_ref"]
         margin = search.reissue_margin(need)
-        # Between the one-cell page and that plus the margin (the margin dwarfs the page's
-        # variation between builds): the escalation; well above it: the re-issue by reference.
-        for allowance, kind in ((need + 2, "escalate"), (need + margin + 64, "upms_discover")):
+        # Midway between the one-cell page and that plus the margin, so the page's variation between
+        # builds (a few tokens, R-36) reaches neither edge: the escalation; well above: the re-issue.
+        for allowance, kind in ((need + margin // 2, "escalate"), (need + margin + 64, "upms_discover")):
             with self.subTest(allowance=allowance):
                 with patch.object(self.inst.delivery, "initial_allowance", allowance):
                     envelope, result, _ = self.discover(task_ref=new_id(), max_content=1)
