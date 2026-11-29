@@ -7,7 +7,7 @@ Revision 0.61 states the owner's ruling D-196 on SC-11B-01 (`UPMS_Owner_Ratifica
 | Input | SHA-256 |
 | --- | --- |
 | `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_60.md` | `e87c56c02c6c3924f24b877a8f3166d68d776616a0aa705e38ab172542c3a1be` |
-| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_61.md` | `447c699c0a5a52ba966b3576420e8436626050e63354b05e250de477a06b364c` |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_61.md` | `c7afbd6682f045daf81ee84d2b475ae0d6a65243efd853635b700c31f37eab8c` |
 
 ## Dispositions
 
@@ -72,7 +72,7 @@ the count of spans whose structure is unknown (unprocessed, `und` or n-gram only
 Now:
 
 ````text
-the count of spans whose structure is unknown (unprocessed, `und` or n-gram only); and no similarity proposal. A proposal is defined only against a query vector (§10.3 items 4 and 5), and `discover` carries no query text, so the answer lists none and states similarity as `not_evaluated` with reason `no_query_text` (D-196). Hub orientation is served by `get_overview` (§11.1), which `discover` does not recompute: its answer names `upms_get_overview`, labeled as hub orientation, in its structure part and its rendering, and not among its next calls, so the envelope is unchanged (reading R-39).
+the count of spans whose structure is unknown (unprocessed, `und` or n-gram only); and no similarity proposal. A proposal is defined only against a query vector (§10.3 items 4 and 5), and `discover` carries no query text, so the answer lists none and states similarity as `not_evaluated` with reason `no_query_text` (D-196). Hub orientation is served by `get_overview` (§11.1), which `discover` does not recompute: its answer names `upms_get_overview`, labeled as hub orientation, in its result and its rendering, counted as content as every result other than `search`'s is (§10.10), and not among its next calls, so the envelope is unchanged (reading R-39).
 ````
 
 ### 0.61.5 §12.4 suppression: no discover samples
@@ -101,7 +101,7 @@ Was:
 Now:
 
 ````text
-| R-39 | `discover` carries no query text, so it serves no similarity proposal and states similarity as `not_evaluated` with reason `no_query_text`. It computes no hub orientation: its answer names `upms_get_overview`, labeled as the hub orientation of annex R14 item 1, outside its next calls | SC-11B-01: a proposal is defined only against a query vector, and R14 item 1 asks for a sample of proposals and hub orientation in the broad step. D-196 rules option (a) and reads R14 item 1 so for this slice; the annex text is unchanged until its next revision states the reading | A query-less sample is wanted (medoids, a random or a most-recent sample of eligible records), which needs its own design under annex R5 and an owner decision |
+| R-39 | `discover` carries no query text, so it serves no similarity proposal and states similarity as `not_evaluated` with reason `no_query_text`. It computes no hub orientation: its answer names `upms_get_overview`, labeled as the hub orientation of annex R14 item 1, outside its next calls | SC-11B-01: a proposal is defined only against a query vector, and R14 item 1 asks for a sample of proposals and hub orientation in the broad step, and annex test T159 labeled similarity samples. D-196 rules option (a) and reads R14 item 1, and T159 with it, so for this slice; the annex text is unchanged until its next revision states the reading | A query-less sample is wanted (medoids, a random or a most-recent sample of eligible records), which needs its own design under annex R5 and an owner decision |
 | R-38 | A `discover` re-issue by `plan_ref` names a `discover` plan of the same session, goes by itself, counts afresh under a new plan and starts at the first page. So a page none of whose cells fits under `max_content` is obtained by starting over with a larger `max_content` | F-I11B-01: a recovery that copied the caller's filters exceeded the 256-token envelope for valid filters, and the envelope dropped the only call. D-193 extends D-187's re-issue to `discover`. Astra measured at most 188 reference tokens for the recovery envelope over six task-reference shapes at their bound | A larger envelope bound, or a continuation that fits it |
 
 ````
