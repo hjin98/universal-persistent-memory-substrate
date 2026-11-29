@@ -886,7 +886,7 @@ The stored-filter test writes the oversized filters into a recorded plan directl
 | --- | --- | --- |
 | X31(n) over eight similar events, which a search with text proposes, `discover` lists no proposal, states similarity `not_evaluated` with reason `no_query_text`, and names `upms_get_overview` as hub orientation in its result and its rendering, not among its next calls | `OwnerD196.test_X31_n_no_proposal_over_many_similar_spans_and_get_overview_named_as_hub` | `c11b_d196_proposal_served`, `c11b_d196_hub_dropped` |
 
-Runs: at `c6c4371`, `test_increment11b_db` and `test_overview` ran 103 tests OK (`.dev/logs/i11b_d196_mod.log`); both mutants were killed by their intended test (`tests/review_mutants_result_increment_11b_d196.md`).
+Runs: at `c6c4371`, `test_increment11b_db` and `test_overview` ran 103 tests OK (`.dev/logs/i11b_d196_mod.log`); both mutants were killed by their intended test (`tests/review_mutants_result_increment_11b_d196.md`). The whole suite at `ecbcf7d`: 1,044 tests OK, no leaked directories (`.dev/logs/wt11b_d196_unix.log`).
 
 F-I11B-01's test of `plan_ref` refuses an absent plan, a `search` plan, a malformed reference, the plan from another session, and a reference beside valid or malformed filters or a continuation token, all alike; it also re-issues the session's own plan. A plan of another principal takes the same check and has no test of its own, since a session belongs to one principal. F-I11B-02's test inserts the exclusion row directly, as `index_jobs` writes it for an overlong rendering (`test_increment10b_db`), rather than embedding an overlong input. F-I11B-03's tests drive the count's clock past the cap during the span population.
 | continuation keeps its range | `Expand.test_EXP_1_a_continuation_keeps_the_first_pages_range` | — (in this layout the recomputed range is the same) |
@@ -912,7 +912,7 @@ The review (`workplans/active/UPMS_Slice_1a_Core_Increment_11b_Claude_Review.md`
 | F-11B-07 `discover` pages | `test_F07_discover_pages_its_cells_with_a_continuation` | `c11b_discover_unpaged` |
 | F-11B-12 V-46 three months by two kinds; the unknown count | `test_V46_three_months_by_two_kinds_against_a_reference`, `test_F12_the_unknown_structure_count_has_its_value` | `c11b_month_dropped`, `c11b_unknown_uncounted` |
 
-F-11B-08 (the `detail` enum), F-11B-09 (the next call marked as a template needing `query_text`) and F-11B-10 (the no-fit next call keeps the target) are repaired without tests. X31(n) and C-10.7-3 stay unevidenced until SC-11B-01 is answered.
+F-11B-08 (the `detail` enum), F-11B-09 (the next call marked as a template needing `query_text`) and F-11B-10 (the no-fit next call keeps the target) are repaired without tests. X31(n) and C-10.7-3 stayed unevidenced until SC-11B-01 was answered (answered by D-196; see the D-196 table below).
 
 At `90fd222` the wider module set ran 276 tests, all OK (`.dev/logs/wt11b_t2.log`), and 13 of 14 `c11b_` mutants were killed (`tests/review_mutants_result_increment_11b_r1.md`). `c11b_chunk_ignored` survived, because with neighbours counted by chunk number a wrong target still yields a range holding the chunk; the chunk test now requires the exact enclosing section, and the rerun kills it (`tests/review_mutants_result_increment_11b_r1b.md`).
 
