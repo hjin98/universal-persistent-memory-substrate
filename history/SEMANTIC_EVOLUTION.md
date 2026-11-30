@@ -532,3 +532,18 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** Astra's F-I11B-01, Claude's SC-11B-01, and the owner's rulings on Owner Questions 20 and 21.
 - **Affected:** D4 §10.7 and readings R-33, R-37 and R-38; evidence Q3-8, X31(n), T159 and rows C-10.7. D1 1.22, D2 1.14, core 6.30 and annexes 6.28 and 6.7 are unchanged; the annex is to state the R14 reading at its next revision.
 - **Disposition:** D4 0.60 and evidence 1.62 were ratified by the owner on 29 November 2026 (D-195, `UPMS_Owner_Ratification_D4_0_60_Evidence_1_62_2026-11-29.md`), after Astra rounds three and four, the last PASS for the texts. D-196 is ruled. D4 0.61 and evidence 1.63, which are to state it, bind only when ratified. D4 0.61 and evidence 1.63 were then ratified by the owner on 29 November 2026, with increment 11b accepted at `dce85c8` (D-197, D-198, `UPMS_Owner_Ratification_D4_0_61_Evidence_1_63_Increment_11b_2026-11-29.md`), after a Claude review and Astra's round five, PASS and PASS. The annex is still to state the R14 item 1 and T159 reading at its next revision.
+
+## Every other operation's recovery fits the envelope and states why when there is none (30 November 2026)
+
+- **Previous:** D4 0.61 fixed the recovery envelope for `search`, `discover` and `expand` only. Other operations' recovery and continuation calls could drop `task_ref`, outgrow the 256-token envelope or carry a continuation token. Key offers and deletion previews had no re-delivery, and a read with no way forward did not say why (R-37's routed defects; C-10.3-22 `partial`).
+- **Replacement (D4 0.68 and evidence 1.70, D-199, D-200):**
+  - every recovery, fallback and continuation call keeps `task_ref`, fits the envelope and restarts at the first page (R-40);
+  - R-41's order: unreadable coverage (`coverage_unavailable`), then the task allowance (owner escalation), then class limits (`page_over_limits`), then a zero `max_content` (compact recovery);
+  - `record_coordination{offer_ref}` and `delete_preview{preview_ref}` re-deliver without committing (§12.1, §12.6);
+  - `release` names `key_offer_ref?` and `deletion_preview_ref?` (§5.2).
+- **Trigger:** R-37's routed recovery defects; the owner's D-199; Astra's rounds one to seven (SC-D462-01, SC-D466-01, SC-D467-01 among them).
+- **Affected:** D4 §5.2, §10.3, §10.10, §12.1, §12.6 and §19, and readings R-40 and R-41; evidence Q3-9 (RF-1) and rows C-10.3-22, C-10.10-21, C-12.1-25 and C-12.6-31. D1 1.22, D2 1.14, core 6.30 and annexes 6.28 and 6.7 are unchanged.
+- **Disposition:**
+  - ratified by the owner on 30 November 2026, with increment 11c accepted at `3d58c86` (D-200, D-201, `UPMS_Owner_Ratification_D4_0_68_Evidence_1_70_Increment_11c_2026-11-30.md`);
+  - this followed Astra's round-seven PASS and Claude's cross-family round-four PASS for Sol's code;
+  - D-202 directs the next D4 revision: a later row that no permitted page can hold within its class limits answers `page_over_limits` before the allowance judgment (F-11C-R4-01).
