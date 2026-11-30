@@ -133,8 +133,9 @@ class NothingFits(Exception):
 
     def recovery(self, remaining, class_limit):
         if self.minimum is not None:
-            if remaining is not None and remaining < max(self.minimum, self.later_minimum):
-                estimate = self.later_minimum if remaining < self.later_minimum else self.minimum
+            later = self.later_minimum if self.later_minimum <= class_limit else 0
+            if remaining is not None and remaining < max(self.minimum, later):
+                estimate = later if remaining < later else self.minimum
                 return [{"call": "escalate", "by": "owner_direct_entry",
                          "estimated_content_ref": estimate}], None
             if self.minimum > class_limit or self.later_minimum > class_limit:

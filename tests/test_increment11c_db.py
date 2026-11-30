@@ -612,6 +612,27 @@ class InspectionRecovery(RecoveryFixture):
         rows = self.page(self.follow_same_task(later, retry))["revisions"]
         self.assertTrue([row["revision_id"] for row in rows] == [first, second])
 
+        self.set_remaining(args["task_ref"], 150)
+        measured = []
+        later_page_size = reads.later_page_size
+
+        def measure(*args):
+            size = later_page_size(*args)
+            measured.append(size)
+            return size
+
+        with mock.patch.object(reads, "later_page_size", side_effect=measure):
+            exhausted = self.tool("get_history", **args, continuation_token=page["continuation_token"])
+        env = self.envelope(exhausted)
+        self.assertEqual(env["bounds"]["task_remaining"], 150)
+        self.assertEqual(len(measured), 2)
+        full_size, index_size = measured
+        self.assertGreater(full_size, delivery.CLASS_LIMITS["recall"])
+        self.assertLess(150, index_size)
+        self.assertLess(index_size, delivery.CLASS_LIMITS["recall"])
+        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
+                                             "estimated_content_ref": index_size}])
+
     def test_R2_01_full_history_steps_down_when_later_row_exhausts_allowance(self):
         first = self.own("small revision fixture")
         second = self.applied("correct", first, replacement="long later fixture " * 420)["revision_id"]
@@ -634,7 +655,8 @@ class InspectionRecovery(RecoveryFixture):
         calls = self.envelope(exhausted)["next_calls"]
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].get("call"), "escalate")
-        self.assertGreater(calls[0]["estimated_content_ref"], 1100)
+        self.assertGreater(calls[0]["estimated_content_ref"], 1)
+        self.assertLess(calls[0]["estimated_content_ref"], 1100)
 
     def test_C07_explain_access_refusal_accounts_to_validated_task(self):
         task = self.escaped_task()
@@ -818,7 +840,7 @@ class TerminalRecovery(RecoveryFixture):
         self.assertEqual(envelope["sizes"]["envelope_ref"], self.sizer.count(out["envelope"]))
         self.assertLessEqual(envelope["sizes"]["envelope_ref"], 256)
 
-    def test_C01_later_evidence_row_over_limit_is_terminal(self):
+    def oversized_evidence_first_page(self):
         source = self.own("evidence source fixture")
         revision = self.own("evidence target fixture", declarations=[
             {"kind": "referent", "referent_ref": source, "mention": "long evidence fixture " * 1700}])
@@ -827,16 +849,31 @@ class TerminalRecovery(RecoveryFixture):
         page = self.page(initial)
         self.assertEqual([row["kind"] for row in page["evidence"]], ["span"])
         self.assertEqual(self.envelope(initial)["status"], "cut")
-        later = self.tool("get_evidence", **args, continuation_token=page["continuation_token"])
+        self.assertIn("continuation_token", page)
+        return args, page["continuation_token"], self.envelope(initial)["sizes"]["content_ref"]
+
+    def test_C01_later_evidence_row_over_limit_is_terminal(self):
+        args, continuation, _ = self.oversized_evidence_first_page()
+        later = self.tool("get_evidence", **args, continuation_token=continuation)
         self.check_terminal(later, "page_over_limits")
         self.set_remaining(args["task_ref"], 1)
-        short = self.tool("get_evidence", **args, continuation_token=page["continuation_token"])
+        short = self.tool("get_evidence", **args, continuation_token=continuation)
         envelope = self.envelope(short)
         self.assertEqual(envelope["bounds"]["task_remaining"], 1)
         self.assertEqual(len(envelope["next_calls"]), 1)
         call, = envelope["next_calls"]
         self.assertEqual(call["call"], "escalate")
-        self.assertGreater(call["estimated_content_ref"], delivery.CLASS_LIMITS["recall"])
+        self.assertLess(call["estimated_content_ref"], delivery.CLASS_LIMITS["recall"])
+
+    def test_R3_01_over_limit_evidence_row_cannot_use_more_allowance(self):
+        args, continuation, first_size = self.oversized_evidence_first_page()
+        remaining = 3000
+        self.assertLess(first_size, remaining)
+        self.assertLess(remaining, delivery.CLASS_LIMITS["recall"])
+        self.set_remaining(args["task_ref"], remaining)
+        later = self.tool("get_evidence", **args, continuation_token=continuation)
+        self.assertEqual(self.envelope(later)["bounds"]["task_remaining"], remaining)
+        self.check_terminal(later, "page_over_limits")
 
     def test_R2_01_evidence_later_row_exhausts_the_allowance(self):
         source = self.own("evidence source fixture")

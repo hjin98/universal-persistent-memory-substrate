@@ -4847,7 +4847,7 @@ MUTANTS += [
       "test_RF1_n_search_and_discover_report_page_over_limits"]),
     ("c11c_r3_short_allowance_retries", "Q3-9(o) short allowance precedes a retry or terminal reason",
      "upms/delivery.py",
-     [('            if remaining is not None and remaining < max(self.minimum, self.later_minimum):',
+     [('            if remaining is not None and remaining < max(self.minimum, later):',
        '            if remaining == 0:')],
      ["test_RF1_o_short_allowance_escalates_before_retry_or_class_reason"]),
     ("c11c_r3_discover_ignores_margin", "Q3-9(o) discover allowance includes the margin",
@@ -4955,7 +4955,7 @@ MUTANTS += [
 MUTANTS += [
     ("c11c_r5_evidence_ignores_later_allowance", "F-11C-R2-01 the failing evidence row needs more allowance",
      "upms/delivery.py",
-     [('            if remaining is not None and remaining < max(self.minimum, self.later_minimum):',
+     [('            if remaining is not None and remaining < max(self.minimum, later):',
        '            if remaining is not None and remaining < self.minimum:')],
      ["test_R2_01_evidence_later_row_exhausts_the_allowance"]),
     ("c11c_r5_history_ignores_later_allowance", "F-11C-R2-01 history can restart at index with the remaining allowance",
@@ -4988,6 +4988,27 @@ MUTANTS += [
      [('raise NothingFits(recovery, counts, minimum=need, later_minimum=row_size)',
        'raise NothingFits(recovery, counts, minimum=need)')],
      ["test_R2_04_offer_later_row_exhausts_the_allowance"]),
+]
+
+
+# Increment 11c, independent code review round three.
+MUTANTS += [
+    ("c11c_r6_escalates_for_over_class_later_row", "F-11C-R3-01 an over-class later row cannot use allowance",
+     "upms/delivery.py",
+     [('            later = self.later_minimum if self.later_minimum <= class_limit else 0',
+       '            later = self.later_minimum')],
+     ["test_R3_01_over_limit_evidence_row_cannot_use_more_allowance"]),
+    ("c11c_r6_history_keeps_full_escalation_estimate", "F-11C-R3-02 history sizes escalation at index",
+     "upms/history.py",
+     [('                need, row = index_need, index_row\n                retry["detail"] = "index"',
+       '                if (index_need <= limit and index_row <= limit) or (start == 0 and index_need < need):\n'
+       '                    need, row = index_need, index_row\n                    retry["detail"] = "index"')],
+     ["test_C01_history_later_full_row_over_limit_steps_down"]),
+    ("c11c_r6_overview_ignores_later_line", "F-11C-R3-04 a later overview or context line controls recovery",
+     "upms/overview.py",
+     [('raise NothingFits(calls, counts, minimum=need, later_minimum=row)',
+       'raise NothingFits(calls, counts, minimum=need)')],
+     ["test_R3_04_later_overview_and_context_line_controls_recovery"]),
 ]
 
 

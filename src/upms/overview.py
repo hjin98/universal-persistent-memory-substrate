@@ -628,14 +628,15 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         if dependency_omitted:
             counts["omitted"] = dependency_omitted
         need = reads.first_page_size(sizer, total, lambda end: page(end, 0, measure=True))
+        row = reads.later_page_size(sizer, start, total, lambda end: page(end, measure=True))
         if detail != "index" and calls:
             try:
-                pack(lines, earlier, cp_cut, position, stale, 0, None, "index", level, operation, selection,
+                pack(lines, earlier, cp_cut, position, stale, start, None, "index", level, operation, selection,
                      opaque, release_id, 0, sizer, as_of=as_of, check=check, partial_total=partial_total,
                      enumerated=enumerated, budget_next_calls=[], restore_lines=restore_lines)
             except NothingFits as index:
-                need = index.minimum
-        raise NothingFits(calls, counts, minimum=need)
+                need, row = index.minimum, index.later_minimum
+        raise NothingFits(calls, counts, minimum=need, later_minimum=row)
     end, (result, text, token, counts) = fit
     returned = selected[start:end]
     seen, refs = set(), []

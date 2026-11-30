@@ -122,9 +122,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                     delivery.sizer, len(index_rows), lambda end: page(end, 0, index_rows))
                 index_row = reads.later_page_size(
                     delivery.sizer, start, len(index_rows), lambda end: page(end, start, index_rows))
-                if (index_need <= limit and index_row <= limit) or (start == 0 and index_need < need):
-                    need, row = index_need, index_row
-                    retry["detail"] = "index"
+                need, row = index_need, index_row
+                retry["detail"] = "index"
             raise NothingFits([{"tool": "upms_" + operation, "args": retry}], minimum=need, later_minimum=row)
         end, (result, text, next_calls) = fitted
         refs = support | {ref for _, used in rows[start:end] for ref in used}

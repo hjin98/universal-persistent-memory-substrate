@@ -773,6 +773,45 @@ class LineLogic(unittest.TestCase):
         self.assertIsNone(result["consistency_token"])
         self.assertLessEqual(sizer.count(page.result) + sizer.count(page.text), 500)
 
+    def test_R3_04_later_overview_and_context_line_controls_recovery(self):
+        sizer = refsize.StandInTokens()
+        tags = tuple(f"tag {i} " + "label " * 40 for i in range(8))
+        lines = [
+            overview.Line("first", "Event", "scope", {"kind": "agent_note"}, ()),
+            overview.Line("later", "Event", "scope",
+                          {"kind": "agent_note", "excerpt": "wide excerpt " * 550},
+                          (overview.Source("revision", ("A",), tags),)),
+        ]
+        allowance = 400
+        for operation in ("get_overview", "get_context"):
+            with self.subTest(operation=operation):
+                calls = [{"tool": "upms_" + operation, "args": {"detail": "index"}}]
+
+                def pack(start, detail):
+                    return overview.pack(lines, None, None, 1, False, start, None, detail, "L0", operation,
+                                         "selection", lambda kind, *_: kind, "release", allowance, sizer,
+                                         budget_next_calls=calls)
+
+                first = pack(0, "index")
+                self.assertEqual(first.status, "cut")
+                start = len(json.loads(first.result)["lines"])
+                self.assertEqual(start, 1)
+                with self.assertRaises(delivery.NothingFits) as raised:
+                    pack(start, "index")
+                failure = raised.exception
+                self.assertLessEqual(failure.minimum, allowance)
+                self.assertGreater(failure.later_minimum, allowance)
+                class_limit = overview.LEVEL_LIMITS["L0"]
+                self.assertLess(failure.later_minimum, class_limit)
+                expected = [{"call": "escalate", "by": "owner_direct_entry",
+                             "estimated_content_ref": failure.later_minimum}], None
+                self.assertEqual(failure.recovery(allowance, class_limit), expected)
+                self.assertEqual(failure.recovery(class_limit, allowance), ([], "page_over_limits"))
+
+                with self.assertRaises(delivery.NothingFits) as fallback:
+                    pack(start, "excerpt")
+                self.assertEqual(fallback.exception.recovery(allowance, class_limit), expected)
+
     def test_A03_relationship_deadline_stops_inside_pair_enumeration(self):
         point = [0.0]
         records = [coordination.ProjectedRecord(
