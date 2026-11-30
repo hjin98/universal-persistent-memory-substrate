@@ -386,8 +386,8 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
             need = reads.first_page_size(delivery.sizer, len(rows), lambda end: page(end, 0))
-            blocked = reads.later_page_over_limit(delivery.sizer, class_limit, start, len(rows), page)
-            raise NothingFits([] if blocked else recovery, {"total": len(rows)}, minimum=need)
+            row_size = reads.later_page_size(delivery.sizer, start, len(rows), page)
+            raise NothingFits(recovery, {"total": len(rows)}, minimum=need, later_minimum=row_size)
         end, (result, text, body) = fitted
         next_calls = []
         if end != len(rows):
@@ -987,8 +987,8 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
         fitted = reads.fit_page(delivery.sizer, bound, start, len(entries), page)
         if fitted is None:
             need = reads.first_page_size(delivery.sizer, len(entries), lambda end: page(end, 0))
-            blocked = reads.later_page_over_limit(delivery.sizer, class_limit, start, len(entries), page)
-            raise NothingFits([] if blocked else recovery, minimum=need)
+            row_size = reads.later_page_size(delivery.sizer, start, len(entries), page)
+            raise NothingFits(recovery, minimum=need, later_minimum=row_size)
         end, (result, text, body) = fitted
         calls = []
         if body["continuation_token"]:

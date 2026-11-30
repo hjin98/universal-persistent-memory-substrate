@@ -125,17 +125,19 @@ class NothingFits(Exception):
     """No item fits the content bound; ``next_calls`` says how to obtain it."""
 
     def __init__(self, next_calls: list[dict], counts: dict | None = None, *,
-                 minimum: int | None = None) -> None:
+                 minimum: int | None = None, later_minimum: int = 0) -> None:
         self.next_calls = next_calls
         self.counts = counts or {}
         self.minimum = minimum
+        self.later_minimum = later_minimum
 
     def recovery(self, remaining, class_limit):
         if self.minimum is not None:
-            if remaining is not None and remaining < self.minimum:
+            if remaining is not None and remaining < max(self.minimum, self.later_minimum):
+                estimate = self.later_minimum if remaining < self.later_minimum else self.minimum
                 return [{"call": "escalate", "by": "owner_direct_entry",
-                         "estimated_content_ref": self.minimum}], None
-            if self.minimum > class_limit:
+                         "estimated_content_ref": estimate}], None
+            if self.minimum > class_limit or self.later_minimum > class_limit:
                 return [], "page_over_limits"
             if self.next_calls:
                 return [{"estimated_content_ref": self.minimum, **call} for call in self.next_calls], None

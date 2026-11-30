@@ -113,19 +113,19 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             retry = dict(recovery)
             need = reads.first_page_size(delivery.sizer, len(rows), lambda end: page(end, 0))
             remaining = delivery.remaining(caller, delivery.allowance(caller, args.get("task_ref")))
-            blocked = reads.later_page_over_limit(delivery.sizer, class_limit, start, len(rows), page)
-            if history and detail != "index" and (blocked or need > class_limit
-                                                    or remaining is not None and need > remaining):
+            row = reads.later_page_size(delivery.sizer, start, len(rows), page)
+            limit = class_limit if remaining is None else min(class_limit, remaining)
+            if history and detail != "index" and (need > limit or row > limit):
                 with reads.read_snapshot(committer.conninfo) as conn:
                     index_rows = _revisions(conn, committer, store, caller, identity, "index")
                 index_need = reads.first_page_size(
                     delivery.sizer, len(index_rows), lambda end: page(end, 0, index_rows))
-                need = min(need, index_need)
-                retry["detail"] = "index"
-                blocked = index_need > class_limit or reads.later_page_over_limit(
-                    delivery.sizer, class_limit, start, len(index_rows), lambda end: page(end, start, index_rows))
-            calls = [] if blocked else [{"tool": "upms_" + operation, "args": retry}]
-            raise NothingFits(calls, minimum=need)
+                index_row = reads.later_page_size(
+                    delivery.sizer, start, len(index_rows), lambda end: page(end, start, index_rows))
+                if (index_need <= limit and index_row <= limit) or (start == 0 and index_need < need):
+                    need, row = index_need, index_row
+                    retry["detail"] = "index"
+            raise NothingFits([{"tool": "upms_" + operation, "args": retry}], minimum=need, later_minimum=row)
         end, (result, text, next_calls) = fitted
         refs = support | {ref for _, used in rows[start:end] for ref in used}
         return Content(text, sorted(refs), "cut" if next_calls else "complete", detail,

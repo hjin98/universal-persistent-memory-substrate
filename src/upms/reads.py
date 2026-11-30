@@ -204,13 +204,18 @@ def page_size(sizer, parts):
 
 def first_page_size(sizer, total, page):
     """Measure a restart at the first row, including required metadata and any paging token."""
-    first = page_size(sizer, page(min(1, total)))
-    return min(first, page_size(sizer, page(total))) if total == 2 else first
+    return _minimum_page_size(sizer, 0, total, page)
 
 
-def later_page_over_limit(sizer, class_limit, start, total, page):
-    """Check whether restarting unchanged would hit the same oversized row again."""
-    return 0 < start < total and page_size(sizer, page(start + 1)) > class_limit
+def later_page_size(sizer, start, total, page):
+    """Measure the smallest page at a later row, if there is one."""
+    return _minimum_page_size(sizer, start, total, page) if 0 < start < total else 0
+
+
+def _minimum_page_size(sizer, start, total, page):
+    one_row = page_size(sizer, page(min(start + 1, total)))
+    # fit_page also tries both rows when completing the result removes the token.
+    return min(one_row, page_size(sizer, page(total))) if total - start == 2 else one_row
 
 
 def _eligible(committer: Committer, caller: authz.Caller, revision: object) -> Target:
