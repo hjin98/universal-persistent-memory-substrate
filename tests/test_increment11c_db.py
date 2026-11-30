@@ -102,6 +102,17 @@ class RecoveryFixture(test_deletion.DeletionFixture):
         self.assertGreater(call["estimated_content_ref"], remaining)
         self.assertLessEqual(call["estimated_content_ref"], delivery.CLASS_LIMITS["recall"])
         self.assertLessEqual(self.sizer.count(later["envelope"]), 256)
+        # Q3-9 (p3): below both pages, the estimate is still the later page's, not the first page's
+        # (D4 0.69 §10.10, D-202). The first page is below `remaining` and the later page above it;
+        # the later page is measured again with a freshly issued token, so its size can differ slightly.
+        self.set_remaining(args["task_ref"], 1)
+        short = self.envelope(self.tool(operation, **args, continuation_token=token))
+        self.assertEqual(short["bounds"]["task_remaining"], 1)
+        self.assertEqual(len(short["next_calls"]), 1)
+        again, = short["next_calls"]
+        self.assertEqual((again.get("call"), again.get("by")), ("escalate", "owner_direct_entry"))
+        self.assertGreater(again["estimated_content_ref"], remaining)
+        self.assertLessEqual(again["estimated_content_ref"], delivery.CLASS_LIMITS["recall"])
 
     def follow_same_task(self, limited, call, *, charged=True):
         self.assertIn("task_ref", call["args"])
@@ -856,14 +867,12 @@ class TerminalRecovery(RecoveryFixture):
         args, continuation, _ = self.oversized_evidence_first_page()
         later = self.tool("get_evidence", **args, continuation_token=continuation)
         self.check_terminal(later, "page_over_limits")
+        # D-202 (D4 0.69 R-41): the over-limit later row is judged before the allowance, so a
+        # remaining allowance below the first page gets page_over_limits, not an escalation (Q3-9 (p1)).
         self.set_remaining(args["task_ref"], 1)
         short = self.tool("get_evidence", **args, continuation_token=continuation)
-        envelope = self.envelope(short)
-        self.assertEqual(envelope["bounds"]["task_remaining"], 1)
-        self.assertEqual(len(envelope["next_calls"]), 1)
-        call, = envelope["next_calls"]
-        self.assertEqual(call["call"], "escalate")
-        self.assertLess(call["estimated_content_ref"], delivery.CLASS_LIMITS["recall"])
+        self.assertEqual(self.envelope(short)["bounds"]["task_remaining"], 1)
+        self.check_terminal(short, "page_over_limits")
 
     def test_R3_01_over_limit_evidence_row_cannot_use_more_allowance(self):
         args, continuation, first_size = self.oversized_evidence_first_page()

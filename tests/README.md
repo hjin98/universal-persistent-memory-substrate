@@ -979,3 +979,16 @@ The second code-review round tests the remaining allowance between the first pag
 The third code-review round checks that a later evidence page over the class limit yields `page_over_limits` when the first page fits the allowance, and that a later history failure with 150 tokens remaining estimates escalation using the measured index page. A projection unit test reaches the later-line window for overview and context and checks both the index continuation and excerpt fallback. Reverting mutants exercise each defect. Every final control log binds the same source and test digests as the mutant report.
 
 This covers C-10.10-21, C-10.3-21, C-10.3-22, C-12.1-25 and C-12.6-31 under Q3-9, with cut-token retention under C-10.3-23. CM-7 measures both MCP tool configurations. The `c11c_` mutants and their intended assertions are linked in `tests/review_mutants_result_increment_11c.md`.
+
+### Increment 11d: a later row no class holds (D-202)
+
+Evidence 1.71 Q3-9 (p) exercises D4 0.69's order for a later row, on the 11c fixtures:
+
+| Q3-9 branch | Evidence |
+| --- | --- |
+| (p1) Over-limit later row | `TerminalRecovery.test_C01_later_evidence_row_over_limit_is_terminal`: a later evidence row over the recall limit, with the first page within it, answers `page_over_limits` at ample allowance and at one token remaining, with no escalation; `test_R3_01_over_limit_evidence_row_cannot_use_more_allowance` keeps the allowance between the two pages. Mutants `c11d_allowance_before_over_class_later_row` (0.68's order) and `c11c_r6_escalates_for_over_class_later_row` (the check removed) |
+| (p2), (p3) Class-servable later row | `later_escalation`, used by the evidence, preview, deletion-status and key-offer cases: at 1,100 remaining, between the first page and the later page, the escalation estimates the later page; at one remaining, below both, the same call. Mutant `c11d_short_allowance_estimates_first_page` |
+
+The F-11C-R4-02 follow-up adds `c11c_r6_overview_index_repack_from_zero`, which sizes the overview's index re-pack from the first row, for `test_R3_04_later_overview_and_context_line_controls_recovery`.
+
+Test hygiene (Owner Questions 23 §4): `EmbeddingCase` in `test_increment10b_db` registers `release_model` as a class cleanup that runs after its instance closes. It drops the class's references to the e5 model, collects them and returns the freed heap, so an embedding class no longer keeps about 1.3 GB for the rest of the process. `test_increment10b_db`, `11a_db` and `11b_db` now run whole under the suite's memory cap; 10b_db's peak is 2.0 GB.

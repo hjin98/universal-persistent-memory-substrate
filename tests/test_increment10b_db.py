@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import gc
 import json
 from threading import Event
 import unittest
@@ -35,8 +37,22 @@ class EmbeddingCase(DeletionFixture):
 
         with patch.object(test_daemon, "make_config", configured):
             super().setUpClass()
+        cls.addClassCleanup(cls.release_model)   # runs after close (cleanups run last-in, first-out)
         cls.addClassCleanup(cls.inst.close)
         cls.model_binding = cls.inst.committer.label_model
+
+    @classmethod
+    def release_model(cls):
+        # The class keeps its instance for the rest of the process, and with it the loaded e5
+        # session (about 1.3 GB). Drop the two references to the model and return the freed heap,
+        # so a process that runs many embedding classes does not grow by one model per class.
+        cls.inst.committer.label_model = None
+        cls.model_binding = None
+        gc.collect()
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
 
     def setUp(self):
         super().setUp()

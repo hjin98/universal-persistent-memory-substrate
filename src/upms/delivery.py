@@ -133,12 +133,15 @@ class NothingFits(Exception):
 
     def recovery(self, remaining, class_limit):
         if self.minimum is not None:
-            later = self.later_minimum if self.later_minimum <= class_limit else 0
-            if remaining is not None and remaining < max(self.minimum, later):
-                estimate = later if remaining < later else self.minimum
+            # A later row that no class can hold is judged before the allowance: a restart could
+            # only send again the rows the agent holds (D4 0.69 §10.10, R-41, D-202).
+            if self.later_minimum > class_limit:
+                return [], "page_over_limits"
+            if remaining is not None and remaining < max(self.minimum, self.later_minimum):
+                estimate = self.later_minimum if remaining < self.later_minimum else self.minimum
                 return [{"call": "escalate", "by": "owner_direct_entry",
                          "estimated_content_ref": estimate}], None
-            if self.minimum > class_limit or self.later_minimum > class_limit:
+            if self.minimum > class_limit:
                 return [], "page_over_limits"
             if self.next_calls:
                 return [{"estimated_content_ref": self.minimum, **call} for call in self.next_calls], None
