@@ -8,7 +8,7 @@ from unittest import SkipTest, TestCase, mock
 
 import psycopg
 
-from upms import authz, coordination, deletion, delivery, discover, mcp, overview, reads, refsize, restore_coverage, search
+from upms import authz, coordination, deletion, delivery, discover, history, mcp, overview, reads, refsize, restore_coverage, search
 from upms.errors import UpmsError
 from upms.ids import new_id
 
@@ -501,6 +501,69 @@ class ReadRecovery(RecoveryFixture):
         result = self.page(self.follow_same_task(original, call))
         self.assertGreater(result["items"][0]["selected_span"]["bytes"][0], 0)
 
+    def test_F_11D_01_event_expand_later_page_controls_recovery(self):
+        # Q3-9 (p2), (p3) for event expansion (D4 0.69 §10.10, D-202; F-11D-01): the first page starts
+        # in ASCII and the continuation in a character the sizer weights. An expansion page can
+        # be one character, so with the reference tokenizer alone the smallest later page exceeds
+        # the smallest first page by a few tokens, as much as a freshly issued token's size varies;
+        # the weight makes the later page plainly the larger. Both measurements are read from the raise.
+        task = self.escaped_task()
+        heavy = "\U0001f9ea"
+        revision = self.own("a" * 4000 + heavy * 10000)
+        with mock.patch.object(delivery, "ENVELOPE_LIMIT", 512):
+            original = self.tool("expand", revision=revision, task_ref=task, detail="full", max_content=2800)
+        token = self.page(original)["continuation_token"]
+        self.assertIsNotNone(token)
+        # The first page stops inside the weighted characters, well past the ASCII prefix.
+        self.assertGreater(self.page(original)["items"][0]["selected_span"]["bytes"][1], 4000 + 40)
+        raised = []
+        reference = self.inst.delivery.sizer
+
+        class Weighted:
+            identity = reference.identity
+
+            def count(self, text):
+                return reference.count(text) + 200 * text.count(heavy)
+
+        class Recording(delivery.NothingFits):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                raised.append(self)
+
+        def later(remaining):
+            self.set_remaining(task, remaining)
+            raised.clear()
+            with mock.patch.object(reads, "NothingFits", Recording), \
+                    mock.patch.object(self.inst.delivery, "sizer", Weighted()):
+                out = self.tool("expand", continuation=token, task_ref=task)
+            env = self.envelope(out)
+            self.assertEqual(env["bounds"]["task_remaining"], remaining)
+            return out, env
+
+        # (p3) Below both pages: the estimate is the later page's.
+        out, env = later(1)
+        self.assertIsNone(out["result"])
+        measured, = raised
+        first, row = measured.minimum, measured.later_minimum
+        self.assertLess(first + 1, row)
+        self.assertLessEqual(row, delivery.CLASS_LIMITS["recall"])
+        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
+                                             "estimated_content_ref": row}])
+        # (p2) Between the pages: an escalation for the later page, never a restart that could
+        # only send again the bytes the agent holds.
+        between = (first + row) // 2
+        out, env = later(between)
+        self.assertIsNone(out["result"])
+        measured, = raised
+        self.assertLess(measured.minimum, between)
+        self.assertLess(between, measured.later_minimum)
+        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
+                                             "estimated_content_ref": measured.later_minimum}])
+        # With the later page's measure and a margin for a fresh token, the continuation is served.
+        out, env = later(row + 40)
+        self.assertEqual(raised, [])
+        self.assertGreater(self.page(out)["items"][0]["selected_span"]["bytes"][0], 0)
+
     def test_RF1_f_overview_fallbacks_keep_task_and_selection(self):
         self.own("overview fixture")
         task, scope = self.escaped_task(), self.ids["scope"]
@@ -643,6 +706,29 @@ class InspectionRecovery(RecoveryFixture):
         self.assertLess(index_size, delivery.CLASS_LIMITS["recall"])
         self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
                                              "estimated_content_ref": index_size}])
+
+    def test_F_11D_02_index_history_later_row_controls_recovery(self):
+        # Q3-9 (p2), (p3) for `get_history` at index, with no fallback (D4 0.69 §10.10, D-202;
+        # F-11D-02). An index row grows only with its controls, so the later revision is given
+        # fixed control rows; the row stays the same between calls, as the history fingerprint needs.
+        first = self.own("small revision fixture")
+        second = self.applied("correct", first, replacement="small replacement fixture")["revision_id"]
+        revisions = history._revisions
+
+        def wide_second(*args):
+            rows = revisions(*args)
+            for item, _ in rows:
+                if item["revision_id"] == second:
+                    item["controls"] += [{"control_id": f"fixture-control-{n:03}", "kind": "suppression",
+                                          "state": "active", "time": item["committed_at"]} for n in range(25)]
+            return rows
+
+        args = {"logical_id": self.logical(first), "detail": "index", "task_ref": self.escaped_task()}
+        with mock.patch.object(history, "_revisions", side_effect=wide_second):
+            initial = self.tool("get_history", **args, max_content=1000)
+            page = self.page(initial)
+            self.assertTrue([row["revision_id"] for row in page["revisions"]] == [first])
+            self.later_escalation(initial, "get_history", args, page["continuation_token"])
 
     def test_R2_01_full_history_steps_down_when_later_row_exhausts_allowance(self):
         first = self.own("small revision fixture")

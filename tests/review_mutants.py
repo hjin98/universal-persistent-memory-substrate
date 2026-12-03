@@ -5023,6 +5023,14 @@ MUTANTS += [
      [('estimate = self.later_minimum if remaining < self.later_minimum else self.minimum',
        'estimate = self.minimum if remaining < self.minimum else self.later_minimum')],
      ["test_R2_01_evidence_later_row_exhausts_the_allowance"]),
+    ("c11d_r2_expand_ignores_later_page", "F-11D-01 event expansion measures the page where it stopped",
+     "upms/reads.py",
+     [('later = smallest() if a > lo else 0', 'later = 0')],
+     ["test_F_11D_01_event_expand_later_page_controls_recovery"]),
+    ("c11d_r2_history_index_ignores_later_row", "F-11D-02 direct index history judges its later row",
+     "upms/history.py",
+     [('minimum=need, later_minimum=row)', 'minimum=need, later_minimum=0 if detail == "index" else row)')],
+     ["test_F_11D_02_index_history_later_row_controls_recovery"]),
 ]
 
 

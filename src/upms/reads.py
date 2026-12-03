@@ -567,15 +567,23 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
                 lo_n, best = mid, p
             else:
                 hi_n = mid - 1
+        def smallest() -> int:
+            # The smallest page from ``a``: the rest whole without a token, or one character and
+            # a continuation, whichever is smaller (R2-02's terminal pair).
+            rest = size(parts(len(body), False))
+            return rest if len(body) <= 1 else min(rest, size(parts(1, True)))
+
         if lo_n == 0 or best is None:
+            # A continuation's own page is measured before the restart's reset: D-202 judges it
+            # against the class and the allowance (D4 0.69 §10.10, R-41; F-11D-01).
+            later = smallest() if a > lo else 0
             a = lo
             body = text[a:hi].decode("utf-8")
-            need = size(parts(len(body), False)) if len(body) <= 1 else (
-                min(size(parts(len(body), False)), size(parts(1, True))))
+            need = smallest()
             raise NothingFits([{"tool": "upms_expand",
                                 "args": {**retry, "max_content": CLASS_LIMITS["recall"]},
                                 "estimated_content_ref": min(need, class_limit)}],
-                              {**counts, "returned_bytes": 0}, minimum=need)
+                              {**counts, "returned_bytes": 0}, minimum=need, later_minimum=later)
         result, rendering, cont = best
         end = a + len(body[:lo_n].encode("utf-8"))
         rest = min(delivery.sizer.count(text[end:hi].decode("utf-8")), CLASS_LIMITS["recall"])

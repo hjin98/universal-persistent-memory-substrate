@@ -989,6 +989,13 @@ Evidence 1.71 Q3-9 (p) exercises D4 0.69's order for a later row, on the 11c fix
 | (p1) Over-limit later row | `TerminalRecovery.test_C01_later_evidence_row_over_limit_is_terminal`: a later evidence row over the recall limit, with the first page within it, answers `page_over_limits` at ample allowance and at one token remaining, with no escalation; `test_R3_01_over_limit_evidence_row_cannot_use_more_allowance` keeps the allowance between the two pages. Mutants `c11d_allowance_before_over_class_later_row` (0.68's order) and `c11c_r6_escalates_for_over_class_later_row` (the check removed) |
 | (p2), (p3) Class-servable later row | `later_escalation`, used by the evidence, preview, deletion-status and key-offer cases: at 1,100 remaining, between the first page and the later page, the escalation estimates the later page; at one remaining, below both, the same call. Mutant `c11d_short_allowance_estimates_first_page` |
 
+After Astra's review of `b75ce99` (NO-PASS, F-11D-01 and -02):
+
+| Finding | Evidence |
+| --- | --- |
+| F-11D-01 event expansion measures the page where it stopped | `ReadRecovery.test_F_11D_01_event_expand_later_page_controls_recovery`: a continuation starting in a character the sizer weights (an expansion page can be one character, so with the reference tokenizer alone the two smallest pages differ by about as much as a fresh token's size varies), after a 4,000-character ASCII prefix that the first page is asserted to pass; below both pages and between them, the escalation estimates the later page, and with that page's measure the continuation is served. Mutant `c11d_r2_expand_ignores_later_page` |
+| F-11D-02 Q3-9 (p2), (p3) for direct `get_history` at index | `InspectionRecovery.test_F_11D_02_index_history_later_row_controls_recovery`: the later revision's index row widened by fixed control rows through `history._revisions`, then `later_escalation`. Mutant `c11d_r2_history_index_ignores_later_row`, which drops the later row only for a direct index request |
+
 The F-11C-R4-02 follow-up adds `c11c_r6_overview_index_repack_from_zero`, which sizes the overview's index re-pack from the first row, for `test_R3_04_later_overview_and_context_line_controls_recovery`.
 
 Test hygiene (Owner Questions 23 §4): `EmbeddingCase` in `test_increment10b_db` registers `release_model` as a class cleanup that runs after its instance closes. It drops the class's references to the e5 model, collects them and returns the freed heap, so an embedding class no longer keeps about 1.3 GB for the rest of the process. `test_increment10b_db`, `11a_db` and `11b_db` now run whole under the suite's memory cap; 10b_db's peak is 2.0 GB.
