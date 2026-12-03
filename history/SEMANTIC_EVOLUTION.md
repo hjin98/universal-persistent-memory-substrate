@@ -547,3 +547,13 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
   - ratified by the owner on 30 November 2026, with increment 11c accepted at `3d58c86` (D-200, D-201, `UPMS_Owner_Ratification_D4_0_68_Evidence_1_70_Increment_11c_2026-11-30.md`);
   - this followed Astra's round-seven PASS and Claude's cross-family round-four PASS for Sol's code;
   - D-202 directs the next D4 revision: a later row that no permitted page can hold within its class limits answers `page_over_limits` before the allowance judgment (F-11C-R4-01).
+
+## A later row no class can hold is judged before the task allowance (3 December 2026)
+
+- **Previous:** D4 0.68's R-41 judged the task allowance before the class limits. At a later page whose row no permitted page could hold, a short allowance asked for the owner's escalation, although the approval could deliver nothing new (F-11C-R4-01).
+- **Replacement (D4 0.69 and evidence 1.71, D-202, D-203),** for later pages of every operation except `search` and `discover`:
+  - a row no permitted page or layer can hold within the class's limits answers `page_over_limits` before the allowance is judged;
+  - the allowance judgment covers a later row the class can hold, and the escalation estimates that row's page when the allowance cannot hold it.
+- **Trigger:** Claude's F-11C-R4-01 and the owner's ruling on Owner Questions 23 §3.
+- **Affected:** D4 §10.10 and reading R-41; evidence Q3-9 (p) and row C-10.10-21. D1 1.22, D2 1.14, core 6.30 and annexes 6.28 and 6.7 are unchanged.
+- **Disposition:** ratified by the owner on 3 December 2026, with increment 11d accepted at `6a333a8` (D-203, D-204, `UPMS_Owner_Ratification_D4_0_69_Evidence_1_71_Increment_11d_2026-12-03.md`), after Astra's PASS for the texts and round-two PASS for the code.
