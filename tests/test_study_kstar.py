@@ -1,0 +1,175 @@
+"""Exact integer search and witness validation (Evidence §6.4, D2 §10.1)."""
+from itertools import product
+import os
+from pathlib import Path
+import random
+import unittest
+
+from tools.study.kstar import (Budget, Cost, Part, adjudicate, bound_span_costs,
+                               disagreement, integer_candidates, inventory, second_sample)
+from tools.study.records import digest
+
+
+class FixtureProduct:
+    identity = "fixture-product/1"
+
+    def __init__(self, compute):
+        self.compute = compute
+        self.calls = []
+
+    def alternatives(self, parts, bundles):
+        yield {"kind": "broad"}
+
+    def run(self, construction, parts, bundles, budget):
+        self.calls.append(construction["kind"])
+        time, costs, grounded = self.compute(construction, parts, bundles)
+        return {"outcome": "completed", "settled": list(parts) if grounded else [],
+                "released_spans": sorted(set().union(*bundles)), "engine_seconds": time,
+                "size": vars(costs), "task_context": costs.returned_context + costs.structure,
+                "execution_digest": digest([construction, list(parts), bundles])}
+
+
+def run(parts, costs, compute, *, limit=Cost(107, 1000, 1000), complete=True, task=None):
+    product_adapter = FixtureProduct(compute)
+    result = adjudicate(parts, costs, Budget(limit, 1, task), product_adapter,
+                        bundle_inventory_complete=complete, floor_provenance={"fixture": "fixed"},
+                        tokenizer_identity="fixture")
+    return result, product_adapter.calls
+
+
+def part(name, *bundles, answer=0):
+    return Part(str(name), tuple(frozenset(bundle) for bundle in bundles), Cost(answer))
+
+
+class KStarCases(unittest.TestCase):
+    def test_6_4_inventory_checks_nonplanted_joint_bundles(self):
+        def judge(name, spans):
+            return {"adjudicator": "fixture", "sufficient": set(spans) >= {"a", "b"}}
+
+        results = inventory(["joint", "absent", "planted"], {"a": 1, "b": 2, "c": 3},
+                            planted_bundles={"absent": [], "planted": [["c"]]}, judge=judge)
+        self.assertEqual(len(results["assessments"]), 7)
+        self.assertEqual(results["bundles"], {"joint": [["a", "b"], ["a", "b", "c"]],
+                                              "absent": [], "planted": [["c"]]})
+
+    def test_6_4_seven_parts_share_100_token_fragment(self):
+        parts = [part(i, "x", answer=1) for i in range(7)]
+        result, _ = run(parts, {"x": Cost(100)}, lambda *_: (0.1, Cost(107), True))
+        self.assertEqual(result["method"], "integer_branch_and_bound")
+        self.assertEqual(result["kstar"], 7)
+        self.assertEqual(result["attempts"][0]["joint_floor"]["returned_context"], 107)
+
+    def test_6_4_alternative_bundle_costs(self):
+        parts = [part("a", "x", "y"), part("b", "y")]
+        def compute(_construction, _parts, bundles):
+            return 0.1, Cost(50 if bundles == (("y",), ("y",)) else 110), True
+
+        result, _ = run(parts, {"x": Cost(110), "y": Cost(50)}, compute)
+        self.assertEqual(result["method"], "exhaustive")
+        self.assertEqual(result["kstar"], 2)
+        self.assertEqual(result["attempts"][0]["bundles"], (("y",), ("y",)))
+
+    def test_6_4_fast_exact_before_slow_broad(self):
+        def compute(construction, *_):
+            return (0.1 if construction["kind"] == "exact_identifiers" else 1.01), Cost(50), True
+
+        result, calls = run([part("a", "x")], {"x": Cost(50)}, compute)
+        self.assertEqual(result["kstar"], 1)
+        self.assertEqual(calls, ["exact_identifiers"])
+
+    def test_6_4_failed_larger_witness_is_unknown(self):
+        def compute(_, parts, _bundles):
+            return (1.1 if len(parts) > 1 else 0.5), Cost(len(parts)), True
+
+        result, calls = run([part("a", "x"), part("b", "y")], {"x": Cost(1), "y": Cost(1)}, compute)
+        self.assertEqual(result["kstar"], "unknown")
+        self.assertEqual(result["lower_bound"], 1)
+        self.assertEqual(calls, ["exact_identifiers", "broad", "exact_identifiers"])
+        self.assertEqual(result["search"][0]["status"], "constructions_failed")
+
+    def test_6_4_incomplete_inventory_cannot_prove_infeasibility(self):
+        result, _ = run([part("a", "x"), part("b")], {"x": Cost(1)},
+                        lambda *_: (0.1, Cost(1), True), complete=False)
+        self.assertEqual(result["kstar"], "unknown")
+        self.assertEqual(result["lower_bound"], 1)
+        self.assertEqual(result["search"][0]["status"], "inventory_incomplete")
+
+    def test_6_4_bundle_infeasibility_and_no_answer_can_prove_maximum(self):
+        result, _ = run([part("a", "x"), part("b", "y"), part("c")], {"x": Cost(70), "y": Cost(70)},
+                        lambda *_: (0.1, Cost(70), True))
+        self.assertEqual(result["kstar"], 1)
+        self.assertEqual(result["search"][0]["status"], "eligible_answer_missing")
+        self.assertEqual(result["search"][1]["individually_infeasible"], ["returned_context"])
+
+    def test_6_4_joint_structure_charge(self):
+        def compute(_, names, _bundles):
+            return 0.1, Cost(40 * len(names), 0, 20 * len(names)), True
+        result, _ = run([part("a", "x"), part("b", "y")],
+                        {"x": Cost(40, 0, 20), "y": Cost(40, 0, 20)}, compute, task=100)
+        self.assertEqual(result["kstar"], 1)
+        self.assertEqual(result["search"][0]["individually_infeasible"], ["task_context_C_plus_G"])
+
+    def test_6_4_grounded_witness_required(self):
+        result, _ = run([part("a", "x")], {"x": Cost(1)}, lambda *_: (0.1, Cost(1), False))
+        self.assertEqual(result["kstar"], "unknown")
+        self.assertFalse(result["attempts"][0]["witness"])
+        self.assertEqual(result["lower_bound"], 0)
+
+    def test_6_4_no_product_witness_retains_only_trivial_lower_bound(self):
+        result, _ = run([part("a", "x")], {"x": Cost(1)}, lambda *_: (2.0, Cost(1), True))
+        self.assertEqual(result["kstar"], "unknown")
+        self.assertEqual(result["lower_bound"], 0)
+        self.assertIsNone(result["witness_attempt"])
+        self.assertEqual(result["lower_bound_basis"], "nonnegative_cardinality")
+
+    def test_6_4_measured_token_budget_rejects_floor_feasible_witness(self):
+        result, _ = run([part("a", "x")], {"x": Cost(1)},
+                        lambda _, parts, bundles: (0.1, Cost(1, 1001 if parts else 0), True))
+        self.assertEqual(result["kstar"], "unknown")
+        self.assertFalse(result["attempts"][0]["witness"])
+
+    def test_6_4_all_integer_candidates_against_independent_enumeration(self):
+        randomizer = random.Random(527903)
+        for _ in range(180):
+            costs = {str(i): Cost(*(randomizer.randrange(5) for _ in range(3))) for i in range(7)}
+            parts = [Part(str(i), tuple(frozenset(randomizer.sample(list(costs), randomizer.randrange(4)))
+                                        for _ in range(randomizer.randrange(3))), Cost(0, 1))
+                     for i in range(randomizer.randrange(1, 9))]
+            limit = Cost(*(randomizer.randint(2, 12) for _ in range(3)))
+            task = randomizer.randint(3, 20)
+            expected = set()
+            for candidate in product(*[((None, *p.bundles)) for p in parts]):
+                chosen = tuple((p.name, tuple(sorted(bundle))) for p, bundle in zip(parts, candidate)
+                               if bundle is not None)
+                spans = set(s for bundle in candidate if bundle is not None for s in bundle)
+                c = sum(costs[s].returned_context for s in spans)
+                t = sum(costs[s].internal_tokens for s in spans) + len(chosen)
+                g = sum(costs[s].structure for s in spans)
+                if c <= limit.returned_context and t <= limit.internal_tokens and g <= limit.structure and c + g <= task:
+                    expected.add(chosen)
+            actual = {tuple((p.name, tuple(sorted(b))) for p, b in zip(selected, bundles))
+                      for target in range(len(parts) + 1)
+                      for selected, bundles in integer_candidates(parts, costs, limit, target, task)}
+            self.assertTrue(expected == actual)
+
+    def test_6_4_profile_tokenizer_identity_and_exact_counts(self):
+        tokenizer = Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer" / "o200k_base.tiktoken"
+        costs, identity = bound_span_costs({"a": "An answer.", "b": "中文测试"}, tokenizer_path=tokenizer,
+                                           internal_floors={"a": 0, "b": 1}, structure_floors={"a": 1, "b": 0})
+        self.assertTrue(identity.startswith("o200k_base/tiktoken-0.14.0/"))
+        self.assertEqual(costs, {"a": Cost(3, 0, 1), "b": Cost(2, 1, 0)})
+
+    def test_6_4_stratified_second_adjudicator_and_visible_resolution(self):
+        rows = [{"language": "en", "class": "recall", "index": i} for i in range(10)]
+        rows += [{"language": "zh", "class": "recall", "index": 10}]
+        sample = second_sample(rows, seed=2)
+        self.assertEqual(len(sample["items"]), 3)
+        self.assertEqual(sample["indices"][-1], 10)
+        disagree = {"first": {"adjudicator": "one", "value": 3},
+                    "second": {"adjudicator": "two", "value": "unknown"}}
+        with self.assertRaises(ValueError):
+            disagreement([disagree])
+        disagree["resolution"] = {"adjudicator": "one", "reason": "proof missing", "value": "unknown"}
+        report = disagreement([disagree])
+        self.assertEqual(report["rate"], 1)
+        self.assertEqual(report["items"][0]["resolved"], "unknown")
