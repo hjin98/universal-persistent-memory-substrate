@@ -2148,14 +2148,22 @@ def context_hits(conn, delivery, jobs, caller, query_text, processing, conf, sco
     hits = []
     for item, span, revision, rendering_ref in rows:
         excerpt = item["excerpt"]
-        if span is not None and excerpt is not None and rendering_ref is None:
+        if (span is not None and span.original_revision is None and excerpt is not None
+                and item.get("proposal_ref") is None):
             try:
                 from .reads import _section
                 payload = jobs.read(conn, span)
                 lo, hi = span.start, span.end
                 extent = _section(payload, lo, hi) or (max(0, lo - 160), min(len(payload), hi + 160))
-                excerpt = _cut(payload[extent[0]:extent[1]].decode("utf-8", errors="replace"),
-                               delivery.sizer, 240)
+                facts = outcome.hits[revision].spans.get(_selected(outcome.hits[revision]), ())
+                matches = [start for fact in facts for start, _ in (fact.get("match_ranges") or ())]
+                anchor = min(matches, default=lo)
+                before = payload[max(extent[0], anchor - 64):anchor].decode("utf-8", errors="ignore")
+                while delivery.sizer.count(before) > 8:
+                    before = before[len(before) // 2:]
+                around = (before + payload[anchor:extent[1]].decode("utf-8", errors="ignore")).lstrip()
+                excerpt = _cut(around, delivery.sizer, 240)
+                item["excerpt"] = _cut(around, delivery.sizer, EXCERPT_TOKENS)
             except UpmsError:
                 pass
         cite = item["selected_span"]
@@ -2168,16 +2176,18 @@ def context_hits(conn, delivery, jobs, caller, query_text, processing, conf, sco
         projected = {key: item[key] for key in fields if item.get(key) is not None}
         facts = item["exact_facts"]
         projected["exact_facts"] = {
-            "source_integrity": facts["source_integrity"], "eligible_at": facts["eligible_at"],
-            "route_matches": [{key: match[key] for key in ("route", "representation", "match")}
-                              for match in facts["route_matches"]]}
+            "source_integrity": facts["source_integrity"],
+            "route_matches": [{key: value for key, value in zip(("route", "representation", "match"), match)}
+                              for match in dict.fromkeys((fact["route"], fact["representation"], fact["match"])
+                                                         for fact in facts["route_matches"])]}
         projected["support"] = "unassessed"
         hits.append((projected, {**projected, "excerpt": excerpt}, refs))
     total = _total(outcome)
     # Context carries these alongside the hub in one content bound. Unset dimensions
     # contribute no information, and the scope statement is already in its envelope.
     skipped = [{key: value for key, value in part.items() if value is not None} for part in outcome.skipped]
-    return hits, {"status": "complete" if outcome.complete else "partial", "exact": total,
+    versions = {**outcome.versions, "embedding": conf.embedding}
+    return hits, {"status": "complete" if outcome.complete else "partial", "exact": total, "versions": versions,
                   "similarity": outcome.similarity, "skipped": skipped, "events": outcome.events}, outcome.next_cursor
 
 

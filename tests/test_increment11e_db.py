@@ -355,15 +355,26 @@ class Retrieval11e(RetrievalFixture):
         checkpoint = {**fields(task), "objective": needle, "decision_refs": [], "obligation_refs": [],
                       "artifact_refs": [], "confirmed_work": [], "blockers": [], "open_questions": [], "next_steps": []}
         self.assertIsNone(self.checkpoint(checkpoint, conn, declarations=NONE)["error"])
-        self.put("Independent hub change after the checkpoint.")
+        hub = self.put("Independent hub change after the checkpoint.")
         for detail, expected in (("index", "index"), ("full", "excerpt")):
             with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)), \
-                    patch.object(overview, "time", SCAN_CLOCK), patch.dict(overview.LEVEL_LIMITS, {"L0": 2200}):
+                    patch.object(overview, "time", SCAN_CLOCK):
                 env, view, text = self.tool(server, out, "get_context", task_ref=task, detail=detail)
+                self.assertIsNotNone(view)
+                lines = list(view["lines"])
+                token = view["continuation_token"]
+                for _ in range(8):
+                    if token is None:
+                        break
+                    _, next_page, _ = self.tool(server, out, "get_context", task_ref=task, detail=detail,
+                                                continuation_token=token)
+                    lines.extend(next_page["lines"])
+                    token = next_page["continuation_token"]
+                self.assertIsNone(token, "CM-6 fixture did not reach its terminal page")
             self.assertEqual(env["detail"], expected)
             self.assertIsNotNone(view)
             checkpoint_line, = [line for line in view["lines"] if line["title"] == "Task checkpoint"]
-            self.assertTrue(any(line["title"] != "Task checkpoint" for line in view["lines"]))
+            self.assertTrue(any(source["revision_id"] == hub for line in lines[1:] for source in line["sources"]))
             self.assertEqual("checkpoint" in checkpoint_line, expected == "excerpt")
             if expected == "index":
                 self.assertEqual(checkpoint_line["headings"], overview.CHECKPOINT_HEADINGS)

@@ -873,8 +873,8 @@ MUTANTS += [
        "issued - at > CLOCK_TOLERANCE_SECONDS:\n")],
      ["test_every_refusal_is_the_same_content_free_code"]),
     ("c8a_token_kind_unbound", "I-69 the token's kind", "upms/tokens.py",
-     [("        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, kind, bind))\n",
-       '        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, "snapshot", bind))\n')],
+     [('        aad = _compact_aad(tenant, principal, kind, bind, plan) if compact else _aad(tenant, kind, bind)',
+       '        aad = _compact_aad(tenant, principal, "snapshot", bind, plan) if compact else _aad(tenant, "snapshot", bind)')],
      ["test_every_refusal_is_the_same_content_free_code"]),
     ("c8a_config_unknown_accepted", "I-70 an invalid file stops the start", "upms/config.py",
      [("    if unknown:\n", "    if False:\n")],
@@ -5174,14 +5174,7 @@ MUTANTS += [
      ["test_R2_02_spanless_coordination_hit_at_both_layers"]),
     ("c11e_r2_context_charges_fixed_structure_to_retrieval", "R2-03 each context layer shares space after fixed structure",
      "upms/overview.py",
-     [('room = max(0, bound - fixed)', 'room = bound'),
-      ('        grow_retrieval(room - hub_size)\n        grow_hub(room - retrieval_size)',
-       '        if end in (start, total):\n            grow_retrieval(room - hub_size)\n'
-       '        if hit_end in (hit_start, len(hits)):\n            grow_hub(room - retrieval_size)'),
-      ('if end > start and (hit_end == hit_start or hub_over >= retrieval_over):',
-       'if hit_end > hit_start and (retrieval_over > 0 or end == start):\n'
-       '                hit_end -= 1\n                retrieval_size -= retrieval_costs.pop()\n'
-       '                continue\n            if end > start and (hit_end == hit_start or hub_over > 0):')],
+     [('room = max(0, bound - fixed)', 'room = max(0, bound - 2 * fixed)')],
      ["test_R2_03_first_page_releases_retrieval_at_both_layers"]),
     ("c11e_r2_scan_nonmatching_mentions", "R2-04 unrelated phrases with common prefixes do not consume lookup work",
      "upms/search.py",
@@ -5189,6 +5182,18 @@ MUTANTS += [
       ('                alias = digests[bytes(digest)]',
        '                alias = digests.get(bytes(digest))\n                if alias is None:\n                    continue')],
      ["test_R2_04_whole_referent_lookup_ignores_popular_prefixes"]),
+
+    ("c11e_r3_checkpoint_after_hits", "F-11E-R3-01 checkpoint leads the first context page", "upms/overview.py",
+     [('checkpoint_end = start + int(start == 0 and total > 0 and public[0].get("kind") == "task_checkpoint")',
+       'checkpoint_end = start'),
+      ('        grow_hub(hub_quota)\n        grow_retrieval(room - hub_size)\n        if hub_size <= hub_quota:',
+       '        if hit_start == len(hits):\n            grow_hub(hub_quota)\n'
+       '        grow_retrieval(room - hub_size)\n        if hit_end == len(hits) and hub_size <= hub_quota:')],
+     ["test_R3_01_default_context_checkpoint_and_bilingual_hits_to_last_page"]),
+    ("c11e_r3_long_hit_dropped", "F-11E-R3-01 shorten a long hit to fit beside the checkpoint", "upms/overview.py",
+     [('        def minimum_row(index):\n            return hits[index][0]',
+       '        def minimum_row(index):\n            return hits[index][0 if detail == "index" else 1]')],
+     ["test_R3_01_long_hit_is_shortened_on_the_checkpoint_page"]),
 
 ]
 

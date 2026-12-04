@@ -173,7 +173,7 @@ class Review(ReviewFixture):
                     "source_classes": ["A"], "attribution": attribution, "excerpt": excerpt, "exact_facts": {}}
             return item, item, [ref]
 
-        fixture = ([row(small, "small"), row(large, "next hit needs a wider page " * 60)],
+        fixture = ([row(small, "small"), row(large, "next hit needs a wider page " * 80)],
                    {"status": "complete"}, None)
         def no_hub(*args):
             args[-1].clear()

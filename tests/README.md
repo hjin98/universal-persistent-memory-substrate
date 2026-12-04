@@ -1017,3 +1017,11 @@ Test hygiene (Owner Questions 23 §4): `EmbeddingCase` in `test_increment10b_db`
 The round-one database controls in `tests.test_increment11e_repair_db` cover approval from a later page, exhausted engine allowance, reassembly, unavailable log copies, additive declared resolution, cold admission, the processor gate, context recovery sizing, keyed metadata lookup, refused-run accounting, independent checkpoint-derived retrieval, schema ownership and candidate-bound continuation. They include the final confirmation token in a paginated deletion preview and the final key-offer page before key choice. The two restored RF-1 and direct context assertions check the full offer shape and exact empty coverage projection.
 
 Round two adds `tests.test_increment11e_repair2_db`. Its PostgreSQL matrix walks event and rendering results, all served coordination kinds and states, and decisions with withdrawn, missing and unreadable bases to terminal pages. Rendering results expand through their original citation. The CM-6 controls assert hub, checkpoint and cited retrieval on the first page when all fit and measure the released retrieval portion at both layers under load. The round also restores D-187’s largest-cap assertion and discriminates whole-phrase lookup, cold admission, checkpoint exclusion and capture-gap witness selection.
+
+Round three adds `tests.test_increment11e_repair3_db`. At the default 1,500-token
+bound, the PostgreSQL/MCP fixture walks eight English and Chinese hits and ten
+hub lines at each layer. It checks checkpoint-first ordering, exact short
+excerpts, expansion by citation, compact token bindings, and fixed structure
+within 500 tokens on the measured first page. The CM-6 and item-kind matrix
+also use the default context bound. The `c11e_r3_` mutants restore checkpoint
+postponement and loss of an oversized hit.

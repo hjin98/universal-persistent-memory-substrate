@@ -21,6 +21,10 @@ def _utc(value):
     return None if value is None else value.astimezone(timezone.utc).isoformat()
 
 
+def _context_fingerprint(hub, hits):
+    return hashlib.sha256((hub + hits).encode("ascii")).hexdigest()
+
+
 PROJECTION_VERSION = 1
 SCAN_COMMITS = 1000
 SCAN_SECONDS = 0.2
@@ -366,9 +370,10 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
     start, expected, hit_start, hit_expected, cursor, retrieval_position = 0, None, 0, None, None, None
     if page_token is not None:
         token = tokens.verify(server_key, page_token, kind="continuation", tenant=tenant,
-                              principal=caller.principal, bind=caller.session_id)
+                              principal=caller.principal, bind=caller.session_id, plan=selection)
         extra = token.extra or {}
-        if (token.scopes != tuple(sorted(scopes)) or extra.get("s") != selection
+        if (token.scopes != tuple(sorted(scopes))
+                or not page_token.startswith(tokens.COMPACT_PREFIX) and extra.get("s") != selection
                 or type(extra.get("n")) is not int or not isinstance(extra.get("f"), str)):
             raise UpmsError("position_unsatisfied", reason="token")
         start, expected = extra["n"], extra["f"]
@@ -381,8 +386,13 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 raise UpmsError("position_unsatisfied", reason="token")
 
     def opaque(kind, position, extra=None):
+        compact = operation == "get_context"
+        plan = extra["s"] if compact and kind == "continuation" else None
+        if plan is not None:
+            extra = {key: value for key, value in extra.items() if key != "s"}
         return tokens.issue(server_key, kind=kind, tenant=tenant, principal=caller.principal, scopes=scopes,
-                            position=position, extra=extra, bind=caller.session_id if kind == "continuation" else None)
+                            position=position, extra=extra, bind=caller.session_id if kind == "continuation" else None,
+                            compact=compact, plan=plan)
 
     def build(bound, release_id):
         from . import restore_coverage
@@ -521,6 +531,11 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
             lines[:0] = state.checkpoints([latest] if latest else [], detail, include_closed=True)
         else:
             lines.extend(state.checkpoints(rows, detail))
+            if operation == "get_context" and latest is not None:
+                for i, line in enumerate(lines):
+                    if line is not None and line.fields.get("revision_id") == latest[0]:
+                        lines.insert(0, lines.pop(i))
+                        break
     for rev, fields, refs, scope in coordination.projection_rows(
             state.conn, state.committer, scopes, position, state.clock, state.usable, revision, check=state.conn.check,
             inspect=state.inspect, deleted=lambda ref: authz.deleted_link(state.conn, state.caller, ref)):
@@ -617,25 +632,29 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
     hit_fingerprint = hashlib.sha256(canonical.dumps(
         [(row[0]["revision_ref"], row[0].get("proposal_ref"), row[0].get("selected_span")) for row in hits]
     )).hexdigest() if operation == "get_context" else None
-    if hit_start > len(hits) or hit_expected is not None and hit_expected != hit_fingerprint:
+    if hit_start > len(hits) or isinstance(hit_expected, str) and hit_expected != hit_fingerprint:
         raise UpmsError("position_unsatisfied", reason="context_projection_changed")
     if next_cursor is not None and cursor is not None and tuple(next_cursor) <= tuple(cursor):
         next_cursor = None
     dependency_omitted = len(lines) - total
     digest.update(str(dependency_omitted).encode("ascii"))
     fingerprint = digest.hexdigest()
-    if expected is not None and expected != fingerprint:
-        raise UpmsError("position_unsatisfied", reason="hub_projection_changed")
+    if expected is not None:
+        current = _context_fingerprint(fingerprint, hit_fingerprint) if hit_expected is True else fingerprint
+        if expected != current:
+            reason = "context_projection_changed" if hit_expected is True else "hub_projection_changed"
+            raise UpmsError("position_unsatisfied", reason=reason)
     known_total = len(lines) if enumerated is None else partial_total
     remaining_total = total if enumerated is None else known_total
     partial = stale or bool(dependency_omitted)
-    watermark = opaque("watermark", position)
+    context = operation == "get_context"
+    watermark = opaque("watermark", position) if stale or not context else None
     consistent = None if stale else opaque("snapshot", position)
-    hit_snapshot = opaque("snapshot", retrieval_position) if hits else None
-    projected_hits = []
-    for row in hits:
-        item = row[0 if detail == "index" else 1]
-        projected_hits.append({**item, "exact_facts": {**item["exact_facts"], "eligible_at": hit_snapshot}})
+    hit_snapshot = (opaque("snapshot", retrieval_position) if hits and retrieval_position is not None
+                    and (stale or retrieval_position != position) else None)
+    projected_hits = [row[0 if detail == "index" else 1] for row in hits]
+    versions = retrieval_coverage.get("versions")
+    retrieval_coverage = {key: value for key, value in retrieval_coverage.items() if key != "versions"}
     checkpoint_watermark = None if cp_cut is None else opaque("watermark", cp_cut)
     coverage = COVERAGE if operation != "expand" and (level == "L0" or has_coordination) else None
     coverage_chars = len(_render(restore_lines, check, limit=None)) + 32 if restore_lines else 0
@@ -644,7 +663,9 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         if line.get("kind") == "backup_warning":
             part = line["status"]
         else:
-            part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
+            state = (_checkpoint_text(line["checkpoint"]) if context and "checkpoint" in line
+                     else _line_text(line, check))
+            part = f"{line['title']} [{line['handle']}] " + state
         if operation != "expand":
             citations = [f"record {source['revision_id']} span {span}; support unassessed"
                          for source in line["sources"] for span in source.get("spans", ())]
@@ -660,7 +681,7 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             if operation == "get_context":
                 advance = hit_end == len(hits) and next_cursor is not None
                 if hit_end and not advance:
-                    fields.update(h=hit_end, g=hit_fingerprint)
+                    fields.update(h=hit_end, g=True, f=_context_fingerprint(fingerprint, hit_fingerprint))
                 if current_cursor := next_cursor if advance else cursor:
                     fields["c"] = current_cursor
             token = opaque("continuation", retrieval_position if operation == "get_context" else position, fields)
@@ -677,9 +698,16 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                    "stale": stale, "partial": partial, "earlier_changes": earlier,
                    "release_record_ref": release_id, **counts}
         if operation == "get_context":
+            del content["release_record_ref"]  # Already sent in the control envelope.
             content["retrieval"] = {"items": projected_hits[hit_first:hit_end], "coverage": retrieval_coverage,
                                     "returned": hit_end - hit_first, "omitted": len(hits) - hit_end,
                                     "more_windows": next_cursor is not None}
+            if watermark is None:
+                del content["watermark"]  # A current consistency token already names the hub's cut.
+            if hit_snapshot is not None:
+                content["retrieval"]["snapshot_token"] = hit_snapshot
+            if versions is not None:
+                content["retrieval"]["versions"] = versions
         if restore_lines:
             content["restore_coverage"] = restore_lines
         text = [DATA_NOTICE]
@@ -704,11 +732,10 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                     return None
                 text.append(part)
             if operation == "get_context":
-                text.append(f"Retrieval: {retrieval_coverage['status']}; "
-                            f"{hit_end - hit_first} returned, {len(hits) - hit_end} omitted from this window.")
                 skipped = ", ".join(sorted({part["reason"] for part in retrieval_coverage.get("skipped", [])}))
-                if limitation := retrieval_coverage.get("reason") or skipped:
-                    text.append(f"Retrieval limitation: {limitation}.")
+                limitation = retrieval_coverage.get("reason") or skipped
+                suffix = f" ({limitation})" if limitation else ""
+                text.append(f"Retrieval: {retrieval_coverage['status']}{suffix}.")
                 for item in projected_hits[hit_first:hit_end]:
                     text.append(_retrieval_text(item))
             result = _render(content, check, limit=None if measure else PAGE_CHARS + coverage_chars)
@@ -718,69 +745,101 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
 
     hit_end = hit_start
     if operation == "get_context":
-        # Reserve the fixed envelope of the content parts before sharing the space
-        # for rows. Count both their JSON and the rendering actually sent.
+        from .search import EXCERPT_TOKENS, _cut
+
         end = start
         fixed = reads.page_size(sizer, page(start, measure=True))
         room = max(0, bound - fixed)
         hub_quota = room // 4
-        retrieval_quota = room - hub_quota
         hub_size = retrieval_size = 0
-        hub_costs, retrieval_costs = [], []
+        # A checkpoint is an indivisible first hub line. Overflow cuts the
+        # rest of its lane and leaves the checkpoint ahead of the retrieval.
+        checkpoint_end = start + int(start == 0 and total > 0 and public[0].get("kind") == "task_checkpoint")
+
+        def row_size(row, render):
+            return sizer.count(_render(row, check)) + sizer.count(render(row))
+
+        def minimum_row(index):
+            return hits[index][0]
 
         def grow_hub(limit):
             nonlocal end, hub_size
             while end < total:
                 row = public[end]
-                size = sizer.count(_render(row, check)) + sizer.count(line_text(row))
-                if hub_size + size > limit:
+                size = row_size(row, line_text)
+                if end >= checkpoint_end and hub_size + size > limit:
                     return
                 end += 1
                 hub_size += size
-                hub_costs.append(size)
+
+        def shorter(index, limit):
+            minimum, excerpt = minimum_row(index), hits[index][1]
+            original = excerpt.get("excerpt")
+            if detail == "index" or not original or original == minimum.get("excerpt"):
+                return None
+            least = row_size(minimum, _retrieval_text)
+            if least > limit:
+                return None
+            best = minimum, least
+            lo, hi = EXCERPT_TOKENS + 1, sizer.count(original) - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                row = {**excerpt, "excerpt": _cut(original, sizer, mid)}
+                size = row_size(row, _retrieval_text)
+                if size <= limit:
+                    best = row, size
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best
 
         def grow_retrieval(limit):
             nonlocal hit_end, retrieval_size
             while hit_end < len(hits):
                 row = projected_hits[hit_end]
-                size = sizer.count(_render(row, check)) + sizer.count(_retrieval_text(row))
+                size = row_size(row, _retrieval_text)
                 if retrieval_size + size > limit:
-                    return
+                    fitted = shorter(hit_end, limit - retrieval_size)
+                    if fitted is None:
+                        return
+                    projected_hits[hit_end], size = fitted
                 hit_end += 1
                 retrieval_size += size
-                retrieval_costs.append(size)
 
         grow_hub(hub_quota)
-        grow_retrieval(retrieval_quota)
-        # Reuse slack left by exhausted components or by a whole row that does not
-        # fit its own share. Use the measured page to account for token/header deltas.
         grow_retrieval(room - hub_size)
-        grow_hub(room - retrieval_size)
+        if hub_size <= hub_quota:
+            grow_hub(room - retrieval_size)
+
         fit = None
-        while end > start or hit_end > hit_start or end == total and hit_end == len(hits):
+        while end >= checkpoint_end:
+            if hit_end == hit_start and hit_start < len(hits):
+                # Try the real one-hit page even when the row estimate could
+                # not reserve it. The page's continuation and JSON vary.
+                projected_hits[hit_start] = minimum_row(hit_start)
+                hit_end += 1
             parts = page(end, hit_end=hit_end)
-            if parts is not None and reads.page_size(sizer, parts) <= bound:
+            size = reads.page_size(sizer, parts)
+            if size <= bound and (end > start or hit_end > hit_start or end == total):
                 fit = end, parts
                 break
-            hub_over = hub_size - hub_quota
-            retrieval_over = retrieval_size - retrieval_quota
-            if end > start and (hit_end == hit_start or hub_over >= retrieval_over):
-                end -= 1
-                hub_size -= hub_costs.pop()
-            elif hit_end > hit_start:
+            if hit_end > hit_start and projected_hits[hit_end - 1] != minimum_row(hit_end - 1):
+                projected_hits[hit_end - 1] = minimum_row(hit_end - 1)
+                continue
+            if hit_end > hit_start + 1:
                 hit_end -= 1
-                retrieval_size -= retrieval_costs.pop()
-            else:
-                break
-        if fit is None:
-            candidates = [(start, hit_start + 1)] if hit_start < len(hits) else []
+                continue
+            if end > checkpoint_end:
+                end -= 1
+                continue
+            # A hub line too large to coexist with the smallest hit may take
+            # its own page. Never skip the checkpoint to send a hit.
             if start < total:
-                candidates.append((start + 1, hit_start))
-            for end, hit_end in candidates:
+                end, hit_end = start + 1, hit_start
                 parts = page(end, hit_end=hit_end)
-                if parts is not None and reads.page_size(sizer, parts) <= bound:
+                if reads.page_size(sizer, parts) <= bound:
                     fit = end, parts
-                    break
+            break
     else:
         fit = reads.fit_page(sizer, bound, start, total, page, check=check)
     if fit is None:
@@ -840,6 +899,17 @@ def _retrieval_text(item):
             f"{attribution['channel']} by {attribution['witness']}; support unassessed] "
             + (item.get("excerpt") or "(source unavailable)")
             + (" Original: " + item["original_excerpt"] if item.get("original_excerpt") else ""))
+
+
+def _checkpoint_text(doc):
+    parts = [doc["task_state"], "Objective: " + doc["objective"]]
+    for work in doc["confirmed_work"]:
+        qualification = ", ".join(filter(None, [work.get("status"), *work["evidence_refs"]]))
+        parts.append(work["text"] + (f" [{qualification}]" if qualification else ""))
+    for field in CHECKPOINT_HEADINGS[2:]:
+        if doc[field]:
+            parts.append(field.replace("_", " ").capitalize() + ": " + ", ".join(doc[field]))
+    return " · ".join(parts)
 
 
 def _line_text(line, check=None):

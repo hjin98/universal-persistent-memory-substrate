@@ -13,14 +13,17 @@ Verification refuses a token:
   remains usable for an idempotent retry and always revalidates new work.
 
 Every refusal is the same ``position_unsatisfied{reason: token}``, which names no field of
-the token (reading I-69). The token's form is ``v1.`` and the URL-safe base64 of a
-96-bit nonce followed by the AES-256-GCM ciphertext.
+the token (reading I-69). Both the legacy JSON and compact context formats carry a
+96-bit nonce followed by AES-256-GCM ciphertext, encoded as URL-safe base64.
+The compact format binds tenant, principal, session and plan through the
+associated data and retains the full projection fingerprint.
 """
 from __future__ import annotations
 
 import base64
 import json
 import os
+import struct
 import time
 from dataclasses import dataclass
 
@@ -31,10 +34,13 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from . import canonical
 from .errors import UpmsError
+from .ids import is_id
 
 TOKEN_SECONDS = 24 * 3600
 CLOCK_TOLERANCE_SECONDS = 300
 _PREFIX = "v1."
+COMPACT_PREFIX = "v2."
+_COMPACT_HEADER = struct.Struct(">QQH")
 _INFO = b"upms/token/v1"
 _KINDS = ("snapshot", "watermark", "epoch", "continuation", "deletion_confirmation")
 LIFETIMES = {"continuation": 3600, "deletion_confirmation": None}
@@ -51,6 +57,38 @@ def _aad(tenant: str, kind: str, bind: str | None = None) -> bytes:
     return b"upms/token/v1|" + canonical.dumps([tenant, kind] if bind is None else [tenant, kind, bind])
 
 
+def _compact_aad(tenant, principal, kind, bind, plan):
+    return b"upms/token/v2|" + canonical.dumps([tenant, principal, kind, bind, plan])
+
+
+def _compact_fields(data, scopes, kind):
+    body = _COMPACT_HEADER.pack(data["pos"], data["at_us"], len(scopes))
+    body += b"".join(base64.b32decode(scope.upper() + "======") for scope in scopes)
+    extra = data.get("x")
+    if kind == "continuation":
+        # Context projection fingerprints are full SHA-256 digests on the wire.
+        body += bytes.fromhex(extra["f"])
+        extra = {key: value for key, value in extra.items() if key != "f"}
+    return body + (canonical.dumps(extra) if extra else b"")
+
+
+def _open_compact(body, tenant, principal, kind):
+    position, issued, count = _COMPACT_HEADER.unpack_from(body)
+    end = _COMPACT_HEADER.size + 16 * count
+    if end > len(body):
+        raise ValueError("scope count")
+    scopes = [base64.b32encode(body[i:i + 16]).decode("ascii").rstrip("=").lower()
+              for i in range(_COMPACT_HEADER.size, end, 16)]
+    fingerprint = body[end:end + 32] if kind == "continuation" else b""
+    if kind == "continuation" and len(fingerprint) != 32:
+        raise ValueError("missing projection fingerprint")
+    end += len(fingerprint)
+    extra = json.loads(body[end:]) if end < len(body) else {}
+    if fingerprint and isinstance(extra, dict):
+        extra["f"] = fingerprint.hex()
+    return {"t": tenant, "p": principal, "s": scopes, "pos": position, "at_us": issued, "x": extra}
+
+
 @dataclass(frozen=True)
 class Token:
     kind: str
@@ -63,7 +101,8 @@ class Token:
 
 
 def issue(server_key: bytes, *, kind: str, tenant: str, principal: str, scopes: list[str],
-          position: int, now: float | None = None, extra: dict | None = None, bind: str | None = None) -> str:
+          position: int, now: float | None = None, extra: dict | None = None, bind: str | None = None,
+          compact: bool = False, plan: str | None = None) -> str:
     if kind not in _KINDS:
         raise ValueError(f"unknown token kind {kind!r}")
     at = time.time() if now is None else now
@@ -71,26 +110,35 @@ def issue(server_key: bytes, *, kind: str, tenant: str, principal: str, scopes: 
               "at_us": int(round(at * 1_000_000))}
     if extra is not None:
         fields["x"] = extra          # a continuation's session and page position (§10.9)
-    body = canonical.dumps(fields)
+    if compact and len(scopes) <= 65535 and all(is_id(scope) and scope[-1] in "aeimquy4" for scope in scopes):
+        body = _compact_fields(fields, fields["s"], kind)
+        prefix, aad = COMPACT_PREFIX, _compact_aad(tenant, principal, kind, bind, plan)
+    else:
+        if plan is not None:
+            fields["x"] = {**(extra or {}), "s": plan}
+        body = canonical.dumps(fields)
+        prefix, aad = _PREFIX, _aad(tenant, kind, bind)
     nonce = os.urandom(12)
-    sealed = AESGCM(_key(server_key)).encrypt(nonce, body, _aad(tenant, kind, bind))
-    return _PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii").rstrip("=")
+    sealed = AESGCM(_key(server_key)).encrypt(nonce, body, aad)
+    return prefix + base64.urlsafe_b64encode(nonce + sealed).decode("ascii").rstrip("=")
 
 
 def verify(server_key: bytes, token: str, *, kind: str, tenant: str, principal: str,
-           now: float | None = None, bind: str | None = None) -> Token:
+           now: float | None = None, bind: str | None = None, plan: str | None = None) -> Token:
     """The token's contents, or ``position_unsatisfied{reason: token}`` and nothing else."""
     refuse = UpmsError("position_unsatisfied", reason="token")
-    if not isinstance(token, str) or not token.startswith(_PREFIX) or kind not in _KINDS:
+    if not isinstance(token, str) or not token.startswith((_PREFIX, COMPACT_PREFIX)) or kind not in _KINDS:
         raise refuse
+    compact = token.startswith(COMPACT_PREFIX)
     raw = token[len(_PREFIX):]
     try:
         blob = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
         if len(blob) < 12 + 16:
             raise refuse
-        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], _aad(tenant, kind, bind))
-        data = json.loads(body)
-    except (ValueError, InvalidTag, TypeError):
+        aad = _compact_aad(tenant, principal, kind, bind, plan) if compact else _aad(tenant, kind, bind)
+        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], aad)
+        data = _open_compact(body, tenant, principal, kind) if compact else json.loads(body)
+    except (ValueError, InvalidTag, TypeError, struct.error):
         raise refuse from None
     at = time.time() if now is None else now
     if (not isinstance(data, dict) or data.get("t") != tenant or data.get("p") != principal

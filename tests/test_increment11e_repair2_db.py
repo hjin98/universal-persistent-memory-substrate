@@ -91,7 +91,7 @@ class ProjectionMatrix(prior.ReviewFixture):
 
         with patch.object(overview, "time", SCAN_CLOCK), patch.object(
                 search, "_query_vector", return_value=(None, "embedding_model", 0)), patch.object(
-                self.inst.delivery, "initial_allowance", 200_000), patch.dict(overview.LEVEL_LIMITS, {"L0": 2400}):
+                self.inst.delivery, "initial_allowance", 200_000):
             operations = [("search", {"query_text": needle, "page_size": 3}),
                           ("get_context", {"task_ref": task, "detail": "index"}),
                           ("get_context", {"task_ref": task, "detail": "excerpt"}),
@@ -182,14 +182,13 @@ class ContextShare(prior.ReviewFixture):
                 wire = sum(self.sizer.count(delivery.render(row)) for row in retrieved) + self.sizer.count(hit_text)
                 limit = env["bounds"]["class_limit"]
                 self.assertLessEqual(wire, 3 * limit // 4)
-                # One more same-shaped hit would exceed the share after fixed coverage,
-                # cursor and snapshot tokens, even without allocating any borrowed hub space.
-                empty = {**body, "lines": [], "retrieval": {**body["retrieval"], "items": []}}
-                header = "\n".join(line for line in text.splitlines()
-                                   if not line.startswith(("[record ", "[orientation]")))
-                fixed = self.sizer.count(delivery.render(empty)) + self.sizer.count(header)
-                minimum_hit = min(self.sizer.count(delivery.render(row)) for row in retrieved)
-                self.assertGreater(wire + minimum_hit, 3 * (limit - fixed) // 4)
+                # The page should be within one more complete hit of the bound.
+                # Allow for JSON separators and the size variation of opaque tokens.
+                hit_lines = [line for line in tail if line.startswith("[record ")]
+                self.assertEqual(len(hit_lines), len(retrieved))
+                next_hit = min(self.sizer.count(delivery.render(row)) + self.sizer.count(line)
+                               for row, line in zip(retrieved, hit_lines))
+                self.assertGreater(env["sizes"]["content_ref"] + next_hit, limit - 32)
 
     def test_R2_07_implicit_task_excludes_all_of_its_checkpoints(self):
         needle, task = word(), word("task")
