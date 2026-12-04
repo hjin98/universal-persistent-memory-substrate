@@ -1,13 +1,12 @@
-"""F-STRUCT (evidence 1.71 §2.1): fixed texts with their expected chunks.
+"""F-STRUCT (evidence 1.79 §2.1, CH-1): fixed texts with their expected chunks.
 
-The expectations were derived by hand from D4 0.69 §9.7, not by running a
+The expectations were derived by hand from D4 0.77 §9.7, not by running a
 chunker. Where a token count decides a boundary, the count was taken from the
 pinned tokenizer directly (`Tokenizer.encode`, without special tokens) and the
 arithmetic is in a comment. The long English texts use the words "one" to
 "eight", each one token, so a window's bounds can be counted in words.
 
-Every text is built from its expected version 2 chunks, in order. Places where
-§9.7 leaves the answer open are marked OPEN; see `reference_chunker.OPEN_POINTS`.
+Every text is built from its expected version 2 chunks, in order.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ import dataclasses
 class Expected:
     byte_start: int
     byte_end: int
-    region: int | None  # None under version 1, which has no regions (OPEN)
+    region: int | None  # None under version 1, which has no regions
     heading_path: tuple[str, ...]
     spans: tuple[int, ...]
 
@@ -145,7 +144,7 @@ for _speaker in ("owner", "colleague"):
 # CRLF line ends.
 add("crlf", [("Before.\r\n\r\n", 0, ()), ("# A\r\n\r\nText.\r\n", 1, ("A",))])
 
-# Whitespace alone is still covered by a chunk; the empty text has none (OPEN).
+# White space alone is still covered by a chunk; the empty text has none.
 add("whitespace", [(" \n\n\t\n", 0, ())])
 add("empty", [])
 
@@ -173,7 +172,7 @@ add("unit_above_target", [
 def _with_windows(name, before, long_text, after, v1, region=0):
     """A unit of one-token words above 256 tokens between two short units:
     windows of tokens 0-255 and 224-end. A window begins at the space the
-    tokenizer gives to its first token (OPEN: which window has that space)."""
+    tokenizer gives to its first token."""
     built = add(name, [(before + long_text + after, region, ())], v1=v1)
     start, end = size(before), size(before + long_text)
     cuts = [(0, start), (start, start + size(words(256))),
@@ -219,3 +218,33 @@ add("chinese_long", [
     ("# 计划\n\n" + "".join(_spoken[:46]), 0, ("计划",)),
     ("".join(_spoken[46:]) + "\n", 0, ("计划",)),
 ], v1=[(0, 1261, ("计划",), 0), (1102, 1691, ("计划",), 0)])
+
+# A one-column table above the maximum is split into lines, although its rows hold
+# sentences. The two head lines are 11 tokens and a row 87: with two rows 183,
+# with three 269; two rows alone are 173.
+_row = "| " + sentence(40) + " " + sentence(40) + " |\n"
+add("one_column_table", [
+    ("| a |\n| --- |\n" + _row * 2, 0, ()),
+    (_row * 2, 0, ()),
+], v1=[(0, 1182, (), 0), (1027, 1638, (), 0)])
+
+# A closing quotation mark after a sentence's last mark stays with the sentence.
+# 33 sentences are 199 tokens, 34 are 205; the other 27 are 163.
+_quoted = "他说“今天开会。”"
+add("chinese_quotes", [(_quoted * 33, 0, ()), (_quoted * 27, 0, ())], v1=[(0, 1149, (), 0), (1005, 1620, (), 0)])
+
+# CH-1's window fixtures. A `㌕` is three tokens and a text of them one more, so a
+# boundary token falls inside a character. 85 of them are 256 tokens; 11 are the
+# fewest that hold 32.
+
+
+def _square(name, lead, cuts):
+    built = add(name, [(lead + "㌕" * 300, 0, ())], v1=[])
+    at = [size(built.text[:cut]) for pair in cuts for cut in pair]
+    for low, high in zip(at[::2], at[1::2]):
+        built.v1.append(Expected(low, high, None, (), (0,)))
+    built.v2[:] = [dataclasses.replace(window, region=0) for window in built.v1]
+
+
+_square("windows", "", [(0, 85), (74, 159), (148, 233), (222, 300)])
+_square("windows_after_spaces", "   ", [(0, 88), (77, 162), (151, 236), (225, 303)])

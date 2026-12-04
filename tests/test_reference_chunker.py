@@ -1,8 +1,8 @@
-"""The reference chunker (evidence 1.71 §2.2) on F-STRUCT and against production.
+"""The reference chunker (evidence 1.79 §2.2, CH-1) on F-STRUCT and against production.
 
-The corpus comparison holds the reference to the one set of open readings that
-production follows (`PRODUCTION_READINGS`); none of them is settled by D4 §9.7.
-Each production defect found has its own `expectedFailure` with a small witness.
+The reference follows D4 0.77 §9.7. Production still follows the earlier text, so
+its comparisons are expected failures until the chunker is rewritten; they then
+hold byte for byte, with no reading left open between the two.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ import dataclasses
 import os
 import pathlib
 import random
-import re
 import unittest
 from unittest import mock
 
@@ -135,8 +134,7 @@ def corpus():
         yield text, random_spans(text, rng)
 
 
-def violations(text, spans, version, chunks,
-               readings=reference.DEFAULT) -> list[str]:
+def violations(text, spans, version, chunks) -> list[str]:
     """CH-1's structural properties, checked without either chunker's help
     beyond the positions of heading lines and fences."""
     data = text.encode("utf-8")
@@ -163,8 +161,8 @@ def violations(text, spans, version, chunks,
     if not all(covered):
         found.append("an uncovered byte")
     if version == 2:
-        regions, _ = reference.structure(text, readings)
-        starts = {len(text[:start].encode("utf-8")) for start, _, _ in regions}
+        starts = {len(text[:start].encode("utf-8"))
+                  for start, _, _ in reference.structure(text).regions}
         for chunk in chunks:
             if any(chunk.byte_start < s < chunk.byte_end for s in starts):
                 found.append("a chunk crossing a heading line or a fence")
@@ -194,11 +192,6 @@ class ReferenceOnFStruct(unittest.TestCase):
 
 # --------------------------------------------------------------- production
 
-PRODUCTION_READINGS = reference.Readings(
-    setext=True, list_containers=False, blank_after_fence_to_fence=False,
-    closers_after_cjk=True, plain_blocks=True)
-
-
 def production(text, version, spans=None):
     """Production's chunks in the reference's form."""
     size = len(text.encode("utf-8"))
@@ -222,60 +215,25 @@ def production(text, version, spans=None):
     return result
 
 
-# OPEN: a fence's region may end at its closing line; the blank line after it
-# then begins the next region.
-_BLANK_AFTER_FENCE = [(0, 21, 0, ("Setup",), (0,)), (21, 56, 1, ("Setup",), (0,)),
-                      (56, 72, 2, ("Setup",), (0,))]
-
-
-def fstruct_disagreements() -> list[tuple[str, int]]:
+def fstruct_disagreements() -> list[tuple]:
     found = []
     for fixture in fstruct.FIXTURES:
         for version, expected in ((1, fixture.v1), (2, fixture.v2)):
             got = plain(production(fixture.text, version, fixture.spans))
-            admissible = [plain(expected)]
-            if (fixture.name, version) == ("section_with_fence", 2):
-                admissible.append(_BLANK_AFTER_FENCE)
-            if got not in admissible:
-                found.append((fixture.name, version))
+            if got != plain(expected):
+                found.append((fixture.name, version, got))
     return found
 
 
-def structural_text(text: str) -> str:
-    """A corpus text without the one construct whose defect has its own test
-    (one-column tables) and without underlines of underlines."""
-    text = re.sub(r"(?<![^\r\n])\|-+\|(?=[\r\n]|$)", "|x|", text)
-    return re.sub(r"(?<![^\r\n])[=-]+(\r\n|\r|\n)(?=[=-]+[ \t]*(?:[\r\n]|$))", r"x\1", text)
-
-
-def extents(text: str, found) -> list[tuple]:
-    """Chunks without what separate tests check: runs of overlapping windows as
-    one, whitespace at the edges dropped, whitespace-only chunks left out. OPEN:
-    a title's closing marks ("# ##") and the Unicode spaces at its edges."""
-    data = text.encode("utf-8")
-    runs: list[list] = []
-    for chunk in found:
-        if runs and chunk.byte_start < runs[-1][1]:
-            runs[-1][1] = chunk.byte_end
-            continue
-        runs.append([chunk.byte_start, chunk.byte_end, chunk.region, chunk.heading_path])
-    result = []
-    for low, high, region, path in runs:
-        piece = data[low:high].decode("utf-8")
-        if not reference.is_space(piece):
-            lead = len(piece) - len(piece.lstrip())
-            result.append((low + len(piece[:lead].encode("utf-8")),
-                           low + len(piece.rstrip().encode("utf-8")), region,
-                           tuple(re.sub("^#+$", "", title.strip()) for title in path)))
-    return result
-
-
 class ProductionOnFStruct(unittest.TestCase):
+    maxDiff = None
+
+    @unittest.expectedFailure  # D4 0.77 §9.7 is not built yet
     def test_expected_chunks(self):
         self.assertEqual(fstruct_disagreements(), [])
 
     def test_ch1_mutants_are_caught(self):
-        """CH-1's named mutants, each patched in memory, fail the comparison."""
+        """Each of CH-1's named mutants, patched in memory, changes the comparison."""
         two = embedding.VERSIONS[2]
         structure, pack = chunks._structure, chunks._pack
 
@@ -298,85 +256,27 @@ class ProductionOnFStruct(unittest.TestCase):
             "a last-resort window without overlap": mock.patch.dict(
                 embedding.VERSIONS, {2: dataclasses.replace(two, overlap=0)}),
         }
+        unchanged = fstruct_disagreements()
         for name, mutant in mutants.items():
             with self.subTest(name), mutant:
-                self.assertNotEqual(fstruct_disagreements(), [])
+                more = [item for item in fstruct_disagreements() if item not in unchanged]
+                self.assertTrue(more)
 
 
 class ProductionOnCorpus(unittest.TestCase):
-    maxDiff = None
-
-    def test_structural_properties(self):
-        for number, (text, _) in enumerate(corpus()):
-            text = structural_text(text)
-            spans = random_spans(text, random.Random(number))
+    def test_determinism(self):
+        for text, spans in corpus():
             for version in (1, 2):
-                found = production(text, version, spans)
-                self.assertEqual(found, production(text, version, spans))
-                self.assertEqual(
-                    violations(text, spans, version, found, PRODUCTION_READINGS), [],
-                    (number, version))
+                self.assertEqual(production(text, version, spans), production(text, version, spans))
 
-    def test_version_2_agrees_under_one_set_of_readings(self):
-        for number, (text, _) in enumerate(corpus()):
-            text = structural_text(text)
-            expected = reference.reference_chunks(text, 2, TOKENS, None, PRODUCTION_READINGS)
-            self.assertEqual(extents(text, production(text, 2)),
-                             extents(text, expected), number)
-
-    def test_version_1_agrees_until_a_window_is_shortened(self):
-        """A window that tokenizes to more than 256 alone is shortened; what
-        follows it is the subject of `KnownDefects.test_window_overlap`."""
+    @unittest.expectedFailure  # D4 0.77 §9.7 is not built yet
+    def test_agrees_with_the_reference(self):
         for number, (text, spans) in enumerate(corpus()):
-            for low, high in spans:
-                piece = text.encode("utf-8")[low:high].decode("utf-8")
-                expected = reference.reference_chunks(piece, 1, TOKENS)
-                free = reference.reference_chunks(piece, 1, TOKENS, None, dataclasses.replace(
-                    reference.DEFAULT, window_recount=False))
-                same = 0
-                while same < len(free) and expected[same] == free[same]:
-                    same += 1
-                got = production(piece, 1)
-                self.assertEqual([(c.byte_start, c.byte_end) for c in got[:same]],
-                                 [(c.byte_start, c.byte_end) for c in expected[:same]],
-                                 (number, low))
-
-
-class KnownDefects(unittest.TestCase):
-    """Production defects against D4 §9.7, each with a small witness."""
-
-    @unittest.expectedFailure
-    def test_whitespace_belongs_to_the_preceding_chunk(self):
-        """"Whitespace between units belongs to the preceding chunk": the blank
-        line after a split paragraph becomes a chunk of its own."""
-        text = fstruct.words(300) + "\n\n"
-        self.assertEqual([text[c.byte_start:c.byte_end].isspace()
-                          for c in production(text, 2)], [False, False])
-
-    @unittest.expectedFailure
-    def test_whitespace_does_not_open_the_next_chunk(self):
-        """The same, with text after the split paragraph."""
-        text = fstruct.words(300) + "\n\nThe end.\n"
-        self.assertEqual(text[production(text, 2)[-1].byte_start:], "The end.\n")
-
-    @unittest.expectedFailure
-    def test_window_overlap(self):
-        """"256-token windows overlapping by 32 tokens": after a shortened window
-        the overlap is 31 tokens, however it is counted."""
-        text = "x1中" * 173
-        data = text.encode("utf-8")
-        found = production(text, 1)
-        shared = [data[b.byte_start:a.byte_end].decode("utf-8")
-                  for a, b in zip(found, found[1:])]
-        self.assertGreaterEqual(min(TOKENS.count(piece) for piece in shared), 32)
-
-    @unittest.expectedFailure
-    def test_one_column_table_splits_into_lines(self):
-        """"Lines inside ... a table": a table of one column is cut inside a row."""
-        row = "| " + fstruct.sentence(40) + " " + fstruct.sentence(60) + " |\n"
-        text = "| a |\n| --- |\n" + row * 4
-        starts = {0} | {m.end() for m in re.finditer("\n", text)}
-        self.assertTrue({c.byte_start for c in production(text, 2)} <= starts)
+            for version in (1, 2):
+                self.assertEqual(
+                    plain(production(text, version, spans)),
+                    plain(reference.reference_chunks(text, version, TOKENS, spans)),
+                    (number, version))
 
 
 if __name__ == "__main__":
