@@ -1,5 +1,5 @@
 """Block structure of CommonMark 0.31.2 with the tables of GFM 0.29, for the
-reference chunker (D4 0.77 §9.7; evidence 1.79 §2.2).
+reference chunker (D4 0.78 §9.7; evidence 1.80 §2.2).
 
 Written from the two specifications. It finds only what chunking needs: which
 lines are headings, fences, tables, list items and other blocks. Inline content

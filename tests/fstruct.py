@@ -1,6 +1,6 @@
-"""F-STRUCT (evidence 1.79 §2.1, CH-1): fixed texts with their expected chunks.
+"""F-STRUCT (evidence 1.80 §2.1, CH-1): fixed texts with their expected chunks.
 
-The expectations were derived by hand from D4 0.77 §9.7, not by running a
+The expectations were derived by hand from D4 0.78 §9.7, not by running a
 chunker. Where a token count decides a boundary, the count was taken from the
 pinned tokenizer directly (`Tokenizer.encode`, without special tokens) and the
 arithmetic is in a comment. The long English texts use the words "one" to
@@ -296,3 +296,13 @@ _short = "x1中" * 173
 _built = add("shortened_window", [(_short, 0, ())],
              v1=[(0, 426, (), 0), (372, 797, (), 0), (745, 865, (), 0)])
 _built.v2[:] = [dataclasses.replace(window, region=0) for window in _built.v1]
+
+# An opening bracket after a sentence belongs to the next one. The first sentence and
+# 32 of the bracketed ones are 196 tokens, with one more 202.
+_bracketed = "（是）今天开会。"
+add("chinese_brackets", [("今天开会。" + _bracketed * 32, 0, ()), (_bracketed * 13, 0, ())],
+    v1=[(0, 1026, (), 0), (897, 1095, (), 0)])
+
+# A heading's text in the path is its source: inline marks, escapes and entities stay.
+add("heading_source", [("# *A* \\# &amp; `b` ##\nX\n", 0, ("*A* \\# &amp; `b`",))],
+    v1=[(0, 24, ("*A* \\# &amp; `b`",), 0)])

@@ -1,12 +1,12 @@
-"""Reference chunker: an independent oracle for D4 0.77 §9.7 (evidence 1.79 §2.2).
+"""Reference chunker: an independent oracle for D4 0.78 §9.7 (evidence 1.80 §2.2).
 
 Written from the specification text alone, without reading the production
 chunker. It imports nothing from `upms`. It favours obvious correctness over
 speed. Positions are scalar (character) offsets inside this module and UTF-8
 byte offsets in its output.
 
-It was first written from D4 0.69, where 21 points were open. D4 0.70 to 0.74
-settled most of them; `READINGS` lists what this module still had to choose.
+It was first written from D4 0.69, where 21 points were open. D4 0.70 to 0.74 and
+0.78 state them; `READINGS` lists what this module still had to choose.
 """
 
 from __future__ import annotations
@@ -24,32 +24,8 @@ TARGET = 200
 OVERLAP = 32
 
 READINGS = """
-Where D4 0.77 §9.7 does not state the answer in so many words:
- 1 White space is Unicode White_Space. White space after a region is whole lines
-   of it; the indentation of a line with text stays with that line.
- 2 A heading, a thematic break, an HTML block and a paragraph are blocks beside
-   tables and list items. A quotation is none: its blocks are.
- 3 A block that a heading or a fence divides is a smaller block in each region.
- 4 A list item's own text is each run of its blocks between nested items.
- 5 "Lines inside a code block" holds for indented code too.
- 6 A line end inside a paragraph is a sentence boundary (UAX #29, rule SB4).
- 7 Marks in a row (？！) end one sentence. Closing marks are General_Category Pe
-   and Pf and the straight quotation marks.
- 8 Packing never passes the target, and the pieces of a split unit pack with
-   their neighbours. Windows are chunks and take no further units.
- 9 "The chunk" is its text: special tokens, prefix and header are not counted.
-10 A heading path holds each title's source text, inline marks and entities as
-   written, without the heading's own marks; the lines of an underlined heading
-   are joined by one space. D4 does not say which (SC-I16C3-01).
-11 White space that a region or window begins with does not take the chunk out of
-   the section it opens.
-12 The empty text has no chunk. Version 1 has no regions: None.
-13 A heading or HTML block above the maximum is split as a paragraph is. Link
-   reference definitions are part of their paragraph's text.
-14 Unicode properties are those of the installed `regex` module.
-15 A line that does not continue its quotation or list item may start any list
-   ("> a", "2. b"): new blocks are looked for before lazy continuation text, as in
-   CommonMark's parsing strategy (its appendix).
+1 The empty text has no chunk. Version 1 has no regions: None.
+2 Unicode properties are those of the installed `regex` module.
 """
 
 
@@ -247,16 +223,18 @@ def sentence_boundaries(text: str) -> list[int]:
 
 def sentences(text: str) -> list[int]:
     """Sentence starts in a paragraph, the first (0) included."""
-    cuts = {0, *sentence_boundaries(text)}
-    # After a Chinese mark too, where UAX #29 would end the sentence: after closing
-    # marks, spaces and a line end, each with the characters SB5 ignores.
+    # A Chinese sentence ends after its marks with the closing marks, spaces and line
+    # end behind them, each with the characters SB5 ignores. UAX #29 then divides
+    # what lies between.
     ignored = r"[\p{Sentence_Break=Extend}\p{Sentence_Break=Format}]*"
-    after = (rf"(?:[。！？；]{ignored})+(?:[\p{{Pe}}\p{{Pf}}\"']{ignored})*"
-             rf"(?:\p{{Sentence_Break=Sp}}{ignored})*(?:\r\n|[\r\n\u0085\u2028\u2029])?")
-    for mark in regex.finditer(after, text):
-        cuts -= set(range(mark.start() + 1, mark.end()))
-        cuts.add(mark.end())
-    return sorted(cut for cut in cuts if cut < len(text))
+    end = (rf"(?:[。！？；]{ignored})+(?:[\p{{Pe}}\p{{Pf}}\"']{ignored})*"
+           rf"(?:\p{{Sentence_Break=Sp}}{ignored})*(?:\r\n|[\r\n\u0085\u2028\u2029])?")
+    starts, begin = [], 0
+    for low, high in [mark.span() for mark in regex.finditer(end, text)] + [(len(text), len(text))]:
+        starts += [begin, *(begin + cut for cut in sentence_boundaries(text[begin:high])
+                            if begin + cut <= low)]
+        begin = high
+    return sorted({start for start in starts if start < len(text)})
 
 
 # ----------------------------------------------------------------- windows
