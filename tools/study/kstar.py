@@ -1,7 +1,7 @@
 """Exact joint reachability (§6.4, D2 §10.1)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations, product
 from math import isfinite
 from typing import Protocol
@@ -34,6 +34,10 @@ class Part:
     name: str
     bundles: tuple[frozenset[str], ...]
     answer_cost_floor: Cost = Cost()
+
+    def __post_init__(self):
+        if self.answer_cost_floor.returned_context or self.answer_cost_floor.structure:
+            raise ValueError("answer prose does not consume returned context or structure")
 
 
 @dataclass(frozen=True)
@@ -99,24 +103,59 @@ def inventory(parts, eligible_spans, *, planted_bundles, judge):
 
 def bound_span_costs(span_text, *, tokenizer_path, internal_floors, structure_floors,
                      returned_context_floors=None):
-    """Use the pilot's offline pinned tokenizer. Other floors must be justified separately."""
+    """Default to zero context floor unless a certified union model is bound."""
     from upms.refsize import ReferenceTokens
 
     tokenizer = ReferenceTokens(tokenizer_path)
     costs = {}
-    for name, text in span_text.items():
-        measured = tokenizer.count(text)
-        supplied = measured if returned_context_floors is None else returned_context_floors[name]
-        if supplied > measured:
-            raise ValueError("context floor exceeds the separately tokenized span")
-        costs[name] = Cost(supplied, internal_floors[name], structure_floors[name])
+    if returned_context_floors is not None and any(returned_context_floors.values()):
+        raise ValueError("use a certified union of record ranges for a nonzero context floor")
+    for name in span_text:
+        costs[name] = Cost(0, internal_floors[name], structure_floors[name])
     return costs, tokenizer.identity
 
 
-def _cost(parts, choices, span_costs):
+class ContextFloor:
+    """Certified union cost. Margin bounds token savings from the release representation."""
+
+    def __init__(self, span_text, *, tokenizer_path, records, ranges, margin, certificate):
+        from upms.refsize import ReferenceTokens
+
+        if type(margin) is not int or margin < 0 or not certificate or set(ranges) != set(span_text):
+            raise ValueError("missing context floor certification")
+        self.tokenizer = ReferenceTokens(tokenizer_path)
+        self.records = {name: text.encode() for name, text in records.items()}
+        self.ranges = ranges
+        self.margin = margin
+        self.certificate = certificate
+        self.max_floor = sum(map(len, self.records.values()))
+        for name, (record, start, end) in ranges.items():
+            original = self.records[record]
+            if not 0 <= start < end <= len(original) or original[start:end].decode() != span_text[name]:
+                raise ValueError("span does not match its certified record range")
+
+    def __call__(self, spans):
+        grouped = {}
+        for name in spans:
+            record, start, end = self.ranges[name]
+            grouped.setdefault(record, []).append((start, end))
+        total = 0
+        for record, ranges in grouped.items():
+            merged = []
+            for start, end in sorted(ranges):
+                if merged and start <= merged[-1][1]:
+                    merged[-1][1] = max(end, merged[-1][1])
+                else:
+                    merged.append([start, end])
+            total += sum(self.tokenizer.count(self.records[record][start:end].decode()) for start, end in merged)
+        return max(0, total - self.margin)
+
+
+def _cost(parts, choices, span_costs, context_floor=None):
     union = frozenset().union(*choices)
-    cost = sum((part.answer_cost_floor for part in parts), Cost())
-    return cost + sum((span_costs[span] for span in union), Cost())
+    assessment = sum(part.answer_cost_floor.internal_tokens for part in parts)
+    cost = Cost(internal_tokens=assessment) + sum((span_costs[span] for span in union), Cost())
+    return replace(cost, returned_context=context_floor(union)) if context_floor is not None else cost
 
 
 def _fits(cost, limit, task_context):
@@ -124,20 +163,21 @@ def _fits(cost, limit, task_context):
             (task_context is None or cost.returned_context + cost.structure <= task_context))
 
 
-def _exhaustive(parts, span_costs, limit, target, task_context=None):
+def _exhaustive(parts, span_costs, limit, target, task_context=None, context_floor=None):
     for selected in combinations(parts, target):
         for choices in product(*(part.bundles for part in selected)):
-            if _fits(_cost(selected, choices, span_costs), limit, task_context):
+            if _fits(_cost(selected, choices, span_costs, context_floor), limit, task_context):
                 yield selected, choices
 
 
-def integer_candidates(parts, span_costs, limit, target, task_context=None):
+def integer_candidates(parts, span_costs, limit, target, task_context=None, context_floor=None):
     """Exact binary program by branch and bound, conditioned on objective >= target.
 
     x[i,b] chooses bundle b for part i, with sum_b x[i,b] <= 1.
     y[s] is 1 iff some selected bundle contains span s. The constraints are
     x[i,b] <= y[s] for s in b and y[s] <= sum_{i,b containing s} x[i,b].
-    Each budget row is sum_s cost[s] y[s] + sum_{i,b} answer_cost[i] x[i,b] <= cap.
+    Additive budgets use sum_s cost[s] y[s] plus certified assessment tokens.
+    With a certified joint context model, C is a function of the selected y.
     The objective is sum x. Descending exact cardinalities yield its optimum first.
     At a branch, y is forced by the union. Nonnegative costs and the remaining
     selectable parts give valid bounds on extensions without a solver dependency.
@@ -150,7 +190,11 @@ def integer_candidates(parts, span_costs, limit, target, task_context=None):
         if not _fits(cost, limit, task_context) or len(selected) + remaining[index] < target:
             return
         if len(selected) == target:
-            yield selected, choices
+            # BPE merges may reduce counts on extensions. Joint context is
+            # therefore checked on complete assignments, never at partial nodes.
+            resolved = replace(cost, returned_context=context_floor(active_spans)) if context_floor else cost
+            if _fits(resolved, limit, task_context):
+                yield selected, choices
             return
         part = parts[index]
         for bundle in part.bundles:
@@ -178,7 +222,8 @@ def _verified(observed, names, spans, budget):
 
 
 def adjudicate(parts, span_costs, budget, runner: WitnessRunner, *,
-               bundle_inventory_complete, floor_provenance, tokenizer_identity):
+               bundle_inventory_complete, floor_provenance, tokenizer_identity,
+               context_floor=None, attempt_sink=None):
     """Require a product witness and a proof excluding larger subsets.
 
     Floors must hold for every construction. Use zero when a lower bound is
@@ -191,6 +236,10 @@ def adjudicate(parts, span_costs, budget, runner: WitnessRunner, *,
         raise ValueError("duplicate part name")
     if any(span not in span_costs for part in parts for bundle in part.bundles for span in bundle):
         raise ValueError("bundle contains an uncosted span")
+    if context_floor is not None and any(cost.returned_context for cost in span_costs.values()):
+        raise ValueError("a joint context model requires zero additive context floors")
+    if any(part.answer_cost_floor.internal_tokens for part in parts) and not floor_provenance.get("assessment"):
+        raise ValueError("an internal per-part floor needs certified assessment provenance")
     method = _exhaustive if len(parts) <= 6 else integer_candidates
     attempt_rows, search = [], []
     best_witness = None
@@ -198,30 +247,15 @@ def adjudicate(parts, span_costs, budget, runner: WitnessRunner, *,
     for target in range(len(parts), -1, -1):
         row = {"cardinality": target, "candidates_tried": 0, "status": "no_candidate"}
         search.append(row)
-        for selected, bundles in method(parts, span_costs, budget.size, target, budget.task_context):
+        for selected, bundles in method(parts, span_costs, budget.size, target, budget.task_context, context_floor):
             row["candidates_tried"] += 1
             names = tuple(part.name for part in selected)
             union = frozenset().union(*bundles)
             bundle_ids = tuple(tuple(sorted(bundle)) for bundle in bundles)
 
-            def constructions():
-                yield {"kind": "exact_identifiers", "identifiers": sorted(union)}
-                yield from runner.alternatives(names, bundle_ids)
-
-            for construction in constructions():
-                try:
-                    actual = runner.run(construction, names, bundle_ids, budget)
-                except OSError as error:
-                    actual = {"outcome": "adapter_io_failure", "error_type": type(error).__name__,
-                              "execution_digest": None}
-                    verified = False
-                else:
-                    verified = _verified(actual, names, union, budget)
-                attempt = {"parts": names, "bundles": bundle_ids, "construction": construction,
-                           "joint_floor": vars(_cost(selected, bundles, span_costs)),
-                           "product": actual, "witness": verified}
-                attempt_rows.append(attempt)
-                if verified:
+            floor = vars(_cost(selected, bundles, span_costs, context_floor))
+            for attempt in _witnesses(runner, names, bundle_ids, union, budget, floor, attempt_rows, attempt_sink):
+                if attempt["witness"]:
                     best_witness = len(attempt_rows) - 1
                     row["status"] = "witness"
                     break
@@ -244,13 +278,15 @@ def adjudicate(parts, span_costs, budget, runner: WitnessRunner, *,
                 uncapped = {key: sum(getattr(cost, key) for cost in span_costs.values())
                             + sum(getattr(part.answer_cost_floor, key) for part in parts)
                             for key in SIZE_COMPONENTS}
+                if context_floor is not None:
+                    uncapped["returned_context"] = context_floor.max_floor
                 single_limits = {name: (Cost(**{**uncapped, name: getattr(budget.size, name)}), None)
                                  for name in SIZE_COMPONENTS}
                 if budget.task_context is not None:
                     single_limits["task_context_C_plus_G"] = (Cost(**uncapped), budget.task_context)
                 row["individually_infeasible"] = [
                     name for name, (cap, task) in single_limits.items()
-                    if next(method(parts, span_costs, cap, target, task), None) is None]
+                    if next(method(parts, span_costs, cap, target, task, context_floor), None) is None]
     lower = len(attempt_rows[best_witness]["parts"]) if best_witness is not None else 0
     known = best_witness is not None and (lower == len(parts) or
                                          bundle_inventory_complete and not unresolved_larger)
@@ -265,7 +301,53 @@ def adjudicate(parts, span_costs, budget, runner: WitnessRunner, *,
             "span_costs": {key: vars(value) for key, value in span_costs.items()},
             "bundle_inventory_complete": bundle_inventory_complete,
             "floor_provenance": floor_provenance, "tokenizer": tokenizer_identity,
+            "context_certificate": context_floor.certificate if context_floor is not None else None,
             "product_adapter": runner.identity}
+
+
+def _witnesses(runner, names, bundle_ids, union, budget, floor, attempts, sink):
+    def constructions():
+        yield {"kind": "exact_identifiers", "identifiers": sorted(union)}
+        yield from runner.alternatives(names, bundle_ids)
+
+    iterator = iter(constructions())
+    while True:
+        actual = None
+        iteration_error = None
+        try:
+            construction = next(iterator)
+            digest(construction)
+        except StopIteration:
+            return
+        except Exception as error:
+            construction = {"kind": "alternatives_error"}
+            iteration_error = error
+        started = {"parts": names, "bundles": bundle_ids, "construction": construction,
+                   "joint_floor": floor}
+        number = len(attempts)
+        if sink is not None:
+            sink(number, "started", started)
+        try:
+            if iteration_error is not None:
+                raise iteration_error
+            actual = runner.run(construction, names, bundle_ids, budget)
+            digest(actual)
+            verified = _verified(actual, names, union, budget)
+        except Exception as error:
+            try:
+                digest(actual)
+            except Exception:
+                actual = None
+            actual = {"outcome": "invalid_or_failed_construction", "error_type": type(error).__name__,
+                      "execution_digest": None, "returned_record": actual}
+            verified = False
+        attempt = {**started, "product": actual, "witness": verified}
+        if sink is not None:
+            sink(number, "finished", attempt)
+        attempts.append(attempt)
+        yield attempt
+        if iteration_error is not None:
+            return
 
 
 def second_sample(rows, *, seed):

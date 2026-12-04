@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import ctypes
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import unicodedata
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import unquote_plus
 
 
 def _overlaps(first, second):
@@ -28,77 +30,146 @@ def _normalized(text):
     return "".join(unicodedata.normalize("NFKC", text).split())
 
 
-def check_leaks(public, oracle):
-    """Search grading representations and two ordered event fragments."""
-    from .records import canonical, digest
-
-    keys = []
-    for key in oracle["answers"]:
-        raw = canonical(key)
-        forms = {
-            "verbatim": raw.decode(),
-            "json_escape": json.dumps(key, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
-            "base64": base64.b64encode(raw).decode().rstrip("="),
-            "base64url": base64.urlsafe_b64encode(raw).decode().rstrip("="),
-            "hex": raw.hex(),
-            "url": quote(raw, safe=""),
-        }
-        for part in key["parts"]:
-            if part["value"] is not None:
-                # A bare value is evidence and can also occur in another workstream.
-                forms[f"answer_field_{part['part']}"] = (
-                    f"answer:{key['question']}:{part['part']}:{part['value']}")
-        keys.append((key, forms))
-
-    def strings(value):
+def _payloads(public):
+    """Text-bearing leaves and explicit grading objects, never routine IDs joined to prose."""
+    def walk(value):
         if isinstance(value, str):
             yield value
         elif isinstance(value, list):
             for item in value:
-                yield from strings(item)
+                yield from walk(item)
         elif isinstance(value, dict):
-            yield canonical(value).decode()
-            for name in sorted(value):
-                yield from strings(value[name])
+            if {"verdict", "parts"} <= value.keys():
+                yield json.dumps(value, ensure_ascii=False)
+            for item in value.values():
+                if isinstance(item, (dict, list, str)):
+                    yield from walk(item)
 
-    events = public["events"]
-    other = {name: value for name, value in public.items() if name != "events"}
-    pieces = [("metadata", list(strings(other)))]
-    for index, event in enumerate(events):
-        pieces.append((index, list(strings(event))))
-    normalized = [(where, [_normalized(piece) for piece in group]) for where, group in pieces]
-    stream = []
-    for event in events:
-        if "prelude" in event:
-            stream.append(_normalized(event["prelude"]["arguments"]["text"]))
-        stream.append(_normalized(event["arguments"].get("text", "")))
-    hits = []
-    for key, forms in keys:
-        for mode, target in forms.items():
-            needle = _normalized(target)
-            for where, group in normalized:
-                if any(needle in piece for piece in group):
-                    hits.append({"key_digest": digest(key), "location": where, "encoding": mode})
-            for i, j in _split_hits(stream, needle):
-                hits.append({"key_digest": digest(key), "location": [i, j], "encoding": mode})
-    return {"detector": "key-leak/1", "public_digest": digest(public), "void": bool(hits),
-            "hits": hits}
+    return list(dict.fromkeys(walk(public)))
 
 
-def _split_hits(events, needle):
-    prefixes = {}
-    for index, text in enumerate(events):
-        # A split starts at a suffix of one event and finishes at a prefix of a later event.
-        for size, earlier in prefixes.items():
-            if text.startswith(needle[size:]):
-                for previous in earlier:
-                    yield previous, index
-        start = text.find(needle[0], max(0, len(text) - len(needle) + 1))
+def _decodings(text):
+    if "%" in text:
+        yield "percent", unquote_plus(text)
+    for run in re.findall(r"[A-Za-z0-9_+/=-]{20,}", text):
+        try:
+            padded = run.rstrip("=")
+            yield "base64", base64.b64decode(
+                padded + "=" * (-len(padded) % 4), altchars=b"-_", validate=True).decode()
+        except (ValueError, UnicodeError, binascii.Error):
+            pass
+        if len(run) % 2 == 0 and re.fullmatch(r"[a-fA-F0-9]+", run):
+            try:
+                yield "hex", bytes.fromhex(run).decode()
+            except UnicodeError:
+                pass
+
+
+def _split_hits(texts, needle):
+    """Match a two-way split with surrounding prose, independent of capture order."""
+    minimum = 12  # avoid treating incidental tiny fragments as a leak
+    if len(needle) < 2 * minimum:
+        return
+    prefixes = []
+    anchor = needle[:minimum]
+    for index, text in texts:
+        start = text.find(anchor)
         while start != -1:
-            fragment = text[start:]
-            if needle.startswith(fragment):
-                prefixes.setdefault(len(fragment), []).append(index)
-            start = text.find(needle[0], start + 1)
+            end = minimum
+            while end < min(len(text) - start, len(needle)) and text[start + end] == needle[end]:
+                end += 1
+            if end < len(needle):
+                prefixes.append((index, end))
+            start = text.find(anchor, start + 1)
+    for first, longest in prefixes:
+        for second, text in texts:
+            if first == second:
+                continue
+            for size in range(min(longest, len(needle) - minimum), minimum - 1, -1):
+                if needle[size:] in text:
+                    yield first, second
+                    break
+
+
+def _structured_key(text, key):
+    """Decode key objects inside prose. Dict equality is independent of field order."""
+    if key["question"] not in text:
+        return False
+    decoder = json.JSONDecoder()
+    for opening in re.finditer(r"\{", text):
+        try:
+            value, _ = decoder.raw_decode(text, opening.start())
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(value, dict) and value.get("question") == key["question"]
+                and value.get("parts") == key["parts"]):
+            return True
+    return False
+
+
+def check_leaks(public, oracle):
+    """Detect private key representations in saves, dialogue, and other input text."""
+    from .records import canonical, digest
+
+    sources = _payloads(public)
+    originals = [(index, _normalized(text)) for index, text in enumerate(sources)]
+    raw_decoded = [(index, encoding, value)
+                   for index, text in enumerate(sources) for encoding, value in _decodings(text)]
+    decoded = [(index, encoding, _normalized(value)) for index, encoding, value in raw_decoded]
+    stream = originals + [(index, value) for index, _, value in decoded]
+    query_text = {q["id"]: _normalized(q["text"]) for q in public.get("questions", [])}
+    hits = set()
+
+    def hit(identity, index, mode):
+        hits.add((identity, tuple(index) if isinstance(index, tuple) else (index,), mode))
+
+    for key in oracle["answers"]:
+        identity = digest(key)
+        raw = canonical(key)
+        representations = {
+            raw.decode(), repr(key), json.dumps(key, ensure_ascii=False),
+            json.dumps(key, ensure_ascii=True), json.dumps(key, ensure_ascii=True, sort_keys=True),
+        }
+        # Encoded fragments can split at positions that are not complete encoding units.
+        split_forms = representations | {
+            base64.b64encode(raw).decode().rstrip("="),
+            base64.urlsafe_b64encode(raw).decode().rstrip("="),
+            raw.hex(), raw.hex().upper(),
+        }
+        normalized = {_normalized(form) for form in representations}
+        private_parts = _normalized(canonical(key["parts"]).decode())
+        qid = key["question"]
+        values = {_normalized(str(part["value"])) for part in key["parts"] if part["value"] is not None}
+        verdict = key["verdict"]
+        markers = values | ({verdict, "None", "null"} if verdict == "absent" else {verdict})
+        qa = query_text.get(qid)
+        near_key = re.compile(re.escape(qid) + r".{0,100}(?:" +
+                              "|".join(map(re.escape, sorted(markers))) + ")", re.I)
+        reverse_key = re.compile("(?:" + "|".join(map(re.escape, sorted(markers))) +
+                                 r").{0,100}" + re.escape(qid), re.I)
+        for index, mode, text in [*((i, "verbatim", t) for i, t in originals), *decoded]:
+            if (any(form in text for form in normalized) or private_parts in text or
+                    near_key.search(text) or reverse_key.search(text) or
+                    qa and any(qa + "A:" + marker in text for marker in markers)):
+                hit(identity, index, mode)
+        for index, mode, text in [*((i, "structured_json", t) for i, t in enumerate(sources)), *raw_decoded]:
+            if _structured_key(text, key):
+                hit(identity, index, mode)
+        for target in sorted(split_forms):
+            for first, second in _split_hits(stream, _normalized(target)):
+                hit(identity, (first, second), "split")
+    # Manifests and full-sized private seeds are also oracle references.
+    extra = [canonical(fact).decode() for fact in oracle.get("facts", [])]
+    if len(str(oracle.get("seed", ""))) >= 24:
+        extra.append(str(oracle["seed"]))
+    for reference in extra:
+        needle = _normalized(reference)
+        for index, text in stream:
+            if needle in text:
+                hit(digest(reference), index, "private_reference")
+    return {"detector": "key-leak/2", "public_digest": digest(public), "void": bool(hits),
+            "hits": [{"key_digest": identity, "location": list(location), "encoding": mode}
+                     for identity, location, mode in sorted(hits)]}
 
 
 # Linux Landlock filesystem access rights. Receiving an already-open FD bypasses
@@ -158,22 +229,30 @@ def _restrict(readable, writable):
         os.close(ruleset_fd)
 
 
-def launch(role, argv, *, public, oracle, readable, writable, env, cwd):
-    """Start one unprivileged component. Caller owns its IPC and approved runtime inputs."""
+def launch(role, argv, *, public, protected, readable, writable, env, cwd, allow_public=False):
+    """Start a component with a role-specific allowlist and the full custody inventory."""
     if role not in {"upmsd", "scripted_agent", "answer_model"}:
         raise ValueError("unrecognized study component")
-    public, oracle = separate(public, oracle)
+    protected = [Path(path).resolve(strict=True) for path in protected]
+    if not protected:
+        raise ValueError("the protected input inventory is required")
+    public = Path(public).resolve(strict=True) if public is not None else None
+    if allow_public and (public is None or role == "answer_model"):
+        raise ValueError("this role cannot receive the public corpus")
     cwd = Path(cwd).resolve(strict=True)
     executable = Path(argv[0])
     if not executable.is_absolute():
         raise ValueError("component executable must be absolute")
-    readable = [public, *(Path(path).resolve(strict=True) for path in readable),
-                executable.resolve(strict=True)]
+    readable = [*(Path(path).resolve(strict=True) for path in readable), executable.resolve(strict=True)]
+    if allow_public:
+        readable.append(public)
     writable = [Path(path).resolve(strict=True) for path in writable]
-    if any(_overlaps(root, oracle) for root in [*readable, *writable, cwd]):
-        raise ValueError("an input root overlaps the oracle")
-    if any(_overlaps(root, public) for root in writable):
-        raise ValueError("the public input store is read-only")
+    accessible = [*readable, *writable, cwd]
+    if any(_overlaps(root, private) for root in accessible for private in protected):
+        raise ValueError("an input root overlaps protected evidence")
+    if public is not None and any(_overlaps(root, public) for root in
+                                  (writable if allow_public else accessible)):
+        raise ValueError("public corpus access is outside the declared role")
     config = json.dumps([[str(path) for path in readable], [str(path) for path in writable]])
     return subprocess.Popen(
         [sys.executable, "-I", "-B", str(Path(__file__).resolve()), config, *argv],

@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
+import json
 from math import floor, fsum, isfinite
 from pathlib import Path
+import re
 
 import numpy as np
 
 from .analysis import clopper_pearson, error_sample_size
-from .records import CLASSES, LANGUAGES, digest, read, write
+from .records import CLASSES, LANGUAGES, canonical, digest, read, write
 
 FREEZE_SCHEMA = {
     "d4_revision": str, "evidence_revision": str, "profile_revision": str,
@@ -37,6 +40,14 @@ SUCCESS_RATES = {"cold_start_success", "u", "u_or_partial"}
 
 def _number(value, *, minimum=0):
     return type(value) in (int, float) and isfinite(value) and value >= minimum
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _hash(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-fA-F]{64}", value) is not None
 
 
 def _schedule(schedule):
@@ -72,19 +83,35 @@ def freeze(record):
     for key, expected in FREEZE_SCHEMA.items():
         value = record.get(key)
         types = expected if isinstance(expected, tuple) else (expected,)
-        if type(value) not in types or isinstance(value, (dict, list, str)) and not value:
+        if (type(value) not in types or isinstance(value, (dict, list)) and not value
+                or isinstance(value, str) and not _text(value)):
             raise ValueError("missing or invalid frozen field " + key)
+    if (not _hash(record["calibration_digest"]) or
+            any(not _text(key) or not _hash(value) for key, value in record["build_hashes"].items())):
+        raise ValueError("build and calibration digests must be SHA-256")
+    for name in ("generator_seeds", "random_seeds"):
+        if any(not _text(key) or type(value) is not int or value < 0
+               for key, value in record[name].items()):
+            raise ValueError("invalid frozen seed")
+    if any(not _text(key) or not _text(value) for key, value in record["generator_versions"].items()):
+        raise ValueError("invalid generator identity")
+    budget = record["context_budget"]
+    if type(budget.get("reference_tokens")) is not int or budget["reference_tokens"] <= 0:
+        raise ValueError("freeze a positive context budget in reference tokens")
+    if any(not isinstance(item, dict) or not item or any(value is None for value in item.values())
+           for item in record["variant_history"]):
+        raise ValueError("variant history entry is empty")
     _schedule(record["attempt_schedule"])
     for name in ("declaration_sample", "retrieval_sample"):
         spec = record[name]
-        if type(spec.get("size")) is not int or spec["size"] <= 0 or type(spec.get("seed")) is not int:
+        if (type(spec.get("size")) is not int or spec["size"] <= 0
+                or type(spec.get("seed")) is not int or spec["seed"] < 0):
             raise ValueError("sample size and seed must be frozen")
     seeds = record["answer_seeds"]
     if len(seeds) != 3 or any(type(seed) is not int for seed in seeds) or len(set(seeds)) != 3:
         raise ValueError("freeze exactly three distinct answer seeds")
     baselines = record["baseline_versions"]
-    if set(baselines) != {"B0", "B1", "B2"} or any(not isinstance(v, str) or not v
-                                                   for v in baselines.values()):
+    if set(baselines) != {"B0", "B1", "B2"} or any(not _text(v) for v in baselines.values()):
         raise ValueError("freeze each baseline identity")
     if not 0 <= record["judge_agreement_limit"] <= 1 or record["bootstrap_seed"] < 0:
         raise ValueError("invalid frozen judge limit or bootstrap seed")
@@ -114,15 +141,56 @@ def freeze(record):
         if any(not _number(class_budget.get(field)) for field in
                ("engine_seconds", "internal_tokens", "returned_context", "structure")):
             raise ValueError("owner class budget is incomplete")
+    expected = _population_keys(record, classes)
+    fields = ("class", "language", "family", "rate")
+    stated = set()
     for population in record["populations"]:
-        fields = ("class", "language", "family", "rate")
-        if not isinstance(population, dict) or any(not isinstance(population.get(key), str)
-                                                  or not population[key] for key in fields):
+        if not isinstance(population, dict) or any(not _text(population.get(key)) for key in fields):
             raise ValueError("incomplete population definition")
-        key = "/".join(population[field] for field in fields)
-        if key not in record["sizes"]:
-            raise ValueError("population size absent")
+        stated.add(tuple(population[field] for field in fields))
+    if (stated != expected or len(stated) != len(record["populations"]) or
+            set(record["sizes"]) != {"/".join(population) for population in expected}):
+        raise ValueError("frozen populations and sizes must cover exactly the declared claims")
+    if "comparative_roster" in record:
+        _check_comparative_roster(record["comparative_roster"])
     return {"valid": True, "record": record, "freeze_digest": digest(record)}
+
+
+def _population_keys(record, classes):
+    scopes = set()
+    for scope in record["claims"]:
+        if not isinstance(scope, dict) or any(not _text(scope.get(key))
+                                               for key in ("class", "language", "family")):
+            raise ValueError("malformed claim scope")
+        cls, lang, family = (scope[key] for key in ("class", "language", "family"))
+        if cls not in classes or lang not in (*LANGUAGES, "*") or family not in (*record["workload_proportions"], "*"):
+            raise ValueError("invalid claim scope")
+        scopes.add((cls, lang, family))
+    if len(scopes) != len(record["claims"]) or not {(cls, "*", "*") for cls in classes} <= scopes:
+        raise ValueError("missing class-wide or duplicate frozen claims")
+    ceiling = {"p_x"} if record["owner_values"]["x_max"] is not None else set()
+    return {(*scope, rate) for scope in scopes for rate in CLASS_RATES[scope[0]] | ceiling}
+
+
+def _check_comparative_roster(roster):
+    from .plant import CATEGORIES
+
+    if not isinstance(roster, list) or not roster:
+        raise ValueError("empty comparative roster")
+    episodes, question_ids = set(), set()
+    for item in roster:
+        if (not isinstance(item, dict) or not _text(item.get("episode")) or item.get("split") != "held_out"
+                or type(item.get("b2_applicable")) is not bool):
+            raise ValueError("invalid comparative episode")
+        counts, ids = item.get("questions"), item.get("question_ids")
+        if (not isinstance(counts, dict) or not isinstance(ids, dict) or not 1 <= len(counts) <= 3
+                or counts.keys() != ids.keys() or counts.keys() - CATEGORIES.keys()
+                or any(type(n) is not int or n <= 0 for n in counts.values())
+                or any(not _text(value) for value in ids.values()) or len(set(ids.values())) != len(ids)
+                or question_ids.intersection(ids.values()) or item["episode"] in episodes):
+            raise ValueError("invalid comparative question inventory")
+        episodes.add(item["episode"])
+        question_ids.update(ids.values())
 
 
 def _indicators(row, x_max):
@@ -297,10 +365,15 @@ def _identities(rows):
     claims = set()
     for row in rows:
         src = row["independence"]
-        sources_by_kind = {"seed": tuple(src.get("seeds", ())), "fact": tuple(src.get("facts", ())),
-                           "session": tuple(src.get("source_sessions", ()))}
+        sources_by_kind = {kind: src.get(key, []) for kind, key in
+                           (("seed", "seeds"), ("fact", "facts"), ("session", "source_sessions"))}
+        if any(not isinstance(values, list) or any(not _text(value) for value in values)
+               for values in sources_by_kind.values()):
+            raise ValueError("invalid independence identities")
+        generated = bool(sources_by_kind["seed"] and sources_by_kind["fact"]) and not sources_by_kind["session"]
+        real = bool(sources_by_kind["session"]) and not (sources_by_kind["seed"] or sources_by_kind["fact"])
         if (row["split"] != "held_out" or row["language"] not in LANGUAGES
-                or not any(sources_by_kind.values())):
+                or not (generated or real)):
             raise ValueError("a counted request needs a fresh held-out unit and provenance")
         episode = row["episode"]
         if episode in units and units[episode] != src:
@@ -383,7 +456,7 @@ class Lineage:
             previous = previous_plan["plan"]["freeze"]
             if previous["owner_values"] != plan["freeze"]["owner_values"]:
                 change = plan.get("owner_change", {})
-                if (not change.get("reason") or not change.get("owner_record")
+                if (not _text(change.get("reason")) or not _text(change.get("owner_record"))
                         or change.get("after_result_digest") != digest(previous_result)):
                     raise ValueError("changed limits need owner reason and triggering results")
         record = {"attempt": number, "alpha": alpha, "plan": plan, "requirements": requirements,
@@ -398,19 +471,42 @@ class Lineage:
             raise ValueError("only the latest open attempt may be evaluated, once")
         plan, _ = history[-1]
         out_path = self.root / f"{number:08}.result.json"
-        report = {"attempt": number, "plan_digest": digest(plan), "items": rows,
-                  "input_digest": digest(rows), "alpha": plan["alpha"], "accepted_classes": [],
+        # Preserve wrong/nonfinite JSON as private input. Claim the attempt before
+        # validation or evaluation, and refuse any retry if interrupted thereafter.
+        serialization_error = None
+        try:
+            raw = json.dumps(rows, ensure_ascii=True, separators=(",", ":"), allow_nan=True).encode()
+        except Exception as error:
+            serialization_error = type(error).__name__
+            raw = canonical({"input_serialization_error": serialization_error})
+        try:
+            with (self.root / f"{number:08}.input.json").open("xb") as stream:
+                stream.write(raw)
+        except FileExistsError:
+            raise ValueError("attempt already received an input")
+        receipt = {"attempt": number, "plan_digest": digest(plan),
+                   "input_digest": hashlib.sha256(raw).hexdigest(),
+                   "input_representation": "serialization_error" if serialization_error else "rows_json"}
+        write(self.root / f"{number:08}.receipt.json", receipt)
+        report = {**receipt, "alpha": plan["alpha"], "accepted_classes": [],
                   "schedule": base["schedule"], "earlier_attempts": [{"attempt": earlier["attempt"], "alpha": earlier["alpha"],
                                         "status": earlier["status"], "result_digest": digest(earlier),
                                         "accepted_classes": earlier["accepted_classes"]}
                                        for _, earlier in history[:-1]]}
         try:
-            report.update(self._evaluate(plan, rows))
-        except (KeyError, ValueError, TypeError, OverflowError) as error:
-            # Keep malformed and failed attempts as records, without echoing supplied content.
-            report.update(status="invalid_attempt", error_type=type(error).__name__)
-        write(out_path, report)
-        return report
+            if serialization_error:
+                raise ValueError("rows could not be serialized")
+            canonical(rows)
+            evaluated = {**report, "items": rows}
+            try:
+                evaluated.update(self._evaluate(plan, rows))
+            except Exception as error:
+                evaluated.update(status="invalid_attempt", error_type=type(error).__name__)
+            canonical(evaluated)
+        except Exception as error:
+            evaluated = {**report, "status": "invalid_attempt", "error_type": type(error).__name__}
+        write(out_path, evaluated)
+        return evaluated
 
     @staticmethod
     def _evaluate(plan, rows):

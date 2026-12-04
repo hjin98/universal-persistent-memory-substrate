@@ -1,7 +1,8 @@
 """Primary comparative analysis, exact bounds and development calibration."""
 from __future__ import annotations
 
-from math import exp, fsum, isfinite, lgamma, log, log1p
+from fractions import Fraction
+from math import exp, fsum, isfinite, lcm, lgamma, log, log1p
 from statistics import NormalDist
 
 import numpy as np
@@ -16,55 +17,73 @@ RESAMPLES = 10000
 NORMAL = NormalDist()
 
 
-def bca(differences, *, seed):
-    """95% BCa interval for the mean paired difference, resampling whole units.
+def bca(differences, *, seed, denominator=1):
+    """Paired 95% BCa on whole units with exact resample totals and mid-ranks.
 
-    Bias correction is Phi^-1(bootstrap fraction strictly below observed mean).
-    Acceleration is the standardized third moment of leave-one-unit-out influence.
-    Both endpoints use the BCa transform of 0.025 and 0.975.
+    Comparative inputs are integer scores with a common denominator. The bias
+    correction takes half the ties. Acceleration uses jackknife influences
+    proportional to n*x_i - sum(x). Only the BCa probability transform uses
+    floating point. Interpolate the integer order statistics before scaling.
     """
-    if type(seed) is not int or seed < 0:
-        raise ValueError("a nonnegative bootstrap seed is required")
-    if not all(isfinite(item) for item in differences):
-        raise ValueError("nonfinite difference")
-    n = len(differences)
-    mean = fsum(differences) / n if n else None
-    result = {"mean": mean, "n": n, "interval": None, "seed": seed,
+    if type(seed) is not int or seed < 0 or type(denominator) is not int or denominator <= 0:
+        raise ValueError("invalid bootstrap seed or score denominator")
+    ratios = [Fraction(str(item)) / denominator for item in differences]
+    common = lcm(*(item.denominator for item in ratios))
+    totals = [int(item * common) for item in ratios]
+    n = len(totals)
+    total = sum(totals)
+    mean = float(Fraction(total, n * common)) if n else None
+    result = {"mean": mean, "n": n, "interval": None, "exact_interval": None, "seed": seed,
               "resamples": RESAMPLES, "resamples_executed": 0, "reason": None}
-    if n < 2 or all(item == differences[0] for item in differences):
-        result["reason"] = "too_few_units" if n < 2 else "zero_jackknife_variation"
+    if not n:
+        result["reason"] = "too_few_units"
         return result
-    values = np.asarray(differences, dtype=float)
+    if all(item == totals[0] for item in totals):
+        constant = ratios[0]
+        result.update(interval=[mean, mean], reason="degenerate",
+                      exact_interval=[[constant.numerator, constant.denominator]] * 2)
+        return result
+    dtype = np.int64 if n * max(map(abs, totals)) <= np.iinfo(np.int64).max else object
+    values = np.asarray(totals, dtype=dtype)
     randomizer = np.random.Generator(np.random.PCG64(seed))
-    # Bound scratch memory independently of the number of resamples.
     bootstrap = np.concatenate([
-        values[randomizer.integers(n, size=(min(256, RESAMPLES - i), n))].mean(axis=1)
+        values[randomizer.integers(n, size=(min(256, RESAMPLES - i), n))].sum(axis=1)
         for i in range(0, RESAMPLES, 256)
     ])
-    # Compare paired means at floating-point precision, treating numerical ties
-    # as ties rather than bias induced only by the summation order.
-    tolerance = 4 * np.finfo(float).eps * max(abs(item) for item in differences)
-    below = np.count_nonzero(bootstrap < mean - tolerance) / RESAMPLES
+    less = np.count_nonzero(bootstrap < total)
+    tied = np.count_nonzero(bootstrap == total)
+    rank = (2 * less + tied) / (2 * RESAMPLES)
     result["resamples_executed"] = RESAMPLES
-    if not 0 < below < 1:
+    if not 0 < rank < 1:
         result["reason"] = "unbounded_bias_correction"
         return result
-    bias = NORMAL.inv_cdf(below)
-    influence = values - mean  # proportional to mean(jackknife means) - individual jackknife mean
-    scale = max(abs(influence))
-    influence = influence / scale
-    acceleration = float(np.sum(influence**3) / (6 * np.sum(influence**2)**1.5))
-    levels = []
+    bias = NORMAL.inv_cdf(rank)
+    influence = [n * value - total for value in totals]
+    scale = max(map(abs, influence))
+    centered = [value / scale for value in influence]
+    acceleration = fsum(x**3 for x in centered) / (6 * fsum(x*x for x in centered)**1.5)
+    ranked = sorted(map(int, bootstrap))
+    levels, endpoints = [], []
     for level in (0.025, 0.975):
         adjusted = bias + NORMAL.inv_cdf(level)
-        denominator = 1 - acceleration * adjusted
-        if denominator <= 0:
+        correction = 1 - acceleration * adjusted
+        if correction <= 0:
             result["reason"] = "bca_pole"
             return result
-        levels.append(NORMAL.cdf(bias + adjusted / denominator))
-    result["interval"] = [float(value) for value in np.quantile(bootstrap, levels)]
+        probability = NORMAL.cdf(bias + adjusted / correction)
+        levels.append(probability)
+        location = Fraction.from_float(probability * (RESAMPLES - 1))
+        low = int(location)
+        high = min(low + 1, RESAMPLES - 1)
+        endpoints.append((ranked[low] + (location - low) * (ranked[high] - ranked[low])) / (n * common))
+    result["interval"] = list(map(float, endpoints))
+    result["exact_interval"] = [[value.numerator, value.denominator] for value in endpoints]
     result["adjusted_quantiles"] = levels
     return result
+
+
+def _interval(result):
+    return [Fraction(*part) for part in result["exact_interval"]] if result["exact_interval"] else None
 
 
 def _episode_scores(episode, answer_seeds):
@@ -100,57 +119,80 @@ def _episode_scores(episode, answer_seeds):
             outcomes = [run["outcomes"][category] for run in runs]
             if any(len(parts) != count or not set(parts).issubset(RUBRIC) for parts in outcomes):
                 raise ValueError("judgments do not match part inventory or rubric")
-            scores[system][category] = sum(set(parts).issubset(SUCCESS) for parts in outcomes) / 3
+            scores[system][category] = sum(set(parts).issubset(SUCCESS) for parts in outcomes)
     return scores, exclusions
 
 
-def comparative(episodes, *, answer_seeds, bootstrap_seed, expected_episodes, context_budget):
-    """One all-parts completion per question; mean within repetition and episode."""
-    if len(answer_seeds) != 3 or len(set(answer_seeds)) != 3 or any(
-            type(seed) is not int for seed in answer_seeds):
-        raise ValueError("three distinct fixed repetition seeds are required")
-    if (type(expected_episodes) is not int or expected_episodes <= 0 or len(episodes) > expected_episodes
-            or not isinstance(context_budget, dict) or not context_budget):
-        raise ValueError("invalid fixed episode population")
+def comparative(episodes, *, freeze_record, freeze_digest):
+    """Test fixed result rows against the independently frozen study roster."""
+    from .qualification import freeze
+
+    frozen = freeze(freeze_record)
+    if freeze_digest != frozen["freeze_digest"] or "comparative_roster" not in freeze_record:
+        raise ValueError("comparative freeze or roster is unbound")
+    roster = {item["episode"]: item for item in freeze_record["comparative_roster"]}
+    answer_seeds = freeze_record["answer_seeds"]
+    bootstrap_seed = freeze_record["bootstrap_seed"]
+    context_budget = freeze_record["context_budget"]
+    expected_episodes = len(roster)
+    by_id = {item["episode"]: item for item in episodes}
+    if len(by_id) != len(episodes) or not by_id.keys() <= roster.keys():
+        raise ValueError("duplicated or unfrozen episode")
     rows = []
-    if len({item["episode"] for item in episodes}) != len(episodes):
-        raise ValueError("duplicate episode")
-    for item in episodes:
+    for key, frozen_episode in roster.items():
+        if key not in by_id:
+            continue
+        item = by_id[key]
         if (item["split"] != "held_out" or type(item["invariants_pass"]) is not bool
-                or item["context_budget"] != context_budget):
-            raise ValueError("comparative analysis needs held-out rows and invariant outcomes")
+                or item["context_budget"] != context_budget
+                or any(item.get(field) != frozen_episode[field] for field in ("questions", "question_ids"))):
+            raise ValueError("result differs from the frozen comparative roster or settings")
+        b2 = item["systems"].get("B2", [])
+        reported_na = isinstance(b2, dict) and bool(b2.get("not_applicable_reason"))
+        if reported_na == frozen_episode["b2_applicable"]:
+            raise ValueError("B2 applicability differs from the frozen fit decision")
         scores, exclusions = _episode_scores(item, answer_seeds)
-        means = {system: fsum(categories.values()) / len(categories) if categories else None
+        # 18 is divisible by 3 repetitions times any permitted category count (1–3).
+        means = {system: sum(categories.values()) * (6 // len(categories)) if categories else None
                  for system, categories in scores.items()}
-        rows.append({"source": item, "scores": scores, "means": means, "exclusions": exclusions})
+        rows.append({"source": item, "completion_counts": scores,
+                     "scores": {system: {c: x / 3 for c, x in values.items()}
+                                for system, values in scores.items()},
+                     "mean_units": means, "means": {name: value / 18 if value is not None else None
+                                                    for name, value in means.items()},
+                     "exclusions": exclusions})
     descriptive = {}
     for baseline in ("B0", "B1", "B2"):
-        differences = [row["means"]["UPMS"] - row["means"][baseline] for row in rows
-                       if row["means"]["UPMS"] is not None and row["means"][baseline] is not None]
-        descriptive[baseline] = bca(differences, seed=bootstrap_seed)
+        differences = [row["mean_units"]["UPMS"] - row["mean_units"][baseline] for row in rows
+                       if row["mean_units"]["UPMS"] is not None and row["mean_units"][baseline] is not None]
+        descriptive[baseline] = bca(differences, seed=bootstrap_seed, denominator=18)
     primary = descriptive["B1"]
     category_reports = {}
     for category in CATEGORIES:
-        relevant = [row for row in rows if category in row["source"]["questions"]]
+        population = sum(category in item["questions"] for item in roster.values())
         results = {}
         for baseline in ("B0", "B1", "B2"):
-            paired = [(row["scores"][baseline][category], row["scores"]["UPMS"][category])
-                      for row in relevant
-                      if category in row["scores"][baseline] and category in row["scores"]["UPMS"]]
-            snapshot = bca([b - p for b, p in paired], seed=bootstrap_seed)
-            snapshot["baseline_mean"] = fsum(b for b, _ in paired) / len(paired) if paired else None
+            paired = [(scores[baseline][category], scores["UPMS"][category])
+                      for row in rows if category in (scores := row["completion_counts"])[baseline]
+                      and category in scores["UPMS"]]
+            snapshot = bca([b - p for b, p in paired], seed=bootstrap_seed, denominator=3)
+            total = sum(b for b, _ in paired)
+            snapshot["baseline_completion_total"] = total
+            snapshot["baseline_mean"] = total / (3 * len(paired)) if paired else None
             results[baseline] = snapshot
-        available = [system for system, result in results.items() if result["n"]]
-        best_mean = max((results[system]["baseline_mean"] for system in available), default=None)
-        best = [system for system in available if results[system]["baseline_mean"] == best_mean]
-        upper = [results[system]["interval"][1] if results[system]["interval"] else None
-                 for system in best]
-        category_reports[category] = {"population": len(relevant), "baselines": results,
-                                      "best": best, "upper_end": max(upper) if upper and None not in upper else None,
-                                      "shown": len(relevant) >= 10 and bool(upper) and
-                                      all(x is not None and x <= 0.05 for x in upper)}
-    interval = primary["interval"]
-    complete = len(rows) == expected_episodes and not any(
+        full = [system for system, result in results.items() if result["n"] == population and population]
+        best_total = max((results[system]["baseline_completion_total"] for system in full), default=None)
+        best = [system for system in full if results[system]["baseline_completion_total"] == best_total]
+        intervals = [_interval(results[system]) for system in full]
+        upper = [interval[1] if interval else None for interval in intervals]
+        category_reports[category] = {"population": population, "baselines": results,
+                                      "full_baselines": full, "best": best,
+                                      "upper_end": float(max(upper)) if upper and None not in upper else None,
+                                      "shown": population >= 10 and bool(upper) and
+                                      all(x is not None and x <= Fraction(1, 20) for x in upper)}
+    interval = _interval(primary)
+    missing = sorted(roster.keys() - by_id.keys())
+    complete = not missing and not any(
         not gap.get("expected_non_applicable") for row in rows for gap in row["exclusions"])
     invariant_failure = any(not row["source"]["invariants_pass"] for row in rows)
     if invariant_failure or complete and interval and interval[1] < 0:
@@ -164,6 +206,7 @@ def comparative(episodes, *, answer_seeds, bootstrap_seed, expected_episodes, co
             "categories": category_reports, "regression_margin": 0.05, "complete": complete,
             "invariant_failure": invariant_failure, "expected_episodes": expected_episodes,
             "answer_seeds": answer_seeds, "items": rows, "input_digest": digest(episodes),
+            "freeze_digest": freeze_digest, "missing_episodes": missing,
             "context_budget": context_budget, "numpy_version": np.__version__}
 
 

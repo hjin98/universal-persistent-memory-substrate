@@ -14,17 +14,20 @@ from .records import VERSION, evidence, write
 
 
 def _kstar(*, parts, budget, span_text, tokenizer_path, internal_floors, structure_floors, returned_context_floors,
-           floor_provenance, bundle_inventory_complete, adapter):
+           floor_provenance, bundle_inventory_complete, adapter, attempt_sink, certified_context=None):
     costs, identity = kstar.bound_span_costs(
         span_text, tokenizer_path=tokenizer_path, internal_floors=internal_floors,
         structure_floors=structure_floors, returned_context_floors=returned_context_floors,
     )
     parts = [kstar.Part(part["name"], tuple(map(frozenset, part["bundles"])),
                         kstar.Cost(**part["answer_cost_floor"])) for part in parts]
+    floor = (kstar.ContextFloor(span_text, tokenizer_path=tokenizer_path, **certified_context)
+             if certified_context is not None else None)
     return kstar.adjudicate(parts, costs, kstar.Budget(kstar.Cost(**budget["size"]), budget["engine_seconds"],
                                                       budget["task_context"]),
                             adapter, bundle_inventory_complete=bundle_inventory_complete,
-                            floor_provenance=floor_provenance, tokenizer_identity=identity)
+                            floor_provenance=floor_provenance, tokenizer_identity=identity,
+                            context_floor=floor, attempt_sink=attempt_sink)
 
 
 OPERATIONS = {
@@ -49,7 +52,7 @@ def _adapter(name):
     return getattr(importlib.import_module(module), symbol)
 
 
-def _generate(packet, public_dir, oracle_dir):
+def _generate(packet, public_dir, oracle_dir, questions_dir):
     # Fixed comparative population; supplementary bench/qualification sizes come from a plan.
     if packet["purpose"] == "comparative":
         sizes = {"development": 100, "held_out": 100, "category_minimum": 10, "bench": False}
@@ -58,9 +61,9 @@ def _generate(packet, public_dir, oracle_dir):
         sizes["bench"] = packet["purpose"] == "bench"
     else:
         raise ValueError("invalid corpus purpose")
-    pairs = plant.episodes(packet["seed"], **sizes)
+    pairs = plant.episodes(packet["seed"], purpose=packet["purpose"], **sizes)
     plant.write_stores(public_dir, oracle_dir, pairs, seed=packet["seed"],
-                       configuration={**packet, **sizes})
+                       configuration={**packet, **sizes}, questions_dir=questions_dir)
 
 
 def main(argv=None):
@@ -70,6 +73,7 @@ def main(argv=None):
     generator.add_argument("input", type=Path)
     generator.add_argument("public", type=Path)
     generator.add_argument("oracle", type=Path)
+    generator.add_argument("--questions", type=Path, required=True)
     generator.add_argument("--input-manifest", type=Path, required=True)
     for name in (*OPERATIONS, "lineage-init", "lineage-enroll", "lineage-assess"):
         command = sub.add_parser(name)
@@ -84,6 +88,7 @@ def main(argv=None):
     if args.action == "generate":
         isolation.separate(args.public, run)
         isolation.separate(args.oracle, run)
+        isolation.separate(args.questions, run)
     run.mkdir(mode=0o700)
     write(run / "manifest.json", {
         "operation": args.action, "version": VERSION, "input_sha256": hashlib.sha256(raw).hexdigest(),
@@ -92,12 +97,15 @@ def main(argv=None):
                            for file in sorted(Path(__file__).resolve().parent.glob("*.py"))},
     })
     try:
-        # The private copy preserves rows, attempts, exclusions and all input choices for review.
-        with (run / "input.json").open("xb") as stream:
-            stream.write(raw)
+        # Non-generator commands write to a protected run directory.
+        if args.action != "generate":
+            with (run / "input.json").open("xb") as stream:
+                stream.write(raw)
         packet = json.loads(raw)
         if args.action == "generate":
-            _generate(packet, args.public, args.oracle)
+            _generate(packet, args.public, args.oracle, args.questions)
+            with (args.oracle / "input.json").open("xb") as stream:
+                stream.write(raw)
             result = {"completed": True, "generator": plant.GENERATOR}
         elif args.action == "lineage-init":
             lineage = qualification.Lineage(packet.pop("root"))
@@ -108,13 +116,21 @@ def main(argv=None):
         elif args.action == "lineage-assess":
             result = qualification.Lineage(packet["root"]).assess(packet["number"], packet["rows"])
         else:
+            if args.action == "compare" and len(packet["freeze_record"]["comparative_roster"]) != 100:
+                raise ValueError("the comparative procedure requires 100 frozen episodes")
             if args.action == "kstar":
                 packet["adapter"] = _adapter(args.adapter)
+                journal = run / "attempts"
+                journal.mkdir(mode=0o700)
+                packet["attempt_sink"] = lambda number, stage, item: write(
+                    journal / f"{number:08}.{stage}.json", item)
             if args.action == "kstar-inventory":
                 packet["judge"] = _adapter(args.adapter)
             if args.action == "retrieval-report":
                 packet["reference_matcher"] = _adapter(args.adapter)
             result = OPERATIONS[args.action](**packet)
+        if args.action == "plant-audit":
+            (run / "review.md").write_text(plant.audit_markdown(result))
         write(run / "result.json", result)
     except Exception as error:
         # A run manifest shows its failure. Do not print input fragments in a diagnostic.

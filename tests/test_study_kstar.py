@@ -5,7 +5,7 @@ from pathlib import Path
 import random
 import unittest
 
-from tools.study.kstar import (Budget, Cost, Part, adjudicate, bound_span_costs,
+from tools.study.kstar import (Budget, ContextFloor, Cost, Part, adjudicate, bound_span_costs,
                                disagreement, integer_candidates, inventory, second_sample)
 from tools.study.records import digest
 
@@ -29,16 +29,16 @@ class FixtureProduct:
                 "execution_digest": digest([construction, list(parts), bundles])}
 
 
-def run(parts, costs, compute, *, limit=Cost(107, 1000, 1000), complete=True, task=None):
+def run(parts, costs, compute, *, limit=Cost(107, 1000, 1000), complete=True, task=None, **kwargs):
     product_adapter = FixtureProduct(compute)
     result = adjudicate(parts, costs, Budget(limit, 1, task), product_adapter,
                         bundle_inventory_complete=complete, floor_provenance={"fixture": "fixed"},
-                        tokenizer_identity="fixture")
+                        tokenizer_identity="fixture", **kwargs)
     return result, product_adapter.calls
 
 
-def part(name, *bundles, answer=0):
-    return Part(str(name), tuple(frozenset(bundle) for bundle in bundles), Cost(answer))
+def part(name, *bundles):
+    return Part(str(name), tuple(frozenset(bundle) for bundle in bundles))
 
 
 class KStarCases(unittest.TestCase):
@@ -53,11 +53,20 @@ class KStarCases(unittest.TestCase):
                                               "absent": [], "planted": [["c"]]})
 
     def test_6_4_seven_parts_share_100_token_fragment(self):
-        parts = [part(i, "x", answer=1) for i in range(7)]
-        result, _ = run(parts, {"x": Cost(100)}, lambda *_: (0.1, Cost(107), True))
-        self.assertEqual(result["method"], "integer_branch_and_bound")
-        self.assertEqual(result["kstar"], 7)
-        self.assertEqual(result["attempts"][0]["joint_floor"]["returned_context"], 107)
+        parts = [part(i, "x") for i in range(7)]
+        for cap in (100, 107):
+            result, _ = run(parts, {"x": Cost(100)}, lambda *_: (0.1, Cost(100), True), limit=Cost(cap, 1, 1))
+            self.assertEqual(result["method"], "integer_branch_and_bound")
+            self.assertEqual(result["kstar"], 7)
+            self.assertEqual(result["attempts"][0]["joint_floor"]["returned_context"], 100)
+
+    def test_6_4_prose_cannot_charge_context_or_structure(self):
+        for floor in (Cost(returned_context=1), Cost(structure=1)):
+            with self.assertRaises(ValueError):
+                Part("a", (frozenset("x"),), floor)
+        assessed = Part("a", (frozenset("x"),), Cost(internal_tokens=1))
+        with self.assertRaises(ValueError):
+            run([assessed], {"x": Cost(100)}, lambda *_: (0.1, Cost(100), True))
 
     def test_6_4_alternative_bundle_costs(self):
         parts = [part("a", "x", "y"), part("b", "y")]
@@ -157,7 +166,72 @@ class KStarCases(unittest.TestCase):
         costs, identity = bound_span_costs({"a": "An answer.", "b": "中文测试"}, tokenizer_path=tokenizer,
                                            internal_floors={"a": 0, "b": 1}, structure_floors={"a": 1, "b": 0})
         self.assertTrue(identity.startswith("o200k_base/tiktoken-0.14.0/"))
-        self.assertEqual(costs, {"a": Cost(3, 0, 1), "b": Cost(2, 1, 0)})
+        self.assertEqual(costs, {"a": Cost(0, 0, 1), "b": Cost(0, 1, 0)})
+        floor = ContextFloor({"a": "An answer.", "b": "中文测试"}, tokenizer_path=tokenizer,
+                             records={"one": "An answer.", "two": "中文测试"},
+                             ranges={"a": ("one", 0, 10), "b": ("two", 0, 12)},
+                             margin=1, certificate="fixture")
+        self.assertEqual(floor({"a", "b"}), 4)
+
+    def test_6_4_overlapping_and_adjacent_ranges_do_not_overcharge(self):
+        from upms.refsize import ReferenceTokens
+
+        path = Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer" / "o200k_base.tiktoken"
+        tokenizer = ReferenceTokens(path)
+        left, right = "The deployment job.\n", "\n- Keep the report."
+        text = left + right
+        cap = tokenizer.count(text)
+        self.assertGreater(tokenizer.count(left) + tokenizer.count(right), cap)
+        spans = {"left": left, "right": right, "all": text}
+        layout = ContextFloor(spans, tokenizer_path=path, records={"r": text},
+                              ranges={"left": ("r", 0, len(left)), "right": ("r", len(left), len(text)),
+                                      "all": ("r", 0, len(text))}, margin=0, certificate="fixture")
+        self.assertEqual(layout({"left", "right"}), cap)
+        self.assertEqual(layout({"left", "all", "right"}), cap)
+        result, _ = run([part(i, {name}) for i, name in enumerate(("left", "right", "all"))],
+                        dict.fromkeys(spans, Cost()), lambda *_: (0.1, Cost(cap), True),
+                        limit=Cost(cap, 1, 1), context_floor=layout)
+        self.assertEqual(result["kstar"], 3)
+
+    def test_6_4_witness_must_obey_returned_context_cap(self):
+        result, _ = run([part("a", "x")], {"x": Cost()},
+                        lambda _, names, __: (0.1, Cost(108 if names else 0), True))
+        self.assertEqual(result["kstar"], "unknown")
+        self.assertFalse(result["attempts"][0]["witness"])
+
+    def test_6_4_witness_must_release_evidence(self):
+        class OmitsSpan(FixtureProduct):
+            def run(self, *args):
+                return {**super().run(*args), "released_spans": []}
+
+        runner = OmitsSpan(lambda *_: (0.1, Cost(), True))
+        result = adjudicate([part("a", "x")], {"x": Cost()}, Budget(Cost(100, 1, 1), 1), runner,
+                            bundle_inventory_complete=True, floor_provenance={"fixture": True},
+                            tokenizer_identity="fixture")
+        self.assertFalse(result["attempts"][0]["witness"])
+        self.assertEqual(result["kstar"], "unknown")
+
+    def test_6_4_witness_adapter_errors_preserve_started_and_finished_attempts(self):
+        events = []
+        class Failing(FixtureProduct):
+            def run(self, *args):
+                result = super().run(*args)
+                if len(self.calls) == 1:
+                    result.pop("engine_seconds")
+                else:
+                    raise RuntimeError("fixture adapter error")
+                return result
+
+        runner = Failing(lambda *_: (0.1, Cost(), True))
+        result = adjudicate([part("a", "x")], {"x": Cost()}, Budget(Cost(100, 1, 1), 1), runner,
+                            bundle_inventory_complete=True, floor_provenance={"fixture": True},
+                            tokenizer_identity="fixture",
+                            attempt_sink=lambda number, stage, item: events.append((number, stage, item)))
+        self.assertEqual(result["kstar"], "unknown")
+        self.assertEqual(len(events), 2 * len(runner.calls))
+        self.assertEqual([stage for _, stage, _ in events], ["started", "finished"] * len(runner.calls))
+        self.assertEqual([r["product"]["error_type"] for r in result["attempts"]][:2],
+                         ["KeyError", "RuntimeError"])
 
     def test_6_4_stratified_second_adjudicator_and_visible_resolution(self):
         rows = [{"language": "en", "class": "recall", "index": i} for i in range(10)]

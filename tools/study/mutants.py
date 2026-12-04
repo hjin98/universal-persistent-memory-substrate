@@ -39,62 +39,54 @@ add("fact_count_bounds", "plant", "randomizer.randint(10, 40)", "randomizer.rand
 add("missing_fact_kind", "plant", "randomizer.choice(tuple(KINDS))",
     'randomizer.choice(tuple(kind for kind in KINDS if kind != "deletion"))',
     "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
-add("missing_distractor", "plant", "enumerate(alternatives):", "enumerate(alternatives[:-1]):",
-    "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
-add("question_omitted", "plant", "\n    for index, category in enumerate(categories):",
-    "\n    for index, category in enumerate(categories[:-1]):",
-    "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
+add('missing_distractor', 'plant', '"events": events, "questions": questions',
+    '"events": events[:-1], "questions": questions', 'plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds')
+add('question_omitted', 'plant', 'for i, category in enumerate(categories):',
+    'for i, category in enumerate(categories[:-1]):', 'plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds')
 add("rounded_down_absence", "plant", "math.ceil(len(candidates) / 10)", "len(candidates) // 10",
     "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
 add("raw_turn_capture", "plant", 'operation = "upms_save_note"', 'operation = "capture_turn"',
     "plant.PlantCases.test_6_6_products_match_capture_and_distractors")
-add("surface_answer_marker", "plant", 'text += f" ({issue})"',
-    'text += f" ({issue})" + (" [reference]" if relative == 0 else "")',
-    "plant.PlantCases.test_6_6_products_match_capture_and_distractors")
-add("shared_episode_seed", "plant", "int(digest([seed, GENERATOR, split, index]), 16)", "seed",
-    "plant.PlantCases.test_6_1_category_coverage_and_split")
-add("hash_order", "plant", "lang, sorted(group), absent[index], bench",
-    "lang, list(group), absent[index], bench", "plant.PlantCases.test_6_3_process_and_hash_seed_stability")
+add('surface_answer_marker', 'plant', 'text=text + f" ({issue})",',
+    'text=text + f" ({issue})" + (" [reference]" if phase == "signed" else ""),', 'plant.PlantCases.test_6_6_products_match_capture_and_distractors')
+add('shared_episode_seed', 'plant', 'int(digest([seed, GENERATOR, stream, split, index]), 16)',
+    'seed', 'plant.PlantCases.test_6_1_category_coverage_and_split')
+add('hash_order', 'plant', 'sorted(group), absent[index], bench',
+    'list(group), absent[index], bench', 'plant.PlantCases.test_6_3_process_and_hash_seed_stability')
 add("bench_structured_share", "plant", "math.ceil(0.4 * 4 * count)", "math.ceil(0.2 * 4 * count)",
     "plant.PlantCases.test_6_10_structured_bench_targets_and_language")
 add("bench_evidence_offsets", "plant", '"start_byte": start,', '"start_byte": 0,',
     "plant.PlantCases.test_6_10_structured_bench_targets_and_language")
-add("omit_distractor_acts", "plant", "if kind in tuple(KINDS)[:5]:", "if relative == 0 and kind in tuple(KINDS)[:5]:",
-    "plant.PlantCases.test_6_9_acts_include_other_workstreams")
-add("correction_targets_latest_note", "plant", 'values = [fact["prior_capture"], fact["value"]]',
-    'values = [fact["span"]["event"], fact["value"]]',
-    "plant.PlantCases.test_6_6_lifecycle_sources_and_same_label_scope_foils")
-add("scope_foils_use_different_labels", "plant", 'if "scope_isolation" in categories:',
-    "if False:", "plant.PlantCases.test_6_6_lifecycle_sources_and_same_label_scope_foils")
+add('omit_confirmed_acts', 'plant', 'if kind in tuple(KINDS)[:5]:',
+    'if kind == "decision":', 'plant.PlantCases.test_6_9_coordination_acts_are_confirmed_actions')
+add('correction_requires_capture_uuid', 'plant', 'values = [previous, current] if category',
+    'values = [(fact["prior_span"]["event"], fact["prior_span"]), current] if category', 'plant.PlantCases.test_6_6_transcript_support_lifecycle_order_and_multi_session_questions')
+add('foils_use_different_subject', 'plant', 'body = _phrasing(randomizer, kind, label, phase, value, loc)',
+    'body = _phrasing(randomizer, kind, label if phase == "signed" else "Other subject", phase, value, loc)', 'plant.PlantCases.test_6_6_products_match_capture_and_distractors')
 add("audit_failure_ignored", "plant", '"void_version": bool(failures)', '"void_version": False',
     "plant.PlantCases.test_6_3_human_audit_self_contained_and_void")
-add("publish_leaky_episode", "plant", 'if not leak["void"]:\n            available.append(public)',
-    "if True:\n            available.append(public)", "plant.IsolationCases.test_6_3_verbatim_key_excludes_episode")
-add("encoded_key_missed", "isolation", "for mode, target in forms.items():",
-    'for mode, target in forms.items():\n            if mode.startswith("base64"):\n                continue',
-    "plant.IsolationCases.test_6_3_encoded_key")
-add("split_key_missed", "isolation", "for i, j in _split_hits(stream, needle):", "for i, j in ():",
-    "plant.IsolationCases.test_6_3_split_key")
-add("legitimate_fact_voided", "isolation", "keys.append((key, forms))",
-    'forms["legitimate"] = oracle["facts"][0]["statement"]\n        keys.append((key, forms))',
-    "plant.IsolationCases.test_6_3_legitimate_fact_is_not_leak")
+add('publish_leaky_episode', 'plant', 'if not leak["void"]:\n            fields',
+    'if True:\n            fields', 'plant.IsolationCases.test_6_3_verbatim_key_excludes_episode')
+add('encoded_key_missed', 'isolation', 'for index, text in enumerate(sources) for encoding, value in _decodings(text)]',
+    'for index, text in enumerate(sources) for encoding, value in ()]', 'plant.IsolationCases.test_6_3_encoded_key')
+add('split_key_missed', 'isolation', 'for first, second in _split_hits(stream, _normalized(target)):',
+    'for first, second in ():', 'plant.IsolationCases.test_6_3_split_key')
+add('legitimate_fact_voided', 'isolation', 'extra = [canonical(fact).decode() for fact in oracle.get("facts", [])]',
+    'extra = [fact["statement"] for fact in oracle.get("facts", [])]', 'plant.IsolationCases.test_6_3_legitimate_fact_is_not_leak')
 add("input_digest_omitted", "__main__", '"input_sha256": hashlib.sha256(raw).hexdigest()',
     '"input_sha256": "missing"', "plant.IsolationCases.test_6_3_generator_command_retains_private_run_manifest")
 add("nested_oracle", "isolation", "if _overlaps(product, oracle):", "if False:",
     "plant.IsolationCases.test_6_3_store_nesting_refused")
-add("oracle_read_access", "isolation", "[[str(path) for path in readable], [str(path) for path in writable]]",
-    "[[str(path) for path in [*readable, oracle]], [str(path) for path in writable]]",
-    "plant.IsolationCases.test_6_3_process_boundary_all_three_roles")
+add('oracle_read_access', 'isolation', '[[str(path) for path in readable], [str(path) for path in writable]]',
+    '[[str(path) for path in [*readable, *protected]], [str(path) for path in writable]]', 'plant.IsolationCases.test_6_3_process_boundary_all_three_roles')
 add("telemetry_override_omitted", "isolation", 'env={**env, "ORT_DISABLE_TELEMETRY": "1"}', "env=env",
     "plant.IsolationCases.test_6_3_process_boundary_all_three_roles")
 add("summed_shared_spans", "kstar", "for span in bundle - active_spans", "for span in bundle",
     "kstar.KStarCases.test_6_4_seven_parts_share_100_token_fragment")
 add("first_bundle_only", "kstar", "*(part.bundles for part in selected)", "*(part.bundles[:1] for part in selected)",
     "kstar.KStarCases.test_6_4_alternative_bundle_costs")
-add("broad_before_exact", "kstar",
-    'yield {"kind": "exact_identifiers", "identifiers": sorted(union)}\n                yield from runner.alternatives(names, bundle_ids)',
-    'yield from runner.alternatives(names, bundle_ids)\n                yield {"kind": "exact_identifiers", "identifiers": sorted(union)}',
-    "kstar.KStarCases.test_6_4_fast_exact_before_slow_broad")
+add('broad_before_exact', 'kstar', 'yield {"kind": "exact_identifiers", "identifiers": sorted(union)}\n        yield from runner.alternatives(names, bundle_ids)',
+    'yield from runner.alternatives(names, bundle_ids)\n        yield {"kind": "exact_identifiers", "identifiers": sorted(union)}', 'kstar.KStarCases.test_6_4_fast_exact_before_slow_broad')
 add("engine_failure_counted_as_proof", "kstar", "unresolved_larger = True", "unresolved_larger = False",
     "kstar.KStarCases.test_6_4_failed_larger_witness_is_unknown")
 add("incomplete_inventory_counted_as_proof", "kstar", "bundle_inventory_complete and not unresolved_larger",
@@ -108,8 +100,8 @@ add("witness_budget_unchecked", "kstar", 'and not Cost(**observed["size"]).excee
     "and True", "kstar.KStarCases.test_6_4_measured_token_budget_rejects_floor_feasible_witness")
 add("bad_integer_bound", "kstar", "len(selected) + remaining[index] < target",
     "len(selected) + remaining[index] <= target", "kstar.KStarCases.test_6_4_all_integer_candidates_against_independent_enumeration")
-add("tokenizer_undercount", "kstar", "supplied = measured if", "supplied = max(0, measured - 1) if",
-    "kstar.KStarCases.test_6_4_profile_tokenizer_identity_and_exact_counts")
+add('tokenizer_undercount', 'kstar', 'return max(0, total - self.margin)',
+    'return max(0, total - self.margin - 1)', 'kstar.KStarCases.test_6_4_profile_tokenizer_identity_and_exact_counts')
 add("only_single_span_inventory", "kstar", "range(1, len(eligible_spans) + 1)", "range(1, 2)",
     "kstar.KStarCases.test_6_4_inventory_checks_nonplanted_joint_bundles")
 add("stratum_dropped", "records", "math.ceil(fraction * len(group))", "int(fraction * len(group))",
@@ -118,10 +110,10 @@ add("unrecorded_disagreement", "reports", 'differs = first["value"] != second["v
     "reports.JudgeCases.test_6_6_adjudicators_and_resolution_are_required")
 add("resample_count", "analysis", "RESAMPLES = 10000", "RESAMPLES = 9999",
     "analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe")
-add("no_acceleration", "analysis", "denominator = 1 - acceleration * adjusted", "denominator = 1",
-    "analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe")
-add("degenerate_interval_passable", "analysis", 'result["reason"] = "too_few_units" if n < 2 else "zero_jackknife_variation"',
-    'result["interval"] = [mean, mean]', "analysis.ComparativeCases.test_6_6_degenerate_differences")
+add('no_acceleration', 'analysis', 'correction = 1 - acceleration * adjusted',
+    'correction = 1', 'analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe')
+add('constant_interval_missing', 'analysis', 'result.update(interval=[mean, mean], reason="degenerate",',
+    'result.update(interval=None, reason="missing",', 'analysis.ComparativeCases.test_6_6_degenerate_differences')
 add("touching_zero_passes", "analysis", "interval[0] > 0 and all(", "interval[0] >= 0 and all(",
     "analysis.ComparativeCases.test_6_6_gate_interval_touching_zero")
 add("ignore_best_baseline_regression", "analysis", 'row["shown"] for row in category_reports.values()',
@@ -205,6 +197,87 @@ add("missed_failpoint_gate_ignored", "records", "or failpoint_fired is False or 
     "qualification.EvidenceCases.test_7_gap_when_mutant_survives_failpoint_misses_or_case_does_not_run")
 add("unexecuted_case_gate_ignored", "records", "gap = not executed or", "gap =",
     "qualification.EvidenceCases.test_7_gap_when_mutant_survives_failpoint_misses_or_case_does_not_run")
+
+
+# Independent review round one. Each fault preserves the surrounding behavior.
+add("r1_regression_margin_ten_points", "analysis", "x <= Fraction(1, 20)", "x <= Fraction(1, 10)",
+    "analysis.ComparativeCases.test_6_6_five_point_regression_limit")
+add("r1_category_minimum_one", "analysis", "population >= 10", "population >= 1",
+    "analysis.ComparativeCases.test_6_6_category_minimum_applies_to_degenerate_interval")
+add("r1_some_tied_baseline_enough", "analysis", "all(x is not None and x <= Fraction(1, 20) for x in upper)",
+    "any(x is not None and x <= Fraction(1, 20) for x in upper)",
+    "analysis.ComparativeCases.test_6_6_full_baseline_ties_use_totals_and_all_bounds")
+add("r1_missing_episodes_ignored", "analysis", "complete = not missing and not any(", "complete = not any(",
+    "analysis.ComparativeCases.test_6_6_missing_frozen_episode_prevents_pass")
+add("r1_full_b2_ignored", "analysis", 'if result["n"] == population and population]',
+    'if system != "B2" and result["n"] == population and population]',
+    "analysis.ComparativeCases.test_6_6_fully_applicable_b2_can_block")
+add("r1_abstained_scores_success", "analysis", 'SUCCESS = {"correct_grounded", "correct_abstention"}',
+    'SUCCESS = {"correct_grounded", "correct_abstention", "abstained"}',
+    "analysis.ComparativeCases.test_6_6_abstained_is_not_correct_abstention")
+add("r1_development_rows_allowed", "analysis", 'if (item["split"] != "held_out" or type(item["invariants_pass"]) is not bool',
+    'if (type(item["invariants_pass"]) is not bool',
+    "analysis.ComparativeCases.test_6_6_development_rows_rejected")
+add("r1_unequal_question_weights", "analysis",
+    "sum(categories.values()) * (6 // len(categories)) if categories else None",
+    "max(categories.values()) * 6 if categories else None",
+    "analysis.ComparativeCases.test_6_6_equal_weight_across_questions_in_an_episode")
+add("r1_resource_cap_ignored", "qualification",
+    'and not failures and all(\n            item["passes"] for item in resource)',
+    "and not failures", "qualification.QualificationCases.test_10_6_engine_and_token_caps_both_gate")
+add("r1_schedule_exceeds_five_percent", "qualification", "or fsum(levels) > 0.05", "or fsum(levels) > 1",
+    "qualification.QualificationCases.test_10_6_explicit_schedule_cannot_spend_above_five_percent")
+add("r1_owner_change_without_reason", "qualification",
+    'if previous["owner_values"] != plan["freeze"]["owner_values"]:', "if False:",
+    "qualification.QualificationCases.test_10_6_changed_limit_needs_owner_reason")
+add("r1_witness_c_cap_ignored", "kstar", 'and not Cost(**observed["size"]).exceeds(budget.size)',
+    'and not [name for name in Cost(**observed["size"]).exceeds(budget.size) if name != "returned_context"]',
+    "kstar.KStarCases.test_6_4_witness_must_obey_returned_context_cap")
+add("r1_released_spans_unchecked", "kstar", 'and set(observed["released_spans"]).issuperset(spans)',
+    "and True", "kstar.KStarCases.test_6_4_witness_must_release_evidence")
+add("r1_facts_always_direct", "plant", 'role = randomizer.choice(("user", "assistant"))',
+    'role = "user" if phase == "signed" else randomizer.choice(("user", "assistant"))',
+    "plant.PlantCases.test_6_6_planted_role_and_value_vary")
+add("r1_facts_always_first_value", "plant", 'value = KINDS[kind][loc][option]',
+    'value = KINDS[kind][loc][0 if phase == "signed" else option]',
+    "plant.PlantCases.test_6_6_planted_role_and_value_vary")
+add("r1_partial_b2_hides_full_regression", "analysis", 'intervals = [_interval(results[system]) for system in full]',
+    'intervals = [_interval(results[system]) for system in ["B2"] if results[system]["n"]]',
+    "analysis.ComparativeCases.test_6_6_partial_b2_cannot_hide_full_b1_regression")
+add("r1_strict_bias_ties", "analysis", "rank = (2 * less + tied) / (2 * RESAMPLES)", "rank = less / RESAMPLES",
+    "analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe")
+add("r1_absence_category_mostly_present", "plant",
+    'selected = candidates if category == "absence_and_abstention" else randomizer.sample(',
+    "selected = randomizer.sample(", "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
+add("r1_shared_purpose_seeds", "plant", "[seed, GENERATOR, stream, split, index]",
+    "[seed, GENERATOR, split, index]", "plant.PlantCases.test_10_6_555_generated_fact_sets_and_purpose_seed_disjoint")
+add("r1_question_identity_unbound", "analysis", 'for field in ("questions", "question_ids")',
+    'for field in ("questions",)', "analysis.ComparativeCases.test_6_6_freeze_rejects_outcome_selected_inventory_and_seed")
+add("r1_answer_prose_charged", "kstar",
+    "if self.answer_cost_floor.returned_context or self.answer_cost_floor.structure:", "if False:",
+    "kstar.KStarCases.test_6_4_prose_cannot_charge_context_or_structure")
+add("r1_range_merges_ignored", "kstar", "if merged and start <= merged[-1][1]:", "if False:",
+    "kstar.KStarCases.test_6_4_overlapping_and_adjacent_ranges_do_not_overcharge")
+add("r1_missing_nested_build_hash", "qualification",
+    "any(not _text(key) or not _hash(value) for key, value in record[\"build_hashes\"].items())",
+    "False", "qualification.QualificationCases.test_6_5_rejects_nested_empty_and_incomplete_freeze")
+add("r1_witness_journal_omits_start", "kstar",
+    'sink(number, "started", started)', "pass",
+    "kstar.KStarCases.test_6_4_witness_adapter_errors_preserve_started_and_finished_attempts")
+add("r1_retry_after_interruption", "qualification", 'f"{number:08}.input.json").open("xb")',
+    'f"{number:08}.input.json").open("wb")',
+    "qualification.QualificationCases.test_10_6_interrupted_attempt_cannot_accept_replacement_input")
+add("r1_input_digest_recorded_after_evaluation", "qualification",
+    'write(self.root / f"{number:08}.receipt.json", receipt)', "pass",
+    "qualification.QualificationCases.test_10_6_interrupted_attempt_cannot_accept_replacement_input")
+add("r1_bench_shares_answer_word", "plant",
+    'text, lang = next(((text, lang) for text, lang in candidates if (lang == "zh") == prefer_zh), candidates[0])',
+    'text, lang = next(((text, lang) for text, lang in candidates if (lang == "zh") == prefer_zh), candidates[0])\n        text += " " + fact["value"]',
+    "plant.PlantCases.test_6_10_structured_bench_targets_and_language")
+add("r1_only_first_root_protected", "isolation", "for private in protected):", "for private in protected[:1]):",
+    "plant.IsolationCases.test_6_3_process_boundary_all_three_roles")
+add("r1_audit_duplicates_transcripts", "plant", 'items.append({"episode": public["episode"],',
+    'items.append({"episode": public,', "plant.PlantCases.test_6_3_human_audit_self_contained_and_void")
 
 
 class ChangedLoader(importlib.machinery.SourceFileLoader):

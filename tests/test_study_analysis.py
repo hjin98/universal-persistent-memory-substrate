@@ -1,23 +1,42 @@
 """Fixed statistical controls (Evidence §§6.2, 6.6 and D2 §§7.2, 10.6)."""
+from copy import deepcopy
 from decimal import Decimal, localcontext
 from math import comb
 from statistics import NormalDist
 from unittest import TestCase
-from unittest.mock import patch
 
 import numpy as np
 
 from tools.study.analysis import bca, calibration, clopper_pearson, comparative, error_sample_size
 from tools.study.plant import CATEGORIES
+from tools.study.records import digest
+from tests.test_study_qualification import plan_pack
 
 
 BUDGET = {"reference_tokens": 300}
 SEEDS = [501, 502, 503]
 
 
+def frozen(rows, *, bootstrap=128):
+    record = deepcopy(plan_pack("comparative")[0]["freeze"])
+    record.update(answer_seeds=SEEDS, bootstrap_seed=bootstrap, context_budget=BUDGET)
+    for row in rows:
+        row.setdefault("question_ids", {cat: f"{row['episode']}/{cat}" for cat in row["questions"]})
+    record["comparative_roster"] = [
+        {**{k: deepcopy(row[k]) for k in ("episode", "split", "questions", "question_ids")},
+         "b2_applicable": isinstance(row["systems"].get("B2"), list)}
+        for row in rows
+    ]
+    return {"freeze_record": record, "freeze_digest": digest(record)}
+
+
 def perform(rows):
-    return comparative(rows, answer_seeds=SEEDS, bootstrap_seed=128,
-                       expected_episodes=128, context_budget=BUDGET)
+    return comparative(rows, **frozen(rows))
+
+
+def set_scores(row, system, category, score):
+    for i, repetition in enumerate(row["systems"][system]):
+        repetition["outcomes"][category] = ["correct_grounded" if i < score else "wrong"]
 
 
 def fixed_scores(effect):
@@ -54,14 +73,13 @@ class ComparativeCases(TestCase):
     def test_6_6_degenerate_differences(self):
         for value in (0, 0.5, -0.3):
             result = bca([value] * 10, seed=128)
-            self.assertIsNone(result["interval"])
-            self.assertEqual(result["reason"], "zero_jackknife_variation")
+            self.assertEqual(result["interval"], [value, value])
+            self.assertEqual(result["reason"], "degenerate")
         self.assertEqual(bca([], seed=128)["reason"], "too_few_units")
 
     def test_6_6_empty_category_blocks_pass(self):
         episodes = fixed_scores("positive")[:-16]
-        result = comparative(episodes, answer_seeds=SEEDS, bootstrap_seed=128,
-                             expected_episodes=len(episodes), context_budget=BUDGET)
+        result = perform(episodes)
         self.assertEqual(result["status"], "inconclusive")
         self.assertFalse(result["categories"][list(CATEGORIES)[-1]]["shown"])
 
@@ -69,6 +87,7 @@ class ComparativeCases(TestCase):
         episodes = fixed_scores("positive")
         episodes[3]["systems"]["UPMS"].pop()
         result = perform(episodes)
+        self.assertFalse(result["complete"])
         self.assertEqual(result["status"], "inconclusive")
         self.assertEqual(result["primary"]["n"], 127)
         self.assertEqual(result["items"][3]["exclusions"][0]["reason"], "missing_repetition")
@@ -93,11 +112,139 @@ class ComparativeCases(TestCase):
         self.assertEqual(result["status"], "inconclusive")
 
     def test_6_6_gate_interval_touching_zero(self):
-        interval = bca([0.1, 0.2, 0.3], seed=11)
-        with patch("tools.study.analysis.bca", side_effect=lambda ds, seed: {
-            **interval, "n": len(ds), "interval": [0.0, 0.2] if sum(ds) > 0 else [-0.2, -0.1],
-        }):
-            self.assertEqual(perform(fixed_scores("positive"))["status"], "inconclusive")
+        rows = fixed_scores("null")
+        first = rows[0]
+        set_scores(first, "UPMS", next(iter(first["questions"])), 3)
+        report = perform(rows)
+        self.assertGreater(report["primary"]["mean"], 0)
+        self.assertEqual(report["primary"]["exact_interval"][0], [0, 1])
+        self.assertEqual(report["status"], "inconclusive")
+
+    def test_6_6_full_baseline_ties_use_totals_and_all_bounds(self):
+        rows = fixed_scores("positive")
+        category = next(iter(CATEGORIES))
+        for row in rows[:16]:
+            for name in ("UPMS", "B0", "B2"):
+                set_scores(row, name, category, 2)
+        set_scores(rows[0], "B2", category, 3)
+        set_scores(rows[1], "B2", category, 1)
+        report = perform(rows)
+        first = report["categories"][category]
+        self.assertEqual(first["best"], ["B0", "B2"])
+        self.assertEqual(first["baselines"]["B0"]["interval"][1], 0)
+        self.assertGreater(first["baselines"]["B2"]["interval"][1], 0.05)
+        self.assertLessEqual(first["baselines"]["B2"]["interval"][1], 0.10)
+        self.assertEqual(report["status"], "inconclusive")
+
+    def test_6_6_five_point_regression_limit(self):
+        rows = fixed_scores("positive")
+        category = next(iter(CATEGORIES))
+        for row in rows[:16]:
+            for name in ("UPMS", "B0"):
+                set_scores(row, name, category, 2)
+        set_scores(rows[0], "B0", category, 3)
+        set_scores(rows[1], "B0", category, 1)
+        category_report = perform(rows)["categories"][category]
+        self.assertGreater(category_report["upper_end"], 0.05)
+        self.assertLessEqual(category_report["upper_end"], 0.10)
+        self.assertFalse(category_report["shown"])
+
+    def test_6_6_partial_b2_cannot_hide_full_b1_regression(self):
+        rows = fixed_scores("positive")
+        category = next(iter(CATEGORIES))
+        for index, row in enumerate(rows[:16]):
+            if index < 6:
+                set_scores(row, "UPMS", category, 3)
+                set_scores(row, "B2", category, 3)
+                set_scores(row, "B1", category, 2)
+            else:
+                set_scores(row, "UPMS", category, 0)
+                set_scores(row, "B1", category, 2)
+                row["systems"]["B2"] = {"not_applicable_reason": "history does not fit"}
+        report = perform(rows)
+        first = report["categories"][category]
+        self.assertEqual(first["best"], ["B1"])
+        self.assertEqual(first["baselines"]["B2"]["n"], 6)
+        self.assertGreater(first["baselines"]["B1"]["interval"][1], 0.05)
+        self.assertEqual(report["status"], "inconclusive")
+
+    def test_6_6_fully_applicable_b2_can_block(self):
+        rows = fixed_scores("positive")
+        category = next(iter(CATEGORIES))
+        for row in rows[:16]:
+            set_scores(row, "B2", category, 3)
+        report = perform(rows)
+        self.assertEqual(report["categories"][category]["best"], ["B2"])
+        self.assertEqual(report["status"], "inconclusive")
+
+    def test_6_6_category_minimum_applies_to_degenerate_interval(self):
+        rows = fixed_scores("positive")
+        rows = rows[:9] + rows[16:]
+        report = perform(rows)
+        self.assertFalse(report["categories"][next(iter(CATEGORIES))]["shown"])
+        self.assertEqual(report["status"], "inconclusive")
+
+    def test_6_6_constant_superiority_passes_and_null_inconclusive(self):
+        rows = fixed_scores("positive")
+        for row in rows:
+            category = next(iter(row["questions"]))
+            for name in ("UPMS", "B0", "B1", "B2"):
+                set_scores(row, name, category, 3 if name == "UPMS" else 0)
+        self.assertEqual(perform(rows)["status"], "pass")
+        for row in rows:
+            set_scores(row, "B1", next(iter(row["questions"])), 3)
+        self.assertEqual(perform(rows)["status"], "inconclusive")
+
+    def test_6_6_missing_frozen_episode_prevents_pass(self):
+        rows = fixed_scores("positive")
+        preregistration = frozen(rows)
+        report = comparative(rows[:-1], **preregistration)
+        self.assertFalse(report["complete"])
+        self.assertEqual(len(report["missing_episodes"]), 1)
+        self.assertEqual(report["status"], "inconclusive")
+
+    def test_6_6_freeze_rejects_outcome_selected_inventory_and_seed(self):
+        rows = fixed_scores("positive")
+        preregistration = frozen(rows)
+        missing = deepcopy(rows)
+        category = next(iter(missing[0]["questions"]))
+        missing[0]["questions"].pop(category)
+        missing[0]["question_ids"].pop(category)
+        with self.assertRaises(ValueError):
+            comparative(missing, **preregistration)
+        changed = deepcopy(rows)
+        changed[0]["systems"]["B2"] = {"not_applicable_reason": "changed after results"}
+        with self.assertRaises(ValueError):
+            comparative(changed, **preregistration)
+        missing = deepcopy(rows)
+        missing[0]["question_ids"][category] = "substituted"
+        with self.assertRaises(ValueError):
+            comparative(missing, **preregistration)
+        preregistration["freeze_record"]["bootstrap_seed"] += 1
+        with self.assertRaises(ValueError):
+            comparative(rows, **preregistration)
+
+    def test_6_6_development_rows_rejected(self):
+        rows = fixed_scores("positive")
+        preregistration = frozen(rows)
+        rows[0]["split"] = "development"
+        with self.assertRaises(ValueError):
+            comparative(rows, **preregistration)
+
+    def test_6_6_abstained_is_not_correct_abstention(self):
+        rows = fixed_scores("positive")
+        for repetition in rows[0]["systems"]["UPMS"]:
+            repetition["outcomes"][next(iter(rows[0]["questions"]))] = ["abstained"]
+        self.assertEqual(perform(rows)["items"][0]["means"]["UPMS"], 0)
+
+    def test_6_6_equal_weight_across_questions_in_an_episode(self):
+        rows = fixed_scores("positive")
+        other = tuple(CATEGORIES)[1]
+        rows[0]["questions"][other] = 2
+        for name, repetitions in rows[0]["systems"].items():
+            for repetition in repetitions:
+                repetition["outcomes"][other] = ["correct_grounded", "wrong"] if name == "UPMS" else ["wrong"] * 2
+        self.assertAlmostEqual(perform(rows)["items"][0]["means"]["UPMS"], 1 / 3)
 
     def test_6_6_pairing_uses_episode_and_all_parts(self):
         rows = fixed_scores("positive")
@@ -119,7 +266,8 @@ class ComparativeCases(TestCase):
         self.assertEqual(result, bca(sample, seed=3184))
         boot = [sum(scaled[i] for i in indices) for indices in
                 np.random.default_rng(3184).integers(6, size=(10000, 6))]
-        bias = NormalDist().inv_cdf(sum(value < sum(scaled) for value in boot) / len(boot))
+        bias = NormalDist().inv_cdf(sum((value < sum(scaled)) + 0.5 * (value == sum(scaled))
+                                        for value in boot) / len(boot))
         jackknife = [(sum(scaled) - held) / 5 for held in scaled]
         influence = [sum(jackknife) / 6 - left_out for left_out in jackknife]
         accel = sum(value**3 for value in influence) / (6 * sum(value**2 for value in influence) ** 1.5)

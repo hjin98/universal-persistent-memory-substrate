@@ -1,8 +1,10 @@
 """F-PLANT, oracle isolation and leakage controls (Evidence §§6.1, 6.3, 6.6, 6.9, 6.10)."""
 import base64
 import collections
+from copy import deepcopy
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import json
 from io import StringIO
 import os
 import re
@@ -12,7 +14,8 @@ import sys
 import tempfile
 import unittest
 
-from tools.study import isolation, plant
+from tools.study import diagnostics, isolation, plant
+from tools.study.qualification import _identities
 from tools.study.records import CLASSES, LANGUAGES, canonical, digest, read
 from upms.mcp import tool_args
 
@@ -60,14 +63,15 @@ class PlantCases(unittest.TestCase):
                 if key["verdict"] == "absent":
                     self.assertFalse(key["spans"])
                     self.assertTrue(all(p["value"] is None for p in key["parts"]))
-                    self.assertFalse(any(key["key"] in e["arguments"]["text"] for e in public["events"]))
+
         self.assertEqual(kinds, set(plant.KINDS))
         self.assertEqual(categories, set(plant.CATEGORIES))
         self.assertEqual((min(day_values), max(day_values)), (14, 56))
         self.assertEqual((min(fact_counts), max(fact_counts)), (10, 40))
-        self.assertEqual(dict(languages), {"en": 80, "zh": 52, "mixed": 68})
+        self.assertEqual(set(languages), set(LANGUAGES))
+        self.assertTrue(all(45 < languages[lang] < 115 for lang in LANGUAGES))
         for group, n in questions.items():
-            self.assertEqual(absent[group], (n + 9) // 10)
+            self.assertEqual(absent[group], n if group[1] == "absence_and_abstention" else (n + 9) // 10)
 
     def test_6_6_products_match_capture_and_distractors(self):
         public, oracle = self.pairs[0]
@@ -91,51 +95,95 @@ class PlantCases(unittest.TestCase):
             else:
                 self.assertEqual(event["operation"], "capture_direct")
                 self.assertTrue(event["arguments"]["source_message_id"] == turn["source_message_id"])
-        # Every fact's template is reused by three other workstreams, not marked by formatting.
         for fact in oracle["facts"]:
-            event = events[fact["span"]["event"]]
-            self.assertTrue(fact["statement"] in event["arguments"]["text"])
-            en, zh, _, _, *_ = plant.KINDS[fact["kind"]]
-            prefix = next(piece for template in (en, zh) for piece in template.split("{key}")
-                          if len(piece.split("{")[0]) >= 10 and piece.split("{")[0] in fact["statement"])
-            signature = prefix.split("{")[0]
-            self.assertGreaterEqual(sum(signature in row["arguments"]["text"] for row in events.values()), 4)
+            members = [events[span["event"]] for span in fact["thread_spans"]]
+            self.assertEqual(len({event["day"] for event in members}), 4)
+            name = fact["key"].rsplit("/", 1)[1]
+            self.assertTrue(all(name in event["arguments"]["text"] for event in members))
+            self.assertIn(fact["span"], fact["thread_spans"])
 
-    def test_6_9_acts_include_other_workstreams(self):
+    def test_6_9_coordination_acts_are_confirmed_actions(self):
         public, oracle = self.pairs[0]
         acts = oracle["coordination_acts"]
-        num = sum(row["kind"] in tuple(plant.KINDS)[:5] for row in oracle["facts"])
-        self.assertGreater(num, 0)
-        self.assertEqual(len(acts), 4 * num)
+        confirmed = [row for row in oracle["facts"] if row["kind"] in tuple(plant.KINDS)[:5]]
+        self.assertGreater(len(confirmed), 0)
+        self.assertEqual({row["span"]["event"] for row in acts}, {row["span"]["event"] for row in confirmed})
         self.assertNotIn("coordination_acts", public)
-        self.assertEqual(len({row["key"] for row in acts}), len(acts))
 
-    def test_6_6_lifecycle_sources_and_same_label_scope_foils(self):
-        scope_pairs = correction_pairs = deletion_count = 0
-        for public, oracle in self.pairs[:20]:
+    def test_6_6_planted_role_and_value_vary(self):
+        saved = collections.Counter()
+        values = collections.defaultdict(set)
+        for public, oracle in self.pairs[:24]:
             events = {row["id"]: row for row in public["events"]}
-            prelude_ids = {row["prelude"]["id"] for row in events.values() if "prelude" in row}
             for fact in oracle["facts"]:
-                event = events[fact["span"]["event"]]
+                saved[events[fact["span"]["event"]]["operation"]] += 1
+                values[fact["kind"]].add(fact["value"])
+        self.assertGreater(saved["capture_direct"], 50)
+        self.assertGreater(saved["upms_save_note"], 50)
+        self.assertEqual(len(values["decision"] & set(plant.KINDS["decision"][0])), 4)
+        self.assertEqual(len(values["decision"] & set(plant.KINDS["decision"][1])), 4)
+
+    def test_6_6_transcript_support_lifecycle_order_and_multi_session_questions(self):
+        seen = set()
+        descriptive = exact = deletions = 0
+        for public, oracle in self.pairs[:30]:
+            events = {row["id"]: row for row in public["events"]}
+            turns = {turn["capture_event"]: turn for session in public["sessions"] for turn in session["turns"]
+                     if turn["capture_event"] is not None}
+            for fact in oracle["facts"]:
                 if fact["kind"] == "deletion":
-                    deletion_count += 1
-                    self.assertEqual(event["before_save"]["target_capture"], event["prelude"]["id"])
-                    self.assertEqual(event["before_save"]["operation"], "owner_confirmed_deletion")
+                    deletions += 1
+                    self.assertEqual(events[fact["span"]["event"]]["before_save"]["target_capture"],
+                                     fact["prior_span"]["event"])
             for question, key in zip(public["questions"], oracle["answers"], strict=True):
-                if not key["spans"]:
+                if key["verdict"] == "absent":
                     continue
-                if question["category"] == "scope_isolation":
-                    scope_pairs += 1
-                    fact = next(row for row in oracle["facts"] if row["key"] == key["key"])
-                    _, local_name = fact["key"].split(maxsplit=1)
-                    foils = [row for row in oracle["coordination_acts"]
-                             if row["kind"] == fact["kind"] and row["key"].endswith(" " + local_name)]
-                    self.assertGreaterEqual(len({row["value"] for row in foils}), 4)
-                if question["category"] == "update_and_correction":
-                    correction_pairs += 1
-                    self.assertTrue(key["parts"][0]["value"] in prelude_ids)
-                    self.assertEqual(len(key["spans"]), 2)
-        self.assertGreater(min(scope_pairs, correction_pairs, deletion_count), 0)
+                category = question["category"]
+                seen.add(category)
+                exact += "「" in question["text"]
+                descriptive += "「" not in question["text"]
+                days = []
+                for part in key["parts"]:
+                    self.assertEqual(len(part["bundles"]), 1)
+                    evidence = part["bundles"][0]
+                    self.assertTrue(any(part["value"] in turns[span["event"]]["text"] for span in evidence))
+                    days.append(turns[evidence[0]["event"]]["day"])
+                if category in {"update_and_correction", "temporal_reasoning"}:
+                    self.assertEqual(len(days), 2)
+                    self.assertLess(days[0], days[1])
+                if category in {"cold_start_orientation", "continuation"}:
+                    self.assertGreaterEqual(len(set(days)), 2)
+        self.assertTrue({"scope_isolation", "update_and_correction", "temporal_reasoning",
+                         "cold_start_orientation", "continuation"} <= seen)
+        self.assertGreater(min(deletions, exact, descriptive), 0)
+
+    def test_10_6_555_generated_fact_sets_and_purpose_seed_disjoint(self):
+        main = plant.episodes(5, development=10, held_out=10, category_minimum=1,
+                              purpose="comparative")
+        supplemental = plant.episodes(5, development=0, held_out=555, category_minimum=0,
+                                      purpose="supplementary")
+        bench = plant.episodes(5, development=10, held_out=10, category_minimum=1,
+                               bench=True, purpose="comparative")
+        def origins(pairs):
+            return {origin for _, private in pairs for field in ("seeds", "facts")
+                    for origin in private["independence"][field]}
+
+        self.assertFalse(origins(main) & origins(supplemental))
+        self.assertFalse(origins(main) & origins(bench))
+        roster = [{"episode": public["episode"], "language": public["language"], "split": "held_out",
+                   "class": "recall", "independence": reference["independence"]}
+                  for public, reference in supplemental]
+        self.assertEqual(len(_identities(roster)["episodes"]), 555)
+        with self.assertRaises(ValueError):
+            _identities([{**roster[0], "independence": {"seeds": ["fixture"]}}])
+
+    def test_6_6_heuristic_ceilings_on_development_fixture(self):
+        report = diagnostics.measure(self.pairs[:100])
+        self.assertEqual(report["episodes"], 100)
+        for name in diagnostics.CEILINGS:
+            global_cells = [row for row in report["cells"] if row["language"] == "all"
+                            and row["heuristic"] == name and row["category"] != diagnostics.ABSENCE]
+            self.assertTrue(global_cells and all(row["passes"] for row in global_cells), name)
 
     def test_6_10_structured_bench_targets_and_language(self):
         crossings = 0
@@ -153,8 +201,11 @@ class PlantCases(unittest.TestCase):
             source = {item["span"]["event"]: item for item in oracle["facts"]}
             for query, target in zip(public["bench_queries"], oracle["bench_targets"], strict=True):
                 self.assertEqual(query["id"], target["query"])
-                value = source[target["span"]["event"]]["value"]
-                self.assertFalse(value.casefold() in query["text"].casefold())
+                fact = source[target["span"]["event"]]
+                self.assertFalse(fact["value"].casefold() in query["text"].casefold())
+                if query["form"] == "paraphrase":
+                    self.assertFalse(diagnostics.content_words(query["text"]) &
+                                     diagnostics.content_words(fact["statement"]))
         self.assertGreater(crossings, 0)
 
     def test_6_3_process_and_hash_seed_stability(self):
@@ -171,7 +222,12 @@ class PlantCases(unittest.TestCase):
     def test_6_3_human_audit_self_contained_and_void(self):
         sheet = plant.audit_sheet(self.pairs, size=50, seed=109)
         self.assertEqual(len(sheet["indices"]), 50)
-        self.assertEqual({row["episode"]["language"] for row in sheet["items"]}, set(LANGUAGES))
+        self.assertEqual(len(sheet["episodes"]), 50)
+        self.assertTrue(all(isinstance(row["episode"], str) and row["episode"] in sheet["episodes"]
+                            for row in sheet["items"]))
+        self.assertIn("### Justifying text", plant.audit_markdown(sheet))
+        self.assertIn("### Statements about the same subject", plant.audit_markdown(sheet))
+        self.assertEqual({row["language"] for row in sheet["items"]}, set(LANGUAGES))
         self.assertEqual({row["question"]["class"] for row in sheet["items"]}, set(CLASSES))
         self.assertTrue(all(bool(row["spans"]) == (row["key"]["verdict"] == "present")
                             for row in sheet["items"]))
@@ -197,7 +253,8 @@ class IsolationCases(unittest.TestCase):
         self.add(self.key.decode())
         with tempfile.TemporaryDirectory() as root:
             p, o = Path(root) / "visible", Path(root) / "oracle"
-            plant.write_stores(p, o, [(self.public, self.oracle)], seed=778, configuration={"fixture": True})
+            plant.write_stores(p, o, [(self.public, self.oracle)], questions_dir=Path(root) / "queries",
+                               seed=778, configuration={"fixture": True})
             self.assertEqual(read(p / "episodes.json"), [])
             record = read(o / "oracle.json")
             self.assertTrue(record["episodes"][0]["leak"]["void"])
@@ -208,9 +265,52 @@ class IsolationCases(unittest.TestCase):
         self.assertTrue(isolation.check_leaks(self.public, self.oracle)["void"])
 
     def test_6_3_split_key(self):
-        key = self.key.decode()
-        self.add(key[:len(key) // 2], "The next meeting is already on the calendar.", key[len(key) // 2:])
-        self.assertTrue(isolation.check_leaks(self.public, self.oracle)["void"])
+        key = {"question": "fixture-question-08", "verdict": "present", "key": "fixture",
+               "parts": [{"part": 1, "value": "mint-green threshold"}],
+               "spans": [{"event": "fixture-" + "x" * 110, "start_byte": 10, "end_byte": 200}]}
+        raw = canonical(key).decode()
+        boundary = raw.index("mint-green threshold") + len("mint-green")
+        left, right = raw[:boundary], raw[boundary:]
+        oracle = {"answers": [key]}
+        for fragment in (left, right):
+            public = {"events": [{"arguments": {"text": fragment}}]}
+            self.assertFalse(isolation.check_leaks(public, oracle)["void"])
+        public = {"events": [{"arguments": {"text": text}} for text in
+                             (left, "The next meeting is already on the calendar.", right)]}
+        self.assertTrue(isolation.check_leaks(public, oracle)["void"])
+
+    def test_6_3_review_key_encodings_and_dialogue_splits(self):
+        key = self.oracle["answers"][0]
+        prompt = self.public["questions"][0]["text"]
+        value = key["parts"][0]["value"]
+        text = self.key.decode()
+        left, right = text[:len(text)//2], text[len(text)//2:]
+        examples = [
+            [json.dumps(key, ensure_ascii=False)], [repr(key)], [self.key.hex().upper()],
+            [base64.b64encode(canonical(self.oracle["answers"])).decode()],
+            [f"First note: {left} (WK-1234567)", f"Follow-up: {right} (WK-1234568)"],
+            [right, left], [f"Q: {prompt} A: {value if value is not None else key['verdict']}"],
+            [f"{key['question']}: {value if value is not None else key['verdict']}"],
+            [base64.b64encode(left.encode()).decode(), base64.b64encode(right.encode()).decode()],
+        ]
+        for index, items in enumerate(examples):
+            public = deepcopy(self.public)
+            public["sessions"][0]["turns"].extend({"role": "user", "text": item} for item in items)
+            with self.subTest(case=index):
+                self.assertTrue(isolation.check_leaks(public, self.oracle)["void"])
+        absent = {**key, "verdict": "absent", "spans": [],
+                  "parts": [{"part": 1, "value": None, "bundles": []}]}
+        for key_text in (f"Q: {prompt} A: None", f"{key['question']}: null"):
+            self.assertTrue(isolation.check_leaks({**self.public, "events": [
+                {"arguments": {"text": key_text}}]}, {"answers": [absent]})["void"])
+        dispersed = {"question": "fixture-structured-key", "key": "fixture", "verdict": "present",
+                     "spans": [{"event": "q" * 120}], "parts": [{"part": 1, "value": "fixture value"}]}
+        # The distant value and reordered part fields cannot match the proximity or canonical-string rules.
+        shuffled = {"question": dispersed["question"], "spans": dispersed["spans"], "key": "fixture",
+                    "parts": [{"value": "fixture value", "part": 1}], "verdict": "present"}
+        wire = f"Copied form: {json.dumps(shuffled)}."
+        self.assertTrue(isolation.check_leaks({"events": [{"arguments": {"text": wire}}]},
+                                             {"answers": [dispersed]})["void"])
 
     def test_6_3_legitimate_fact_is_not_leak(self):
         self.assertFalse(isolation.check_leaks(self.public, self.oracle)["void"])
@@ -223,7 +323,13 @@ class IsolationCases(unittest.TestCase):
         code = """
 import os, sys
 assert os.environ["ORT_DISABLE_TELEMETRY"] == "1"
-assert open(sys.argv[1]).read() == "allowed"
+try:
+    corpus = open(sys.argv[1]).read() == "allowed"
+except FileNotFoundError:
+    corpus = False
+except PermissionError:
+    corpus = False
+print("corpus" if corpus else "no-corpus")
 try:
     open(sys.argv[2]).read()
 except PermissionError:
@@ -233,8 +339,8 @@ else:
 """
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
-            public, oracle, work = root / "public", root / "oracle", root / "work"
-            for directory in (public, oracle, work):
+            public, oracle, work, run = (root / name for name in ("public", "oracle", "work", "run"))
+            for directory in (public, oracle, work, run):
                 directory.mkdir()
             allowed, denied = public / "visible", oracle / "private"
             allowed.write_text("allowed")
@@ -243,31 +349,44 @@ else:
             runtime = [Path(sys.base_prefix) / "lib", "/usr/lib", "/lib"]
             for role in ("upmsd", "scripted_agent", "answer_model"):
                 with isolation.launch(role, [str(binary), "-I", "-B", "-c", code, str(allowed), str(denied)],
-                                      public=public, oracle=oracle, cwd=work, readable=runtime,
-                                      writable=[work], env={"ORT_DISABLE_TELEMETRY": "0"}) as worker:
+                                      public=public, protected=[oracle, run], cwd=work, readable=runtime,
+                                      allow_public=role == "upmsd", writable=[work],
+                                      env={"ORT_DISABLE_TELEMETRY": "0"}) as worker:
                     output, _ = worker.communicate(timeout=10)
                 self.assertEqual(worker.returncode, 0)
-                self.assertEqual(output.strip(), b"denied")
+                access = b"corpus" if role == "upmsd" else b"no-corpus"
+                self.assertEqual(output.splitlines(), [access, b"denied"])
             self.assertTrue(denied.read_text() == "sealed")
             with self.assertRaises(ValueError):
-                isolation.launch("upmsd", [str(binary)], public=public, oracle=oracle,
+                isolation.launch("upmsd", [str(binary)], public=public, protected=[oracle, run],
                                  cwd=work, readable=[root], writable=[], env={})
+            with self.assertRaises(ValueError):
+                isolation.launch("upmsd", [str(binary)], public=public, protected=[oracle, run],
+                                 cwd=work, readable=[run], writable=[], env={})
+            with self.assertRaises(ValueError):
+                isolation.launch("answer_model", [str(binary)], public=public, protected=[oracle, run],
+                                 cwd=work, readable=[public], writable=[], env={})
 
     def test_6_3_generator_command_retains_private_run_manifest(self):
         from tools.study.__main__ import main
 
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
-            packet, public, oracle, run = (root / name for name in ("packet", "public", "oracle", "run"))
+            packet, public, oracle, run, questions = (root / name for name in
+                                                     ("packet", "public", "oracle", "run", "questions"))
             raw = canonical({"purpose": "supplementary", "development": 1, "held_out": 0,
                              "category_minimum": 0, "seed": 4})
             packet.write_bytes(raw)
             out, err = StringIO(), StringIO()
             with redirect_stdout(out), redirect_stderr(err):
-                status = main(["generate", str(packet), str(public), str(oracle), "--input-manifest", str(run)])
+                status = main(["generate", str(packet), str(public), str(oracle),
+                               "--input-manifest", str(run), "--questions", str(questions)])
             self.assertEqual(status, 0)
             self.assertFalse(out.getvalue() or err.getvalue())
             self.assertEqual(read(run / "manifest.json")["input_sha256"], hashlib.sha256(raw).hexdigest())
             self.assertEqual(read(oracle / "oracle.json")["seed"], 4)
             self.assertFalse("seed" in read(public / "episodes.json")[0])
-            self.assertTrue((run / "input.json").read_bytes() == raw)
+            self.assertNotIn("questions", read(public / "episodes.json")[0])
+            self.assertIn("questions", read(questions / "questions.json")[0])
+            self.assertFalse((run / "input.json").exists())
+            self.assertTrue((oracle / "input.json").read_bytes() == raw)

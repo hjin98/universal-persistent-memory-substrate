@@ -1,11 +1,13 @@
 """Joint fixed-size attempts and population accounting (Evidence §§6.2, 6.5, §7)."""
 from copy import deepcopy
+import hashlib
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from tools.study.qualification import CLASS_RATES, FREEZE_SCHEMA, Lineage, freeze
-from tools.study.records import digest, evidence
+from tools.study.records import digest, evidence, read
 
 
 
@@ -84,6 +86,86 @@ class QualificationCases(unittest.TestCase):
             changed = {key: value for key, value in frozen.items() if key != field}
             with self.subTest(field=field), self.assertRaises(ValueError):
                 freeze(changed)
+
+    def test_6_5_rejects_nested_empty_and_incomplete_freeze(self):
+        baseline = self.plan["freeze"]
+        for key, value in (
+            ("build_hashes", {"upmsd": ""}), ("build_hashes", {"upmsd": None}),
+            ("generator_seeds", {"held_out": None}), ("generator_versions", {"f-plant": ""}),
+            ("rubric", " "), ("judge", "\n"), ("claims", [None]),
+            ("context_budget", {"reference_tokens": None}), ("random_seeds", {"x": None}),
+            ("populations", baseline["populations"][:1]), ("claims", baseline["claims"][:1]),
+        ):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                freeze({**baseline, key: value})
+
+    def test_10_6_explicit_schedule_cannot_spend_above_five_percent(self):
+        baseline = self.plan["freeze"]
+        with self.assertRaises(ValueError):
+            freeze({**baseline, "attempt_schedule": {"kind": "explicit", "levels": [0.035, 0.025]}})
+
+    def test_10_6_changed_limit_needs_owner_reason(self):
+        self.lineage.enroll(self.plan)
+        prior = self.lineage.assess(1, self.rows)
+        next_plan, _ = plan_pack("b")
+        next_plan["freeze"]["owner_values"]["rate_limits"]["recall"]["e_wc"] = 0.8
+        change = {"reason": " ", "owner_record": "owner fixture", "after_result_digest": digest(prior)}
+        with self.assertRaises(ValueError):
+            self.lineage.enroll({**next_plan, "owner_change": change})
+        change["reason"] = "fixture decision"
+        self.assertEqual(self.lineage.enroll({**next_plan, "owner_change": change})["attempt"], 2)
+
+    def test_10_6_engine_and_token_caps_both_gate(self):
+        for measure in ("engine", "internal_tokens"):
+            with self.subTest(measure=measure):
+                lineage = Lineage(Path(self.directory.name) / measure)
+                lineage.initialize(schedule=self.plan["freeze"]["attempt_schedule"],
+                                   development={"episodes": [], "origins": []})
+                lineage.enroll(self.plan)
+                rows = deepcopy(self.rows)
+                for row in rows:
+                    row["metrics"][measure] = 2
+                report = lineage.assess(1, rows)
+                self.assertEqual(report["accepted_classes"], [])
+                exceeded = {item["measure"] for item in report["resources"] if not item["passes"]}
+                self.assertEqual(exceeded, {measure})
+
+    def test_10_6_invalid_inputs_are_consumed_before_evaluation(self):
+        invalid = (("nan", lambda rows: rows[0]["metrics"].update(engine=float("nan"))),
+                   ("list", lambda rows: rows[0].update(structural_checks=["wrong shape"])))
+        for name, change in invalid:
+            with self.subTest(case=name):
+                lineage = Lineage(Path(self.directory.name) / name)
+                lineage.initialize(schedule=self.plan["freeze"]["attempt_schedule"],
+                                   development={"episodes": [], "origins": []})
+                lineage.enroll(self.plan)
+                rows = deepcopy(self.rows)
+                change(rows)
+                result = lineage.assess(1, rows)
+                self.assertEqual(result["status"], "invalid_attempt")
+                self.assertTrue((lineage.root / "00000001.input.json").exists())
+                self.assertTrue((lineage.root / "00000001.result.json").exists())
+                with self.assertRaises(ValueError):
+                    lineage.assess(1, self.rows)
+
+    def test_10_6_interrupted_attempt_cannot_accept_replacement_input(self):
+        self.lineage.enroll(self.plan)
+        def interrupt_after_receipt(*_):
+            receipt = self.lineage.root / "00000001.receipt.json"
+            self.assertTrue(receipt.exists())
+            raw = (self.lineage.root / "00000001.input.json").read_bytes()
+            self.assertEqual(read(receipt)["input_digest"], hashlib.sha256(raw).hexdigest())
+            raise KeyboardInterrupt
+
+        with patch.object(self.lineage, "_evaluate", side_effect=interrupt_after_receipt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.lineage.assess(1, self.rows)
+        input_path = self.lineage.root / "00000001.input.json"
+        pinned_input = input_path.read_bytes()
+        self.assertFalse((self.lineage.root / "00000001.result.json").exists())
+        with self.assertRaises((ValueError, FileExistsError)):
+            self.lineage.assess(1, self.rows[:-1])
+        self.assertEqual(input_path.read_bytes(), pinned_input)
 
     def test_6_2_joint_all_or_nothing_and_alpha_continues(self):
         first = self.lineage.enroll(self.plan)
