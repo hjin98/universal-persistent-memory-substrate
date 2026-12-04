@@ -182,7 +182,7 @@ class Review(ReviewFixture):
         with patch.object(search, "context_hits", return_value=fixture), patch.object(
                 overview, "assemble", no_hub), patch.object(overview, "time", SCAN_CLOCK), \
                 patch.object(delivery, "ENVELOPE_LIMIT", 2000):
-            first = self.send(self.mcp, "get_context", task_ref=task, detail="index", max_content=2000)
+            first = self.send(self.mcp, "get_context", task_ref=task, detail="index", max_content=1200)
             self.assertIsNotNone(first["result"], self.envelope(first)["status"])
             page = json.loads(first["result"])
             self.assertEqual(page["retrieval"]["returned"], 1)
