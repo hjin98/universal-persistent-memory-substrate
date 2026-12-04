@@ -665,6 +665,14 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Retrieval_Bench_Plan_Candidate_1_5.md` | Bench plan candidate | References follow D4 0.72 and evidence 1.74; proposed, review requested |
 | `UPMS_Retrieval_Bench_Plan_Candidate_1_5_Change_History.md` | Change map | Bench plan 1.4 → 1.5 |
 | `UPMS_Review_Request_D205_Package_Independent_3.md` | Review request (to Astra) | The D-205 package, round three |
+| `UPMS_D205_Package_Independent_3_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D4 0.72, evidence 1.74 and bench plan 1.5: SC-D205-R3-01 (the study gate's interval method can certify a real regression; it also bears on accepted evidence 1.71 §6.6) and a Low window-boundary gap; every other round-two finding repaired |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_73.md` | D4 specification candidate | D4 0.73: repairs Astra's round three (§9.7's boundaries); proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_73_Change_History.md` | Change map | D4 0.72 → 0.73 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_75.md` | Evidence specification candidate | Evidence 1.75: states the study gate's interval method as open and bars any freeze under it (SC-D205-R3-01); proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_75_Change_History.md` | Change map | Evidence 1.74 → 1.75 |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_6.md` | Bench plan candidate | References only; proposed, review requested |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_6_Change_History.md` | Change map | Bench plan 1.5 → 1.6 |
+| `UPMS_Review_Request_D205_Package_Independent_4.md` | Review request (to Astra) | The D-205 package, round four |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review.md` | Review record (Claude) | **NO-PASS** for the study machinery (16c-1, written by Sol) at `eee9807`: three High findings on the gate's baseline choice, a correction question only UPMS could answer, and a corpus one name lookup answers; 13 Medium, 2 Low; repairs with Sol |
 | `UPMS_Owner_Ratification_D4_0_69_Evidence_1_71_Increment_11d_2026-12-03.md` | Owner ratification and decision record | D-203: D4 0.69 and evidence 1.71 ratified, replacing D4 0.68 and evidence 1.70; D-204: increment 11d accepted at `6a333a8` within its stated scope (OQ24); no push, merge or tag |
 | `UPMS_Owner_Ratification_D4_0_68_Evidence_1_70_Increment_11c_2026-11-30.md` | Owner ratification and decision record | D-200: D4 0.68 and evidence 1.70 ratified, replacing D4 0.61 and evidence 1.63; D-201: increment 11c accepted at `3d58c86` within its stated scope; D-202: R-41 at the next D4 revision answers `page_over_limits` before the allowance judgment for a later row no permitted page can hold (OQ23 §3(a)); no push, merge or tag |
