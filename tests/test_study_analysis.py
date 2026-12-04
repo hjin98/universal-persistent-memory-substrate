@@ -2,6 +2,7 @@
 from copy import deepcopy
 from decimal import Decimal, localcontext
 from fractions import Fraction
+import hashlib
 from math import comb, log
 import os
 from pathlib import Path
@@ -14,10 +15,12 @@ from unittest.mock import patch
 
 from tools.study.analysis import (_compare_development, bench_comparative, calibration, clopper_pearson,
                                   comparative, error_sample_size, paired_condition, planning, validate_condition)
-from tools.study import plant
+from tools.study import diagnostics, plant
 from tools.study.plant import CATEGORIES
-from tools.study.qualification import (initialize_paired_lineage, prepare_comparison, register_bench, register_comparison, submit_bench,
-                                      submit_comparison)
+from tools.study.qualification import (IneligibleGenerator, _freeze_prerequisites, _paired_history,
+                                      _verify_held_out_roster, comparison_draw_plan, freeze,
+                                      initialize_paired_lineage, prepare_comparison, register_bench,
+                                      register_comparison, submit_bench, submit_comparison)
 from tools.study.records import digest, read, write
 from tests.test_study_qualification import plan_pack
 from upms.refsize import ReferenceTokens
@@ -191,72 +194,144 @@ class ComparativeCases(TestCase):
                     register_comparison(base / f"run-{mode}", settings=settings, generator_record=altered,
                                         b2_applicable=fits)
 
-    def test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort(self):
+    def test_6_5_prerequisite_files_bind_digest_and_pass_identity(self):
         with TemporaryDirectory() as folder:
-            base = Path(folder)
-            lineage = base / "comparative"
-            generator = base / "synthetic-manifest.json"
+            root = Path(folder)
+            tokenizer = ReferenceTokens(token_path()).identity
             seed = (1 << 128) + 77
-            settings = generator_settings(seed, "fixture tokenizer")
-            settings.update(analysis_use="qualification", d4_revision="0.77", evidence_revision="1.79",
-                            profile_revision="0.60", generator_seeds={"held_out": seed},
-                            freeze_prerequisites={key: digest(key) for key in (
-                                "analysis_validation", "planning_shown_to_owner", "generator_human_audit",
-                                "shortcut_check", "invariant_suite", "independence")})
+            settings = generator_settings(seed, tokenizer)
+            pairs = plant.episodes(seed, development=2, held_out=0, context_budget=300, tokenizer_path=token_path())
+            shortcut = diagnostics.shortcut_check(pairs, context_budget=300, tokenizer_path=token_path(),
+                                                  attempt_level="1/40")
+            support = [{"difference": d, "probability": "1/2"} for d in (-1, 1)]
+            validation = validate_condition(margin=0, alpha="1/40", n=1, seed=23, samples=20000,
+                                            populations=dict.fromkeys(("spread", "rare_full_loss", "mixed"), support),
+                                            generator=plant.GENERATOR)
+
+            def save(name, payload):
+                path = root / name
+                write(path, payload)
+                return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+            records = {"analysis_validation": validation, "shortcut_check": shortcut,
+                       **{name: {"development_fixture": name} for name in (
+                           "planning_shown_to_owner", "generator_human_audit", "invariant_suite", "independence")}}
+            entries = {name: save(name, payload) for name, payload in records.items()}
+            _freeze_prerequisites({**settings, "freeze_prerequisites": entries})
+            for name in records:
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    _freeze_prerequisites({**settings, "freeze_prerequisites": {
+                        **entries, name: {**entries[name], "sha256": "0" * 64}}})
+            with self.assertRaises(ValueError):
+                _freeze_prerequisites({**settings, "freeze_prerequisites": dict.fromkeys(entries, "0" * 64)})
+            for name in ("analysis_validation", "shortcut_check"):
+                for key, value in (("passes", False), ("method", "other"), ("generator", "other"), ("alpha", [1, 80])):
+                    entry = save(f"{name}-{key}", {**records[name], key: value})
+                    with self.subTest(name=name, key=key), self.assertRaises(ValueError):
+                        _freeze_prerequisites({**settings, "freeze_prerequisites": {**entries, name: entry}})
+
+            # A failed but correctly hashed check must also be refused by freeze preparation.
+            attempt_settings = {**settings, "analysis_use": "qualification", "d4_revision": "0.77",
+                                "evidence_revision": "1.79", "profile_revision": "0.60",
+                                "reference_tokenizer_path": token_path(), "generator_seeds": {"held_out": seed},
+                                "freeze_prerequisites": {**entries, "shortcut_check":
+                                                         save("failed-shortcut", {**shortcut, "passes": False})}}
+            lineage = root / "lineage"
             initialize_paired_lineage(lineage, study_lineage=settings["study_lineage"], kind="comparative",
                                       attempt_schedule=settings["attempt_schedule"],
                                       development={"episodes": [], "origins": []})
-            categories = list(CATEGORIES)
-            source, generated = [], []
-            for i in range(200):
-                identity = str(i)
-                chosen = {categories[(3 * i + j) % len(categories)]: 1 for j in range(3)}
-                generated.append({"episode": identity, "split": "held_out", "language": "en", "void": False,
-                                  "independence": {"seeds": [identity], "facts": [identity], "source_sessions": []},
-                                  "questions": chosen, "question_ids": {c: f"{i}/{c}" for c in chosen},
-                                  "absent_categories": list(chosen) if i % 5 < 2 else []})
-                source.append({"reference": {"episode": identity, "context_budget": 300,
-                                             "tokenizer": "fixture tokenizer"},
-                               "leak": {"void": False}})
-            fits = {row["episode"]: False for row in generated}
-            attempt = lineage / "00000001"
-            invalid = deepcopy(settings)
-            invalid.pop("freeze_prerequisites")
-            with self.assertRaises(ValueError):
-                prepare_comparison(attempt, settings=invalid)
-            prepare_comparison(attempt, settings=settings)
-            with self.assertRaises(FileExistsError):
-                prepare_comparison(attempt, settings={**settings, "generator_seeds": {"held_out": seed + 1}})
-            from tools.study.__main__ import _generate
-
-            with patch("tools.study.plant.episodes") as draw, patch("tools.study.plant.write_stores"):
+            with patch("tools.study.qualification.require_eligible_generators"):
                 with self.assertRaises(ValueError):
-                    _generate({**generator_input(seed + 1, 300), "held_out": 200, "paired_attempt": str(attempt)},
-                              None, None, None)
-                draw.assert_not_called()
-            manifest = {"version": plant.GENERATOR, "seed": seed, "episodes": source, "roster_source": generated,
-                        "configuration": {"purpose": "comparative", "held_out": 200,
-                                          "draw_plan_digest": digest(settings)}}
-            write(generator, manifest)
-            registered = register_comparison(attempt, settings=settings, generator_record=generator, b2_applicable=fits)
-            rows = registered_null_rows(read(attempt / "registration.json")["settings"])
-            for row in rows:
-                for run in row["systems"]["UPMS"]:
-                    run["outcomes"] = {key: ["correct_grounded"] for key in row["questions"]}
-            submit_comparison(attempt, registration_digest=registered["registration_digest"], episodes=rows)
-            result = comparative(attempt)
-            self.assertEqual(result["status"], "pass")
-            self.assertTrue(result["qualification_allowed"])
-            self.assertEqual(result["alpha"], [1, 40])
-            self.assertEqual(result, read(attempt / "assessment.json"))
-            second = {**settings, "attempt_number": 2, "attempt_level": "1/80"}
-            prepare_comparison(lineage / "00000002", settings=second)
-            repeated = base / "repeated.json"
-            manifest["configuration"]["draw_plan_digest"] = digest(second)
-            write(repeated, manifest)
+                    prepare_comparison(lineage / "00000001", settings=attempt_settings)
+            self.assertFalse((lineage / "00000001").exists())
+
+    def test_6_5_reproduce_held_out_roster_from_pinned_draw(self):
+        seed = (1 << 128) + 77
+        tokenizer = ReferenceTokens(token_path()).identity
+        settings = {**generator_settings(seed, tokenizer), "reference_tokenizer_path": token_path(),
+                    "generator_seeds": {"held_out": seed}}
+        pairs = plant.episodes(seed, development=0, held_out=200, context_budget=300,
+                               tokenizer_path=token_path(), purpose="comparative")
+        roster = [plant.roster_entry(public, oracle, void=False) for public, oracle in pairs]
+        _verify_held_out_roster(settings, roster)
+        invented = deepcopy(roster)
+        invented[0]["question_ids"][next(iter(invented[0]["questions"]))] = "invented"
+        with self.assertRaises(ValueError):
+            _verify_held_out_roster(settings, invented)
+        with self.assertRaises(ValueError):
+            _verify_held_out_roster(settings, list(reversed(roster)))
+
+    def test_6_5_recompute_existing_assessment_and_reject_forgery(self):
+        with TemporaryDirectory() as folder:
+            from tools.study.analysis import _assess
+
+            root = Path(folder)
+            # Exercise retained-file integrity on the explicit development-only scorer.
+            expected = {**perform(fixed_scores("null")), "registration_digest": digest("development fixture")}
+            path = root / "assessment.json"
+            write(path, expected)
+            calculate = lambda: {**perform(fixed_scores("null")),
+                                 "registration_digest": expected["registration_digest"]}
+            clean = _assess(root, expected["registration_digest"], False, calculate)
+            self.assertEqual(clean["status"], "inconclusive")
+            self.assertFalse(clean["qualification_allowed"])
+            path.unlink()
+            write(path, {**expected, "status": "pass", "qualification_allowed": True})
             with self.assertRaises(ValueError):
-                register_comparison(lineage / "00000002", generator_record=repeated, b2_applicable=fits,
-                                    settings=second)
+                _assess(root, expected["registration_digest"], False, calculate)
+
+    def test_6_5_current_generator_refused_for_qualification(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            seed = (1 << 128) + 77
+            settings = {**generator_settings(seed, ReferenceTokens(token_path()).identity),
+                        "analysis_use": "qualification", "d4_revision": "0.77", "evidence_revision": "1.79",
+                        "profile_revision": "0.60", "generator_seeds": {"held_out": seed}}
+            with self.assertRaises(IneligibleGenerator):
+                prepare_comparison(root / "attempt", settings=settings)
+            with self.assertRaises(IneligibleGenerator):
+                register_comparison(root / "attempt", settings=settings,
+                                    generator_record=root / "missing", b2_applicable={})
+            with self.assertRaises(IneligibleGenerator):
+                freeze(settings)
+            with self.assertRaises(IneligibleGenerator):
+                register_bench(root / "bench", settings={"analysis_use": "qualification",
+                                                        "challenger": {"data": {"version": plant.GENERATOR}}})
+            write(root / "draw-plan.json", settings)
+            with self.assertRaises(IneligibleGenerator):
+                comparison_draw_plan(root)
+            write(root / "registration.json", {"kind": "comparative",
+                                               "settings": {**settings, "comparative_roster": [{}] * 200}})
+            with self.assertRaises(IneligibleGenerator):
+                submit_comparison(root, registration_digest="unused", episodes=[])
+            with self.assertRaises(IneligibleGenerator):
+                comparative(root)
+
+    def test_6_5_paired_lineage_rejects_previously_exposed_unit(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder) / "lineage"
+            record = plan_pack("fixture")[0]["freeze"]
+            initialize_paired_lineage(root, study_lineage=record["study_lineage"], kind="comparative",
+                                      attempt_schedule=record["attempt_schedule"],
+                                      development={"episodes": ["dev"], "origins": [["seed", "dev"]]})
+            with self.assertRaises(ValueError):
+                _paired_history(root / "00000001", record, "comparative",
+                                {"episodes": ["dev"], "origins": []})
+
+    def test_6_5_held_out_cli_rejects_seed_changes_before_generation(self):
+        from tools.study.__main__ import _generate
+
+        seed = (1 << 128) + 77
+        packet = {**generator_input(seed + 1, 300), "held_out": 200, "paired_attempt": "fixture"}
+        plan = {"generator_seeds": {"held_out": seed}, "context_budget": BUDGET,
+                "reference_tokenizer_path": token_path()}
+        # Exercise the pre-draw guard independently of the f-plant/4 block.
+        with (patch("tools.study.qualification.require_eligible_generators"),
+              patch("tools.study.qualification.comparison_draw_plan", return_value=plan),
+              patch("tools.study.plant.episodes") as draw, patch("tools.study.plant.write_stores")):
+            with self.assertRaises(ValueError):
+                _generate(packet, None, None, None)
+            draw.assert_not_called()
 
     def test_6_6_positive_negative_and_null(self):
         positive = perform(fixed_scores("positive"))

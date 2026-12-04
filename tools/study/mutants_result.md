@@ -1,8 +1,11 @@
 # Study machinery mutation controls
 
 GPT-6.2 Sol (OpenAI) · SSDP 7.2.1 · synthetic implementation evidence.
-Each mutant runs in a fresh process. Only an assertion failure kills a mutant.
-No product witness, model, judge, human adjudication, or study ran.
+
+Round five ran one full sweep and then reran the mutant cases affected by empty verdict strata.
+The original sweep and focused results, with their source digests, are retained in
+`.dev/wip/s16c1/r5/mutants-full.md` and `.dev/wip/s16c1/r5/mutants-focused.md`.
+The focused run replaces only its corresponding rows below.
 
 | Mutant | Behavioral case | Control | Mutant |
 | --- | --- | --- | --- |
@@ -133,8 +136,7 @@ No product witness, model, judge, human adjudication, or study ran.
 | r4_result_order_overrides_draw | `tests.test_study_analysis.ComparativeCases.test_6_6_input_rows_follow_registration_draw_order` | pass | killed |
 | r4_category_minimum_ignored | `tests.test_study_analysis.ComparativeCases.test_6_6_category_minimum_applies_even_to_perfect_differences` | pass | killed |
 | r4_category_margin_five_points | `tests.test_study_analysis.ComparativeCases.test_6_6_five_and_twenty_point_regression_limits` | pass | killed |
-| r4_attempt_reuses_cohort | `tests.test_study_analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort` | pass | killed |
-| r4_unvalidated_freeze | `tests.test_study_analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort` | pass | killed |
+| r4_attempt_reuses_cohort | `tests.test_study_analysis.ComparativeCases.test_6_5_paired_lineage_rejects_previously_exposed_unit` | pass | killed |
 | r4_bench_level_restarts | `tests.test_study_analysis.BenchCases.test_6_10_bench_uses_unit_recall_and_one_attempt_level` | pass | killed |
 | r4_bench_absence_averaged_as_zero | `tests.test_study_analysis.BenchCases.test_6_10_bench_uses_unit_recall_and_one_attempt_level` | pass | killed |
 | r4_corpus_draw_depends_on_population_size | `tests.test_study_plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget` | pass | killed |
@@ -144,27 +146,35 @@ No product witness, model, judge, human adjudication, or study ran.
 | r4_shortcut_small_cells_decide | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling` | pass | killed |
 | r4_shortcut_absence_exemption_spreads | `tests.test_study_plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling` | pass | killed |
 | r4_shortcut_budget_resets_per_part | `tests.test_study_plant.PlantCases.test_6_6_shortcut_whole_questions_share_one_budget` | pass | killed |
-| r4_heldout_seed_can_change | `tests.test_study_analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort` | pass | killed |
+| r4_heldout_seed_can_change | `tests.test_study_analysis.ComparativeCases.test_6_5_held_out_cli_rejects_seed_changes_before_generation` | pass | killed |
 | r4_bad_validation_passes | `tests.test_study_analysis.ComparativeCases.test_6_6_condition_validation_counts_all_rejections` | pass | killed |
 | r4_planning_only_primary | `tests.test_study_analysis.ComparativeCases.test_6_6_planning_uses_the_whole_development_rule` | pass | killed |
+| r5_prepare_skips_prerequisites | `tests.test_study_analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity` | pass | killed |
+| r5_skip_prerequisite_file_digests | `tests.test_study_analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity` | pass | killed |
+| r5_failed_prerequisite_accepted | `tests.test_study_analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity` | pass | killed |
+| r5_prerequisite_method_unbound | `tests.test_study_analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity` | pass | killed |
+| r5_prerequisite_generator_unbound | `tests.test_study_analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity` | pass | killed |
+| r5_prerequisite_level_unbound | `tests.test_study_analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity` | pass | killed |
+| r5_foreign_held_out_roster_accepted | `tests.test_study_analysis.ComparativeCases.test_6_5_reproduce_held_out_roster_from_pinned_draw` | pass | killed |
+| r5_retained_assessment_trusted | `tests.test_study_analysis.ComparativeCases.test_6_5_recompute_existing_assessment_and_reject_forgery` | pass | killed |
 
-**141/141 killed.** 94/94 targeted controls passed.
+**148/148 killed.** 98/98 distinct targeted controls passed.
 
-## Files under test
+## Files after the focused repair
 
-- `d717ff994289f8477e7dc257a9b02e36ba1c2be3e5fd8b67b543975ac7ca56d3` `tools/study/__main__.py`
-- `a33399cfea96161f4aac4fcd76c4cbaadeb215a449f5eb108ae44434fa67ca95` `tools/study/analysis.py`
-- `71ef07fb54f6c8a88af50c39457706007ee0c204a441e2649f4d1e8de73f85f6` `tools/study/diagnostics.py`
+- `6eeb563cc62a11673f118d6e6f5cf5b8df42baefe3782cf863609d78902ecfc0` `tools/study/__main__.py`
+- `d9c54bbe498ff2a80fffcb4362a79567fc04b3f601bd6abf65a09134fb3f2ec1` `tools/study/analysis.py`
+- `f2f439d13bb22fa0192c65b1247412de8e4004b68fc3c960e06f69756621aabe` `tools/study/diagnostics.py`
 - `69f029374a79e3cda815ae915e0323109f3499fd67adcab0ca690b799b2c3a73` `tools/study/isolation.py`
 - `7cf328ef9e7e770b47fe6f545248960718abf97115c9fa02a596d4be0e2d649c` `tools/study/kstar.py`
-- `1156634a0448af971be752eb403de21c907812fb0bb3f76ea323450b3396f6ef` `tools/study/mutants.py`
+- `882049fc9ac1d1a28b2d00d7d36f1b5c505e39f18cdfcb4a340f90969e88131e` `tools/study/mutants.py`
 - `cd28263a61908e31bab136de4c51537f013c4e5fff1f980fedb687be38d65c4f` `tools/study/phrasebank.py`
-- `8f0cdeb54bdad5abd5f640d4ea9d15bc1e09108e9f1fd91784b5d1812fc12d5a` `tools/study/plant.py`
-- `84198584cd0788d88781bf408ee10c12263d2706be00be0cc79ba771f6f460a4` `tools/study/qualification.py`
+- `c043f7a2d035042dece751a168aaa227ecf810f15ae0881db707ed8455cad2d7` `tools/study/plant.py`
+- `09a949f3b045b23766debbac08637a3cc47c27f8cffe9101dd9826d3162519bc` `tools/study/qualification.py`
 - `907543f91fb4964b3ea765cc8c63d566904fbb81b7db8ca571a3bcca8f316dfe` `tools/study/records.py`
 - `59d7fa864e6df46c7bbe2e09a36044efb8f873543ecece54ef59dff1c935917e` `tools/study/reports.py`
-- `e62e110945940a421ede288bf8675eea958d38ed8a1b85a14d4c892eb01b464e` `tests/test_study_analysis.py`
+- `7cb594b9a8b255044ed93e7edbb66c678be88d08944f9cb51e35bbed4ab798c1` `tests/test_study_analysis.py`
 - `0af671d07b70e1fee83146fd92cc8da08d1ebc684362089feb2ae2e7ac69b866` `tests/test_study_kstar.py`
-- `09d5bbcf280610913b1c16f86a3446e1fa21845582bd7eb981bf249eef41f945` `tests/test_study_plant.py`
+- `3984f997f1614d451176a85976e00ca93ea9e68ae658f77e5436724817556754` `tests/test_study_plant.py`
 - `f7dd550d4bf436dd90fa777871bb6d933017063c5eed4426786b58f809187d5f` `tests/test_study_qualification.py`
 - `7a5422d4fb78fcb06153e911b2c8fad8e0dff540dfe67d85d9db873f794b0574` `tests/test_study_reports.py`

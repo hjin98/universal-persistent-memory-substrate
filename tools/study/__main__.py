@@ -80,10 +80,13 @@ def _generate(packet, public_dir, oracle_dir, questions_dir):
             raise ValueError("independent study draws cannot be quota-filled")
         sizes.update(context_budget=packet["context_budget"], tokenizer_path=packet["tokenizer_path"])
     configuration = {**packet, **sizes}
+    if purpose in {"comparative", "bench"} and sizes["held_out"]:
+        qualification.require_eligible_generators((plant.GENERATOR,))
     if purpose == "comparative" and sizes["held_out"]:
         plan = qualification.comparison_draw_plan(packet["paired_attempt"])
         if (plan["generator_seeds"]["held_out"] != packet["seed"]
-                or plan["context_budget"]["reference_tokens"] != packet["context_budget"]):
+                or plan["context_budget"]["reference_tokens"] != packet["context_budget"]
+                or plan["reference_tokenizer_path"] != packet["tokenizer_path"]):
             raise ValueError("held-out generation must follow the prepared freeze")
         configuration["draw_plan_digest"] = digest(plan)
     pairs = plant.episodes(packet["seed"], purpose=purpose, **sizes)
@@ -162,7 +165,8 @@ def main(argv=None):
         write(run / "result.json", result)
     except Exception as error:
         # A run manifest shows its failure. Do not print input fragments in a diagnostic.
-        write(run / "failure.json", {"error_type": type(error).__name__, **pending})
+        reason = {"reason": error.reason} if isinstance(error, qualification.IneligibleGenerator) else {}
+        write(run / "failure.json", {"error_type": type(error).__name__, **reason, **pending})
         print("study command failed; consult the private run record", file=sys.stderr)
         return 1
     return 0

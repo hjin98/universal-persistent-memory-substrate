@@ -735,6 +735,15 @@ def audit_result(sheet):
             "sheet_digest": digest(sheet), "items": sheet["items"]}
 
 
+def roster_entry(public, oracle, *, void):
+    return {"episode": public["episode"], "split": public["split"],
+            "independence": oracle["independence"], "language": public["language"], "void": void,
+            "questions": {q["category"]: len(q["parts"]) for q in public["questions"]},
+            "question_ids": {q["category"]: q["id"] for q in public["questions"]},
+            "absent_categories": [q["category"] for q, answer in zip(public["questions"], oracle["answers"], strict=True)
+                                  if answer["verdict"] == "absent"]}
+
+
 def write_stores(public_dir, oracle_dir, pairs, *, questions_dir, seed, configuration):
     from .isolation import check_leaks, separate
 
@@ -750,13 +759,7 @@ def write_stores(public_dir, oracle_dir, pairs, *, questions_dir, seed, configur
         leak = check_leaks(public, oracle)
         assessed.append({"reference": oracle, "public_digest": digest(public), "leak": leak,
                          **({"void_input": public} if leak["void"] else {})})
-        roster.append({"episode": public["episode"], "split": public["split"],
-                       "independence": oracle["independence"], "language": public["language"],
-                       "void": leak["void"],
-                       "questions": {q["category"]: len(q["parts"]) for q in public["questions"]},
-                       "question_ids": {q["category"]: q["id"] for q in public["questions"]},
-                       "absent_categories": [q["category"] for q, answer in zip(public["questions"], oracle["answers"])
-                                             if answer["verdict"] == "absent"]})
+        roster.append(roster_entry(public, oracle, void=leak["void"]))
         if not leak["void"]:
             fields = ("questions", "bench_queries", "commands")
             available.append({name: value for name, value in public.items() if name not in fields})

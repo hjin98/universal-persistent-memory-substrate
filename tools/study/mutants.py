@@ -30,7 +30,8 @@ def add(name, module, before, after, test):
 
 add("category_floor", "plant", 'minimum = category_minimum if split == "held_out" else 0',
     "minimum = 0", "plant.PlantCases.test_6_1_category_coverage_and_split")
-add("language_weights", "plant", "weights=(40, 30, 30)", "weights=(60, 30, 10)",
+add("language_weights", "plant", "randomizer.choices(LANGUAGES, weights=(40, 30, 30))",
+    "randomizer.choices(LANGUAGES, weights=(60, 30, 10))",
     "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
 add("day_bounds", "plant", "randomizer.randint(14, 56)", "randomizer.randint(13, 55)",
     "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
@@ -130,7 +131,7 @@ add("cost_interval_too_early", "analysis", "len(ratios) >= 100", "len(ratios) >=
 add("missing_freeze_field", "qualification", "for key, expected in FREEZE_SCHEMA.items():",
     'for key, expected in FREEZE_SCHEMA.items():\n        if key == "harness":\n            continue',
     "qualification.QualificationCases.test_6_5_refuses_each_missing_freeze_field")
-add("lineage_level_restarts", "qualification", '** (number - 1)', "** 0",
+add("lineage_level_restarts", "qualification", 'schedule["ratio"] ** (number - 1)', 'schedule["ratio"] ** 0',
     "qualification.QualificationCases.test_6_2_joint_all_or_nothing_and_alpha_continues")
 add("any_requirement_passes", "qualification", 'all(rate["passes"] for rate in rates)',
     'any(rate["passes"] for rate in rates)', "qualification.QualificationCases.test_10_6_joint_bound_failure_despite_passing_point_estimate")
@@ -287,8 +288,9 @@ add("r2_absence_near_miss_omitted", "plant", 'if phase in {"old", "proposal"}:',
     'if phase == "old":', "plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators")
 add("r2_absence_repeated_field", "plant", "randomizer.sample(range(len(ABSENT_FIELDS)), width)",
     "[0] * width", "plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators")
-add("r2_compare_label_qualifying", "analysis", '"result_kind": "qualification" if qualifying else "development",',
-    '"result_kind": "qualification",',
+add("r2_compare_label_qualifying", "analysis",
+    'return {"status": status, "result_kind": "qualification" if qualifying else "development",',
+    'return {"status": status, "result_kind": "qualification",',
     "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
 add("r2_roster_can_be_curated", "qualification",
     'or len(source["episodes"]) != len(all_generated)\n            or [row["reference"]["episode"] for row in source["episodes"]] !=\n            [row["episode"] for row in all_generated]',
@@ -346,9 +348,7 @@ add("r4_category_margin_five_points", "analysis", "Fraction(1, 5), category=cate
     "analysis.ComparativeCases.test_6_6_five_and_twenty_point_regression_limits")
 add("r4_attempt_reuses_cohort", "qualification",
     'if seen.intersection(identities["episodes"]) or origins.intersection(map(tuple, identities["origins"])):',
-    "if False:", "analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort")
-add("r4_unvalidated_freeze", "qualification", "    _freeze_prerequisites(record)",
-    "    pass", "analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort")
+    "if False:", "analysis.ComparativeCases.test_6_5_paired_lineage_rejects_previously_exposed_unit")
 add("r4_bench_level_restarts", "analysis",
     'alpha = Fraction(str(settings["attempt_level"]))',
     "alpha = Fraction(1, 40)", "analysis.BenchCases.test_6_10_bench_uses_unit_recall_and_one_attempt_level")
@@ -380,11 +380,35 @@ add("r4_shortcut_budget_resets_per_part", "diagnostics",
 
 
 add("r4_heldout_seed_can_change", "__main__", 'plan["generator_seeds"]["held_out"] != packet["seed"]',
-    "False", "analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort")
+    "False", "analysis.ComparativeCases.test_6_5_held_out_cli_rejects_seed_changes_before_generation")
 add("r4_bad_validation_passes", "analysis", '"passes": upper <= float(alpha)',
     '"passes": True', "analysis.ComparativeCases.test_6_6_condition_validation_counts_all_rejections")
 add("r4_planning_only_primary", "analysis", 'sample["status"] == "development_pass"',
     'sample["primary"]["outcome"] == "shown"', "analysis.ComparativeCases.test_6_6_planning_uses_the_whole_development_rule")
+
+
+add("r5_prepare_skips_prerequisites", "qualification", "    _freeze_prerequisites(record)",
+    "    pass", "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
+add("r5_skip_prerequisite_file_digests", "qualification",
+    'if hashlib.sha256(raw).hexdigest() != entry["sha256"].lower():', "if False:",
+    "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
+add("r5_failed_prerequisite_accepted", "qualification",
+    'or result.get("passes") is not True', "",
+    "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
+add("r5_prerequisite_method_unbound", "qualification", 'or result.get("method") != METHOD', "",
+    "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
+add("r5_prerequisite_generator_unbound", "qualification",
+    'or result.get("generator") != record["generator_versions"]["f-plant"]', "",
+    "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
+add("r5_prerequisite_level_unbound", "qualification",
+    'or result.get("alpha") != [alpha.numerator, alpha.denominator]', "",
+    "analysis.ComparativeCases.test_6_5_prerequisite_files_bind_digest_and_pass_identity")
+add("r5_foreign_held_out_roster_accepted", "qualification",
+    'if digest(roster) != digest(expected):', "if False:",
+    "analysis.ComparativeCases.test_6_5_reproduce_held_out_roster_from_pinned_draw")
+add("r5_retained_assessment_trusted", "analysis", "    has_retained = assessment.exists()",
+    "    has_retained = assessment.exists()\n    if has_retained:\n        return read(assessment)",
+    "analysis.ComparativeCases.test_6_5_recompute_existing_assessment_and_reject_forgery")
 
 
 class ChangedLoader(importlib.machinery.SourceFileLoader):

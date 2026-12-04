@@ -12,7 +12,7 @@ import secrets
 
 import numpy as np
 
-from .analysis import clopper_pearson, error_sample_size
+from .analysis import METHOD, clopper_pearson, error_sample_size
 from .records import CLASSES, LANGUAGES, canonical, digest, read, write
 
 FREEZE_SCHEMA = {
@@ -172,6 +172,8 @@ def freeze(record):
     if (stated != expected or len(stated) != len(record["populations"]) or
             set(record["sizes"]) != {"/".join(population) for population in expected}):
         raise ValueError("frozen populations and sizes must cover exactly the declared claims")
+    if record.get("analysis_use") != "development":
+        require_eligible_generators(record["generator_versions"].values())
     if "comparative_roster" in record:
         use = _comparison_use(record)
         _check_comparative_roster(record["comparative_roster"], "held_out" if use == "qualification" else "development")
@@ -254,12 +256,21 @@ def _paired_history(root, record, kind, identities):
     seen = set(base["development"]["episodes"])
     origins = set(map(tuple, base["development"]["origins"]))
     history = []
+    if number > 1:
+        from .analysis import bench_comparative, comparative
+
+        evaluate = comparative if kind == "comparative" else bench_comparative
+        previous_root = root.parent / f"{number - 1:08d}"
+        if not (previous_root / "assessment.json").is_file():
+            raise ValueError("earlier paired attempt has no retained assessment")
+        evaluate(previous_root)
     for earlier in range(1, number):
         previous_root = root.parent / f"{earlier:08d}"
         previous = read(previous_root / "registration.json")
         assessment = read(previous_root / "assessment.json")
-        if assessment["registration_digest"] != digest(previous):
-            raise ValueError("earlier assessment is not bound to its registration")
+        if (previous["kind"] != kind or _comparison_use(previous["settings"]) != "qualification"
+                or assessment["registration_digest"] != digest(previous)):
+            raise ValueError("earlier assessment is not bound to a qualifying registration")
         seen.update(previous["identities"]["episodes"])
         origins.update(map(tuple, previous["identities"]["origins"]))
         history.append({"attempt": earlier, "status": assessment["status"],
@@ -269,18 +280,75 @@ def _paired_history(root, record, kind, identities):
     return history
 
 
+class IneligibleGenerator(ValueError):
+    reason = "generator_text_requirements_unmet"
+
+
+def require_eligible_generators(versions):
+    if "f-plant/4" in versions:
+        raise IneligibleGenerator("f-plant/4 is development only under F-16C1-R4-02")
+
+
 def _freeze_prerequisites(record):
+    from .diagnostics import SHORTCUT_VERSION
+
     evidence = record.get("freeze_prerequisites", {})
     required = {"analysis_validation", "planning_shown_to_owner", "generator_human_audit",
                 "shortcut_check", "invariant_suite", "independence"}
-    if not required <= set(evidence) or any(not _hash(value) for value in evidence.values()):
-        raise ValueError("bind the completed pre-freeze records by digest")
+    if not isinstance(evidence, dict) or not required <= evidence.keys():
+        raise ValueError("bind the completed pre-freeze records as files")
+    alpha = _check_attempt(record)
+    for name, entry in evidence.items():
+        if (not isinstance(entry, dict) or not _text(entry.get("path"))
+                or not _hash(entry.get("sha256"))):
+            raise ValueError("each pre-freeze record needs a path and SHA-256")
+        try:
+            raw = Path(entry["path"]).read_bytes()
+        except OSError as error:
+            raise ValueError("pre-freeze record is unavailable") from error
+        if hashlib.sha256(raw).hexdigest() != entry["sha256"].lower():
+            raise ValueError("pre-freeze record digest mismatch")
+        if name in {"analysis_validation", "shortcut_check"}:
+            result = json.loads(raw)
+            if (not isinstance(result, dict) or result.get("passes") is not True
+                    or result.get("method") != METHOD
+                    or result.get("generator") != record["generator_versions"]["f-plant"]
+                    or result.get("alpha") != [alpha.numerator, alpha.denominator]):
+                raise ValueError("prerequisite did not pass for the frozen method, generator and level")
+            if name == "shortcut_check" and (
+                    result.get("shortcuts") != SHORTCUT_VERSION
+                    or result.get("context_budget") != record["context_budget"]["reference_tokens"]
+                    or result.get("tokenizer") != record["reference_tokenizer"]):
+                raise ValueError("shortcut check differs from the frozen scorer, tokenizer or budget")
 
 
 def _qualifying_comparison_freeze(record):
+    from .plant import GENERATOR
+    from upms.refsize import ReferenceTokens
+
+    versions = record["generator_versions"]
+    require_eligible_generators(versions.values())
     if (record["d4_revision"], record["evidence_revision"], record["profile_revision"]) != ("0.77", "1.79", "0.60"):
         raise ValueError("qualifying comparison must bind the ratified D-208 revisions")
+    if (versions.get("f-plant") != GENERATOR
+            or not _text(record.get("reference_tokenizer_path"))
+            or ReferenceTokens(record["reference_tokenizer_path"]).identity != record["reference_tokenizer"]):
+        raise ValueError("bind the current generator and pinned reference tokenizer")
     _freeze_prerequisites(record)
+
+
+def _verify_held_out_roster(settings, roster):
+    """Reproduce the private draw from its bound inputs, without creating stores."""
+    from . import plant
+
+    if settings["generator_versions"]["f-plant"] != plant.GENERATOR:
+        raise ValueError("held-out generator version differs from the implementation")
+    pairs = plant.episodes(settings["generator_seeds"]["held_out"], development=0, held_out=200,
+                           purpose="comparative", context_budget=settings["context_budget"]["reference_tokens"],
+                           tokenizer_path=settings["reference_tokenizer_path"])
+    expected = [plant.roster_entry(public, oracle, void=False) for public, oracle in pairs]
+    if digest(roster) != digest(expected):
+        raise ValueError("held-out roster differs from the regenerated draw")
 
 
 def prepare_comparison(root, *, settings):
@@ -301,7 +369,7 @@ def prepare_comparison(root, *, settings):
     return {"draw_plan_digest": digest(settings), "result_kind": "qualification_preparation"}
 
 
-def comparison_draw_plan(root):
+def _read_comparison_draw_plan(root):
     root = Path(root)
     try:
         settings = read(root / "draw-plan.json")
@@ -311,6 +379,12 @@ def comparison_draw_plan(root):
         raise ValueError("invalid pre-draw comparison plan")
     _qualifying_comparison_freeze(settings)
     freeze(settings)
+    return settings
+
+
+def comparison_draw_plan(root):
+    root = Path(root)
+    settings = _read_comparison_draw_plan(root)
     _paired_history(root, settings, "comparative", {"episodes": [], "origins": []})
     return settings
 
@@ -326,8 +400,10 @@ def register_comparison(root, *, settings, generator_record, b2_applicable):
     count = 200 if qualifying else 100
     if "comparative_roster" in settings:
         raise ValueError("the roster comes from generation, not from the analysis packet")
-    if qualifying and comparison_draw_plan(root) != settings:
-        raise ValueError("qualifying settings differ from the pre-draw plan")
+    if qualifying:
+        require_eligible_generators(settings["generator_versions"].values())
+        if _read_comparison_draw_plan(root) != settings:
+            raise ValueError("qualifying settings differ from the pre-draw plan")
     raw = Path(generator_record).read_bytes()
     source = json.loads(raw)
     configuration = source["configuration"]
@@ -351,6 +427,7 @@ def register_comparison(root, *, settings, generator_record, b2_applicable):
     registration = {"settings": record, "generator_digest": hashlib.sha256(raw).hexdigest(),
                     "registration_nonce": secrets.token_hex(16), "kind": "comparative"}
     if qualifying:
+        _verify_held_out_roster(settings, generated)
         identities = _identities([{**row, "class": "recall"} for row in generated])
         registration.update(identities=identities, earlier_attempts=_paired_history(root, record, "comparative", identities))
     if not qualifying:
@@ -369,9 +446,12 @@ def comparison_registration(root):
     freeze(seal["settings"])
     if qualifying:
         plan = {key: value for key, value in seal["settings"].items() if key != "comparative_roster"}
-        if comparison_draw_plan(root) != plan:
+        if _read_comparison_draw_plan(root) != plan:
             raise ValueError("comparison registration differs from the pre-draw plan")
-        identities = _identities([{**row, "class": "recall"} for row in seal["settings"]["comparative_roster"]])
+        roster = seal["settings"]["comparative_roster"]
+        _verify_held_out_roster(plan, [{key: value for key, value in row.items() if key != "b2_applicable"}
+                                       for row in roster])
+        identities = _identities([{**row, "class": "recall"} for row in roster])
         if (identities != seal["identities"] or
                 _paired_history(root, seal["settings"], "comparative", identities) != seal["earlier_attempts"]):
             raise ValueError("comparative registration differs from its lineage")
@@ -672,6 +752,7 @@ class Lineage:
         if number != len(history) or number < 1 or history[-1][1] is not None:
             raise ValueError("only the latest open attempt may be evaluated, once")
         plan, _ = history[-1]
+        require_eligible_generators(plan["plan"]["freeze"]["generator_versions"].values())
         out_path = self.root / f"{number:08}.result.json"
         # Preserve wrong/nonfinite JSON as private input. Claim the attempt before
         # validation or evaluation, and refuse any retry if interrupted thereafter.
@@ -744,10 +825,22 @@ class Lineage:
                 "accepted_classes": plan["plan"]["class_set"] if passes else []}
 
 
+def _data_identities(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _data_identities(item)
+
+
 def _bench_freeze(settings):
     from .analysis import _fraction
 
     use = _comparison_use(settings)
+    if use == "qualification":
+        require_eligible_generators(_data_identities(settings))
+        if not isinstance(settings.get("generator_versions"), dict):
+            raise ValueError("identify the generators for qualifying bench data")
     _check_attempt(settings)
     for field in ("challenger", "incumbent"):
         configuration = settings[field]

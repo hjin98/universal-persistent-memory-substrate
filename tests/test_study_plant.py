@@ -343,6 +343,30 @@ class PlantCases(unittest.TestCase):
                           for cell in cells if cell["blocks"]], [(category, "en", "fixed_guess")])
         self.assertEqual(sum(cell["exempt"] for cell in cells), 3)
 
+    def test_6_6_shortcut_verdict_cells_are_descriptive(self):
+        path = Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer/o200k_base.tiktoken"
+        pairs = plant.episodes((1 << 128) + 394, development=8, held_out=0, context_budget=300,
+                               tokenizer_path=path)
+        report = diagnostics.shortcut_check(pairs, context_budget=300, tokenizer_path=path)
+        strata = report["verdict_cells"]
+        self.assertEqual(len(strata), 2 * len(report["cells"]))
+        self.assertFalse(any(cell["decides"] or cell["blocks"] for cell in strata))
+        large = diagnostics.shortcut_verdict_cells(20 * report["items"])
+        self.assertTrue(any(cell["n"] >= 20 and cell["over_ceiling"] for cell in large))
+        self.assertFalse(any(cell["decides"] or cell["blocks"] for cell in large))
+        self.assertEqual(report["passes"], not any(cell["blocks"] for cell in report["cells"]))
+        by_verdict = {(cell["verdict"], cell["category"], cell["language"], cell["heuristic"]): cell
+                      for cell in strata}
+        for cell in report["cells"]:
+            identity = cell["category"], cell["language"], cell["heuristic"]
+            present = by_verdict["present", *identity]
+            absent = by_verdict["absent", *identity]
+            self.assertEqual((present["n"] + absent["n"], present["correct"] + absent["correct"]),
+                             (cell["n"], cell["correct"]))
+            if cell["heuristic"] == "always_absent":
+                self.assertEqual(present["correct"], 0)
+                self.assertEqual(absent["correct"], absent["n"])
+
     def test_6_6_shortcut_whole_questions_share_one_budget(self):
         question = {"category": "continuation", "language": "en",
                     "parts": [{"subject_phrase": word, "field_phrase": "field", "prompt": word}

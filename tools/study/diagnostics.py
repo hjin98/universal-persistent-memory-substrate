@@ -122,7 +122,7 @@ def measure(pairs):
     return {"episodes": episodes, "population_digest": population.hexdigest(), "cells": cells, "items": items}
 
 
-SHORTCUT_VERSION = "shortcuts/2"
+SHORTCUT_VERSION = "shortcuts/3"
 SHORTCUTS = ("name_lookup", "latest_mention", "longest_passage", "nearest_value", "fixed_guess", "always_absent")
 SHORTCUT_CEILING = 75
 SHORTCUT_CELL_MINIMUM = 20
@@ -169,7 +169,7 @@ def _shortcut_question(question, events, budget, name):
     return answers, budget - remaining
 
 
-def _shortcut_cells(denominators, hits):
+def _shortcut_cells(denominators, hits, *, descriptive=False):
     cells = []
     for category in plant.CATEGORIES:
         for language in plant.LANGUAGES:
@@ -177,7 +177,7 @@ def _shortcut_cells(denominators, hits):
             for name in SHORTCUTS:
                 correct = hits[category, language, name]
                 exempt = name == "always_absent" and category == ABSENCE
-                deciding = n >= SHORTCUT_CELL_MINIMUM and not exempt
+                deciding = not descriptive and n >= SHORTCUT_CELL_MINIMUM and not exempt
                 above = 100 * correct > SHORTCUT_CEILING * n
                 cells.append({"category": category, "language": language, "heuristic": name, "n": n,
                               "correct": correct, "ceiling_percent": SHORTCUT_CEILING, "exempt": exempt,
@@ -185,9 +185,34 @@ def _shortcut_cells(denominators, hits):
     return cells
 
 
-def shortcut_check(pairs, *, context_budget, tokenizer_path):
+def shortcut_verdict_cells(items):
+    """Describe the same whole-question outcomes by oracle verdict."""
+    counts, hits = Counter(), Counter()
+    for item in items:
+        verdict = item["verdict"]
+        if verdict not in {"present", "absent"}:
+            raise ValueError("whole-question verdict must be present or absent")
+        key = verdict, item["category"], item["language"]
+        counts[key] += 1
+        for name, outcome in item["outcomes"].items():
+            hits[(*key, name)] += outcome["completed"]
+    return [
+        {"verdict": verdict, **cell}
+        for verdict in ("present", "absent")
+        for cell in _shortcut_cells(Counter({key[1:]: n for key, n in counts.items() if key[0] == verdict}),
+                                    Counter({key[1:]: n for key, n in hits.items() if key[0] == verdict}),
+                                    descriptive=True)
+    ]
+
+
+def shortcut_check(pairs, *, context_budget, tokenizer_path, attempt_level=None):
     """Evidence 1.79 §6.6, using capture text and whole-question completion."""
+    from .analysis import METHOD, _exact, _fraction
     from upms.refsize import ReferenceTokens
+
+    alpha = None if attempt_level is None else _fraction(attempt_level)
+    if alpha is not None and not 0 < alpha <= _fraction("1/20"):
+        raise ValueError("invalid paired attempt level")
 
     if type(context_budget) is not int or context_budget <= 0:
         raise ValueError("a reference-token context budget is required")
@@ -228,11 +253,14 @@ def shortcut_check(pairs, *, context_budget, tokenizer_path):
                 outcomes[name] = {"completed": completed, "parts": parts, "context_tokens": used,
                                   "predictions": predictions}
             items.append({"episode_digest": episode_digest, "question": question["id"],
-                          "category": category, "language": language, "outcomes": outcomes})
+                          "category": category, "language": language, "verdict": key["verdict"],
+                          "outcomes": outcomes})
     if len(versions) != 1 or len(banks) != 1:
         raise ValueError("measure a single nonempty generator version at a time")
     cells = _shortcut_cells(denominators, hits)
-    return {"generator": versions.pop(), "phrase_bank": banks.pop(), "shortcuts": SHORTCUT_VERSION,
+    return {"method": METHOD, "alpha": None if alpha is None else _exact(alpha),
+            "generator": versions.pop(), "phrase_bank": banks.pop(), "shortcuts": SHORTCUT_VERSION,
             "context_budget": context_budget, "tokenizer": tokenizer.identity,
             "episode_digests": episode_digests, "population_digest": digest(episode_digests),
-            "cells": cells, "items": items, "passes": not any(cell["blocks"] for cell in cells)}
+            "cells": cells, "verdict_cells": shortcut_verdict_cells(items), "items": items,
+            "passes": not any(cell["blocks"] for cell in cells)}

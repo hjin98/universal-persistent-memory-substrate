@@ -135,23 +135,24 @@ def comparative(root):
 
 
 def _assess(root, registration_digest, qualifying, evaluate):
-    if not qualifying:
-        return evaluate()
     assessment = Path(root) / "assessment.json"
-    if assessment.exists():
-        result = read(assessment)
-        if result["registration_digest"] != registration_digest:
-            raise ValueError("retained assessment is not bound to registration")
-        return result
+    has_retained = assessment.exists()
     try:
         result = evaluate()
     except (KeyError, TypeError, ValueError) as error:
+        if not qualifying:
+            raise
         result = {"status": "invalid_attempt", "result_kind": "qualification",
                   "qualification_allowed": False, "registration_digest": registration_digest,
                   "error_type": type(error).__name__}
+        if not has_retained:
+            write(assessment, result)
+            raise
+    if has_retained:
+        if digest(read(assessment)) != digest(result):
+            raise ValueError("retained assessment differs from recomputation")
+    elif qualifying:
         write(assessment, result)
-        raise
-    write(assessment, result)
     return result
 
 
@@ -355,7 +356,7 @@ def _bench_result(settings, result_slot, *, qualifying):
             "input_digest": digest(result_slot), "settings_digest": digest(settings), "items": rows}
 
 
-def validate_condition(*, margin, alpha, n, seed, samples, populations):
+def validate_condition(*, margin, alpha, n, seed, samples, populations, generator=None):
     """Evidence §6.6(b). Count this condition's own lower-direction rejections."""
     margin, alpha = _fraction(margin), _fraction(alpha)
     if not -1 < margin < 1 or not 0 < alpha <= Fraction(1, 20):
@@ -384,7 +385,8 @@ def validate_condition(*, margin, alpha, n, seed, samples, populations):
         upper = clopper_pearson(rejected, samples, 0.01, "upper")
         reports[name] = {"rejections": rejected, "n": samples, "upper_99": upper,
                          "passes": upper <= float(alpha), "items": items}
-    return {"result_kind": "development", "method": METHOD, "margin": _exact(margin), "alpha": _exact(alpha),
+    return {"result_kind": "development", "method": METHOD, "generator": generator,
+            "margin": _exact(margin), "alpha": _exact(alpha),
             "unit_count": n, "seed": seed, "populations": populations, "reports": reports,
             "passes": all(report["passes"] for report in reports.values()), "population_digest": digest(populations)}
 
