@@ -1,6 +1,7 @@
 """16c-2 cases over the real scheduler, commit owner, and daemon entry point."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import os
 from pathlib import Path
@@ -15,135 +16,338 @@ from unittest.mock import patch
 
 import psycopg
 
-from upms import _hostcheck_tool, cli, config, daemon, delivery, embedding, index, lexical, resources, similarity
+from upms import _hostcheck_tool, cli, config, daemon, delivery, embedding, index, lexical, purge, resources, similarity, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD, table, worker_lock
 
 from .test_daemon import PG_BIN, UNIX, use_synchronous_disk_sample
 from .test_increment11a_db import SearchCase
-from .test_index import LocalIndexer, ServingCase
+from .test_deletion import DeletionFixture
+from .test_index import LocalIndexer
 from .test_restore_assembly import ProcessFixture
 
 
-class Batches(ServingCase):
-    def published(self, tier):
+class BatchFixture(DeletionFixture):
+    def catalog(self, tier="E1", state="published"):
         with psycopg.connect(self.core_dsn) as conn:
-            return index.published(conn, self.tenant, self.scope, tier)
+            return index.segments(conn, self.tenant, self.scope, tier, state)
 
-    def progress(self, tier):
-        row, = self.sql("SELECT progress FROM serving.index_batch WHERE tier = %s", (tier,))
-        return row[0]
+    def run_due(self, mode, tier="E1", lane="ordinary"):
+        return self.builder().run_scheduled(self.scope, mode, tier=tier, lane=lane)
 
-    def test_X27_bounded_replacement_resumes_both_exact_tiers_after_abort_and_restart(self):
-        prior = {tier: self.build(tier=tier) for tier in ("E1", "E2")}
-        units = [self.put(f"Batch fixture {i}.") for i in range(5)]
-        for tier in prior:
-            with self.subTest(tier=tier), patch.object(self.jobs, "batch_spans", 2):
-                request = new_id()
-                self.jobs.queue(self.scope, request, tier)
-                worker = self.builder()
-                publication = []
-                call = worker.client.call
 
-                def record_reply(operation, **args):
-                    reply = call(operation, **args)
-                    if operation == "index_publish":
-                        publication.append(reply["state"])
-                    return reply
-
-                with patch.object(worker.client, "call", record_reply):
-                    first = worker.run_scheduled(self.scope, REBUILD, tier=tier, lane="sweep")
-                self.assertEqual(publication, ["staged"])
-                self.assertEqual([s.identity for s in self.published(tier)], [prior[tier].identity])
-                self.assertEqual(self.progress(tier)["next"], first.last + 1)
-                self.assertEqual(self.jobs.request_status(self.scope, request, tier), "pending")
-                self.assertEqual(self.sql("SELECT count(*) FROM canonical.span WHERE commit_position BETWEEN %s AND %s",
-                                          (first.first, first.last)), [(2,)])
-                abandoned = self.builder()
-                def interrupt(_):
-                    abandoned.client.connection.closed()  # disappearance at the socket boundary
-                    raise ConnectionError
-                with self.assertRaises(ConnectionError):
-                    abandoned.build(self.scope, REBUILD, tier=tier, lane="ordinary",
-                                    scheduled=True, before_publish=interrupt)
-                self.assertEqual(self.progress(tier)["next"], first.last + 1)
-                self.assertEqual([s.identity for s in self.published(tier)], [prior[tier].identity])
-                old = self.inst
-                old.close()
-                restarted = daemon.Instance(self.cfg, core_conninfo=self.core_dsn)
-                try:
-                    restarted.start()
-                    use_synchronous_disk_sample(restarted)
-                    restarted.index_jobs.batch_spans = 2
-                    with patch.object(self, "inst", restarted), patch.object(self, "d", daemon.Daemon(restarted)):
-                        self.d.recheck_configuration()
-                        work, = restarted.index_jobs.schedule(tier=tier)
-                        self.assertEqual(work["mode"], REBUILD)
-                        second = self.builder().run_scheduled(**work, lane="ordinary")
-                        self.assertEqual(second.first, first.last + 1)
-                        self.assertEqual([s.identity for s in self.published(tier)], [prior[tier].identity])
-                        third = self.builder().run_scheduled(**work, lane="sweep")
-                finally:
-                    restarted.close()
-                    old.committer.acquire()
-                self.assertEqual(third.first, second.last + 1)
-                self.assertEqual({s.identity for s in self.published(tier)}, {first.identity, second.identity, third.identity})
-                self.assertEqual(self.jobs.request_status(self.scope, request, tier), "published")
-                self.assertEqual(self.sql(f"SELECT count(*) FROM {table(tier, 'body')}"), [(3,)])
+class Ranges(BatchFixture):
+    def test_F01_split_commit_has_no_delta_after_bounded_append(self):
+        self.jobs.batch_spans = 2
+        parts = [("ordinary ", "en", "Latn")] * 6 + [("needle", "en", "Latn")]
+        self.put("".join(part[0] for part in parts), parts)
+        for _ in range(4):
+            try:
+                self.run_due(APPEND)
+            except UpmsError as error:
+                self.fail(f"bounded append ended before covering the capture: {error.code}")
         snap = self.snap()
-        result = self.evaluate(snap.compile(lexical.Term("fixture"), "en"), snap)
-        self.assertEqual({ref for ref, _ in result.matches}, set(units))
-        tail = [self.put(f"Append fixture {i}.") for i in range(3)]
-        for tier in prior:
-            with patch.object(self.jobs, "batch_spans", 2):
-                added = self.builder().run_scheduled(self.scope, APPEND, tier=tier, lane="ordinary")
-                second = self.builder().run_scheduled(self.scope, APPEND, tier=tier, lane="sweep")
-            self.assertEqual(second.first, added.last + 1)
-            self.assertEqual(self.sql("SELECT count(*) FROM canonical.span WHERE revision_id = ANY(%s)"
-                                      " AND commit_position BETWEEN %s AND %s",
-                                      (tail, added.first, added.last)), [(2,)])
+        self.assertEqual(sorted(len(rows) for rows in index.coverage(snap.spans, snap.segments)[0].values()),
+                         [1, 2, 2, 2])
+        with patch.object(self.jobs, "read", wraps=self.jobs.read) as reads:
+            result = self.evaluate(snap.compile(lexical.Term("needle"), "en"), snap)
+        self.assertEqual((result.delta.spans, reads.call_count, len(result.matches)), (0, 1, 1))
 
-    def test_X6_bound_window_lock_wait_and_purge_priority(self):
-        self.put("An aged pending span.")
-        self.jobs.batch_spans = 1
+
+class WriterExclusion(BatchFixture):
+    def test_F03_writer_excludes_purge_after_daemon_lease_loss(self):
+        self.put("Writer exclusion fixture.")
+        worker = self.builder()
+        insert = worker._insert_body
+        observed = []
+
+        def interrupted(conn, seg, parts):
+            worker.client.connection.index_lock.close()
+            with psycopg.connect(self.core_dsn, autocommit=True) as other:
+                observed.append(other.execute("SELECT pg_try_advisory_lock(%s)",
+                                              (worker_lock(self.tenant, self.scope, "E1"),)).fetchone()[0])
+            insert(conn, seg, parts)
+
+        with patch.object(worker, "_insert_body", interrupted), self.assertRaises(UpmsError) as refused:
+            worker.run_scheduled(self.scope, APPEND, lane="sweep")
+        self.assertEqual(observed, [False])
+        self.assertEqual(refused.exception.fields.get("reason"), "index_lease")
+        self.assertFalse(self.catalog())
+
+
+class Sweep(BatchFixture):
+    def test_F04_and_F09_real_sweep_favors_uncovered_and_counts_window(self):
+        old = self.put("Older covered span.")
+        self.build()
+        self.build(tier="E2")
+        fresh = self.put("Oldest uncovered span.")
+        self.jobs.queue(self.scope, new_id())
         now = [0.0]
-        progress = resources.Processing(clock=lambda: now[0])
-        idx = LocalIndexer(self)
-        binding = {"scope": self.scope, "mode": REBUILD, "lane": "sweep", "scheduled": True}
-        with patch.object(self.d, "processing", progress):
-            # Account the 20% boundary with both lanes active and capture
-            # continuing past an already admitted ordinary job.
-            progress.enter("ordinary")
-            with progress.capture():
+        processing = resources.Processing(clock=lambda: now[0])
+        with patch.object(self.d, "processing", processing):
+            with processing.capture():
+                ordinary = LocalIndexer(self)
                 with self.assertRaises(UpmsError) as refused:
-                    idx.call("index_begin", **{**binding, "lane": "ordinary"})
+                    ordinary.call("index_begin", scope=self.scope, mode=REBUILD, lane="ordinary")
                 self.assertEqual(refused.exception.fields.get("reason"), "capture_priority")
-                now[0] = 360.0
-                idx.call("index_begin", **binding)
-                now[0] = 600.0
-                window = progress.window()
-                self.assertEqual((window["sweep"], window["ordinary"], window["idle"]), (240.0, 600.0, 360.0))
-                self.assertEqual(window["sweep"] / (2 * (window["end"] - window["start"])), 0.2)
-                now[0] = 620.0
-                idx.call("index_abort")
-            progress.leave("ordinary", 620.0)
-            self.assertEqual(progress.window(end=600.0), window)
-            self.assertEqual(progress.window()["ordinary"], 600.0)
+                now[0] = 360
+                sweep = self.builder()
+                stage = sweep._stage
 
-            with psycopg.connect(self.core_dsn, autocommit=True) as lock:
-                lock.execute("SELECT pg_advisory_lock(%s)", (worker_lock(self.tenant, self.scope, "E1"),))
-                with self.assertRaises(UpmsError) as refused:
-                    idx.call("index_begin", **binding)
-                self.assertEqual(refused.exception.fields.get("reason"), "worker_lock")
-                now[0] = 620.25
-                self.assertEqual(progress.window()["lock_wait"], 0.25)
-            idx.call("index_begin", **binding)
-            self.inst.committer.internal(lambda txn: txn.advance_epoch(self.scope, barrier=True))
-            with self.assertRaises(UpmsError) as refused:
-                idx.call("index_key")
-            self.assertEqual(refused.exception.fields.get("reason"), "e1_barrier")
-            idx.call("index_abort")
+                def observe(conn, seg):
+                    self.assertEqual(set(seg.span_ranges), {fresh})
+                    self.assertNotIn(old, seg.span_ranges)
+                    now[0] = 600
+                    window = processing.window()
+                    self.assertEqual(window["sweep"], 240)
+                    self.assertEqual(window["deferred"], 600)
+                    self.assertEqual(window["sweep_share"], 0.2)
+                    now[0] = 620
+                    return stage(conn, seg)
+
+                with (patch.object(sweep, "_stage", observe),
+                      patch.object(worker, "IndexClient", return_value=nullcontext(sweep.client)),
+                      patch.object(worker, "Worker", return_value=sweep)):
+                    self.assertTrue(worker._serve_lane(self.inst.cfg, "sweep"))
+            self.assertEqual(processing.window(end=600)["sweep"], 240)
+            processing.assignment("ordinary", None)
+            processing.assignment("sweep", self.scope)
+            self.put("Waiting behind the writer.")
+            with psycopg.connect(self.core_dsn, autocommit=True) as locked:
+                locked.execute("SELECT pg_advisory_lock(%s)", (worker_lock(self.tenant, self.scope, "E1"),))
+                self.assertIsNone(self.run_due(APPEND, lane="sweep"))
+                now[0] = 630
+                self.assertEqual(processing.window()["lock_wait"], 10)
+                self.assertEqual(processing.status()["sweep_worker_seconds"], 260)
+            receipt = self.drop([old])
+            self.inst.purge.tick()
+            with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+                held = purge.held_scopes(conn, self.tenant)
+            self.assertIn(self.scope, held)
+            processing.purge_scopes(held)
+            now[0] = 660
+            self.assertEqual(processing.window()["purge_refused"], 30)
+            self.assertAlmostEqual(processing.window()["sweep_share"], 260 / 1170)
+            self.assertEqual(processing.window()["lanes"]["sweep"]["lock_wait"], 10)
+            self.finish_purge(receipt["deletion_id"])
+            with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+                processing.purge_scopes(purge.held_scopes(conn, self.tenant))
+            with patch("upms.daemon._log") as log:
+                self.d._processing_windows(partial=True)
+            self.assertTrue(log.call_args.kwargs["partial"])
+            self.assertEqual(log.call_args.kwargs["sweep"], 20)
+
+
+class Restart(BatchFixture):
+    def test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart(self):
+        for _ in range(5):
+            self.put("Restart fixture.")
+        tiers = ("E1", "E2")
+        prior = {tier: self.build(tier=tier) for tier in tiers}
+        first, requests = {}, {}
+        self.jobs.batch_spans = 2
+        for tier in tiers:
+            requests[tier] = new_id()
+            self.jobs.queue(self.scope, requests[tier], tier)
+            initial = self.builder()
+            call = initial.client.call
+
+            def confirmed(operation, **args):
+                reply = call(operation, **args)
+                if operation == "index_publish":
+                    self.assertEqual(reply["state"], "staged")
+                return reply
+
+            with patch.object(initial.client, "call", confirmed):
+                first[tier] = initial.run_scheduled(self.scope, REBUILD, tier=tier, lane="ordinary")
+            peer = self.builder()
+
+            def interrupted(_):
+                peer.client.connection.closed()
+                raise ConnectionError
+
+            with self.assertRaises(ConnectionError):
+                peer.build(self.scope, REBUILD, tier=tier, lane="ordinary", scheduled=True,
+                           before_publish=interrupted)
+            self.assertEqual([p.identity for p in self.catalog(tier)], [prior[tier].identity])
+        old = self.inst
+        old.close()
+        restarted = daemon.Instance(self.cfg, core_conninfo=self.core_dsn)
+        try:
+            restarted.start()
+            use_synchronous_disk_sample(restarted)
+            restarted.index_jobs.batch_spans = 2
+            with patch.object(self, "inst", restarted), patch.object(self, "d", daemon.Daemon(restarted)):
+                self.d.recheck_configuration()
+                for tier in tiers:
+                    second = self.run_due(REBUILD, tier=tier)
+                    self.assertGreater(second.first, first[tier].last)
+                    self.assertEqual([s.identity for s in self.catalog(tier)], [prior[tier].identity])
+                    third = self.run_due(REBUILD, tier=tier)
+                    self.assertGreater(third.first, second.last)
+                    self.assertEqual({p.identity for p in self.catalog(tier)},
+                                     {first[tier].identity, second.identity, third.identity})
+                    self.assertEqual(self.jobs.request_status(self.scope, requests[tier], tier), "published")
+                    self.assertEqual(self.sql(f"SELECT count(*) FROM {table(tier, 'body')}"), [(3,)])
+        finally:
+            restarted.close()
+            old.committer.acquire()
+
+class Rebuild(BatchFixture):
+    def test_F05_purge_discards_only_affected_building_piece_and_append_runs(self):
+        refs = [self.put("Rebuild fixture.") for _ in range(7)]
+        prior = self.build()
+        self.jobs.batch_spans = 2
+        request = new_id()
+        self.jobs.queue(self.scope, request)
+        first = self.run_due(REBUILD)
+        second = self.run_due(REBUILD)
+        self.assertEqual([s.identity for s in self.catalog()], [prior.identity])
+        addition = self.put("Arrival during replacement.")
+        appended = self.run_due(APPEND, lane="sweep")
+        self.assertIn(addition, appended.span_ranges)
+        receipt = self.drop([refs[0]])
+        self.finish_purge(receipt["deletion_id"])
+        self.assertEqual({s.identity for s in self.catalog(state="building")}, {second.identity})
+        self.assertFalse(self.sql("SELECT 1 FROM serving.e1_body WHERE segment_id = %s", (first.identity,)))
+        for _ in range(4):
+            if self.jobs.request_status(self.scope, request) == "published":
+                break
+            self.run_due(REBUILD)
+        self.assertEqual(self.jobs.request_status(self.scope, request), "published")
+        self.assertIn(appended.identity, {s.identity for s in self.catalog()})
+
+
+class Obsolete(BatchFixture):
+    def test_F12_obsolete_building_version_does_not_keep_bodies(self):
+        for _ in range(3):
+            self.put("Obsolete version fixture.")
+        self.build()
+        self.jobs.batch_spans = 1
+        self.jobs.queue(self.scope, new_id())
+        first = self.run_due(REBUILD)
+        self.sql("UPDATE canonical.segment SET analyzer_version = %s WHERE segment_id = %s",
+                 ("obsolete-fixture", first.identity))
+        replacement = self.run_due(REBUILD)
+        self.assertEqual([s.identity for s in self.catalog(state="building")], [replacement.identity])
+        self.assertFalse(self.sql("SELECT 1 FROM serving.e1_body WHERE segment_id = %s", (first.identity,)))
+
+
+class Poison(BatchFixture):
+    def test_F06_poison_span_does_not_block_the_sweep(self):
+        self.build()
+        bad = self.put("Poison fixture.")
+        good = self.put("Survivor fixture.")
+        self.jobs.batch_spans = 1
+        ref, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id = %s", (bad,))[0]
+        original = lexical.payload
+
+        def read(store, tenant, payload_ref, lease, clock):
+            if payload_ref == ref:
+                raise UpmsError("payload_unavailable", reason="payload_integrity")
+            return original(store, tenant, payload_ref, lease, clock)
+
+        with patch.object(lexical, "payload", read):
+            for _ in range(4):
+                self.run_due(APPEND, lane="sweep")
+        self.assertEqual(self.sql("SELECT attempts FROM serving.index_retry WHERE revision_id = %s AND tier = 'E1'",
+                                  (bad,)), [(3,)])
+        covered, delta = index.coverage(self.snap().spans, self.catalog())
+        self.assertIn((good, 0), {span.ref for rows in covered.values() for span in rows})
+        self.assertEqual([span.ref for span in delta], [(bad, 0)])
+
+
+class StaleSchedule(BatchFixture):
+    def test_F07_stale_rebuild_and_append_entries_preserve_the_catalog(self):
+        self.put("Founding span.")
+        self.build()
+        request = new_id()
+        self.jobs.queue(self.scope, request)
+        rebuild, = self.jobs.schedule()
+        self.run_due(REBUILD)
+        with self.assertRaisesRegex(UpmsError, "processing_deferred") as refused:
+            self.builder().run_scheduled(**rebuild, lane="ordinary")
+        self.assertEqual(refused.exception.fields.get("reason"), "index_not_due")
+        self.put("Arrival.")
+        append, = self.jobs.schedule()
+        self.run_due(APPEND)
+        catalog = [seg.identity for seg in self.catalog()]
+        with self.assertRaisesRegex(UpmsError, "processing_deferred") as refused:
+            self.builder().run_scheduled(**append, lane="ordinary")
+        self.assertEqual(refused.exception.fields.get("reason"), "index_not_due")
+        self.assertEqual([seg.identity for seg in self.catalog()], catalog)
+
+
+class Reserve(BatchFixture):
+    def test_F08_disk_refusal_discards_building_bodies(self):
+        for _ in range(4):
+            self.put("Disk fixture.")
+        incumbent = self.build()
+        self.jobs.batch_spans = 1
+        self.jobs.queue(self.scope, new_id())
+        staged = self.run_due(REBUILD)
+        self.assertEqual([s.identity for s in self.catalog(state="building")], [staged.identity])
+        disk = self.inst.committer.disk
+        with patch.object(disk, "_status", return_value={"state": "disk_reserve", "headroom_bytes": 0}):
+            with self.assertRaisesRegex(UpmsError, "disk_reserve"):
+                self.run_due(REBUILD)
+        self.assertFalse(self.catalog(state="building"))
+        self.assertEqual([seg.identity for seg in self.catalog()], [incumbent.identity])
+        self.assertEqual(self.sql("SELECT segment_id FROM serving.e1_body"), [(incumbent.identity,)])
+
+
+class Scale(SearchCase):
+    def test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads(self):
+        import numpy as np
+
+        parts = [("ordinary ", "en", "Latn")] * 1999 + [("needle", "en", "Latn")]
+        self.put("".join(part[0] for part in parts), parts)
+        model = self.model_binding.get()
+        vector = np.zeros(embedding.DIMENSIONS, dtype=np.float32)
+        vector[0] = 1
+        with patch.object(model, "passage", return_value=vector) as infer:
+            for _ in range(8):
+                self.builder().run_scheduled(self.scope, APPEND, tier="A", lane="sweep")
+                self.builder().run_scheduled(self.scope, APPEND, lane="sweep")
+            self.assertEqual(infer.call_count, 2000)
+            self.assertEqual(self.jobs.schedule(tier="A"), [])
+            arrival = self.capture_text("One fresh arrival.")
+            infer.reset_mock()
+            with patch.object(lexical, "payload", wraps=lexical.payload) as payload:
+                self.builder().run_scheduled(self.scope, APPEND, tier="A", lane="sweep")
+                self.assertEqual(payload.call_count, 1)
+            self.assertEqual(infer.call_count, 1)
+            self.assertEqual(self.jobs.schedule(tier="A", span_trigger=1, age_trigger=1), [])
+        snap = self.snap()
+        with patch.object(self.jobs, "read", wraps=self.jobs.read) as read:
+            result = self.evaluate(snap.compile(lexical.Term("needle"), "en"), snap)
+            self.assertEqual((result.delta.spans, read.call_count), (1, 2))
+        with (patch.object(similarity, "eligible_spans", wraps=similarity.eligible_spans) as population,
+              patch.object(model, "query", wraps=model.query) as query,
+              patch.object(model, "passage", return_value=vector) as inference):
+            _, result, _ = self.search(query_text="needle")
+            self.assertIsNotNone(result)
+            self.assertEqual(query.call_count, 1)
+            self.assertEqual(inference.call_count, 0)
+            self.assertEqual(population.call_count, 1)
+            self.finish_purge(self.drop([arrival], self.owner)["deletion_id"])
+            self.assertEqual(self.jobs.schedule(tier="A", span_trigger=1, age_trigger=1), [])
+            inference.assert_not_called()
+
+
+class ShadowRebuild(SearchCase):
+    def test_F12_shadow_A_build_does_not_enqueue_rebuild_of_served_version(self):
+        for _ in range(3):
+            self.capture_text("Version transition fixture.")
+        incumbent = self.build(tier="A")
+        self.jobs.batch_spans = 1
+        first = self.build(tier="A", embedding_version=2)
+        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+            building = index.segments(conn, self.tenant, self.scope, "A", "building")
+        self.assertEqual([seg.identity for seg in building], [first.identity])
+        self.assertEqual(self.jobs.schedule(tier="A"), [])
+        self.assertEqual([seg.identity for seg in self.descriptors()], [incumbent.identity])
 
 
 class MultiSegment(SearchCase):
@@ -170,7 +374,9 @@ class MultiSegment(SearchCase):
         self.jobs.queue(self.scope, rid, "A")
         with patch.object(self.jobs, "body_cap", 2400), patch.object(self.jobs, "batch_spans", 3):
             try:
-                first = self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="sweep")
+                first = self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="ordinary")
+                for _ in range(2):
+                    self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="ordinary")
             except UpmsError as refused:
                 self.fail(f"schedulable A batches cannot be refused: {refused.code}")
             self.assertEqual([seg.identity for seg in self.descriptors()], [original.identity])
@@ -182,8 +388,8 @@ class MultiSegment(SearchCase):
                 self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="ordinary")
             self.assertEqual([seg.identity for seg in self.descriptors()], [original.identity])
             self.inst.failpoints = delivery.Failpoints()
-            last = self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="sweep")
-            self.assertEqual(last.first, first.last + 1)
+            last = self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="ordinary")
+            self.assertGreater(last.first, first.last)
             self.assertEqual(self.jobs.request_status(self.scope, rid, "A"), "published")
             self.assertEqual(len(self.descriptors()), 4)
             self.assertEqual(self.sql("SELECT count(*) FROM serving.a_body WHERE octet_length(postings) > 2400"), [(0,)])
@@ -202,21 +408,21 @@ class MultiSegment(SearchCase):
             scores.sort(key=lambda row: (-row[2], row[0], row[1]))
             self.assertEqual(projected(self.rows(version)), scores[:3])
 
-            staged = self.builder().run_scheduled(self.scope, MERGE, tier="A", lane="sweep")
-            self.assertEqual(self.sql("SELECT count(*) FROM serving.index_batch WHERE tier = 'A'"
-                                      " AND NOT progress ? 'finished'"), [(1,)])
-            removing = self.drop([refs[0]], self.owner)
+            self.jobs.queue(self.scope, new_id(), "A")
+            self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="ordinary")
+            for _ in range(2):
+                self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="ordinary")
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.segment WHERE tier = 'A'"
+                                      " AND state = 'building'"), [(3,)])
+            removing = self.drop([refs[0]])
             self.inst.purge.tick()
             self.assertEqual(self.state_of(removing["deletion_id"]), "purging")
             with self.assertRaises(UpmsError) as refused:
-                self.builder().run_scheduled(self.scope, MERGE, tier="A", lane="sweep")
+                self.builder().run_scheduled(self.scope, APPEND, tier="A", lane="sweep")
             self.assertEqual(refused.exception.fields.get("reason"), "purge_priority")
-            self.assertEqual(self.d.processing.active["sweep"][0], "purge_refused")
             self.assertNotIn(refs[0], {loc.revision for loc, _ in self.rows(version)})
             self.finish_purge(removing["deletion_id"])
-            self.assertEqual(self.sql("SELECT count(*) FROM serving.index_batch WHERE tier = 'A'"), [(0,)])
-            self.assertEqual(self.sql("SELECT count(*) FROM serving.a_body WHERE segment_id = %s",
-                                      (staged.identity,)), [(0,)])
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.segment WHERE tier = 'A' AND state = 'building'"), [(2,)])
             self.assertEqual({loc.revision for loc, _ in self.rows(version, physical=True)}, set(refs[1:] + [tail]))
 
             def oversized(output):
@@ -231,7 +437,7 @@ class MultiSegment(SearchCase):
 
             with patch.object(self.inst.committer, "contained", {self.scope}):
                 with self.assertRaisesRegex(UpmsError, "restore_unresolved"):
-                    self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="sweep")
+                    self.builder().run_scheduled(self.scope, REBUILD, tier="A", lane="ordinary")
 
 
 @unittest.skipUnless(UNIX and PG_BIN, "needs local Unix sockets")
@@ -263,7 +469,9 @@ class HostEntryPoint(ProcessFixture, unittest.TestCase):
         script = Path(_hostcheck_tool.__file__).absolute()
         self.diagnostics = []
         # Ptrace starts before execve of the interpreter that runs the daemon.
-        with subprocess.Popen([guard, script, sys.executable, "-B", "-m", "upms.daemon", "--config", self.path],
+        command = [guard, script, Path(PG_BIN) / "pg_ctl", self.product_cfg.pg_data,
+                   sys.executable, "-B", "-m", "upms.daemon", "--config", self.path]
+        with subprocess.Popen(command,
                               env=self.child_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               bufsize=0) as traced:
             self.proc = traced
@@ -275,8 +483,9 @@ class HostEntryPoint(ProcessFixture, unittest.TestCase):
                     greeting = traced.stdout.readline().split()
                 self.assertEqual(greeting[:1], [b"ready"], "ptrace launcher did not start")
                 pid = int(greeting[1])
-                self.await_line(traced, (b"upmsd: serving",))
-                self.await_line(traced, (b"upmsd: host_check check=administrators ",))
+                checkpoints = (b"upmsd: serving", b"upmsd: host_check check=administrators ")
+                first = self.await_line(traced, checkpoints)
+                self.await_line(traced, tuple(mark for mark in checkpoints if mark not in first))
                 with self.client() as client:
                     report = client.call("hostcheck")
             finally:
@@ -303,6 +512,8 @@ class HostEntryPoint(ProcessFixture, unittest.TestCase):
             self.assertEqual(traced.returncode, 0, denials)
             self.assertEqual(counters[:4], [b"summary", b"1", b"2", b"0"])
             self.assertTrue(all(int(count) for count in counters[4:]))
+            partial = [line for line in stderr.splitlines() if line.startswith(b"upmsd: processing_window ")]
+            self.assertTrue(any(b"partial=True" in line for line in partial))
             self.assertEqual(report["run"]["checker_sha256"], hashlib.sha256(script.read_bytes()).hexdigest())
             self.assertTrue(set(_hostcheck_tool.CHECKS) <= {f["check"] for f in report["findings"]})
             incomplete = [f["check"] for f in report["findings"]

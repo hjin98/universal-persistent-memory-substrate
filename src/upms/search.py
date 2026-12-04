@@ -12,7 +12,6 @@ before candidates are read, under the foreground lane and the disk reserve.
 from __future__ import annotations
 
 import hashlib
-import bisect
 import json
 import math
 import re
@@ -1210,14 +1209,18 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                              and bool(hit.spans) for hit in out.hits.values())
 
     # Spans the served embedding version has not embedded, whatever the route's outcome (F-I11A-09).
+    a_layout = {}
     for scope, snapshot in snapshots.items():
-        covered = [(g.first, g.last) for g in index.published(conn, tenant, scope, tier="A")
-                   if g.version == embedding.VERSIONS[conf.embedding].identity]
+        covered = index.published(conn, tenant, scope, tier="A")
+        assigned, unindexed = index.coverage(snapshot.spans, covered, embedding.VERSIONS[conf.embedding].identity,
+                                              include_incompatible=True)
+        a_layout[scope] = covered, assigned
+        pending_refs = {s.ref for s in unindexed}
         excluded = {row[0] for row in conn.execute(
             "SELECT revision_id FROM serving.a_unprocessed WHERE tenant_id = %s AND scope_id = %s"
             " AND embedding_version = %s", (tenant, scope, embedding.VERSIONS[conf.embedding].identity))}
         pending = sum(1 for s in snapshot.spans if s.representation == analyzer.ORIGINAL
-                      and (s.revision in excluded or not any(a <= s.position <= b for a, b in covered)))
+                      and (s.revision in excluded or s.ref in pending_refs))
         if pending:
             out.unprocessed[scope] = pending
 
@@ -1286,20 +1289,17 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     continue
                 population = {s.ref for s in snapshot.spans}
                 renderings = {s.revision for s in snapshot.spans if s.original_revision is not None}
-                positions = sorted(s.position for s in snapshot.spans)
+                catalog, assigned = a_layout[scope]
 
-                def covers(segment, positions=positions):
-                    # A segment holding nothing of the reader's population is neither read nor
-                    # named, so a problem segment of hidden records shows nothing (O-1, F-46 item 2).
-                    at = bisect.bisect_left(positions, segment.first)
-                    return at < len(positions) and positions[at] <= segment.last
+                def covers(segment, assigned=assigned):
+                    return bool(assigned.get(segment.identity))
 
                 def eligible(locator, population=population, renderings=renderings):
                     return (all((locator.revision, no) in population for no, *_ in locator.spans)
                             and (locator.rendering is None or locator.rendering in renderings))
                 try:
                     for segment, problem, segment_rows in similarity.published_vectors(
-                            conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible, covers=covers):
+                            conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible, covers=covers, catalog=catalog):
                         if budget_only() is not None:
                             problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                              "spans": None, "reason": "work_budget"})

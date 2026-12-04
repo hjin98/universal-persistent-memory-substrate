@@ -1,16 +1,19 @@
 SET LOCAL ROLE upms_owner;
 
--- A replacement's completed batches have encrypted bodies but no published
--- catalog entries until the entire pinned range can be switched at once.
-CREATE TABLE serving.index_batch (
+-- NULL preserves the positional declaration of predecessor segments.
+ALTER TABLE canonical.segment ADD COLUMN span_ranges jsonb, ADD COLUMN rebuild_cut bigint;
+
+CREATE TABLE serving.index_retry (
   tenant_id text NOT NULL REFERENCES upms_meta.tenant,
   scope_id text NOT NULL,
   tier text NOT NULL CHECK (tier IN ('E1', 'E2', 'A')),
   program text NOT NULL,
-  progress jsonb NOT NULL,
-  PRIMARY KEY (tenant_id, scope_id, tier, program)
+  revision_id text NOT NULL,
+  span_no integer NOT NULL,
+  attempts integer NOT NULL CHECK (attempts > 0),
+  PRIMARY KEY (tenant_id, scope_id, tier, program, revision_id, span_no)
 );
-GRANT SELECT, INSERT, UPDATE, DELETE ON serving.index_batch TO upms_core;
-REVOKE ALL ON serving.index_batch FROM upms_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON serving.index_retry TO upms_core;
+REVOKE ALL ON serving.index_retry FROM upms_worker;
 
 RESET ROLE;

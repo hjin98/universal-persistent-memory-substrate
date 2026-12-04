@@ -169,12 +169,13 @@ def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=No
         spans = search._population(conn, tenant, snapshot, filters)
         if bound is not None:
             spans = tuple(s for s in spans if s.position <= bound)
-        lexical_mark = max((s.last for s in index.published(conn, tenant, scope, tier="E1")), default=0)
+        _, lexical_delta = index.coverage(spans, snapshot.segments, analyzer.VERSION)
+        lexical_pending = {span.ref for span in lexical_delta}
         embedded = embedding.policy(conn, tenant, scope) is not None
         # The served version's published ranges, less the records it excluded as unprocessed:
         # a watermark alone hides both (F-I11B-02).
-        covered = [(s.first, s.last) for s in index.published(conn, tenant, scope, tier="A")
-                   if s.version == served.identity]
+        _, embedding_delta = index.coverage(spans, index.published(conn, tenant, scope, tier="A"), served.identity)
+        embedding_pending = {span.ref for span in embedding_delta}
         excluded = {row[0] for row in conn.execute(
             "SELECT revision_id FROM serving.a_unprocessed WHERE tenant_id = %s AND scope_id = %s"
             " AND embedding_version = %s", (tenant, scope, served.identity))} if embedded else set()
@@ -187,8 +188,8 @@ def count(conn, committer, caller, filters, *, budget=None, clock=None, bound=No
             kind = "rendering" if span.original_revision is not None else "event"
             seen.setdefault(span.revision, (kind, _month(span.committed_at)))
             unembedded = embedded and (span.revision in excluded
-                                       or not any(a <= span.position <= b for a, b in covered))
-            if (span.position > lexical_mark or unembedded
+                                       or span.ref in embedding_pending)
+            if (span.ref in lexical_pending or unembedded
                     or span.language.lower() == "und" or analyzer.rule(span.language, span.script) == "fallback"):
                 unknown += 1
         for kind, month in seen.values():

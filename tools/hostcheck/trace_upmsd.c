@@ -40,7 +40,9 @@ static struct task *tasks;
 static unsigned supervisors, checkers, denials;
 static unsigned long calls[3];
 static volatile sig_atomic_t diagnostic_requested;
-static const char *script;
+static const char *script, *pg_status, *pg_data, *interpreter;
+static pid_t daemon_pid;
+static unsigned status_execs, daemon_execs;
 
 static _Noreturn void fail(const char *operation) {
     fprintf(stderr, "hostcheck trace: %s failed (errno=%d)\n", operation, errno);
@@ -114,23 +116,43 @@ static bool pipe_identity(pid_t pid, int fd, char identity[64]) {
     return strncmp(identity, "pipe:[", 6) == 0;
 }
 
+static bool executable(pid_t id, const char *expected) {
+    char proc[64], actual[4096];
+    snprintf(proc, sizeof(proc), "/proc/%d/exe", id);
+    ssize_t length = readlink(proc, actual, sizeof(actual) - 1);
+    if (length < 0)
+        fail("read executed image");
+    actual[length] = 0;
+    return !strcmp(actual, expected);
+}
+
 static void exec_stop(struct task *item) {
     if (item->role != DAEMON)
         fail("unconfined descendant exec");
     struct user_regs_struct regs;
     if (ptrace(PTRACE_GETREGS, item->tid, 0, &regs) < 0)
         fail("get exec stack");
-    /* At Linux's exec stop the new interpreter has executed no user code.
-     * Before exec the daemon's PR_SET_DUMPABLE can hide the child's argv. */
-    if (supervisor_exec(item->tid, regs.rsp + sizeof(long))) {
-        if (!pipe_identity(item->tid, STDOUT_FILENO, item->output_pipe))
+    /* At Linux's exec stop the new image has executed no user code. */
+    if (item->tid == daemon_pid && ++daemon_execs == 1 && executable(item->tid, interpreter))
+        return;
+    uint64_t argv = regs.rsp + sizeof(long);
+    if (executable(item->tid, interpreter) && supervisor_exec(item->tid, argv)) {
+        if (++supervisors != 1 || !pipe_identity(item->tid, STDOUT_FILENO, item->output_pipe))
             fail("bind supervisor report pipe");
         item->role = SUPERVISOR;
         item->thread = false;
         item->output = STDOUT_FILENO;
-        ++supervisors;
         --calls[DAEMON];
         ++calls[SUPERVISOR];
+    } else if (executable(item->tid, pg_status) &&
+               spelling(item->tid, peek(item->tid, argv), pg_status) &&
+               spelling(item->tid, peek(item->tid, argv + sizeof(long)), "-D") &&
+               spelling(item->tid, peek(item->tid, argv + 2 * sizeof(long)), pg_data) &&
+               spelling(item->tid, peek(item->tid, argv + 3 * sizeof(long)), "status") &&
+               !peek(item->tid, argv + 4 * sizeof(long)) && ++status_execs == 1) {
+        return; /* the already-running PostgreSQL fixture's declared readiness probe */
+    } else {
+        fail("unexpected daemon descendant exec");
     }
 }
 
@@ -139,12 +161,12 @@ static bool readonly(uint64_t flags) {
         && (flags & O_TMPFILE) != O_TMPFILE;
 }
 
-static bool thread_clone(long nr, const uint64_t args[6], pid_t id) {
+static uint64_t clone_flags(long nr, const uint64_t args[6], pid_t id) {
     if (nr == SYS_clone)
-        return args[0] & CLONE_THREAD;
-    if (nr == SYS_clone3)
-        return args[1] >= sizeof(long) && (peek(id, args[0]) & CLONE_THREAD);
-    return false;
+        return args[0];
+    if (nr == SYS_clone3 && args[1] >= sizeof(long))
+        return (uint64_t)peek(id, args[0]);
+    return 0;
 }
 
 static bool allowed(struct task *item, long nr, const uint64_t a[6]) {
@@ -167,7 +189,7 @@ static bool allowed(struct task *item, long nr, const uint64_t a[6]) {
         item->pipe_result = a[0];
         return true;
     case SYS_fork: case SYS_vfork: case SYS_clone: case SYS_clone3:
-        if (thread_clone(nr, a, item->tid))
+        if (clone_flags(nr, a, item->tid) & CLONE_THREAD)
             return true;
         item->fork_expected = item->role == SUPERVISOR && !item->thread && item->pipe_write >= 0;
         return item->fork_expected;
@@ -232,7 +254,11 @@ static void syscall_stop(struct task *item) {
     memcpy(a, info.entry.args, sizeof(a));
     bool native = info.arch == AUDIT_ARCH_X86_64 && nr < (1L << 30);
     ++calls[item->role];
-    if (item->role == DAEMON || (native && allowed(item, nr, a)))
+    // The daemon disables dumpability. Reject clone3 in that phase
+    // before it runs. Linux returns ENOSYS and libc retries with clone.
+    bool reject_clone3 = item->role == DAEMON && native && nr == SYS_clone3;
+    if (!reject_clone3 && native && !(clone_flags(nr, a, item->tid) & CLONE_UNTRACED)
+        && (item->role == DAEMON || allowed(item, nr, a)))
         return;
     struct user_regs_struct regs;
     if (ptrace(PTRACE_GETREGS, item->tid, 0, &regs) < 0)
@@ -240,6 +266,8 @@ static void syscall_stop(struct task *item) {
     regs.orig_rax = -1;
     if (ptrace(PTRACE_SETREGS, item->tid, 0, &regs) < 0)
         fail("deny syscall");
+    if (reject_clone3)
+        return;
     item->denied = true;
     ++denials;
     fprintf(stderr, "hostcheck trace: denied role=%d syscall=%ld", item->role, nr);
@@ -284,20 +312,26 @@ static void request_diagnostic(int signal_number) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4)
+    if (argc < 6)
         return 125;
     script = argv[1];
+    pg_status = realpath(argv[2], NULL);
+    pg_data = argv[3];
+    interpreter = realpath(argv[4], NULL);
+    if (!pg_status || !interpreter)
+        fail("resolve declared executables");
     struct sigaction diagnostic = {.sa_handler = request_diagnostic};
     if (sigaction(SIGUSR1, &diagnostic, NULL) < 0)
         fail("set trace diagnostics");
     pid_t root = fork();
+    daemon_pid = root;
     if (root < 0)
         fail("fork workload");
     if (!root) {
         if (ptrace(PTRACE_TRACEME, 0, 0, 0) < 0)
             fail("PTRACE_TRACEME");
         raise(SIGSTOP);
-        execv(argv[2], argv + 2);
+        execv(argv[4], argv + 4);
         fail("exec workload");
     }
     int status;
@@ -354,5 +388,5 @@ int main(int argc, char **argv) {
     }
     printf("summary %u %u %u %lu %lu %lu\n", supervisors, checkers, denials,
            calls[DAEMON], calls[SUPERVISOR], calls[CHECKER]);
-    return denials ? 126 : root_exit;
+    return denials || status_execs != 1 || supervisors != 1 ? 126 : root_exit;
 }

@@ -583,7 +583,9 @@ class StructuralPublication(Integration):
         rid = new_id()
         cli = self.connection("cli")
         self.assertEqual(self.ok(cli, "rebuild", tier="E2", request_id=rid), {"state": "pending"})
-        self.assertEqual(self.jobs.schedule(tier="E2"), [{"scope": self.scope, "mode": REBUILD, "tier": "E2"}])
+        self.assertEqual(self.jobs.schedule(tier="E2"), [
+            {"scope": self.scope, "mode": APPEND, "tier": "E2"},
+            {"scope": self.scope, "mode": REBUILD, "tier": "E2"}])
         pred = Or((Structural("issue", "#901"), Structural("issue", "#902")))
 
         def staged(seg):

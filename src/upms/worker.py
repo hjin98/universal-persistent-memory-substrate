@@ -11,8 +11,6 @@ import os
 import sys
 import time
 import traceback
-from contextlib import contextmanager
-from dataclasses import replace
 from itertools import groupby
 from threading import Condition, Event, Thread
 
@@ -54,19 +52,6 @@ class _LeaseWatchdog:
         with self._condition:
             self._deadline = min((lease.deadline for lease in leases), default=None)
             self._condition.notify()
-
-    @contextmanager
-    def also_hold(self, lease):
-        with self._condition:
-            prior = self._deadline
-            self._deadline = lease.deadline if prior is None else min(prior, lease.deadline)
-            self._condition.notify()
-        try:
-            yield
-        finally:
-            with self._condition:
-                self._deadline = prior
-                self._condition.notify()
 
     def _watch(self):
         with self._condition:
@@ -112,10 +97,8 @@ class Worker:
         lock = worker_lock(self.tenant, scope, tier)
         return conn.execute("SELECT pg_try_advisory_lock(%s)", (lock,)).fetchone()[0]
 
-    def _lease(self, unit=None, *, prior=None, piece=None):
+    def _lease(self, unit=None, *, prior=None):
         binding = {"unit": unit} if unit is not None else {"prior": prior} if prior is not None else {}
-        if piece is not None:
-            binding["piece"] = piece
         result = self.client.call("index_key", **binding)
         return lexical.Lease(bytes.fromhex(result["key"]), result["deadline"])
 
@@ -125,10 +108,11 @@ class Worker:
         if tier == "A" and lane is None:
             lane = "ordinary"
         with psycopg.connect(self.conninfo, autocommit=True) as c:
-            if not scheduled and not self._lock_scope(c, scope, tier):
+            if not self._lock_scope(c, scope, tier):
+                if lane is not None:
+                    self.client.call("index_blocked", scope=scope, tier=tier, lane=lane)
                 return None
             seg = None
-            pieces = []
             try:
                 binding = {} if tier == "E1" else {"tier": tier}
                 if lane is not None:
@@ -138,13 +122,12 @@ class Worker:
                 if scheduled:
                     binding["scheduled"] = True
                 seg = index.Segment(**self.client.call("index_begin", scope=scope, mode=mode, **binding))
-                if scheduled and tier == "A":
-                    skipped = self._stage_a_batch(c, seg, pieces)
-                else:
-                    skipped = self._stage(c, seg)
+                result = self._stage(c, seg)
                 if before_publish is not None:
                     before_publish(seg)
-                self.client.call("index_publish", **({"skipped": skipped} if skipped else {}))
+                if mode == MERGE and result and result.get("failed"):
+                    raise UpmsError("payload_unavailable", reason="merge_input")
+                self.client.call("index_publish", **(result or {}))
                 return seg
             except (OSError, ConnectionError):
                 # The publication reply can be lost after commit. Leave the staged bytes intact.
@@ -154,44 +137,29 @@ class Worker:
                 if seg is not None:
                     # This connection is closed on exit from build.
                     c.execute("SET statement_timeout = '5s'")
-                    for identity in (seg.identity, *pieces):
-                        c.execute(f"DELETE FROM {table(seg.tier, 'body')} WHERE tenant_id = %s AND segment_id = %s",
-                                  (self.tenant, identity))
+                    c.execute(f"DELETE FROM {table(seg.tier, 'body')} WHERE tenant_id = %s AND segment_id = %s",
+                              (self.tenant, seg.identity))
                 self.client.call("index_abort")
                 raise
 
     def run_scheduled(self, scope, mode, *, tier="E1", lane=None, embedding_version=1):
-        """Real lanes publish bounded batches. Keep the unlaned maintenance caller compatible."""
-        if lane is not None:
-            return self.build(scope, mode, tier=tier, lane=lane, embedding_version=embedding_version, scheduled=True)
-        options = {"tier": tier, "lane": lane}
-        if tier == "A":
-            options["embedding_version"] = embedding_version
         try:
-            return self.build(scope, mode, **options)
+            return self.build(scope, mode, tier=tier, lane=lane, embedding_version=embedding_version,
+                              scheduled=lane is not None)
         except UpmsError as error:
-            if tier == "A" and mode == MERGE and error.fields.get("reason") == "embedding_carry":
-                # Re-embed from canonical text; a damaged carried body is not reused.
-                return self.run_scheduled(scope, REBUILD, tier=tier, lane=lane,
-                                          embedding_version=embedding_version)
-            if not (tier == "A" and mode in (MERGE, REBUILD)
-                    and error.fields.get("reason") == "embedding_segment_full"):
-                raise
-            try:
-                return self.build(scope, APPEND, **options)
-            except UpmsError as append_error:
-                if append_error.fields.get("reason") in ("embedding_requires_rebuild", "embedding_no_new_spans"):
-                    raise error from None
-                raise
+            if mode == MERGE and error.fields.get("reason") == "embedding_carry":
+                return self.build(scope, REBUILD, tier=tier, lane=lane, embedding_version=embedding_version)
+            raise
 
     def _stage(self, conn, segment):
         with _LeaseWatchdog(self.clock, self.watchdog_grace) as watchdog:
             if segment.tier == "A":
-                parts, skipped = self._seal_a(conn, segment, watchdog)
+                parts, result = self._seal_a(conn, segment, watchdog)
             else:
-                parts, skipped = self._seal(conn, segment, watchdog), []
+                parts, failed = self._seal(conn, segment, watchdog)
+                result = {"failed": failed} if failed else {}
         self._insert_body(conn, segment, parts)
-        return skipped
+        return result
 
     def _insert_body(self, conn, segment, parts):
         if self.admit_staging:
@@ -209,13 +177,23 @@ class Worker:
             rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
         # E2 leaves out the units the daemon excluded (tags no reader can satisfy, R8-2).
         excluded = set(self._fields(None, lambda: None)["excluded"]) if segment.tier == "E2" else set()
+        rows = index.coverage(rows, (segment,))[0][segment.identity]
+        failed = []
         for unit, group in groupby(rows, key=lambda span: span.revision):
             spans = list(group)
             if unit in excluded:
                 continue
             unit_lease = self._lease(unit)
             watchdog.hold(index_lease, unit_lease)
-            text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
+            try:
+                text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
+            except UpmsError as error:
+                if segment.span_ranges is None or not self._bad_payload(error):
+                    raise
+                failed.extend(list(span.ref) for span in spans)
+                del unit_lease
+                watchdog.hold(index_lease)
+                continue
             if segment.tier == "E2":
                 if self.clock() >= index_lease.deadline:
                     del index_lease
@@ -246,118 +224,92 @@ class Worker:
         parts = builder.seal(self.tenant, index_lease.use(self.clock))
         index_lease.use(self.clock)
         del index_lease
-        return parts
+        return parts, failed
 
-    def _stage_a_batch(self, conn, segment, pieces):
-        with _LeaseWatchdog(self.clock, self.watchdog_grace) as watchdog:
-            return self._seal_a_batch(conn, segment, pieces, watchdog)
+    @staticmethod
+    def _bad_payload(error):
+        return error.code == "payload_unavailable" and error.fields.get("reason") in ("payload_integrity", "integrity")
 
-    def _seal_a_batch(self, conn, segment, pieces, watchdog):
+    def _seal_a(self, conn, segment, watchdog):
         model = self.model.get()
         version = next(v for v in embedding.VERSIONS.values() if v.identity == segment.version)
         plan = self._fields(None, lambda: None)
         cap = plan["body_cap"]
         builder = similarity.Builder(self.tenant, segment, cap=cap)
         rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
-        units = {span.revision: span for span in rows}
-        skipped = []
-
-        def output_lease():
-            return self._lease(piece=builder.segment.identity if builder.segment != segment else None)
-
-        def stage():
-            lease = output_lease()
-            with watchdog.also_hold(lease):
-                parts = builder.seal(lease.use(self.clock))
-                lease.use(self.clock)
-            del lease
-            self._insert_body(conn, builder.segment, parts)
-
-        for unit in plan["selected"]:
-            for locator, text, headings, channel, check in self._embedding_inputs(
-                    units[unit], model, version, watchdog):
-                if self._overlong_rendering(model, text, channel, headings, version, locator):
-                    skipped.append([unit, locator.chunk])
-                    continue
-                size = similarity.sealed_size(locator)
-                if 1 + size > cap:
-                    raise UpmsError("processing_deferred", reason="embedding_segment_full")
-                if len(builder.body) + size > cap:
-                    stage()
-                    identity = self.client.call("index_piece")["identity"]
-                    pieces.append(identity)
-                    builder = similarity.Builder(self.tenant, replace(segment, identity=identity), cap=cap)
-                vector = model.passage(text, channel, headings, version)
-                check()
-                lease = output_lease()
-                with watchdog.also_hold(lease):
-                    builder.add(locator, vector, lease.use(self.clock))
-                    lease.use(self.clock)
-                del vector, lease
-        stage()
-        return skipped
-
-    def _seal_a(self, conn, segment, watchdog):
-        model = self.model.get()
-        version = next(v for v in embedding.VERSIONS.values() if v.identity == segment.version)
-        builder = similarity.Builder(self.tenant, segment)
-        plan = self._fields(None, lambda: None)
-        segment_key = self._lease()
-        watchdog.hold(segment_key)
-        with lexical.statement_deadline(conn, segment_key.deadline, self.clock):
-            rows = lexical.spans(conn, self.tenant, segment.scope, 1, segment.last)
-        watchdog.hold()
-        units = {span.revision: span for span in rows}
-        excluded = set(plan["excluded"])
-        surviving = {span.ref for span in rows if span.revision not in excluded}
-        for item in plan["carry"]:
-            previous = index.Segment(**item)
+        selected = index.coverage(rows, (segment,))[0][segment.identity]
+        units = {span.revision: span for span in selected}
+        owned = {(span.revision, span.number) for span in selected}
+        skipped, failed, deferred = [], [], []
+        if plan["carry"]:
+            surviving = {span.ref for span in lexical.spans(conn, self.tenant, segment.scope, 1, segment.last)
+                         if span.revision not in plan["excluded"]}
+            for item in plan["carry"]:
+                previous = index.Segment(**item)
+                try:
+                    prior_key, key = self._lease(prior=previous.identity), self._lease()
+                    watchdog.hold(prior_key, key)
+                    parts = similarity.segment_body(conn, self.tenant, previous)
+                    if parts is None:
+                        raise UpmsError("payload_unavailable", reason="embedding_segment")
+                    for locator, vector in similarity.vectors(self.tenant, previous, parts, prior_key, self.clock):
+                        if locator.survives(surviving):
+                            builder.add(locator, vector, key.use(self.clock))
+                        del vector
+                except UpmsError:
+                    raise UpmsError("payload_unavailable", reason="embedding_carry") from None
+                finally:
+                    parts = prior_key = key = None
+                    watchdog.hold()
+        for i, unit in enumerate(plan["selected"] if not plan["carry"] else ()):
+            current = None
+            unit_refs = [list(span.ref) for span in selected if span.revision == unit]
+            key = self._lease()
             try:
-                prior_key = self._lease(prior=previous.identity)
-                segment_key = self._lease()
-                watchdog.hold(prior_key, segment_key)
-                parts = similarity.segment_body(conn, self.tenant, previous)
-                if parts is None:
-                    raise UpmsError("payload_unavailable", reason="embedding_segment")
-                # Stream one decrypted vector at a time and re-seal it at once, so no
-                # plaintext copy outlives the prior key's lease (D4 §9.6, F-I10B3-A01).
-                for locator, vector in similarity.vectors(self.tenant, previous, parts, prior_key, self.clock):
-                    if locator.survives(surviving):
-                        builder.add(locator, vector, segment_key.use(self.clock))
+                for locator, text, headings, channel, check in self._embedding_inputs(
+                        units[unit], model, version, watchdog, key):
+                    owner = (unit, 0 if locator.rendering is not None else locator.spans[0][0])
+                    if owner not in owned:
+                        continue
+                    if self._overlong_rendering(model, text, channel, headings, version, locator):
+                        skipped.append([unit, locator.chunk])
+                        continue
+                    size = similarity.sealed_size(locator)
+                    if owner != current:
+                        current = owner
+                        start, count = len(builder.body), builder.count
+                    if len(builder.body) + size > cap:
+                        del builder.body[start:]
+                        builder.count = count
+                        rest = set(plan["selected"][i+1:])
+                        deferred = [list(span.ref) for span in selected if span.revision in rest or
+                                    (span.revision == unit and span.number >= owner[1])]
+                        if start == 1:
+                            failed.append(list(owner))
+                            deferred.remove(list(owner))
+                        break
+                    vector = model.passage(text, channel, headings, version)
+                    check()
+                    builder.add(locator, vector, key.use(self.clock))
+                    key.use(self.clock)
                     del vector
-            except UpmsError:
-                # A damaged or unreadable prior body cannot be carried (F-C10B-R02). The
-                # scheduler rebuilds from the fidelity plane instead of retrying this MERGE.
-                raise UpmsError("payload_unavailable", reason="embedding_carry") from None
+            except UpmsError as error:
+                if not self._bad_payload(error):
+                    raise
+                failed.extend(unit_refs)
             finally:
-                parts = prior_key = None
-            watchdog.hold()
-        projected = len(builder.body)
-        for unit in plan["selected"]:
-            for locator, text, headings, channel, check in self._embedding_inputs(
-                    units[unit], model, version, watchdog):
-                if not self._overlong_rendering(model, text, channel, headings, version, locator):
-                    projected += similarity.sealed_size(locator)
-                    if projected > similarity.MAX_BODY_BYTES:
-                        raise UpmsError("processing_deferred", reason="embedding_segment_full")
-                check()
-
-        skipped = []
-        for unit in plan["selected"]:
-            segment_key = self._lease()
-            for locator, text, headings, channel, check in self._embedding_inputs(
-                    units[unit], model, version, watchdog, segment_key):
-                if self._overlong_rendering(model, text, channel, headings, version, locator):
-                    skipped.append([unit, locator.chunk])
-                    continue
-                vector = model.passage(text, channel, headings, version)
-                check()
-                builder.add(locator, vector, segment_key.use(self.clock))
-        segment_lease = self._lease()
-        watchdog.hold(segment_lease)
-        parts = builder.seal(segment_lease.use(self.clock))
-        segment_lease.use(self.clock)
-        return parts, skipped
+                del key
+                watchdog.hold()
+            if deferred:
+                break
+        lease = self._lease()
+        watchdog.hold(lease)
+        parts = builder.seal(lease.use(self.clock))
+        lease.use(self.clock)
+        completed = {span.revision for span in selected if list(span.ref) not in failed + deferred}
+        skipped = [item for item in skipped if item[0] in completed]
+        return parts, {field: value for field, value in (("skipped", skipped), ("failed", failed),
+                                                         ("deferred", deferred)) if value}
 
     @staticmethod
     def _overlong_rendering(model, text, channel, headings, version, locator):
@@ -435,8 +387,9 @@ def _serve_lane(cfg, lane, stop=None, model=None):
                         try:
                             worked |= worker.run_scheduled(**job, lane=lane) is not None
                         except UpmsError as error:
-                            print(f"upms-worker: index_job_refused {error.code}", file=sys.stderr)
-                            success = False
+                            if error.fields.get("reason") != "index_not_due":
+                                print(f"upms-worker: index_job_refused {error.code}", file=sys.stderr)
+                                success = False
             except (OSError, psycopg.Error, UpmsError) as error:
                 print(f"upms-worker: connection_unavailable {type(error).__name__}", file=sys.stderr)
                 success = False
