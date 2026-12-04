@@ -5,6 +5,7 @@ from argparse import Namespace
 from contextlib import closing, redirect_stdout
 import io
 import os
+import time
 from unittest import TestCase, mock, skipUnless
 
 import psycopg
@@ -16,7 +17,8 @@ from upms.ids import new_id
 from upms.logged import LoggedOperations
 from upms.objectstore import ObjectStore
 
-from . import test_deletion, test_increment16c5_db, test_increment16c5_round1, test_restore
+from . import base, test_deletion, test_increment16c5_db, test_increment16c5_round1, test_restore
+from .pgcluster import Cluster
 from .test_backup import Crash, PG_BIN
 from .test_recovery_log import Unavailable
 
@@ -115,6 +117,51 @@ class RewriteHorizon(test_deletion.DeletionFixture):
                 self.assertFalse(rewrite.execute(query).fetchone()[0])
         with psycopg.connect(self.core_dsn, autocommit=True) as rewrite:
             self.assertTrue(rewrite.execute(query).fetchone()[0])
+
+    def test_F16C5R2_01_rewrite_refuses_a_transaction_older_than_the_removal(self):
+        self.direct("Synthetic surviving anchor.")
+        for level in ("READ COMMITTED", "REPEATABLE READ"):
+            victim = self.direct("Synthetic purged revision.")
+            with self.subTest(level), psycopg.connect(self.core_dsn) as rewrite:
+                rewrite.execute(f"SET TRANSACTION ISOLATION LEVEL {level}")
+                rewrite.execute("SELECT pg_current_xact_id()")
+                self.finish_purge(self.drop([victim])["deletion_id"])
+                self.assertFalse(rewrite.execute("SELECT upms_meta.rewrite_key_inventory()").fetchone()[0])
+
+    def test_F16C5R2_01_rewrite_refuses_standby_feedback_without_a_slot(self):
+        self.direct("Synthetic surviving anchor.")
+        victim = self.direct("Synthetic purged revision.")
+        key, = self.sql("SELECT wrapped_key FROM canonical.key_inventory WHERE subject_ref = %s", (victim,))[0]
+        standby = Cluster().start(upstream=base.cluster())
+        self.addCleanup(standby.stop)
+        with psycopg.connect(standby.conninfo(), autocommit=True) as c:
+            for setting in ("hot_standby_feedback = on", "wal_receiver_status_interval = 1",
+                            "primary_slot_name = ''"):
+                c.execute("ALTER SYSTEM SET " + setting)
+        standby.halt()
+        standby.resume()
+        self.wait(lambda: self.sql("SELECT count(*) FROM pg_stat_replication") == [(1,)]
+                  and self.sql("SELECT bool_or(active) FROM pg_replication_slots") == [(False,)])
+        self.sql("SELECT pg_drop_replication_slot('upms_fixture')")
+        rewrite = "SELECT upms_meta.rewrite_key_inventory()"
+        relation, = self.sql("SELECT current_setting('data_directory')")[0]
+        with psycopg.connect(standby.conninfo(self.dbname)) as reader:
+            reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            reader.execute("SELECT count(*) FROM canonical.record")
+            self.wait(lambda: self.sql("SELECT backend_xmin IS NOT NULL FROM pg_stat_replication") == [(True,)])
+            self.finish_purge(self.drop([victim])["deletion_id"])
+            self.assertEqual(self.sql(rewrite, dsn=self.core_dsn), [(False,)])
+        self.wait(lambda: self.sql(rewrite, dsn=self.core_dsn) == [(True,)])
+        self.sql("CHECKPOINT")
+        path, = self.sql("SELECT pg_relation_filepath('canonical.key_inventory')")[0]
+        with open(os.path.join(relation, path), "rb") as f:
+            self.assertNotIn(bytes(key), f.read())
+
+    def wait(self, reached):
+        end = time.monotonic() + 30
+        while not reached():
+            self.assertLess(time.monotonic(), end, "the condition was not reached")
+            time.sleep(0.2)
 
 
 @skipUnless(PG_BIN, "requires PostgreSQL")

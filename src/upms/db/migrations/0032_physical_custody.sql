@@ -28,22 +28,27 @@ BEGIN
              canonical.key_registry_entry, canonical.result_record, serving.a_label,
              serving.e1_body, serving.e2_body, serving.a_body
     IN ACCESS EXCLUSIVE MODE NOWAIT;
-  -- A transaction can hold the visibility horizon by xid even when idle
-  -- between READ COMMITTED statements and reporting no snapshot.
-  IF EXISTS (SELECT 1 FROM pg_stat_activity
-             WHERE datname = current_database() AND pid <> pg_backend_pid()
-               AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL))
-     OR EXISTS (SELECT 1 FROM pg_replication_slots
-                WHERE xmin IS NOT NULL AND (database IS NULL OR database = current_database()))
+  -- CLUSTER keeps what an older transaction could still see, so nothing may hold the
+  -- horizon behind this transaction: no snapshot or transaction of this database (one
+  -- can hold it by xid even when idle between READ COMMITTED statements), no standby's
+  -- feedback, which holds every database's, no slot and no prepared transaction.
+  PERFORM pg_current_xact_id();
+  PERFORM pg_stat_clear_snapshot();
+  IF current_setting('transaction_isolation') <> 'read committed'
+     OR EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE datname = current_database() AND pid <> pg_backend_pid()
+                  AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL))
+     OR EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE datname IS NULL AND age(backend_xmin) > age(pg_current_xact_id()::xid))
+     OR EXISTS (SELECT 1 FROM pg_replication_slots WHERE age(xmin) > age(pg_current_xact_id()::xid))
      OR EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = current_database()) THEN
     RETURN false;
   END IF;
-  -- The horizon counts the transactions of every database. It is clear only if
-  -- this backend's snapshot begins at its own transaction.
-  PERFORM pg_current_xact_id();
-  PERFORM pg_stat_clear_snapshot();
+  -- This backend's own snapshot counts the writers of every database. It must begin
+  -- at its own transaction, and no later transaction may have removed anything since.
   IF (SELECT backend_xmin IS DISTINCT FROM backend_xid FROM pg_stat_activity
-      WHERE pid = pg_backend_pid()) THEN
+      WHERE pid = pg_backend_pid())
+     OR pg_snapshot_xmax(pg_current_snapshot()) > pg_current_xact_id() THEN
     RETURN false;
   END IF;
   CLUSTER canonical.key_inventory USING key_inventory_pkey;
