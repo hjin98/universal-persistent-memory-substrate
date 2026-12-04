@@ -698,6 +698,15 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Architecture_Manual_Candidate_6_33_Change_History.md` | Change history A.43 | Core 6.32 → 6.33 |
 | `UPMS_Review_Request_D207_Package_Independent.md` | Review request (to Astra) | The D-207 package |
 | `UPMS_D207_Package_Independent_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for core 6.33; **NO-PASS** for D2 1.16 (the test is valid; its interval and outcomes are incomplete, SC-D207-01) and for evidence 1.77, D4 0.75 and bench plan 1.8 (F-D207-01 to -05) |
+| `UPMS_Retrieval_Method_D2_Candidate_1_17.md` | D2 candidate 1.17 | §10.8 repaired after Astra's review; proposed, review requested |
+| `UPMS_Retrieval_Method_D2_Candidate_1_17_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_78.md` | Evidence specification candidate | Evidence 1.78: repairs Astra's review of 1.77; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_78_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_76.md` | D4 specification candidate | References only; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_76_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_9.md` | Bench plan candidate | Real-session results descriptive; proposed, review requested |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_9_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Review_Request_D207_Package_Independent_2.md` | Review request (to Astra) | The D-207 package, round two |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review.md` | Review record (Claude) | **NO-PASS** for the study machinery (16c-1, written by Sol) at `eee9807`: three High findings on the gate's baseline choice, a correction question only UPMS could answer, and a corpus one name lookup answers; 13 Medium, 2 Low; repairs with Sol |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review_2.md` | Review record (Claude) | **NO-PASS** for 16c-1 at `e77019a`: 14 of 18 findings closed; questions use words UPMS never captures (High), five further findings; repairs with Sol |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review_3.md` | Review record (Claude) | **NO-PASS** for 16c-1 at `ef8cf15` on three small repairs, with no further round needed: a failing generate purpose, limits missing from the README, bench paraphrases that share words |
