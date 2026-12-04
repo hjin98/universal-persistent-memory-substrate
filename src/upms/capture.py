@@ -869,8 +869,8 @@ def mention_words(text):
     return tuple(word.strip(".,;:!?").casefold() for word in text.split())
 
 
-def mention_prefix(key, first):
-    return hmac.digest(key, canonical.dumps(["referent-prefix", first]), "sha256")
+def mention_digest(key, words):
+    return hmac.digest(key, canonical.dumps(["referent-phrase", list(words)]), "sha256")
 
 
 def store_declaration(txn, revision, scope, number, declaration):
@@ -880,7 +880,7 @@ def store_declaration(txn, revision, scope, number, declaration):
     txn.insert("declaration", {
         "revision_id": revision, "declaration_no": number, "declaration_kind": kind,
         "referent_ref": declaration.get("referent_ref"),
-        "mention_prefix": (mention_prefix(txn._committer.content_key(), next(iter(words), ""))
+        "mention_key": (mention_digest(txn._committer.content_key(), words)
                            if kind == "referent" else None),
         "sealed": txn.seal(revision, scope, f"declaration:{number}",
                            {"mention": mention, "term": declaration.get("term")})})

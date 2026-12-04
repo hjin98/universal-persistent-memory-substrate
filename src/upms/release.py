@@ -192,7 +192,7 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
            sizes: Sizes | None = None, allowance: Allowance | None = None,
            require_all: bool = False, hub_lines: list[str] | None = None,
            key_offer_ref: str | None = None, validate: Callable | None = None,
-           deletion_preview_ref: str | None = None) -> dict:
+           deletion_preview_ref: str | None = None, inspection_items: frozenset[str] = frozenset()) -> dict:
     """Commit the release record for ``items`` (record revisions) under ``held`` (§13.1, §13.2).
 
     Each item must still be readable by the caller at this commit; an item that
@@ -210,7 +210,8 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
     try:
         return _internal(committer, lambda txn: _commit(txn, held, caller, operation, items, plan_ref,
                                                         release_id, sizes, allowance, require_all,
-                                                        hub_lines, key_offer_ref, validate, deletion_preview_ref))
+                                                        hub_lines, key_offer_ref, validate, deletion_preview_ref,
+                                                        inspection_items))
     except UpmsError:
         raise
     except psycopg.Error:
@@ -220,7 +221,8 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
 def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: list[str],
             plan_ref: str | None, release_id: str | None, sizes: Sizes | None,
             allowance: Allowance | None, require_all: bool, hub_lines: list[str] | None,
-            key_offer_ref: str | None, validate: Callable | None, deletion_preview_ref: str | None) -> dict:
+            key_offer_ref: str | None, validate: Callable | None, deletion_preview_ref: str | None,
+            inspection_items: frozenset[str]) -> dict:
     state, scopes, recorded, _ = _state(txn.conn, txn.tenant_id, held.right_id)
     if state != "held":
         raise UpmsError("release_revoked")
@@ -237,7 +239,9 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
         "SELECT revision_id FROM canonical.record WHERE tenant_id = %s AND revision_id = ANY(%s)",
         (txn.tenant_id, items))}
     # The final eligibility check is the complete one: rights, then containment (§14.6; F-I8B-01).
-    released = [i for i in items if i in same_tenant and authz.readable(txn.conn, caller, i)]
+    inspection = authz.Caller(caller.principal, caller.session_id, "inspection")
+    released = [i for i in items if i in same_tenant
+                and authz.readable(txn.conn, inspection if i in inspection_items else caller, i)]
     if require_all and len(released) != len(items):
         raise Reassemble()
     item_scopes = {r[0] for r in txn.conn.execute(

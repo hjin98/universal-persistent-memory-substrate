@@ -412,37 +412,48 @@ def _metadata_window(conn, deadline):
         conn.execute("SELECT set_config('statement_timeout', %s, true)", (prior,))
 
 
-def _declared_referents(conn, committer, caller, request, scopes, deadline=None):
+def _referent_deadline(start, cap):
+    return start + min(0.050, cap / 10)
+
+
+def _declared_referents(conn, committer, caller, request, scopes, deadline=None, *, mentions=None):
     if request.formula is not None:
         return {}
-    phrases = [capture.mention_words(text) for text in (request.query_text, *request.alternatives)]
-    words = {word for phrase in phrases for word in phrase if word}
-    if not words:
-        return {}
     key = committer.content_key()
-    prefixes = [capture.mention_prefix(key, word) for word in words]
+    if mentions is None:
+        phrases = [capture.mention_words(text) for text in (request.query_text, *request.alternatives)]
+        mentions = set()
+        for words in phrases:
+            for first in range(len(words)):
+                for end in range(first + 1, len(words) + 1):
+                    if deadline is not None and accounting_clock() >= deadline:
+                        raise MetadataBudget()
+                    if not words[end - 1]:
+                        break
+                    mentions.add(words[first:end])
+    if not mentions:
+        return {}
+    digests = {}
+    for words in mentions:
+        if deadline is not None and accounting_clock() >= deadline:
+            raise MetadataBudget()
+        digests[capture.mention_digest(key, words)] = words
     found = {}
     with _metadata_window(conn, deadline):
-        # Earlier archives have sealed declarations without a prefix. Their compatibility pass
-        # shares this deadline; an incomplete pass cannot decide an alias is unambiguous.
         with conn.cursor(name="retrieval_referents") as cursor:
             cursor.execute(
-                "SELECT d.revision_id, d.declaration_no, d.referent_ref, d.sealed"
+                "SELECT d.revision_id, d.referent_ref, d.mention_key"
                 " FROM canonical.declaration d JOIN canonical.record r USING (tenant_id, revision_id)"
                 " WHERE d.tenant_id = %s AND d.declaration_kind = 'referent' AND r.home_scope = ANY(%s)"
-                " AND (d.mention_prefix = ANY(%s) OR d.mention_prefix IS NULL)",
-                (committer.tenant_id, scopes, prefixes))
-            for revision, number, target, sealed in cursor:
+                " AND d.mention_key = ANY(%s)",
+                (committer.tenant_id, scopes, list(digests)))
+            for revision, target, digest in cursor:
                 _metadata_check(conn, deadline)
-                if not all(authz.readable(conn, caller, ref) for ref in (revision, target)):
+                alias = digests[bytes(digest)]
+                refs = found.get(alias, set())
+                if len(refs) > 1 or target in refs:
                     continue
-                try:
-                    doc = coordination._open(conn, committer, revision, f"declaration:{number}", sealed)
-                except UpmsError:
-                    continue
-                alias = capture.mention_words(doc.get("mention") or "")
-                if alias and all(alias) and any(alias == phrase[i:i + len(alias)]
-                                               for phrase in phrases for i in range(len(phrase))):
+                if all(authz.readable(conn, caller, ref) for ref in (revision, target)):
                     found.setdefault(alias, set()).add(target)
         _metadata_check(conn, deadline)
     return {alias: next(iter(refs)) for alias, refs in found.items() if len(refs) == 1}
@@ -1730,7 +1741,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         if (page.get("op") != "search" or not all(type(page.get(k)) is int and page[k] >= 0 for k in ("e", "s", "n"))
                 or not (mark is None or (isinstance(mark, list) and len(mark) == 3 and type(mark[0]) is int
                                          and is_id(mark[1]) and is_id(mark[2])))
-                or type(page.get("u", False)) is not bool
+                or type(page.get("u", False)) is not bool or type(page.get("l", False)) is not bool
                 or not (page.get("b") is None or (type(page["b"]) is int and page["b"] >= 1))
                 or any(page.get(k, 1) != 1 for k in ("q", "x", "y")) or sum(k in page for k in ("q", "x", "y")) > 1
                 or page.get("v", "work_budget") not in REPLAY_REASONS):
@@ -1754,6 +1765,9 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         first_block, owed, unserved, partial = page.get("b"), "q" in page, "x" in page, "y" in page
         replay = page.get("v")
         request, compiled = plan.request, plan.compiled
+        compile_cut = bool(page.get("l"))
+        if compile_cut:
+            plan = replace(plan, compiled=compile_request(request, caller))
         if approved is not None:
             plan = replace(plan, fields={**plan.fields, "escalation": {
                 "request": approved["ref"], "estimate": approved["budget"], "answer": "approved"}})
@@ -1774,7 +1788,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             compile_cap = (approved["budget"]["engine_ms"] / 1000 if approved is not None
                            else min(CLASS_CAPS[request.consequence_class][0], WORK_BUDGET))
             try:
-                aliases = _declared_referents(conn, committer, caller, request, scopes, compile_start + compile_cap)
+                aliases = _declared_referents(conn, committer, caller, request, scopes,
+                                              _referent_deadline(compile_start, compile_cap))
             except MetadataBudget:
                 aliases, compile_cut = {}, True
             compiled = compile_request(request, caller, aliases)
@@ -1810,12 +1825,12 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     allowance = delivery.allowance(caller, task_ref)
     engine_cap = int(1000 * min(caps[0], WORK_BUDGET))
     estimated_t = count(request.semantic_text or request.query_text) if count is not None else 0
-    needs_deep = approved is None and allowance is not None and (
+    needs_deep = continuation is None and approved is None and allowance is not None and (
         estimated_t > caps[1] or estimate is not None and (
             estimate["engine_ms"] > engine_cap or estimate["internal_tokens"] > caps[1]
             or estimate["content_ref"] > min(class_limit, delivery.remaining(caller, allowance))))
 
-    def deep_offer(deep_budget, *, refuse=False):
+    def deep_offer(deep_budget):
         engine_left = escalation.engine_remaining(delivery, caller, allowance)
         task_left = delivery.remaining(caller, allowance)
         fits = deep_budget["engine_ms"] <= engine_left and deep_budget["content_ref"] <= task_left
@@ -1824,17 +1839,12 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         context = {"task_ref": task_ref} if task_ref is not None else {}
         if fits:
             return {"tool": "upms_search", "args": {"plan_ref": plan.plan_id, "escalate": True, **context}}
-        if refuse:
-            raise UpmsError("escalation_required", estimate=deep_budget, approval_ref=ref)
-        return {"call": "escalate", "by": "owner_direct_entry", "approval_ref": ref,
-                "estimated_content_ref": deep_budget["content_ref"], **context}
+        raise UpmsError("escalation_required", estimate=deep_budget, approval_ref=ref)
 
-    def requested_budget():
-        # A larger authorization window after a measured stop is a cap, not an elapsed-time prediction.
-        return estimate or {"engine_ms": min(10_000, 2 * engine_cap),
-                            "internal_tokens": max(estimated_t, caps[1]), "content_ref": 0}
-
-    offer = deep_offer(requested_budget(), refuse=True) if needs_deep else None
+    offer = None
+    if needs_deep and request.consequence_class == "decision_basis":
+        deep_budget = estimate or {"engine_ms": engine_cap, "internal_tokens": estimated_t, "content_ref": 0}
+        offer = deep_offer(deep_budget)
     build_budget = approved["budget"]["engine_ms"] if approved is not None else engine_cap
     internal_limit = approved["budget"]["internal_tokens"] if approved is not None else caps[1]
     reserved_once = False
@@ -1872,19 +1882,25 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             deadline = accounting_clock() + max(0.0, budget - spent_compiling)
             declared = {capture.mention_words(r["mention"]): r["resolved_to"]
                         for r in plan.compiled.resolved if r["basis"] == "declaration"}
+            effective_plan = plan
+            alias_cut = compile_cut
             if declared:
                 try:
-                    current_aliases = _declared_referents(conn, committer, caller, request, readable, deadline)
+                    current_aliases = _declared_referents(
+                        conn, committer, caller, request, readable,
+                        min(deadline, _referent_deadline(accounting_clock(), budget)), mentions=declared)
                 except MetadataBudget:
-                    raise UpmsError("position_unsatisfied", reason="work_budget") from None
-                if any(current_aliases.get(alias) != ref for alias, ref in declared.items()):
+                    current_aliases, alias_cut = {}, True
+                if alias_cut and continuation is None:
+                    effective_plan = replace(plan, compiled=compile_request(request, caller))
+                elif any(current_aliases.get(alias) != ref for alias, ref in declared.items()):
                     raise UpmsError("position_unsatisfied", reason="declared_referents_changed")
-            outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
+            outcome = execute(conn, committer, jobs, caller, request, effective_plan.compiled, query, conf=conf,
                               bound=bound, cursor=cursor, answered=answered, unknown=unknown,
                               first_block=first_block, proposals_owed=owed, unserved=unserved,
                               partial=partial, replay=replay, within=frozenset(readable),
                               budget=budget, metadata_deadline=deadline)
-            if compile_cut:
+            if alias_cut:
                 _metadata_cut(outcome, "declared_referents")
             outcome.versions["compiler"] = plan.fields["compiler_version"]
             if floor is not None and outcome.reached is not None and floor.position > outcome.reached:
@@ -1940,17 +1956,13 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             epochs = _release_epochs(conn, tenant, readable) if sensitive else None
         snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                                 scopes=sorted(outcome.scopes), position=outcome.position)
-        content = _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts,
+        content = _content(delivery, server_key, caller, effective_plan, request, outcome, ordered, proposals, meta, texts,
                         suppressed, start, cursor, fingerprint, snapshot, watermarks, release_id, bound_tokens,
                         detail, max_content, task_ref, restore_lines)
         if needs_deep and approved is None:
             content.status = "budget_limited"
         if offer is not None:
             content.next_calls.insert(0, offer)
-        elif (approved is None and allowance is not None and continuation is None
-              and "work_budget" in outcome.events and not content.next_calls):
-            measured = delivery.sizer.count(content.text) + delivery.sizer.count(content.result)
-            content.next_calls.append(deep_offer({**requested_budget(), "content_ref": measured}))
         if epochs is not None:
             from .release import Reassemble
 
@@ -2013,29 +2025,28 @@ def _metadata_cut(outcome, route):
 def _capture_gaps(conn, tenant, caller, outcome, deadline=None):
     if caller.session_id is None:
         return [CAPTURE_GAP]
-    gaps = set()
+    gaps = []
     with _metadata_window(conn, deadline):
-        with conn.cursor(name="retrieval_capture_gaps") as cursor:
-            cursor.execute(
-                "SELECT e.revision_id, e.declarations_state,"
-                " COALESCE(f.preceding_turn_refs = '\"unknown\"'::jsonb AND e.channel = 'captured_turn', false)"
-                " FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
-                " LEFT JOIN canonical.context_frame f USING (tenant_id, revision_id)"
-                " WHERE e.tenant_id = %s AND e.session_id = %s AND e.commit_position <= %s"
-                " AND r.home_scope = ANY(%s) AND (e.declarations_state = 'missing' OR"
-                " (e.channel = 'captured_turn' AND f.preceding_turn_refs = '\"unknown\"'::jsonb))",
-                (tenant, caller.session_id, outcome.position, outcome.scopes))
-            for revision, declarations, unknown in cursor:
-                _metadata_check(conn, deadline)
-                if authz.readable(conn, caller, revision):
-                    if declarations == "missing":
-                        gaps.add("captured session records are missing declarations")
-                    if unknown:
-                        gaps.add("captured session turns have unknown preceding-turn references")
-                    if len(gaps) == 2:
+        checks = (
+            ("", "e.declarations_state = 'missing'", "captured session records are missing declarations"),
+            (" JOIN canonical.context_frame f USING (tenant_id, revision_id)",
+             """e.channel = 'captured_turn' AND f.preceding_turn_refs = '"unknown"'::jsonb""",
+             "captured session turns have unknown preceding-turn references"),
+        )
+        for join, predicate, message in checks:
+            _metadata_check(conn, deadline)
+            with conn.cursor(name="retrieval_capture_gaps") as cursor:
+                cursor.execute(
+                    "SELECT e.revision_id FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
+                    + join + " WHERE e.tenant_id = %s AND e.session_id = %s AND e.commit_position <= %s"
+                    " AND r.home_scope = ANY(%s) AND " + predicate,
+                    (tenant, caller.session_id, outcome.position, outcome.scopes))
+                for revision, in cursor:
+                    _metadata_check(conn, deadline)
+                    if authz.readable(conn, caller, revision):
+                        gaps.append(message)
                         break
-        _metadata_check(conn, deadline)
-    return [CAPTURE_GAP, *(sorted(gaps) or ["no additional session capture gaps recorded"])]
+    return [CAPTURE_GAP, *(gaps or ["no additional session capture gaps recorded"])]
 
 
 def _suppressed(conn, tenant, revision):
@@ -2060,7 +2071,7 @@ def _cut(text, sizer, limit):
 
 
 def context_hits(conn, delivery, jobs, caller, query_text, processing, conf, scopes, position, home_scope, cursor,
-                 budget, checkpoint_ref=None, task_ref=None):
+                 budget, checkpoint_ref=None, task_ref=None, *, checkpoint_query=True):
     """Get context candidates through the same eligible exact and similarity routes as search."""
     if jobs is None or not query_text:
         return [], {"status": "not_evaluated", "reason": "no_task_query" if not query_text else "retrieval_unavailable"}, None
@@ -2068,22 +2079,30 @@ def context_hits(conn, delivery, jobs, caller, query_text, processing, conf, sco
     request = Request(query_text, intent="task_continuation", page_size=PAGE_MAX)
     proactive = replace(caller, route="proactive")
     deadline = accounting_clock() + budget
-    compile_cut, aliases, excluded, processor_allowed = False, {}, frozenset(), True
+    compile_cut, aliases, excluded = False, {}, frozenset()
+    processor_allowed = checkpoint_ref is None or not checkpoint_query
     try:
         with _metadata_window(conn, deadline):
-            if checkpoint_ref is not None:
-                row = conn.execute("SELECT home_scope, restriction_tags FROM canonical.record"
-                                   " WHERE tenant_id = %s AND revision_id = %s",
-                                   (committer.tenant_id, checkpoint_ref)).fetchone()
-                processor_allowed = (row is not None and set(row[1]) <= embedding.SATISFIED_TAGS
-                                     and embedding.policy(conn, committer.tenant_id, row[0]) is not None)
+            keys = []
             if task_ref is not None:
                 keys = [checkpoint.task_key(committer, scope, task_ref) for scope in scopes]
+            if checkpoint_ref is not None:
+                row = conn.execute("SELECT r.home_scope, r.restriction_tags, e.checkpoint_task_key"
+                                   " FROM canonical.record r JOIN canonical.event e USING (tenant_id, revision_id)"
+                                   " WHERE r.tenant_id = %s AND r.revision_id = %s",
+                                   (committer.tenant_id, checkpoint_ref)).fetchone()
+                if checkpoint_query:
+                    processor_allowed = (row is not None and set(row[1]) <= embedding.SATISFIED_TAGS
+                                         and embedding.policy(conn, committer.tenant_id, row[0]) is not None)
+                if task_ref is None and row is not None and row[2] is not None:
+                    keys.append(bytes(row[2]))
+            if keys:
                 excluded = frozenset(rev for rev, in conn.execute(
                     "SELECT revision_id FROM canonical.event WHERE tenant_id = %s"
                     " AND checkpoint_task_key = ANY(%s) AND commit_position <= %s",
                     (committer.tenant_id, keys, position)))
-        aliases = _declared_referents(conn, committer, proactive, request, scopes, deadline)
+        aliases = _declared_referents(conn, committer, proactive, request, scopes,
+                                      min(deadline, _referent_deadline(accounting_clock(), budget)))
     except MetadataBudget:
         compile_cut = True
     compiled = compile_request(request, proactive, aliases)
@@ -2435,6 +2454,8 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         else:
             extra = None
         if extra is not None:
+            if any(part["route"] == "declared_referents" for part in outcome.skipped):
+                extra["l"] = True
             cont = issue(extra)
         cut = n < len(entries)
         more = next_e < len(ordered) or next_s < len(proposals)
@@ -2489,19 +2510,21 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         next_calls = [{"tool": "upms_search", "args": {"plan_ref": plan.plan_id, "consequence_class": larger,
                                                         **context},
                        "estimated_content_ref": None}]
-    shown = []
+    shown, support = [], set()
     for kind, hit in entries[:n]:
         if kind == "exact":
             shown.append(hit.revision)
-            shown.extend(meta[hit.revision].get("decision_sources", ()))
+            support.update(meta[hit.revision].get("decision_sources", ()))
             if hit.revision not in outcome.coordination:
                 shown.append(outcome.spans[_selected(hit)].citation[0])
         else:
             shown.append(hit.locator.revision)
             if hit.locator.rendering is not None:
                 shown.append(hit.locator.rendering)
-    return Content(text, list(dict.fromkeys(shown)), status, detail, counts, next_calls, result=result,
-                   plan_ref=plan.plan_id, memory_ref=memory, structure_limit=limit)
+    inspection_only = support.difference(shown)
+    return Content(text, list(dict.fromkeys([*shown, *sorted(inspection_only)])), status, detail, counts, next_calls,
+                   result=result, plan_ref=plan.plan_id, memory_ref=memory, structure_limit=limit,
+                   inspection_items=frozenset(inspection_only))
 
 
 def _escalation(cls):

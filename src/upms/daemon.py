@@ -1867,11 +1867,14 @@ class Daemon:
                     return
 
     def _project_hubs(self) -> None:
+        from . import referents
         from .outbox import Blocked
 
+        declaration_cursor = None
         while not self._stop.wait(0.25):
             try:
                 self.instance.projection.run(limit=128)
+                declaration_cursor = referents.backfill(self.instance.committer, declaration_cursor)
             except (Blocked, UpmsError, psycopg.Error) as error:
                 _log("projection_retry", kind=type(error).__name__)
                 if self._stop.wait(1):

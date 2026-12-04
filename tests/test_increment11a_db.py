@@ -1978,7 +1978,7 @@ class OwnerD187(SearchCase):
         self.assertEqual(call["args"], {"plan_ref": result["plan_ref"], "consequence_class": "recall",
                                         "task_ref": task})
 
-    def test_D187_2_a_terminal_window_at_the_largest_cap_offers_only_deep_escalation(self):
+    def test_D187_2_a_terminal_window_at_the_largest_cap_offers_nothing(self):
         w = word()
         self.five(w)
         for cls in ("explanation", "decision_basis"):
@@ -1986,6 +1986,4 @@ class OwnerD187(SearchCase):
                 envelope, result, _ = self.terminal(w, cls)
                 self.assertIn("work_budget", result["coverage"]["execution"]["events"])
                 self.assertIsNone(result["continuation_token"])
-                call, = envelope["next_calls"]
-                self.assertEqual(call["args"], {"plan_ref": result["plan_ref"], "escalate": True})
-                self.assertIsNone(result["plan"]["admission"]["estimate"])
+                self.assertEqual(envelope["next_calls"], [])

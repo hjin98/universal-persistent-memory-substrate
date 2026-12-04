@@ -306,23 +306,24 @@ class Review(ReviewFixture):
                            key_choice={"reuse": first["key_id"]})
         self.assertIsNone(self.envelope(choice)["error"])
 
-    def test_F09_referent_lookup_opens_only_matching_prefixes_and_legacy_rows(self):
+    def test_F09_referent_lookup_keys_legacy_rows_in_background(self):
+        from upms import referents
+
         alias = word("referent")
         target = self.put("independent target")
-        for mention in (word("unrelated"), alias, alias + " longer"):
-            self.assertIsNone(self.note(text="declaration", declarations=[
-                {"kind": "referent", "mention": mention, "referent_ref": target}])["error"])
-        unrelated = word("legacy")
         legacy = self.note(text="legacy declaration", declarations=[
-            {"kind": "referent", "mention": unrelated, "referent_ref": target}])["result"]["revision_id"]
-        self.sql("UPDATE canonical.declaration SET mention_prefix = NULL WHERE revision_id = %s", (legacy,))
+            {"kind": "referent", "mention": alias, "referent_ref": target}])["result"]["revision_id"]
+        self.sql("UPDATE canonical.declaration SET mention_key = NULL WHERE revision_id = %s", (legacy,))
         caller, _ = self.caller_task("referent")
-        with search.read_snapshot(self.inst.committer.conninfo) as conn, patch.object(
-                search.coordination, "_open", wraps=search.coordination._open) as opened:
-            resolved = search._declared_referents(conn, self.inst.committer, caller,
-                                                  search.Request(alias), [self.scope])
+        committer = self.inst.committer
+        with search.read_snapshot(committer.conninfo) as conn:
+            self.assertEqual(search._declared_referents(conn, committer, caller, search.Request(alias), [self.scope]), {})
+        marker = referents.backfill(committer, limit=1)
+        self.assertIsNotNone(marker)
+        self.assertIsNone(referents.backfill(committer, marker))
+        with search.read_snapshot(committer.conninfo) as conn:
+            resolved = search._declared_referents(conn, committer, caller, search.Request(alias), [self.scope])
         self.assertTrue(resolved == {(alias,): target})
-        self.assertEqual(len(opened.call_args_list), 3)
 
     def test_F13_migration_owns_registry_as_upms_owner(self):
         self.assertEqual(self.sql("SELECT tableowner FROM pg_tables WHERE schemaname = 'canonical'"

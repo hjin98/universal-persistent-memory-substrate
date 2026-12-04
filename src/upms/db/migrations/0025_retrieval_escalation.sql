@@ -20,9 +20,12 @@ ALTER TABLE canonical.task_allowance
   ADD COLUMN engine_used_ms bigint NOT NULL DEFAULT 0 CHECK (engine_used_ms >= 0);
 GRANT UPDATE (content_ref_tokens, engine_used_ms) ON canonical.task_allowance TO upms_core;
 
-ALTER TABLE canonical.declaration ADD COLUMN mention_prefix bytea;
-CREATE INDEX declaration_mention_prefix ON canonical.declaration (tenant_id, mention_prefix)
-  WHERE declaration_kind = 'referent';
+ALTER TABLE canonical.declaration ADD COLUMN mention_key bytea;
+GRANT UPDATE (mention_key) ON canonical.declaration TO upms_core;
+CREATE INDEX declaration_mention_key ON canonical.declaration (tenant_id, mention_key)
+  WHERE declaration_kind = 'referent' AND mention_key IS NOT NULL;
+CREATE INDEX declaration_mention_backfill ON canonical.declaration (tenant_id, revision_id, declaration_no)
+  WHERE declaration_kind = 'referent' AND mention_key IS NULL;
 CREATE INDEX capture_missing_declarations ON canonical.event (tenant_id, session_id, commit_position)
   WHERE declarations_state = 'missing';
 CREATE INDEX capture_unknown_preceding_turns ON canonical.context_frame (tenant_id, revision_id)

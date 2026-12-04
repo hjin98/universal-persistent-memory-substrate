@@ -353,28 +353,25 @@ class Retrieval11e(RetrievalFixture):
         task = "subject-" + needle
         revision = self.put(f"Nearby words. {needle} appears in this independent retrieval source.")
         checkpoint = {**fields(task), "objective": needle, "decision_refs": [], "obligation_refs": [],
-                      "artifact_refs": [], "confirmed_work": []}
+                      "artifact_refs": [], "confirmed_work": [], "blockers": [], "open_questions": [], "next_steps": []}
         self.assertIsNone(self.checkpoint(checkpoint, conn, declarations=NONE)["error"])
+        self.put("Independent hub change after the checkpoint.")
         for detail, expected in (("index", "index"), ("full", "excerpt")):
-            args = {"task_ref": task, "detail": detail}
             with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)), \
-                    patch.object(overview, "time", SCAN_CLOCK):
-                for _ in range(8):
-                    env, view, text = self.tool(server, out, "get_context", **args)
-                    problem = (env.get("error") or {}).get("error", "none")
-                    self.assertEqual(env["detail"], expected, f"context status={env['status']} error={problem}")
-                    self.assertIsNotNone(view)
-                    self.assertNotIn(revision, [r.get("revision_id") for r in view["lines"]])
-                    self.assertLessEqual(env["sizes"]["content_ref"], env["bounds"]["class_limit"])
-                    if revision in [row["revision_ref"] for row in view["retrieval"]["items"]]:
-                        self.assertIn(f"record {revision} span 0", text)
-                        self.assertIn("support unassessed", text)
-                        break
-                    token = view["continuation_token"]
-                    self.assertIsNotNone(token, "retrieval source never appeared")
-                    args["continuation_token"] = token
-                else:
-                    self.fail("retrieval source never appeared within the bounded context walk")
+                    patch.object(overview, "time", SCAN_CLOCK), patch.dict(overview.LEVEL_LIMITS, {"L0": 2200}):
+                env, view, text = self.tool(server, out, "get_context", task_ref=task, detail=detail)
+            self.assertEqual(env["detail"], expected)
+            self.assertIsNotNone(view)
+            checkpoint_line, = [line for line in view["lines"] if line["title"] == "Task checkpoint"]
+            self.assertTrue(any(line["title"] != "Task checkpoint" for line in view["lines"]))
+            self.assertEqual("checkpoint" in checkpoint_line, expected == "excerpt")
+            if expected == "index":
+                self.assertEqual(checkpoint_line["headings"], overview.CHECKPOINT_HEADINGS)
+            self.assertNotIn(revision, [source["revision_id"] for row in view["lines"] for source in row["sources"]])
+            self.assertIn(revision, [row["revision_ref"] for row in view["retrieval"]["items"]])
+            self.assertIn(f"record {revision} span 0", text)
+            self.assertIn("support unassessed", text)
+            self.assertLessEqual(env["sizes"]["content_ref"], env["bounds"]["class_limit"])
         with patch.object(overview, "time", SCAN_CLOCK):
             _, view, text = self.tool(server, out, "get_overview")
         self.assertIsNotNone(view)

@@ -437,7 +437,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                     from . import search
 
                     checkpoint_ref = state.context_checkpoint
-                    query = state.checkpoint_objectives.get(checkpoint_ref) or task_ref
+                    objective = state.checkpoint_objectives.get(checkpoint_ref)
+                    query = objective or task_ref
                     scan.check()
                     started = time.monotonic()
                     conn.execute("SELECT set_config('statement_timeout', '0', true)")
@@ -447,8 +448,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                             conn, delivery, jobs, state.caller, query, processing,
                             search.served(configuration, ordering), scopes,
                             snapshot if retrieval_position is None else retrieval_position, home_scope, cursor,
-                            budget, checkpoint_ref if state.checkpoint_objectives.get(checkpoint_ref) else None,
-                            task_ref)
+                            budget, checkpoint_ref, task_ref, checkpoint_query=bool(objective))
                     scan.deadline += time.monotonic() - started
             def project(layer, selection_key, fingerprint):
                 return pack(lines, earlier, cp_cut, position, stale, start, fingerprint, layer,
@@ -615,7 +615,7 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
     hits, retrieval_coverage, next_cursor = retrieval or (
         [], {"status": "not_evaluated", "reason": "overview_scan_stopped"}, None)
     hit_fingerprint = hashlib.sha256(canonical.dumps(
-        [(row[0]["revision_ref"], row[0].get("proposal_ref"), row[0]["selected_span"]) for row in hits]
+        [(row[0]["revision_ref"], row[0].get("proposal_ref"), row[0].get("selected_span")) for row in hits]
     )).hexdigest() if operation == "get_context" else None
     if hit_start > len(hits) or hit_expected is not None and hit_expected != hit_fingerprint:
         raise UpmsError("position_unsatisfied", reason="context_projection_changed")
@@ -639,6 +639,17 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
     checkpoint_watermark = None if cp_cut is None else opaque("watermark", cp_cut)
     coverage = COVERAGE if operation != "expand" and (level == "L0" or has_coordination) else None
     coverage_chars = len(_render(restore_lines, check, limit=None)) + 32 if restore_lines else 0
+
+    def line_text(line):
+        if line.get("kind") == "backup_warning":
+            part = line["status"]
+        else:
+            part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
+        if operation != "expand":
+            citations = [f"record {source['revision_id']} span {span}; support unassessed"
+                         for source in line["sources"] for span in source.get("spans", ())]
+            part = f"[{' | '.join(citations) if citations else 'orientation'}] {part}"
+        return part
 
     def page(end, first=start, *, measure=False, hit_end=hit_start, hit_first=hit_start):
         if check is not None:
@@ -687,14 +698,7 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                 line = public[i]
                 if not measure and len(line.get("value", "")) > PAGE_CHARS:
                     return None
-                if line.get("kind") == "backup_warning":
-                    part = line["status"]
-                else:
-                    part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
-                if operation != "expand":
-                    citations = [f"record {source['revision_id']} span {span}; support unassessed"
-                                 for source in line["sources"] for span in source.get("spans", ())]
-                    part = f"[{' | '.join(citations) if citations else 'orientation'}] {part}"
+                part = line_text(line)
                 text_length += len(part) + 1
                 if not measure and text_length > PAGE_CHARS:
                     return None
@@ -714,11 +718,13 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
 
     hit_end = hit_start
     if operation == "get_context":
-        # Meter the two components before combining them, then verify the exact
-        # serialized response against the shared bound.
+        # Reserve the fixed envelope of the content parts before sharing the space
+        # for rows. Count both their JSON and the rendering actually sent.
         end = start
-        hub_quota = bound // 4
-        retrieval_quota = bound - hub_quota
+        fixed = reads.page_size(sizer, page(start, measure=True))
+        room = max(0, bound - fixed)
+        hub_quota = room // 4
+        retrieval_quota = room - hub_quota
         hub_size = retrieval_size = 0
         hub_costs, retrieval_costs = [], []
 
@@ -726,7 +732,7 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             nonlocal end, hub_size
             while end < total:
                 row = public[end]
-                size = sizer.count(_render(row, check)) + sizer.count(_line_text(row, check))
+                size = sizer.count(_render(row, check)) + sizer.count(line_text(row))
                 if hub_size + size > limit:
                     return
                 end += 1
@@ -746,20 +752,19 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
 
         grow_hub(hub_quota)
         grow_retrieval(retrieval_quota)
-        if end in (start, total):
-            grow_retrieval(bound - hub_size)
-        if hit_end in (hit_start, len(hits)):
-            grow_hub(bound - retrieval_size)
+        # Reuse slack left by exhausted components or by a whole row that does not
+        # fit its own share. Use the measured page to account for token/header deltas.
+        grow_retrieval(room - hub_size)
+        grow_hub(room - retrieval_size)
         fit = None
         while end > start or hit_end > hit_start or end == total and hit_end == len(hits):
             parts = page(end, hit_end=hit_end)
             if parts is not None and reads.page_size(sizer, parts) <= bound:
                 fit = end, parts
                 break
-            if hit_end > hit_start and (retrieval_size > retrieval_quota or end == start):
-                hit_end -= 1
-                retrieval_size -= retrieval_costs.pop()
-            elif end > start and (hub_size > hub_quota or hit_end == hit_start):
+            hub_over = hub_size - hub_quota
+            retrieval_over = retrieval_size - retrieval_quota
+            if end > start and (hit_end == hit_start or hub_over >= retrieval_over):
                 end -= 1
                 hub_size -= hub_costs.pop()
             elif hit_end > hit_start:
@@ -823,7 +828,7 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
 
 
 def _retrieval_text(item):
-    citation = item["selected_span"]
+    citation = item.get("selected_span")
     span = citation["span"] if citation is not None else None
     where = f"record {span[0]} span {span[1]}" if span is not None else f"record {item['revision_ref']}"
     attribution = item["attribution"]
