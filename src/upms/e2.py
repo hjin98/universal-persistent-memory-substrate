@@ -52,7 +52,7 @@ def sources(spans, raw, metadata):
             yield hit.kind, hit.value, hit.span, hit.byte_range
     # Declarations are revision fields with no byte offsets. Cite the first span.
     for no, domain, value in metadata["declarations"]:
-        if isinstance(value, str) and value:
+        if first.number == 0 and isinstance(value, str) and value:
             yield domain, value, first.ref, (no,)
 
 
@@ -151,10 +151,10 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
     except UpmsError:
         result.unavailable = "index_key"
         return result
-    lowest = min(s.last for s in segments)
-    delta = {s.ref for s in snapshot.spans if s.position > lowest}
+    assigned, uncovered = index.coverage(snapshot.spans, segments, eq.VERSION)
+    delta = {s.ref for s in uncovered}
     for segment in segments:
-        spans = {s.ref: s for s in snapshot.spans if segment.first <= s.position <= segment.last}
+        spans = {s.ref: s for s in assigned.get(segment.identity, ())}
         status, reason = "evaluated", None
         if not spans:
             # Nothing of the population is here.

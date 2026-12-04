@@ -377,7 +377,7 @@ class ProcessFixture:
             while (remaining := deadline - monotonic()) > 0 and ready.select(remaining):
                 line = process.stderr.readline()
                 if any(value in line for value in expected):
-                    return
+                    return line
                 if not line:
                     break
                 diagnostic = self.safe_diagnostic(line) or diagnostic

@@ -82,7 +82,7 @@ from .committer import CommitResult, Committer, CommitterBusy, derive_request_ke
 from .db import migrate
 from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
-from .index_jobs import AGE_TRIGGER, MODES, REBUILD_QUEUE_LIMIT, SPAN_TRIGGER, VERSIONS, IndexJobs, Job
+from .index_jobs import MODES, REBUILD_QUEUE_LIMIT, RETRY_REASONS, VERSIONS, IndexJobs, Job, worker_lock
 from .logged import LoggedOperations
 from .objectstore import ObjectStore, ObjectUnavailable, STAGING_EXPIRY_SECONDS
 from .process import disable_dumps
@@ -401,6 +401,7 @@ class Connection:
     _home: str | None = None
     index_job: Job | None = field(default=None, repr=False)
     index_lane: tuple[str, float] | None = field(default=None, repr=False)
+    index_lock: psycopg.Connection | None = field(default=None, repr=False)
     index_staging: ExitStack = field(default_factory=ExitStack, repr=False)
     _kit_public: tuple | None = field(default=None, repr=False)
 
@@ -579,8 +580,7 @@ class Connection:
                                                  or result["processing"]["index_in_flight"] == 2
                                                  or bool(work) and result["processing"]["capture_in_flight"] > 0)
             result["coverage"] = {"unindexed_spans": {
-                tier: sum(job["pending_spans"] for job in work if job.get("tier", "E1") == tier) for tier in VERSIONS}}
-            result["coverage"]["unindexed_spans"]["A"] = inst.index_jobs.unprocessed_embeddings(conn)
+                tier: inst.index_jobs.unprocessed_spans(conn, tier) for tier in VERSIONS}}
             if not inst.cfg.embedding_model_dir:
                 result["a"] = {scope: "unavailable" for scope in result["a"]}
             result["coverage"]["embedding_version"] = inst.index_jobs.served.identity
@@ -1449,47 +1449,85 @@ class Connection:
         return out.frame()
 
     def op_index_schedule(self, args: dict) -> dict:
-        spans, seconds = args.get("spans", SPAN_TRIGGER), args.get("seconds", AGE_TRIGGER)
         lane = args.get("lane")
-        if (set(args) - {"spans", "seconds", "lane"} or type(spans) is not int or not 1 <= spans <= SPAN_TRIGGER
-                or type(seconds) not in (int, float) or not 0 < seconds <= AGE_TRIGGER
-                or lane not in (None, "ordinary", "sweep")):
+        if set(args) - {"lane"} or lane not in (None, "ordinary", "sweep"):
             raise UpmsError("plan_invalid", reason="index_trigger")
         jobs = self.daemon.instance.index_jobs
         if lane is None:
-            return {"work": [job for tier in VERSIONS
-                             for job in jobs.schedule(span_trigger=spans, age_trigger=seconds, tier=tier)]}
-        selected = jobs.lane(jobs.work(span_trigger=spans, age_trigger=seconds), lane)
+            return {"work": [job for tier in VERSIONS for job in jobs.schedule(tier=tier)]}
+        with psycopg.connect(jobs.committer.conninfo, autocommit=True) as c:
+            held = purge.held_scopes(c, jobs.tenant)
+            selected = jobs.lane(jobs.work(conn=c), lane, held=held)
+        processing = self.daemon.processing
+        processing.purge_scopes(held)
+        processing.assignment(lane, selected[0]["scope"] if selected else None)
         return {"work": [{k: v for k, v in job.items() if k not in ("oldest", "pending_spans", "requested")} for job in selected]}
 
     def op_index_begin(self, args: dict) -> dict:
         scope, mode = args.get("scope"), args.get("mode")
         tier = args.get("tier", "E1")
         lane = args.get("lane")
+        scheduled = args.get("scheduled", False)
         version = args.get("embedding_version", self.daemon.instance.index_jobs.served.number)
-        if (set(args) - {"scope", "mode", "tier", "lane", "embedding_version"} or not is_id(scope)
+        if (set(args) - {"scope", "mode", "tier", "lane", "embedding_version", "scheduled"} or not is_id(scope)
+                or type(scheduled) is not bool or (scheduled and lane is None)
                 or mode not in MODES or tier not in tuple(VERSIONS) or lane not in (None, "ordinary", "sweep")
-                or (tier == "A" and lane is None)
+                or (lane == "sweep" and mode == "merge") or (tier == "A" and lane is None)
                 or ("embedding_version" in args and (tier != "A" or type(version) is not int
                                                      or version not in embedding.VERSIONS))):
             raise UpmsError("plan_invalid", reason="index_job")
         if self.index_job is not None:
             raise UpmsError("revision_conflict", reason="index_job_active")
+        jobs = self.daemon.instance.index_jobs
+        processing = self.daemon.processing
         if lane is not None:
-            self.daemon.processing.enter(lane)
-            self.index_lane = (lane, time.monotonic())
+            processing.assignment(lane, scope)
+            processing.enter(lane, phase="lock_wait")
+            self.index_lane = (lane, processing.clock())
         try:
-            self.index_job = self.daemon.instance.index_jobs.begin(scope, mode, tier, version)
-        except BaseException:
-            self._leave_index_lane()
+            self.index_lock = psycopg.connect(jobs.committer.conninfo, autocommit=True)
+            lock = worker_lock(jobs.tenant, scope, tier + "/daemon")
+            if not self.index_lock.execute("SELECT pg_try_advisory_lock(%s)", (lock,)).fetchone()[0]:
+                raise UpmsError("processing_deferred", reason="worker_lock")
+            self.index_job = jobs.begin(scope, mode, tier, version, due=scheduled, sweep=lane == "sweep",
+                                        acquired=lambda: processing.transition(lane, lane))
+        except BaseException as error:
+            reason = error.fields.get("reason") if isinstance(error, UpmsError) else None
+            phase = {"purge_priority": "deferred", "worker_lock": "lock_wait"}.get(reason, "idle")
+            self._leave_index_lane(next_phase=phase)
             raise
         return self.index_job.descriptor()
 
-    def _leave_index_lane(self):
+    def _leave_index_lane(self, *, next_phase="idle"):
+        if self.index_lock is not None:
+            self.index_lock.close()
+            self.index_lock = None
         if self.index_lane is not None:
             lane, started = self.index_lane
             self.index_lane = None
-            self.daemon.processing.leave(lane, time.monotonic() - started)
+            processing = self.daemon.processing
+            processing.leave(lane, processing.clock() - started, next_phase=next_phase)
+
+    def op_index_blocked(self, args):
+        scope, tier, lane = args.get("scope"), args.get("tier"), args.get("lane")
+        if not is_id(scope) or tier not in VERSIONS or lane not in ("ordinary", "sweep"):
+            raise UpmsError("plan_invalid", reason="index_job")
+        self.daemon.processing.assignment(lane, scope)
+        self.daemon.processing.refused(lane, "lock_wait")
+        return {}
+
+    def _check_index_lease(self, job):
+        try:
+            lock = worker_lock(self.daemon.instance.index_jobs.tenant, job.segment.scope,
+                               job.segment.tier + "/daemon")
+            held = self.index_lock.execute(
+                "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+                " AND classid::bigint = %s AND objid::bigint = %s AND objsubid = 1 AND granted",
+                ((lock >> 32) & 0xffffffff, lock & 0xffffffff)).fetchone()
+        except (AttributeError, psycopg.Error):
+            held = None
+        if held is None:
+            raise UpmsError("revision_conflict", reason="index_lease")
 
     def op_index_key(self, args: dict) -> dict:
         job, unit = self.index_job, args.get("unit")
@@ -1515,29 +1553,47 @@ class Connection:
         need = args.get("bytes")
         if self.index_job is None or set(args) != {"bytes"} or type(need) is not int or not 0 < need < 2**63:
             raise UpmsError("forbidden", reason="index_attempt")
-        self.index_staging.enter_context(self.daemon.instance.index_jobs.admit_staging(need))
+        job = self.index_job
+        self._check_index_lease(job)
+        jobs = self.daemon.instance.index_jobs
+        try:
+            self.index_staging.enter_context(jobs.admit_staging(need))
+        except UpmsError as error:
+            if error.code == "disk_reserve":
+                jobs.committer.internal(lambda txn: jobs.discard_batch(txn, job.segment.scope, job.segment.tier))
+            raise
         return {}
 
     def op_index_publish(self, args: dict) -> dict:
         job = self.index_job
-        skipped = args.get("skipped", [])
-        if (job is None or set(args) - {"skipped"} or (args and job.segment.tier != "A")
-                or not isinstance(skipped, list) or any(
-                    not isinstance(item, list) or len(item) != 2 or not is_id(item[0])
-                    or type(item[1]) is not int or item[1] < 0 for item in skipped)):
+        continuation = args.get("continuation")
+        if (job is None or set(args) - {"skipped", "failed", "deferred", "continuation"} or
+                any(not isinstance(items, list) or any(
+                    not isinstance(item, list) or len(item) != (3 if name == "failed" else 2) or not is_id(item[0])
+                    or type(item[1]) is not int or item[1] < 0
+                    or (name == "failed" and (not isinstance(item[2], str) or item[2] not in RETRY_REASONS))
+                    for item in items)
+                    for name, items in args.items() if name != "continuation")
+                or (continuation is not None and (not isinstance(continuation, list) or len(continuation) != 3
+                    or not is_id(continuation[0]) or any(type(n) is not int or n < 0 for n in continuation[1:])))
+                or ({"skipped", "continuation"} & args.keys() and job.segment.tier != "A")):
             raise UpmsError("forbidden", reason="index_attempt")
         self.index_job = None
-        self.index_staging.close()  # the worker finished staging before requesting publication
+        self.index_staging.close()
         try:
+            self._check_index_lease(job)
             if job.segment.tier == "A":
                 self.daemon.instance.failpoints.hit("processing.after_input_before_outcome")
-            if skipped:
-                self.daemon.instance.index_jobs.publish(job, skipped)
-            else:
-                self.daemon.instance.index_jobs.publish(job)
+            processing = self.daemon.processing
+            lane = self.index_lane[0] if self.index_lane is not None else None
+            processing.transition(lane, "lock_wait")
+            def acquired():
+                self._check_index_lease(job)
+                processing.transition(lane, lane)
+            state = self.daemon.instance.index_jobs.publish(job, **args, acquired=acquired)
+            return {"state": state}
         finally:
             self._leave_index_lane()
-        return {"state": "published"}
 
     def op_index_abort(self, args: dict) -> dict:
         if args:
@@ -1716,6 +1772,7 @@ OPERATIONS = {
     "index_schedule": (("indexer",), Connection.op_index_schedule),
     "index_begin": (("indexer",), Connection.op_index_begin),
     "index_key": (("indexer",), Connection.op_index_key),
+    "index_blocked": (("indexer",), Connection.op_index_blocked),
     "index_fields": (("indexer",), Connection.op_index_fields),
     "index_stage": (("indexer",), Connection.op_index_stage),
     "index_publish": (("indexer",), Connection.op_index_publish),
@@ -1770,6 +1827,8 @@ class Daemon:
         self._terminating = threading.Event()
         self.host_checks = hostcheck.HostChecks(instance.cfg.data_dir, _log)
         self.processing = resources.Processing()
+        self._window_lock = threading.Lock()
+        self._reported_windows = 0
         self.restore_lock = threading.Lock()
         self.restore_replacement_ready = threading.Event()
         self._admission = threading.Lock()
@@ -1833,6 +1892,7 @@ class Daemon:
         assert self._listener is not None
         self.host_checks.start()
         threading.Thread(target=self._monitor_disk, daemon=True).start()
+        threading.Thread(target=self._monitor_processing, daemon=True).start()
         if self.instance.restore_pending is None:
             self.start_workers()
         else:
@@ -1890,10 +1950,18 @@ class Daemon:
                 prior = state
             self._stop.wait(resources.DISK_INTERVAL)
 
+    def _monitor_processing(self):
+        while not self._stop.wait(self.processing.WINDOW_SECONDS):
+            self._processing_windows()
+
     def _purge_deletions(self) -> None:
         while not self._stop.wait(0.25):
             try:
-                self.instance.purge.tick()
+                inst = self.instance
+                with psycopg.connect(inst.core_conninfo, autocommit=True) as conn:
+                    self.processing.purge_scopes(purge.held_scopes(conn, inst.cfg.tenant))
+                    inst.purge.tick()
+                    self.processing.purge_scopes(purge.held_scopes(conn, inst.cfg.tenant))
             except Exception as error:
                 _log("purge_retry", kind=type(error).__name__)
                 if self._stop.wait(1):
@@ -1977,9 +2045,25 @@ class Daemon:
 
         threading.Thread(target=finish, daemon=True).start()
 
+    def _processing_windows(self, *, partial=False):
+        processing = self.processing
+        with self._window_lock:
+            now = processing.clock()
+            start = processing.started + self._reported_windows * processing.WINDOW_SECONDS
+            end = start + processing.WINDOW_SECONDS
+            if now >= end:
+                self._reported_windows = int((now - processing.started) // processing.WINDOW_SECONDS)
+                end = processing.started + self._reported_windows * processing.WINDOW_SECONDS
+                _log("processing_window", partial=False, **processing.window(end=end))
+                start = end
+            if partial and now > start:
+                _log("processing_window", partial=True, **processing.window(end=now, start=start))
+
     def shutdown(self) -> None:
         self.host_checks.close()
-        self._stop.set()
+        if not self._stop.is_set():
+            self._stop.set()
+            self._processing_windows(partial=True)
         if self._listener is not None:
             try:
                 self._listener.shutdown(socket.SHUT_RDWR)

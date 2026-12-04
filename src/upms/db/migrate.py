@@ -98,6 +98,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(23, "structure_size", "ddl", sql_file="0023_structure_size.sql"),
     Migration(24, "preview_release", "ddl", sql_file="0024_preview_release.sql"),
     Migration(25, "retrieval_escalation", "ddl", sql_file="0025_retrieval_escalation.sql"),
+    Migration(26, "index_batch", "ddl", sql_file="0026_index_batch.sql"),
     Migration(30, "wrapped_key_custody", "ddl", sql_file="0030_wrapped_key_custody.sql"),
     Migration(31, "purge_work", "ddl", sql_file="0031_purge_work.sql"),
     Migration(PHYSICAL_CUSTODY_SCHEMA, "physical_custody", "ddl", sql_file="0032_physical_custody.sql",

@@ -234,6 +234,10 @@ class Client:
         if operation == "index_key":
             life = 0.4 if "unit" in args else 3
             return {"key": bytes(32).hex(), "deadline": time.monotonic() + life}
+        if operation == "index_publish":
+            assert args["failed"] == [["revision", 0, "payload_integrity"]]
+            assert all(ref() is None for ref in held)
+            raise UpmsError("payload_unavailable", reason="payload_integrity")
         assert operation == "index_abort"
         assert all(ref() is None for ref in held)
 
@@ -531,7 +535,7 @@ class Publication(ServingCase):
         appended = self.build(APPEND)
         live = self.snap({(a, 0), (b, 0)})
         self.assertEqual({s.identity for s in live.segments}, {first.identity, appended.identity})
-        self.assertEqual(self.evaluate(plan, live).delta.spans, 1)   # lowest, including overlap
+        self.assertEqual(self.evaluate(plan, live).delta.spans, 0)
         self.assertEqual(self.sql("SELECT count(*) FROM serving.e1_body WHERE segment_id = %s",
                                   (seen[0].identity,)), [(0,)])
         self.build(MERGE)
@@ -556,16 +560,16 @@ class Publication(ServingCase):
         self.assertEqual([s.identity for s in self.snap().segments], [first.identity])
         self.assertEqual(len(self.evaluate(compile_plan(Term("new"), "en")).matches), 1)
 
-    def test_T144_cadence_schedules_a_refresh_for_an_aged_low_watermark(self):
+    def test_T144_cadence_schedules_only_uncovered_spans(self):
         self.put("alpha")
-        self.assertEqual(self.jobs.schedule(), [{"scope": self.scope, "mode": REBUILD}])
+        self.assertEqual(self.jobs.schedule(), [{"scope": self.scope, "mode": APPEND}])
         self.build()
         self.put("bravo")
         self.assertEqual(self.jobs.schedule(), [{"scope": self.scope, "mode": APPEND}])
         self.build(APPEND)
-        self.assertEqual(self.jobs.schedule(span_trigger=1), [{"scope": self.scope, "mode": MERGE}])
+        self.assertEqual(self.jobs.schedule(), [])
         self.sql("UPDATE canonical.span SET committed_at = committed_at - interval '60s'")
-        self.assertEqual(self.jobs.schedule(), [{"scope": self.scope, "mode": MERGE}])
+        self.assertEqual(self.jobs.schedule(), [])
         self.build(MERGE)
         self.assertEqual(self.jobs.schedule(), [])
 
@@ -574,23 +578,19 @@ class PublicationFences(ServingCase):
     def test_T144_publication_refuses_a_changed_prior_set(self):
         self.put("before")
         self.build()
-        stale, winner = self.builder(), self.builder()
-        stage = stale._stage
-        staged, published = [], []
+        stale = self.builder()
+        def interleave(_):
+            # The daemon lease normally prevents this writer from changing
+            # the set. Inject the conflicting catalog change at the commit owner.
+            seg = self.snap().segments[0]
+            self.sql("UPDATE canonical.segment SET state = 'retired' WHERE segment_id = %s", (seg.identity,))
 
-        def interleave(conn, segment):
-            published.append(winner.build(self.scope, REBUILD))
-            stage(conn, segment)
-            staged.append(segment)
-
-        with patch.object(stale, "_lock_scope", return_value=True), \
-                patch.object(winner, "_lock_scope", return_value=True), \
-                patch.object(stale, "_stage", side_effect=interleave), self.assertRaises(UpmsError) as err:
-            stale.build(self.scope, REBUILD)
+        with self.assertRaises(UpmsError) as err:
+            stale.build(self.scope, REBUILD, before_publish=interleave)
         self.assertEqual(err.exception.fields.get("reason"), "e1_publication")
-        self.assertEqual([s.identity for s in self.snap().segments], [published[0].identity])
-        self.assertEqual(self.sql("SELECT outcome FROM canonical.processing WHERE revision_id = %s",
-                                  (staged[0].identity,)), [("uncertain",)])
+        self.assertFalse(self.snap().segments)
+        latest, = self.sql("SELECT outcome FROM canonical.processing ORDER BY commit_position DESC LIMIT 1")
+        self.assertEqual(latest, ("uncertain",))
 
     def test_T144_publication_refuses_a_staged_job_after_barrier(self):
         self.put("before")
@@ -614,7 +614,8 @@ class PublicationFences(ServingCase):
                             " WHERE p.revision_id = %s", (segment.identity,))
             self.assertEqual(len(rows), 1)
             outcome, revisions, position = rows[0]
-            self.assertEqual((outcome, position), ("uncertain", segment.last))
+            self.assertEqual(outcome, "uncertain")
+            self.assertGreaterEqual(position, segment.last)
             self.assertIn(rev, {r["revision_id"] for r in revisions})
 
         self.build(REBUILD, before_publish=check)
@@ -650,7 +651,7 @@ class PublicationFences(ServingCase):
         self.build(APPEND)
         overlap = self.evaluate(compile_plan(Term("unpublished"), "en"), self.snap({ref}),
                                 now=lambda: committed + timedelta(seconds=61))
-        self.assertEqual((overlap.delta.spans, overlap.delta_age_seconds), (1, 0.0))
+        self.assertEqual((overlap.delta.spans, overlap.delta_age_seconds), (0, 0.0))
         self.assertFalse(overlap.cadence_target_missed)
         self.assertEqual(set(overlap.matches), {ref})
 
@@ -792,10 +793,15 @@ class Damaged(ServingCase):
 
 class PruningIncident(ServingCase):
     def test_SUMM1_false_negative_in_overlap_stops_dictionary_pruning(self):
-        self.put("ordinary context")
-        self.build()
         rev = self.put("raremark")
+        self.build()
+        other = self.put("ordinary context")
         seg = self.build(APPEND)
+        # Plant an authenticated conflicting coverage claim to exercise the
+        # overlap branch even though normal append no longer claims old spans.
+        from psycopg.types.json import Jsonb
+        self.sql("UPDATE canonical.segment SET span_ranges = %s WHERE segment_id = %s",
+                 (Jsonb(index.span_ranges([(rev, 0), (other, 0)])), seg.identity))
         snap = self.snap()
         key = self.jobs.index_key(snap.conn, self.scope, seg.key_version).use(self.jobs.clock)
         invalid = index.encode(self.tenant, seg, index.SUMMARY, key, [])
@@ -950,13 +956,13 @@ connect = config.Config.worker_conninfo
 build = worker.Worker.build
 config.Config.worker_conninfo = lambda self: make_conninfo(
     connect(self), host=sys.argv[2], port=sys.argv[3], dbname=sys.argv[4])
-def paused(self, scope, mode, *, tier="E1", lane=None):
+def paused(self, scope, mode, *, tier="E1", **options):
     if tier != "E1":
-        return build(self, scope, mode, tier=tier, lane=lane)
+        return build(self, scope, mode, tier=tier, **options)
     def wait_for_release(_):
         print("staged", flush=True)
         sys.stdin.readline()
-    return build(self, scope, mode, before_publish=wait_for_release, lane=lane)
+    return build(self, scope, mode, before_publish=wait_for_release, **options)
 worker.Worker.build = paused
 raise SystemExit(worker.main(["--config", sys.argv[1], "--once"]))
 """

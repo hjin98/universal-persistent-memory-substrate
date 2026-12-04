@@ -72,14 +72,15 @@ def _seal_vector(tenant, segment, key, locator, vector, number):
 
 class Builder:
     """Only sealed vectors accumulate across unit leases."""
-    def __init__(self, tenant, segment):
+    def __init__(self, tenant, segment, *, cap=None):
         self.tenant, self.segment = tenant, segment
         self.body = bytearray([_FORMAT])
         self.count = 0
+        self.cap = cap
 
     def add(self, locator, vector, key):
         sealed = _seal_vector(self.tenant, self.segment, key, locator, vector, self.count)
-        if len(self.body) + _LENGTH.size + len(sealed) > MAX_BODY_BYTES:
+        if len(self.body) + _LENGTH.size + len(sealed) > (self.cap or MAX_BODY_BYTES):
             raise UpmsError("processing_deferred", reason="embedding_segment_full")
         self.body.extend(_LENGTH.pack(len(sealed)))
         self.body.extend(sealed)
@@ -154,7 +155,7 @@ def best(query, candidates, k):
     return sorted(scores.values(), key=lambda hit: (-hit[0], hit[1].revision, hit[1].chunk))[:k]
 
 
-def published_vectors(conn, jobs, scope, version, eligible, covers=None):
+def published_vectors(conn, jobs, scope, version, eligible, covers=None, catalog=None):
     """Read one snapshot's compatible A bodies, checking all span and rendering inputs.
 
     The caller fixes the authorization and lineage population. Incompatible,
@@ -162,7 +163,9 @@ def published_vectors(conn, jobs, scope, version, eligible, covers=None):
     ``covers`` rejects is neither fetched nor named (O-1, R8-3).
     """
     tenant = jobs.tenant
-    segments = index.published(conn, tenant, scope, "A")
+    segments = index.published(conn, tenant, scope, "A") if catalog is None else catalog
+    policy = embedding.policy(conn, tenant, scope)
+    surviving = eligible_spans(conn, tenant, scope, max((s.last for s in segments), default=0)) if policy else set()
     for segment in segments:
         if covers is not None and not covers(segment):
             continue
@@ -173,10 +176,10 @@ def published_vectors(conn, jobs, scope, version, eligible, covers=None):
         if parts is None:
             yield segment, "missing", ()
             continue
-        if embedding.policy(conn, tenant, scope) is None:
+        if policy is None:
             yield segment, "processor_ineligible", ()
             continue
-        yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible)
+        yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible, surviving)
 
 
 def eligible_spans(conn, tenant, scope, high):
@@ -185,11 +188,10 @@ def eligible_spans(conn, tenant, scope, high):
                             (tenant, scope, 1, high, sorted(embedding.SATISFIED_TAGS))))
 
 
-def _eligible_vectors(conn, jobs, segment, parts, eligible):
+def _eligible_vectors(conn, jobs, segment, parts, eligible, surviving):
     tenant = jobs.tenant
     # Correction/redaction and rendering dependencies are enforced by the
     # same canonical eligibility views used when rebuilding lexical segments.
-    surviving = eligible_spans(conn, tenant, segment.scope, segment.last)
     lease = jobs.segment_key(conn, segment)
     for locator, vector in vectors(tenant, segment, parts, lease, jobs.clock):
         if locator.survives(surviving) and eligible(locator):
@@ -244,7 +246,8 @@ def queue_rewrite(txn, scope, target):
         " SELECT DISTINCT s.tenant_id, s.scope_id, s.segment_id FROM canonical.segment s"
         " JOIN canonical.record r ON r.tenant_id = s.tenant_id AND r.home_scope = s.scope_id"
         " AND r.commit_position BETWEEN s.first_position AND s.covered_watermark"
-        " WHERE s.tenant_id = %s AND s.scope_id = %s AND s.tier = 'A' AND s.state = 'published'"
+        " AND (s.span_ranges IS NULL OR s.span_ranges ? r.revision_id OR s.continuation->>0 = r.revision_id)"
+        " WHERE s.tenant_id = %s AND s.scope_id = %s AND s.tier = 'A' AND s.state IN ('published','building')"
         " AND (r.revision_id = %s OR EXISTS (SELECT 1 FROM canonical.rendering ren"
         " WHERE ren.tenant_id = r.tenant_id AND ren.revision_id = r.revision_id"
         " AND (ren.of_revision = %s OR ren.edit_link_refs ? %s))) ON CONFLICT DO NOTHING",

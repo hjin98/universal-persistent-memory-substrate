@@ -262,15 +262,14 @@ class Scheduling(EmbeddingCase):
         first = self.capture_text("Current first span.")
         self.build(tier="A")
         pending = self.capture_text("Current second span.")
-        self.assertEqual(self.jobs.schedule(tier="A", span_trigger=1)[0]["mode"], MERGE)
         self.assertEqual(self.jobs.schedule(tier="A")[0]["mode"], APPEND)
         self.sql("UPDATE canonical.span SET committed_at = TIMESTAMPTZ '2000-01-01 00:00:00+00'"
                  " WHERE revision_id = %s", (pending,))
-        self.assertEqual(self.jobs.schedule(tier="A")[0]["mode"], MERGE)
+        self.assertEqual(self.jobs.schedule(tier="A")[0]["mode"], APPEND)
         with self.d.processing.capture(), self.assertRaises(UpmsError) as refused:
             self.build(tier="A")
         self.assertEqual(refused.exception.fields["reason"], "capture_priority")
-        self.build(tier="A", lane="sweep")
+        self.build(APPEND, tier="A", lane="sweep")
         self.assertEqual({loc.revision for loc, _ in self.rows(embedding.SERVED)} & {first, pending},
                          {first, pending})
         self.policy(["upms.lang"])
@@ -552,7 +551,7 @@ class RoundOneA(EmbeddingCase):
         allowed = self.capture_text("An eligible event.")
         rendered = self.applied_rendering(blocked)
         self.ok(self.owner, "add_restriction_tag", request_id=new_id(), target=blocked, tag="embargo")
-        for mode in (APPEND, MERGE):
+        for mode in (APPEND, REBUILD):
             with self.subTest(mode=mode):
                 try:
                     seg = self.build(mode, tier="A", embedding_version=2)
@@ -566,9 +565,9 @@ class RoundOneA(EmbeddingCase):
                 self.assertTrue({(blocked, "processor_ineligible"), (rendered, "processor_ineligible")}
                                 <= {(item["revision_id"], item["reason"]) for item in coverage["excluded"]})
         try:
-            self.build(MERGE, tier="A")
+            self.build(APPEND, tier="A")
         except UpmsError as error:
-            self.fail(f"served MERGE must publish eligible revisions, got {error.to_dict()}")
+            self.fail(f"served APPEND must publish eligible revisions, got {error.to_dict()}")
         self.assertEqual(self.ok(self.owner, "status")["coverage"]["unindexed_spans"]["A"], 1)
 
     def test_X27_C03_merge_and_same_version_rebuild_reuse_prior_vectors(self):
@@ -583,10 +582,11 @@ class RoundOneA(EmbeddingCase):
             with self.subTest(mode=mode):
                 text = "One fresh passage for " + mode + "."
                 second = self.capture_text(text)
+                self.build(APPEND, tier="A")
                 model = self.model_binding.get()
                 with patch.object(model, "passage", wraps=model.passage) as infer:
                     self.build(mode, tier="A")
-                self.assertEqual([call.args[0] for call in infer.call_args_list], [text])
+                infer.assert_not_called()
                 vectors = {loc.revision: vector for loc, vector in self.rows(embedding.SERVED, physical=True)}
                 np.testing.assert_array_equal(before, vectors[first])
                 self.assertIn(second, vectors)
@@ -626,24 +626,24 @@ class RoundOneA(EmbeddingCase):
 class Projection(EmbeddingCase):
     def test_X27_C03_projection_refuses_before_inference_and_append_fits(self):
         first = self.capture_text("An incumbent source.")
-        incumbent = self.build(tier="A")
+        self.build(tier="A")
+        second = self.capture_text("A second published source.")
+        incumbent = self.build(APPEND, tier="A")
+        ids = {seg.identity for seg in self.descriptors()}
         pending = self.capture_text("An additional eligible source.")
         model = self.model_binding.get()
         with (patch.object(similarity, "MAX_BODY_BYTES", 2400),
               patch.object(model, "passage", wraps=model.passage) as infer):
             with self.assertRaises(UpmsError) as refused:
                 self.build(MERGE, tier="A")
-            self.assertEqual(refused.exception.to_dict(),
-                             {"error": "processing_deferred", "reason": "embedding_segment_full"})
+            self.assertEqual(refused.exception.fields.get("reason"), "merge_not_due")
             infer.assert_not_called()
-            self.assertEqual([seg.identity for seg in self.descriptors()], [incumbent.identity])
-            try:
-                appended = self.builder().run_scheduled(self.scope, MERGE, tier="A")
-            except UpmsError as error:
-                self.fail(f"a full MERGE must fall back to APPEND, got {error.to_dict()}")
-            self.assertEqual(appended.first, incumbent.last + 1)
+            self.assertEqual({seg.identity for seg in self.descriptors()}, ids)
+            appended = self.builder().run_scheduled(self.scope, APPEND, tier="A", lane="ordinary")
+            self.assertGreater(appended.first, incumbent.last)
             infer.assert_called_once()
-        self.assertEqual({loc.revision for loc, _ in self.rows(embedding.SERVED, physical=True)}, {first, pending})
+        self.assertEqual({loc.revision for loc, _ in self.rows(embedding.SERVED, physical=True)},
+                         {first, second, pending})
 
 
 class CorrectedStaging(EmbeddingCase):
@@ -767,9 +767,14 @@ class RoundTwoCarry(EmbeddingCase):
         first = self.capture_text("A source in the damaged segment.")
         damaged = self.build(tier="A")
         second = self.capture_text("A source added after the damage.")
+        self.build(APPEND, tier="A")
         self.sql("UPDATE serving.a_body SET postings = overlay(postings placing '\\x00'::bytea"
                  " from octet_length(postings) - 8) WHERE segment_id = %s", (damaged.identity,))
-        rebuilt = self.builder().run_scheduled(self.scope, MERGE, tier="A")
+        with self.assertRaises(UpmsError):
+            self.builder().run_scheduled(self.scope, MERGE, tier="A")
+        self.assertIn(damaged.identity, {seg.identity for seg in self.descriptors()})
+        self.jobs.queue(self.scope, new_id(), "A")
+        rebuilt = self.build(REBUILD, tier="A")
         self.assertNotEqual(rebuilt.identity, damaged.identity)
         self.assertEqual({loc.revision for loc, _ in self.rows(embedding.SERVED, physical=True)}, {first, second})
 
@@ -788,16 +793,18 @@ class RoundTwoCarry(EmbeddingCase):
 
     def test_X27_R03_overcap_merge_is_refused_before_any_commit(self):
         self.capture_text("An incumbent source.")
-        incumbent = self.build(tier="A")
+        self.build(tier="A")
         self.capture_text("A further source.")
+        self.build(APPEND, tier="A")
+        incumbent = {seg.identity for seg in self.descriptors()}
         before = self.sql("SELECT count(*) FROM canonical.processing")[0][0]
         with patch.object(similarity, "MAX_BODY_BYTES", 16):
             with self.assertRaises(UpmsError) as refused:
                 self.build(MERGE, tier="A")
         self.assertEqual(refused.exception.to_dict(),
-                         {"error": "processing_deferred", "reason": "embedding_segment_full"})
+                         {"error": "processing_deferred", "reason": "merge_not_due"})
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.processing")[0][0], before)
-        self.assertEqual([seg.identity for seg in self.descriptors()], [incumbent.identity])
+        self.assertEqual({seg.identity for seg in self.descriptors()}, incumbent)
 
 
 class RoundThreeLabels(EmbeddingCase):
@@ -850,7 +857,8 @@ class RoundThreeCarry(EmbeddingCase):
 
         self.capture_text("A vector that a MERGE will carry.")
         self.build(tier="A")
-        self.capture_text("A fresh source embedded by the MERGE.")
+        self.capture_text("A second source for the merge.")
+        self.build(APPEND, tier="A")
         native_vectors = similarity.vectors
         refs = []
 
@@ -859,21 +867,16 @@ class RoundThreeCarry(EmbeddingCase):
                 refs.append(weakref.ref(vector))
                 yield locator, vector
 
+        def observe(_):
+            gc.collect()
+            self.assertTrue(refs)
+            self.assertTrue(all(ref() is None for ref in refs))
+
         model = self.model_binding.get()
-        native_passage = model.passage
-        alive_at_first_input = []
-
-        def observe(*args, **kwargs):
-            if not alive_at_first_input:
-                gc.collect()
-                alive_at_first_input.append(sum(ref() is not None for ref in refs))
-            return native_passage(*args, **kwargs)
-
         with (patch.object(similarity, "vectors", side_effect=tracked),
-              patch.object(model, "passage", side_effect=observe)):
-            self.build(MERGE, tier="A")
-        self.assertTrue(refs, "the MERGE must carry at least one prior vector")
-        self.assertEqual(alive_at_first_input, [0])
+              patch.object(model, "passage", wraps=model.passage) as infer):
+            self.build(MERGE, tier="A", before_publish=observe)
+        infer.assert_not_called()
 
 
 class RoundFourLabels(EmbeddingCase):

@@ -24,6 +24,12 @@ SCHEDULE_BATCH = 16
 ADMISSION_MARGIN = timedelta(hours=1)
 
 
+def held_scopes(conn, tenant):
+    return {scope for scope, in conn.execute(
+        "SELECT jsonb_object_keys(barrier_cutoff) FROM canonical.deletion"
+        " WHERE tenant_id = %s AND state = 'purging'", (tenant,))}
+
+
 def admission(conn, tenant):
     if conn.execute(
             "SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = ANY(%s)"
@@ -100,12 +106,15 @@ def _rewrite(txn, jobs, identity):
     conn, tenant = txn.conn, txn.tenant_id
     row = conn.execute(
         "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
-        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier"
-        " FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s AND state = 'published'",
+        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier, span_ranges, rebuild_cut, scan, continuation, span_count, state"
+        " FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s AND state IN ('published','building')",
         (tenant, identity)).fetchone()
     if row is None:
         return
-    previous = index.Segment(*row)
+    previous = index.Segment(*row[:-1])
+    if row[-1] == "building":
+        jobs.discard_pieces(txn, previous.scope, previous.tier, (previous,))
+        return
     relation = table(previous.tier, "body")
     old = conn.execute(f"SELECT postings, summary, statistics FROM {relation} WHERE tenant_id = %s AND segment_id = %s",
                        (tenant, identity)).fetchone()
@@ -120,6 +129,8 @@ def _rewrite(txn, jobs, identity):
         replacement, bodies = similarity.rewrite(jobs, txn, previous, old)
     else:
         replacement, bodies = _rewrite_exact(txn, jobs, previous, old)
+    spans = lexical.spans(conn, tenant, previous.scope, previous.first, previous.last)
+    survivors = index.coverage(spans, (previous,))[0][previous.identity]
     conn.execute(f"INSERT INTO {relation} (segment_id, tenant_id, scope_id, postings, summary, statistics)"
                  " VALUES (%s,%s,%s,%s,%s,%s)", (replacement.identity, tenant, previous.scope, *bodies))
     conn.execute("UPDATE canonical.segment SET state = 'retired' WHERE tenant_id = %s AND segment_id = %s",
@@ -128,7 +139,11 @@ def _rewrite(txn, jobs, identity):
                            "first_position": previous.first, "covered_watermark": previous.last,
                            "index_key_version": previous.key_version, "tier": previous.tier, "state": "published",
                            VERSION_FIELD[previous.tier]: previous.version,
-                           "summary_ref": index.digest(bodies[1]), "stats_ref": index.digest(bodies[2])})
+                           "summary_ref": index.digest(bodies[1]), "stats_ref": index.digest(bodies[2]),
+                           "span_ranges": Jsonb(index.span_ranges(span.ref for span in survivors)),
+                           "span_count": len(survivors),
+                           "continuation": Jsonb(previous.continuation if any(
+                               list(s.ref) == previous.continuation[:2] for s in spans if previous.continuation) else None)})
     conn.execute(f"DELETE FROM {relation} WHERE tenant_id = %s AND segment_id = %s", (tenant, identity))
     jobs.retire_segment_keys(txn, [identity])
 
@@ -137,8 +152,8 @@ def _rewrite_exact(txn, jobs, previous, old):
     conn, tenant = txn.conn, txn.tenant_id
     lease = jobs.index_key(conn, previous.scope, previous.key_version)
     with lexical.statement_deadline(conn, lease.deadline, jobs.clock):
-        surviving = {(r.revision, r.number) for r in lexical.spans(
-            conn, tenant, previous.scope, previous.first, previous.last)}
+        spans = lexical.spans(conn, tenant, previous.scope, previous.first, previous.last)
+        surviving = {span.ref for span in index.coverage(spans, (previous,))[0][previous.identity]}
         key = lease.use(jobs.clock)
         postings = index.decode(tenant, previous, index.POSTINGS, key, old[0])
         if not isinstance(postings, dict):
@@ -166,7 +181,7 @@ def _clean_fields(txn, refs):
     results = [result for result, in conn.execute(
         "UPDATE canonical.result_record SET sealed = NULL, deletion_binding = NULL, related_revisions = '[]'"
         " WHERE tenant_id = %s AND related_revisions ?| %s RETURNING result_id", (tenant, refs))]
-    for name in ("a_label", "a_unprocessed"):
+    for name in ("a_label", "a_unprocessed", "index_retry"):
         conn.execute(f"DELETE FROM serving.{name} WHERE tenant_id = %s AND revision_id = ANY(%s)",
                      (tenant, refs))
     # Renderings reference spans, and context frames reference events.
@@ -238,7 +253,7 @@ def _step(txn, jobs, store, row, hook):
     for tier in VERSION_FIELD:
         conn.execute(f"DELETE FROM {table(tier, 'body')} b WHERE b.tenant_id = %s AND b.scope_id = ANY(%s)"
                      " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.tenant_id = b.tenant_id"
-                     " AND s.segment_id = b.segment_id AND s.state = 'published')", (tenant, sorted(scopes)))
+                     " AND s.segment_id = b.segment_id AND s.state IN ('published','building'))", (tenant, sorted(scopes)))
     for scope in scopes:
         jobs.retire_abandoned_a(txn, scope)
     if secondary is not None:
@@ -400,7 +415,7 @@ class Controller:
             txn.conn.execute("DELETE FROM serving.a_body b WHERE b.tenant_id = %s AND b.scope_id = %s"
                              " AND NOT EXISTS (SELECT 1 FROM canonical.segment s"
                              " WHERE s.tenant_id = b.tenant_id AND s.segment_id = b.segment_id"
-                             " AND s.state = 'published')", (tenant, scope))
+                             " AND s.state IN ('published','building'))", (tenant, scope))
             self.jobs.retire_abandoned_a(txn, scope)
             txn.conn.execute("DELETE FROM serving.a_cleanup WHERE tenant_id = %s AND scope_id = %s", (tenant, scope))
             if identity is not None:

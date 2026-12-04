@@ -32,6 +32,11 @@ class Segment:
     summary_ref: str | None = None
     stats_ref: str | None = None
     tier: str = "E1"
+    span_ranges: dict | None = None
+    rebuild_cut: int | None = None
+    scan: list | None = None
+    continuation: list | None = None
+    span_count: int | None = None
 
     def associated_data(self, part: str) -> str:
         return f"{self.tier.lower()}/{self.scope}/{self.first}/{self.last}/{self.key_version}/{self.version}/{part}"
@@ -103,12 +108,61 @@ class Builder:
         )
 
 
-def published(conn, tenant: str, scope: str, tier="E1") -> list[Segment]:
+def segments(conn, tenant, scope, tier, state, *, details=True):
+    ranges = "span_ranges" if details else "NULL"
     return [Segment(*row) for row in conn.execute(
         "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
-        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier FROM canonical.segment"
-        " WHERE tenant_id = %s AND scope_id = %s AND tier = %s AND state = 'published'"
-        " ORDER BY first_position, covered_watermark, segment_id", (tenant, scope, tier))]
+        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier,"
+        f" {ranges}, rebuild_cut, scan, continuation, span_count"
+        " FROM canonical.segment WHERE tenant_id = %s AND scope_id = %s AND tier = %s AND state = %s"
+        " ORDER BY first_position, covered_watermark, segment_id", (tenant, scope, tier, state))]
+
+
+def published(conn, tenant, scope, tier="E1", *, details=True):
+    return segments(conn, tenant, scope, tier, "published", details=details)
+
+
+def span_ranges(refs):
+    ranges = {}
+    for revision, number in sorted(set(refs)):
+        group = ranges.setdefault(revision, [])
+        if group and group[-1][1] == number:
+            group[-1][1] += 1
+        else:
+            group.append([number, number + 1])
+    return ranges
+
+
+def covers_ref(segment, ref):
+    revision, ordinal = ref
+    return segment.span_ranges is None or any(lo <= ordinal < hi for lo, hi in segment.span_ranges.get(revision, ()))
+
+
+def coverage(spans, segments, version=None, *, include_incompatible=False):
+    """Covered population by segment and the remaining population in input order.
+
+    The physical position range remains the envelope and crypto binding.
+    Pre-migration segments retain their original coverage declaration. The first
+    compatible segment in catalog order owns each span.
+    """
+    population = {span.ref: span for span in spans}
+    covered, assigned = {}, set()
+    for segment in sorted(segments, key=lambda part: (part.first, part.last, part.identity)):
+        compatible = version is None or segment.version == version
+        if not compatible and not include_incompatible:
+            continue
+        ranges = segment.span_ranges
+        if ranges is None:
+            rows = [span for span in population.values() if segment.first <= span.position <= segment.last]
+        else:
+            rows = [population[ref] for revision, runs in ranges.items() for start, end in runs
+                    for number in range(start, end) if (ref := (revision, number)) in population]
+        if compatible:
+            owned = {span.ref: span for span in rows if span.ref not in assigned}
+            assigned.update(owned)
+            rows = owned.values()
+        covered[segment.identity] = sorted(rows, key=lambda span: (span.position, span.ref))
+    return covered, [span for ref, span in population.items() if ref not in assigned]
 
 
 def body(conn, tenant: str, segment: Segment):
@@ -136,7 +190,6 @@ class Execution:
     und_share: float = 0.0
     confidence_range: tuple[float, float] | None = None
     unavailable: str | None = None
-    gaps: Part | None = None
     pruning_incident: bool = False
     pruned_segments: set[str] = field(default_factory=set)
     pruning_disabled: bool = False
@@ -152,7 +205,7 @@ class Execution:
     def absence(self) -> bool:
         return (not self.matches and not self.satisfied and self.unavailable is None and not self.pruning_disabled
                 and not self.unevaluated_spans and self.delta.status == "evaluated"
-                and self.gaps is None and all(p.status in ("evaluated", "pruned") for p in self.segments.values())
+                and all(p.status in ("evaluated", "pruned") for p in self.segments.values())
                 and (self.rendering is None or self.rendering.absence))
 
 
@@ -276,11 +329,10 @@ def _canonical_entries(tokens, start):
 
 
 def pruned_matches(segments, spans, matches) -> bool:
-    """A verified match in any pruned segment refutes its covering-summary premise."""
+    """A verified match in a pruned segment refutes its physical coverage claim."""
     if not matches:
         return False
-    positions = [span.position for span in spans if span.ref in matches]
-    return any(segment.first <= position <= segment.last for segment in segments for position in positions)
+    return any(coverage((span for span in spans if span.ref in matches), segments)[0].values())
 
 
 def original_fact(span, ranges):
@@ -324,11 +376,16 @@ class Snapshot:
         # check stays out of the population, and ``stopped`` names why.
         self.stopped = None
         kept = []
+        readable = {}
         for count, s in enumerate(spans):
             if stop is not None and count % 256 == 0 and stop() is not None:
                 self.stopped = stop()
                 break
-            if (population is None or s.ref in population) and (caller is None or authz.readable(conn, caller, s.revision)):
+            if population is not None and s.ref not in population:
+                continue
+            if caller is not None and s.revision not in readable:
+                readable[s.revision] = authz.readable(conn, caller, s.revision)
+            if caller is None or readable[s.revision]:
                 kept.append(s)
         self.spans = tuple(kept)
         rendering_refs = {s.revision for s in self.spans if s.original_revision is not None}
@@ -390,10 +447,8 @@ class Snapshot:
 
     def _evaluate(self, plan, spans, *, index_key, read, clock, prune, now, render_input, stop=None):
         out = Execution(self.position, pruning_disabled=not prune)
-        lowest = min((s.last for s in self.segments), default=0)
-        delta = [s for s in spans if s.position > lowest]
-        unpublished_times = [span.committed_at for span in delta if span.committed_at is not None
-                             and not any(seg.first <= span.position <= seg.last for seg in self.segments)]
+        assigned, delta = coverage(spans, self.segments, plan.version, include_incompatible=True)
+        unpublished_times = [span.committed_at for span in delta if span.committed_at is not None]
         if unpublished_times:
             out.delta_age_seconds = max(0.0, (now() - min(unpublished_times)).total_seconds())
         out.cadence_target_missed = (len(delta) > DELTA_SPAN_TARGET or out.delta_age_seconds > DELTA_AGE_TARGET)
@@ -541,7 +596,7 @@ class Snapshot:
                 return Part("unevaluated", len(rows), "index_key")
             if not _possible(keyed, lambda paths: any(
                     all(options & dictionary for options in path.positions) for path in paths)):
-                if pruned_matches((segment,), rows, out.satisfied):
+                if pruned_matches((segment,), spans, out.satisfied):
                     out.pruning_incident = out.pruning_disabled = True
                     prune = False
                     return rows, "false_negative_prune"
@@ -594,15 +649,17 @@ class Snapshot:
             return part
 
         out.delta = with_coverage(scan(delta), delta)
-        assigned = set()
         previously_pruned = {}
         for segment in self.segments:
-            rows = [s for s in spans if segment.first <= s.position <= segment.last]
+            rows = assigned.get(segment.identity, ())
+            if segment.version != plan.version:
+                out.segments[segment.identity] = with_coverage(
+                    Part(out.delta.status, len(rows), "analyzer_version"), rows)
+                continue
             if not rows:
                 # Nothing of the population is here: there is nothing to evaluate or prune.
                 out.segments[segment.identity] = Part("evaluated", 0)
                 continue
-            assigned.update(s.ref for s in rows)
             part = evaluate_segment(segment, rows)
             if part.status == "pruned":
                 previously_pruned[segment.identity] = rows
@@ -615,9 +672,6 @@ class Snapshot:
                 out.segments[identity] = with_coverage(scan(rows, "pruning_disabled"), rows)
         else:
             out.pruned_segments.update(previously_pruned)
-        missing = [s for s in spans if s.position <= lowest and s.ref not in assigned]
-        if missing:
-            out.gaps = Part("unevaluated", len(missing), "uncovered_range")
         return out
 
     def term_statistics(self, tokens, representation: str, wanted, *, index_key: Callable, read: Callable,
@@ -632,12 +686,8 @@ class Snapshot:
         stats = TermStatistics()
         tokens = frozenset(tokens)
         spans = [s for s in self.spans if s.representation == representation]
-        population = {s.ref for s in spans}
         usable = [g for g in self.segments if g.version == analyzer.VERSION]
-        by_segment, canonical_rows = defaultdict(list), []
-        for span in spans:
-            segment = next((g for g in usable if g.first <= span.position <= g.last), None)
-            (by_segment[segment.identity] if segment is not None else canonical_rows).append(span)
+        by_segment, canonical_rows = coverage(spans, usable)
 
         def document(span):
             stats.documents += 1
@@ -645,7 +695,7 @@ class Snapshot:
 
         def occurrence(ref, token, n):
             # Every frequency is counted for a span of the caller's population only.
-            if n and ref in population:
+            if n:
                 frequencies = stats.tf.setdefault(ref, {})
                 if token not in frequencies:
                     stats.df[token] = stats.df.get(token, 0) + 1
@@ -653,6 +703,8 @@ class Snapshot:
 
         segments = {g.identity: g for g in usable}
         for identity, rows in by_segment.items():
+            if not rows:
+                continue
             if stop is not None and stop(0) is not None:
                 stats.uncounted += len(rows)
                 stats.stopped = stop(0)
@@ -672,9 +724,11 @@ class Snapshot:
             except (UpmsError, InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
                 stats.uncounted += len(rows)
                 continue
+            owned = {span.ref for span in rows}
             try:
                 found = [((revision, no), token, sum(len(positions) for _, positions, *_ in lanes))
-                         for term, token in keyed.items() for revision, no, lanes in postings.get(term, ())]
+                         for term, token in keyed.items() for revision, no, lanes in postings.get(term, ())
+                         if (revision, no) in owned]
             except (AttributeError, TypeError, ValueError):
                 stats.uncounted += len(rows)
                 continue
@@ -704,8 +758,7 @@ class Snapshot:
 
     def _unavailable(self, out: Execution, spans, reason: str) -> Execution:
         out.unavailable = reason
-        out.segments = {s.identity: Part("unevaluated", sum(s.first <= p.position <= s.last for p in spans),
-                                         reason) for s in self.segments}
-        low = min((s.last for s in self.segments), default=0)
-        out.delta = Part("unevaluated", sum(s.position > low for s in spans), reason)
+        assigned, delta = coverage(spans, self.segments, analyzer.VERSION)
+        out.segments = {identity: Part("unevaluated", len(rows), reason) for identity, rows in assigned.items()}
+        out.delta = Part("unevaluated", len(delta), reason)
         return out

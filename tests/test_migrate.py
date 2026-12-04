@@ -41,6 +41,9 @@ class AppliedSchema(DbCase):
             "SELECT tablename FROM pg_tables WHERE schemaname = 'canonical'")}
         self.assertEqual(tables, SPEC_TABLES | SUPPORT_TABLES)
         self.assertEqual(self.sql("SELECT to_regclass('upms_meta.replica_resync') IS NOT NULL"), [(True,)])
+        self.assertEqual(self.sql("SELECT to_regclass('serving.index_retry') IS NOT NULL,"
+                                  " has_table_privilege('upms_worker', 'serving.index_retry', 'SELECT')"),
+                         [(True, False)])
 
     def test_A_private_staging_and_core_owned_publication(self):
         names = self.sql("SELECT tablename FROM pg_tables WHERE schemaname = 'serving' AND tablename LIKE %s",

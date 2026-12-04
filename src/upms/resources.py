@@ -1,6 +1,7 @@
 """Admission for nonessential work in the instance's data directory (D4 §16)."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import threading
 import time
@@ -130,7 +131,19 @@ class Processing:
     both lanes in IndexJobs.begin.
     """
 
-    def __init__(self):
+    WINDOW_SECONDS = 600
+    RETRY_SECONDS = 0.5
+    PHASES = ("sweep", "ordinary", "idle", "purge_refused", "lock_wait", "deferred")
+
+    def __init__(self, *, clock=time.monotonic):
+        self.clock = clock
+        self.started = clock()
+        self.active = {lane: ("idle", self.started) for lane in ("ordinary", "sweep")}
+        self.history = {lane: deque() for lane in self.active}
+        self.scopes = dict.fromkeys(self.active)
+        self.phases = dict.fromkeys(self.active, "idle")
+        self.purging = set()
+        self.timed = set()
         self.lock = threading.Lock()
         self.captures = 0
         self.lanes = set()
@@ -146,20 +159,92 @@ class Processing:
         finally:
             with self.lock:
                 self.captures -= 1
+                if not self.captures and self.phases["ordinary"] == "deferred":
+                    self._transition("ordinary", "idle")
 
-    def enter(self, lane):
+    def enter(self, lane, *, phase=None):
         with self.lock:
-            if lane in self.lanes or (lane == "ordinary" and self.captures):
-                raise UpmsError("processing_deferred", reason="capture_priority" if self.captures
-                                and lane == "ordinary" else "worker_saturated")
+            if lane == "ordinary" and self.captures:
+                if lane not in self.lanes:
+                    self._transition(lane, "deferred")
+                raise UpmsError("processing_deferred", reason="capture_priority")
+            if lane in self.lanes:
+                raise UpmsError("processing_deferred", reason="worker_saturated")
             self.lanes.add(lane)
+            if phase is not None:
+                self.timed.add(lane)
+            self._transition(lane, phase or lane)
 
-    def leave(self, lane, elapsed):
+    def leave(self, lane, elapsed, *, next_phase="idle"):
         with self.lock:
+            if lane not in self.timed:
+                self.index_seconds += elapsed
+                if lane == "sweep":
+                    self.age_seconds += elapsed
+            self._transition(lane, next_phase)
+            self.timed.discard(lane)
             self.lanes.remove(lane)
-            self.index_seconds += elapsed
-            if lane == "sweep":
-                self.age_seconds += elapsed
+
+    def transition(self, lane, phase):
+        with self.lock:
+            if lane in self.lanes:
+                self._transition(lane, phase)
+
+    def assignment(self, lane, scope):
+        with self.lock:
+            if lane not in self.lanes:
+                self.scopes[lane] = scope
+                self._transition(lane, "idle")
+
+    def purge_scopes(self, scopes):
+        with self.lock:
+            self.purging = set(scopes)
+            for lane, phase in self.phases.items():
+                self._transition(lane, phase)
+
+    def refused(self, lane, phase):
+        with self.lock:
+            if lane not in self.lanes:
+                self._transition(lane, phase)
+
+    def _transition(self, lane, phase, *, at=None):
+        now = self.clock() if at is None else at
+        self.phases[lane] = phase
+        if self.scopes[lane] in self.purging:
+            phase = "purge_refused"
+        previous, start = self.active[lane]
+        if phase != previous:
+            if previous == lane and lane in self.timed:
+                self.index_seconds += now - start
+                if lane == "sweep":
+                    self.age_seconds += now - start
+            history = self.history[lane]
+            if now > start:
+                history.append((previous, start, now))
+            self.active[lane] = phase, now
+            cutoff = now - 2 * self.WINDOW_SECONDS
+            while history and history[0][2] <= cutoff:
+                history.popleft()
+
+    def window(self, *, end=None, start=None):
+        """A rolling ten-minute record, including open intervals on both lanes."""
+        with self.lock:
+            now = self.clock()
+            end = now if end is None else end
+            if not max(self.started, now - self.WINDOW_SECONDS) <= end <= now:
+                raise ValueError("end outside retained processing history")
+            start = max(self.started, end - self.WINDOW_SECONDS) if start is None else start
+            lanes = {}
+            for lane, history in self.history.items():
+                seconds = dict.fromkeys(self.PHASES, 0.0)
+                phase, since = self.active[lane]
+                for category, left, right in (*history, (phase, since, now)):
+                    seconds[category] += max(0.0, min(end, right) - max(start, left))
+                lanes[lane] = seconds
+            totals = {phase: sum(v[phase] for v in lanes.values()) for phase in self.PHASES}
+            capacity = sum(totals.values()) - totals["purge_refused"]
+            return {"start": start, "end": end, "lanes": lanes, **totals,
+                    "sweep_share": totals["sweep"] / capacity if capacity else None}
 
     def status(self):
         with self.lock:

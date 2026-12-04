@@ -375,6 +375,7 @@ class CliAndResources(unittest.TestCase):
         ordinary = {"oldest": None, "requested": False, "scope": "idle"}
         work = [ordinary, requested, aged]
         self.assertEqual(IndexJobs.lane(work, "sweep"), [aged])
+        self.assertEqual(IndexJobs.lane(work, "sweep", held={"old"}), [requested])
         self.assertEqual(IndexJobs.lane(work, "ordinary"), [requested, ordinary])
 
     def test_W18_allocation_is_versioned_with_legacy_default(self):
