@@ -723,14 +723,14 @@ class PhysicalKeyExit(test_replica.ReplicaDeletionFixture):
         replica_backup.spool(Path(self.primary.data) / "pg_wal" / old_wal, old_wal, repository.spool)
         self.finish_physical_cut(repository)
         first, = [p for p in repository.root.iterdir() if p.is_dir()]
-        identity = self.delete(victim)
-        self.purge_to(identity, "purged_live")
-        self.assertEqual(self.sql("SELECT wrapped_key FROM canonical.key_inventory WHERE subject_ref = %s",
-                                  (victim,)), [(b"",)])
         repository.clock = lambda: at + timedelta(days=2)
-        with psycopg.connect(self.core_dsn) as snapshot:
+        with psycopg.connect(self.core_dsn) as snapshot:    # older than the purge: it keeps the removed key
             snapshot.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             snapshot.execute("SELECT count(*) FROM canonical.record")
+            identity = self.delete(victim)
+            self.purge_to(identity, "purged_live")
+            self.assertEqual(self.sql("SELECT wrapped_key FROM canonical.key_inventory WHERE subject_ref = %s",
+                                      (victim,)), [(b"",)])
             self.finish_physical_cut(repository)
         held, = [p for p in repository.root.iterdir() if p.is_dir() and p != first]
         backup_id, = self.sql("SELECT backup_id FROM canonical.backup_inventory WHERE location = %s",
@@ -751,6 +751,7 @@ class PhysicalKeyExit(test_replica.ReplicaDeletionFixture):
             return False
 
         self.assertTrue(contains_key(first))
+        self.assertTrue(contains_key(held))
         self.assertFalse(contains_key(second))
         status = self.status(identity)["backups"]
         (wal_copy,), = self.sql("SELECT backup_id FROM canonical.backup_inventory"

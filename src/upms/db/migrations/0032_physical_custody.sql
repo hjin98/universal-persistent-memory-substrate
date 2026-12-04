@@ -22,33 +22,25 @@ ALTER TABLE serving.a_body
 
 CREATE OR REPLACE FUNCTION upms_meta.rewrite_key_inventory() RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE own xid8;
 BEGIN
   LOCK TABLE canonical.key_inventory, upms_meta.lifecycle_stage, canonical.context_frame,
              canonical.declaration, canonical.rendering, canonical.coordination,
              canonical.key_registry_entry, canonical.result_record, serving.a_label,
              serving.e1_body, serving.e2_body, serving.a_body
     IN ACCESS EXCLUSIVE MODE NOWAIT;
-  -- CLUSTER keeps what an older transaction could still see, so nothing may hold the
-  -- horizon behind this transaction: no snapshot or transaction of this database (one
-  -- can hold it by xid even when idle between READ COMMITTED statements), no standby's
-  -- feedback, which holds every database's, no slot and no prepared transaction.
-  PERFORM pg_current_xact_id();
-  PERFORM pg_stat_clear_snapshot();
+  own := pg_current_xact_id();
+  -- CLUSTER keeps a removed row that an older transaction could still see. The locks
+  -- allow no removal from here on; one by a transaction later than this one is kept.
   IF current_setting('transaction_isolation') <> 'read committed'
-     OR EXISTS (SELECT 1 FROM pg_stat_activity
-                WHERE datname = current_database() AND pid <> pg_backend_pid()
-                  AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL))
-     OR EXISTS (SELECT 1 FROM pg_stat_activity
-                WHERE datname IS NULL AND age(backend_xmin) > age(pg_current_xact_id()::xid))
-     OR EXISTS (SELECT 1 FROM pg_replication_slots WHERE age(xmin) > age(pg_current_xact_id()::xid))
-     OR EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = current_database()) THEN
+     OR pg_snapshot_xmax(pg_current_snapshot()) > own THEN
     RETURN false;
   END IF;
-  -- This backend's own snapshot counts the writers of every database. It must begin
-  -- at its own transaction, and no later transaction may have removed anything since.
-  IF (SELECT backend_xmin IS DISTINCT FROM backend_xid FROM pg_stat_activity
-      WHERE pid = pg_backend_pid())
-     OR pg_snapshot_xmax(pg_current_snapshot()) > pg_current_xact_id() THEN
+  -- Refuse before the work while something evidently holds the horizon. The proof is
+  -- the check after it.
+  IF EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE (datname = current_database() OR datname IS NULL) AND pid <> pg_backend_pid()
+               AND (age(backend_xmin) > age(own::xid) OR backend_xid IS NOT NULL)) THEN
     RETURN false;
   END IF;
   CLUSTER canonical.key_inventory USING key_inventory_pkey;
@@ -63,7 +55,16 @@ BEGIN
   CLUSTER serving.e1_body USING e1_body_pkey;
   CLUSTER serving.e2_body USING e2_body_pkey;
   CLUSTER serving.a_body USING a_body_pkey;
-  RETURN true;
+  -- CLUSTER records as relfrozenxid the cutoff below which it dropped removed rows.
+  -- At this transaction, nothing that was removed before it remains.
+  RETURN NOT EXISTS (
+    SELECT 1 FROM pg_class WHERE relfrozenxid <> own::xid AND oid IN (
+      'canonical.key_inventory'::regclass, 'upms_meta.lifecycle_stage'::regclass,
+      'canonical.context_frame'::regclass, 'canonical.declaration'::regclass,
+      'canonical.rendering'::regclass, 'canonical.coordination'::regclass,
+      'canonical.key_registry_entry'::regclass, 'canonical.result_record'::regclass,
+      'serving.a_label'::regclass, 'serving.e1_body'::regclass,
+      'serving.e2_body'::regclass, 'serving.a_body'::regclass));
 END;
 $$;
 

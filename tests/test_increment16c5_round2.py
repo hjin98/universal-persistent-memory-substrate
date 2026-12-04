@@ -144,18 +144,29 @@ class RewriteHorizon(test_deletion.DeletionFixture):
                   and self.sql("SELECT bool_or(active) FROM pg_replication_slots") == [(False,)])
         self.sql("SELECT pg_drop_replication_slot('upms_fixture')")
         rewrite = "SELECT upms_meta.rewrite_key_inventory()"
-        relation, = self.sql("SELECT current_setting('data_directory')")[0]
         with psycopg.connect(standby.conninfo(self.dbname)) as reader:
             reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             reader.execute("SELECT count(*) FROM canonical.record")
             self.wait(lambda: self.sql("SELECT backend_xmin IS NOT NULL FROM pg_stat_replication") == [(True,)])
             self.finish_purge(self.drop([victim])["deletion_id"])
             self.assertEqual(self.sql(rewrite, dsn=self.core_dsn), [(False,)])
+            # Feedback that arrives after the early check, just before CLUSTER takes its cutoff.
+            definition, = self.sql("SELECT pg_get_functiondef('upms_meta.rewrite_key_inventory'::regproc)")[0]
+            self.addCleanup(self.sql, definition)
+            self.sql(definition.replace("IF EXISTS (SELECT 1 FROM pg_stat_activity",
+                                        "IF false AND EXISTS (SELECT 1 FROM pg_stat_activity"))
+            self.assertEqual(self.sql(rewrite, dsn=self.core_dsn), [(False,)])
+            self.assertIn(bytes(key), self.table_file())
+            self.sql(definition)
         self.wait(lambda: self.sql(rewrite, dsn=self.core_dsn) == [(True,)])
+        self.assertNotIn(bytes(key), self.table_file())
+
+    def table_file(self):
         self.sql("CHECKPOINT")
-        path, = self.sql("SELECT pg_relation_filepath('canonical.key_inventory')")[0]
-        with open(os.path.join(relation, path), "rb") as f:
-            self.assertNotIn(bytes(key), f.read())
+        root, path = self.sql("SELECT current_setting('data_directory'),"
+                              " pg_relation_filepath('canonical.key_inventory')")[0]
+        with open(os.path.join(root, path), "rb") as f:
+            return f.read()
 
     def wait(self, reached):
         end = time.monotonic() + 30
