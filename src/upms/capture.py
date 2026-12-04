@@ -379,7 +379,7 @@ def save_checkpoint(committer: Committer, store: ObjectStore, *, principal: str,
                     hook: Callable[[str], None] | None = None) -> CommitResult:
     agent = session_id is not None
     transmitter = "mcp" if agent else "cli"
-    cls = "M" if agent else "R"
+    cls = "M" if agent else "A" if arguments.get("typed_at_prompt") is True else "R"
     source = Source("save_checkpoint", "task_checkpoint", transmitter, authz.Caller(principal, session_id),
                     ("M", "R", "X") if agent else (cls,), cls, agent)
     return _capture(committer, store, source, request_id=request_id, scope=scope, text=b"",
@@ -548,6 +548,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             allowed = checkpoint.FIELDS | {"declarations", "scope"}
             if source.declarations_required:
                 allowed.add("marks")
+            else:
+                allowed.add("typed_at_prompt")
             if set(checkpoint_args) - allowed:
                 raise UpmsError("plan_invalid", reason="argument")
             if not is_id(checkpoint_args.get("scope", scope)):
@@ -745,6 +747,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         if checkpoint_task is not None:
             event["checkpoint_task_key"] = checkpoint.task_key(committer, scope, checkpoint_task)
         txn.insert("event", event)
+        if hook is not None:
+            hook("commit.mid_canonical_transaction")
         if checkpoint_task is not None:
             checkpoint.record_references(txn, rev, fields)
         for no, (a, b, cls, t) in enumerate(payload_spans):

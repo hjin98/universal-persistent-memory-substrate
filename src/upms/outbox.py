@@ -37,15 +37,19 @@ class Delivery:
     refs: list
 
 
-Handler = Callable[[psycopg.Connection, Delivery], None]
+Handler = Callable[[psycopg.Connection, Delivery], dict | None]
 
 
 class Blocked(Exception):
     """A failed position blocks its successors (§6.3)."""
 
     def __init__(self, position: int, cause: BaseException) -> None:
-        super().__init__(f"outbox position {position} failed: {cause!r}")
+        super().__init__(f"outbox delivery failed: {type(cause).__name__}")
         self.position, self.cause = position, cause
+
+
+class Unfinished(Exception):
+    """A consumer is waiting for its durable work owner."""
 
 
 class Consumer:
@@ -91,8 +95,8 @@ class Consumer:
             nxt = self._next(conn, self.watermark(conn))
             if done is not None or nxt is None or nxt.position != d.position:
                 return False                    # a duplicate, or not this consumer's next position
-            self.handler(conn, d)
-            self._advance(conn, d, "finished", None)
+            coverage_effect = self.handler(conn, d)
+            self._advance(conn, d, "failed" if coverage_effect else "finished", coverage_effect)
             return True
 
     def run(self, limit: int = 1000) -> int:
@@ -121,3 +125,61 @@ class Consumer:
             if d is None or d.position != position:
                 raise ValueError(f"position {position} is not this consumer's blocked position")
             self._advance(conn, d, "failed", coverage_effect)
+
+    def drain_ready(self, limit: int) -> None:
+        """Advance across completed work, keeping the first unfinished entry pending."""
+        try:
+            self.run(limit)
+        except Blocked as blocked:
+            if not isinstance(blocked.cause, Unfinished):
+                raise
+
+
+def index_consumer(jobs):
+    """Acknowledge actual publication or durable retry state, including after restart."""
+    from . import embedding, index, lexical
+    from .index_jobs import VERSIONS
+
+    tenant = jobs.tenant
+
+    def finished(conn, entry):
+        if entry.event_kind == "event_committed":
+            revision = entry.refs[0]
+        elif entry.event_kind in ("correction_applied", "redaction_applied") and len(entry.refs) > 1:
+            revision = entry.refs[1]
+        else:
+            # Other events have no new span to index. Eligibility changes
+            # are checked by reads at the barrier; live rewrites are purge work.
+            return None
+        row = conn.execute("SELECT home_scope FROM canonical.record WHERE tenant_id = %s AND revision_id = %s",
+                           (tenant, revision)).fetchone()
+        if row is None:
+            raise Unfinished
+        scope, = row
+        spans = lexical.spans(conn, tenant, scope, entry.commit_position, entry.commit_position, revision=revision)
+        if not spans:
+            return None
+
+        failures = {}
+        for tier in ("E1", "E2", "A"):
+            program = jobs.served.identity if tier == "A" else VERSIONS[tier]
+            inputs = spans
+            if tier == "A":
+                if embedding.policy(conn, tenant, scope) is None:
+                    continue
+                if jobs.served == embedding.VERSIONS[1]:
+                    inputs = [span for span in spans if span.original_revision is None]
+            _published, serving, _key = jobs._catalog(conn, scope, tier, program)
+            _, gap = index.coverage(inputs, serving, program)
+            if not gap:
+                continue
+            failed = set(conn.execute(
+                "SELECT span_no FROM serving.index_retry WHERE tenant_id = %s AND scope_id = %s"
+                " AND tier = %s AND program = %s AND revision_id = %s AND attempts > 0",
+                (tenant, scope, tier, program, revision)))
+            if any((span.number,) not in failed for span in gap):
+                raise Unfinished
+            failures[tier] = len(gap)
+        return {"unindexed_spans": failures} if failures else None
+
+    return Consumer(jobs.committer.conninfo, tenant, "indexer", finished)

@@ -51,7 +51,7 @@ class ScopeConfig(PermissionRevision):
                               "home_scope": scope, "owner": owner, "schema_version": 1, "source_classes": ["A"]})
         txn.insert("control", {"revision_id": identity, "control_kind": self.kind,
                                "target_refs": [scope], "state": "applied"})
-        txn.insert("scope_config", state)
+        txn.insert("scope_config", {**state, "applied_by": owner})
         txn.conn.execute("UPDATE canonical.scope SET config_revision = %s WHERE tenant_id = %s AND scope_id = %s",
                          (state["revision_no"], txn.tenant_id, scope))
         txn.outbox("scope_reconfigured", [scope])

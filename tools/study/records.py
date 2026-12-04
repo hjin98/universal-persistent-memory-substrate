@@ -67,7 +67,7 @@ def stratified(rows, fields, *, seed, size=None, fraction=None):
 
 def evidence(*, subject, property, oracle, result, limitations, build_hashes,
              profile_revision, configuration_revision, fixture_seeds, mutants,
-             executed, failpoint_fired):
+             executed, failpoint_fired, dependency_hashes=None):
     if result not in {"pass", "fail", "gap"}:
         raise ValueError("invalid evidence result")
     gap = not executed or failpoint_fired is False or not mutants or any(
@@ -76,5 +76,6 @@ def evidence(*, subject, property, oracle, result, limitations, build_hashes,
             "result": "gap" if gap else result, "observed_result": result,
             "limitations": limitations, "build_hashes": build_hashes,
             "profile_revision": profile_revision, "configuration_revision": configuration_revision,
+            "dependency_hashes": dependency_hashes,
             "fixture_seeds": fixture_seeds, "mutants": mutants, "executed": executed,
             "failpoint_fired": failpoint_fired}

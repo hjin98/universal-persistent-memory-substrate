@@ -1,0 +1,297 @@
+{
+  "missing": [
+    "builtin:age",
+    "builtin:bao",
+    "builtin:rclone"
+  ],
+  "pins": {
+    "builtin:initdb": {
+      "sha256": "426935fa8024b9d57ea20639ca9d3cc9bb8a1db54b859986a6281653bea554cf",
+      "version": "initdb (PostgreSQL) 16.15"
+    },
+    "builtin:pg_basebackup": {
+      "sha256": "eaa73f3f62b6da480c9b7cb9e8511721148e8d54a896c3e2b2bc0287c0eaeec6",
+      "version": "pg_basebackup (PostgreSQL) 16.15"
+    },
+    "builtin:pg_ctl": {
+      "sha256": "db09bae51950a971ccd59e2813b83affb04a4ec3d9b8c631bdc11c125232c3b5",
+      "version": "pg_ctl (PostgreSQL) 16.15"
+    },
+    "builtin:pg_dump": {
+      "sha256": "28880a25648ca8f288fe95ae39f33c41f35df59a03f4f9eb4ca6343ad6e38b49",
+      "version": "pg_dump (PostgreSQL) 16.15"
+    },
+    "builtin:pg_isready": {
+      "sha256": "f970572a7512fd04682a19f5d841bac1e3360eb8d4eb80370aa05d66e7b738bc",
+      "version": "pg_isready (PostgreSQL) 16.15"
+    },
+    "builtin:pg_receivewal": {
+      "sha256": "68b9b4c970aad91e42d6ba7ba157aa1ea8bbc1e6ce61e7c8c1f1db8a8da73272",
+      "version": "pg_receivewal (PostgreSQL) 16.15"
+    },
+    "builtin:pg_restore": {
+      "sha256": "7c245ed9dda07afe7d922619522344c032b27c42e46f75f62ea6626f9d64f950",
+      "version": "pg_restore (PostgreSQL) 16.15"
+    },
+    "builtin:pg_waldump": {
+      "sha256": "f2218d754c1d8f7b51f1115b8c7927a35d41890ccf85c7b1cedcec5755298d5c",
+      "version": "pg_waldump (PostgreSQL) 16.15"
+    },
+    "builtin:postgres": {
+      "sha256": "beb140ed6132ef48bbba880efab3532692ed65f844fd674e009aa44b3dfe6e85",
+      "version": "postgres (PostgreSQL) 16.15"
+    },
+    "builtin:psql": {
+      "sha256": "f111302f7d521f6b800e3e55f835ff55bab738a8d9988324abada768104d8a5b",
+      "version": "psql (PostgreSQL) 16.15"
+    },
+    "e5:onnx": {
+      "sha256": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665",
+      "version": "614241f"
+    },
+    "e5:tokenizer": {
+      "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+      "version": "614241f"
+    },
+    "jieba:dictionary": {
+      "sha256": "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8",
+      "version": "0.42.1"
+    },
+    "lingua:models": {
+      "sha256": "0672897b3af3ae55a8c95fedfd0e5410fce03c981b1e0dd3be98295479bfdc63",
+      "version": "2.2.0"
+    },
+    "python": {
+      "sha256": "dafe7bcc253e220a4a48773b5a8a5ae87864c5b77e71c7fea5a87994154d2dfb",
+      "version": "3.12.16"
+    },
+    "python:annotated-types": {
+      "sha256": "51bfb8dda0688f713140be986a4817473ab90b1c0c3b05673c2a689e5f399508",
+      "version": "0.8.0"
+    },
+    "python:anyio": {
+      "sha256": "439a9441c9b4c8d0feaa0a9251d04ceedb2aae00f27333ecf0fd8210404f4f3d",
+      "version": "4.16.0"
+    },
+    "python:attrs": {
+      "sha256": "ba4bbf9647f7229cb4dec2a786dbe21c3ae158fb8bd0e5b7ece51cda65748537",
+      "version": "26.1.0"
+    },
+    "python:certifi": {
+      "sha256": "67187a24370872f944fb8dd665ead3cab79bdddd4dbb4aa923ad54464bf96d0a",
+      "version": "2026.10.23"
+    },
+    "python:cffi": {
+      "sha256": "38f4e76dfd8deb269c86fa9b42d3cd47bd51a3566f7ba9c7498b5e913c07cb09",
+      "version": "2.1.1"
+    },
+    "python:charset-normalizer": {
+      "sha256": "015ff0c614d55b99861e68d7da7232ddb71e94bedec234ad4afcfddf9eb4795b",
+      "version": "3.5.2"
+    },
+    "python:click": {
+      "sha256": "3c3b035eaec46cda68bf9d864737171fd3a1e4aae1fb1bccc867dc449d2224da",
+      "version": "8.5.1"
+    },
+    "python:cryptography": {
+      "sha256": "a470051aba440c5ac296443012f11defb6c8346d74b7cdafcf07b55a859c2c9a",
+      "version": "50.0.2"
+    },
+    "python:filelock": {
+      "sha256": "013a6b60048bf9333f172dcdba3c3bf9a6e1663b7a1cad2a6671832221cb2369",
+      "version": "4.2.9"
+    },
+    "python:flatbuffers": {
+      "sha256": "383d0db1d24093859180090c857e975157a088f2677c0af9157192c1078636dc",
+      "version": "25.12.19"
+    },
+    "python:fsspec": {
+      "sha256": "8ce52cccb8486b24ef5d2509cc41315481442896bff15f4d66855373a7e1bbc5",
+      "version": "2026.9.0"
+    },
+    "python:h11": {
+      "sha256": "1e4941bcf31e85d2b5b342fe0bca870b540847ec90b2c5710bb60a7d9246955d",
+      "version": "0.16.0"
+    },
+    "python:hf-xet": {
+      "sha256": "349cfe53516e18633631519fb989e6275912e737bc36faf0eadb9f16a588cbf0",
+      "version": "1.8.0"
+    },
+    "python:httpcore2": {
+      "sha256": "88521e37612b33867bef1f665259c19084c3b6744e615769304059815608e82e",
+      "version": "2.16.0"
+    },
+    "python:httpx2": {
+      "sha256": "6e3de06709bbf16a38de32c794dc32674e068f22b4dcb8dbc4f67bf2b38b2a7f",
+      "version": "2.16.0"
+    },
+    "python:huggingface-hub": {
+      "sha256": "f2a25028fb0eafd795d1e89e1dccb16fc9d3e4837dadad0d2a305485c2c647f3",
+      "version": "2.4.0"
+    },
+    "python:idna": {
+      "sha256": "f373049f96db11e874acdf4340a0b81868e252e7b745fa5ba69d618fa34b15b9",
+      "version": "3.20"
+    },
+    "python:jieba": {
+      "sha256": "80811a68184b9ec86a0a9b6bd6b1ddc09443676c40f69ffb7e1afbd344d45557",
+      "version": "0.42.1"
+    },
+    "python:jsonschema": {
+      "sha256": "920fca3fd897e2ac3bb3c757699c7c319fc0173a71b4c25f55c3c792cb08402c",
+      "version": "4.26.0"
+    },
+    "python:jsonschema-specifications": {
+      "sha256": "4a2f69dfa2a826a77fea28dce3b82a484cbd26fed5a3cd30effc677cbdaa6cc4",
+      "version": "2025.9.1"
+    },
+    "python:lingua-language-detector": {
+      "sha256": "0672897b3af3ae55a8c95fedfd0e5410fce03c981b1e0dd3be98295479bfdc63",
+      "version": "2.2.0"
+    },
+    "python:mcp": {
+      "sha256": "c77d6c20ace2b6632fe1fa7302b1c170019c73237210a0983d19e5ba5442c96d",
+      "version": "2.3.0"
+    },
+    "python:mcp-types": {
+      "sha256": "409e6a50582ff25a75d41c6d226cf7de51f6ca913d7bbf4852f9013028d2e49b",
+      "version": "2.3.0"
+    },
+    "python:numpy": {
+      "sha256": "7b1d3b9745b33d74422b579bdc94c7115976ccfcab0c49a3e0a812856b159d25",
+      "version": "2.5.4"
+    },
+    "python:onnxruntime": {
+      "sha256": "f2712f3dbcfafbb7ed13ec1a706f34ba90c7a4088393492240b60ba156b63f4a",
+      "version": "1.31.1"
+    },
+    "python:opentelemetry-api": {
+      "sha256": "8a872cf8014c00a094fa378a0f7833582d755342dae1d4ad7bdacad0c7411d93",
+      "version": "1.45.2"
+    },
+    "python:packaging": {
+      "sha256": "196d061ad32fcb3ee438d681c6a656598b70eb551ebae9d5e19c44f59a226d5c",
+      "version": "26.3"
+    },
+    "python:pip": {
+      "sha256": "26f59eabfe885f8fa05396395e0b4ce815717117b6e1d7ebb48e0e1a0b320fcb",
+      "version": "26.2.2"
+    },
+    "python:protobuf": {
+      "sha256": "972f9eb9b9ddf51a2c19f5fb9d3e8700e242688e505340668aaeb84b779027d9",
+      "version": "7.36.2"
+    },
+    "python:psycopg": {
+      "sha256": "c669408de6bd306bb4f662a37e28d16702a0ee7f92fa958bbb4642ba0a1c3295",
+      "version": "3.3.8"
+    },
+    "python:psycopg-binary": {
+      "sha256": "3297f6602f15011ad1abb2dcf60ea5c11823637bd98ef509a2b84de6a40ffaa0",
+      "version": "3.3.8"
+    },
+    "python:pycparser": {
+      "sha256": "bf4c452571dbc29c43d530d5fe0a0657006ad37f4a76acdf274407fbe0dd01cd",
+      "version": "3.12"
+    },
+    "python:pydantic": {
+      "sha256": "706f005abfa7163bb577d2609040af3b3a77c671c616fb11ec9aa0b15007b385",
+      "version": "2.14.3"
+    },
+    "python:pydantic-core": {
+      "sha256": "21ec35fe891713f0a94e6e222c8f8ca87b7512bd450a26083bcb881f19ff48c2",
+      "version": "2.50.4"
+    },
+    "python:pyjwt": {
+      "sha256": "5362c5d9ee8cd1eac0aa43bb37bad99c3d316786fdfe55c13365874204cf9fed",
+      "version": "2.15.1"
+    },
+    "python:pyrage": {
+      "sha256": "12f570866b9eefcb1e6afd004507adfb32c406a9f60607c94d304a8ea9c9535d",
+      "version": "1.4.0"
+    },
+    "python:pystemmer": {
+      "sha256": "fe35a933ae0a4f44fbd4e09ffaf31fd48dd24ab6cdce770b943e7142c994dac7",
+      "version": "3.1.0"
+    },
+    "python:python-multipart": {
+      "sha256": "951c04996647b53061050ba70fd19d5feacc8c3d8898bef0913c10c93ac3a097",
+      "version": "0.0.33"
+    },
+    "python:pyyaml": {
+      "sha256": "82cd7437362ad208ce148345ee2e53cd1f8508173be5a2bdb83e5db52ef2140a",
+      "version": "6.0.3"
+    },
+    "python:referencing": {
+      "sha256": "5c4bfb7a28fd732944f53476649c829210fd007b9958bf706b03eac0f81ccaa6",
+      "version": "0.37.0"
+    },
+    "python:regex": {
+      "sha256": "09617746fc95e0ef801d1b03f093fab0481c3a498e8fbc35f49d50a6a418a532",
+      "version": "2026.9.29"
+    },
+    "python:requests": {
+      "sha256": "968fb96f1f3e63678e2b2b2799b713387ec5720eaabdb1b2ee326b244930fe4c",
+      "version": "2.34.2"
+    },
+    "python:rpds-py": {
+      "sha256": "9493029ddbbc421f4ab82d9126d828751db915fd05c0ef1e528a734d9d5b8049",
+      "version": "2026.9.1"
+    },
+    "python:setuptools": {
+      "sha256": "685cd9cd639bebc1e94a5f853574d44c34054aff558afd413d0e10188aa2b619",
+      "version": "84.2.1"
+    },
+    "python:sse-starlette": {
+      "sha256": "d7e80a44f3b04b49cc2791da4c5791f913fd2866fc7f177e6311bdd38ec25296",
+      "version": "3.6.0"
+    },
+    "python:starlette": {
+      "sha256": "14d284b9e5c8487e78a7e17b1018dbbf4dce2550506245144268e3ecd9386d1b",
+      "version": "1.10.0"
+    },
+    "python:tiktoken": {
+      "sha256": "41dca923d9e7d9e683a7e1668a92eb7ad6eeec5964bab19248b5af01b12ef91a",
+      "version": "0.14.0"
+    },
+    "python:tokenizers": {
+      "sha256": "873563a5bf68cc5a61c4e39ad2039b1418b088f6428f3143cf7ae8893fe8d85a",
+      "version": "0.23.3"
+    },
+    "python:tqdm": {
+      "sha256": "ec912dc1385e593ec71abda0a0f530feba19d244255160a28de2093b91894c68",
+      "version": "4.70.1"
+    },
+    "python:truststore": {
+      "sha256": "519167f31c99fe3768db51abca8fc417aa03362adeb624a891dc00a26836cc6a",
+      "version": "0.10.5"
+    },
+    "python:typing-extensions": {
+      "sha256": "450eaded6b08919d1f019f6932a53e08e4d35f6b8f978c1db50963e5195289fd",
+      "version": "4.16.0"
+    },
+    "python:typing-inspection": {
+      "sha256": "b934b10e5e5ea6cbc34ba9f8db8fe404d42c085185da6c2628da723b660bd3a4",
+      "version": "0.4.5"
+    },
+    "python:urllib3": {
+      "sha256": "b80d4791201be6cb14bf26df9d57fc34b109b173925661f192d83aa028d3fdef",
+      "version": "2.8.0"
+    },
+    "python:uvicorn": {
+      "sha256": "58c1ae6952f4419ca926da36ee7a8def17db5b8cc9b904243f924e2c6a76c10c",
+      "version": "0.54.0"
+    },
+    "python:wheel": {
+      "sha256": "17ed23f6c6da9699c0a603f08b76946965eebd7064c22f46f99ee9d931c6c9c2",
+      "version": "0.48.0"
+    },
+    "python:zstandard": {
+      "sha256": "aa08161e4ba98ddb03e469fcbd0d2b330e1e3ef1ddcdda75a5add8488a0caf40",
+      "version": "0.25.0"
+    },
+    "tiktoken:o200k_base": {
+      "sha256": "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
+      "version": "0.14.0"
+    }
+  }
+}

@@ -75,7 +75,7 @@ from . import label_index
 from . import embedding
 from . import authz, capture, config, coordination, credentials, crypto, delivery, overview, reads, refsize
 from . import hostcheck, mirror, resources
-from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, purge, release, sessions
+from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, outbox, purge, release, sessions
 from . import reconcile as archive_reconcile
 from . import search as retrieval
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
@@ -152,6 +152,7 @@ class Instance:
         if cfg.embedding_model_dir is not None:
             self.committer.label_model = embedding.LocalModel(cfg.embedding_model_dir)
         self.projection = overview.consumer(self.committer)
+        self.index_outbox = outbox.index_consumer(self.index_jobs)
         # Reference tokens from the pinned encoding file; without it no agent-facing result can be
         # sized, so none is released (reading I-74).
         if sizer is None:
@@ -1973,6 +1974,10 @@ class Daemon:
 
         declaration_cursor = None
         while not self._stop.wait(0.25):
+            try:
+                self.instance.index_outbox.drain_ready(128)
+            except (Blocked, UpmsError, psycopg.Error) as error:
+                _log("index_delivery_retry", kind=type(error).__name__)
             try:
                 self.instance.projection.run(limit=128)
                 declaration_cursor = referents.backfill(self.instance.committer, declaration_cursor)

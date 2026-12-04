@@ -104,6 +104,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(PHYSICAL_CUSTODY_SCHEMA, "physical_custody", "ddl", sql_file="0032_physical_custody.sql",
               maintenance_sql="VACUUM (FULL) pg_catalog.pg_statistic", maintenance_guard=_CATALOGUE_REWRITE_READY,
               maintenance_on_upgrade_only=True),
+    Migration(38, "contract_guards", "ddl", sql_file="0038_contract_guards.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 
@@ -170,13 +171,13 @@ def require_current(conn: psycopg.Connection,
                         code_version=migrations[-1].version, reason="migration_pending")
 
 
-def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS) -> Report:
+def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS, *, hook=None) -> Report:
     """Apply every pending migration in order; resume an interrupted batched one."""
     with psycopg.connect(conninfo, autocommit=True) as conn:
-        return migrate_connection(conn, migrations)
+        return migrate_connection(conn, migrations, hook=hook)
 
 
-def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ...] = MIGRATIONS) -> Report:
+def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ...] = MIGRATIONS, *, hook=None) -> Report:
     """Apply migrations on the caller's writable, autocommit admin connection."""
     report = Report()
     conn.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))
@@ -194,6 +195,8 @@ def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ..
                 if state is None:
                     with conn.transaction():
                         conn.execute(m.definition().decode("utf-8"))
+                        if hook is not None:
+                            hook("migration.mid_batch")
                         conn.execute(
                             "INSERT INTO upms_migration.record (version, name, digest, state, finished_at)"
                             " VALUES (%s, %s, %s, %s, CASE WHEN %s THEN clock_timestamp() END)",
@@ -222,6 +225,8 @@ def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ..
                 while True:
                     with conn.transaction():
                         nxt = m.batch(conn, cursor)
+                        if hook is not None:
+                            hook("migration.mid_batch")
                         if nxt is None:
                             conn.execute(
                                 "UPDATE upms_migration.record SET state = 'applied', cursor = NULL,"

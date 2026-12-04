@@ -15,6 +15,7 @@ from .errors import UpmsError
 from .ids import new_id
 from .index_jobs import VERSION_FIELD, table, worker_lock
 from .objectstore import ObjectUnavailable
+from .outbox import Consumer, Unfinished
 
 LIVE_STATES = ("requested", "serving_blocked", "purging", "purge_failed")
 CLEANUP_BATCH = 1024
@@ -356,6 +357,23 @@ class Controller:
         self._attempts = {}     # (deletion, operation): the request whose result is still due
         self._custody_cursor = ""
         self._due_cursor = (None, "")
+        self.outbox = Consumer(self.committer.conninfo, self.committer.tenant_id,
+                               "purge", self._delivery_result)
+
+    def _delivery_result(self, conn, entry):
+        if entry.event_kind != "deletion_barrier":
+            return None
+        row = conn.execute(
+            "SELECT state, reason_class FROM canonical.deletion WHERE tenant_id = %s AND deletion_id = %s",
+            (self.committer.tenant_id, entry.refs[0])).fetchone()
+        if row is None:
+            raise Unfinished
+        state, reason = row
+        if state == "purge_failed":
+            return {"purge": "incomplete", "reason": reason or "purge_deadline"}
+        if state not in ("purged_live", "managed_complete", "complete"):
+            raise Unfinished
+        return None
 
     def tick(self):
         """Process schedules and at most one catalogued segment per tick."""
@@ -392,6 +410,7 @@ class Controller:
         backups = replica.backups if replica is not None else None
         with backups.spool_custody(self.committer) if backups is not None else nullcontext():
             self._retire()
+        self.outbox.drain_ready(128)
 
     def _corrected_vectors(self):
         tenant = self.committer.tenant_id

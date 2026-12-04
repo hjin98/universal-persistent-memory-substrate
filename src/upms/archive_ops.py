@@ -400,6 +400,7 @@ class ArchiveOperations:
                     with active_writer._conn() as conn:
                         cfg = backup.current_config(conn, active_writer.tenant_id)
                     if cfg and cfg["targets"]:
+                        self.hook("shutdown.before_archive")
                         active_writer.run()
                 finally:
                     self.busy.release()

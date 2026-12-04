@@ -76,12 +76,18 @@ class Failpoints:
     """Named failure points: ``fail`` raises at the point, ``hold`` waits until released."""
 
     NAMES = ("release.before_commit", "release.after_commit_before_send", "release.after_assemble_before_commit",
+             "release.mid_send",
              "account.before_commit", "account.hold_commit",
              "capture.after_stage", "capture.after_commit_before_rename",
+             "log.before_local_append", "log.after_local_append", "log.before_offsite_send",
+             "log.drop_offsite_ack", "log.after_offsite_ack", "commit.before_decision",
+             "barrier.before_ack", "migration.mid_batch", "restore.before_log_apply",
+             "archive.after_snapshot", "archive.mid_upload", "archive.after_partial", "archive.after_move", "archive.after_record",
+             "archive.before_old_delete", "shutdown.before_archive", "reconcile.mid_scan",
              "redact.after_stage", "commit.mid_canonical_transaction",
              "replica.mid_disable", "replica.mid_resync", "replica.after_local_append",
              "replica.before_canonical", "replica.before_decision", "replica.after_switch_commit",
-             "segment.mid_publish", "processing.after_input_before_outcome", "purge.mid_rewrite", "purge.before_mirror", "restore.mid_load", "restore.after_load", "restore.after_proof",
+             "index.mid_build", "segment.mid_publish", "processing.after_input_before_outcome", "purge.mid_rewrite", "purge.before_mirror", "restore.mid_load", "restore.after_load", "restore.after_proof",
              "restore.mid_credential_rename", "restore.hold_startup_rename", "restore.after_replay",
              "restore.before_exchange", "restore.after_record", "restore.after_purge", "restore.after_continuity_record", "restore.after_live_archive")
 
@@ -114,6 +120,10 @@ class Failpoints:
         if self._log is not None:
             self._log(name)
         if mode == "fail":
+            if name == "log.drop_offsite_ack":
+                from .recovery_log import CopyUnavailable
+
+                raise CopyUnavailable()
             raise _Injected(name)
         self._released[name].wait()
 

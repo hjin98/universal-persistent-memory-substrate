@@ -32,6 +32,7 @@ further once their records exist.
 from __future__ import annotations
 
 import hmac
+import re
 from dataclasses import dataclass
 from typing import Callable
 
@@ -68,6 +69,22 @@ def scope_rights(conn: psycopg.Connection, principal: str, scope_id: str) -> set
     return None if state is None else state[0]
 
 
+def valid_permission_entries(entries: object) -> bool:
+    """Recognize a complete Slice 1a-core permission revision before using it."""
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 2:
+        return False
+    principals = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"who", "rights"}:
+            return False
+        who, rights = entry["who"], entry["rights"]
+        if (who not in ("owner", "other") or who in principals or not isinstance(rights, str)
+                or not re.fullmatch(r"[r-][w-][c-][m-]", rights)):
+            return False
+        principals.add(who)
+    return "owner" in principals
+
+
 def _scope_evaluation(conn, principal: str, scope_id: str):
     row = conn.execute(
         "SELECT s.owner, s.tenant_id, p.entries, p.revision_no FROM canonical.scope s JOIN LATERAL ("
@@ -76,6 +93,8 @@ def _scope_evaluation(conn, principal: str, scope_id: str):
     if row is None:
         return None                                   # unknown scope or permission state
     owner, tenant, entries, revision = row
+    if not valid_permission_entries(entries):
+        return None
     who = conn.execute("SELECT principal_kind, tenant_id FROM canonical.principal WHERE principal_id = %s",
                        (principal,)).fetchone()
     if who is None:

@@ -839,6 +839,7 @@ class LocalTarget:
 
     def __init__(self, target_id: str, path: str) -> None:
         self.target_id, self.path = target_id, path
+        self.upload_hook = None
         self.storage_dir = os.path.realpath(path)       # where publication consumes local space
         if not os.path.isdir(path):
             raise UpmsError("archive_failed", reason="target_unavailable")
@@ -861,6 +862,12 @@ class LocalTarget:
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)  # never over a name
         try:
             with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+                if self.upload_hook is not None:
+                    first = min(1 << 16, os.fstat(inp.fileno()).st_size // 2)
+                    if first:
+                        out.write(inp.read(first))
+                        out.flush()
+                        self.upload_hook("archive.mid_upload")
                 shutil.copyfileobj(inp, out, 1 << 20)
                 out.flush()
                 os.fsync(out.fileno())
@@ -1483,6 +1490,8 @@ class Writer:
                     tgt = config.target(t)
                 else:
                     tgt = open_target(t, rclone_config=config, rclone=self.rclone)
+                if isinstance(tgt, LocalTarget):
+                    tgt.upload_hook = self.hook
                 tgt.storage_dir = storage_dir(t, dump)
                 tgt.off_machine = away
                 foreign = [n for n in tgt.names()

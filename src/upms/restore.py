@@ -650,6 +650,7 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
             if not scratch:
                 _bind_restore_copy(log, remote, _replica_mode(conn, tenant))
 
+        hook("restore.before_log_apply")
         report = replay(ops, restore_id, head, before_decision=bind_copy)
         hook("restore.after_replay")
         if scratch:
@@ -1368,7 +1369,8 @@ class RestoreReview:
         txn.insert("scope_config", {"scope_id": scope, "revision_no": c["revision_no"],
                                     "eligible_processors": c["eligible_processors"],
                                     "narrative_language": c["narrative_language"], "quota_bytes": c["quota_bytes"],
-                                    "default_session_grant": c["default_session_grant"], "restore_ref": rid})
+                                    "default_session_grant": c["default_session_grant"],
+                                    "applied_by": owner, "restore_ref": rid})
         txn.conn.execute(
             "INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
             " committed_at, entries, restore_ref) VALUES (%s, %s, %s, %s, %s, %s, %s)",

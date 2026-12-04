@@ -747,6 +747,7 @@ def finish(ops, deletion_id, *, timeout=release.BARRIER_DEADLINE_SECONDS):
     if decision.position in ops.log.pending:
         raise UpmsError("recovery_log_unavailable", pending=True, copy="offsite", reason="copy_pending")
     release.wait_for_senders(committer, row["barrier_cutoff"], deadline_seconds=timeout)
+    ops.hook("barrier.before_ack")
     committer.internal(lambda txn: txn.conn.execute(
         "UPDATE canonical.deletion SET state = CASE WHEN missed_target THEN 'purge_failed' ELSE 'serving_blocked' END,"
         " barrier_ack_at = %s WHERE tenant_id = %s AND deletion_id = %s AND barrier_ack_at IS NULL"
