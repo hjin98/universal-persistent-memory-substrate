@@ -311,3 +311,8 @@ add("heading_source", [("# *A* \\# &amp; `b` ##\nX\n", 0, ("*A* \\# &amp; `b`",)
 # heading, or a fence.
 add("list_before_table", [("a | b\n- | -\n", 0, ()), ("    # H\n", 1, ("H",))])
 add("list_before_table_fence", [("a | b\n- | -\n", 0, ()), ("    ```\n    x\n    ```\n", 1, ())])
+
+# An escaped pipe is a cell's content, also in the first or the last cell (F-079-01): the
+# table is followed by a thematic break, not underlined as a heading.
+for _name, _row in (("first", "\\| | OR"), ("last", "a | \\|"), ("outside", "| \\| | OR |")):
+    add(f"escaped_pipe_{_name}", [(_row + "\n--- | ---\npipe | either\n---\n", 0, ())])

@@ -102,7 +102,7 @@ def _definitions(lines: list[str]) -> int:
 
 
 def _cells(row: str) -> int:
-    row = _clean(re.sub(r"\\\|", "", row))
+    row = _clean(row).replace("\\|", "x")  # an escaped pipe is content
     return row.removeprefix("|").removesuffix("|").count("|") + 1
 
 
