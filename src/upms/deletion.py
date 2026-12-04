@@ -379,7 +379,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
             require_current(conn)
 
     def build(bound, release_id):
-        issue = not historical
+        issue = not historical and prior_token is None
         with reads.read_snapshot(committer.conninfo) as conn:
             check(conn)
             if historical and prior_token is None:
@@ -400,7 +400,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                     "ancestry_coverage": "bounded. Unreached derivatives are treated as affected."}
             if document.get("ancestry_truncated"):
                 body["ancestry_coverage"] = "truncated. Unreached derivatives are treated as affected."
-            if final and historical and prior_token is not None:
+            if final and prior_token is not None:
                 body["confirmation_token"] = prior_token
             elif final and issue:
                 extra = {"result": result_id, "release": release_id, "bulk": document["bulk"]}

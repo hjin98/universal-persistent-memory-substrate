@@ -134,6 +134,7 @@ def set_suppression(committer, caller, operation, request_id, args):
         _control(txn, state, caller.principal, control, "suppression")
         # Suppression changes proactive eligibility, including already assembled output.
         return {"control_id": control, "status": "suppressed" if active else "lifted",
+                "proactive_cutoff_position": txn.position,
                 "barrier_cutoff": release.fence(txn, [state["scope_id"]], caller.principal, proactive_only=True).cutoff}
 
     with psycopg.connect(committer.conninfo, autocommit=True) as conn:

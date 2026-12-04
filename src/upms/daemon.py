@@ -661,9 +661,14 @@ class Connection:
                     **({"target_offset": end} if end < len(targets) else {})}
         if set(args) - {"request_id"} != {"position", "credential", "reason", "choice"}:
             raise UpmsError("plan_invalid", reason="resolution_arguments")
+        position, choice = args["position"], args["choice"]
+        request = args.get("request_id")
+        # The CLI supplies the previous resolution binding so an in-flight request can resume.
+        if not (type(position) is int and choice in ("set_aside", "reissue")
+                and request == f"resolve:{position}:{choice}"):
+            request = _request(args)
         reply = recovery.resolve(inst.logged, auth=inst.authenticator, owner_credential=bytes.fromhex(args["credential"]),
-                                 position=args["position"], choice=args["choice"],
-                                 request_id=_request(args) if "request_id" in args else None)
+                                 position=position, choice=choice, request_id=request)
         preview = reply.pop("reissue_confirmation", None)
         if preview is not None:
             page = deletion.preview_page(
@@ -1180,8 +1185,10 @@ class Connection:
                 result = lifecycle.set_suppression(inst.committer, caller, operation, identity, logical)
                 cutoff = result.result.get("barrier_cutoff")
                 if cutoff is not None:
-                    release.wait_for_senders(inst.committer, cutoff, proactive_only=True)
-            receipt = {k: v for k, v in result.result.items() if k != "barrier_cutoff"}
+                    release.wait_for_senders(inst.committer, cutoff, proactive_only=True,
+                                             before_position=result.result.get("proactive_cutoff_position"))
+            receipt = {k: v for k, v in result.result.items()
+                       if k not in ("barrier_cutoff", "proactive_cutoff_position")}
             if "error" in receipt:
                 raise UpmsError(receipt.pop("error"), **receipt)
             return inst.delivery.acknowledge(

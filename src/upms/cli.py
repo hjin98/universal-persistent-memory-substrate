@@ -446,7 +446,8 @@ def _restore_owner(client, args):
             if not _approved("Resolve this entry?"):
                 return 0
             choice = "set_aside" if args.set_aside else "reissue"
-            reply = client.call("restore_resolve", position=position, choice=choice, **fields)
+            reply = client.call("restore_resolve", position=position, choice=choice,
+                                request_id=f"resolve:{position}:{choice}", **fields)
             if "reissue_confirmation" in reply:
                 return _delete(client, reissue=reply["reissue_confirmation"])
         else:
