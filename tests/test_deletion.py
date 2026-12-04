@@ -20,6 +20,7 @@ from upms.index_jobs import IndexJobs
 from upms.logged import LoggedOperations
 from upms.objectstore import ObjectStore
 
+from .key_cache_build import snapshot
 from .test_index import ServingCase
 from .test_lifecycle import LifecycleCase
 from .test_session_capture import fields
@@ -550,10 +551,12 @@ class DeletionCase(DeletionFixture):
         for key_id, version, kind, subject, wrapped, wrapper in key_rows:
             if kind == "scope_index":
                 self.inst.committer.unwrap(key_id, version, subject, bytes(wrapped), wrapper)
-        key_versions = [(row[0], row[1]) for row in key_rows]
-        self.assertTrue(all(self.inst.committer.key_cache.held(*version) is not None for version in key_versions))
+        kinds = {(row[0], row[1]): row[2] for row in key_rows}
+        cache = self.inst.committer.key_cache
+        self.assertEqual({(item["key_id"], item["version"]) for item in snapshot(cache, kinds)},
+                         kinds.keys())
         result = self.drop([first])
-        self.assertTrue(all(self.inst.committer.key_cache.held(*version) is None for version in key_versions))
+        self.assertEqual(snapshot(cache, kinds), [])
         self.assertEqual(result["status"], "serving_blocked")
         self.assertEqual(self.envelope(self.expand(revision=rendering))["error"]["error"],
                          "not_found_or_unauthorized")

@@ -374,7 +374,7 @@ def _recoverable(state: str, ref: str, kms: crypto.Kms | None) -> bool | None:
 
 
 def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_version: int,
-                     cache: crypto.KeyCache | None = None, kms: crypto.Kms | None = None) -> list[dict]:
+                     kms: crypto.Kms | None = None) -> list[dict]:
     """Every copy of one key version that is or may be recoverable (§15: "the wrapped form, caches,
     replicas and backups"; readings I-65, I-67, I-68). Each copy is a dict with a ``kind``:
 
@@ -386,8 +386,6 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     - ``candidate``: a rotation candidate (``pending``, or ``abandoned`` after a failed rotation)
       that may have wrapped it in an aborted activation, so a form wrapped under it may be in the
       database's files; with ``recoverable`` as above;
-    - ``cache``: the ``upmsd`` key cache holds the unwrapped version (``cache.held``, expired
-      copies included until removed, with ``expired``);
     - ``staging``: an archive in staging that may hold it (its ``cut`` once known);
     - ``archive``: an archive copy that may still exist and was cut after the key version was
       created, with its ``state`` and the scope-key version its key part wraps it under.
@@ -427,11 +425,6 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
             continue          # abandoned before this key version existed
         out.append({"kind": "candidate", "identity": ref, "state": vstate,
                     "recoverable": _recoverable(vstate, ref, kms)})
-    if cache is not None:
-        at = cache.held(key_id, key_version)
-        if at is not None:
-            out.append({"kind": "cache", "identity": "upmsd", "unwrapped_at": at,
-                        "expired": cache.clock() >= crypto.KeyCache.expires_at(at)})
     for r in conn.execute("SELECT archive_id, cut FROM upms_meta.archive_staging WHERE tenant_id = %s"
                           " AND (cut IS NULL OR (cut >= %s AND (%s::bigint IS NULL OR cut < %s))) ORDER BY archive_id",
                           (tenant_id, created, destroyed, destroyed)).fetchall():

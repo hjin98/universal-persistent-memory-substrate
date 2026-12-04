@@ -121,3 +121,70 @@ class FailurePoints(unittest.TestCase):
                 log.hook = lambda _: None
                 log.flush_pending()
                 self.assertEqual(local.raw(), offsite.raw())
+
+
+class RoundTwoInspections(unittest.TestCase):
+    def test_S7_cache_expires_without_lookup_and_production_surface_has_no_observer(self):
+        from upms import crypto, worker
+        from .key_cache_build import snapshot
+
+        with patch.object(crypto.threading, "Timer") as timer:
+            cache = crypto.KeyCache()
+            cache.get("fixture-key", 1, "fixture-unit", lambda: bytes(32))
+            interval, callback = timer.call_args.args
+            self.assertGreater(interval, 0)
+            self.assertLessEqual(interval, crypto.KEY_CACHE_SECONDS)
+            self.assertTrue(timer.return_value.daemon)
+            timer.return_value.start.assert_called_once()
+            kinds = {("fixture-key", 1): "unit_data"}
+            initial, = snapshot(cache, kinds)
+            self.assertEqual(set(initial), {"kind", "key_id", "version", "unwrapped_at"})
+            cache.clock = lambda: initial["unwrapped_at"] + 60
+            callback()
+            self.assertEqual(snapshot(cache, kinds), [])
+        for owner in (crypto.KeyCache, worker.Worker, daemon.Connection):
+            self.assertTrue({"held", "snapshot", "observe_worker", "op_key_cache", "op_key_cache_inspect"}
+                            .isdisjoint(vars(owner)))
+        self.assertFalse(any("cache" in op and "key" in op for op in daemon.OPERATIONS))
+
+    def test_W21_cli_command_surface_and_mcp_non_goals(self):
+        import argparse
+        from upms import mcp
+
+        names = set()
+        parse_args = argparse.ArgumentParser.parse_args
+
+        def collect(parser, argv):
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    names.update(action.choices)
+            return parse_args(parser, argv)
+
+        expected = {
+            "init", "add", "save-checkpoint", "record-coordination", "close-coordination", "correct", "suppress",
+            "lift-suppression", "redact", "delete", "cancel-deletion", "deletion-status", "deletion", "overview",
+            "context", "history", "evidence", "expand", "search", "discover", "approve", "set-session-grant",
+            "set-permissions", "set-scope-config", "add-restriction-tag", "explain-access", "config", "ping",
+            "status", "explain-capture", "hostcheck", "backup", "restore", "keys", "rebuild",
+        }
+        with patch.object(argparse.ArgumentParser, "parse_args", collect), patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as finished:
+                cli.main(["--help"])
+        self.assertEqual(finished.exception.code, 0)
+        self.assertEqual(names, expected)
+        for term in ("share", "import", "export", "group", "team_overview", "deletion_marker"):
+            self.assertFalse(any(term in tool for tool in mcp.TOOL_OPERATIONS))
+
+    def test_S2_capture_modules_import_only_the_local_language_processor(self):
+        import ast
+        from upms import capture, checkpoint, lang, rendering
+
+        for module in (capture, checkpoint, rendering, lang):
+            tree = ast.parse(Path(module.__file__).read_text())
+            imports = {imported.name.split(".")[0] for node in ast.walk(tree)
+                       if isinstance(node, (ast.Import, ast.ImportFrom)) for imported in node.names}
+            imports.update(node.module.split(".")[0] for node in ast.walk(tree)
+                           if isinstance(node, ast.ImportFrom) and node.module)
+            self.assertTrue(imports.isdisjoint({"embedding", "worker", "onnxruntime", "requests", "http",
+                                                "urllib", "socket", "subprocess", "transformers"}))
+            self.assertEqual("lingua" in imports, module is lang)

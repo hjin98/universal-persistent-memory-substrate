@@ -284,6 +284,7 @@ class KeyCache:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, int], tuple[str, _Cached]] = {}
         self._invalidations: dict[str, int] = {}
+        self._expiry: threading.Timer | None = None
 
     @staticmethod
     def expires_at(unwrapped_at: float) -> float:
@@ -292,8 +293,8 @@ class KeyCache:
     def get_with_time(self, key_id: str, version: int, subject_ref: str,
                       unwrap: Callable[[], bytes]) -> tuple[bytes, float]:
         while True:
-            now = self.clock()
             with self._lock:
+                now = self.clock()
                 hit = self._entries.get((key_id, version))
                 if hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:
                     return hit[1].key, hit[1].unwrapped_at
@@ -304,6 +305,8 @@ class KeyCache:
             with self._lock:
                 if self._invalidations.get(subject_ref, 0) == seen:
                     self._entries[(key_id, version)] = (subject_ref, _Cached(key, at))
+                    if self.clock is time.monotonic and self._expiry is None:
+                        self._schedule_expiry(max(0.0, self.expires_at(at) - self.clock()))
                     return key, at
             # A barrier on the subject overlapped this unwrap: discard it and unwrap again.
 
@@ -311,23 +314,30 @@ class KeyCache:
             unwrap: Callable[[], bytes]) -> bytes:
         return self.get_with_time(key_id, version, subject_ref, unwrap)[0]
 
-    def held(self, key_id: str, version: int) -> float | None:
-        """Test-build introspection (§15): the unwrap time of the copy of this key version the cache
-        holds, expired or not, until it is removed; never key material. An expired copy is never
-        served, but it is still held, so it is still a copy (F-I7P-03)."""
-        with self._lock:
-            hit = self._entries.get((key_id, version))
-            return hit[1].unwrapped_at if hit else None
-
     def drop_subject(self, subject_ref: str) -> None:
         with self._lock:
             self._invalidations[subject_ref] = self._invalidations.get(subject_ref, 0) + 1
             for k in [k for k, (s, _) in self._entries.items() if s == subject_ref]:
                 del self._entries[k]
 
-    def purge_expired(self) -> None:
-        now = self.clock()
+    def _schedule_expiry(self, delay: float) -> None:
+        self._expiry = threading.Timer(delay, self._expire)
+        self._expiry.daemon = True
+        self._expiry.start()
+
+    def _expire(self) -> None:
         with self._lock:
-            for k in [k for k, (_, c) in self._entries.items()
-                      if now - c.unwrapped_at >= KEY_CACHE_SECONDS]:
-                del self._entries[k]
+            self._expiry = None
+            now = self.clock()
+            self._purge_expired(now)
+            first = min((c.unwrapped_at for _, c in self._entries.values()), default=None)
+            if first is not None:
+                self._schedule_expiry(self.expires_at(first) - now)
+
+    def _purge_expired(self, now: float) -> None:
+        for key in [key for key, (_, entry) in self._entries.items() if now >= self.expires_at(entry.unwrapped_at)]:
+            del self._entries[key]
+
+    def purge_expired(self) -> None:
+        with self._lock:
+            self._purge_expired(self.clock())

@@ -14,6 +14,7 @@ from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.objectstore import ObjectStore
 
+from .key_cache_build import snapshot
 from .base import TenantCase, second_tenant
 from .test_backup import MARKER, PG_BIN
 from .test_restore import RestoreCase
@@ -467,10 +468,11 @@ class ScopeKeys(RestoreCase):
         row = self.sql("SELECT wrapped_key, scope_key_ref FROM canonical.key_inventory WHERE key_id = %s", (kid,))[0]
         self.committer.unwrap(kid, ver, rev, bytes(row[0]), row[1])
         with psycopg.connect(self.core_dsn, autocommit=True) as c:
-            copies = keys.inventory_copies(c, self.tenant, kid, ver, cache)
+            copies = keys.inventory_copies(c, self.tenant, kid, ver)
         wrapped = [x for x in copies if x["kind"] == "wrapped"]
         self.assertEqual([(w["identity"], w["current"]) for w in wrapped], [(first, False), (r["live"], True)])
-        self.assertEqual([x["identity"] for x in copies if x["kind"] == "cache"], ["upmsd"])
+        self.assertEqual([(item["kind"], item["key_id"], item["version"])
+                          for item in snapshot(cache, {(kid, ver): "unit_data"})], [("unit_data", kid, ver)])
         self.assertEqual([w["wrapper_state"] for w in wrapped], ["retired", "live"])
         by_name = {x["name"]: x for x in copies if x["kind"] == "archive"}
         self.assertNotIn(a1.name, by_name)                             # removed: it may no longer exist
@@ -491,9 +493,11 @@ class ScopeKeys(RestoreCase):
                                            " FROM canonical.key_inventory WHERE subject_ref = %s", (rev,))[0]
         self.committer.unwrap(kid, ver, rev, bytes(wrapped), sref)
         now[0] += crypto.KEY_CACHE_SECONDS + 1                   # expired: never served, still held
-        self.assertEqual([x["expired"] for x in self.copies_of(rev, cache=cache) if x["kind"] == "cache"], [True])
+        kinds = {(kid, ver): "unit_data"}
+        observation, = snapshot(cache, kinds)
+        self.assertGreaterEqual(now[0], cache.expires_at(observation["unwrapped_at"]))
         cache.purge_expired()
-        self.assertEqual([x for x in self.copies_of(rev, cache=cache) if x["kind"] == "cache"], [])
+        self.assertEqual(snapshot(cache, kinds), [])
 
     # ---------------------------------------------------------------- restore after rotation
 

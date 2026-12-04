@@ -66,6 +66,7 @@ from psycopg.types.json import Jsonb
 
 from . import authz, crypto, recovery_log as rl
 from .committer import TERMINAL, CommitResult, Committer, Txn
+from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
 
@@ -501,6 +502,7 @@ class LoggedOperations:
 
     def _authorize_entry(self, txn: Txn, handler: Handler, entry: dict) -> None:
         """Step 3's authorization, from the entry alone: the tenant binding, then the handler's."""
+        migrate.require_current(txn.conn)
         principal = entry["request_binding"]["principal"]
         self.committer.require_local(txn.conn, principal=principal,
                                      scope=entry["replayable_state"].get("scope_id"))
