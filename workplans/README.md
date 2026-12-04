@@ -658,6 +658,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Architecture_Manual_Candidate_6_32_Annex_Retrieval_Scale_Change_History.md` | Change map | Annex 6.31 → 6.32 |
 | `UPMS_Review_Request_D205_Package_Independent_2.md` | Review request (to Astra) | The D-205 package, round two |
 | `UPMS_D205_Package_Independent_2_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for core and annex 6.32; **NO-PASS** for D4 0.71, evidence 1.73 and bench plan 1.4: SC-D205-R2-01 (a constant sample has no zero-uncertainty interval), F-D205-R2-01 to -04 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_72.md` | D4 specification candidate | D4 0.72: repairs Astra's round two; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_72_Change_History.md` | Change map | D4 0.71 → 0.72 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_74.md` | Evidence specification candidate | Evidence 1.74: repairs Astra's round two; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_74_Change_History.md` | Change map | Evidence 1.73 → 1.74 |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_5.md` | Bench plan candidate | References follow D4 0.72 and evidence 1.74; proposed, review requested |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_5_Change_History.md` | Change map | Bench plan 1.4 → 1.5 |
+| `UPMS_Review_Request_D205_Package_Independent_3.md` | Review request (to Astra) | The D-205 package, round three |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review.md` | Review record (Claude) | **NO-PASS** for the study machinery (16c-1, written by Sol) at `eee9807`: three High findings on the gate's baseline choice, a correction question only UPMS could answer, and a corpus one name lookup answers; 13 Medium, 2 Low; repairs with Sol |
 | `UPMS_Owner_Ratification_D4_0_69_Evidence_1_71_Increment_11d_2026-12-03.md` | Owner ratification and decision record | D-203: D4 0.69 and evidence 1.71 ratified, replacing D4 0.68 and evidence 1.70; D-204: increment 11d accepted at `6a333a8` within its stated scope (OQ24); no push, merge or tag |
 | `UPMS_Owner_Ratification_D4_0_68_Evidence_1_70_Increment_11c_2026-11-30.md` | Owner ratification and decision record | D-200: D4 0.68 and evidence 1.70 ratified, replacing D4 0.61 and evidence 1.63; D-201: increment 11c accepted at `3d58c86` within its stated scope; D-202: R-41 at the next D4 revision answers `page_over_limits` before the allowance judgment for a later row no permitted page can hold (OQ23 §3(a)); no push, merge or tag |
