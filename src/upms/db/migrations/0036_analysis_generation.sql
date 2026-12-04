@@ -7,7 +7,7 @@ ALTER TABLE canonical.span
   ADD COLUMN language_retry_at timestamptz,
   ADD COLUMN language_corrected boolean NOT NULL DEFAULT false;
 
-CREATE INDEX deferred_language_spans ON canonical.span (tenant_id, language_deferred, revision_id, span_no)
+CREATE INDEX deferred_language_spans ON canonical.span (tenant_id, revision_id, span_no)
   WHERE language_deferred IS NOT NULL;
 GRANT SELECT (analysis_generation) ON canonical.span TO upms_worker;
 
@@ -15,12 +15,9 @@ ALTER TABLE canonical.control ADD COLUMN language_tag jsonb;
 ALTER TABLE canonical.segment ADD COLUMN analysis_generations jsonb,
   ADD COLUMN windowed_renderings boolean NOT NULL DEFAULT false;
 
--- A predecessor could record a long rendering as covered without writing all
--- its windows. Revisit that prefix while retaining its independent originals.
-UPDATE canonical.segment p SET scan=NULL, continuation=CASE WHEN EXISTS (
-    SELECT 1 FROM canonical.rendering r WHERE r.tenant_id=p.tenant_id AND r.revision_id=p.continuation->>0
-  ) THEN NULL ELSE p.continuation END
-  WHERE p.tier='A' AND p.embedding_version LIKE 'e5-2-%';
+-- Revisit the prefix without forgetting the reach of partial A bodies.
+UPDATE canonical.segment SET scan=NULL
+  WHERE tier='A' AND embedding_version LIKE 'e5-2-%';
 ALTER TABLE canonical.scope_config ADD COLUMN reviewed_language_binding jsonb;
 
 -- Only the current containment interval can be recovered on an upgrade

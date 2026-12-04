@@ -125,6 +125,14 @@ def published(conn, tenant, scope, tier="E1", *, details=True):
     return segments(conn, tenant, scope, tier, "published", details=details)
 
 
+# The physical custody join includes the partially written span alongside fully covered ranges.
+SEGMENT_REVISION_JOIN = """
+r.tenant_id = s.tenant_id AND r.home_scope = s.scope_id
+AND r.commit_position BETWEEN s.first_position AND s.covered_watermark
+AND (s.span_ranges IS NULL OR s.span_ranges ? r.revision_id OR s.continuation->>0 = r.revision_id)
+"""
+
+
 def span_ranges(refs):
     ranges = {}
     for revision, number in sorted(set(refs)):

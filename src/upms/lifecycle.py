@@ -8,7 +8,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import authz, bcp47, canonical, capture, checkpoint, coordination, crypto, reads, release, rendering
+from . import authz, bcp47, canonical, capture, checkpoint, coordination, crypto, lang, reads, release, rendering
 from . import mirror
 from .committer import request_ref
 from .errors import UpmsError
@@ -183,6 +183,10 @@ class Barrier:
             if generation is None:
                 raise _invalid("language_span")
             replay.update(mode="language_tag", language_tag={**requested, "generation": generation + 1})
+            if requested["tag"].lower() == "zh":
+                script = self._chinese_script(conn, caller, target, requested["span"])
+                if script is not None:
+                    replay["language_tag"]["script"] = script
             stage = None
         elif self.kind == "redaction":
             if kind != "event":
@@ -216,6 +220,25 @@ class Barrier:
             ids.append(replay["replacement"])
             refs.append(replay["replacement"])
         return Prepared(replay, ids, refs, {"current_revision": expected}, scope, stage, reserved_bytes)
+
+    def _chinese_script(self, conn, caller, revision, span):
+        start, end, script = conn.execute(
+            "SELECT byte_start, byte_end, script FROM canonical.span"
+            " WHERE tenant_id=%s AND revision_id=%s AND span_no=%s",
+            (self.tenant, revision, span)).fetchone()
+        if script not in (None, "Zyyy", "Zzzz", "Hani") or self.store is None:
+            return None
+        target = reads.target(conn, caller, self.tenant, revision)
+        try:
+            raw = reads._text(self.committer, self.store, target)
+        except UpmsError as error:
+            if error.code != "payload_unavailable":
+                raise
+            return None
+        except OSError:
+            return None
+        classified = lang.chinese_script(raw[start:end].decode("utf-8"))
+        return classified if classified in ("Hans", "Hant") else None
 
     def _replacement(self, conn, caller, target, kind, value):
         if kind == "event":
@@ -525,10 +548,11 @@ def _apply_language_tag(txn, state):
     txn.conn.execute(
         "UPDATE canonical.span SET language_detection = coalesce(language_detection,"
         " jsonb_build_object('tag', language, 'script', script, 'confidence', language_confidence::text)),"
-        " language=%s, language_confidence=NULL, language_corrected=true, language_deferred=NULL, language_retry_at=NULL,"
+        " language=%s, script=coalesce(%s, script), language_confidence=NULL, language_corrected=true,"
+        " language_deferred=NULL, language_retry_at=NULL,"
         " analysis_generation=%s WHERE tenant_id=%s AND revision_id=%s AND span_no=%s"
         " AND analysis_generation < %s",
-        (tag["tag"], tag["generation"], txn.tenant_id, state["target"], tag["span"], tag["generation"]))
+        (tag["tag"], tag.get("script"), tag["generation"], txn.tenant_id, state["target"], tag["span"], tag["generation"]))
 
 
 def _row(txn, table, revision):
@@ -542,8 +566,9 @@ def _row(txn, table, revision):
 
 def _copy_spans(txn, target, revision, offsets):
     number = 0
-    for start, end, cls, language, script, confidence, notation, span in txn.conn.execute(
-            "SELECT byte_start, byte_end, source_class, language, script, language_confidence, notation, span_no"
+    for start, end, cls, language, script, confidence, notation, span, deferred in txn.conn.execute(
+            "SELECT byte_start, byte_end, source_class, language, script, language_confidence, notation, span_no,"
+            " language_deferred"
             " FROM canonical.span WHERE tenant_id = %s AND revision_id = %s ORDER BY span_no",
             (txn.tenant_id, target)):
         for new, new_end, old in offsets:
@@ -552,7 +577,7 @@ def _copy_spans(txn, target, revision, offsets):
                 txn.insert("span", {"revision_id": revision, "span_no": number, "byte_start": new + lo - old,
                                     "byte_end": new + hi - old, "source_class": cls, "language": language,
                                     "script": script, "language_confidence": confidence, "notation": notation,
-                                    "origin_ref": f"{target}:{span}"})
+                                    "origin_ref": f"{target}:{span}", "language_deferred": deferred})
                 number += 1
 
 

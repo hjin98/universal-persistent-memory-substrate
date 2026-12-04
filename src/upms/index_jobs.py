@@ -632,9 +632,12 @@ class IndexJobs:
                 catalog = tuple(s.identity for s in published)
                 staged = tuple(s.identity for s in building)
                 resume = {}
+                selected_renderings = {span.revision for span in selected if span.original_revision is not None}
                 for part in used:
                     if part.continuation:
                         revision, number, chunk, *window = part.continuation
+                        if not part.windowed_renderings and revision in selected_renderings:
+                            continue  # retained custody pointer for a predecessor rendering
                         ref = f"{revision}/{number}"
                         resume[ref] = max(resume.get(ref, (0, 0)), (chunk, window[0] if window else 0))
         except UpmsError as error:

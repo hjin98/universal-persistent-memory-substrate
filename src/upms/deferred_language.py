@@ -19,7 +19,7 @@ JOIN canonical.scope_config c ON (c.tenant_id,c.scope_id,c.revision_no) =
                                  (s.tenant_id,s.scope_id,s.config_revision)
 JOIN canonical.epoch ep ON (ep.tenant_id,ep.scope_id) = (s.tenant_id,s.scope_id)
 JOIN LATERAL (
-    SELECT restore_ref, reviewed_language_binding, revision_no
+    SELECT reviewed_language_binding, revision_no
     FROM canonical.scope_config WHERE scope_id = s.scope_id AND restore_ref IS NOT NULL
     ORDER BY revision_no DESC LIMIT 1
 ) q ON true
@@ -30,7 +30,7 @@ WHERE r.tenant_id = %s AND s.containment IS NULL AND c.eligible_processors ? %s
   AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t
                   WHERE t.tenant_id=r.tenant_id AND t.logical_or_revision_id IN (r.revision_id,r.logical_id))
   AND EXISTS (SELECT 1 FROM canonical.span x WHERE x.revision_id=r.revision_id AND x.tenant_id=r.tenant_id
-              AND x.language_deferred=q.restore_ref
+              AND x.language_deferred IS NOT NULL
               AND (x.language_retry_at IS NULL OR x.language_retry_at <= statement_timestamp()))
 """
 
@@ -54,10 +54,7 @@ def _pending(conn, tenant, binding, revision=None):
 def _spans(conn, tenant, revision):
     return list(conn.execute(
         "SELECT x.span_no, x.byte_start, x.byte_end, x.analysis_generation FROM canonical.span x"
-        " JOIN canonical.record r USING (tenant_id,revision_id)"
-        " JOIN LATERAL (SELECT restore_ref FROM canonical.scope_config"
-        " WHERE scope_id=r.home_scope AND restore_ref IS NOT NULL ORDER BY revision_no DESC LIMIT 1) q ON true"
-        " WHERE x.tenant_id=%s AND x.revision_id=%s AND x.language_deferred=q.restore_ref"
+        " WHERE x.tenant_id=%s AND x.revision_id=%s AND x.language_deferred IS NOT NULL"
         " AND (x.language_retry_at IS NULL OR x.language_retry_at <= statement_timestamp())"
         " ORDER BY x.span_no", (tenant, revision)))
 
@@ -99,10 +96,10 @@ def run_once(jobs, processing, hook):
     committer, tenant = jobs.committer, jobs.tenant
     with reads.read_snapshot(committer.conninfo) as conn:
         if not conn.execute(
-                "SELECT 1 FROM canonical.scope_config c WHERE c.tenant_id=%s"
-                " AND c.reviewed_language_binding IS NOT NULL AND EXISTS (SELECT 1 FROM canonical.span x"
-                " WHERE x.tenant_id=c.tenant_id AND x.language_deferred=c.restore_ref"
-                " AND (x.language_retry_at IS NULL OR x.language_retry_at <= statement_timestamp())) LIMIT 1",
+                "SELECT 1 FROM canonical.span x WHERE x.tenant_id=%s AND x.language_deferred IS NOT NULL"
+                " AND (x.language_retry_at IS NULL OR x.language_retry_at <= statement_timestamp())"
+                " AND EXISTS (SELECT 1 FROM canonical.scope_config c WHERE c.tenant_id=x.tenant_id"
+                " AND c.reviewed_language_binding IS NOT NULL) LIMIT 1",
                 (tenant,)).fetchone():
             return False
         binding = lang.binding()
@@ -143,19 +140,32 @@ def run_once(jobs, processing, hook):
             with reads.read_snapshot(committer.conninfo) as conn:
                 _current(conn, tenant, binding, job)
                 lease = jobs.unit_key(conn, revision)
-                raw = lexical.payload(jobs.store, tenant, payload, lease, jobs.clock)
+                try:
+                    raw = lexical.payload(jobs.store, tenant, payload, lease, jobs.clock)
+                except UpmsError as error:
+                    if error.fields.get("reason") != "payload_integrity":
+                        raise
+                    # A committed redaction can still have its staged object.
+                    try:
+                        capture.ensure_published(committer, jobs.store, revision)
+                    except OSError:
+                        raise UpmsError("payload_unavailable", reason="payload_io") from None
+                    raw = lexical.payload(jobs.store, tenant, payload, lease, jobs.clock)
             outputs = [_tag(raw[start:end]) for _, start, end, _ in job.spans]
             lease.use(jobs.clock)
         except UpmsError as error:
             if error.code != "payload_unavailable":
                 raise
 
+            retryable = error.fields.get("reason") in {"kms", "key", "key_deadline", "payload_io"}
+
             def failed(txn):
                 _current(txn.conn, tenant, binding, job)
                 txn.conn.execute(
-                    "UPDATE canonical.span SET language_retry_at=statement_timestamp()+interval '30 seconds'"
+                    "UPDATE canonical.span SET language_retry_at=CASE WHEN %s AND language_retry_at IS NULL"
+                    " THEN statement_timestamp()+interval '30 seconds' ELSE 'infinity'::timestamptz END"
                     " WHERE tenant_id=%s AND revision_id=%s AND span_no=ANY(%s)",
-                    (tenant, revision, [no for no, _, _, _ in job.spans]))
+                    (retryable, tenant, revision, [no for no, _, _, _ in job.spans]))
                 _record(txn, job, "failed")
 
             committer.internal(failed)

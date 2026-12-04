@@ -4,11 +4,12 @@ ELIGIBILITY = "Eligibility.test_snapshot_set_matches_scalar_for_generated_and_ad
 CORRECTION = "Correction.test_ML1_Q4_5_language_history_reanalysis_and_citation"
 RECOVERY = "Recovery.test_BK3_deferred_detection_fences_fallback_and_keeps_corrected_tag"
 WINDOWS = "RenderingWindows.test_CH3_B15_window_tail_and_continuation"
+UPGRADE = "RenderingWindows.test_F16C6B01_upgrade_keeps_partial_rendering_custody_until_each_purge"
 
 # Label, path below src/upms, unique replacement, intended test.
 MUTANTS = [
     ("c16c6b_change_no_tag", "lifecycle.py",
-     "language=%s, language_confidence=NULL,", "language=CASE WHEN %s IS NULL THEN NULL ELSE language END, language_confidence=NULL,",
+     "language=%s, script=coalesce", "language=CASE WHEN %s IS NULL THEN NULL ELSE language END, script=coalesce",
      CORRECTION),
     ("c16c6b_replay_no_tag", "lifecycle.py",
      '            if state["mode"] == "language_tag":\n                _apply_language_tag(txn, state)',
@@ -82,4 +83,27 @@ MUTANTS = [
      'selected = {"span": list(span.citation), "bytes": extent}',
      'selected = {"span": list(span.ref), "bytes": extent}',
      "AuditBranches.test_T144_T163_rendering_delta_cites_original"),
+    ("c16c6b_r2_loses_rendering_custody", "db/migrations/0036_analysis_generation.sql",
+     "UPDATE canonical.segment SET scan=NULL",
+     "UPDATE canonical.segment SET scan=NULL, continuation=NULL", UPGRADE),
+    ("c16c6b_r2_skips_permission_validator", "authz.py",
+     "known = valid_permission_entries(entries)",
+     'known = valid_permission_entries(entries) or entries == [{"who": "other", "rights": "r---"}]',
+     "Eligibility.test_F16C6B02_L4_malformed_permissions_match_scalar_beside_good_scope"),
+    ("c16c6b_r2_prior_restore_stranded", "deferred_language.py",
+     "AND x.language_deferred IS NOT NULL\n              AND",
+     "AND x.language_deferred = c.restore_ref\n              AND",
+     "Recovery.test_L1_later_real_restore_review_resumes_earlier_capture"),
+    ("c16c6b_r2_redaction_discards_defer", "lifecycle.py",
+     '"language_deferred": deferred', '"language_deferred": None',
+     "Recovery.test_L2_redaction_retains_deferral_for_surviving_bytes"),
+    ("c16c6b_r2_unbounded_language_retry", "deferred_language.py",
+     "ELSE 'infinity'::timestamptz END", "ELSE statement_timestamp()+interval '30 seconds' END",
+     "Recovery.test_L3_unreadable_payload_stops_retrying_and_does_not_block_other_spans"),
+    ("c16c6b_r2_bare_zh_keeps_unknown_script", "lifecycle.py",
+     'if requested["tag"].lower() == "zh":', "if False:",
+     "Correction.test_L6_bare_zh_correction_resolves_simplified_script_from_original"),
+    ("c16c6b_r2_rehashes_embedding_version", "embedding.py",
+     "    @cached_property\n    def identity", "    @property\n    def identity",
+     "RenderingWindows.test_search_reuses_the_canonical_embedding_version_identity"),
 ]

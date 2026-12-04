@@ -519,11 +519,11 @@ def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
     # Projection bodies are built from current canonical rows at read time.
     cache = txn._committer.key_cache
     refs = [u["ref"] for u in targets]
+    from .index import SEGMENT_REVISION_JOIN
+
     affected_segments = txn.conn.execute(
-        """SELECT DISTINCT s.segment_id, s.scope_id FROM canonical.segment s JOIN canonical.record r
-             ON r.tenant_id = s.tenant_id AND r.home_scope = s.scope_id
-             AND r.commit_position BETWEEN s.first_position AND s.covered_watermark
-             AND (s.span_ranges IS NULL OR s.span_ranges ? r.revision_id OR s.continuation->>0 = r.revision_id)
+        f"""SELECT DISTINCT s.segment_id, s.scope_id FROM canonical.segment s JOIN canonical.record r
+             ON {SEGMENT_REVISION_JOIN}
            WHERE s.tenant_id = %s AND s.state IN ('published','building')
              AND (r.revision_id = ANY(%s) OR (s.tier = 'A' AND EXISTS (
                   SELECT 1 FROM canonical.rendering ren WHERE ren.tenant_id = r.tenant_id

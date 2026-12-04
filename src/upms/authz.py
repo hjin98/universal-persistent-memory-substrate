@@ -32,6 +32,7 @@ further once their records exist.
 from __future__ import annotations
 
 import hmac
+import re
 from dataclasses import dataclass
 from typing import Callable
 
@@ -68,6 +69,22 @@ def scope_rights(conn: psycopg.Connection, principal: str, scope_id: str) -> set
     return None if state is None else state[0]
 
 
+def valid_permission_entries(entries: object) -> bool:
+    """Recognize a complete Slice 1a-core permission revision before using it."""
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 2:
+        return False
+    principals = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"who", "rights"}:
+            return False
+        who, rights = entry["who"], entry["rights"]
+        if (who not in ("owner", "other") or who in principals or not isinstance(rights, str)
+                or not re.fullmatch(r"[r-][w-][c-][m-]", rights)):
+            return False
+        principals.add(who)
+    return "owner" in principals
+
+
 def _scope_evaluation(conn, principal: str, scope_id: str):
     row = conn.execute(
         "SELECT s.owner, s.tenant_id, p.entries, p.revision_no FROM canonical.scope s JOIN LATERAL ("
@@ -76,6 +93,8 @@ def _scope_evaluation(conn, principal: str, scope_id: str):
     if row is None:
         return None                                   # unknown scope or permission state
     owner, tenant, entries, revision = row
+    if not valid_permission_entries(entries):
+        return None
     who = conn.execute("SELECT principal_kind, tenant_id FROM canonical.principal WHERE principal_id = %s",
                        (principal,)).fetchone()
     if who is None:
@@ -83,12 +102,15 @@ def _scope_evaluation(conn, principal: str, scope_id: str):
     kind, principal_tenant = who
     if kind != "human" or principal_tenant != tenant:
         return set(), revision, [], set()              # services act by component role, never by entries
-    matching = {"other"} | ({"owner"} if principal == owner else set())
-    out: set[str] = set()
-    for e in entries:
-        if e.get("who") in matching:
-            out |= {c for c in e.get("rights", "") if c in RIGHTS}
-    return out, revision, entries, matching
+    rights, matching = _permission_rights(entries, principal == owner)
+    return rights, revision, entries, matching
+
+
+def _permission_rights(entries, is_owner):
+    matching = {"other", "owner"} if is_owner else {"other"}
+    rights = {right for entry in entries if entry["who"] in matching
+              for right in entry["rights"] if right in RIGHTS}
+    return rights, matching
 
 
 def session_grant(conn: psycopg.Connection, session_id: str, scope_id: str,
@@ -484,19 +506,20 @@ def readable_revisions(conn, caller, revisions):
         return {ref for ref in revisions if readable(conn, caller, ref)}
     proactive = caller.route == "proactive"
     base, live, renderings, parents, tenants = set(), set(), {}, {}, {}
-    scope_reads = {}
+    scope_permissions = {}
     for row in conn.execute(_BATCH_INPUTS, {
             "refs": list(revisions), "hops": graph.HOPS,
             "principal": caller.principal, "session": caller.session_id, "proactive": proactive}):
         (ref, kind, tenant, scope, owner, tags, same_tenant, tombstoned, active, source, links,
          entries, scope_owner, principal_kind, same_scope_tenant, grant, outside, valid_session) = row
-        if scope not in scope_reads:
-            scope_reads[scope] = (entries is not None and principal_kind == "human" and same_scope_tenant
-                                  and any("r" in e.get("rights", "") and
-                                          (e.get("who") == "other" or e.get("who") == "owner"
-                                           and scope_owner == caller.principal) for e in entries))
-        if not (same_tenant and entries is not None and outside and tags_allow(caller, tags)
-                and (owner == caller.principal or scope_reads[scope])
+        if scope not in scope_permissions:
+            known = valid_permission_entries(entries)
+            reads_scope = (known and principal_kind == "human" and same_scope_tenant
+                           and "r" in _permission_rights(entries, scope_owner == caller.principal)[0])
+            scope_permissions[scope] = known, reads_scope
+        known, reads_scope = scope_permissions[scope]
+        if not (same_tenant and known and outside and tags_allow(caller, tags)
+                and (owner == caller.principal or reads_scope)
                 and (caller.session_id is None or
                      bool(caller.session_id) and valid_session and grant is not None and grant.get("read") is True)):
             continue
