@@ -12,7 +12,9 @@ from __future__ import annotations
 import dataclasses
 import re
 
-BLANKS = " \t\0"  # "\0" pads a tab to its stop of four columns
+import regex  # for nested parentheses
+
+BLANKS = " \t\0"  # "\0" pads a tab to its stop; one in the text is U+FFFD
 
 
 @dataclasses.dataclass
@@ -38,6 +40,7 @@ def split_lines(text: str) -> list[tuple[int, int]]:
 
 def _expand(line: str) -> str:
     out = ""
+    line = line.replace("\0", "\ufffd")
     for part in re.split("(\t)", line):
         out += part if part != "\t" else "\0" * (3 - len(out) % 4) + "\t"
     return out
@@ -60,7 +63,7 @@ _ATX = re.compile(rf"(#{{1,6}})(?:{_S}+(.*))?$")
 _FENCE = re.compile(r"(`{3,})[^`]*$|(~{3,})")
 _BREAK = re.compile(rf"([-*_])(?:{_S}*\1){{2,}}{_S}*$")
 _SETEXT = re.compile(rf"(=+|-+){_S}*$")
-_ITEM = re.compile(rf"([-+*]|(\d{{1,9}})[.)])(?={_S}|$)")
+_ITEM = re.compile(rf"([-+*]|([0-9]{{1,9}})[.)])(?={_S}|$)")
 _DELIMITERS = re.compile(rf"\|?{_S}*:?-+:?{_S}*(?:\|{_S}*:?-+:?{_S}*)*\|?{_S}*$")
 
 _TAGS = ("address article aside base basefont blockquote body caption center col colgroup dd "
@@ -68,23 +71,26 @@ _TAGS = ("address article aside base basefont blockquote body caption center col
          "h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol "
          "optgroup option p param search section summary table tbody td tfoot th thead title tr "
          "track ul").split()
-_ATTRIBUTE = (r"(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*"
-              r"(?:\s*=\s*(?:[^\s\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)")
+_ATTRIBUTE = (r"(?:[ \t]+[a-zA-Z_:][a-zA-Z0-9_.:-]*"
+              r"(?:[ \t]*=[ \t]*(?:[^ \t\"'=<>`]+|'[^']*'|\"[^\"]*\"))?)")
 _HTML = [  # the start condition, the end condition ("" is a blank line)
-    (re.compile(r"<(?:script|pre|textarea|style)(?:\s|>|$)", re.I),
-     r"(?i)</(?:script|pre|textarea|style)>"),
+    (re.compile(r"<(?:script|pre|textarea|style)(?:[ \t]|>|$)", re.I | re.A),
+     r"(?ai)</(?:script|pre|textarea|style)>"),
     (re.compile(r"<!--"), r"-->"),
     (re.compile(r"<\?"), r"\?>"),
     (re.compile(r"<![A-Za-z]"), r">"),
     (re.compile(r"<!\[CDATA\["), r"\]\]>"),
-    (re.compile(rf"</?(?:{'|'.join(_TAGS)})(?:\s|/?>|$)", re.I), ""),
+    (re.compile(rf"</?(?:{'|'.join(_TAGS)})(?:[ \t]|/?>|$)", re.I | re.A), ""),
 ]
-_HTML_7 = re.compile(rf"(?:<[a-zA-Z][a-zA-Z0-9-]*{_ATTRIBUTE}*\s*/?>|</[a-zA-Z][a-zA-Z0-9-]*\s*>)\s*$")
+_HTML_7 = re.compile(rf"(?:<[a-zA-Z][a-zA-Z0-9-]*{_ATTRIBUTE}*[ \t]*/?>"
+                     r"|</[a-zA-Z][a-zA-Z0-9-]*[ \t]*>)[ \t]*$")
 
-_DEFINITION = re.compile(
-    r"\[(?!\s*\])(?:\\.|[^\\\[\]]){1,999}\]:[ \t]*\n?[ \t]*(?:<(?:\\.|[^\\<>\n])*>|[^\s<]\S*)"
+_DEFINITION = regex.compile(
+    r"\[(?![ \t\n]*\])(?:\\.|[^\\\[\]]){1,999}\]:[ \t]*\n?[ \t]*"
+    r"(?:<(?:\\.|[^\\<>\n])*>"  # a destination: in angle brackets, or with balanced parentheses
+    r"|(?!<)(?P<bare>(?:\\[!-~]|\\|[^\\()\x00-\x20\x7f]|\((?&bare)?\))+))"
     r"(?:(?:[ \t]+|[ \t]*\n[ \t]*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?"
-    r"[ \t]*(?:\n|$)", re.S)
+    r"[ \t]*(?:\n|$)", regex.S)
 
 
 def _definitions(lines: list[str]) -> int:

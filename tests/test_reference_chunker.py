@@ -178,6 +178,74 @@ class ReferenceOnCorpus(unittest.TestCase):
                                  (number, version))
 
 
+def built_document(rng: random.Random):
+    """A text with the structure it was built from, so that no parser is needed:
+    regions [(start, path)] and units that must stay whole [(start, end)]."""
+    text, regions, units, open_headings = "", [], [], []
+
+    def put(piece, whole=False):
+        nonlocal text
+        if whole and TOKENS.count(piece) <= 256:
+            units.append((len(text), len(text) + len(piece)))
+        text += piece
+
+    for number in range(rng.randint(1, 5)):
+        level, title = rng.randint(1, 4), f"Part {number}"
+        open_headings = [h for h in open_headings if h[0] < level] + [(level, title)]
+        path = tuple(title for _, title in open_headings)
+        regions.append((len(text), path))
+        if level <= 2 and rng.random() < 0.4:
+            put(f"{title}\n{'=-'[level - 1] * 5}\n\n", True)
+        else:
+            put(f"{'#' * level} {title}\n\n", True)
+        after_fence = False
+        for _ in range(rng.randint(1, 5)):
+            fence = rng.random() < 0.25
+            if fence or after_fence:
+                regions.append((len(text), path))
+            after_fence = fence
+            if fence:
+                put("```\n# no\n" + "x = 1\n" * rng.randint(0, 120) + "```\n\n", True)
+            elif rng.random() < 0.3:
+                for _ in range(rng.randint(1, 6)):
+                    put("- " + fstruct.sentence(rng.randint(2, 90)) + "\n", True)
+                put("\n")
+            else:
+                before = len(text)
+                for _ in range(rng.randint(1, 5)):
+                    put(rng.choice([fstruct.sentence(rng.randint(2, 120)) + " ", "今天开会。", "“好；”"]), True)
+                put("\n\n")
+                if TOKENS.count(text[before:]) <= 256:
+                    units.append((before, len(text)))
+    return text, regions, units
+
+
+class ReferenceOnBuiltDocuments(unittest.TestCase):
+    def test_structure_known_by_construction(self):
+        rng = random.Random(SEED)
+        for number in range(400):
+            text, regions, units = built_document(rng)
+            at = [len(text[:i].encode("utf-8")) for i in range(len(text) + 1)]
+            spans = random_spans(text, rng)
+            found = reference.reference_chunks(text, 2, TOKENS, spans)
+            starts = {c.byte_start for c in found}
+            self.assertEqual(at[0], found[0].byte_start)
+            self.assertEqual(at[-1], found[-1].byte_end)
+            for index, (start, path) in enumerate(regions):
+                end = regions[index + 1][0] if index + 1 < len(regions) else len(text)
+                inside = [c for c in found if at[start] <= c.byte_start < at[end]]
+                self.assertIn(at[start], starts, number)
+                self.assertEqual({c.heading_path for c in inside}, {path}, number)
+                self.assertEqual({c.region for c in inside}, {index}, number)
+                self.assertEqual(inside[-1].byte_end, at[end], number)
+            for start, end in units:
+                self.assertFalse([c for c in found if at[start] < c.byte_start < at[end]], number)
+            for chunk in found:
+                self.assertEqual(chunk.spans, tuple(
+                    n for n, (a, b) in enumerate(spans)
+                    if max(a, chunk.byte_start) < min(b, chunk.byte_end)), number)
+
+
 class ReferenceOnFStruct(unittest.TestCase):
     maxDiff = None
 
@@ -228,9 +296,14 @@ def fstruct_disagreements() -> list[tuple]:
 class ProductionOnFStruct(unittest.TestCase):
     maxDiff = None
 
+    @classmethod
+    def setUpClass(cls):
+        # Outside the expected failure: an exception here is an error.
+        cls.unchanged = fstruct_disagreements()
+
     @unittest.expectedFailure  # D4 0.77 §9.7 is not built yet
     def test_expected_chunks(self):
-        self.assertEqual(fstruct_disagreements(), [])
+        self.assertEqual(self.unchanged, [])
 
     def test_ch1_mutants_are_caught(self):
         """Each of CH-1's named mutants, patched in memory, changes the comparison."""
@@ -256,27 +329,32 @@ class ProductionOnFStruct(unittest.TestCase):
             "a last-resort window without overlap": mock.patch.dict(
                 embedding.VERSIONS, {2: dataclasses.replace(two, overlap=0)}),
         }
-        unchanged = fstruct_disagreements()
         for name, mutant in mutants.items():
             with self.subTest(name), mutant:
-                more = [item for item in fstruct_disagreements() if item not in unchanged]
+                more = [item for item in fstruct_disagreements() if item not in self.unchanged]
                 self.assertTrue(more)
 
 
 class ProductionOnCorpus(unittest.TestCase):
-    def test_determinism(self):
-        for text, spans in corpus():
+    @classmethod
+    def setUpClass(cls):
+        # Every input is compared here, and an exception of either chunker is an
+        # error; only the count of disagreements may be an expected failure.
+        cls.disagree, cls.unstable = [], []
+        for number, (text, spans) in enumerate(corpus()):
             for version in (1, 2):
-                self.assertEqual(production(text, version, spans), production(text, version, spans))
+                got = plain(production(text, version, spans))
+                if got != plain(production(text, version, spans)):
+                    cls.unstable.append((number, version))
+                if got != plain(reference.reference_chunks(text, version, TOKENS, spans)):
+                    cls.disagree.append((number, version))
+
+    def test_determinism(self):
+        self.assertEqual(self.unstable, [])
 
     @unittest.expectedFailure  # D4 0.77 §9.7 is not built yet
     def test_agrees_with_the_reference(self):
-        for number, (text, spans) in enumerate(corpus()):
-            for version in (1, 2):
-                self.assertEqual(
-                    plain(production(text, version, spans)),
-                    plain(reference.reference_chunks(text, version, TOKENS, spans)),
-                    (number, version))
+        self.assertEqual(self.disagree, [])
 
 
 if __name__ == "__main__":

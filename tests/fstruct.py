@@ -144,6 +144,39 @@ for _speaker in ("owner", "colleague"):
 # CRLF line ends.
 add("crlf", [("Before.\r\n\r\n", 0, ()), ("# A\r\n\r\nText.\r\n", 1, ("A",))])
 
+# An underlined heading of two lines: both and the underline begin the region.
+add("underlined_heading", [
+    ("Before.\n\n", 0, ()),
+    ("Release\nplan\n=======\n\nText.\n", 1, ("Release plan",)),
+])
+
+# A fence inside a list item, and one inside a quotation, are regions too. The
+# item's text after its fence is in the region of what follows.
+add("contained_fences", [
+    ("- Run:\n\n", 0, ()),
+    ("  ```sh\n  # no\n  make\n  ```\n\n", 1, ()),
+    ("  Then wait.\n- Check.\n\n", 2, ()),
+    ("> ~~~\n> # no\n> ~~~\n", 3, ()),
+    ("> Done.\n", 4, ()),
+])
+
+# White space before the first heading belongs to the heading's region.
+_space = " \n\n# A\n\nText.\n"
+add("space_before_heading", [(_space, 0, ("A",))], v1=[(0, size(_space), ("A",), 0)])
+
+# Markdown that only looks like, or hides, a heading (Astra's review, F-I16C3-01
+# to -03 and -05). Each is one short text whose headings decide its regions.
+add("invalid_definition", [("[x]: foo(\nHeading\n---\n", 0, ("[x]: foo( Heading",))],
+    v1=[(0, 22, ("[x]: foo( Heading",), 0)])
+add("valid_definition", [("[x]: foo(a)\n", 0, ()), ("Heading\n---\n", 1, ("Heading",))])
+add("list_after_quote", [("> a\n", 0, ()), ("2. # B\ntext\n", 1, ("B",))])
+add("no_list_in_paragraph", [("a\n2. # B\ntext\n", 0, ())])
+add("next_item", [("1. a\n", 0, ()), ("2. # B\n", 1, ("B",))])
+add("nul_is_text", [("a\n\0# B\nc\n", 0, ())])
+add("other_digits", [("١. # B\ntext\n", 0, ())])
+add("no_html_block", [("<div\u00a0x>\n", 0, ()), ("# B\n", 1, ("B",))])
+add("control_is_text", [("\x1c\n", 0, ()), ("# A\n", 1, ("A",))])
+
 # White space alone is still covered by a chunk; the empty text has none.
 add("whitespace", [(" \n\n\t\n", 0, ())])
 add("empty", [])
@@ -248,3 +281,18 @@ def _square(name, lead, cuts):
 
 _square("windows", "", [(0, 85), (74, 159), (148, 233), (222, 300)])
 _square("windows_after_spaces", "   ", [(0, 88), (77, 162), (151, 236), (225, 303)])
+
+# A closing mark after a combining one stays with the sentence (F-I16C3-04). 39
+# sentences are 196 tokens, 40 are 201.
+_closers = "甲；”\u0301”"
+add("chinese_closers", [(_closers * 39, 0, ()), (_closers * 39, 0, ()), (_closers * 2, 0, ())],
+    v1=[(0, 714, (), 0), (625, 1120, (), 0)])
+
+# A window that counts more than 256 tokens alone ends one boundary earlier. Every
+# character is one token of the whole text. The second window would be the
+# characters [224, 480), 257 tokens alone; [224, 479) is 256. The third begins 32
+# tokens before 479. Three characters are five bytes.
+_short = "x1中" * 173
+_built = add("shortened_window", [(_short, 0, ())],
+             v1=[(0, 426, (), 0), (372, 797, (), 0), (745, 865, (), 0)])
+_built.v2[:] = [dataclasses.replace(window, region=0) for window in _built.v1]
