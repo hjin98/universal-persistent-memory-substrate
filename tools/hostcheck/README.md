@@ -53,7 +53,7 @@ applies its syscall allowlist before the supervisor interpreter runs.
 The surrounding daemon can keep serving, including the writes needed to
 publish its received report and persist notice digests.
 
-The tracer follows forks and threads with ptrace. The supervisor can send
+The tracer follows forks and threads with ptrace. A daemon process child can perform only launch setup before its declared exec. A child that exits without exec fails the trace. The supervisor can send
 output only to its original report pipe. Each checker can send output only
 to the pipe created for it, identified by descriptor and kernel pipe identity.
 The checker cannot create another process. Linux clone flags distinguish

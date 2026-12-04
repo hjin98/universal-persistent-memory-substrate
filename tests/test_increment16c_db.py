@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import psycopg
 
-from upms import _hostcheck_tool, cli, config, daemon, delivery, embedding, index, lexical, purge, resources, similarity, worker
+from upms import _hostcheck_tool, authz, cli, config, daemon, delivery, e2, embedding, index, lexical, purge, resources, similarity, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD, table, worker_lock
@@ -248,14 +248,210 @@ class Poison(BatchFixture):
                 raise UpmsError("payload_unavailable", reason="payload_integrity")
             return original(store, tenant, payload_ref, lease, clock)
 
+        def fail_once():
+            try:
+                return self.run_due(APPEND, lane="sweep")
+            except UpmsError as error:
+                self.fail(f"the failure could not be recorded: {error.code}")
+
         with patch.object(lexical, "payload", read):
-            for _ in range(4):
-                self.run_due(APPEND, lane="sweep")
-        self.assertEqual(self.sql("SELECT attempts FROM serving.index_retry WHERE revision_id = %s AND tier = 'E1'",
-                                  (bad,)), [(3,)])
+            self.assertIsNone(fail_once())
+            self.run_due(APPEND, lane="sweep")
+            first, = self.sql("SELECT retry_at FROM serving.index_retry WHERE revision_id=%s", (bad,))[0]
+            for _ in range(6):
+                self.sql("UPDATE serving.index_retry SET retry_at = '-infinity'")
+                self.assertIsNone(fail_once())
+            attempts, due = self.sql("SELECT attempts, retry_at FROM serving.index_retry WHERE revision_id=%s", (bad,))[0]
+            self.assertEqual(attempts, 7)
+            self.assertGreater(due, first)
         covered, delta = index.coverage(self.snap().spans, self.catalog())
         self.assertIn((good, 0), {span.ref for rows in covered.values() for span in rows})
         self.assertEqual([span.ref for span in delta], [(bad, 0)])
+        self.assertEqual(self.sql("SELECT count(*) FROM serving.e1_body"), [(2,)])
+        self.sql("UPDATE serving.index_retry SET retry_at = '-infinity'")
+        builder = self.builder()
+        actual = builder._lease
+
+        def unavailable(unit=None, **options):
+            if unit == bad:
+                raise UpmsError("payload_unavailable", reason="key")
+            return actual(unit, **options)
+
+        with patch.object(builder, "_lease", unavailable):
+            self.assertIsNone(builder.run_scheduled(self.scope, APPEND, lane="sweep"))
+        self.assertEqual(self.sql("SELECT attempts FROM serving.index_retry"), [(8,)])
+        self.sql("UPDATE serving.index_retry SET retry_at = '-infinity'")
+        self.run_due(APPEND, lane="sweep")
+        self.assertEqual(index.coverage(self.snap().spans, self.catalog())[1], [])
+
+
+class RebuildFailure(BatchFixture):
+    def test_R2_01_failed_rebuild_preserves_incumbent_and_reports_failed(self):
+        victim = self.put("Unavailable source.")
+        self.put("Rebuild survivor.")
+        incumbent = self.build()
+        rid = new_id()
+        self.jobs.queue(self.scope, rid)
+        payload, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id=%s", (victim,))[0]
+        normal = lexical.payload
+
+        def unreadable(store, tenant, ref, lease, clock):
+            if ref == payload:
+                raise OSError("fixture")
+            return normal(store, tenant, ref, lease, clock)
+
+        with patch.object(lexical, "payload", unreadable):
+            self.run_due(REBUILD)
+            self.assertEqual(self.jobs.request_status(self.scope, rid), "pending")
+            self.assertEqual([s.identity for s in self.catalog()], [incumbent.identity])
+            self.assertFalse(self.jobs.schedule())
+        outcomes = self.sql(
+            "SELECT p.outcome FROM canonical.processing p JOIN canonical.input_manifest m"
+            " ON m.manifest_id = p.input_manifest_ref WHERE p.configuration_ref = 'rebuild'"
+            " AND m.input_revisions @> jsonb_build_array(jsonb_build_object('revision_id', %s::text))"
+            " ORDER BY p.commit_position DESC LIMIT 1", (victim,))
+        self.assertEqual(outcomes, [("partial",)])
+        self.jobs.queue(self.scope, new_id())
+        self.assertEqual(self.sql("SELECT attempts, retry_at <= statement_timestamp() FROM serving.index_retry"), [(0, True)])
+        self.run_due(REBUILD)
+        self.assertEqual(self.jobs.request_status(self.scope, rid), "published")
+
+
+class FailedPostings(BatchFixture):
+    def test_R2_05_failed_span_leaves_no_exact_postings(self):
+        bad = self.put("Failed https://bad.example/a")
+        good = self.put("Working https://good.example/a")
+        for tier, builder in (("E1", index.Builder), ("E2", e2.Builder)):
+            with self.subTest(tier=tier):
+                add = builder.add
+
+                def late_failure(instance, *args):
+                    add(instance, *args)
+                    revision = args[0].revision if tier == "E1" else args[2][0]
+                    if revision == bad:
+                        raise OSError("fixture")
+
+                with patch.object(builder, "add", late_failure):
+                    self.run_due(APPEND, tier=tier)
+                segment, = self.catalog(tier)
+                self.assertEqual(set(segment.span_ranges), {good})
+                with psycopg.connect(self.core_dsn) as conn:
+                    sealed, = conn.execute(f"SELECT postings FROM {table(tier, 'body')} WHERE segment_id = %s",
+                                           (segment.identity,)).fetchone()
+                    key = self.jobs.index_key(conn, self.scope, segment.key_version).use(self.jobs.clock)
+                postings = index.decode(self.tenant, segment, index.POSTINGS, key, sealed)
+                self.assertEqual({entry[0] for entries in postings.values() for entry in entries}, {good})
+
+
+class MergeFailure(BatchFixture):
+    def test_R2_04_failed_pair_yields_to_next_merge(self):
+        sources = [self.put("Merge fixture.")]
+        before = [self.build()]
+        for _ in range(3):
+            sources.append(self.put("Merge fixture."))
+            before.append(self.build(APPEND))
+        target, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id=%s", (sources[0],))[0]
+        normal = lexical.payload
+
+        def corrupt(store, tenant, ref, lease, clock):
+            if ref == target:
+                raise OSError("fixture")
+            return normal(store, tenant, ref, lease, clock)
+
+        with patch.object(lexical, "payload", corrupt):
+            try:
+                merged = self.builder().run_scheduled(self.scope, MERGE)
+            except UpmsError as error:
+                self.fail(f"the failed pair prevented the next merge: {error.code}")
+        self.assertTrue(merged)
+        self.assertIn(before[0].identity, {seg.identity for seg in self.catalog()})
+        self.assertEqual(len(self.catalog()), 3)
+        self.assertEqual(self.sql("SELECT attempts FROM serving.index_retry WHERE revision_id=%s",
+                                  (sources[0],)), [(1,)])
+
+
+class Upgrade(BatchFixture):
+    def test_R2_06_sweep_admits_upgrade_during_capture(self):
+        source = self.put("Version transition.")
+        self.build()
+        self.build(tier="E2")
+        self.sql("UPDATE canonical.segment SET analyzer_version='previous-fixture' WHERE tier='E1'")
+        with self.d.processing.capture():
+            sweep = self.jobs.lane(self.jobs.work(), "sweep")
+            self.assertEqual(len(sweep), 1)
+            job, = sweep
+            self.assertEqual(job["mode"], REBUILD)
+            self.run_due(REBUILD, lane="sweep")
+        snap = self.snap()
+        self.assertEqual([r.ref for rows in index.coverage(snap.spans, snap.segments)[0].values()
+                          for r in rows], [(source, 0)])
+
+
+class OwnerRequests(BatchFixture):
+    def test_R2_rebuild_requested_mid_attempt_discards_earlier_work(self):
+        for _ in range(3):
+            self.put("Owner rebuild fixture.")
+        prior = self.build()
+        self.jobs.batch_spans = 1
+        first, second = new_id(), new_id()
+        self.jobs.queue(self.scope, first)
+        staged = self.run_due(REBUILD)
+        with self.assertRaises(UpmsError) as error:
+            self.builder().build(self.scope, REBUILD, lane="ordinary", scheduled=True,
+                                 before_publish=lambda _: self.jobs.queue(self.scope, second))
+        self.assertEqual(error.exception.fields.get("reason"), "index_selection")
+        self.assertFalse(self.catalog(state="building"))
+        self.assertEqual([part.identity for part in self.catalog()], [prior.identity])
+        first_fresh = self.run_due(REBUILD)
+        self.assertEqual(first_fresh.span_ranges, staged.span_ranges)
+        for _ in range(2):
+            self.run_due(REBUILD)
+        self.assertEqual(self.jobs.request_status(self.scope, second), "published")
+
+
+class LongCapture(SearchCase):
+    def test_R2_02_megabyte_capture_renews_keys_and_continues(self):
+        data = ("recover " * 44000).ljust(1_000_000)
+        revision = self.put(data)
+        self.assertEqual(self.sql("SELECT payload_bytes FROM canonical.event WHERE revision_id=%s",
+                                  (revision,)), [(1_000_000,)])
+        current = [self.jobs.clock()]
+        renewals = []
+        original = self.jobs.lease
+        model = self.model_binding.get()
+        passage = model.passage
+
+        def lease(job, unit, prior=None):
+            renewals.append(unit)
+            return original(job, unit, prior=prior)
+
+        def advance(*args, **kwargs):
+            current[0] += 4
+            return passage(*args, **kwargs)
+
+        with (patch.object(self.jobs, "clock", lambda: current[0]),
+              patch.object(self.inst.committer.key_cache, "clock", lambda: current[0]),
+              patch.object(self.jobs, "lease", lease), patch.object(model, "passage", advance),
+              patch.object(self.jobs, "body_cap", 64 << 10)):
+            for _ in range(32):
+                work = self.jobs.schedule(tier="A")
+                if not work:
+                    break
+                builder = self.builder()
+                builder.clock = self.jobs.clock
+                builder.watchdog_grace = 5
+                builder.run_scheduled(**work[0], lane="ordinary")
+                marks = [seg.continuation[-1] for seg in self.descriptors() if seg.continuation]
+                self.assertEqual(len(set(marks)), len(marks))
+            self.assertEqual(self.jobs.schedule(tier="A"), [])
+        segments = self.descriptors()
+        self.assertGreater(len(segments), 1)
+        self.assertGreater(renewals.count(revision), len(segments))
+        locators = sorted(loc.chunk for loc, _ in self.rows(embedding.SERVED, physical=True))
+        self.assertGreater(len(locators), 100)
+        self.assertEqual(locators, list(range(len(locators))))
+        print(f"Long capture 1000000 bytes, {len(segments)} segments, {len(locators)} passages, "
+              f"{renewals.count(revision)} unit leases", flush=True)
 
 
 class StaleSchedule(BatchFixture):
@@ -318,22 +514,41 @@ class Scale(SearchCase):
                 self.builder().run_scheduled(self.scope, APPEND, tier="A", lane="sweep")
                 self.assertEqual(payload.call_count, 1)
             self.assertEqual(infer.call_count, 1)
-            self.assertEqual(self.jobs.schedule(tier="A", span_trigger=1, age_trigger=1), [])
+            self.assertEqual(self.jobs.schedule(tier="A"), [])
         snap = self.snap()
         with patch.object(self.jobs, "read", wraps=self.jobs.read) as read:
             result = self.evaluate(snap.compile(lexical.Term("needle"), "en"), snap)
             self.assertEqual((result.delta.spans, read.call_count), (1, 2))
         with (patch.object(similarity, "eligible_spans", wraps=similarity.eligible_spans) as population,
               patch.object(model, "query", wraps=model.query) as query,
+              patch.object(authz, "readable", wraps=authz.readable) as check_read,
               patch.object(model, "passage", return_value=vector) as inference):
             _, result, _ = self.search(query_text="needle")
             self.assertIsNotNone(result)
             self.assertEqual(query.call_count, 1)
             self.assertEqual(inference.call_count, 0)
             self.assertEqual(population.call_count, 1)
+            self.assertLess(check_read.call_count, 100)
             self.finish_purge(self.drop([arrival], self.owner)["deletion_id"])
-            self.assertEqual(self.jobs.schedule(tier="A", span_trigger=1, age_trigger=1), [])
+            self.assertEqual(self.jobs.schedule(tier="A"), [])
             inference.assert_not_called()
+
+
+class AppendLock(BatchFixture):
+    def test_R2_03_batch_search_runs_outside_commit_lock(self):
+        self.build()
+        self.put("New span.")
+        results = []
+        actual = self.jobs._missing
+
+        def observe(*args, **kwargs):
+            results.append(self.inst.committer._commit_lock._is_owned())
+            return actual(*args, **kwargs)
+
+        with patch.object(self.jobs, "_missing", observe):
+            self.run_due(APPEND)
+        self.assertTrue(results)
+        self.assertFalse(any(results))
 
 
 class ShadowRebuild(SearchCase):

@@ -541,7 +541,7 @@ def _complete(ex) -> bool:
                         for r in ex.e2.values())
                 and all(_complete(e) for e in ex.e1))
     return (ex.unavailable is None and not ex.pruning_disabled and not ex.unevaluated_spans
-            and ex.delta.status == "evaluated" and ex.gaps is None
+            and ex.delta.status == "evaluated"
             and all(p.status in ("evaluated", "pruned") for p in ex.segments.values())
             and (ex.rendering is None or _complete(ex.rendering)))
 
@@ -569,8 +569,6 @@ def _skipped(ex, route, scope):
             out.append({"route": route, "scope": scope, "part": "E1 segment", "spans": part.spans, "reason": part.reason})
     if ex.delta.status != "evaluated":
         out.append({"route": route, "scope": scope, "part": "E1 delta", "spans": ex.delta.spans, "reason": ex.delta.reason})
-    if ex.gaps is not None:
-        out.append({"route": route, "scope": scope, "part": "E1 uncovered", "spans": ex.gaps.spans, "reason": ex.gaps.reason})
     reasons = {}
     for reason in ex.unevaluated_spans.values():
         reasons[reason] = reasons.get(reason, 0) + 1
@@ -1292,7 +1290,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                 catalog, assigned = a_layout[scope]
 
                 def covers(segment, assigned=assigned):
-                    return bool(assigned.get(segment.identity))
+                    return bool(assigned.get(segment.identity)) or (segment.continuation is not None
+                                                                   and tuple(segment.continuation[:2]) in population)
 
                 def eligible(locator, population=population, renderings=renderings):
                     return (all((locator.revision, no) in population for no, *_ in locator.spans)

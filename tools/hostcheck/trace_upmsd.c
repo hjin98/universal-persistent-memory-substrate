@@ -28,7 +28,7 @@ enum role { DAEMON, SUPERVISOR, CHECKER };
 struct task {
     pid_t tid;
     enum role role;
-    bool known, parked, denied, thread, fork_expected;
+    bool known, parked, denied, thread, fork_expected, exec_pending, clones_thread;
     uint64_t pipe_result;
     long last_call;
     int output, pipe_write;
@@ -127,6 +127,7 @@ static bool executable(pid_t id, const char *expected) {
 }
 
 static void exec_stop(struct task *item) {
+    item->exec_pending = false;
     if (item->role != DAEMON)
         fail("unconfined descendant exec");
     struct user_regs_struct regs;
@@ -257,8 +258,14 @@ static void syscall_stop(struct task *item) {
     // The daemon disables dumpability. Reject clone3 in that phase
     // before it runs. Linux returns ENOSYS and libc retries with clone.
     bool reject_clone3 = item->role == DAEMON && native && nr == SYS_clone3;
-    if (!reject_clone3 && native && !(clone_flags(nr, a, item->tid) & CLONE_UNTRACED)
-        && (item->role == DAEMON || allowed(item, nr, a)))
+    uint64_t flags = reject_clone3 ? 0 : clone_flags(nr, a, item->tid);
+    item->clones_thread = flags & CLONE_THREAD;
+    bool launch = nr == SYS_execve || nr == SYS_execveat || nr == SYS_dup2 || nr == SYS_dup3 ||
+        nr == SYS_exit || nr == SYS_exit_group || nr == SYS_rt_sigaction ||
+        nr == SYS_rt_sigprocmask || nr == SYS_close || nr == SYS_close_range ||
+        (nr == SYS_openat && readonly(a[2])) || (nr == SYS_prlimit64 && !a[2]) || nr == SYS_getdents64;
+    if (!reject_clone3 && native && !(flags & CLONE_UNTRACED)
+        && (item->role == DAEMON ? (!item->exec_pending || launch) : allowed(item, nr, a)))
         return;
     struct user_regs_struct regs;
     if (ptrace(PTRACE_GETREGS, item->tid, 0, &regs) < 0)
@@ -293,6 +300,7 @@ static void clone_event(struct task *parent) {
     child->output = parent->output;
     memcpy(child->output_pipe, parent->output_pipe, sizeof(child->output_pipe));
     child->thread = true;
+    child->exec_pending = parent->role == DAEMON && !parent->clones_thread;
     if (parent->fork_expected) {
         child->role = CHECKER;
         child->thread = false;
@@ -361,6 +369,8 @@ int main(int argc, char **argv) {
             fail("wait for syscall");
         struct task *item = lookup(id);
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            if (item->exec_pending && !denials)
+                fail("daemon descendant exited without exec");
             if (id == root)
                 root_exit = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
             forget(item);

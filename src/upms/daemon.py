@@ -82,7 +82,7 @@ from .committer import CommitResult, Committer, CommitterBusy, derive_request_ke
 from .db import migrate
 from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
-from .index_jobs import AGE_TRIGGER, MODES, REBUILD_QUEUE_LIMIT, SPAN_TRIGGER, VERSIONS, IndexJobs, Job, worker_lock
+from .index_jobs import MODES, REBUILD_QUEUE_LIMIT, VERSIONS, IndexJobs, Job, worker_lock
 from .logged import LoggedOperations
 from .objectstore import ObjectStore, ObjectUnavailable, STAGING_EXPIRY_SECONDS
 from .process import disable_dumps
@@ -1384,19 +1384,15 @@ class Connection:
         return out.frame()
 
     def op_index_schedule(self, args: dict) -> dict:
-        spans, seconds = args.get("spans", SPAN_TRIGGER), args.get("seconds", AGE_TRIGGER)
         lane = args.get("lane")
-        if (set(args) - {"spans", "seconds", "lane"} or type(spans) is not int or not 1 <= spans <= SPAN_TRIGGER
-                or type(seconds) not in (int, float) or not 0 < seconds <= AGE_TRIGGER
-                or lane not in (None, "ordinary", "sweep")):
+        if set(args) - {"lane"} or lane not in (None, "ordinary", "sweep"):
             raise UpmsError("plan_invalid", reason="index_trigger")
         jobs = self.daemon.instance.index_jobs
         if lane is None:
-            return {"work": [job for tier in VERSIONS
-                             for job in jobs.schedule(span_trigger=spans, age_trigger=seconds, tier=tier)]}
+            return {"work": [job for tier in VERSIONS for job in jobs.schedule(tier=tier)]}
         with psycopg.connect(jobs.committer.conninfo, autocommit=True) as c:
             held = purge.held_scopes(c, jobs.tenant)
-            selected = jobs.lane(jobs.work(span_trigger=spans, age_trigger=seconds, conn=c), lane, held=held)
+            selected = jobs.lane(jobs.work(conn=c), lane, held=held)
         processing = self.daemon.processing
         processing.purge_scopes(held)
         processing.assignment(lane, selected[0]["scope"] if selected else None)
@@ -1411,7 +1407,7 @@ class Connection:
         if (set(args) - {"scope", "mode", "tier", "lane", "embedding_version", "scheduled"} or not is_id(scope)
                 or type(scheduled) is not bool or (scheduled and lane is None)
                 or mode not in MODES or tier not in tuple(VERSIONS) or lane not in (None, "ordinary", "sweep")
-                or (lane == "sweep" and mode != "append") or (tier == "A" and lane is None)
+                or (lane == "sweep" and mode == "merge") or (tier == "A" and lane is None)
                 or ("embedding_version" in args and (tier != "A" or type(version) is not int
                                                      or version not in embedding.VERSIONS))):
             raise UpmsError("plan_invalid", reason="index_job")
@@ -1428,7 +1424,7 @@ class Connection:
             lock = worker_lock(jobs.tenant, scope, tier + "/daemon")
             if not self.index_lock.execute("SELECT pg_try_advisory_lock(%s)", (lock,)).fetchone()[0]:
                 raise UpmsError("processing_deferred", reason="worker_lock")
-            self.index_job = jobs.begin(scope, mode, tier, version, due=scheduled,
+            self.index_job = jobs.begin(scope, mode, tier, version, due=scheduled, sweep=lane == "sweep",
                                         acquired=lambda: processing.transition(lane, lane))
         except BaseException as error:
             reason = error.fields.get("reason") if isinstance(error, UpmsError) else None
@@ -1505,11 +1501,15 @@ class Connection:
 
     def op_index_publish(self, args: dict) -> dict:
         job = self.index_job
-        if (job is None or set(args) - {"skipped", "failed", "deferred"} or
+        continuation = args.get("continuation")
+        if (job is None or set(args) - {"skipped", "failed", "deferred", "continuation"} or
                 any(not isinstance(items, list) or any(
                     not isinstance(item, list) or len(item) != 2 or not is_id(item[0])
                     or type(item[1]) is not int or item[1] < 0 for item in items)
-                    for items in args.values()) or ("skipped" in args and job.segment.tier != "A")):
+                    for name, items in args.items() if name != "continuation")
+                or (continuation is not None and (not isinstance(continuation, list) or len(continuation) != 3
+                    or not is_id(continuation[0]) or any(type(n) is not int or n < 0 for n in continuation[1:])))
+                or ({"skipped", "continuation"} & args.keys() and job.segment.tier != "A")):
             raise UpmsError("forbidden", reason="index_attempt")
         self.index_job = None
         self.index_staging.close()

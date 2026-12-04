@@ -167,7 +167,7 @@ SURVIVING = """
 """
 
 
-def spans(conn, tenant: str, scope: str, first: int, last: int, *, confidence=False, revision=None) -> list[Span]:
+def spans(conn, tenant: str, scope: str, first: int, last: int, *, confidence=False, revision=None, where="", bindings=(), limit=None) -> list[Span]:
     fields = ("s.revision_id, s.span_no, s.commit_position, e.payload_ref, s.byte_start,"
               " s.byte_end, s.language, s.script")
     if confidence:
@@ -181,7 +181,8 @@ def spans(conn, tenant: str, scope: str, first: int, last: int, *, confidence=Fa
     criterion = " AND s.revision_id = %s" if revision is not None else ""
     args = (tenant, scope, first, last, revision) if revision is not None else (tenant, scope, first, last)
     rows = conn.execute(
-        "SELECT " + fields + SURVIVING + criterion + " ORDER BY s.commit_position, s.revision_id, s.span_no", args)
+        "SELECT " + fields + SURVIVING + criterion + where
+        + " ORDER BY s.commit_position, s.revision_id, s.span_no LIMIT %s", (*args, *bindings, limit))
     return [Span(*row[:-1], tuple(row[-1])) if confidence else Span(*row) for row in rows]
 
 

@@ -262,7 +262,6 @@ class Scheduling(EmbeddingCase):
         first = self.capture_text("Current first span.")
         self.build(tier="A")
         pending = self.capture_text("Current second span.")
-        self.assertEqual(self.jobs.schedule(tier="A", span_trigger=1)[0]["mode"], APPEND)
         self.assertEqual(self.jobs.schedule(tier="A")[0]["mode"], APPEND)
         self.sql("UPDATE canonical.span SET committed_at = TIMESTAMPTZ '2000-01-01 00:00:00+00'"
                  " WHERE revision_id = %s", (pending,))
@@ -771,7 +770,11 @@ class RoundTwoCarry(EmbeddingCase):
         self.build(APPEND, tier="A")
         self.sql("UPDATE serving.a_body SET postings = overlay(postings placing '\\x00'::bytea"
                  " from octet_length(postings) - 8) WHERE segment_id = %s", (damaged.identity,))
-        rebuilt = self.builder().run_scheduled(self.scope, MERGE, tier="A")
+        with self.assertRaises(UpmsError):
+            self.builder().run_scheduled(self.scope, MERGE, tier="A")
+        self.assertIn(damaged.identity, {seg.identity for seg in self.descriptors()})
+        self.jobs.queue(self.scope, new_id(), "A")
+        rebuilt = self.build(REBUILD, tier="A")
         self.assertNotEqual(rebuilt.identity, damaged.identity)
         self.assertEqual({loc.revision for loc, _ in self.rows(embedding.SERVED, physical=True)}, {first, second})
 

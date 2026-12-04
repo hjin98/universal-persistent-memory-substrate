@@ -234,6 +234,10 @@ class Client:
         if operation == "index_key":
             life = 0.4 if "unit" in args else 3
             return {"key": bytes(32).hex(), "deadline": time.monotonic() + life}
+        if operation == "index_publish":
+            assert args["failed"] == [["revision", 0]]
+            assert all(ref() is None for ref in held)
+            raise UpmsError("payload_unavailable", reason="payload_integrity")
         assert operation == "index_abort"
         assert all(ref() is None for ref in held)
 
@@ -563,7 +567,7 @@ class Publication(ServingCase):
         self.put("bravo")
         self.assertEqual(self.jobs.schedule(), [{"scope": self.scope, "mode": APPEND}])
         self.build(APPEND)
-        self.assertEqual(self.jobs.schedule(span_trigger=1), [])
+        self.assertEqual(self.jobs.schedule(), [])
         self.sql("UPDATE canonical.span SET committed_at = committed_at - interval '60s'")
         self.assertEqual(self.jobs.schedule(), [])
         self.build(MERGE)

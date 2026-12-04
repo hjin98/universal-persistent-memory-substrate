@@ -449,6 +449,7 @@ MUTANTS += [
 
 # Historical perturbations superseded by D-205 B1 or the single append path.
 RETIRED = [
+    ('c10b_r2_carry_failure_not_rebuilt', 'R2-04 replaces immediate whole-scope rebuild on a failed carry with retrying a different pair.'),
     ('c9_late_compaction', 'D-205 B1 replaces the lowest-watermark age trigger. Covered data never triggers sweep or a replacement.'),
     ('c10b_a_ignores_age', 'D-205 B1 reserves age for uncovered work. See the F-04 sweep mutant for the new contract.'),
     ('c10b_r1_late_cap_refusal', 'Oversized merge pairs are excluded before the manifest. The R03 cap mutant covers this decision.'),
@@ -1096,8 +1097,8 @@ MUTANTS += [
      ["test_ML1_keyed_storage_and_citation"]),
     ('c9_body_staged_after_publish', 'T144: a build is staged before one atomic publication', 'upms/worker.py',
      [('                result = self._stage(c, seg)\n', '                result = {}\n'),
-      ('                self.client.call("index_publish", **(result or {}))\n',
-       '                self.client.call("index_publish", **(result or {}))\n'
+      ('                reply = self.client.call("index_publish", **(result or {}))\n',
+       '                reply = self.client.call("index_publish", **(result or {}))\n'
        '                self._stage(c, seg)\n')],
      ['test_T144_snapshot_and_interrupted_publication']),
     ("c9_no_manifest", "S-1: the uncertain processing row exists", "upms/index_jobs.py",
@@ -1237,7 +1238,7 @@ MUTANTS += [('c9_paths_borrow_other_streams',
  ('c9_publish_ignores_prior_set',
   "T144: a stale worker cannot publish over the winner's set",
   'upms/index_jobs.py',
-  [('            if tuple(s.identity for s in prior) != job.prior:', '            if False:')],
+  [('            if self._published_ids(c, seg.scope, tier, seg.version) != job.prior:', '            if False:')],
   ['test_T144_publication_refuses_a_changed_prior_set']),
  ('c9_publish_ignores_barrier',
   'T144: publication rechecks the bound barrier after staging',
@@ -3367,8 +3368,12 @@ MUTANTS += [
     ('c16b_disk_indexing_admitted', 'X25: indexing cannot start below the reserve', 'upms/index_jobs.py',
      [('            if self.committer.disk is not None:\n'
        '                self.committer.disk.require()\n'
-       '            if due',
-       '            if due')],
+       '            with self._snapshot() as c:',
+       '            with self._snapshot() as c:'),
+      ('            if self.committer.disk is not None:\n'
+       '                self.committer.disk.require()\n'
+       '            policy =',
+       '            policy =')],
      ['test_W18_X25_X31_disk_reserve_blocks_capture_and_indexing_but_not_restrictions']),
     ('c16b_capture_priority_ignored', 'X25: ordinary indexing defers to capture', 'upms/resources.py',
      [('if lane == "ordinary" and self.captures:', 'if False:')],
@@ -3496,8 +3501,8 @@ MUTANTS += [
     ('c16br1_publish_skips_disk_admission', 'A03: the publication owner rechecks the reserve', 'upms/index_jobs.py',
      [('            if self.committer.disk is not None:\n'
        '                self.committer.disk.require()\n'
-       '            prior,',
-       '            prior,')],
+       '            if self._published_ids',
+       '            if self._published_ids')],
      ['test_X25_publication_rechecks_capacity_after_staging_and_allows_retry']),
     ("c16br1_ingestion_walks_again", "C01: an admission reads the cached tree size",
      "upms/resources.py", [('            size = self._measured_size()\n            allocation =',
@@ -3715,8 +3720,8 @@ MUTANTS += [
     ('c10b_a_publication_bypasses_reserve', 'X25/W-18: reserve is checked after staging A', 'upms/index_jobs.py',
      [('            if self.committer.disk is not None:\n'
        '                self.committer.disk.require()\n'
-       '            prior,',
-       '            prior,')],
+       '            if self._published_ids',
+       '            if self._published_ids')],
      ['test_X25_W18_A_disk_reserve_at_begin_and_publish_preserves_old_set']),
     ("c10b_a_serves_retired_vectors", "CH-3: enforce source and rendering barriers before scoring",
      "upms/similarity.py", [('if locator.survives(surviving) and eligible(locator):', 'if eligible(locator):')],
@@ -3814,17 +3819,13 @@ MUTANTS += [
        '                    "carry": [asdict(seg) for seg in (job.carry or (index.published(conn, '
        'self.tenant, job.segment.scope, "A") if job.mode == REBUILD else ()))],')],
      ['test_X27_R02_explicit_rebuild_reembeds_every_span']),
-    ('c10b_r2_carry_failure_not_rebuilt', 'R02: a damaged carried body falls back to REBUILD', 'upms/worker.py',
-     [('if mode == MERGE and error.fields.get("reason") == "embedding_carry":', 'if False:')],
-     ['test_X27_R02_corrupt_prior_body_is_rebuilt_from_canonical_text']),
     ('c10b_r2_overcap_merge_commits', 'R03: an over-cap MERGE is refused before any commit', 'upms/index_jobs.py',
      [('sizes[left.identity] + sizes[right.identity] - 1 <= self.cap',
        'sizes[left.identity] + sizes[right.identity] - 1 >= 0')],
      ['test_X27_R03_overcap_merge_is_refused_before_any_commit']),
     ('c10b_r3_carry_keeps_plaintext', 'A01: carried plaintext is released under its lease', 'upms/worker.py',
-     [('                        del vector\n                except UpmsError:',
-       '                        self._fixture_retained_vector = vector\n'
-       '                except UpmsError:')],
+     [('                        del vector\n                except Exception:',
+       '                        self.retained_vector = vector\n                except Exception:')],
      ['test_X27_A01_carried_plaintext_is_released_before_new_inputs_are_embedded']),
     ("c10b_r3_transient_is_terminal", "A02: a transient inference failure is retried after backoff",
      "upms/label_index.py", [('            transient = reason in TRANSIENT_REASONS\n', '            transient = False\n')],
@@ -5048,8 +5049,7 @@ MUTANTS += [
        'eligible_spans(conn, tenant, scope, segment.last))')],
      ['test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads']),
     ('c16c_r1_reembed_indexed_inputs', 'F-02: append consumes only uncovered inputs', 'upms/index_jobs.py',
-     [('                _, missing = index.coverage(spans, used)',
-       '                _, missing = index.coverage(spans, () if mode == APPEND else used)')],
+     [('                        used = serving', '                        used = ()')],
      ['test_F01_split_commit_has_no_delta_after_bounded_append']),
     ('c16c_r1_writer_without_purge_lock', 'F-03: body-writing session owns the purge lock', 'upms/worker.py',
      [('            if not self._lock_scope(c, scope, tier):', '            if False:')],
@@ -5065,15 +5065,15 @@ MUTANTS += [
        'not None else [])')],
      ['test_F04_and_F09_real_sweep_favors_uncovered_and_counts_window']),
     ('c16c_r1_unbounded_batch', 'F-05: commits may split at the span bound', 'upms/index_jobs.py',
-     [('self._retryable(c, scope, tier, program, missing)[:self.batch_spans]',
-       'self._retryable(c, scope, tier, program, missing)')],
+     [('used, barrier, limit=self.batch_spans,', 'used, barrier, limit=100000,')],
      ['test_F01_split_commit_has_no_delta_after_bounded_append']),
     ('c16c_r1_restart_prefix', 'F-05: restart continues from the committed pieces', 'upms/index_jobs.py',
-     [('_, missing = index.coverage(spans, used)',
-       '_, missing = index.coverage(spans, () if mode == REBUILD else used)')],
+     [('selected = self._missing(c, scope, tier, program, used, barrier, limit=self.batch_spans,',
+       'selected = self._missing(c, scope, tier, program, () if mode == REBUILD else used, '
+       'barrier, limit=self.batch_spans,')],
      ['test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart']),
     ('c16c_r1_partial_swap', 'F-05: publish the replacement only after all bounded pieces', 'upms/index_jobs.py',
-     [('if self._retryable(c, seg.scope, tier, seg.version, remainder):', 'if False:')],
+     [('                if not complete:', '                if False:')],
      ['test_X27_rebuild_resumes_each_exact_tier_after_worker_loss_and_restart']),
     ('c16c_r1_partial_ack', 'F-05: distinguish staged progress from publication', 'upms/daemon.py',
      [('            return {"state": state}\n        finally:\n            self._leave_index_lane()',
@@ -5086,11 +5086,13 @@ MUTANTS += [
        'jobs.discard_batch(txn, previous.scope, previous.tier)')],
      ['test_F05_purge_discards_only_affected_building_piece_and_append_runs']),
     ('c16c_r1_poison_blocks_sweep', 'F-06: exhausted retry cards do not starve later spans', 'upms/index_jobs.py',
-     [('AND tier = %s AND program = %s AND attempts >= 3',
-       'AND tier = %s AND program = %s AND attempts >= 100')],
+     [('AND w.span_no = s.span_no AND w.retry_at > statement_timestamp())',
+       'AND w.span_no = s.span_no AND (w.retry_at > statement_timestamp() OR w.attempts >= 3))'),
+      ('due = " AND w.retry_at <= statement_timestamp()" if retry else ""',
+       'due = " AND w.retry_at <= statement_timestamp() AND w.attempts < 3" if retry else ""')],
      ['test_F06_poison_span_does_not_block_the_sweep']),
     ('c16c_r1_skip_due_recheck', 'F-07: a stale rebuild cannot restart the replacement', 'upms/index_jobs.py',
-     [('if due and mode not in {kind for kind, _ in self._work(c, scope, tier, program)}:',
+     [('if due and REBUILD not in {m for m,_ in self._work(c, scope, tier, program)}:',
        'if False:')],
      ['test_F07_stale_rebuild_and_append_entries_preserve_the_catalog']),
     ('c16c_r1_reserve_keeps_staged_bodies', 'F-08: disk refusal reclaims private staged bodies', 'upms/index_jobs.py',
@@ -5121,7 +5123,7 @@ MUTANTS += [
      [('            self._processing_windows(partial=True)', '            pass')],
      ['test_HC1c_upmsd_startup_and_on_demand_are_confined_from_exec']),
     ('c16c_r1_cap_does_not_split', 'X27: divide A ciphertext into bounded bodies', 'upms/worker.py',
-     [('if len(builder.body) + size > cap:', 'if False:')],
+     [('if len(builder.body) + size > cap or passages >= 256:', 'if False:')],
      ['test_X27_A_mixed_set_brute_force_atomic_rebuild_and_purge']),
     ('c16c_r1_unchecked_body_cap', 'X27: enforce the cap at publication', 'upms/index_jobs.py',
      [('if enforce_cap and refs[2] > (self.body_cap or similarity.MAX_BODY_BYTES):', 'if False:')],
@@ -5134,7 +5136,7 @@ MUTANTS += [
        '            self.check_purge(c, scope, tier)')],
      ['test_X27_A_mixed_set_brute_force_atomic_rebuild_and_purge']),
     ('c16c_r1_coerce_old_versions', 'F-12: obsolete staged bodies are discarded', 'upms/index_jobs.py',
-     [('self.discard_pieces(txn, scope, tier, other)', 'pass')],
+     [('self.discard_pieces(txn, scope, tier, obsolete)', 'pass')],
      ['test_F12_obsolete_building_version_does_not_keep_bodies']),
     ('c16c_r1_undeclared_daemon_exec', 'F-10: upmsd cannot exec an undeclared child for the check', 'upms/hostcheck.py',
      [('    def _spawn(self):\n        script =',
@@ -5207,6 +5209,69 @@ MUTANTS += [
        '            self._clean_orphans(c, seg)\n            if tier == "A":')],
      ["test_F05_purge_discards_only_affected_building_piece_and_append_runs"]),
 ]
+
+# Increment 16c-2 round two.
+MUTANTS += [
+    ('c16c_r2_retire_uncovered', 'R2-01: failed spans do not authorize retirement', 'upms/index_jobs.py',
+     [('                if not complete:', '                if not complete and not failed:')],
+     ['test_R2_01_failed_rebuild_preserves_incumbent_and_reports_failed']),
+    ('c16c_r2_completed_on_failure', 'R2-05: a failed span is not reported completed', 'upms/index_jobs.py',
+     [('outcome = "failed" if not wrote else "partial" if failed or deferred else "completed"',
+       'outcome = "completed"')],
+     ['test_R2_01_failed_rebuild_preserves_incumbent_and_reports_failed']),
+    ('c16c_r2_rebuild_keeps_delays', 'R2-01: an owner rebuild clears retry delays', 'upms/index_jobs.py',
+     [('c.execute("UPDATE serving.index_retry SET attempts=0,retry_at=\'-infinity\' WHERE '
+       'tenant_id=%s AND scope_id=%s AND tier=%s",',
+       'c.execute("UPDATE serving.index_retry SET attempts=attempts WHERE tenant_id=%s AND '
+       'scope_id=%s AND tier=%s",')],
+     ['test_R2_01_failed_rebuild_preserves_incumbent_and_reports_failed']),
+    ('c16c_r2_no_unit_key_renewal', 'R2-02: unit and source leases renew between passages', 'upms/worker.py',
+     [('if min(unit_lease.deadline, source_lease.deadline) - self.clock() < 15:', 'if False:')],
+     ['test_R2_02_megabyte_capture_renews_keys_and_continues']),
+    ('c16c_r2_ignore_continuation', 'R2-02: resume at the first unwritten passage', 'upms/worker.py',
+     [('resume = segment.scan or {}', 'resume = {}')],
+     ['test_R2_02_megabyte_capture_renews_keys_and_continues']),
+    ('c16c_r2_select_under_commit_lock', 'R2-03: choose uncovered spans outside the commit lock', 'upms/index_jobs.py',
+     [('            bound_key = key or self._ensure_key(txn, scope)',
+       '            self._missing(c, scope, tier, program, used, barrier)\n'
+       '            bound_key = key or self._ensure_key(txn, scope)')],
+     ['test_R2_03_batch_search_runs_outside_commit_lock']),
+    ('c16c_r2_retry_same_merge', 'R2-04: a failed merge advances to a different pair', 'upms/index_jobs.py',
+     [('index.covers_ref(seg, ref) for ref in cooling', 'False for ref in cooling')],
+     ['test_R2_04_failed_pair_yields_to_next_merge']),
+    ('c16c_r2_hold_upgrade_for_ordinary', 'R2-06: the sweep builds a replacement for a new version', 'upms/index_jobs.py',
+     [('work.append((REBUILD, next_span if not serving else []))', 'work.append((REBUILD, []))')],
+     ['test_R2_06_sweep_admits_upgrade_during_capture']),
+    ('c16c_r2_coalesce_new_request', 'R2: a later request invalidates a running replacement', 'upms/index_jobs.py',
+     [('            self.discard_pieces(txn, scope, tier, [seg for seg in staged\n'
+       '                                if tier != "A" or seg.version == self.served.identity])',
+       '            pass'),
+      ('if (tuple(p.identity for p in pending) != job.building or\n'
+       '                        (tier != "A" or seg.version == self.served.identity) and\n'
+       '                        _pending(c, self.tenant, seg.scope, tier) != job.requests):',
+       'if tuple(p.identity for p in pending) != job.building:')],
+     ['test_R2_rebuild_requested_mid_attempt_discards_earlier_work']),
+    ('c16c_r2_fork_without_exec', 'HC-1(c): reject a daemon fork that never execs', 'upms/hostcheck.py',
+     [('    def _spawn(self):\n        script =',
+       '    def _spawn(self):\n'
+       '        pid = os.fork()\n'
+       '        if pid == 0:\n'
+       '            os._exit(0)\n'
+       '        os.waitpid(pid, 0)\n'
+       '        script =')],
+     ['test_HC1c_upmsd_startup_and_on_demand_are_confined_from_exec']),
+    ("c16c_r2_publish_empty_failure", "R2-05: an all-failed attempt publishes no empty body", "upms/index_jobs.py",
+     [('        wrote = bool(covered or continuation or not selected)',
+       '        wrote = True')],
+     ["test_F06_poison_span_does_not_block_the_sweep"]),
+    ('c16c_r2_failed_exact_postings', 'R2-05: failed exact spans leave no retained postings', 'upms/worker.py',
+     [('attempt = type(builder)(segment)', 'attempt = builder')],
+     ['test_R2_05_failed_span_leaves_no_exact_postings']),
+    ('c16c_r2_auth_per_span', 'Search: authorize each revision once in the read snapshot', 'upms/index.py',
+     [('if caller is not None and s.revision not in readable:', 'if caller is not None:')],
+     ['test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads']),
+]
+
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:

@@ -34,6 +34,9 @@ class Segment:
     tier: str = "E1"
     span_ranges: dict | None = None
     rebuild_cut: int | None = None
+    scan: list | None = None
+    continuation: list | None = None
+    span_count: int | None = None
 
     def associated_data(self, part: str) -> str:
         return f"{self.tier.lower()}/{self.scope}/{self.first}/{self.last}/{self.key_version}/{self.version}/{part}"
@@ -105,16 +108,18 @@ class Builder:
         )
 
 
-def segments(conn, tenant, scope, tier, state):
+def segments(conn, tenant, scope, tier, state, *, details=True):
+    ranges = "span_ranges" if details else "NULL"
     return [Segment(*row) for row in conn.execute(
         "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
-        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier, span_ranges, rebuild_cut"
+        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier,"
+        f" {ranges}, rebuild_cut, scan, continuation, span_count"
         " FROM canonical.segment WHERE tenant_id = %s AND scope_id = %s AND tier = %s AND state = %s"
         " ORDER BY first_position, covered_watermark, segment_id", (tenant, scope, tier, state))]
 
 
-def published(conn, tenant, scope, tier="E1"):
-    return segments(conn, tenant, scope, tier, "published")
+def published(conn, tenant, scope, tier="E1", *, details=True):
+    return segments(conn, tenant, scope, tier, "published", details=details)
 
 
 def span_ranges(refs):
@@ -126,6 +131,11 @@ def span_ranges(refs):
         else:
             group.append([number, number + 1])
     return ranges
+
+
+def covers_ref(segment, ref):
+    revision, ordinal = ref
+    return segment.span_ranges is None or any(lo <= ordinal < hi for lo, hi in segment.span_ranges.get(revision, ()))
 
 
 def coverage(spans, segments, version=None, *, include_incompatible=False):
@@ -177,7 +187,6 @@ class Execution:
     und_share: float = 0.0
     confidence_range: tuple[float, float] | None = None
     unavailable: str | None = None
-    gaps: Part | None = None
     pruning_incident: bool = False
     pruned_segments: set[str] = field(default_factory=set)
     pruning_disabled: bool = False
@@ -193,7 +202,7 @@ class Execution:
     def absence(self) -> bool:
         return (not self.matches and not self.satisfied and self.unavailable is None and not self.pruning_disabled
                 and not self.unevaluated_spans and self.delta.status == "evaluated"
-                and self.gaps is None and all(p.status in ("evaluated", "pruned") for p in self.segments.values())
+                and all(p.status in ("evaluated", "pruned") for p in self.segments.values())
                 and (self.rendering is None or self.rendering.absence))
 
 
@@ -364,11 +373,16 @@ class Snapshot:
         # check stays out of the population, and ``stopped`` names why.
         self.stopped = None
         kept = []
+        readable = {}
         for count, s in enumerate(spans):
             if stop is not None and count % 256 == 0 and stop() is not None:
                 self.stopped = stop()
                 break
-            if (population is None or s.ref in population) and (caller is None or authz.readable(conn, caller, s.revision)):
+            if population is not None and s.ref not in population:
+                continue
+            if caller is not None and s.revision not in readable:
+                readable[s.revision] = authz.readable(conn, caller, s.revision)
+            if caller is None or readable[s.revision]:
                 kept.append(s)
         self.spans = tuple(kept)
         rendering_refs = {s.revision for s in self.spans if s.original_revision is not None}

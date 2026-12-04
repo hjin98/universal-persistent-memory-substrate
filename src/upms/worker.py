@@ -15,12 +15,11 @@ from itertools import groupby
 from threading import Condition, Event, Thread
 
 import psycopg
-from cryptography.exceptions import InvalidTag
 
 from . import config, credentials, e2, embedding, index, lexical, similarity
 from .client import IndexClient
 from .errors import UpmsError
-from .index_jobs import AGE_TRIGGER, APPEND, MERGE, REBUILD, SPAN_TRIGGER, table, worker_lock
+from .index_jobs import APPEND, MERGE, table, worker_lock
 from .objectstore import ObjectStore
 from .process import disable_dumps
 from .resources import Processing
@@ -125,9 +124,11 @@ class Worker:
                 result = self._stage(c, seg)
                 if before_publish is not None:
                     before_publish(seg)
-                if mode == MERGE and result and result.get("failed"):
-                    raise UpmsError("payload_unavailable", reason="merge_input")
-                self.client.call("index_publish", **(result or {}))
+                reply = self.client.call("index_publish", **(result or {}))
+                if reply.get("state") == "failed":
+                    if mode == MERGE:
+                        raise UpmsError("processing_deferred", reason="merge_input")
+                    return None
                 return seg
             except (OSError, ConnectionError):
                 # The publication reply can be lost after commit. Leave the staged bytes intact.
@@ -147,8 +148,9 @@ class Worker:
             return self.build(scope, mode, tier=tier, lane=lane, embedding_version=embedding_version,
                               scheduled=lane is not None)
         except UpmsError as error:
-            if mode == MERGE and error.fields.get("reason") == "embedding_carry":
-                return self.build(scope, REBUILD, tier=tier, lane=lane, embedding_version=embedding_version)
+            if mode == MERGE and error.fields.get("reason") == "merge_input":
+                return self.build(scope, MERGE, tier=tier, lane=lane, embedding_version=embedding_version,
+                                  scheduled=lane is not None)
             raise
 
     def _stage(self, conn, segment):
@@ -158,7 +160,10 @@ class Worker:
             else:
                 parts, failed = self._seal(conn, segment, watchdog)
                 result = {"failed": failed} if failed else {}
-        self._insert_body(conn, segment, parts)
+        blocked = result.get("failed", []) + result.get("deferred", [])
+        selected = sum(hi - lo for runs in (segment.span_ranges or {}).values() for lo, hi in runs)
+        if parts is not None and (not blocked or len(blocked) < selected or result.get("continuation")):
+            self._insert_body(conn, segment, parts)
         return result
 
     def _insert_body(self, conn, segment, parts):
@@ -183,37 +188,39 @@ class Worker:
             spans = list(group)
             if unit in excluded:
                 continue
-            unit_lease = self._lease(unit)
-            watchdog.hold(index_lease, unit_lease)
             try:
+                unit_lease = self._lease(unit)
+                watchdog.hold(index_lease, unit_lease)
                 text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
-            except UpmsError as error:
-                if segment.span_ranges is None or not self._bad_payload(error):
-                    raise
+                fields = self._fields(unit, lambda: unit_lease.use(self.clock)) if segment.tier == "E2" else None
+            except Exception:
                 failed.extend(list(span.ref) for span in spans)
-                del unit_lease
-                watchdog.hold(index_lease)
                 continue
-            if segment.tier == "E2":
-                if self.clock() >= index_lease.deadline:
-                    del index_lease
-                    watchdog.hold(unit_lease)
-                    index_lease = self._lease()
-                    watchdog.hold(index_lease, unit_lease)
-                self._extract(builder, spans, text, unit_lease, index_lease)
-            else:
-                for span in spans:
-                    tokens = lexical.analyze_span(span, text)
-                    unit_lease.use(self.clock)
+            finally:
+                watchdog.hold(index_lease)
+            for span in spans:
+                attempt = type(builder)(segment)
+                try:
                     if self.clock() >= index_lease.deadline:
-                        del index_lease
-                        watchdog.hold(unit_lease)
                         index_lease = self._lease()
-                        watchdog.hold(index_lease, unit_lease)
-                    builder.add(span, tokens, index_lease.use(self.clock))
-                    index_lease.use(self.clock)
+                    watchdog.hold(index_lease, unit_lease)
+                    key = index_lease.use(self.clock)
+                    if fields is None:
+                        attempt.add(span, lexical.analyze_span(span, text), key)
+                    else:
+                        for kind, value, ref, locator in e2.sources([span], text, fields):
+                            attempt.add(kind, value, ref, locator, key)
                     unit_lease.use(self.clock)
-                    del tokens
+                    index_lease.use(self.clock)
+                except Exception:
+                    failed.append(list(span.ref))
+                else:
+                    for term, entries in attempt.postings.items():
+                        if fields is None:
+                            builder.postings[term].update(entries)
+                        else:
+                            builder.postings[term].extend(entries)
+                    builder.span_count += 1
             del text, unit_lease
             watchdog.hold(index_lease)
         if self.clock() >= index_lease.deadline:
@@ -226,10 +233,6 @@ class Worker:
         del index_lease
         return parts, failed
 
-    @staticmethod
-    def _bad_payload(error):
-        return error.code == "payload_unavailable" and error.fields.get("reason") in ("payload_integrity", "integrity")
-
     def _seal_a(self, conn, segment, watchdog):
         model = self.model.get()
         version = next(v for v in embedding.VERSIONS.values() if v.identity == segment.version)
@@ -241,6 +244,9 @@ class Worker:
         units = {span.revision: span for span in selected}
         owned = {(span.revision, span.number) for span in selected}
         skipped, failed, deferred = [], [], []
+        continuation = None
+        passages = 0
+        resume = segment.scan or {}
         if plan["carry"]:
             surviving = {span.ref for span in lexical.spans(conn, self.tenant, segment.scope, 1, segment.last)
                          if span.revision not in plan["excluded"]}
@@ -256,50 +262,61 @@ class Worker:
                         if locator.survives(surviving):
                             builder.add(locator, vector, key.use(self.clock))
                         del vector
-                except UpmsError:
-                    raise UpmsError("payload_unavailable", reason="embedding_carry") from None
+                except Exception:
+                    return None, {"failed": [list(span.ref) for span in selected
+                                              if index.covers_ref(previous, span.ref)]}
                 finally:
                     parts = prior_key = key = None
                     watchdog.hold()
         for i, unit in enumerate(plan["selected"] if not plan["carry"] else ()):
             current = None
-            unit_refs = [list(span.ref) for span in selected if span.revision == unit]
-            key = self._lease()
+            unit_refs = [span.ref for span in selected if span.revision == unit]
+            broken = set()
             try:
+                key = self._lease()
                 for locator, text, headings, channel, check in self._embedding_inputs(
-                        units[unit], model, version, watchdog, key):
+                        units[unit], model, version, watchdog, lambda: key):
                     owner = (unit, 0 if locator.rendering is not None else locator.spans[0][0])
-                    if owner not in owned:
+                    if owner not in owned or owner in broken or locator.chunk < resume.get(f"{unit}/{owner[1]}", 0):
                         continue
-                    if self._overlong_rendering(model, text, channel, headings, version, locator):
-                        skipped.append([unit, locator.chunk])
-                        continue
-                    size = similarity.sealed_size(locator)
                     if owner != current:
                         current = owner
                         start, count = len(builder.body), builder.count
-                    if len(builder.body) + size > cap:
+                    try:
+                        if self._overlong_rendering(model, text, channel, headings, version, locator):
+                            skipped.append([unit, locator.chunk])
+                            continue
+                        size = similarity.sealed_size(locator)
+                        if 1 + size > cap:
+                            raise UpmsError("processing_deferred", reason="embedding_segment_full")
+                        if len(builder.body) + size > cap or passages >= 256:
+                            if builder.count > count:
+                                continuation = [*owner, locator.chunk]
+                            rest = set(plan["selected"][i+1:])
+                            deferred = [list(span.ref) for span in selected if span.revision in rest or
+                                        (span.revision == unit and span.number >= owner[1]
+                                         and span.ref not in broken)]
+                            break
+                        if key.deadline - self.clock() < 15:
+                            key = self._lease()
+                        check()
+                        vector = model.passage(text, channel, headings, version)
+                        passages += 1
+                        check()
+                        builder.add(locator, vector, key.use(self.clock))
+                        del vector
+                    except Exception:
                         del builder.body[start:]
                         builder.count = count
-                        rest = set(plan["selected"][i+1:])
-                        deferred = [list(span.ref) for span in selected if span.revision in rest or
-                                    (span.revision == unit and span.number >= owner[1])]
-                        if start == 1:
-                            failed.append(list(owner))
-                            deferred.remove(list(owner))
-                        break
-                    vector = model.passage(text, channel, headings, version)
-                    check()
-                    builder.add(locator, vector, key.use(self.clock))
-                    key.use(self.clock)
-                    del vector
-            except UpmsError as error:
-                if not self._bad_payload(error):
-                    raise
-                failed.extend(unit_refs)
+                        broken.add(owner)
+            except Exception:
+                if current is not None:
+                    del builder.body[start:]
+                    builder.count = count
+                broken.update(ref for ref in unit_refs if current is None or ref[1] >= current[1])
             finally:
-                del key
                 watchdog.hold()
+            failed.extend(map(list, sorted(broken)))
             if deferred:
                 break
         lease = self._lease()
@@ -309,7 +326,7 @@ class Worker:
         completed = {span.revision for span in selected if list(span.ref) not in failed + deferred}
         skipped = [item for item in skipped if item[0] in completed]
         return parts, {field: value for field, value in (("skipped", skipped), ("failed", failed),
-                                                         ("deferred", deferred)) if value}
+                                                         ("deferred", deferred), ("continuation", continuation)) if value}
 
     @staticmethod
     def _overlong_rendering(model, text, channel, headings, version, locator):
@@ -317,20 +334,25 @@ class Worker:
                 len(model.tokenizer.encode(model.passage_input(text, channel, headings, version)).ids)
                 > embedding.MODEL_LIMIT)
 
-    def _embedding_inputs(self, span, model, version, watchdog, segment_lease=None):
+    def _embedding_inputs(self, span, model, version, watchdog, segment_key):
         unit = span.revision
         unit_lease = self._lease(unit)
         watchdog.hold(unit_lease)
         fields = self._fields(unit, lambda: unit_lease.use(self.clock))
         original = fields["revision"]
         source_lease = unit_lease if original == unit else self._lease(original)
-        watchdog.hold(unit_lease, source_lease, *([segment_lease] if segment_lease is not None else []))
+        watchdog.hold(unit_lease, source_lease, segment_key())
         raw = lexical.payload(self.store, self.tenant, fields["payload"], source_lease, self.clock)
         channel = fields.get("channel")
 
         def check():
+            nonlocal unit_lease, source_lease
             unit_lease.use(self.clock)
             source_lease.use(self.clock)
+            if min(unit_lease.deadline, source_lease.deadline) - self.clock() < 15:
+                unit_lease = self._lease(unit)
+                source_lease = unit_lease if original == unit else self._lease(original)
+            watchdog.hold(unit_lease, source_lease, segment_key())
 
         for locator, text, headings in similarity.vector_inputs(
                 model, raw, original, fields["spans"], channel, version,
@@ -352,25 +374,6 @@ class Worker:
             offset = page["next_offset"]
         return json.loads(encoded)
 
-    def _extract(self, builder, spans, text, unit_lease, index_lease):
-        try:
-            encoded = bytearray()
-            offset = 0
-            while offset is not None:
-                unit_lease.use(self.clock)
-                index_lease.use(self.clock)
-                page = self.client.call("index_fields", unit=spans[0].revision, offset=offset)
-                encoded.extend(bytes.fromhex(page["chunk"]))
-                offset = page["next_offset"]
-            fields = json.loads(encoded)
-            for kind, value, ref, locator in e2.sources(spans, text, fields):
-                builder.add(kind, value, ref, locator, index_lease.use(self.clock))
-            builder.span_count += len(spans)
-            unit_lease.use(self.clock)
-            index_lease.use(self.clock)
-        except (InvalidTag, ValueError, TypeError, KeyError):
-            raise UpmsError("payload_unavailable", reason="extraction_input") from None
-
 
 def _serve_lane(cfg, lane, stop=None, model=None):
     store = None
@@ -382,7 +385,7 @@ def _serve_lane(cfg, lane, stop=None, model=None):
             try:
                 with IndexClient(cfg.socket, places) as client:
                     worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client, admit_staging=True, model=model)
-                    response = client.call("index_schedule", spans=SPAN_TRIGGER, seconds=AGE_TRIGGER, lane=lane)
+                    response = client.call("index_schedule", lane=lane)
                     for job in response["work"]:
                         try:
                             worked |= worker.run_scheduled(**job, lane=lane) is not None
