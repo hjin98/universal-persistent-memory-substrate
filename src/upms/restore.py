@@ -1165,6 +1165,11 @@ def _resolve_serialized(ops: LoggedOperations, *, owner: str, position: int, cho
         decision = ops.log.resolved().get(position)
         if decision is not None and decision.body["kind"] == "disposition":
             return {"disposition": decision.body, "repeated": True}
+        old = ops.log.entry(position)
+        if choice == "reissue" and old is not None and _needs_deletion_confirmation(old.body) \
+                and "targets" not in old.body["replayable_state"]:
+            # A repeated confirmation names no targets: the first one scheduled the deletion.
+            raise UpmsError("unsupported_in_slice", reason="reissue_duplicate_confirmation")
     r = ops.run(principal=owner, request_id=rid, operation="restore_resolution", args=args)
     out = {"resolution": r}
     if r.outcome == "committed" and choice == "reissue":

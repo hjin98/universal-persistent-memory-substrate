@@ -5174,8 +5174,25 @@ MUTANTS += [
       ("            if self._head > self._offsite_head:\n                self.flush_pending()\n", "")],
      ["test_F03_outage_does_not_duplicate_due_parts"]),
     ("c16c5_r1_unstable_due_request", "F-03: the scheduled operation keeps its identity during outage",
-     "upms/purge.py", [('request_id=f"{identity}:{operation}"', 'request_id=f"{identity}:{operation}:{new_id()}"')],
+     "upms/purge.py", [("request_id=attempt, operation=operation", "request_id=new_id(), operation=operation")],
      ["test_F03_inline_due_operation_reuses_the_request"]),
+]
+
+
+# Independent review of increment 16c-5, round two.
+MUTANTS += [
+    ("c16c5_r2_one_request_for_ever", "F-16C5R1-01: a result that is no commit ends only its attempt",
+     "upms/purge.py", [("        del self._attempts[identity, operation]\n", ""),
+                       ('f"{identity}:{operation}:{new_id()}"', 'f"{identity}:{operation}"')],
+     ["test_F16C5R1_01_set_aside_retries_due_barrier",
+      "test_F16C5R1_01_voided_barrier_retries_after_change_is_undone"]),
+    ("c16c5_r2_horizon_of_one_database", "F-16C5R1-02: the rewrite needs the cluster's horizon",
+     "upms/db/migrations/0032_physical_custody.sql",
+     [("backend_xmin IS DISTINCT FROM backend_xid FROM", "false FROM")],
+     ["test_F16C5R1_02_rewrite_refuses_cluster_writer_and_stale_snapshot"]),
+    ("c16c5_r2_stage_expires_before_reissue", "D4 §14.4: the staged text lives until the new request has a result",
+     "upms/lifecycle.py", [(" or _awaits_reissue(ops, e, decided)", "")],
+     ["test_correction_stage_survives_disposition_until_child_is_decided"]),
 ]
 
 

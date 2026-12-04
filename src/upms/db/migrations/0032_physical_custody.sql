@@ -38,6 +38,14 @@ BEGIN
      OR EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = current_database()) THEN
     RETURN false;
   END IF;
+  -- The horizon counts the transactions of every database. It is clear only if
+  -- this backend's snapshot begins at its own transaction.
+  PERFORM pg_current_xact_id();
+  PERFORM pg_stat_clear_snapshot();
+  IF (SELECT backend_xmin IS DISTINCT FROM backend_xid FROM pg_stat_activity
+      WHERE pid = pg_backend_pid()) THEN
+    RETURN false;
+  END IF;
   CLUSTER canonical.key_inventory USING key_inventory_pkey;
   CLUSTER upms_meta.lifecycle_stage USING lifecycle_stage_pkey;
   CLUSTER canonical.context_frame USING context_frame_pkey;

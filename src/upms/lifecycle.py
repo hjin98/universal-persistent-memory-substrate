@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from . import authz, canonical, capture, checkpoint, coordination, crypto, reads, release, rendering
 from . import mirror
+from .committer import request_ref
 from .errors import UpmsError
 from .objectstore import ObjectUnavailable
 from .ids import is_id, new_id
@@ -515,12 +516,24 @@ def _copy_spans(txn, target, revision, offsets):
                 number += 1
 
 
+def _awaits_reissue(ops, entry, decided):
+    """Whether the owner chose to re-issue the entry and the new request has no result yet (§14.4)."""
+    disposition = decided[entry.position].body
+    if disposition["kind"] != "disposition" or disposition["choice"] != "reissue":
+        return False
+    committer, principal = ops.committer, entry.body["request_binding"]["principal"]
+    child = ops.log.entry(disposition["resolution"]).body["replayable_state"]["reissue_request"]
+    ref = request_ref(committer.request_key, committer.tenant_id, principal, child).hex()
+    with psycopg.connect(committer.conninfo, autocommit=True) as conn:
+        return committer.stored(conn, {"principal": principal, "request_ref": ref}) is None
+
+
 def expire_stages(ops):
     """Keep preparation only for operations whose outcome the log still needs."""
     with ops._lock:
         decided = ops.log.resolved()
-        pending = [ref for e in ops.log.entries() if e.position not in decided
-                   and e.body["kind"] in ("correction", "redaction")
+        pending = [ref for e in ops.log.entries() if e.body["kind"] in ("correction", "redaction")
+                   and (e.position not in decided or _awaits_reissue(ops, e, decided))
                    for ref in [e.body["replayable_state"].get("replacement")] if ref is not None]
         committer = ops.committer
         def expire(txn):

@@ -338,6 +338,7 @@ class Controller:
         self.report_error = report_error
         self.hook = hook
         self._key_cursor = ("", 0)
+        self._attempts = {}     # (deletion, operation): the request whose result is still due
         self._custody_cursor = ""
         self._due_cursor = (None, "")
 
@@ -435,8 +436,11 @@ class Controller:
         if changed:
             args["reason_class"] = "preview_changed"
         operation = "deletion_cancel" if changed else "deletion_barrier"
-        result = self.ops.run(principal=caller.principal, request_id=f"{identity}:{operation}",
-                              operation=operation, args=args)
+        # One identity while the attempt or its decision is unsent, so a retry reuses its log parts.
+        # A terminal result ends the attempt; if it was no commit, the deletion is still due.
+        attempt = self._attempts.setdefault((identity, operation), f"{identity}:{operation}:{new_id()}")
+        result = self.ops.run(principal=caller.principal, request_id=attempt, operation=operation, args=args)
+        del self._attempts[identity, operation]
         if result.outcome == "void" and result.result.get("error") not in ("preview_changed", "revision_conflict"):
             raise UpmsError(result.result["error"])
 

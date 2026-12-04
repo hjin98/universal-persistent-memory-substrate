@@ -360,11 +360,16 @@ def _restore_owner(client, args):
             if not (args.set_aside or args.reissue):
                 raise UpmsError("plan_invalid", reason="restore_resolution_choice")
             offer = client.call("restore_resolve", position=position, **fields)
+            kind = offer["kind"]
             print(json.dumps(offer, sort_keys=True), flush=True)
             while "target_offset" in offer:
                 offer = client.call("restore_resolve", position=position, target_offset=offer["target_offset"],
                                     **fields)
                 print(json.dumps(offer, sort_keys=True), flush=True)
+            if args.set_aside and kind in ("correction", "redaction"):
+                print("Setting this entry aside applies neither the correction nor the redaction. The original stays"
+                      " in force, and its text can be served again once its payload is available. To change that,"
+                      " correct, redact or delete it by a new request.", flush=True)
             if not _approved("Resolve this entry?"):
                 return 0
             choice = "set_aside" if args.set_aside else "reissue"
