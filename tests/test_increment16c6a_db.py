@@ -1601,3 +1601,181 @@ class AuditBudget(test_increment11e_db.RetrievalFixture):
         self.assertEqual(env["error"], {"error": "position_unsatisfied", "reason": "search_projection_changed"})
         self.assertIsNone(result)
         self.assertIsNone(text)
+
+
+class ResidualAudit(test_increment11e_db.RetrievalFixture):
+    def test_X14_two_tag_deletion_and_key_offers_match_the_absent_world(self):
+        label = word()
+        allowed_tag, missing_tag = "x14-allowed", "x14-missing"
+        selection = {"plan": {"tag": allowed_tag}}
+        visible = self.own("Eligible deletion fixture.")
+        self.sql("UPDATE canonical.record SET restriction_tags = ARRAY[%s] WHERE revision_id = %s",
+                 (allowed_tag, visible))
+        peer = self.create(key=label + " visible")["revision_id"]
+        absent = new_id()
+
+        def answers(ref):
+            out = self.send(self.mcp, "delete_preview", targets=[ref], request_id=new_id())
+            refusal = (self.envelope(out)["error"], out["result"], out["content"])
+            _, items, pages = self.preview(selection, self.mcp)
+            _, offer = self.offer(key=label)
+            offer.pop("offer_id")
+            return refusal, (items, pages), offer
+
+        rules = {allowed_tag: lambda _: True, missing_tag: lambda _: False}
+        with patch.dict(authz.TAG_SEMANTICS, rules), patch.object(self.inst.committer, "label_model", None):
+            before = answers(absent)
+            refusal, (items, pages), offer = before
+            self.assertEqual(refusal, ({"error": "not_found_or_unauthorized"}, None, None))
+            self.assertEqual([item["revision_id"] for item in items], [visible])
+            self.assertEqual(pages, 1)
+            self.assertEqual([item["revision_id"] for item in offer["similar_open_records"]], [peer])
+            hidden = self.own("Restricted deletion fixture.")
+            other = self.create(key=label + " restricted")["revision_id"]
+            self.sql("UPDATE canonical.record SET restriction_tags = ARRAY[%s,%s] WHERE revision_id = ANY(%s)",
+                     (allowed_tag, missing_tag, [hidden, other]))
+            after = answers(hidden)
+            for surface, control, protected in zip(("explicit deletion", "plan deletion", "key offer"), before, after,
+                                                     strict=True):
+                with self.subTest(surface=surface):
+                    self.assertEqual(protected, control)
+            with patch.dict(authz.TAG_SEMANTICS, {missing_tag: lambda _: True}):
+                _, items, _ = self.preview(selection, self.mcp)
+                self.assertEqual({item["revision_id"] for item in items if item["effect"] == "target"},
+                                 {visible, hidden, other})
+                _, offer = self.offer(key=label)
+                self.assertEqual({item["revision_id"] for item in offer["similar_open_records"]}, {peer, other})
+
+    @patch.object(search, "_query_vector", return_value=(None, "model_unbound", 0))
+    def test_Q2_2_lexical_rank_uses_the_best_alternative_once(self, _query):
+        query, alternative = word(), word()
+        # Both terms have the same document frequency and every hit has one occurrence
+        # in an equal-length span. Only the dual hit would benefit from adding scores.
+        secondary = self.put(f"{alternative} " + "f" * len(query))
+        dual = self.put(f"{query} {alternative}")
+        primary = self.put(f"{query} " + "f" * len(alternative))
+        self.build()
+        for term, order in ((query, [primary, dual]), (alternative, [dual, secondary])):
+            single, _ = self.visible_search(term)
+            self.assertEqual(single["groups"]["exact"], order)
+        both, _ = self.visible_search(query, alternatives=[alternative])
+        self.assertEqual(both["groups"]["exact"], [primary, dual, secondary])
+        item, = [item for item in both["items"] if item["revision_ref"] == dual]
+        self.assertEqual({route["member"] for route in item["exact_facts"]["route_matches"]},
+                         {"query_text", "alternative:1"})
+
+    def test_Q3_3_mid_evaluation_terminal_group_pages_and_reissues_only_at_end(self):
+        from .test_increment11a_db import REAL_CAPS
+
+        term = word()
+        body = f"The fixture contains {term}."
+        source = self.put(body)
+        for i in range(7):
+            receipt = self.envelope(self.send(
+                self.mcp, "add_rendering", request_id=new_id(), of_revision=source, of_span=0,
+                declarations=NONE, edits=[{"insert_at": len(body), "text": f" note {i} {term}",
+                                          "link_ref": source, "basis": "Authored clarification"}]))
+            self.assertIsNone(receipt["error"])
+        (cut,), = self.sql("SELECT committed_at::text FROM canonical.record WHERE revision_id = %s", (source,))
+        native = self.jobs.evaluate
+        now = [0.0]
+        stopped = []
+
+        def evaluate(snapshot, plan, *, stop):
+            def budget(matches=()):
+                if len(matches) == 5 and now[0] == 0.0:
+                    # E1 has already finished the original route when the rendering route stops.
+                    stopped.append({source, *(ref[0] for ref in matches)})
+                    now[0] = 2.0
+                return stop(matches)
+            return native(snapshot, plan, stop=budget)
+
+        task = "terminal-group"
+        opts = {"query_text": term, "consequence_class": "recall", "page_size": 1, "task_ref": task,
+                "filters": {"time": {"axis": "commit", "from": cut}}}
+        released = []
+        with patch.dict(search.CLASS_CAPS, REAL_CAPS), \
+                patch.object(search, "time", SimpleNamespace(monotonic=lambda: now[0])), \
+                patch.object(search, "FIRST_BLOCK_ITEMS", 3), patch.object(search, "CANDIDATE_CAP", 3), \
+                patch.object(self.jobs, "evaluate", side_effect=evaluate):
+            for page in range(3):
+                now[0] = 0.0
+                env, result, _ = self.search(**opts)
+                self.assertIsNone(env["error"])
+                self.assertEqual(env["status"], "budget_limited")
+                execution = result["coverage"]["execution"]
+                self.assertEqual(execution["total"], {"value": 3, "unit": "item", "status": "lower_bound"})
+                self.assertIn("work_budget", execution["events"])
+                self.assertIn("candidate_cap", execution["events"])
+                trim, = [part for part in execution["skipped"]
+                         if part["part"] == "checked candidates after the cap"]
+                self.assertEqual(trim["candidates"], 3)
+                ref, = result["groups"]["exact"]
+                released.append(ref)
+                token = result["continuation_token"]
+                if page < 2:
+                    self.assertIsNotNone(token)
+                    self.assertFalse(any("plan_ref" in call["args"] for call in env["next_calls"]))
+                    self.assertEqual(len(env["next_calls"]) + env.get("next_calls_omitted", 0), 1)
+                    opts = {"continuation_token": token, "task_ref": task}
+                else:
+                    self.assertIsNone(token)
+                    call, = env["next_calls"]
+                    self.assertEqual(call["args"], {"plan_ref": result["plan_ref"],
+                                                    "consequence_class": "explanation", "task_ref": task})
+        self.assertEqual([len(match_set) for match_set in stopped], [6, 6, 6])
+        self.assertEqual(len(set(released)), 3)
+        self.assertTrue(set(released) <= set.intersection(*stopped))
+
+    def test_Q3_4_shrunk_first_window_releases_each_owed_proposal_once(self):
+        import numpy as np
+
+        term = word()
+        exact = [self.put(f"Exact {term} fixture {i}.") for i in range(5)]
+        proposals = [self.put(f"Similarity-only fixture {i}.") for i in range(3)]
+        (cut,), = self.sql("SELECT committed_at::text FROM canonical.record WHERE revision_id = %s", (exact[0],))
+        self.build()
+        vector = np.zeros(embedding.DIMENSIONS, dtype="<f4")
+        vector[0] = 1.0
+        with patch.object(self.model_binding.get(), "passage", return_value=vector):
+            self.build(tier="A")
+
+        native = self.jobs.evaluate
+        clock = [0.0]
+
+        def expire(snapshot, plan, *, stop):
+            def budget(*args):
+                clock[0] = 100.0
+                return stop(*args)
+            return native(snapshot, plan, stop=budget)
+
+        task = "shrunk-proposals"
+        with patch.object(search, "FIRST_BLOCK_ITEMS", 4), patch.object(search, "CANDIDATE_CAP", 2), \
+                patch.object(search, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+                patch.object(embedding, "request_vector", return_value=vector) as inference:
+            with patch.object(self.jobs, "evaluate", side_effect=expire):
+                first, _ = self.visible_search(term, page_size=2, task_ref=task,
+                                               filters={"time": {"axis": "commit", "from": cut}})
+            self.assertEqual(first["groups"], {"exact": [], "similarity_only": []})
+            self.assertEqual(first["coverage"]["execution"]["similarity"]["reason"], "work_budget")
+            inference.assert_not_called()
+            seen_exact, seen_proposed, later = [], [], set()
+            window = first
+            while window["continuation_token"] and self.bounded():
+                clock[0] = 0.0
+                token = window["continuation_token"]
+                decoded = tokens.verify(self.inst.server_key, token, kind="continuation", tenant=self.tenant,
+                                        principal=self.ids["owner"], bind=self.mcp.session_id)
+                window, _ = self.visible_search(term, continuation_token=token, task_ref=task)
+                seen_exact.extend(window["groups"]["exact"])
+                seen_proposed.extend(window["groups"]["similarity_only"])
+                similarity = window["coverage"]["execution"]["similarity"]
+                if decoded.extra["c"] is None:
+                    self.assertEqual(similarity["status"], "evaluated")
+                else:
+                    later.add(tuple(decoded.extra["c"]))
+                    self.assertEqual(similarity["status"], "first_window_only")
+                    self.assertEqual(window["groups"]["similarity_only"], [])
+        self.assertEqual(sorted(seen_exact), sorted(exact))
+        self.assertEqual(sorted(seen_proposed), sorted(ref + ":0" for ref in proposals))
+        self.assertGreaterEqual(len(later), 2)

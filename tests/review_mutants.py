@@ -5816,6 +5816,24 @@ MUTANTS += [
      ["test_ORD_1_served_configuration_one_orders_real_hits_by_rrf_groups"]),
 ]
 
+MUTANTS += [
+    ("c16c6a_r3_any_tag_preview_or_offer", "X14 require every tag for deletion and key offers", "upms/authz.py",
+     [("return all(tag in TAG_SEMANTICS and TAG_SEMANTICS[tag](caller) for tag in tags)",
+       "return not tags or any(tag in TAG_SEMANTICS and TAG_SEMANTICS[tag](caller) for tag in tags)")],
+     ["test_X14_two_tag_deletion_and_key_offers_match_the_absent_world"]),
+    ("c16c6a_r3_sum_alternative_ranks", "Q2-2 one lexical group uses the best member", "upms/search.py",
+     [("lexical_rank = max(hit.members.values(), default=0.0)", "lexical_rank = sum(hit.members.values())")],
+     ["test_Q2_2_lexical_rank_uses_the_best_alternative_once"]),
+    ("c16c6a_r3_early_terminal_reissue", "Q3-3 a terminal window offers reissue only on its final page",
+     "upms/search.py",
+     [("if cont is None and outcome.terminal and larger is not None:",
+       "if outcome.terminal and larger is not None:")],
+     ["test_Q3_3_mid_evaluation_terminal_group_pages_and_reissues_only_at_end"]),
+    ("c16c6a_r3_drop_owed_proposals", "Q3-4 a shrunk first window receives its cut proposals", "upms/search.py",
+     [('owe = outcome.proposals_owed and extra.get("c") is None', 'owe = False')],
+     ["test_Q3_4_shrunk_first_window_releases_each_owed_proposal_once"]),
+]
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
