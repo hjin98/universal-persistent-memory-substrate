@@ -707,6 +707,18 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Retrieval_Bench_Plan_Candidate_1_9.md` | Bench plan candidate | Real-session results descriptive; proposed, review requested |
 | `UPMS_Retrieval_Bench_Plan_Candidate_1_9_Change_History.md` | Change map | From its predecessor candidate |
 | `UPMS_Review_Request_D207_Package_Independent_2.md` | Review request (to Astra) | The D-207 package, round two |
+| `UPMS_D207_Package_Independent_2_Astra_Review.md` | Review record (OpenAI Astra) | **NO-PASS** for D2 1.17 (the reported set has no coverage) and for evidence 1.78, D4 0.76 and bench plan 1.9 (the attempt's level); the first round's other findings repaired |
+| `UPMS_Retrieval_Method_D2_Candidate_1_18.md` | D2 candidate 1.18 | §10.8 reports no interval; proposed, review requested |
+| `UPMS_Retrieval_Method_D2_Candidate_1_18_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_79.md` | Evidence specification candidate | Evidence 1.79: the attempt's level; improvement by the test; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_79_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_77.md` | D4 specification candidate | References only; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_77_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_10.md` | Bench plan candidate | The attempt's level; proposed, review requested |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_10_Change_History.md` | Change map | From its predecessor candidate |
+| `UPMS_Architecture_Manual_Review_Candidate_6_34.md` | Core candidate (proposed D3) | Core 6.34: §15.2's improvement condition by the paired test; proposed, review requested |
+| `UPMS_Architecture_Manual_Candidate_6_34_Change_History.md` | Change history A.44 | Core 6.33 → 6.34 |
+| `UPMS_Review_Request_D207_Package_Independent_3.md` | Review request (to Astra) | The D-207 package, round three |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review.md` | Review record (Claude) | **NO-PASS** for the study machinery (16c-1, written by Sol) at `eee9807`: three High findings on the gate's baseline choice, a correction question only UPMS could answer, and a corpus one name lookup answers; 13 Medium, 2 Low; repairs with Sol |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review_2.md` | Review record (Claude) | **NO-PASS** for 16c-1 at `e77019a`: 14 of 18 findings closed; questions use words UPMS never captures (High), five further findings; repairs with Sol |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review_3.md` | Review record (Claude) | **NO-PASS** for 16c-1 at `ef8cf15` on three small repairs, with no further round needed: a failing generate purpose, limits missing from the README, bench paraphrases that share words |
