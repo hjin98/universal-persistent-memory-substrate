@@ -129,23 +129,26 @@ No product witness, model, judge, human adjudication, or study ran.
 | r2_short_seed_accepted | `tests.test_study_plant.PlantCases.test_6_3_short_master_seeds_refused_and_scopes_exclusive` | pass | killed |
 | r2_fact_scopes_shared | `tests.test_study_plant.PlantCases.test_6_3_short_master_seeds_refused_and_scopes_exclusive` | pass | killed |
 | r2_whole_record_cost_ignored | `tests.test_study_kstar.KStarCases.test_6_4_whole_record_may_be_cheaper_than_disjoint_slices` | pass | killed |
+| r3_development_generate_demands_held_out_minimum | `tests.test_study_plant.IsolationCases.test_6_6_comparative_generate_defaults_to_development` | pass | killed |
+| r3_unqualified_pass_label | `tests.test_study_analysis.ComparativeCases.test_6_6_positive_negative_and_null` | pass | killed |
+| r3_paraphrase_compared_to_span_only | `tests.test_study_plant.PlantCases.test_6_10_bench_paraphrases_disjoint_from_whole_target` | pass | killed |
 
-**123/123 killed.** 84/84 targeted controls passed.
+**126/126 killed.** 87/87 targeted controls passed.
 
 ## Files under test
 
-- `1ab166aa829d3c8ef07a1f32e6bb440eda4e1bd7bd6c15b2b58b1805f0272215` `tools/study/__main__.py`
-- `02e2c2a7e4f74fe943441e016e4dca07eca8641c16aafc23b88c2841a68672bb` `tools/study/analysis.py`
+- `56b0e8002ec1ea80cdec0b10a70d5d3581065c73fc36c9bc940d302159e408a2` `tools/study/__main__.py`
+- `aa1d812aa8cc87228f72814792a661849989197ca3906364d72a3fa492ecd3b0` `tools/study/analysis.py`
 - `521c51ae73998e293ce2d5a51d1410e188a7a843e3d0879e07c84c27c6ebe565` `tools/study/diagnostics.py`
 - `69f029374a79e3cda815ae915e0323109f3499fd67adcab0ca690b799b2c3a73` `tools/study/isolation.py`
 - `7cf328ef9e7e770b47fe6f545248960718abf97115c9fa02a596d4be0e2d649c` `tools/study/kstar.py`
-- `cb8056b467dc836959d1d41f0063dac844d4b668ccdd18d011dfd0cdae54ffa0` `tools/study/mutants.py`
-- `6a525362e876f66e8f172f6edbef5f213e5e358cab8bb26386ae7a0fed00db2e` `tools/study/plant.py`
+- `fc2f14030e00ffd57a2bd3a34bb8eae26e0e0490abc10d640e824dccd1baad61` `tools/study/mutants.py`
+- `93a8c5bbf39cab0f4f143522403a18fcd329ee6f691340c640b4bce49c4e0355` `tools/study/plant.py`
 - `5cda49af55711e48141e54e1865b48c6fed058200244b0515e9ca10b205e9849` `tools/study/qualification.py`
 - `f65739613abb608ef694c7b6a521b40bc78dd64c9d6f86199be643c6b42526ca` `tools/study/records.py`
 - `59d7fa864e6df46c7bbe2e09a36044efb8f873543ecece54ef59dff1c935917e` `tools/study/reports.py`
-- `e1d15e303fa74c3227fa18f5fb43e74bc7d0d1027deaf5c856755c8ab83e527c` `tests/test_study_analysis.py`
+- `5cc94acce6bd6d1cbe93ed57e7f6e269b795ea1d593148e521b3504c4462d32e` `tests/test_study_analysis.py`
 - `0af671d07b70e1fee83146fd92cc8da08d1ebc684362089feb2ae2e7ac69b866` `tests/test_study_kstar.py`
-- `ea5d54cd263e2c7e894eef8829b4a2cb348ef94bee3e103c7690ac43242748f2` `tests/test_study_plant.py`
+- `df7b9107af7b328222525aed2ec8cd152ed2c32d2d46291129f1a2dfd12d112f` `tests/test_study_plant.py`
 - `7b6ed81fef8a85807034211c5a81f4650d73d1e8cd39771d6e72c9c5ad6c68ba` `tests/test_study_qualification.py`
 - `7a5422d4fb78fcb06153e911b2c8fad8e0dff540dfe67d85d9db873f794b0574` `tests/test_study_reports.py`

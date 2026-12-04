@@ -31,7 +31,18 @@ Use `generate INPUT.json NEW_CORPUS_DIR NEW_ORACLE_DIR --questions NEW_QUESTION_
 
 Corpus, question and oracle stores are disjoint. Keep exact generator input bytes and private seeds in oracle custody. The manifest binds their digest. Each episode has a randomly drawn reproducible project name and an explicit exclusive replay scope key. The replay harness must give that episode its own actual memory scope. Namespaced identities prevent literal ID reuse, while visible subject and value combinations may recur across independently seeded episodes.
 
-For each subject, four dated captures carry prior, proposed, trial and approved statements. The kind-specific body can appear in any stage, with its frame determining which sense applies. Each question part's exact subject or description and its requested field occur together in a capture about that subject. That capture is in the transcript and occurs on a different day from its answer evidence or recorded near miss. The generator verifies locators before publication. Each absent question has an unapproved suggestion for one of several fields on that subject. Present answers retain per-part bundles. Temporal order and cross-session links remain properties of the corpus. Locator text sits outside the planted answer span for bench paraphrase checks. [Round-two diagnostic results](generator_diagnostics_r2.md) · [Historical round-one diagnostics](generator_diagnostics.md)
+For each subject, four dated captures carry prior, proposed, trial and approved statements. The kind-specific body can appear in any stage, with its frame determining which sense applies. Each question part's exact subject or description and its requested field occur together in a capture about that subject. That capture is in the transcript and occurs on a different day from its answer evidence or recorded near miss. The generator verifies locators before publication. Each absent question has an unapproved suggestion for one of several fields on that subject. Present answers retain per-part bundles. Temporal order and cross-session links remain properties of the corpus. In bench mode, the paraphrase target record omits the locator note, and the generator checks the query against the whole target record for shared content words. [Round-two diagnostic results](generator_diagnostics_r2.md) · [Historical round-one diagnostics](generator_diagnostics.md)
+
+#### Comparative corpus limits owed to the study redesign
+
+Claude Opus 5.5's independent round-three review of `ef8cf15` measured these shortcuts on synthetic development data (F-16C1-R3-02).
+
+- Every approved statement alone carries a fixed approval sentence (“That's the entry we agreed to use.” or “后续以这条为准。”). The reviewer's word-count classifier picked the planted fact in **2,486 of 2,486** cases.
+- The six absence-only fields appeared in **566 of 566 absent parts** and **0 of 2,405 present parts**.
+- A keyword rule adapted to those two cues scored **1.00 in all eight categories**, on captures and on the transcript.
+- Always answering “not recorded” scored **1.00 in the absence category**.
+
+The redesign owns these limits. The round-two ceilings covered the shortcuts tested in that round.
 
 Replay user saves through `capture_direct` and agent saves through `upms_save_note` in the bound session. A deletion's `before_save` step requires synthetic-owner preview and confirmation of the resolved earlier capture. Comparative correction questions are recall. Supplementary qualification input can carry correction and deletion requests with exact capture targets in oracle custody. These requests are kept apart from replay saves. The harness maps fixture targets to canonical IDs and records actual outcomes; the generator executes no command.
 
@@ -47,7 +58,7 @@ Under one OS user, stat information, chmod and some signals remain available. A 
 
 1. `register-comparison` takes a new `root`, the generator's private `generator_record` (`oracle.json`), `settings` with `analysis_use: "development"`, and `b2_applicable` keyed by every development episode. Supply the generator version under `generator_versions["f-plant"]` and the matching master seed under `generator_seeds["development"]`. The program derives its 100-episode roster from the complete generator output and exclusively writes the registration before the result slot exists. A caller-supplied roster or a qualification claim is refused.
 2. `submit-comparison` takes `root`, the retained `registration_digest`, and evaluated development `episodes`. It deposits `results.json` once. Use the registered episode and question identities, part counts, budget, B2 fit and repetition seeds.
-3. `compare` takes only `root` and reads the registered settings and result slot. It refuses qualification claims and held-out rows. Every output carries the development label and open-issue marker. Substituted identities and incomplete full-coverage baselines cannot establish a bound.
+3. `compare` takes only `root` and reads the registered settings and result slot. It refuses qualification claims and held-out rows. Every output carries the development label and open-issue marker. A favorable calculation reports `status: "development_pass"`. Substituted identities and incomplete full-coverage baselines cannot establish a bound.
 
 The digest binds inputs across program stages. A trusted operator must retain the generator and registration in custody. Filesystem controls do not attest when an external producer observed results or prevent a privileged operator from rewriting all records. The development calculation retains the paired mean, integer bootstrap totals, mid-ranks and full-coverage regression diagnostics. Its computed status has no qualification use.
 

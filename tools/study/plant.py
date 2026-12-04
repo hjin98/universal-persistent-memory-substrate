@@ -258,7 +258,7 @@ def _targets(category, primary, secondary):
     return [(primary, 0, False)]
 
 
-def _question(randomizer, category, primary, extra, missing, language):
+def _question(randomizer, category, primary, extra, missing, language, *, bench):
     loc = int(language != "en")
     question_id = _id(randomizer)
     parts, keys, spans, labels = [], [], [], []
@@ -269,7 +269,10 @@ def _question(randomizer, category, primary, extra, missing, language):
         subject = f"「{phrase}」" if form == "named" else phrase
         field = FIELDS[fact["kind"]][slot][loc]
         evidence = fact["prior_span"] if previous else fact["span"]
-        locator = fact["span"] if previous else fact["prior_span"]
+        locator = fact["prior_span"]
+        if previous:
+            # Bench targets omit the locator note. The trial can locate the earlier record.
+            locator = fact["trial_span"] if bench else fact["span"]
         value = fact["prior"] if previous else fact["value"]
         key = {"part": number, "value": value, "bundles": [[evidence]],
                "subject": label, "locator_event": locator["event"]}
@@ -326,7 +329,7 @@ def _commands(randomizer, facts, language):
     return commands, keys
 
 
-def _bench_queries(randomizer, facts, language):
+def _bench_queries(randomizer, facts, language, by_event):
     from .diagnostics import content_words
 
     queries = []
@@ -334,7 +337,7 @@ def _bench_queries(randomizer, facts, language):
         aliases = _aliases(fact["subject"])
         en, zh = aliases
         prompts = (f"Find the verified outcome concerning {en}.", f"找一下{zh}最后确认的记录。")
-        actual = content_words(fact["statement"])
+        actual = content_words(by_event[fact["span"]["event"]]["arguments"]["text"])
         candidates = [(prompt, lang) for prompt, lang in zip(prompts, ("en", "zh"))
                       if not actual & content_words(prompt)]
         if not candidates:
@@ -342,7 +345,7 @@ def _bench_queries(randomizer, facts, language):
             candidates = [(alias, lang) for alias, lang in zip(aliases, ("en", "zh"))
                           if not actual & content_words(alias)]
         if not candidates:
-            raise ValueError("no disjoint semantic paraphrase for planted span")
+            raise ValueError("no disjoint semantic paraphrase for target record")
         prefer_zh = language != "en" or index % 3 == 0
         text, lang = next(((text, lang) for text, lang in candidates if (lang == "zh") == prefer_zh), candidates[0])
         queries.extend([
@@ -416,7 +419,9 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
             text, start, rendered, crosses = _layout(body, layout, randomizer.randrange(4), LANGUAGES[loc])
             role = randomizer.choice(("user", "assistant"))
             event_id = _id(randomizer)
-            note = _locator_note(subject, label, kind, phase, missing_slots.get(i, ()), locator_loc)
+            note = ""
+            if not bench or phase != "signed":
+                note = _locator_note(subject, label, kind, phase, missing_slots.get(i, ()), locator_loc)
             event, exchange = _exchange(randomizer, day=day, subject=subject, language=language,
                                         text=text + note + f" ({issue})", role=role, loc=loc, event_id=event_id)
             span = {"event": event_id, "start_byte": start, "end_byte": start + len(rendered.encode())}
@@ -452,11 +457,11 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
     for i, category in enumerate(categories):
         question, answer = _question(randomizer, category, facts[i],
                                      facts[extras[category]] if category in extras else None,
-                                     category in absent, language)
+                                     category in absent, language, bench=bench)
         questions.append(question)
         answers.append(answer)
     commands, command_keys = _commands(randomizer, facts, language) if qualification else ([], [])
-    queries = _bench_queries(randomizer, facts, language) if bench else []
+    queries = _bench_queries(randomizer, facts, language, by_event) if bench else []
     public = {"episode": public_id, "project": namespace, "language": language, "split": split, "days": days,
               "sessions": list(sessions.values()), "events": events, "questions": questions,
               "bench_queries": queries, "commands": commands,

@@ -266,8 +266,25 @@ class PlantCases(unittest.TestCase):
                 self.assertFalse(fact["value"].casefold() in query["text"].casefold())
                 if query["form"] == "paraphrase":
                     self.assertFalse(diagnostics.content_words(query["text"]) &
-                                     diagnostics.content_words(fact["statement"]))
+                                     diagnostics.content_words(events[target["span"]["event"]]))
         self.assertGreater(crossings, 0)
+
+    def test_6_10_bench_paraphrases_disjoint_from_whole_target(self):
+        pairs = plant.episodes((1 << 128) + 365, development=200, held_out=0,
+                               category_minimum=0, bench=True, purpose="bench")
+        paraphrases = overlaps = 0
+        for public, oracle in pairs:
+            plant.validate_question_locators(public, oracle)
+            events = {row["id"]: row["arguments"]["text"] for row in public["events"]}
+            targets = {row["query"]: row["span"]["event"] for row in oracle["bench_targets"]}
+            for query in public["bench_queries"]:
+                if query["form"] == "paraphrase":
+                    paraphrases += 1
+                    overlaps += bool(diagnostics.content_words(query["text"]) &
+                                     diagnostics.content_words(events[targets[query["id"]]]))
+        self.assertEqual(paraphrases, sum(len(oracle["facts"]) for _, oracle in pairs))
+        self.assertGreater(paraphrases, 2000)
+        self.assertEqual(overlaps, 0)
 
     def test_6_3_process_and_hash_seed_stability(self):
         self.assertTrue(all(oracle["categories"] == sorted(oracle["categories"]) for _, oracle in self.pairs))
@@ -429,14 +446,20 @@ else:
                                  cwd=work, readable=[public], writable=[], env={})
 
     def test_6_3_generator_command_retains_private_run_manifest(self):
+        self.check_generator_manifest({"purpose": "supplementary", "development": 1, "held_out": 0,
+                                       "category_minimum": 0})
+
+    def test_6_6_comparative_generate_defaults_to_development(self):
+        self.check_generator_manifest({"purpose": "comparative"})
+
+    def check_generator_manifest(self, settings):
         from tools.study.__main__ import main
 
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             packet, public, oracle, run, questions = (root / name for name in
                                                      ("packet", "public", "oracle", "run", "questions"))
-            raw = canonical({"purpose": "supplementary", "development": 1, "held_out": 0,
-                             "category_minimum": 0, "seed": (1 << 128) + 4})
+            raw = canonical({**settings, "seed": (1 << 128) + 4})
             packet.write_bytes(raw)
             out, err = StringIO(), StringIO()
             with redirect_stdout(out), redirect_stderr(err):

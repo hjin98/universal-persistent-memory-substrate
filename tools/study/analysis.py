@@ -213,7 +213,7 @@ def _compare_development(episodes, freeze_record):
         status = "fail"
     elif complete and interval and interval[0] > 0 and all(
             row["shown"] for row in category_reports.values()):
-        status = "pass"
+        status = "development_pass"
     else:
         status = "inconclusive"
     return {"status": status, "result_kind": "development", "qualification_allowed": False,

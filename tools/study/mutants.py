@@ -325,6 +325,17 @@ add("r2_fact_scopes_shared", "plant", '"scope_key": public_id', '"scope_key": "s
 add("r2_whole_record_cost_ignored", "kstar", "total += min(separate, self.full_record_tokens[record])",
     "total += separate", "kstar.KStarCases.test_6_4_whole_record_may_be_cheaper_than_disjoint_slices")
 
+add("r3_development_generate_demands_held_out_minimum", "__main__",
+    '"held_out": 0, "category_minimum": 0, "bench": False',
+    '"held_out": 0, "category_minimum": 10, "bench": False',
+    "plant.IsolationCases.test_6_6_comparative_generate_defaults_to_development")
+add("r3_unqualified_pass_label", "analysis", 'status = "development_pass"', 'status = "pass"',
+    "analysis.ComparativeCases.test_6_6_positive_negative_and_null")
+add("r3_paraphrase_compared_to_span_only", "plant",
+    'content_words(by_event[fact["span"]["event"]]["arguments"]["text"])',
+    'content_words(fact["statement"])',
+    "plant.PlantCases.test_6_10_bench_paraphrases_disjoint_from_whole_target")
+
 
 class ChangedLoader(importlib.machinery.SourceFileLoader):
     def __init__(self, module, path, selected):

@@ -59,7 +59,7 @@ def _generate(packet, public_dir, oracle_dir, questions_dir):
     if packet.get("held_out", 0):
         raise ValueError("SC-D205-R3-01 open: CLI generation is development only")
     if packet["purpose"] == "comparative":
-        sizes = {"development": 100, "held_out": 0, "category_minimum": 10, "bench": False}
+        sizes = {"development": 100, "held_out": 0, "category_minimum": 0, "bench": False}
     elif packet["purpose"] in {"bench", "supplementary"}:
         sizes = {key: packet[key] for key in ("development", "held_out", "category_minimum")}
         sizes["bench"] = packet["purpose"] == "bench"

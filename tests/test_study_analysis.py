@@ -3,6 +3,8 @@ from copy import deepcopy
 from decimal import Decimal, localcontext
 from math import comb
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from statistics import NormalDist
 from unittest import TestCase
@@ -62,7 +64,63 @@ def fixed_scores(effect):
     return rows
 
 
+def registered_null_rows(settings):
+    rows = []
+    for entry in settings["comparative_roster"]:
+        row = {field: entry[field] for field in ("episode", "split", "questions", "question_ids")}
+        row.update(invariants_pass=True, context_budget=settings["context_budget"], systems={
+            name: [{"seed": seed, "outcomes": {category: ["wrong"] * count
+                                              for category, count in entry["questions"].items()}}
+                   for seed in settings["answer_seeds"]] for name in ("UPMS", "B0", "B1")
+        })
+        row["systems"]["B2"] = {"not_applicable_reason": "fixed fixture fit"}
+        rows.append(row)
+    return rows
+
+
 class ComparativeCases(TestCase):
+    def test_6_6_generate_register_submit_compare_cli(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+
+            def cli(action, packet, *args):
+                input_path = base / f"{action}.json"
+                output = base / action
+                write(input_path, packet)
+                arguments = args or (output,)
+                process = subprocess.run([sys.executable, "-m", "tools.study", action,
+                                          str(input_path), *map(str, arguments)],
+                                         capture_output=True, check=False, timeout=30)
+                self.assertEqual(process.returncode, 0, action)
+                return read(output / "result.json")
+
+            seed = (1 << 128) + 351
+            cli("generate", {"purpose": "comparative", "seed": seed},
+                base / "corpus", base / "oracle", "--questions", base / "questions",
+                "--input-manifest", base / "generate")
+            generator = base / "oracle" / "oracle.json"
+            generated = read(base / "corpus" / "episodes.json")
+            self.assertEqual(len(generated), 100)
+            self.assertTrue(all(row["split"] == "development" for row in generated))
+            settings = {**plan_pack("registration")[0]["freeze"], "analysis_use": "development",
+                        "generator_versions": {"f-plant": plant.GENERATOR},
+                        "generator_seeds": {"development": seed}}
+            root = base / "comparison"
+            registered = cli("register-comparison", {"root": str(root), "settings": settings,
+                             "generator_record": str(generator),
+                             "b2_applicable": {row["episode"]: False for row in generated}})
+            self.assertFalse((root / "results.json").exists())
+            rows = registered_null_rows(read(root / "registration.json")["settings"])
+            bound = registered["registration_digest"]
+            cli("submit-comparison", {"root": str(root), "registration_digest": bound, "episodes": rows})
+            result = cli("compare", {"root": str(root)})
+            self.assertEqual(result["registration_digest"], bound)
+            self.assertEqual(result["generator_digest"], registered["generator_digest"])
+            self.assertEqual(len(result["items"]), 100)
+            self.assertEqual(result["status"], "inconclusive")
+            self.assertEqual(result["result_kind"], "development")
+            self.assertFalse(result["qualification_allowed"])
+
     def test_6_6_comparison_registration_and_result_slot(self):
         with TemporaryDirectory() as folder:
             base = Path(folder)
@@ -88,16 +146,7 @@ class ComparativeCases(TestCase):
                 submit_comparison(root, registration_digest="swapped", episodes=[])
             opened = read(root / "registration.json")
             # A result row uses preregistered identities, not fields curated from its outcomes.
-            rows = []
-            for entry in opened["settings"]["comparative_roster"]:
-                result = {field: entry[field] for field in ("episode", "split", "questions", "question_ids")}
-                result.update(invariants_pass=True, context_budget=settings["context_budget"], systems={
-                    name: [{"seed": seed, "outcomes": {category: ["wrong"] * count
-                                                      for category, count in entry["questions"].items()}}
-                           for seed in settings["answer_seeds"]] for name in ("UPMS", "B0", "B1")
-                })
-                result["systems"]["B2"] = {"not_applicable_reason": "fixed fixture fit"}
-                rows.append(result)
+            rows = registered_null_rows(opened["settings"])
             submit_comparison(root, registration_digest=registered["registration_digest"], episodes=rows)
             report = comparative(root)
             self.assertEqual(report["result_kind"], "development")
@@ -128,7 +177,7 @@ class ComparativeCases(TestCase):
 
     def test_6_6_positive_negative_and_null(self):
         positive = perform(fixed_scores("positive"))
-        self.assertEqual(positive["status"], "pass")
+        self.assertEqual(positive["status"], "development_pass")
         self.assertGreater(positive["primary"]["interval"][0], 0)
         negative = perform(fixed_scores("negative"))
         self.assertEqual(negative["status"], "fail")
