@@ -328,3 +328,24 @@ add("bare_heading", [("Status\n---\nReady\n", 0, ("Status",))], v1=[(0, 17, ("St
 # which is then underlined.
 _notice = "Build passed; see [log].\n\n[log]: /build/42\n"
 add("definition_before_signature", [(_notice, 0, ()), ("-- \nCI bot\n---\nNext deployment: staging.\n", 1, ("-- CI bot",))])
+
+# A line that looks like a definition is a table's header all the same, until an
+# underline has taken it as a definition (F-079-R5-01).
+for _name, _rule in (("pipes", "| --- |"), ("colon", ":---")):
+    add(f"definition_as_header_{_name}", [(f"[r]: /u\n{_rule}\nReady\n---\n", 0, ())])
+add("definition_as_header_item", [("- [r]: /u\n  | --- |\n  Ready\n\n  ---\n", 0, ())])
+add("definition_as_header_quote", [("> [r]: /u\n> | --- |\n> Ready\n> ---\n", 0, ())])
+add("definition_taken", [("[r]: /u\n---\n===\n", 0, ())])
+add("definition_then_item_text", [("[r]: /u\n", 0, ()), ("2. Task\n===\n", 1, ("2. Task",))])
+
+# Structures on which other parsers differ; the answers are those of CommonMark 0.31.2
+# and D4 §9.7, as Astra's fifth review lists them.
+for _number, _pieces in enumerate((
+        [("> ```\n", 0, ()), ("x\n", 1, ())],
+        [("- A | B\n  --- | ---\n", 0, ())],
+        [("p\na | b\n--- | ---\n---\n", 0, ())],
+        [("> p\n<span>\n", 0, ()), ("# H\n", 1, ("H",))],
+        [("-\n\n\t# H\n", 0, ())],
+        [("p\n--- | ---\na | b\n--- | ---\n---\n", 0, ())],
+        [("[r]: /u\n", 0, ()), ("T\n===\n", 1, ("T",))])):
+    add(f"parsers_differ_{_number}", _pieces)

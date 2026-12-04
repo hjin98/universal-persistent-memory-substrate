@@ -31,6 +31,7 @@ class Node:
     marks: str = ""
     until: str = ""
     lines: list[str] = dataclasses.field(default_factory=list)
+    defined: int = 0  # a paragraph's first lines already taken as link definitions
 
 
 def split_lines(text: str) -> list[tuple[int, int]]:
@@ -86,7 +87,7 @@ _HTML_7 = re.compile(rf"(?:<[a-zA-Z][a-zA-Z0-9-]*{_ATTRIBUTE}*[ \t]*/?>"
                      r"|</[a-zA-Z][a-zA-Z0-9-]*[ \t]*>)[ \t]*$")
 
 _DEFINITION = regex.compile(
-    r"\[(?![ \t\n]*\])(?P<label>(?:\\.|[^\\\[\]])+)\]:[ \t]*\n?[ \t]*"
+    r"[ \t]*\[(?![ \t\n]*\])(?P<label>(?:\\.|[^\\\[\]])+)\]:[ \t]*\n?[ \t]*"
     r"(?:<(?:\\.|[^\\<>\n])*>"  # a destination: in angle brackets, or with balanced parentheses
     r"|(?!<)(?P<bare>(?:\\[!-~]|\\|[^\\()\x00-\x20\x7f]|\((?&bare)?\))+))"
     r"(?:(?:[ \t]+|[ \t]*\n[ \t]*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?"
@@ -95,7 +96,7 @@ _DEFINITION = regex.compile(
 
 def _definitions(lines: list[str]) -> int:
     """How many of a paragraph's first lines are link reference definitions."""
-    text, at = "\n".join(map(_clean, lines)), 0
+    text, at = "\n".join(line.replace("\0", "") for line in lines), 0
     while (match := _DEFINITION.match(text, at)) and len(match["label"]) <= 999:
         at = match.end()
     return len(lines) if at >= len(text) else text.count("\n", 0, at)
@@ -202,12 +203,14 @@ def parse(text: str) -> Node:
                 leaf = None if end and re.search(end, body) else leaf_node
                 break
             if paragraph and (found := _SETEXT.match(body)):
-                defined = _definitions(paragraph.lines)
-                if defined < len(paragraph.lines):
-                    title = " ".join(map(_clean, paragraph.lines[defined:]))
-                    node = Node("heading", paragraph.first + defined, number + 1,
+                count = _definitions(paragraph.lines)
+                paragraph.defined += count
+                del paragraph.lines[:count]
+                if paragraph.lines:  # else the line underlines nothing
+                    title = " ".join(map(_clean, paragraph.lines))
+                    node = Node("heading", paragraph.first + paragraph.defined, number + 1,
                                 1 if found.group(1)[0] == "=" else 2, title)
-                    if not defined:
+                    if not paragraph.defined:
                         stack[-1].children.remove(paragraph)
                     stack[-1].children.append(node)
                     leaf, started = None, True
@@ -225,10 +228,9 @@ def parse(text: str) -> Node:
                 stack.append(item)
                 rest = after[gap:]
                 continue
-            if paragraph and _DELIMITERS.match(body) \
-                    and _cells(body) == _cells(paragraph.lines[-1]) \
-                    and _definitions(paragraph.lines) < len(paragraph.lines):
-                if len(paragraph.lines) == 1:
+            if paragraph and paragraph.lines and _DELIMITERS.match(body) \
+                    and _cells(body) == _cells(paragraph.lines[-1]):
+                if len(paragraph.lines) == 1 and not paragraph.defined:
                     stack[-1].children.remove(paragraph)
                 stack[-1].children.append(leaf_node := Node("table", number - 1))
                 leaf, started = leaf_node, True
