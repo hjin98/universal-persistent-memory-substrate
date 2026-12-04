@@ -2711,6 +2711,8 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
     skipped_spans = sum(s["spans"] or 0 for s in outcome.skipped)
     own = [s for s in outcome.skipped if s["route"] != "unexplored"]      # the search's own parts
     unavailable_parts = sum(1 for s in outcome.skipped if s["reason"] in AVAILABILITY_REASONS)
+    # A payload can become unavailable while assembling excerpts after exact matching.
+    unavailable_parts += sum(item["exact_facts"]["source_integrity"] == "unavailable" for item in items)
     not_evaluated = {"value": None, "unit": None, "status": "not_evaluated"}
     return {
         "operation": "search", "query_id": plan.plan_id, "intent": request.intent,

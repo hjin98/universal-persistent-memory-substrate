@@ -5737,6 +5737,85 @@ MUTANTS += [
 ]
 
 
+MUTANTS += [
+    ('c16c6a_r2_home_scope', 'V-32 home precedes recency across real scopes', 'upms/search.py',
+     [('hit.scope != home_scope, state(row)', 'hit.scope == home_scope, state(row)')],
+     ['test_V32_home_scope_breaks_a_bm25_tie_before_recency']),
+    ('c16c6a_r2_extraction_witness', 'T142 the response shows typed extraction provenance', 'upms/search.py',
+     [('("original", "declaration", "tag", "extraction", "rendering_insertion")', '("original", "declaration", "tag", "rendering_insertion")')],
+     ['test_T142_X16_structural_atoms_return_typed_original_witnesses']),
+    ('c16c6a_r2_ignore_channels', 'X16 restrict the counted population by channel', 'upms/search.py',
+     [('if channel not in filters["channels"]:', 'if False:')],
+     ['test_X16_channel_filters_are_applied_before_reporting_the_total']),
+    ('c16c6a_r2_semantic_exact', 'Q2-1 semantic input does not compile as a lexical member', 'upms/search.py',
+     [('if request.formula is not None:\n        tree = parse_formula(request.formula)', 'if request.semantic_text is not None:\n        members.append(Member("semantic_text", "lexical", _conjunction(_units(request.semantic_text))))\n    if request.formula is not None:\n        tree = parse_formula(request.formula)')],
+     ['test_Q2_1_W17_semantic_text_is_sealed_and_counts_only_embedding_input']),
+    ('c16c6a_r2_inference_token_count', 'W-17 record query embedding tokens only', 'upms/search.py',
+     [('version, remaining=left), None, count', 'version, remaining=left), None, count + 3')],
+     ['test_Q2_1_W17_semantic_text_is_sealed_and_counts_only_embedding_input']),
+    ('c16c6a_r2_alternative_boundary', 'Q2-2 accept an alternative at the 256 token bound', 'upms/search.py',
+     [('sizer.count(alternative) > ALTERNATIVE_TOKENS:', 'sizer.count(alternative) >= ALTERNATIVE_TOKENS:')],
+     ['test_Q2_2_alternative_uses_256_token_boundary']),
+    ('c16c6a_r2_payload_availability', 'X24 count unavailable excerpts discovered after matching', 'upms/search.py',
+     [('    unavailable_parts += sum(item["exact_facts"]["source_integrity"] == "unavailable" for item in items)\n', '')],
+     ['test_X24_known_match_with_unavailable_payload_retains_locator_only']),
+    ('c16c6a_r2_checkpoint_cut', 'OVL-1 L0 honors the last checkpoint watermark', 'upms/overview.py',
+     [('if checkpoint_cut is not None and commit <= checkpoint_cut:', 'if False:')],
+     ['test_V28_OVL_1_latest_checkpoints_and_l0_overlay_are_exact']),
+    ('c16c6a_r2_stale_hub', 'V-40 mark every served line stale and partial', 'upms/overview.py',
+     [('"stale": stale, "partial": stale}', '"stale": False, "partial": False}')],
+     ['test_V40_gap_across_projection_version_marks_the_whole_hub']),
+    ('c16c6a_r2_drop_grant_line', 'V-36 permission and grant changes are served as opaque controls', 'upms/overview.py',
+     [('            yield replace(line, sources=(Source(identity, ("A",), (), record_backed=False),))', '            continue')],
+     ['test_V36_each_control_has_a_kind_and_opaque_source']),
+    ('c16c6a_r2_drop_coverage_note', 'Q3-1 content-free response states the readable scope', 'upms/delivery.py',
+     [('if operation in READ_OPERATIONS:', 'if c_ref and operation in READ_OPERATIONS:')],
+     ['test_Q3_1_every_content_free_read_states_scope']),
+    ('c16c6a_r2_skip_size_entry', 'CM-8 zero-allowance acknowledgement awaits accounting', 'upms/delivery.py',
+     [('            self.failpoints.hit("account.hold_commit")\n', '')],
+     ['test_CM8_spent_task_ack_is_accounted_before_send']),
+    ('c16c6a_r2_missing_release_guard', 'X9 content never returned after the release transaction fails', 'upms/delivery.py',
+     [('                self.failpoints.hit("release.before_commit")\n', '')],
+     ['test_X9_release_failure_is_content_free_on_every_remaining_read']),
+    ('c16c6a_r2_unreadable_key_absence', 'Q3-6 missing key must qualify the count and withhold absence', 'upms/search.py',
+     [('    if keyless:\n', '    if False:\n')],
+     ['test_Q3_6_one_unreadable_key_does_not_taint_readable_keys']),
+    ('c16c6a_r2_window_skip_group', 'Q3-7 oversized group continues inside the group', 'upms/search.py',
+     [('        elif inside:\n            out.next_cursor = last', '        elif inside:\n            out.next_cursor = group_end[last[:2]]')],
+     ['test_Q3_7_CAP_1_real_200_cut_continues_inside_one_rendering_group']),
+    ('c16c6a_r2_topk_pool_per_vector', 'TOPK-1 duplicates cannot use distinct chunk slots', 'upms/similarity.py',
+     [('        key = locator.revision, locator.chunk', '        key = locator.revision, locator.chunk, locator.rendering')],
+     ['test_TOPK_1_V30_best_vector_per_chunk_matches_full_scan']),
+    ('c16c6a_r2_redaction_quotes', 'T64 L0 skips excerpts for relayed and external material', 'upms/overview.py',
+     [('if detail != "index" and set(classes) <= {"A", "M"}:', 'if detail != "index":')],
+     ['test_T64_V39_l0_quotes_authored_text_and_holds_relayed_text_to_locators']),
+]
+
+MUTANTS += [
+    ("c16c6a_r2_proposal_places", "T165 cap proposal places independently of exact count", "upms/search.py",
+     [("PAGE_DEFAULT, PAGE_MAX, PROPOSALS_MAX = 20, 30, 5", "PAGE_DEFAULT, PAGE_MAX, PROPOSALS_MAX = 20, 30, 6")],
+     ["test_T165_PG_1_direct_page_uses_exact_count_and_proposal_places"]),
+]
+
+MUTANTS += [
+    ("c16c6a_r2_any_restriction_tag", "X14 every applicable tag must be satisfied", "upms/authz.py",
+     [("return all(tag in TAG_SEMANTICS and TAG_SEMANTICS[tag](caller) for tag in tags)",
+       "return not tags or any(tag in TAG_SEMANTICS and TAG_SEMANTICS[tag](caller) for tag in tags)")],
+     ["test_X14_partial_tag_grant_never_reveals_a_record_in_any_read"]),
+    ("c16c6a_r2_skip_shared_debit", "V-49 reject a concurrent debit after another commits", "upms/release.py",
+     [("        if sizes.c_ref + sizes.g_ref > left:", "        if False:")],
+     ["test_V49_V60_two_real_read_owners_contend_for_one_release"]),
+    ("c16c6a_r2_timeout_is_always_model", "Q3-5 attribute an inference cut to its engine cap", "upms/search.py",
+     [("remaining() <= CUT_SLACK:", "remaining() < 0:")],
+     ["test_Q3_5_timeout_near_cap_and_model_failure_are_distinct"]),
+]
+
+MUTANTS += [
+    ("c16c6a_r2_rrf_no_structural_group", "ORD-1 fuse structural and lexical groups once", "upms/search.py",
+     [('        [h for h in first if _routes(h) & {"structural", "identifier"}],\n', '')],
+     ["test_ORD_1_served_configuration_one_orders_real_hits_by_rrf_groups"]),
+]
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
