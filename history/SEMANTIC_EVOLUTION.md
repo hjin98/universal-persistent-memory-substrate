@@ -571,3 +571,11 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the closure audit of increment 16c, which found the proposals unwritten; Astra's five rounds on the package; the Claude review of the study programs.
 - **Affected:** D2 §2; core §§5.4 and 7.4, T04 and T177; annex R4, R6, R14, R15 and T159; D4 §§2, 5, 8 to 10, 12, 14 to 16, 18, 20, 22 and 24; evidence §§4.15, 6.5, 6.6, 6.10 and Appendix B; the bench plan. D1 1.22 is unchanged.
 - **Disposition:** ratified by the owner on 3 December 2026 (D-206, `UPMS_Owner_Ratification_D205_Package_2026-12-03.md`), after Astra's PASS for each text.
+
+## The comparative study decides by a betting test, overall and per category (3 December 2026)
+
+- **Previous:** the study accepted at Gate 0 used bootstrap intervals over 100 held-out conversations, and asked that UPMS be at most 5 points worse in every category. Such an interval can pass a real regression at those sizes (SC-D205-R3-01).
+- **Replacement (D-207, D-208):** a test for the mean of bounded paired differences that is valid at any size (D2 §10.8); at most 5 points worse overall and 20 in any category; 200 held-out conversations; a stricter level for each repeated attempt; requirements on the study's text.
+- **Trigger:** Astra's SC-D205-R3-01 and the Claude reviews of the study programs.
+- **Affected:** D2 §10.8; core §15.2; evidence §§6.1, 6.5, 6.6 and 6.10; bench plan §5; D4 §§9.7 and 10.5.
+- **Disposition:** ratified by the owner on 3 December 2026 (D-208, `UPMS_Owner_Ratification_D207_Package_2026-12-03.md`), after Astra's PASS.
