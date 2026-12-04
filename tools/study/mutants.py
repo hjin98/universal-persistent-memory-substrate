@@ -50,7 +50,7 @@ add("raw_turn_capture", "plant", 'operation = "upms_save_note"', 'operation = "c
     "plant.PlantCases.test_6_6_products_match_capture_and_distractors")
 add('surface_answer_marker', 'plant', 'text=text + note + f" ({issue})",',
     'text=text + note + f" ({issue})" + (" [reference]" if phase == "signed" else ""),', 'plant.PlantCases.test_6_6_products_match_capture_and_distractors')
-add('shared_episode_seed', 'plant', 'int(digest([seed, GENERATOR, stream, split, index]), 16)',
+add('shared_episode_seed', 'plant', 'int(digest([seed, HISTORICAL_GENERATOR, stream, split, index]), 16)',
     'seed', 'plant.PlantCases.test_6_1_category_coverage_and_split')
 add('hash_order', 'plant', 'sorted(group), absent[index], bench',
     'list(group), absent[index], bench', 'plant.PlantCases.test_6_3_process_and_hash_seed_stability')
@@ -110,21 +110,12 @@ add("stratum_dropped", "records", "math.ceil(fraction * len(group))", "int(fract
     "kstar.KStarCases.test_6_4_stratified_second_adjudicator_and_visible_resolution")
 add("unrecorded_disagreement", "reports", 'differs = first["value"] != second["value"]', "differs = False",
     "reports.JudgeCases.test_6_6_adjudicators_and_resolution_are_required")
-add("resample_count", "analysis", "RESAMPLES = 10000", "RESAMPLES = 9999",
-    "analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe")
-add('no_acceleration', 'analysis', 'correction = 1 - acceleration * adjusted',
-    'correction = 1', 'analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe')
-add("constant_interval_fabricated", "analysis", 'result["reason"] = "zero_jackknife_variation"',
-    'result.update(interval=[mean, mean], reason="degenerate", exact_interval=[[mean, 1]] * 2)',
-    "analysis.ComparativeCases.test_6_6_degenerate_differences")
-add("touching_zero_passes", "analysis", "interval[0] > 0 and all(", "interval[0] >= 0 and all(",
-    "analysis.ComparativeCases.test_6_6_gate_interval_touching_zero")
-add("ignore_best_baseline_regression", "analysis", 'row["shown"] for row in category_reports.values()',
-    "True for row in category_reports.values()", "analysis.ComparativeCases.test_6_6_baseline_only_best_not_primary_baseline")
+add("ignore_best_baseline_regression", "analysis", 'full = ["B0", "B1"]',
+    'full = ["B1"]', "analysis.ComparativeCases.test_6_6_baseline_only_best_not_primary_baseline")
 add("missing_repetition_allowed", "analysis", 'not gap.get("expected_non_applicable") for row in rows for gap in row["exclusions"]',
     'False for row in rows for gap in row["exclusions"]', "analysis.ComparativeCases.test_6_6_missing_repetition_blocks_pass")
-add("mandatory_invariant_ignored", "analysis", "if invariant_failure or complete and interval and interval[1] < 0:",
-    "if complete and interval and interval[1] < 0:", "analysis.ComparativeCases.test_6_6_mandatory_invariant_blocks_pass")
+add("mandatory_invariant_ignored", "analysis", 'if invariant_failure or "refuted" in decisions:',
+    'if "refuted" in decisions:',  "analysis.ComparativeCases.test_6_6_mandatory_invariant_blocks_pass")
 add("any_part_suffices", "analysis", "sum(set(parts).issubset(SUCCESS) for parts in outcomes)",
     "sum(bool(set(parts) & SUCCESS) for parts in outcomes)", "analysis.ComparativeCases.test_6_6_pairing_uses_episode_and_all_parts")
 add("plugin_point_estimate", "analysis", "if side == \"lower\":\n        return 1 - clopper_pearson",
@@ -203,13 +194,12 @@ add("unexecuted_case_gate_ignored", "records", "gap = not executed or", "gap =",
 
 
 # Independent review round one. Each fault preserves the surrounding behavior.
-add("r1_regression_margin_ten_points", "analysis", "x <= Fraction(1, 20)", "x <= Fraction(1, 10)",
-    "analysis.ComparativeCases.test_6_6_five_point_regression_limit")
-add("r1_category_minimum_one", "analysis", "population >= 10", "population >= 1",
-    "analysis.ComparativeCases.test_6_6_category_minimum_applies_to_degenerate_interval")
-add("r1_some_tied_baseline_enough", "analysis", "all(x is not None and x <= Fraction(1, 20) for x in upper)",
-    "any(x is not None and x <= Fraction(1, 20) for x in upper)",
-    "analysis.ComparativeCases.test_6_6_full_baseline_ties_use_totals_and_all_bounds")
+add("r1_regression_margin_ten_points", "analysis", "list(roster.values()), Fraction(1, 20)",
+    "list(roster.values()), Fraction(1, 10)",
+    "analysis.ComparativeCases.test_6_6_five_and_twenty_point_regression_limits")
+add("r1_category_minimum_one", "analysis", "category=category, minimum=30",
+    "category=category, minimum=1",
+    "analysis.ComparativeCases.test_6_6_category_minimum_applies_even_to_perfect_differences")
 add("r1_missing_episodes_ignored", "analysis", "complete = not missing and not any(", "complete = not any(",
     "analysis.ComparativeCases.test_6_6_missing_frozen_episode_prevents_pass")
 add("r1_full_b2_ignored", "analysis", 'full.append("B2")', "pass",
@@ -217,7 +207,7 @@ add("r1_full_b2_ignored", "analysis", 'full.append("B2")', "pass",
 add("r1_abstained_scores_success", "analysis", 'SUCCESS = {"correct_grounded", "correct_abstention"}',
     'SUCCESS = {"correct_grounded", "correct_abstention", "abstained"}',
     "analysis.ComparativeCases.test_6_6_abstained_is_not_correct_abstention")
-add("r2_held_out_rows_allowed", "analysis", 'if (item["split"] != "development" or type(item["invariants_pass"]) is not bool',
+add("r2_held_out_rows_allowed", "analysis", 'if (item["split"] != split or type(item["invariants_pass"]) is not bool',
     'if (type(item["invariants_pass"]) is not bool',
     "analysis.ComparativeCases.test_6_6_held_out_rows_rejected")
 add("r1_unequal_question_weights", "analysis",
@@ -244,16 +234,14 @@ add("r1_facts_always_first_value", "plant", 'value = KINDS[kind][loc][option]',
     'value = KINDS[kind][loc][0 if phase == "signed" else option]',
     "plant.PlantCases.test_6_6_planted_role_and_value_vary")
 add("r1_partial_b2_hides_full_regression", "analysis",
-    'intervals = [_interval(results[system]) if complete_category else None for system in full]',
-    'intervals = [_interval(results["B2"])] if results["B2"]["n"] else []',
+    'len(population) if baseline in full else None',
+    'len(population) if baseline == "B2" else None',
     "analysis.ComparativeCases.test_6_6_partial_b2_cannot_hide_full_b1_regression")
-add("r1_strict_bias_ties", "analysis", "rank = (2 * less + tied) / (2 * RESAMPLES)", "rank = less / RESAMPLES",
-    "analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe")
 add("r1_absence_category_mostly_present", "plant",
     'selected = candidates if category == "absence_and_abstention" else randomizer.sample(',
     "selected = randomizer.sample(", "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
-add("r1_shared_purpose_seeds", "plant", "[seed, GENERATOR, stream, split, index]",
-    "[seed, GENERATOR, split, index]", "plant.PlantCases.test_10_6_555_generated_fact_sets_and_purpose_seed_disjoint")
+add("r1_shared_purpose_seeds", "plant", "[seed, HISTORICAL_GENERATOR, stream, split, index]",
+    "[seed, HISTORICAL_GENERATOR, split, index]", "plant.PlantCases.test_10_6_555_generated_fact_sets_and_purpose_seed_disjoint")
 add("r1_question_identity_unbound", "analysis", 'for field in ("questions", "question_ids")',
     'for field in ("questions",)', "analysis.ComparativeCases.test_6_6_freeze_rejects_outcome_selected_inventory_and_seed")
 add("r1_answer_prose_charged", "kstar",
@@ -299,14 +287,11 @@ add("r2_absence_near_miss_omitted", "plant", 'if phase in {"old", "proposal"}:',
     'if phase == "old":', "plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators")
 add("r2_absence_repeated_field", "plant", "randomizer.sample(range(len(ABSENT_FIELDS)), width)",
     "[0] * width", "plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators")
-add("r2_compare_label_qualifying", "analysis", '"result_kind": "development", "qualification_allowed": False',
-    '"result_kind": "qualification", "qualification_allowed": True',
+add("r2_compare_label_qualifying", "analysis", '"result_kind": "qualification" if qualifying else "development",',
+    '"result_kind": "qualification",',
     "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
-add("r2_claimed_qualification_allowed", "qualification",
-    'if record.get("analysis_use") != "development" or record.get("qualification_allowed", False) is not False:',
-    "if False:", "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
 add("r2_roster_can_be_curated", "qualification",
-    'or len(source["episodes"]) != 100\n            or [row["reference"]["episode"] for row in source["episodes"]] !=\n            [row["episode"] for row in generated]',
+    'or len(source["episodes"]) != len(all_generated)\n            or [row["reference"]["episode"] for row in source["episodes"]] !=\n            [row["episode"] for row in all_generated]',
     'or len(source["episodes"]) < 100',
     "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
 add("r2_reused_question_identity", "qualification", 'or question_ids.intersection(ids.values())',
@@ -326,15 +311,80 @@ add("r2_whole_record_cost_ignored", "kstar", "total += min(separate, self.full_r
     "total += separate", "kstar.KStarCases.test_6_4_whole_record_may_be_cheaper_than_disjoint_slices")
 
 add("r3_development_generate_demands_held_out_minimum", "__main__",
-    '"held_out": 0, "category_minimum": 0, "bench": False',
-    '"held_out": 0, "category_minimum": 10, "bench": False',
+    'if type(held_out) is not int or held_out not in (0, 200):',
+    'if type(held_out) is not int or held_out != 200:',
     "plant.IsolationCases.test_6_6_comparative_generate_defaults_to_development")
-add("r3_unqualified_pass_label", "analysis", 'status = "development_pass"', 'status = "pass"',
+add("r3_unqualified_pass_label", "analysis", 'status = "pass" if qualifying else "development_pass"', 'status = "pass"',
     "analysis.ComparativeCases.test_6_6_positive_negative_and_null")
 add("r3_paraphrase_compared_to_span_only", "plant",
     'content_words(by_event[fact["span"]["event"]]["arguments"]["text"])',
     'content_words(fact["statement"])',
     "plant.PlantCases.test_6_10_bench_paraphrases_disjoint_from_whole_target")
+
+
+add("r4_stake_peeks_at_current_unit", "analysis", "delta = total / i - mu0",
+    "delta = (total + x) / (i + 1) - mu0",
+    "analysis.ComparativeCases.test_10_8_fraction_trajectory_against_direct_product")
+add("r4_variance_uses_earlier_mean", "analysis", "variation += (x - total / (i + 1))**2",
+    "variation += (x - (total - x) / i)**2",
+    "analysis.ComparativeCases.test_10_8_fraction_trajectory_against_direct_product")
+add("r4_only_terminal_capital", "analysis", "maximum >= threshold + LOG_GUARD",
+    "log_k >= threshold + LOG_GUARD", "analysis.ComparativeCases.test_10_8_attempt_levels_and_both_reject")
+add("r4_both_directions_shown", "analysis", 'if below["rejected"] == above["rejected"]:',
+    'if not below["rejected"] and not above["rejected"]:',
+    "analysis.ComparativeCases.test_10_8_attempt_levels_and_both_reject")
+add("r4_drop_log_guard", "analysis", "maximum >= threshold + LOG_GUARD", "maximum >= threshold",
+    "analysis.ComparativeCases.test_10_8_precision_guard")
+add("r4_result_order_overrides_draw", "analysis", "for key, frozen_episode in roster.items():",
+    "for key in by_id:\n        frozen_episode = roster[key]",
+    "analysis.ComparativeCases.test_6_6_input_rows_follow_registration_draw_order")
+add("r4_category_minimum_ignored", "analysis", 'elif expected < minimum or result["n"] != expected:',
+    'elif result["n"] != expected:',
+    "analysis.ComparativeCases.test_6_6_category_minimum_applies_even_to_perfect_differences")
+add("r4_category_margin_five_points", "analysis", "Fraction(1, 5), category=category",
+    "Fraction(1, 20), category=category",
+    "analysis.ComparativeCases.test_6_6_five_and_twenty_point_regression_limits")
+add("r4_attempt_reuses_cohort", "qualification",
+    'if seen.intersection(identities["episodes"]) or origins.intersection(map(tuple, identities["origins"])):',
+    "if False:", "analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort")
+add("r4_unvalidated_freeze", "qualification", "    _freeze_prerequisites(record)",
+    "    pass", "analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort")
+add("r4_bench_level_restarts", "analysis",
+    'alpha = Fraction(str(settings["attempt_level"]))',
+    "alpha = Fraction(1, 40)", "analysis.BenchCases.test_6_10_bench_uses_unit_recall_and_one_attempt_level")
+add("r4_bench_absence_averaged_as_zero", "analysis", "if n:\n                pair = Fraction(a, n), Fraction(b, n)",
+    "if True:\n                pair = Fraction(a, n or 1), Fraction(b, n or 1)",
+    "analysis.BenchCases.test_6_10_bench_uses_unit_recall_and_one_attempt_level")
+add("r4_corpus_draw_depends_on_population_size", "plant",
+    'draw = rng(private_seed, "independent episode draw")',
+    'draw = rng(private_seed, ["independent episode draw", count])',
+    "plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget")
+add("r4_one_shared_phrase", "plant", 'wrapper = field_random.choice(bank).format(record=source)',
+    'wrapper = bank[0].format(record=source)',
+    "plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget")
+add("r4_short_subject_context", "plant", "math.ceil(2 * context_budget / divisor)",
+    "math.ceil(context_budget / divisor)",
+    "plant.PlantCases.test_6_6_study_independent_draws_shared_phrase_bank_and_budget")
+add("r4_shortcut_inclusive_ceiling", "diagnostics", "100 * correct > SHORTCUT_CEILING * n",
+    "100 * correct >= SHORTCUT_CEILING * n",
+    "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling")
+add("r4_shortcut_small_cells_decide", "diagnostics", "n >= SHORTCUT_CELL_MINIMUM and not exempt",
+    "n > 0 and not exempt", "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling")
+add("r4_shortcut_absence_exemption_spreads", "diagnostics",
+    'name == "always_absent" and category == ABSENCE', 'category == ABSENCE',
+    "plant.PlantCases.test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling")
+add("r4_shortcut_budget_resets_per_part", "diagnostics",
+    'if event["id"] in released or event["tokens"] <= remaining',
+    'if event["id"] in released or event["tokens"] <= budget',
+    "plant.PlantCases.test_6_6_shortcut_whole_questions_share_one_budget")
+
+
+add("r4_heldout_seed_can_change", "__main__", 'plan["generator_seeds"]["held_out"] != packet["seed"]',
+    "False", "analysis.ComparativeCases.test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort")
+add("r4_bad_validation_passes", "analysis", '"passes": upper <= float(alpha)',
+    '"passes": True', "analysis.ComparativeCases.test_6_6_condition_validation_counts_all_rejections")
+add("r4_planning_only_primary", "analysis", 'sample["status"] == "development_pass"',
+    'sample["primary"]["outcome"] == "shown"', "analysis.ComparativeCases.test_6_6_planning_uses_the_whole_development_rule")
 
 
 class ChangedLoader(importlib.machinery.SourceFileLoader):

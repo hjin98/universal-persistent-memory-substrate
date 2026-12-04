@@ -1,31 +1,50 @@
 """Fixed statistical controls (Evidence §§6.2, 6.6 and D2 §§7.2, 10.6)."""
 from copy import deepcopy
 from decimal import Decimal, localcontext
-from math import comb
+from fractions import Fraction
+from math import comb, log
+import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from statistics import NormalDist
 from unittest import TestCase
+from unittest.mock import patch
 
-import numpy as np
 
-from tools.study.analysis import _compare_development, bca, calibration, clopper_pearson, comparative, error_sample_size
+from tools.study.analysis import (_compare_development, bench_comparative, calibration, clopper_pearson,
+                                  comparative, error_sample_size, paired_condition, planning, validate_condition)
 from tools.study import plant
 from tools.study.plant import CATEGORIES
-from tools.study.qualification import register_comparison, submit_comparison
+from tools.study.qualification import (initialize_paired_lineage, prepare_comparison, register_bench, register_comparison, submit_bench,
+                                      submit_comparison)
 from tools.study.records import digest, read, write
 from tests.test_study_qualification import plan_pack
+from upms.refsize import ReferenceTokens
 
 
 BUDGET = {"reference_tokens": 300}
 SEEDS = [501, 502, 503]
+PER_CATEGORY = 40
 
 
-def frozen(rows, *, bootstrap=128):
+def token_path():
+    return str(Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer" / "o200k_base.tiktoken")
+
+
+def generator_input(seed, budget):
+    return {"purpose": "comparative", "seed": seed, "context_budget": budget, "tokenizer_path": token_path()}
+
+
+def generator_settings(seed, tokenizer):
+    return {**plan_pack("registration")[0]["freeze"], "analysis_use": "development",
+            "generator_versions": {"f-plant": plant.GENERATOR}, "generator_seeds": {"development": seed},
+            "reference_tokenizer": tokenizer}
+
+
+def frozen(rows):
     record = deepcopy(plan_pack("comparative")[0]["freeze"])
-    record.update(analysis_use="development", answer_seeds=SEEDS, bootstrap_seed=bootstrap, context_budget=BUDGET)
+    record.update(analysis_use="development", answer_seeds=SEEDS, context_budget=BUDGET)
     for row in rows:
         row.setdefault("question_ids", {cat: f"{row['episode']}/{cat}" for cat in row["questions"]})
     record["comparative_roster"] = [
@@ -48,7 +67,7 @@ def set_scores(row, system, category, score):
 def fixed_scores(effect):
     rows = []
     for category in CATEGORIES:
-        for index in range(16):
+        for index in range(PER_CATEGORY):
             variants = {"UPMS": 3 if index % 4 else 2, "B0": 0, "B1": index % 2, "B2": 0}
             if effect == "negative":
                 variants["UPMS"], variants["B1"] = variants["B1"], variants["UPMS"]
@@ -95,16 +114,14 @@ class ComparativeCases(TestCase):
                 return read(output / "result.json")
 
             seed = (1 << 128) + 351
-            cli("generate", {"purpose": "comparative", "seed": seed},
+            cli("generate", generator_input(seed, 300),
                 base / "corpus", base / "oracle", "--questions", base / "questions",
                 "--input-manifest", base / "generate")
             generator = base / "oracle" / "oracle.json"
             generated = read(base / "corpus" / "episodes.json")
             self.assertEqual(len(generated), 100)
             self.assertTrue(all(row["split"] == "development" for row in generated))
-            settings = {**plan_pack("registration")[0]["freeze"], "analysis_use": "development",
-                        "generator_versions": {"f-plant": plant.GENERATOR},
-                        "generator_seeds": {"development": seed}}
+            settings = generator_settings(seed, ReferenceTokens(token_path()).identity)
             root = base / "comparison"
             registered = cli("register-comparison", {"root": str(root), "settings": settings,
                              "generator_record": str(generator),
@@ -125,13 +142,12 @@ class ComparativeCases(TestCase):
         with TemporaryDirectory() as folder:
             base = Path(folder)
             seed = (1 << 128) + 351
-            cohort = plant.episodes(seed, development=100, held_out=0, category_minimum=0)
+            cohort = plant.episodes(seed, development=100, held_out=0, context_budget=300,
+                                    tokenizer_path=token_path())
             plant.write_stores(base / "corpus", base / "oracle", cohort, questions_dir=base / "questions",
-                               seed=seed, configuration={"purpose": "comparative", "development": 100})
+                               seed=seed, configuration={**generator_input(seed, 300), "development": 100})
             generator = base / "oracle" / "oracle.json"
-            settings = {**plan_pack("registration")[0]["freeze"], "analysis_use": "development",
-                        "generator_versions": {"f-plant": plant.GENERATOR},
-                        "generator_seeds": {"development": seed}}
+            settings = generator_settings(seed, ReferenceTokens(token_path()).identity)
             fits = {public["episode"]: False for public, _ in cohort}
             root = base / "comparison"
             with self.assertRaises(ValueError):
@@ -162,11 +178,11 @@ class ComparativeCases(TestCase):
             for mode in ("short", "overfull", "duplicate_question"):
                 source = read(generator)
                 if mode == "short":
-                    source["development_roster_source"] = source["development_roster_source"][:60]
+                    source["roster_source"] = source["roster_source"][:60]
                 elif mode == "overfull":
                     source["episodes"] += source["episodes"][:30]
                 else:
-                    one, two = source["development_roster_source"][:2]
+                    one, two = source["roster_source"][:2]
                     name = next(iter(two["question_ids"]))
                     two["question_ids"][name] = next(iter(one["question_ids"].values()))
                 altered = base / f"{mode}.json"
@@ -175,26 +191,114 @@ class ComparativeCases(TestCase):
                     register_comparison(base / f"run-{mode}", settings=settings, generator_record=altered,
                                         b2_applicable=fits)
 
+    def test_6_5_qualifying_comparison_requires_one_fresh_numbered_cohort(self):
+        with TemporaryDirectory() as folder:
+            base = Path(folder)
+            lineage = base / "comparative"
+            generator = base / "synthetic-manifest.json"
+            seed = (1 << 128) + 77
+            settings = generator_settings(seed, "fixture tokenizer")
+            settings.update(analysis_use="qualification", d4_revision="0.77", evidence_revision="1.79",
+                            profile_revision="0.60", generator_seeds={"held_out": seed},
+                            freeze_prerequisites={key: digest(key) for key in (
+                                "analysis_validation", "planning_shown_to_owner", "generator_human_audit",
+                                "shortcut_check", "invariant_suite", "independence")})
+            initialize_paired_lineage(lineage, study_lineage=settings["study_lineage"], kind="comparative",
+                                      attempt_schedule=settings["attempt_schedule"],
+                                      development={"episodes": [], "origins": []})
+            categories = list(CATEGORIES)
+            source, generated = [], []
+            for i in range(200):
+                identity = str(i)
+                chosen = {categories[(3 * i + j) % len(categories)]: 1 for j in range(3)}
+                generated.append({"episode": identity, "split": "held_out", "language": "en", "void": False,
+                                  "independence": {"seeds": [identity], "facts": [identity], "source_sessions": []},
+                                  "questions": chosen, "question_ids": {c: f"{i}/{c}" for c in chosen},
+                                  "absent_categories": list(chosen) if i % 5 < 2 else []})
+                source.append({"reference": {"episode": identity, "context_budget": 300,
+                                             "tokenizer": "fixture tokenizer"},
+                               "leak": {"void": False}})
+            fits = {row["episode"]: False for row in generated}
+            attempt = lineage / "00000001"
+            invalid = deepcopy(settings)
+            invalid.pop("freeze_prerequisites")
+            with self.assertRaises(ValueError):
+                prepare_comparison(attempt, settings=invalid)
+            prepare_comparison(attempt, settings=settings)
+            with self.assertRaises(FileExistsError):
+                prepare_comparison(attempt, settings={**settings, "generator_seeds": {"held_out": seed + 1}})
+            from tools.study.__main__ import _generate
+
+            with patch("tools.study.plant.episodes") as draw, patch("tools.study.plant.write_stores"):
+                with self.assertRaises(ValueError):
+                    _generate({**generator_input(seed + 1, 300), "held_out": 200, "paired_attempt": str(attempt)},
+                              None, None, None)
+                draw.assert_not_called()
+            manifest = {"version": plant.GENERATOR, "seed": seed, "episodes": source, "roster_source": generated,
+                        "configuration": {"purpose": "comparative", "held_out": 200,
+                                          "draw_plan_digest": digest(settings)}}
+            write(generator, manifest)
+            registered = register_comparison(attempt, settings=settings, generator_record=generator, b2_applicable=fits)
+            rows = registered_null_rows(read(attempt / "registration.json")["settings"])
+            for row in rows:
+                for run in row["systems"]["UPMS"]:
+                    run["outcomes"] = {key: ["correct_grounded"] for key in row["questions"]}
+            submit_comparison(attempt, registration_digest=registered["registration_digest"], episodes=rows)
+            result = comparative(attempt)
+            self.assertEqual(result["status"], "pass")
+            self.assertTrue(result["qualification_allowed"])
+            self.assertEqual(result["alpha"], [1, 40])
+            self.assertEqual(result, read(attempt / "assessment.json"))
+            second = {**settings, "attempt_number": 2, "attempt_level": "1/80"}
+            prepare_comparison(lineage / "00000002", settings=second)
+            repeated = base / "repeated.json"
+            manifest["configuration"]["draw_plan_digest"] = digest(second)
+            write(repeated, manifest)
+            with self.assertRaises(ValueError):
+                register_comparison(lineage / "00000002", generator_record=repeated, b2_applicable=fits,
+                                    settings=second)
+
     def test_6_6_positive_negative_and_null(self):
         positive = perform(fixed_scores("positive"))
         self.assertEqual(positive["status"], "development_pass")
-        self.assertGreater(positive["primary"]["interval"][0], 0)
+        self.assertEqual(positive["primary"]["outcome"], "shown")
         negative = perform(fixed_scores("negative"))
         self.assertEqual(negative["status"], "fail")
-        self.assertLess(negative["primary"]["interval"][1], 0)
+        self.assertEqual(negative["primary"]["outcome"], "refuted")
         null = perform(fixed_scores("null"))
         self.assertEqual(null["status"], "inconclusive")
         self.assertEqual(null["primary"]["mean"], 0)
 
-    def test_6_6_degenerate_differences(self):
-        for value in (0, 0.5, -0.3):
-            result = bca([value] * 10, seed=128)
-            self.assertIsNone(result["interval"])
-            self.assertEqual(result["reason"], "zero_jackknife_variation")
-        self.assertEqual(bca([], seed=128)["reason"], "too_few_units")
+    def test_10_8_attempt_levels_and_both_reject(self):
+        def condition(differences, alpha):
+            return paired_condition([(i, max(0, d), max(0, -d)) for i, d in enumerate(differences)],
+                                    margin=0, alpha=alpha)
+        first = condition([Fraction(-3, 100)] * 200, "1/40")
+        self.assertEqual(first["outcome"], "shown")
+        self.assertAlmostEqual(first["below"]["max_log_k"], 4.157656149044, places=10)
+        self.assertEqual(condition([Fraction(-3, 100)] * 200, "1/80")["outcome"], "inconclusive")
+        sample = [-1] * 8 + [1] * 192
+        both = condition(sample, "1/40")
+        self.assertTrue(both["below"]["rejected"] and both["above"]["rejected"])
+        self.assertEqual(both["outcome"], "inconclusive")
+        self.assertEqual(condition(sample, "1/80")["outcome"], "refuted")
+        self.assertEqual(condition(list(reversed(sample)), "1/40")["outcome"], "refuted")
+        self.assertLess(both["below"]["trajectory"][-1]["log_k"], both["below"]["threshold"])
+        self.assertEqual(condition([], "1/40")["outcome"], "inconclusive")
+
+    def test_10_8_precision_guard(self):
+        # For eight full favorable losses the running maximum is rational
+        # before the prescribed double-precision accumulation.
+        sample = [(i, 0, 1) for i in range(8)]
+        result = paired_condition(sample, margin=0, alpha="1/40")
+        reference = result["below"]["max_log_k"]
+        near_level = str(Decimal(str(reference - 5e-10)).exp() ** -1)
+        threshold = paired_condition(sample, margin=0, alpha=near_level)["below"]
+        self.assertGreater(threshold["max_log_k"], threshold["threshold"])
+        self.assertFalse(threshold["rejected"])
 
     def test_6_6_empty_category_blocks_pass(self):
-        episodes = fixed_scores("positive")[:-16]
+        episodes = fixed_scores("positive")[:-PER_CATEGORY]
         result = perform(episodes)
         self.assertEqual(result["status"], "inconclusive")
         self.assertFalse(result["categories"][list(CATEGORIES)[-1]]["shown"])
@@ -205,7 +309,7 @@ class ComparativeCases(TestCase):
         result = perform(episodes)
         self.assertFalse(result["complete"])
         self.assertEqual(result["status"], "inconclusive")
-        self.assertEqual(result["primary"]["n"], 127)
+        self.assertEqual(result["primary"]["n"], 8 * PER_CATEGORY - 1)
         self.assertEqual(result["items"][3]["exclusions"][0]["reason"], "missing_repetition")
 
     def test_6_6_mandatory_invariant_blocks_pass(self):
@@ -214,128 +318,62 @@ class ComparativeCases(TestCase):
         self.assertEqual(perform(episodes)["status"], "fail")
 
     def test_6_6_baseline_only_best_not_primary_baseline(self):
-        episodes = fixed_scores("positive")
-        for row in episodes[:16]:
-            category = next(iter(row["questions"]))
-            # B0 is better than UPMS in the first category by > 5 points.
-            for outcome in row["systems"]["B0"]:
-                outcome["outcomes"][category] = ["correct_abstention"]
-        result = perform(episodes)
-        self.assertGreater(result["primary"]["interval"][0], 0)
-        first = result["categories"][next(iter(CATEGORIES))]
+        rows = fixed_scores("positive")
+        category = next(iter(CATEGORIES))
+        for row in rows[:PER_CATEGORY]:
+            set_scores(row, "UPMS", category, 1)
+            set_scores(row, "B0", category, 3)
+        result = perform(rows)
+        self.assertEqual(result["primary"]["outcome"], "shown")
+        first = result["categories"][category]
         self.assertEqual(first["best"], ["B0"])
-        self.assertGreater(first["upper_end"], 0.05)
-        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(first["baselines"]["B0"]["outcome"], "refuted")
+        self.assertEqual(result["status"], "fail")
 
-    def test_6_6_gate_interval_touching_zero(self):
-        # Concentrate the three-repetition gains into two paired units, with two
-        # further category effects canceling inside a third unit. Every category
-        # has a nonconstant difference and satisfies its descriptive bound.
-        def row(episode, deltas):
-            systems = {}
-            for name in ("UPMS", "B0", "B1", "B2"):
-                systems[name] = [
-                    {"seed": seed, "outcomes": {
-                        category: ["correct_grounded" if index < 1 + (delta if name == "UPMS" else 0) else "wrong"]
-                        for category, delta in deltas.items()}}
-                    for index, seed in enumerate(SEEDS)
-                ]
-            return {"episode": episode, "split": "development", "context_budget": BUDGET,
-                    "questions": dict.fromkeys(deltas, 1), "systems": systems, "invariants_pass": True}
-
-        categories = list(CATEGORIES)
-        rows = [row(f"{category}-{i}", {category: 0}) for category in categories for i in range(48)]
-        rows += [row("gain-one", dict.fromkeys(categories[:3], 1)),
-                 row("gain-two", dict.fromkeys(categories[3:6], 1)),
-                 row("cancel", {categories[6]: 1, categories[7]: -1})]
-        report = perform(rows)
-        self.assertTrue(all(category["shown"] for category in report["categories"].values()))
-        self.assertGreater(report["primary"]["mean"], 0)
-        self.assertEqual(report["primary"]["exact_interval"][0], [0, 1])
-        self.assertEqual(report["status"], "inconclusive")
-
-    def test_6_6_full_baseline_ties_use_totals_and_all_bounds(self):
-        rows = fixed_scores("positive")
-        category = next(iter(CATEGORIES))
-        extra = deepcopy(rows[:16])
-        for i, row in enumerate(extra):
-            row["episode"] = "extra-" + str(i)
-        rows = extra + rows
-        for row in rows[:32]:
-            for name in ("UPMS", "B0", "B2"):
-                set_scores(row, name, category, 2)
-        for i, value in ((0, 0), (1, 3)):
-            for name in ("UPMS", "B0"):
-                set_scores(rows[i], name, category, value)
-            set_scores(rows[i], "B2", category, 3 - value)
-        set_scores(rows[2], "B0", category, 3)
-        set_scores(rows[3], "B0", category, 1)
-        report = perform(rows)
-        first = report["categories"][category]
-        self.assertEqual(first["best"], ["B0", "B2"])
-        self.assertLessEqual(first["baselines"]["B0"]["interval"][1], 0.05)
-        self.assertGreater(first["baselines"]["B2"]["interval"][1], 0.05)
-        self.assertEqual(report["status"], "inconclusive")
-
-    def test_6_6_five_point_regression_limit(self):
-        rows = fixed_scores("positive")
-        category = next(iter(CATEGORIES))
-        for row in rows[:16]:
-            for name in ("UPMS", "B0"):
-                set_scores(row, name, category, 2)
-            row["systems"]["B2"] = {"not_applicable_reason": "fixture"}
-        set_scores(rows[0], "B0", category, 3)
-        set_scores(rows[1], "B0", category, 1)
-        category_report = perform(rows)["categories"][category]
-        self.assertGreater(category_report["upper_end"], 0.05)
-        self.assertLessEqual(category_report["upper_end"], 0.10)
-        self.assertFalse(category_report["shown"])
+    def test_6_6_five_and_twenty_point_regression_limits(self):
+        report = perform(fixed_scores("positive"))
+        for baseline in ("B0", "B1", "B2"):
+            self.assertEqual(report["overall_regressions"]["baselines"][baseline]["margin"], [1, 20])
+            for category in CATEGORIES:
+                self.assertEqual(report["categories"][category]["baselines"][baseline]["margin"], [1, 5])
 
     def test_6_6_partial_b2_cannot_hide_full_b1_regression(self):
         rows = fixed_scores("positive")
         category = next(iter(CATEGORIES))
-        for index, row in enumerate(rows[:16]):
-            if index < 6:
-                set_scores(row, "UPMS", category, 3)
-                set_scores(row, "B2", category, 2 if index == 0 else 3)
-                set_scores(row, "B1", category, 2)
-            else:
-                set_scores(row, "UPMS", category, 0)
-                set_scores(row, "B1", category, 2)
+        for index, row in enumerate(rows[:PER_CATEGORY]):
+            if index >= 6:
                 row["systems"]["B2"] = {"not_applicable_reason": "history does not fit"}
+            set_scores(row, "UPMS", category, 0)
+            set_scores(row, "B1", category, 3)
         report = perform(rows)
         first = report["categories"][category]
         self.assertEqual(first["best"], ["B1"])
         self.assertEqual(first["baselines"]["B2"]["n"], 6)
-        self.assertGreater(first["baselines"]["B1"]["interval"][1], 0.05)
-        self.assertEqual(report["status"], "inconclusive")
+        self.assertEqual(first["baselines"]["B2"]["outcome"], "descriptive")
+        self.assertEqual(first["baselines"]["B1"]["outcome"], "refuted")
+        self.assertEqual(report["status"], "fail")
 
     def test_6_6_fully_applicable_b2_can_block(self):
         rows = fixed_scores("positive")
         category = next(iter(CATEGORIES))
-        for row in rows[:16]:
+        for row in rows[:PER_CATEGORY]:
+            set_scores(row, "UPMS", category, 0)
             set_scores(row, "B2", category, 3)
+        rows[-1]["systems"]["B2"] = {"not_applicable_reason": "does not fit the last category"}
         report = perform(rows)
+        self.assertEqual(report["overall_regressions"]["baselines"]["B2"]["outcome"], "descriptive")
         self.assertEqual(report["categories"][category]["best"], ["B2"])
-        self.assertEqual(report["status"], "inconclusive")
+        self.assertEqual(report["categories"][category]["baselines"]["B2"]["outcome"], "refuted")
+        self.assertEqual(report["status"], "fail")
 
-    def test_6_6_category_minimum_applies_to_degenerate_interval(self):
+    def test_6_6_category_minimum_applies_even_to_perfect_differences(self):
         rows = fixed_scores("positive")
-        rows = rows[:9] + rows[16:]
+        rows = rows[:29] + rows[PER_CATEGORY:]
         report = perform(rows)
-        self.assertFalse(report["categories"][next(iter(CATEGORIES))]["shown"])
+        first = report["categories"][next(iter(CATEGORIES))]
+        self.assertEqual(first["baselines"]["B0"]["observed_outcome"], "shown")
+        self.assertEqual(first["baselines"]["B0"]["outcome"], "inconclusive")
         self.assertEqual(report["status"], "inconclusive")
-
-    def test_6_6_constant_superiority_and_null_inconclusive(self):
-        rows = fixed_scores("positive")
-        for row in rows:
-            category = next(iter(row["questions"]))
-            for name in ("UPMS", "B0", "B1", "B2"):
-                set_scores(row, name, category, 3 if name == "UPMS" else 0)
-        self.assertEqual(perform(rows)["status"], "inconclusive")
-        for row in rows:
-            set_scores(row, "B1", next(iter(row["questions"])), 3)
-        self.assertEqual(perform(rows)["status"], "inconclusive")
 
     def test_6_6_missing_frozen_episode_prevents_pass(self):
         rows = fixed_scores("positive")
@@ -400,29 +438,88 @@ class ComparativeCases(TestCase):
         self.assertEqual(result["items"][0]["means"]["UPMS"], 0)
         self.assertEqual(len(result["items"]), len(rows))
 
-    def test_6_6_bca_acceleration_and_resampling_recipe(self):
-        scaled = [-1, 0, 0, 1, 3, 4]
-        sample = [value / 4 for value in scaled]
-        result = bca(sample, seed=3184)
-        self.assertEqual(result["resamples_executed"], 10000)
-        self.assertEqual(result, bca(sample, seed=3184))
-        boot = [sum(scaled[i] for i in indices) for indices in
-                np.random.default_rng(3184).integers(6, size=(10000, 6))]
-        bias = NormalDist().inv_cdf(sum((value < sum(scaled)) + 0.5 * (value == sum(scaled))
-                                        for value in boot) / len(boot))
-        jackknife = [(sum(scaled) - held) / 5 for held in scaled]
-        influence = [sum(jackknife) / 6 - left_out for left_out in jackknife]
-        accel = sum(value**3 for value in influence) / (6 * sum(value**2 for value in influence) ** 1.5)
-        for index, nominal in enumerate((0.025, 0.975)):
-            z = NormalDist().inv_cdf(nominal)
-            level = NormalDist().cdf(bias + (bias + z) / (1 - accel * (bias + z)))
-            self.assertAlmostEqual(result["adjusted_quantiles"][index], level, places=12)
-            # Independently interpolate the order statistics of the exact integer sums.
-            location = level * (len(boot) - 1)
-            ranked = sorted(boot)
-            low = int(location)
-            expected = (ranked[low] + (location - low) * (ranked[low + 1] - ranked[low])) / 24
-            self.assertAlmostEqual(result["interval"][index], expected)
+    def test_10_8_fraction_trajectory_against_direct_product(self):
+        values = [Fraction(x, 11) for x in (-8, -7, 5, -8, 0, -9, 0, -5, -1, -1)] * 6
+        margin = Fraction(1, 20)
+        report = paired_condition([(i, max(x, 0), max(-x, 0)) for i, x in enumerate(values)],
+                                  margin=margin, alpha="1/40")
+        x = [(1 - v) / 2 for v in values]
+        mu = (1 - margin) / 2
+        capital = Fraction(1)
+        for i, step in enumerate(report["below"]["trajectory"], 1):
+            mean = (Fraction(1, 2) + sum(x[:i - 1])) / i
+            var = (Fraction(1, 4) + sum(
+                (observed - (Fraction(1, 2) + sum(x[:j])) / (j + 1))**2
+                for j, observed in enumerate(x[:i - 1], 1))) / i
+            wager = max(Fraction(), min(Fraction(3, 4) / mu, (mean - mu) / (var + (mean - mu)**2)))
+            capital *= 1 + wager * (x[i - 1] - mu)
+            self.assertEqual(Fraction(*step["stake"]), wager)
+            self.assertAlmostEqual(step["log_k"], log(float(capital)), places=11)
+
+    def test_6_6_input_rows_follow_registration_draw_order(self):
+        rows = fixed_scores("positive")
+        preregistration = frozen(rows)
+        report = _compare_development(list(reversed(rows)), preregistration["freeze_record"])
+        self.assertEqual([row["unit"] for row in report["primary"]["items"]],
+                         [row["episode"] for row in rows])
+
+
+    def test_6_6_condition_validation_counts_all_rejections(self):
+        support = [{"difference": d, "probability": "1/2"} for d in (-1, 1)]
+        populations = dict.fromkeys(("spread", "rare_full_loss", "mixed"), support)
+        with patch("tools.study.analysis._capital", return_value={"rejected": True, "max_log_k": 999}):
+            report = validate_condition(margin=0, alpha="1/40", n=1, seed=23, samples=20000,
+                                        populations=populations)
+        self.assertFalse(report["passes"])
+        self.assertTrue(all((p["n"], p["rejections"], p["upper_99"]) == (20000, 20000, 1)
+                            for p in report["reports"].values()))
+
+    def test_6_6_planning_uses_the_whole_development_rule(self):
+        rows = fixed_scores("positive")[:200]
+        settings = frozen(rows)["freeze_record"]
+        draw = {"episodes": rows, "roster": settings.pop("comparative_roster")}
+        result = planning(scenarios=[{"advantage": value, "draws": [draw]} for value in ("1/20", "1/10", "3/20")],
+                          settings=settings, development_digest=digest("fixture"), simulation_version="fixture",
+                          seed=24)
+        self.assertEqual([item["passes"] for item in result["results"]], [0, 0, 0])
+        self.assertEqual([item["items"][0]["primary"]["outcome"] for item in result["results"]], ["shown"] * 3)
+
+
+class BenchCases(TestCase):
+    def test_6_10_bench_uses_unit_recall_and_one_attempt_level(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder) / "bench"
+            config = {"factors": {"chunk": 1}, "models": {"model": "fixture"},
+                      "tokenizer": "fixture", "data": "fixture"}
+            settings = {"analysis_use": "development", "study_lineage": "bench fixture",
+                        "attempt_number": 2, "attempt_level": "1/80",
+                        "attempt_schedule": {"kind": "geometric", "alpha": 0.05, "ratio": 0.5},
+                        "challenger": config, "incumbent": config, "delta": "1/20", "language_limit": "1/20",
+                        "minimum_relevant_units": 60, "seeds": [1], "variant_history": ["fixture"],
+                        "owner_record": "fixture", "planning_digest": digest("fixture"),
+                        "latency_limits": {"warm_ms": 500, "cold_ms": 2000}, "served_classes": ["recall"],
+                        "roster": []}
+            rows = []
+            for i in range(60):
+                episode = {"episode": str(i), "split": "development"}
+                queries = [{"id": f"{i}/{j}", "language": lang} for j, lang in
+                           enumerate(("en", "zh", "mixed", "en"))]
+                settings["roster"].append({**episode, "queries": queries})
+                rows.append({**episode, "queries": [{**query, "incumbent_hits": 0,
+                                                    "challenger_hits": 9, "relevant": 9}
+                                                    for query in queries[:3]] +
+                             [{**queries[3], "incumbent_hits": 0, "challenger_hits": 0, "relevant": 0}]})
+            frozen = register_bench(root, settings=settings)
+            submit_bench(root, registration_digest=frozen["registration_digest"], units=list(reversed(rows)),
+                         latency={"recall": {"warm_ms": 500, "cold_ms": 2000}})
+            report = bench_comparative(root)
+            self.assertEqual(report["alpha"], [1, 80])
+            self.assertEqual(report["status"], "development_confirmed")
+            self.assertEqual(report["improvement"]["n"], len(rows))
+            self.assertEqual(report["improvement"]["exact_improvement_mean"], [1, 1])
+            self.assertEqual([item["unit"] for item in report["improvement"]["items"]],
+                             [row["episode"] for row in rows])
+            self.assertEqual(len(report["exclusions"]), len(rows))
 
 
 class ExactBoundsCases(TestCase):

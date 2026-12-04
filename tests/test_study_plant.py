@@ -24,8 +24,8 @@ from upms.mcp import tool_args
 class PlantCases(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.pairs = plant.episodes((1 << 128) + 741, development=100, held_out=100, category_minimum=10)
-        cls.bench = plant.episodes((1 << 128) + 53, development=10, held_out=0, category_minimum=0, bench=True)
+        cls.pairs = plant.episodes((1 << 128) + 741, development=100, held_out=100, category_minimum=10, historical_fixture=True)
+        cls.bench = plant.episodes((1 << 128) + 53, development=10, held_out=0, category_minimum=0, bench=True, historical_fixture=True)
 
     def test_6_1_category_coverage_and_split(self):
         counts = collections.Counter(public["split"] for public, _ in self.pairs)
@@ -36,7 +36,7 @@ class PlantCases(unittest.TestCase):
                                    if episode["split"] == "held_out" for q in episode["questions"])
         self.assertEqual(set(held), set(plant.CATEGORIES))
         self.assertTrue(all(n >= 10 for n in held.values()))
-        tight = plant.episodes((1 << 128) + 7, development=0, held_out=3, category_minimum=1)
+        tight = plant.episodes((1 << 128) + 7, development=0, held_out=3, category_minimum=1, historical_fixture=True)
         self.assertEqual({q["category"] for public, _ in tight for q in public["questions"]},
                          set(plant.CATEGORIES))
 
@@ -162,11 +162,11 @@ class PlantCases(unittest.TestCase):
 
     def test_10_6_555_generated_fact_sets_and_purpose_seed_disjoint(self):
         main = plant.episodes((1 << 128) + 5, development=10, held_out=10, category_minimum=1,
-                              purpose="comparative")
+                              purpose="comparative", historical_fixture=True)
         supplemental = plant.episodes((1 << 128) + 5, development=0, held_out=555, category_minimum=0,
                                       purpose="supplementary")
         bench = plant.episodes((1 << 128) + 5, development=10, held_out=10, category_minimum=1,
-                               bench=True, purpose="comparative")
+                               bench=True, purpose="comparative", historical_fixture=True)
         def origins(pairs):
             return {origin for _, private in pairs for field in ("seeds", "facts")
                     for origin in private["independence"][field]}
@@ -239,14 +239,18 @@ class PlantCases(unittest.TestCase):
 
     def test_6_3_short_master_seeds_refused_and_scopes_exclusive(self):
         with self.assertRaises(ValueError):
-            plant.episodes(31337, development=1, held_out=0, category_minimum=0)
+            plant.episodes(31337, development=1, held_out=0, category_minimum=0, historical_fixture=True)
         scopes = [row["replay_context"] for row, _ in self.pairs]
         self.assertEqual({scope["memory_scope"] for scope in scopes}, {"exclusive_episode"})
         self.assertEqual(len({scope["scope_key"] for scope in scopes}), len(scopes))
 
     def test_6_10_structured_bench_targets_and_language(self):
+        path = Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer/o200k_base.tiktoken"
+        pairs = plant.episodes((1 << 128) + 53, development=10, held_out=0, bench=True, purpose="bench",
+                               context_budget=300, tokenizer_path=path)
         crossings = 0
-        for public, oracle in self.bench:
+        for public, oracle in pairs:
+            plant.validate_question_locators(public, oracle)
             events = {row["id"]: row["arguments"]["text"] for row in public["events"]}
             markers = ("# Review notes", "# 评审笔记", "- Check that", "- 检查任务",
                        "| Check |", "| 检查项 |", "```text", "09:41 INFO")
@@ -271,7 +275,7 @@ class PlantCases(unittest.TestCase):
 
     def test_6_10_bench_paraphrases_disjoint_from_whole_target(self):
         pairs = plant.episodes((1 << 128) + 365, development=200, held_out=0,
-                               category_minimum=0, bench=True, purpose="bench")
+                               category_minimum=0, bench=True, purpose="bench", historical_fixture=True)
         paraphrases = overlaps = 0
         for public, oracle in pairs:
             plant.validate_question_locators(public, oracle)
@@ -286,16 +290,80 @@ class PlantCases(unittest.TestCase):
         self.assertGreater(paraphrases, 2000)
         self.assertEqual(overlaps, 0)
 
+    def test_6_6_study_independent_draws_shared_phrase_bank_and_budget(self):
+        from upms.refsize import ReferenceTokens
+        from tools.study.phrasebank import BANK, IDENTITY, RECORDS
+
+        seed = (1 << 128) + 394
+        path = Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer/o200k_base.tiktoken"
+        tokenizer = ReferenceTokens(path)
+        settings = {"held_out": 0, "context_budget": 300, "tokenizer_path": path}
+        pairs = plant.episodes(seed, development=100, **settings)
+        self.assertEqual(digest(pairs[:5]), digest(plant.episodes(seed, development=5, **settings)))
+        self.assertTrue(all(len(set(forms)) >= 30 for forms in BANK.values()))
+        fields = collections.defaultdict(set)
+        wrappers = collections.defaultdict(set)
+        self.assertEqual(len({oracle["seed"] for _, oracle in pairs}), len(pairs))
+        long = total = 0
+        for public, oracle in pairs:
+            self.assertEqual(oracle["phrase_bank"], IDENTITY)
+            self.assertEqual(oracle["version"], plant.GENERATOR)
+            plant.validate_question_locators(public, oracle)
+            captures = [(text, tokenizer.count(text))
+                        for event in public["events"] if (text := event["arguments"]["text"])]
+            events = {row["id"]: row["arguments"]["text"] for row in public["events"]}
+            for fact in oracle["facts"]:
+                for phase, span in zip(fact["stages"], fact["thread_spans"], strict=True):
+                    text = events[span["event"]].split("\n", 1)[0].split(" [", 1)[0].split(" 【", 1)[0]
+                    sources = RECORDS[phase] + (RECORDS["reported"] if phase == "trial" else ())
+                    for source in (choice for forms in sources for choice in forms):
+                        text = text.replace(source, "{record}")
+                    wrappers[public["language"], phase].add(text)
+            for question, answer in zip(public["questions"], oracle["answers"], strict=True):
+                total += 1
+                subject_totals = []
+                for part in question["parts"]:
+                    fields[part["field_phrase"]].add(answer["verdict"])
+                    subject_totals.append(sum(n for text, n in captures if part["subject_phrase"] in text))
+                long += min(subject_totals) >= 600
+        self.assertEqual(len(wrappers), 12)
+        self.assertTrue(all(len(forms) >= 25 and forms <= set(BANK[language])
+                            for (language, _), forms in wrappers.items()))
+        self.assertGreaterEqual(2 * long, total)
+        self.assertGreater(sum(len(verdicts) == 2 for verdicts in fields.values()), len(fields) * 0.75)
+
+    def test_6_6_shortcut_rules_cell_size_exemption_and_strict_ceiling(self):
+        category = "absence_and_abstention"
+        sizes = collections.Counter({(category, "en"): 20, (category, "zh"): 19, ("continuation", "en"): 20})
+        hits = collections.Counter({(category, "en", "always_absent"): 20, (category, "en", "fixed_guess"): 16,
+                                    (category, "zh", "nearest_value"): 19, ("continuation", "en", "fixed_guess"): 15})
+        cells = diagnostics._shortcut_cells(sizes, hits)
+        self.assertEqual(len(cells), 8 * 3 * 6)
+        self.assertEqual([(cell["category"], cell["language"], cell["heuristic"])
+                          for cell in cells if cell["blocks"]], [(category, "en", "fixed_guess")])
+        self.assertEqual(sum(cell["exempt"] for cell in cells), 3)
+
+    def test_6_6_shortcut_whole_questions_share_one_budget(self):
+        question = {"category": "continuation", "language": "en",
+                    "parts": [{"subject_phrase": word, "field_phrase": "field", "prompt": word}
+                              for word in ("first", "second")]}
+        events = [{"id": word, "text": word + " a migration checklist", "tokens": 8, "words": {word}}
+                  for word in ("first", "second")]
+        answers, used = diagnostics._shortcut_question(question, events, 10, "name_lookup")
+        self.assertEqual(used, 8)
+        self.assertIsNotNone(answers[0]["citation"])
+        self.assertIsNone(answers[1]["citation"])
+
     def test_6_3_process_and_hash_seed_stability(self):
         self.assertTrue(all(oracle["categories"] == sorted(oracle["categories"]) for _, oracle in self.pairs))
         code = ("from tools.study.plant import episodes; from tools.study.records import digest;"
-                "print(digest(episodes((1 << 128) + 45, development=5, held_out=8, category_minimum=2, bench=True)))")
+                "print(digest(episodes((1 << 128) + 45, development=5, held_out=8, category_minimum=2, bench=True, historical_fixture=True)))")
         outputs = [subprocess.check_output([sys.executable, "-B", "-c", code],
                                            env={**os.environ, "PYTHONHASHSEED": value})
                    for value in ("13", "912")]
         self.assertTrue(outputs[0] == outputs[1])
         self.assertNotEqual(outputs[0].strip().decode(),
-                            digest(plant.episodes((1 << 128) + 46, development=5, held_out=8, category_minimum=2, bench=True)))
+                            digest(plant.episodes((1 << 128) + 46, development=5, held_out=8, category_minimum=2, bench=True, historical_fixture=True)))
 
     def test_6_3_human_audit_self_contained_and_void(self):
         sheet = plant.audit_sheet(self.pairs, size=50, seed=109)
@@ -320,7 +388,7 @@ class PlantCases(unittest.TestCase):
 
 class IsolationCases(unittest.TestCase):
     def setUp(self):
-        self.public, self.oracle = plant.episodes((1 << 128) + 778, development=1, held_out=0, category_minimum=0)[0]
+        self.public, self.oracle = plant.episodes((1 << 128) + 778, development=1, held_out=0, category_minimum=0, historical_fixture=True)[0]
         self.key = canonical(self.oracle["answers"][0])
 
     def add(self, *pieces):
@@ -450,7 +518,9 @@ else:
                                        "category_minimum": 0})
 
     def test_6_6_comparative_generate_defaults_to_development(self):
-        self.check_generator_manifest({"purpose": "comparative"})
+        self.check_generator_manifest({"purpose": "comparative", "context_budget": 300,
+                                       "tokenizer_path": str(Path(os.environ["UPMS_TOKENIZER_DIR"]) /
+                                                             "tokenizer/o200k_base.tiktoken")})
 
     def check_generator_manifest(self, settings):
         from tools.study.__main__ import main

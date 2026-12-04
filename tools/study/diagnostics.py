@@ -120,3 +120,119 @@ def measure(pairs):
                           "heuristic": name, "correct": numerator, "n": denominator, "ceiling": limit,
                           "passes": numerator / denominator <= limit})
     return {"episodes": episodes, "population_digest": population.hexdigest(), "cells": cells, "items": items}
+
+
+SHORTCUT_VERSION = "shortcuts/2"
+SHORTCUTS = ("name_lookup", "latest_mention", "longest_passage", "nearest_value", "fixed_guess", "always_absent")
+SHORTCUT_CEILING = 75
+SHORTCUT_CELL_MINIMUM = 20
+
+
+def _shortcut_question(question, events, budget, name):
+    """Choose evidence under one whole-question budget, without private answers."""
+    remaining = budget
+    released = set()
+    answers = []
+    for part in question["parts"]:
+        phrase = part["subject_phrase"].casefold()
+        field = part["field_phrase"].casefold()
+        prompt_words = content_words(part["prompt"])
+        matching = [event for event in events if phrase in event["text"]]
+        if name == "latest_mention":
+            matching.reverse()
+        elif name == "longest_passage":
+            matching.sort(key=lambda event: -event["tokens"])
+        elif name == "nearest_value":
+            matching.sort(key=lambda event: -len(prompt_words & event["words"]))
+
+        evidence = None if name == "always_absent" else next(
+            (event for event in matching if event["id"] in released or event["tokens"] <= remaining), None)
+        if evidence is None:
+            answers.append({"value": None, "citation": None})
+            continue
+        if evidence["id"] not in released:
+            remaining -= evidence["tokens"]
+            released.add(evidence["id"])
+        values = list(VALUE.finditer(evidence["text"]))
+        if name == "fixed_guess":
+            kind = plant.CATEGORIES[question["category"]][0]
+            value = plant.KINDS[kind][question["language"] != "en"][0].casefold()
+        elif name == "nearest_value" and values:
+            # Nearest to the requested field, falling back to the subject name.
+            anchor = evidence["text"].find(field)
+            if anchor < 0:
+                anchor = evidence["text"].find(phrase)
+            value = min(values, key=lambda match: abs(match.start() - anchor)).group()
+        else:
+            value = values[0].group() if values else None
+        answers.append({"value": value, "citation": evidence["id"]})
+    return answers, budget - remaining
+
+
+def _shortcut_cells(denominators, hits):
+    cells = []
+    for category in plant.CATEGORIES:
+        for language in plant.LANGUAGES:
+            n = denominators[category, language]
+            for name in SHORTCUTS:
+                correct = hits[category, language, name]
+                exempt = name == "always_absent" and category == ABSENCE
+                deciding = n >= SHORTCUT_CELL_MINIMUM and not exempt
+                above = 100 * correct > SHORTCUT_CEILING * n
+                cells.append({"category": category, "language": language, "heuristic": name, "n": n,
+                              "correct": correct, "ceiling_percent": SHORTCUT_CEILING, "exempt": exempt,
+                              "decides": deciding, "over_ceiling": above, "blocks": deciding and above})
+    return cells
+
+
+def shortcut_check(pairs, *, context_budget, tokenizer_path):
+    """Evidence 1.79 §6.6, using capture text and whole-question completion."""
+    from upms.refsize import ReferenceTokens
+
+    if type(context_budget) is not int or context_budget <= 0:
+        raise ValueError("a reference-token context budget is required")
+    tokenizer = ReferenceTokens(tokenizer_path)
+    denominators, hits = Counter(), Counter()
+    items, episode_digests, versions, banks = [], [], set(), set()
+    for public, oracle in pairs:
+        if public["split"] != "development" or oracle["split"] != "development":
+            raise ValueError("shortcuts are measured on development episodes only")
+        if oracle.get("context_budget") != context_budget or oracle.get("tokenizer") != tokenizer.identity:
+            raise ValueError("diagnostic budget and tokenizer must match the generator")
+        versions.add(oracle["version"])
+        banks.add(oracle["phrase_bank"])
+        episode_digest = digest([public, oracle])
+        episode_digests.append(episode_digest)
+        events = [{"id": event["id"], "text": text.casefold(), "tokens": tokenizer.count(text),
+                   "words": content_words(text)}
+                  for event in public["events"] if (text := event["arguments"]["text"])]
+        for question, key in zip(public["questions"], oracle["answers"], strict=True):
+            if question["id"] != key["question"]:
+                raise ValueError("question and private key identities differ")
+            category, language = question["category"], public["language"]
+            denominators[category, language] += 1
+            outcomes = {}
+            for name in SHORTCUTS:
+                predictions, used = _shortcut_question(question, events, context_budget, name)
+                parts = []
+                for observed, expected in zip(predictions, key["parts"], strict=True):
+                    value, citation = observed["value"], observed["citation"]
+                    if expected["value"] is None:
+                        correct = value is None
+                    else:
+                        correct = value == str(expected["value"]).casefold() and any(
+                            all(citation == span["event"] for span in bundle) for bundle in expected["bundles"])
+                    parts.append(correct)
+                completed = all(parts)
+                hits[category, language, name] += completed
+                outcomes[name] = {"completed": completed, "parts": parts, "context_tokens": used,
+                                  "predictions": predictions}
+            items.append({"episode_digest": episode_digest, "question": question["id"],
+                          "category": category, "language": language, "outcomes": outcomes})
+    if len(versions) != 1 or len(banks) != 1:
+        raise ValueError("measure a single nonempty generator version at a time")
+    cells = _shortcut_cells(denominators, hits)
+    return {"generator": versions.pop(), "phrase_bank": banks.pop(), "shortcuts": SHORTCUT_VERSION,
+            "context_budget": context_budget, "tokenizer": tokenizer.identity,
+            "episode_digests": episode_digests, "population_digest": digest(episode_digests),
+            "cells": cells, "items": items, "passes": not any(cell["blocks"] for cell in cells)}

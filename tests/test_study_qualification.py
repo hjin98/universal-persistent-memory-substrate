@@ -60,7 +60,8 @@ def plan_pack(prefix, classes=("recall", "mutating_command"), context=True):
         "claims": scopes, "populations": populations, "sizes": sizes, "answer_model": "model/fixture",
         "harness": "harness/fixture", "baseline_versions": {name: "fixture" for name in ("B0", "B1", "B2")},
         "context_budget": {"reference_tokens": 300}, "answer_seeds": [1, 2, 3],
-        "bootstrap_seed": 4, "judge_agreement_limit": 0.9, "declaration_sample": {"size": 5, "seed": 3},
+        "study_lineage": "fixture", "attempt_number": 1, "attempt_level": "1/40",
+        "judge_agreement_limit": 0.9, "declaration_sample": {"size": 5, "seed": 3},
         "retrieval_sample": {"size": 8, "seed": 4}, "population_source": "fixture",
         "sampling_mechanism": "fixture", "language_proportions": {"en": 0.4, "zh": 0.3, "mixed": 0.3},
         "workload_proportions": {"exact": 1}, "variant_history": [{"version": "v1", "split": "development"}],
@@ -101,13 +102,18 @@ class QualificationCases(unittest.TestCase):
 
     def test_10_6_explicit_schedule_cannot_spend_above_five_percent(self):
         baseline = self.plan["freeze"]
+        overspend = {"kind": "explicit", "levels": [0.035, 0.025]}
         with self.assertRaises(ValueError):
-            freeze({**baseline, "attempt_schedule": {"kind": "explicit", "levels": [0.035, 0.025]}})
+            freeze({**baseline, "attempt_schedule": overspend})
+        with self.assertRaises(ValueError):
+            Lineage(Path(self.directory.name) / "overspend").initialize(
+                schedule=overspend, development={"episodes": [], "origins": []})
 
     def test_10_6_changed_limit_needs_owner_reason(self):
         self.lineage.enroll(self.plan)
         prior = self.lineage.assess(1, self.rows)
         next_plan, _ = plan_pack("b")
+        next_plan["freeze"].update(attempt_number=2, attempt_level="1/80")
         next_plan["freeze"]["owner_values"]["rate_limits"]["recall"]["e_wc"] = 0.8
         change = {"reason": " ", "owner_record": "owner fixture", "after_result_digest": digest(prior)}
         with self.assertRaises(ValueError):
@@ -176,7 +182,7 @@ class QualificationCases(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertEqual(report["structural_failures"][0]["check"], "no_false_negative_prune")
         two, rows = plan_pack("b")
-        two["freeze"]["configuration_revision"] = "renamed plan"
+        two["freeze"].update(configuration_revision="renamed plan", attempt_number=2, attempt_level="1/80")
         self.assertEqual(self.lineage.enroll(two)["alpha"], 0.0125)
         report = self.lineage.assess(2, rows)
         self.assertEqual(report["accepted_classes"], self.plan["class_set"])
@@ -211,6 +217,7 @@ class QualificationCases(unittest.TestCase):
             self.lineage.enroll(bad)
         self.lineage.enroll(self.plan)
         self.lineage.assess(1, self.rows)
+        self.plan["freeze"].update(attempt_number=2, attempt_level="1/80")
         with self.assertRaises(ValueError):
             self.lineage.enroll(self.plan)
 

@@ -9,8 +9,8 @@ import os
 import sys
 from pathlib import Path
 
-from . import analysis, isolation, kstar, plant, qualification, reports
-from .records import VERSION, evidence, write
+from . import analysis, diagnostics, isolation, kstar, plant, qualification, reports
+from .records import VERSION, digest, evidence, read, write
 
 
 def _kstar(*, parts, budget, span_text, tokenizer_path, internal_floors, structure_floors, returned_context_floors,
@@ -36,6 +36,12 @@ OPERATIONS = {
     "kstar": _kstar, "kstar-inventory": kstar.inventory, "kstar-sample": kstar.second_sample,
     "kstar-disagreement": kstar.disagreement,
     "compare": analysis.comparative, "calibration": analysis.calibration,
+    "shortcut-check": diagnostics.shortcut_check, "validate-condition": analysis.validate_condition,
+    "study-planning": analysis.planning,
+    "paired-lineage-init": qualification.initialize_paired_lineage,
+    "register-bench": qualification.register_bench, "submit-bench": qualification.submit_bench,
+    "compare-bench": analysis.bench_comparative,
+    "prepare-comparison": qualification.prepare_comparison,
     "register-comparison": qualification.register_comparison,
     "submit-comparison": qualification.submit_comparison,
     "calibration-rates": qualification.calibration_rates, "check-freeze": qualification.freeze,
@@ -55,19 +61,34 @@ def _adapter(name):
 
 
 def _generate(packet, public_dir, oracle_dir, questions_dir):
-    # Held-out generation for the CLI stays disabled while the method is open.
-    if packet.get("held_out", 0):
-        raise ValueError("SC-D205-R3-01 open: CLI generation is development only")
-    if packet["purpose"] == "comparative":
-        sizes = {"development": 100, "held_out": 0, "category_minimum": 0, "bench": False}
-    elif packet["purpose"] in {"bench", "supplementary"}:
+    purpose = packet["purpose"]
+    if purpose == "comparative":
+        held_out = packet.get("held_out", 0)
+        if type(held_out) is not int or held_out not in (0, 200):
+            raise ValueError("comparative generation draws exactly 200 held-out episodes when requested")
+        development = packet.get("development", 0 if held_out else 100)
+        if type(development) is not int or development not in (0, 100) or not (development or held_out):
+            raise ValueError("invalid comparative development cohort size")
+        sizes = {"development": development, "held_out": held_out, "category_minimum": 0, "bench": False}
+    elif purpose in {"bench", "supplementary"}:
         sizes = {key: packet[key] for key in ("development", "held_out", "category_minimum")}
-        sizes["bench"] = packet["purpose"] == "bench"
+        sizes["bench"] = purpose == "bench"
     else:
         raise ValueError("invalid corpus purpose")
-    pairs = plant.episodes(packet["seed"], purpose=packet["purpose"], **sizes)
+    if purpose in {"comparative", "bench"}:
+        if sizes["category_minimum"] != 0:
+            raise ValueError("independent study draws cannot be quota-filled")
+        sizes.update(context_budget=packet["context_budget"], tokenizer_path=packet["tokenizer_path"])
+    configuration = {**packet, **sizes}
+    if purpose == "comparative" and sizes["held_out"]:
+        plan = qualification.comparison_draw_plan(packet["paired_attempt"])
+        if (plan["generator_seeds"]["held_out"] != packet["seed"]
+                or plan["context_budget"]["reference_tokens"] != packet["context_budget"]):
+            raise ValueError("held-out generation must follow the prepared freeze")
+        configuration["draw_plan_digest"] = digest(plan)
+    pairs = plant.episodes(packet["seed"], purpose=purpose, **sizes)
     plant.write_stores(public_dir, oracle_dir, pairs, seed=packet["seed"],
-                       configuration={**packet, **sizes}, questions_dir=questions_dir)
+                       configuration=configuration, questions_dir=questions_dir)
 
 
 def main(argv=None):
@@ -93,15 +114,17 @@ def main(argv=None):
         isolation.separate(args.public, run)
         isolation.separate(args.oracle, run)
         isolation.separate(args.questions, run)
-    development = ({"result_kind": "development", "qualification_allowed": False,
-                    "open_issue": "SC-D205-R3-01"} if args.action == "compare" else {})
+    decision_run = args.action in {"compare", "compare-bench"}
+    pending = {"result_kind": "unclassified", "qualification_allowed": False} if decision_run else {}
     run.mkdir(mode=0o700)
     write(run / "manifest.json", {
         "operation": args.action, "version": VERSION, "input_sha256": hashlib.sha256(raw).hexdigest(),
-        **development,
+        **pending,
         "python": sys.version.split()[0], "adapter": getattr(args, "adapter", None),
-        "implementation": {file.name: hashlib.sha256(file.read_bytes()).hexdigest()
-                           for file in sorted(Path(__file__).resolve().parent.glob("*.py"))},
+        "implementation": {str(file.relative_to(Path(__file__).resolve().parent)):
+                           hashlib.sha256(file.read_bytes()).hexdigest()
+                           for pattern in ("*.py", "phrases/*.txt")
+                           for file in sorted(Path(__file__).resolve().parent.glob(pattern))},
     })
     try:
         # Non-generator commands write to a protected run directory.
@@ -113,7 +136,7 @@ def main(argv=None):
             _generate(packet, args.public, args.oracle, args.questions)
             with (args.oracle / "input.json").open("xb") as stream:
                 stream.write(raw)
-            result = {"completed": True, "generator": plant.GENERATOR}
+            result = {"completed": True, "generator": read(args.oracle / "oracle.json")["version"]}
         elif args.action == "lineage-init":
             lineage = qualification.Lineage(packet.pop("root"))
             lineage.initialize(**packet)
@@ -139,7 +162,7 @@ def main(argv=None):
         write(run / "result.json", result)
     except Exception as error:
         # A run manifest shows its failure. Do not print input fragments in a diagnostic.
-        write(run / "failure.json", {"error_type": type(error).__name__, **development})
+        write(run / "failure.json", {"error_type": type(error).__name__, **pending})
         print("study command failed; consult the private run record", file=sys.stderr)
         return 1
     return 0

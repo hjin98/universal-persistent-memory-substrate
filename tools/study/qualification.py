@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from fractions import Fraction
 import hashlib
 import json
 from math import floor, fsum, isfinite
@@ -21,7 +22,8 @@ FREEZE_SCHEMA = {
     "attempt_schedule": dict, "class_sets": list, "claims": list, "populations": list,
     "sizes": dict, "answer_model": str, "context_budget": dict, "answer_seeds": list,
     "harness": str, "baseline_versions": dict,
-    "bootstrap_seed": int, "judge_agreement_limit": (int, float),
+    "study_lineage": str, "attempt_number": int, "attempt_level": (int, float, str),
+    "judge_agreement_limit": (int, float),
     "declaration_sample": dict, "retrieval_sample": dict, "random_seeds": dict,
     "population_source": str, "sampling_mechanism": str, "language_proportions": dict,
     "workload_proportions": dict, "variant_history": list, "calibration_digest": str,
@@ -79,6 +81,24 @@ def _level(schedule, number):
     return level
 
 
+def _check_attempt(record):
+    schedule = _schedule(record["attempt_schedule"])
+    number = record["attempt_number"]
+    if not _text(record["study_lineage"]) or type(number) is not int or number < 1:
+        raise ValueError("freeze the lineage and positive attempt number")
+    if schedule["kind"] == "explicit":
+        levels = list(map(lambda level: Fraction(str(level)), schedule["levels"]))
+        if sum(levels) > Fraction(1, 20) or number > len(levels):
+            raise ValueError("invalid exact error schedule or attempt")
+        level = levels[number - 1]
+    else:
+        ratio = Fraction(str(schedule["ratio"]))
+        level = Fraction(str(schedule["alpha"])) * (1 - ratio) * ratio ** (number - 1)
+    if Fraction(str(record["attempt_level"])) != level:
+        raise ValueError("attempt level does not match the frozen schedule")
+    return level
+
+
 def freeze(record):
     """Refuse omissions and empty identities. Owner values are supplied by the caller."""
     for key, expected in FREEZE_SCHEMA.items():
@@ -102,7 +122,7 @@ def freeze(record):
     if any(not isinstance(item, dict) or not item or any(value is None for value in item.values())
            for item in record["variant_history"]):
         raise ValueError("variant history entry is empty")
-    _schedule(record["attempt_schedule"])
+    _check_attempt(record)
     for name in ("declaration_sample", "retrieval_sample"):
         spec = record[name]
         if (type(spec.get("size")) is not int or spec["size"] <= 0
@@ -114,8 +134,8 @@ def freeze(record):
     baselines = record["baseline_versions"]
     if set(baselines) != {"B0", "B1", "B2"} or any(not _text(v) for v in baselines.values()):
         raise ValueError("freeze each baseline identity")
-    if not 0 <= record["judge_agreement_limit"] <= 1 or record["bootstrap_seed"] < 0:
-        raise ValueError("invalid frozen judge limit or bootstrap seed")
+    if not 0 <= record["judge_agreement_limit"] <= 1:
+        raise ValueError("invalid frozen judge limit")
     for key in ("language_proportions", "workload_proportions"):
         proportions = record[key]
         if any(not _number(value) for value in proportions.values()) or not np.isclose(
@@ -153,8 +173,10 @@ def freeze(record):
             set(record["sizes"]) != {"/".join(population) for population in expected}):
         raise ValueError("frozen populations and sizes must cover exactly the declared claims")
     if "comparative_roster" in record:
-        require_development(record)
-        _check_comparative_roster(record["comparative_roster"])
+        use = _comparison_use(record)
+        _check_comparative_roster(record["comparative_roster"], "held_out" if use == "qualification" else "development")
+        if use == "qualification":
+            _qualifying_comparison_freeze(record)
     return {"valid": True, "record": record, "freeze_digest": digest(record)}
 
 
@@ -174,14 +196,14 @@ def _population_keys(record, classes):
     return {(*scope, rate) for scope in scopes for rate in CLASS_RATES[scope[0]] | ceiling}
 
 
-def _check_comparative_roster(roster):
+def _check_comparative_roster(roster, split):
     from .plant import CATEGORIES
 
     if not isinstance(roster, list) or not roster:
         raise ValueError("empty comparative roster")
     episodes, question_ids = set(), set()
     for item in roster:
-        if (not isinstance(item, dict) or not _text(item.get("episode")) or item.get("split") != "development"
+        if (not isinstance(item, dict) or not _text(item.get("episode")) or item.get("split") != split
                 or type(item.get("b2_applicable")) is not bool):
             raise ValueError("invalid comparative episode")
         counts, ids = item.get("questions"), item.get("question_ids")
@@ -191,13 +213,106 @@ def _check_comparative_roster(roster):
                 or any(not _text(value) for value in ids.values()) or len(set(ids.values())) != len(ids)
                 or question_ids.intersection(ids.values()) or item["episode"] in episodes):
             raise ValueError("invalid comparative question inventory")
+        if split == "held_out" and (type(item.get("absent_categories")) is not list
+                                    or len(set(item["absent_categories"])) != len(item["absent_categories"])
+                                    or not set(item["absent_categories"]) <= counts.keys()):
+            raise ValueError("missing or invalid held-out absence inventory")
         episodes.add(item["episode"])
         question_ids.update(ids.values())
 
 
-def require_development(record):
-    if record.get("analysis_use") != "development" or record.get("qualification_allowed", False) is not False:
-        raise ValueError("SC-D205-R3-01 open: comparative analysis is development only")
+def _comparison_use(record):
+    use = record.get("analysis_use")
+    if use not in ("development", "qualification") or (
+            "qualification_allowed" in record and record["qualification_allowed"] is not (use == "qualification")):
+        raise ValueError("invalid analysis use")
+    return use
+
+
+def initialize_paired_lineage(root, *, study_lineage, kind, attempt_schedule, development):
+    if not _text(study_lineage) or kind not in {"comparative", "bench"}:
+        raise ValueError("name the comparative or bench lineage")
+    _schedule(attempt_schedule)
+    if set(development) != {"episodes", "origins"}:
+        raise ValueError("record earlier development identities")
+    root = Path(root)
+    root.mkdir(mode=0o700)
+    state = {"study_lineage": study_lineage, "kind": kind, "attempt_schedule": attempt_schedule,
+             "development": development}
+    write(root / "lineage.json", state)
+    return {"lineage_digest": digest(state)}
+
+
+def _paired_history(root, record, kind, identities):
+    """Bind incremental attempts and reject data used earlier in this lineage."""
+    base = read(root.parent / "lineage.json")
+    number = record["attempt_number"]
+    if (base["kind"] != kind or base["study_lineage"] != record["study_lineage"]
+            or base["attempt_schedule"] != record["attempt_schedule"]
+            or root.name != f"{number:08d}"):
+        raise ValueError("attempt does not belong to this fixed study lineage")
+    seen = set(base["development"]["episodes"])
+    origins = set(map(tuple, base["development"]["origins"]))
+    history = []
+    for earlier in range(1, number):
+        previous_root = root.parent / f"{earlier:08d}"
+        previous = read(previous_root / "registration.json")
+        assessment = read(previous_root / "assessment.json")
+        if assessment["registration_digest"] != digest(previous):
+            raise ValueError("earlier assessment is not bound to its registration")
+        seen.update(previous["identities"]["episodes"])
+        origins.update(map(tuple, previous["identities"]["origins"]))
+        history.append({"attempt": earlier, "status": assessment["status"],
+                        "registration_digest": digest(previous), "assessment_digest": digest(assessment)})
+    if seen.intersection(identities["episodes"]) or origins.intersection(map(tuple, identities["origins"])):
+        raise ValueError("paired attempt reuses previous or development units")
+    return history
+
+
+def _freeze_prerequisites(record):
+    evidence = record.get("freeze_prerequisites", {})
+    required = {"analysis_validation", "planning_shown_to_owner", "generator_human_audit",
+                "shortcut_check", "invariant_suite", "independence"}
+    if not required <= set(evidence) or any(not _hash(value) for value in evidence.values()):
+        raise ValueError("bind the completed pre-freeze records by digest")
+
+
+def _qualifying_comparison_freeze(record):
+    if (record["d4_revision"], record["evidence_revision"], record["profile_revision"]) != ("0.77", "1.79", "0.60"):
+        raise ValueError("qualifying comparison must bind the ratified D-208 revisions")
+    _freeze_prerequisites(record)
+
+
+def prepare_comparison(root, *, settings):
+    """Bind the qualifying seed and settings before generating any held-out material."""
+    from .plant import GENERATOR
+
+    root = Path(root)
+    if _comparison_use(settings) != "qualification" or "comparative_roster" in settings:
+        raise ValueError("prepare a qualifying comparison before its roster is drawn")
+    _qualifying_comparison_freeze(settings)
+    freeze(settings)
+    if (settings["generator_versions"].get("f-plant") != GENERATOR
+            or settings["generator_seeds"].get("held_out", 0).bit_length() < 128):
+        raise ValueError("freeze the current generator and a held-out master seed")
+    _paired_history(root, settings, "comparative", {"episodes": [], "origins": []})
+    root.mkdir(mode=0o700)
+    write(root / "draw-plan.json", settings)
+    return {"draw_plan_digest": digest(settings), "result_kind": "qualification_preparation"}
+
+
+def comparison_draw_plan(root):
+    root = Path(root)
+    try:
+        settings = read(root / "draw-plan.json")
+    except FileNotFoundError as error:
+        raise ValueError("qualifying comparison requires a prepared draw") from error
+    if _comparison_use(settings) != "qualification" or "comparative_roster" in settings:
+        raise ValueError("invalid pre-draw comparison plan")
+    _qualifying_comparison_freeze(settings)
+    freeze(settings)
+    _paired_history(root, settings, "comparative", {"episodes": [], "origins": []})
+    return settings
 
 
 def register_comparison(root, *, settings, generator_record, b2_applicable):
@@ -205,50 +320,73 @@ def register_comparison(root, *, settings, generator_record, b2_applicable):
     from .plant import GENERATOR, development_roster
 
     root = Path(root)
-    require_development(settings)
+    use = _comparison_use(settings)
+    qualifying = use == "qualification"
+    split = "held_out" if qualifying else "development"
+    count = 200 if qualifying else 100
     if "comparative_roster" in settings:
         raise ValueError("the roster comes from generation, not from the analysis packet")
+    if qualifying and comparison_draw_plan(root) != settings:
+        raise ValueError("qualifying settings differ from the pre-draw plan")
     raw = Path(generator_record).read_bytes()
     source = json.loads(raw)
     configuration = source["configuration"]
-    generated = source["development_roster_source"]
+    all_generated = source["roster_source"]
+    generated = [row for row in all_generated if row["split"] == split]
     if (source["version"] != GENERATOR or configuration["purpose"] != "comparative"
+            or qualifying and configuration.get("draw_plan_digest") != digest(settings)
             or settings["generator_versions"].get("f-plant") != source["version"]
-            or settings["generator_seeds"].get("development") != source["seed"]
-            or configuration["development"] != 100 or len(generated) != 100
-            or len(source["episodes"]) != 100
+            or settings["generator_seeds"].get(split) != source["seed"]
+            or configuration[split] != count or len(generated) != count
+            or len(source["episodes"]) != len(all_generated)
             or [row["reference"]["episode"] for row in source["episodes"]] !=
-            [row["episode"] for row in generated]
+            [row["episode"] for row in all_generated]
             or any(row["leak"]["void"] for row in source["episodes"])
-            or any(row["void"] for row in generated)):
-        raise ValueError("comparison requires its complete generated development cohort")
+            or any(row["void"] for row in all_generated)
+            or any(row["reference"]["context_budget"] != settings["context_budget"]["reference_tokens"]
+                   or row["reference"]["tokenizer"] != settings["reference_tokenizer"] for row in source["episodes"])):
+        raise ValueError("comparison requires its complete, budget-matched generated cohort")
     record = {**settings, "comparative_roster": development_roster(generated, b2_applicable=b2_applicable)}
     freeze(record)
     registration = {"settings": record, "generator_digest": hashlib.sha256(raw).hexdigest(),
-                    "registration_nonce": secrets.token_hex(16), "issue": "SC-D205-R3-01"}
-    root.mkdir(mode=0o700)
+                    "registration_nonce": secrets.token_hex(16), "kind": "comparative"}
+    if qualifying:
+        identities = _identities([{**row, "class": "recall"} for row in generated])
+        registration.update(identities=identities, earlier_attempts=_paired_history(root, record, "comparative", identities))
+    if not qualifying:
+        root.mkdir(mode=0o700)
     write(root / "registration.json", registration)
     return {"registration_digest": digest(registration), "generator_digest": registration["generator_digest"],
-            "result_kind": "development", "qualification_allowed": False}
+            "result_kind": use, "qualification_allowed": qualifying}
 
 
 def comparison_registration(root):
-    seal = read(Path(root) / "registration.json")
-    require_development(seal["settings"])
-    if seal["issue"] != "SC-D205-R3-01" or len(seal["settings"]["comparative_roster"]) != 100:
+    root = Path(root)
+    seal = read(root / "registration.json")
+    qualifying = _comparison_use(seal["settings"]) == "qualification"
+    if seal["kind"] != "comparative" or len(seal["settings"]["comparative_roster"]) != (200 if qualifying else 100):
         raise ValueError("unregistered comparative cohort")
     freeze(seal["settings"])
+    if qualifying:
+        plan = {key: value for key, value in seal["settings"].items() if key != "comparative_roster"}
+        if comparison_draw_plan(root) != plan:
+            raise ValueError("comparison registration differs from the pre-draw plan")
+        identities = _identities([{**row, "class": "recall"} for row in seal["settings"]["comparative_roster"]])
+        if (identities != seal["identities"] or
+                _paired_history(root, seal["settings"], "comparative", identities) != seal["earlier_attempts"]):
+            raise ValueError("comparative registration differs from its lineage")
     return seal
 
 
 def submit_comparison(root, *, registration_digest, episodes):
-    """Deposit an immutable development packet produced under the preregistration."""
+    """Deposit an immutable packet produced under the preregistration."""
     record = comparison_registration(root)
     if digest(record) != registration_digest:
         raise ValueError("results do not identify the preregistration")
     write(Path(root) / "results.json", {"registration_digest": registration_digest, "episodes": episodes})
+    use = record["settings"]["analysis_use"]
     return {"registration_digest": registration_digest, "rows_digest": digest(episodes),
-            "result_kind": "development", "qualification_allowed": False}
+            "result_kind": use, "qualification_allowed": use == "qualification"}
 
 
 def _indicators(row, x_max):
@@ -498,7 +636,13 @@ class Lineage:
             raise ValueError("previous attempt still has no retained outcome")
         if plan["freeze"]["attempt_schedule"] != base["schedule"]:
             raise ValueError("a changed plan cannot restart or change the schedule")
+        frozen = plan["freeze"]
+        _check_attempt(frozen)
         alpha = _level(base["schedule"], number)
+        if frozen["attempt_number"] != number:
+            raise ValueError("rate freeze attempt does not match its lineage")
+        if history and frozen["study_lineage"] != history[0][0]["plan"]["freeze"]["study_lineage"]:
+            raise ValueError("rate qualification cannot change its lineage identity")
         requirements = _verify_plan(plan, alpha)
         identities = _identities(plan["roster"])
         seen_episodes = set(base["development"]["episodes"])
@@ -598,3 +742,79 @@ class Lineage:
                 "per_language_descriptive": languages, "structural_failures": failures,
                 "resources": resource, "count_exclusions": excluded,
                 "accepted_classes": plan["plan"]["class_set"] if passes else []}
+
+
+def _bench_freeze(settings):
+    from .analysis import _fraction
+
+    use = _comparison_use(settings)
+    _check_attempt(settings)
+    for field in ("challenger", "incumbent"):
+        configuration = settings[field]
+        required = {"factors", "models", "tokenizer", "data"}
+        if not isinstance(configuration, dict) or not required <= configuration.keys() or any(
+                not configuration[key] for key in required):
+            raise ValueError("freeze both complete bench configurations")
+    for field in ("delta", "language_limit"):
+        if not 0 < _fraction(settings[field]) < 1:
+            raise ValueError("record the owner's bench margins")
+    minimum = settings["minimum_relevant_units"]
+    units = settings["roster"]
+    if (type(minimum) is not int or not 0 < minimum <= len(units)
+            or not settings["seeds"] or not settings["variant_history"] or not settings["owner_record"]
+            or not _hash(settings["planning_digest"])):
+        raise ValueError("bench freeze requires owner values, planning, seeds and variant history")
+    if settings["latency_limits"] != {"warm_ms": 500, "cold_ms": 2000}:
+        raise ValueError("bench latency limits must match the bound pilot profile")
+    classes = settings["served_classes"]
+    if not classes or len(set(classes)) != len(classes) or not set(classes) <= set(CLASSES):
+        raise ValueError("freeze the served classes")
+    split = "held_out" if use == "qualification" else "development"
+    if use == "qualification" and (settings.get("bench_revision") != "1.10"
+                                    or not _hash(settings.get("independence_evidence"))):
+        raise ValueError("bind the ratified bench plan and evidence of independent units")
+    episodes, queries = set(), set()
+    for unit in units:
+        if unit["split"] != split or unit["episode"] in episodes or not unit["queries"]:
+            raise ValueError("invalid or duplicated bench unit")
+        episodes.add(unit["episode"])
+        for query in unit["queries"]:
+            if query["id"] in queries or query["language"] not in LANGUAGES:
+                raise ValueError("invalid or duplicated bench query")
+            queries.add(query["id"])
+    return use
+
+
+def register_bench(root, *, settings):
+    root = Path(root)
+    use = _bench_freeze(settings)
+    registration = {"settings": settings, "kind": "bench", "registration_nonce": secrets.token_hex(16)}
+    if use == "qualification":
+        identities = _identities([{**unit, "class": "recall"} for unit in settings["roster"]])
+        registration.update(identities=identities, earlier_attempts=_paired_history(root, settings, "bench", identities))
+    root.mkdir(mode=0o700)
+    write(root / "registration.json", registration)
+    return {"registration_digest": digest(registration), "result_kind": use}
+
+
+def bench_registration(root):
+    root = Path(root)
+    record = read(root / "registration.json")
+    if record["kind"] != "bench":
+        raise ValueError("expected bench registration")
+    settings = record["settings"]
+    if _bench_freeze(settings) == "qualification":
+        identities = _identities([{**unit, "class": "recall"} for unit in settings["roster"]])
+        if (identities != record["identities"] or
+                _paired_history(root, settings, "bench", identities) != record["earlier_attempts"]):
+            raise ValueError("bench registration differs from its lineage")
+    return record
+
+
+def submit_bench(root, *, registration_digest, units, latency):
+    record = bench_registration(root)
+    if digest(record) != registration_digest:
+        raise ValueError("results do not identify the bench preregistration")
+    write(Path(root) / "results.json", {"registration_digest": registration_digest, "units": units,
+                                      "latency": latency})
+    return {"registration_digest": registration_digest, "result_kind": record["settings"]["analysis_use"]}

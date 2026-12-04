@@ -6,9 +6,11 @@ import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
+from . import phrasebank
 from .records import LANGUAGES, digest, rng, write
 
-GENERATOR = "f-plant/3"
+GENERATOR = "f-plant/4"
+HISTORICAL_GENERATOR = "f-plant/3"
 
 # Four mutually exclusive values for each thread, in English and Chinese.
 KINDS = {
@@ -225,6 +227,43 @@ def _locator_note(subject, label, kind, phase, missing, loc):
     return note
 
 
+def _study_field(field, lane, loc):
+    if loc:
+        return f"{('试点', '全面上线')[lane]}的{field}"
+    return f"{('pilot', 'full rollout')[lane]} {field}"
+
+
+def _study_note(subject, label, kind, actual_lane, phase, loc, candidate):
+    alias = _aliases(subject)[loc]
+    fields = " / ".join(_study_field(pair[loc], lane, loc) for lane in (0, 1) for pair in FIELDS[kind])
+    other_fields = " / ".join(_study_field(pair[loc], 1 - actual_lane, loc) for pair in FIELDS[kind])
+    if loc:
+        note = f"\n\n{label} 也归在{alias}。交接目录的栏目：{fields}。"
+        if phase == "proposal":
+            note += f" {other_fields}也有人提议用{candidate}，尚待核对。"
+    else:
+        note = f"\n\n{label} is filed under {alias}. The handoff index has columns for {fields}."
+        if phase == "proposal":
+            note += f" Someone floated {candidate} for {other_fields} as well. It still needs review."
+    return note
+
+
+def _long_context(count, budget, text, locale, phase):
+    if count(text) >= budget:
+        return ""
+    paragraphs = []
+    # Vary the details of each review note while preserving layout and evidence bytes.
+    loc = int(locale != "en")
+    while True:
+        offset = len(paragraphs)
+        detail = phrasebank.DETAILS[(offset + phase) % len(phrasebank.DETAILS)][loc]
+        prefix = (f"\n\n交接补记（第{offset + 1}项）："
+                  if loc else f"\n\nHandoff follow-up {offset + 1}. ")
+        paragraphs.append(prefix + detail)
+        if count(text + "".join(paragraphs)) >= budget:
+            return "".join(paragraphs)
+
+
 def _exchange(randomizer, *, day, subject, language, text, role, loc, event_id):
     source_id = _id(randomizer)
     if role == "user":
@@ -273,11 +312,14 @@ def _question(randomizer, category, primary, extra, missing, language, *, bench)
         if previous:
             # Bench targets omit the locator note. The trial can locate the earlier record.
             locator = fact["trial_span"] if bench else fact["span"]
+        if "field_lane" in fact:
+            field = _study_field(field, fact["field_lane"], loc)
         value = fact["prior"] if previous else fact["value"]
         key = {"part": number, "value": value, "bundles": [[evidence]],
                "subject": label, "locator_event": locator["event"]}
         if missing:
-            field = ABSENT_FIELDS[fact["missing_slots"][slot]][0][loc]
+            if "field_lane" not in fact:
+                field = ABSENT_FIELDS[fact["missing_slots"][slot]][0][loc]
             key.update(value=None, bundles=[], locator_event=fact["prior_span"]["event"],
                        near_miss_event=fact["proposal_event"])
         prompt = (f"记录里为{subject}定下的{field}是什么？" if loc else
@@ -356,9 +398,12 @@ def _bench_queries(randomizer, facts, language, by_event):
     return queries
 
 
-def _episode(seed, public_id, namespace, split, language, categories, absent, bench, qualification):
+def _episode(seed, public_id, namespace, split, language, categories, absent, bench, qualification,
+             *, context_budget=None, tokenizer=None):
     locator_loc = int(language != "en")
-    randomizer = rng(seed, GENERATOR)
+    study = context_budget is not None
+    version = GENERATOR if study else HISTORICAL_GENERATOR
+    randomizer = rng(seed, version)
     days = randomizer.randint(14, 56)
     count = randomizer.randint(10, 40)
     kinds = [CATEGORIES[category][0] for category in categories]
@@ -379,6 +424,14 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
             else:
                 width = 2 if category in {"update_and_correction", "temporal_reasoning"} else 1
                 missing_slots[i] = randomizer.sample(range(len(ABSENT_FIELDS)), width)
+    field_random = rng(seed, "study fields and prose")
+    lanes = [field_random.randrange(2) for _ in range(count)] if study else []
+    long_subjects = set()
+    if study:
+        for i in field_random.sample(range(len(categories)), (len(categories) + 1) // 2):
+            long_subjects.add(i)
+            if categories[i] in extras:
+                long_subjects.add(extras[categories[i]])
     kinds.extend(randomizer.choice(tuple(KINDS)) for _ in range(count - len(kinds)))
     subjects = randomizer.sample([(a, w) for a in ADJECTIVES for w in WORKSTREAMS], count)
     issues = randomizer.sample(range(1000000, 10000000), 4 * count)
@@ -412,7 +465,17 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
                 value += f"-{issues[4 * i]}"
             if phase == "signed" and kind == "deletion":
                 value = thread_values[0]
-            body = _phrasing(randomizer, kind, label, phase, value, loc)
+            if study:
+                source_phase = "reported" if phase == "trial" and field_random.randrange(2) else phase
+                bank = phrasebank.BANK[language]
+                source = field_random.choice(phrasebank.RECORDS[source_phase][loc])
+                wrapper = field_random.choice(bank).format(record=source)
+                lane = lanes[i] ^ int(i in missing_slots)
+                field_label = _study_field(FIELDS[kind][-1 if phase == "signed" else 0][loc], lane, loc)
+                clause = field_random.choice(CLAUSES[kind][loc]).format(key=label, value=value)
+                body = wrapper + (f" 【{field_label}】" if loc else f" [{field_label}] ") + clause
+            else:
+                body = _phrasing(randomizer, kind, label, phase, value, loc)
             index = 4 * i + j
             issue = f"WK-{issues[index]}"
             layout = randomizer.randint(1, len(STRUCTURES)) if index in structured else 0
@@ -422,6 +485,13 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
             note = ""
             if not bench or phase != "signed":
                 note = _locator_note(subject, label, kind, phase, missing_slots.get(i, ()), locator_loc)
+                if study:
+                    note = _study_note(subject, label, kind, lane, phase, locator_loc, value)
+            if i in long_subjects:
+                # Four distinct captures each supply one quarter of the required exposure.
+                divisor = 3 if bench else 4
+                note += _long_context(tokenizer.count, math.ceil(2 * context_budget / divisor),
+                                      text + note, language, j)
             event, exchange = _exchange(randomizer, day=day, subject=subject, language=language,
                                         text=text + note + f" ({issue})", role=role, loc=loc, event_id=event_id)
             span = {"event": event_id, "start_byte": start, "end_byte": start + len(rendered.encode())}
@@ -441,7 +511,8 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
         facts.append({**signed, "prior": thread_values[0], "prior_span": thread[0],
                       "thread_spans": thread, "stages": seen, "missing_slots": missing_slots.get(i, []),
                       "proposal_event": thread[seen.index("proposal")]["event"],
-                      "trial_span": thread[seen.index("trial")]})
+                      "trial_span": thread[seen.index("trial")],
+                      **({"field_lane": lanes[i]} if study else {})})
     sessions = {}
     randomizer.shuffle(exchanges)
     for exchange in sorted(exchanges, key=lambda pair: pair[0]["day"]):
@@ -466,7 +537,9 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
               "sessions": list(sessions.values()), "events": events, "questions": questions,
               "bench_queries": queries, "commands": commands,
               "replay_context": {"memory_scope": "exclusive_episode", "scope_key": public_id}}
-    oracle = {"episode": public_id, "version": GENERATOR, "seed": seed, "facts": facts,
+    oracle = {"episode": public_id, "version": version, "seed": seed, "facts": facts,
+              **({"phrase_bank": phrasebank.IDENTITY, "context_budget": context_budget,
+                  "tokenizer": tokenizer.identity} if study else {}),
               "answers": answers, "command_keys": command_keys, "categories": list(categories), "split": split,
               "coordination_acts": acts,
               "independence": {"seeds": [str(seed)], "facts": [digest([f["kind"], f["key"], f["value"]])
@@ -478,12 +551,25 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
     return public, oracle
 
 
-def episodes(seed, *, development, held_out, category_minimum, bench=False, purpose="comparative"):
+def episodes(seed, *, development, held_out, category_minimum=0, bench=False, purpose="comparative",
+             context_budget=None, tokenizer_path=None, historical_fixture=False):
     """Independent streams and a unique subject namespace for each purpose and episode."""
     if not isinstance(purpose, str) or not purpose.strip() or type(category_minimum) is not int or category_minimum < 0:
         raise ValueError("invalid generator purpose or category minimum")
     if type(seed) is not int or seed.bit_length() < 128 or seed < 0:
         raise ValueError("supply a nonnegative master seed with at least 128 random bits")
+    if context_budget is None and purpose != "supplementary" and not historical_fixture:
+        raise ValueError("comparative and bench generation require the declared context budget")
+    if context_budget is not None:
+        if historical_fixture:
+            raise ValueError("historical fixtures cannot claim a study context budget")
+        if type(context_budget) is not int or context_budget <= 0 or not tokenizer_path:
+            raise ValueError("supply a positive reference-token budget and pinned tokenizer")
+        from upms.refsize import ReferenceTokens
+
+        tokenizer = ReferenceTokens(tokenizer_path)
+    else:
+        tokenizer = None
     stream = [purpose, "structured-bench"] if bench else purpose
     randomizer = rng(seed, ["population", stream])
     names = rng(seed, ["project names", stream])
@@ -495,6 +581,20 @@ def episodes(seed, *, development, held_out, category_minimum, bench=False, purp
             raise ValueError("invalid split size")
         minimum = category_minimum if split == "held_out" else 0
         covered = [set() for _ in range(count)]
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid split size")
+        if context_budget is not None:
+            for index in range(count):
+                private_seed = int(digest([seed, GENERATOR, stream, split, index]), 16)
+                draw = rng(private_seed, "independent episode draw")
+                group = sorted(draw.sample(categories, draw.randint(1, 3)))
+                absent = {category for category in group if draw.randrange(2) == 0}
+                namespace = f"Project-{draw.getrandbits(96):024x}"
+                lang = draw.choices(LANGUAGES, weights=(40, 30, 30))[0]
+                outputs.append(_episode(private_seed, _id(draw), namespace, split, lang, group, absent,
+                                        bench, purpose == "supplementary",
+                                        context_budget=context_budget, tokenizer=tokenizer))
+            continue
         if minimum > count or minimum * len(categories) > count * 3:
             raise ValueError("held-out category minimum infeasible")
         offset_order = randomizer.sample(range(count), count)
@@ -512,7 +612,7 @@ def episodes(seed, *, development, held_out, category_minimum, bench=False, purp
             for index in selected:
                 absent[index].add(category)
         for index, group in enumerate(covered):
-            private_seed = int(digest([seed, GENERATOR, stream, split, index]), 16)
+            private_seed = int(digest([seed, HISTORICAL_GENERATOR, stream, split, index]), 16)
             namespace = f"Project-{names.getrandbits(96):024x}"
             if namespace in used_names:
                 raise ValueError("project namespace collision")
@@ -644,23 +744,28 @@ def write_stores(public_dir, oracle_dir, pairs, *, questions_dir, seed, configur
     public_dir.mkdir(mode=0o700)
     oracle_dir.mkdir(mode=0o700)
     questions_dir.mkdir(mode=0o700)
-    available, approved_questions, assessed, development = [], [], [], []
+    available, approved_questions, assessed, roster = [], [], [], []
     for public, oracle in pairs:
         validate_question_locators(public, oracle)
         leak = check_leaks(public, oracle)
         assessed.append({"reference": oracle, "public_digest": digest(public), "leak": leak,
                          **({"void_input": public} if leak["void"] else {})})
-        if public["split"] == "development":
-            development.append({"episode": public["episode"], "split": "development",
-                                "void": leak["void"],
-                                "questions": {q["category"]: len(q["parts"]) for q in public["questions"]},
-                                "question_ids": {q["category"]: q["id"] for q in public["questions"]}})
+        roster.append({"episode": public["episode"], "split": public["split"],
+                       "independence": oracle["independence"], "language": public["language"],
+                       "void": leak["void"],
+                       "questions": {q["category"]: len(q["parts"]) for q in public["questions"]},
+                       "question_ids": {q["category"]: q["id"] for q in public["questions"]},
+                       "absent_categories": [q["category"] for q, answer in zip(public["questions"], oracle["answers"])
+                                             if answer["verdict"] == "absent"]})
         if not leak["void"]:
             fields = ("questions", "bench_queries", "commands")
             available.append({name: value for name, value in public.items() if name not in fields})
             approved_questions.append({"episode": public["episode"], **{name: public[name] for name in fields}})
-    write(oracle_dir / "oracle.json", {"version": GENERATOR, "seed": seed,
+    versions = {row["reference"]["version"] for row in assessed}
+    if len(versions) != 1:
+        raise ValueError("write exactly one nonempty generator version per store")
+    write(oracle_dir / "oracle.json", {"version": versions.pop(), "seed": seed,
                                        "configuration": configuration, "episodes": assessed,
-                                       "development_roster_source": development})
+                                       "roster_source": roster})
     write(public_dir / "episodes.json", available)
     write(questions_dir / "questions.json", approved_questions)

@@ -1,88 +1,83 @@
 """Primary comparative analysis, exact bounds and development calibration."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from fractions import Fraction
-from math import exp, fsum, isfinite, lcm, lgamma, log, log1p
+from itertools import accumulate
+from math import exp, isfinite, lcm, lgamma, log, log1p
 from pathlib import Path
-from statistics import NormalDist
 
 import numpy as np
 
 from .plant import CATEGORIES
-from .records import digest, read
+from .records import digest, read, rng, write
 
 SYSTEMS = ("UPMS", "B0", "B1", "B2")
 RUBRIC = {"correct_grounded", "correct_ungrounded", "wrong", "abstained", "correct_abstention"}
 SUCCESS = {"correct_grounded", "correct_abstention"}
-RESAMPLES = 10000
-NORMAL = NormalDist()
+METHOD = "D2 1.18 §10.8"
+LOG_GUARD = 1e-9
 
 
-def bca(differences, *, seed, denominator=1):
-    """Paired 95% BCa on whole units with exact resample totals and mid-ranks.
-
-    Comparative inputs are integer scores with a common denominator. The bias
-    correction takes half the ties. Acceleration uses jackknife influences
-    proportional to n*x_i - sum(x). Only the BCa probability transform uses
-    floating point. Interpolate the integer order statistics before scaling.
-    """
-    if type(seed) is not int or seed < 0 or type(denominator) is not int or denominator <= 0:
-        raise ValueError("invalid bootstrap seed or score denominator")
-    ratios = [Fraction(str(item)) / denominator for item in differences]
-    common = lcm(*(item.denominator for item in ratios))
-    totals = [int(item * common) for item in ratios]
-    n = len(totals)
-    total = sum(totals)
-    mean = float(Fraction(total, n * common)) if n else None
-    result = {"mean": mean, "n": n, "interval": None, "exact_interval": None, "seed": seed,
-              "resamples": RESAMPLES, "resamples_executed": 0, "reason": None}
-    if not n:
-        result["reason"] = "too_few_units"
-        return result
-    if all(item == totals[0] for item in totals):
-        result["reason"] = "zero_jackknife_variation"
-        return result
-    dtype = np.int64 if n * max(map(abs, totals)) <= np.iinfo(np.int64).max else object
-    values = np.asarray(totals, dtype=dtype)
-    randomizer = np.random.Generator(np.random.PCG64(seed))
-    bootstrap = np.concatenate([
-        values[randomizer.integers(n, size=(min(256, RESAMPLES - i), n))].sum(axis=1)
-        for i in range(0, RESAMPLES, 256)
-    ])
-    less = np.count_nonzero(bootstrap < total)
-    tied = np.count_nonzero(bootstrap == total)
-    rank = (2 * less + tied) / (2 * RESAMPLES)
-    result["resamples_executed"] = RESAMPLES
-    if not 0 < rank < 1:
-        result["reason"] = "unbounded_bias_correction"
-        return result
-    bias = NORMAL.inv_cdf(rank)
-    influence = [n * value - total for value in totals]
-    scale = max(map(abs, influence))
-    centered = [value / scale for value in influence]
-    acceleration = fsum(x**3 for x in centered) / (6 * fsum(x*x for x in centered)**1.5)
-    ranked = sorted(map(int, bootstrap))
-    levels, endpoints = [], []
-    for level in (0.025, 0.975):
-        adjusted = bias + NORMAL.inv_cdf(level)
-        correction = 1 - acceleration * adjusted
-        if correction <= 0:
-            result["reason"] = "bca_pole"
-            return result
-        probability = NORMAL.cdf(bias + adjusted / correction)
-        levels.append(probability)
-        location = Fraction.from_float(probability * (RESAMPLES - 1))
-        low = int(location)
-        high = min(low + 1, RESAMPLES - 1)
-        endpoints.append((ranked[low] + (location - low) * (ranked[high] - ranked[low])) / (n * common))
-    result["interval"] = list(map(float, endpoints))
-    result["exact_interval"] = [[value.numerator, value.denominator] for value in endpoints]
-    result["adjusted_quantiles"] = levels
-    return result
+def _fraction(value):
+    if isinstance(value, Fraction) or type(value) is int:
+        return Fraction(value)
+    if isinstance(value, str):
+        return Fraction(value)
+    if isinstance(value, (list, tuple)) and len(value) == 2 and all(type(v) is int for v in value):
+        return Fraction(*value)
+    raise ValueError("supply exact fractions as integer pairs, integers or rational strings")
 
 
-def _interval(result):
-    return [Fraction(*part) for part in result["exact_interval"]] if result["exact_interval"] else None
+def _exact(number):
+    return [number.numerator, number.denominator]
+
+
+def _capital(differences, margin, alpha, *, retain=True):
+    mu0 = (1 - margin) / 2
+    total, variation = Fraction(1, 2), Fraction(1, 4)
+    log_k = maximum = 0.0
+    threshold = log(alpha.denominator) - log(alpha.numerator)
+    trajectory = []
+    for i, difference in enumerate(differences, 1):
+        x = (1 - difference) / 2
+        delta = total / i - mu0
+        stake = min(3 / (4 * mu0), max(Fraction(0), delta / (variation / i + delta**2)))
+        log_k += log1p(float(stake * (x - mu0)))
+        maximum = max(maximum, log_k)
+        if retain:
+            trajectory.append({"stake": _exact(stake), "log_k": log_k})
+        total += x
+        variation += (x - total / (i + 1))**2
+    return {"rejected": maximum >= threshold + LOG_GUARD, "max_log_k": maximum,
+            "threshold": threshold, "guard": LOG_GUARD, "trajectory": trajectory}
+
+
+def paired_condition(pairs, *, margin, alpha):
+    """Decide whether E[left − right] is below margin, in the given draw order."""
+    margin, alpha = _fraction(margin), _fraction(alpha)
+    if not -1 < margin < 1 or not 0 < alpha <= Fraction(1, 20):
+        raise ValueError("invalid paired-test margin or level")
+    items, differences = [], []
+    for identity, left, right in pairs:
+        left, right = _fraction(left), _fraction(right)
+        if not (0 <= left <= 1 and 0 <= right <= 1):
+            raise ValueError("unit scores must lie in [0, 1]")
+        difference = left - right
+        differences.append(difference)
+        items.append({"unit": identity, "left": _exact(left), "right": _exact(right),
+                      "difference": _exact(difference)})
+    below = _capital(differences, margin, alpha)
+    above = _capital([-d for d in differences], -margin, alpha)
+    if below["rejected"] == above["rejected"]:
+        outcome = "inconclusive"
+    else:
+        outcome = "shown" if below["rejected"] else "refuted"
+    mean = sum(differences, Fraction()) / len(items) if items else None
+    return {"method": METHOD, "margin": _exact(margin), "alpha": _exact(alpha), "outcome": outcome,
+            "mean": float(mean) if mean is not None else None,
+            "exact_mean": _exact(mean) if mean is not None else None,
+            "n": len(items), "items": items, "below": below, "above": above}
 
 
 def _episode_scores(episode, answer_seeds):
@@ -123,7 +118,7 @@ def _episode_scores(episode, answer_seeds):
 
 
 def comparative(root):
-    """Read only the result slot of a preregistered development comparison."""
+    """Analyze only the result slot of a registered, fixed comparison."""
     from .qualification import comparison_registration
 
     registration = comparison_registration(root)
@@ -131,17 +126,46 @@ def comparative(root):
     identity = digest(registration)
     if results["registration_digest"] != identity:
         raise ValueError("unbound comparative results")
-    return {**_compare_development(results["episodes"], registration["settings"]),
-            "registration_digest": identity, "generator_digest": registration["generator_digest"]}
+    qualifying = registration["settings"]["analysis_use"] == "qualification"
+    return _assess(root, identity, qualifying, lambda: {
+        **_compare(results["episodes"], registration["settings"], qualifying=qualifying),
+        "registration_digest": identity, "generator_digest": registration["generator_digest"],
+        "earlier_attempts": registration.get("earlier_attempts", []),
+    })
+
+
+def _assess(root, registration_digest, qualifying, evaluate):
+    if not qualifying:
+        return evaluate()
+    assessment = Path(root) / "assessment.json"
+    if assessment.exists():
+        result = read(assessment)
+        if result["registration_digest"] != registration_digest:
+            raise ValueError("retained assessment is not bound to registration")
+        return result
+    try:
+        result = evaluate()
+    except (KeyError, TypeError, ValueError) as error:
+        result = {"status": "invalid_attempt", "result_kind": "qualification",
+                  "qualification_allowed": False, "registration_digest": registration_digest,
+                  "error_type": type(error).__name__}
+        write(assessment, result)
+        raise
+    write(assessment, result)
+    return result
 
 
 def _compare_development(episodes, freeze_record):
-    from .qualification import require_development
+    if freeze_record.get("analysis_use") != "development":
+        raise ValueError("development calculation requires development settings")
+    return _compare(episodes, freeze_record, qualifying=False)
 
-    require_development(freeze_record)
+
+def _compare(episodes, freeze_record, *, qualifying):
     roster = {item["episode"]: item for item in freeze_record["comparative_roster"]}
     answer_seeds = freeze_record["answer_seeds"]
-    bootstrap_seed = freeze_record["bootstrap_seed"]
+    alpha = Fraction(str(freeze_record["attempt_level"]))
+    split = "held_out" if qualifying else "development"
     context_budget = freeze_record["context_budget"]
     expected_episodes = len(roster)
     by_id = {item["episode"]: item for item in episodes}
@@ -152,7 +176,7 @@ def _compare_development(episodes, freeze_record):
         if key not in by_id:
             continue
         item = by_id[key]
-        if (item["split"] != "development" or type(item["invariants_pass"]) is not bool
+        if (item["split"] != split or type(item["invariants_pass"]) is not bool
                 or item["context_budget"] != context_budget
                 or any(item.get(field) != frozen_episode[field] for field in ("questions", "question_ids"))):
             raise ValueError("result differs from the frozen comparative roster or settings")
@@ -170,59 +194,227 @@ def _compare_development(episodes, freeze_record):
                      "mean_units": means, "means": {name: value / 18 if value is not None else None
                                                     for name, value in means.items()},
                      "exclusions": exclusions})
-    descriptive = {}
-    for baseline in ("B0", "B1", "B2"):
-        differences = [row["mean_units"]["UPMS"] - row["mean_units"][baseline] for row in rows
-                       if row["mean_units"]["UPMS"] is not None and row["mean_units"][baseline] is not None]
-        descriptive[baseline] = bca(differences, seed=bootstrap_seed, denominator=18)
-    primary = descriptive["B1"]
-    category_reports = {}
-    for category in CATEGORIES:
-        category_roster = [item for item in roster.values() if category in item["questions"]]
-        population = len(category_roster)
-        results = {}
-        for baseline in ("B0", "B1", "B2"):
-            paired = [(scores[baseline][category], scores["UPMS"][category])
-                      for row in rows if category in (scores := row["completion_counts"])[baseline]
-                      and category in scores["UPMS"]]
-            snapshot = bca([b - p for b, p in paired], seed=bootstrap_seed, denominator=3)
-            total = sum(b for b, _ in paired)
-            snapshot["baseline_completion_total"] = total
-            snapshot["baseline_mean"] = total / (3 * len(paired)) if paired else None
-            results[baseline] = snapshot
-        full = ["B0", "B1"] if population else []
-        if population and all(item["b2_applicable"] for item in category_roster):
+    def complete_pairs(left, right, category=None):
+        def score(row, system):
+            if category is None:
+                count = row["mean_units"][system]
+                return None if count is None else Fraction(count, 18)
+            count = row["completion_counts"][system].get(category)
+            return None if count is None else Fraction(count, 3)
+
+        for row in rows:
+            a, b = score(row, left), score(row, right)
+            if a is not None and b is not None:
+                yield row["source"]["episode"], a, b
+
+    def condition(left, right, margin, expected, *, category=None, minimum=1):
+        result = paired_condition(complete_pairs(left, right, category), margin=margin, alpha=alpha)
+        result["eligible"] = expected is not None
+        result["expected_n"] = expected
+        result["observed_outcome"] = result.pop("outcome")
+        if expected is None:
+            result.update(outcome="descriptive", restriction="partial_baseline")
+        elif expected < minimum or result["n"] != expected:
+            result.update(outcome="inconclusive", restriction="below_minimum" if expected < minimum else "missing_units")
+        else:
+            result["outcome"] = result["observed_outcome"]
+        return result
+
+    # The primary outcome is UPMS − B1; the below-zero condition uses its negative.
+    primary = condition("B1", "UPMS", 0, expected_episodes)
+    primary["improvement_mean"] = None if primary["mean"] is None else -primary["mean"]
+    primary["exact_improvement_mean"] = (None if primary["exact_mean"] is None
+                                          else _exact(-Fraction(*primary["exact_mean"])))
+
+    def regressions(population, margin, *, category=None, minimum=1):
+        full = ["B0", "B1"]
+        if population and all(item["b2_applicable"] for item in population):
             full.append("B2")
-        complete_category = bool(full) and all(results[system]["n"] == population for system in full)
-        best_total = (max(results[system]["baseline_completion_total"] for system in full)
-                      if complete_category else None)
-        best = [system for system in full if results[system]["baseline_completion_total"] == best_total]
-        intervals = [_interval(results[system]) if complete_category else None for system in full]
-        upper = [interval[1] if interval else None for interval in intervals]
-        category_reports[category] = {"population": population, "baselines": results,
-                                      "full_baselines": full, "complete": complete_category, "best": best,
-                                      "upper_end": float(max(upper)) if upper and None not in upper else None,
-                                      "shown": population >= 10 and bool(upper) and
-                                      all(x is not None and x <= Fraction(1, 20) for x in upper)}
-    interval = _interval(primary)
+        results = {baseline: condition(baseline, "UPMS", margin,
+                                       len(population) if baseline in full else None,
+                                       category=category, minimum=minimum)
+                   for baseline in ("B0", "B1", "B2")}
+        totals = {baseline: sum(Fraction(*item["left"]) for item in results[baseline]["items"])
+                  for baseline in full if results[baseline]["n"] == len(population)}
+        best = [baseline for baseline in full
+                if len(totals) == len(full) and totals[baseline] == max(totals.values())]
+        return {"population": len(population), "baselines": results, "full_baselines": full,
+                "best": best, "complete": all(results[baseline]["n"] == len(population) for baseline in full),
+                "shown": all(results[baseline]["outcome"] == "shown" for baseline in full)}
+
+    overall = regressions(list(roster.values()), Fraction(1, 20))
+    category_reports = {
+        category: regressions([item for item in roster.values() if category in item["questions"]],
+                              Fraction(1, 5), category=category, minimum=30)
+        for category in CATEGORIES
+    }
+    if qualifying:
+        for category, panel in category_reports.items():
+            absent = sum(category in item["absent_categories"] for item in roster.values())
+            panel["absent_questions"] = absent
+            panel["absence_share_sufficient"] = 10 * absent >= panel["population"]
+    corpus_complete = not qualifying or all(panel["absence_share_sufficient"] for panel in category_reports.values())
+    decisions = [primary["outcome"]] + [
+        panel["baselines"][baseline]["outcome"]
+        for panel in (overall, *category_reports.values()) for baseline in panel["full_baselines"]
+    ]
     missing = sorted(roster.keys() - by_id.keys())
     complete = not missing and not any(
         not gap.get("expected_non_applicable") for row in rows for gap in row["exclusions"])
     invariant_failure = any(not row["source"]["invariants_pass"] for row in rows)
-    if invariant_failure or complete and interval and interval[1] < 0:
+    if invariant_failure or "refuted" in decisions:
         status = "fail"
-    elif complete and interval and interval[0] > 0 and all(
-            row["shown"] for row in category_reports.values()):
-        status = "development_pass"
+    elif complete and corpus_complete and all(decision == "shown" for decision in decisions):
+        status = "pass" if qualifying else "development_pass"
     else:
         status = "inconclusive"
-    return {"status": status, "result_kind": "development", "qualification_allowed": False,
-            "open_issue": "SC-D205-R3-01", "primary": primary, "comparisons": descriptive,
-            "categories": category_reports, "regression_margin": 0.05, "complete": complete,
-            "invariant_failure": invariant_failure, "expected_episodes": expected_episodes,
-            "answer_seeds": answer_seeds, "items": rows, "input_digest": digest(episodes),
-            "settings_digest": digest(freeze_record), "missing_episodes": missing,
-            "context_budget": context_budget, "numpy_version": np.__version__}
+    return {"status": status, "result_kind": "qualification" if qualifying else "development",
+            "qualification_allowed": qualifying, "method": METHOD,
+            "lineage": freeze_record["study_lineage"], "attempt": freeze_record["attempt_number"],
+            "alpha": _exact(alpha), "primary": primary, "overall_regressions": overall,
+            "categories": category_reports, "complete": complete, "corpus_complete": corpus_complete, "invariant_failure": invariant_failure,
+            "expected_episodes": expected_episodes, "answer_seeds": answer_seeds, "items": rows,
+            "input_digest": digest(episodes), "settings_digest": digest(freeze_record),
+            "missing_episodes": missing, "context_budget": context_budget}
+
+
+def bench_comparative(root):
+    """Apply the same test to paired R1 means of frozen, ordered bench units."""
+    from .qualification import bench_registration
+
+    root = Path(root)
+    registration = bench_registration(root)
+    result_slot = read(root / "results.json")
+    identity = digest(registration)
+    if result_slot["registration_digest"] != identity:
+        raise ValueError("unbound bench results")
+    qualifying = registration["settings"]["analysis_use"] == "qualification"
+    return _assess(root, identity, qualifying, lambda: {
+        **_bench_result(registration["settings"], result_slot, qualifying=qualifying),
+        "registration_digest": identity, "earlier_attempts": registration.get("earlier_attempts", []),
+    })
+
+
+def _bench_result(settings, result_slot, *, qualifying):
+    from .records import LANGUAGES
+
+    roster = settings["roster"]
+    rows = result_slot["units"]
+    indexed = {row["episode"]: row for row in rows}
+    if len(indexed) != len(rows) or not indexed.keys() <= {row["episode"] for row in roster}:
+        raise ValueError("bench units differ from the registered roster")
+    scores = {key: [] for key in ("all", *LANGUAGES)}
+    exclusions = []
+    for unit in roster:
+        episode = unit["episode"]
+        if episode not in indexed:
+            exclusions.append({"episode": episode, "reason": "missing_unit"})
+            continue
+        row = indexed[episode]
+        if row["split"] != unit["split"] or [query["id"] for query in row["queries"]] != [q["id"] for q in unit["queries"]]:
+            raise ValueError("bench queries differ from the registered roster")
+        grouped = {key: [] for key in scores}
+        for query, frozen in zip(row["queries"], unit["queries"], strict=True):
+            if query["language"] != frozen["language"]:
+                raise ValueError("bench language differs from the registered roster")
+            a, b, n = (query[name] for name in ("incumbent_hits", "challenger_hits", "relevant"))
+            if any(type(v) is not int for v in (a, b, n)) or not 0 <= a <= n or not 0 <= b <= n:
+                raise ValueError("invalid first-page recall counts")
+            if n:
+                pair = Fraction(a, n), Fraction(b, n)
+                grouped["all"].append(pair)
+                grouped[query["language"]].append(pair)
+            else:
+                exclusions.append({"episode": episode, "query": query["id"], "reason": "no_relevant_span"})
+        for key, group in grouped.items():
+            if group:
+                left, right = (sum(component) / len(group) for component in zip(*group))
+                scores[key].append((episode, left, right))
+    alpha = Fraction(str(settings["attempt_level"]))
+    improvement = paired_condition(scores["all"], margin=-_fraction(settings["delta"]), alpha=alpha)
+    improvement["exact_improvement_mean"] = (None if improvement["exact_mean"] is None
+                                               else _exact(-Fraction(*improvement["exact_mean"])))
+    regressions = {lang: paired_condition(scores[lang], margin=settings["language_limit"], alpha=alpha)
+                   for lang in LANGUAGES}
+    latency = result_slot["latency"]
+    limits = settings["latency_limits"]
+    classes = settings["served_classes"]
+    if set(latency) != set(classes) or any(
+            set(row) != set(limits) or any(type(value) not in (int, float) or not isfinite(value) or value < 0
+                                          for value in row.values()) for row in latency.values()):
+        raise ValueError("supply both measured p95 latencies per served class")
+    latency_ok = all(row[key] <= limit for row in latency.values() for key, limit in limits.items())
+    shown = (latency_ok and len(rows) == len(roster) and len(scores["all"]) >= settings["minimum_relevant_units"]
+             and improvement["outcome"] == "shown"
+             and all(value["outcome"] == "shown" for value in regressions.values()))
+    return {"status": ("confirmed" if qualifying else "development_confirmed") if shown else "inconclusive",
+            "result_kind": "qualification" if qualifying else "development", "qualification_allowed": qualifying,
+            "lineage": settings["study_lineage"], "attempt": settings["attempt_number"], "alpha": _exact(alpha),
+            "improvement": improvement, "language_regressions": regressions,
+            "latency_pass": latency_ok, "latency": latency, "exclusions": exclusions,
+            "input_digest": digest(result_slot), "settings_digest": digest(settings), "items": rows}
+
+
+def validate_condition(*, margin, alpha, n, seed, samples, populations):
+    """Evidence §6.6(b). Count this condition's own lower-direction rejections."""
+    margin, alpha = _fraction(margin), _fraction(alpha)
+    if not -1 < margin < 1 or not 0 < alpha <= Fraction(1, 20):
+        raise ValueError("invalid validation margin or level")
+    if type(n) is not int or n < 1 or type(samples) is not int or samples < 20000:
+        raise ValueError("pre-freeze validation needs the planned size and at least 20,000 samples")
+    if set(populations) != {"spread", "rare_full_loss", "mixed"}:
+        raise ValueError("declare all three boundary populations")
+    reports = {}
+    for name, support in sorted(populations.items()):
+        values = [_fraction(point["difference"]) for point in support]
+        weights = [_fraction(point["probability"]) for point in support]
+        if (any(not -1 <= value <= 1 for value in values) or any(weight <= 0 for weight in weights)
+                or sum(weights) != 1 or sum(v * w for v, w in zip(values, weights)) != margin):
+            raise ValueError("validation population must be exactly at the condition limit")
+        # Integer cumulative weights preserve the declared discrete population.
+        denominator = lcm(*(w.denominator for w in weights))
+        cumulative = list(accumulate(int(w * denominator) for w in weights))
+        randomizer = rng(seed, ["condition validation", name])
+        items = []
+        for _ in range(samples):
+            indices = [bisect_right(cumulative, randomizer.randrange(denominator)) for _ in range(n)]
+            test = _capital([values[index] for index in indices], margin, alpha, retain=False)
+            items.append({"indices": indices, "rejected": test["rejected"], "max_log_k": test["max_log_k"]})
+        rejected = sum(item["rejected"] for item in items)
+        upper = clopper_pearson(rejected, samples, 0.01, "upper")
+        reports[name] = {"rejections": rejected, "n": samples, "upper_99": upper,
+                         "passes": upper <= float(alpha), "items": items}
+    return {"result_kind": "development", "method": METHOD, "margin": _exact(margin), "alpha": _exact(alpha),
+            "unit_count": n, "seed": seed, "populations": populations, "reports": reports,
+            "passes": all(report["passes"] for report in reports.values()), "population_digest": digest(populations)}
+
+
+def planning(*, scenarios, settings, development_digest, simulation_version, seed):
+    """Evaluate the whole comparative rule on prespecified development simulations."""
+    from .qualification import _hash
+
+    if (not _hash(development_digest) or not simulation_version or type(seed) is not int
+            or settings["analysis_use"] != "development"):
+        raise ValueError("planning needs the development input and simulation identities")
+    if len(scenarios) != 3 or {_fraction(row["advantage"]) for row in scenarios} != {
+            Fraction(1, 20), Fraction(1, 10), Fraction(3, 20)}:
+        raise ValueError("plan at all three declared advantages")
+    results = []
+    for scenario in scenarios:
+        samples = []
+        if not scenario["draws"]:
+            raise ValueError("each advantage needs at least one simulated cohort")
+        for draw in scenario["draws"]:
+            rows, roster = draw["episodes"], draw["roster"]
+            if len(rows) != 200 or len(roster) != 200:
+                raise ValueError("planning uses the planned comparative cohort size")
+            samples.append(_compare_development(rows, {**settings, "comparative_roster": roster}))
+        passes = sum(sample["status"] == "development_pass" for sample in samples)
+        results.append({"advantage": scenario["advantage"], "passes": passes, "samples": len(samples),
+                        "pass_share": passes / len(samples), "items": samples})
+    return {"result_kind": "development", "method": METHOD, "development_digest": development_digest,
+            "simulation_version": simulation_version, "seed": seed, "input_digest": digest(scenarios),
+            "settings_digest": digest(settings), "results": results}
 
 
 def binomial_cdf(x, n, p):
