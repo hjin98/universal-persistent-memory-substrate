@@ -226,7 +226,8 @@ def parse(text: str) -> Node:
                 rest = after[gap:]
                 continue
             if paragraph and _DELIMITERS.match(body) \
-                    and _cells(body) == _cells(paragraph.lines[-1]):
+                    and _cells(body) == _cells(paragraph.lines[-1]) \
+                    and _definitions(paragraph.lines) < len(paragraph.lines):
                 if len(paragraph.lines) == 1:
                     stack[-1].children.remove(paragraph)
                 stack[-1].children.append(leaf_node := Node("table", number - 1))

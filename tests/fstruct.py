@@ -323,3 +323,8 @@ for _name, _rows in (("english", "Status\n| --- |\nReady\n"), ("chinese", "çŠ¶æ€
                      ("aligned", "Status\n:--\nReady\n")):
     add(f"bare_header_{_name}", [(_rows + "---\n", 0, ())])
 add("bare_heading", [("Status\n---\nReady\n", 0, ("Status",))], v1=[(0, 17, ("Status",), 0)])
+
+# A link definition is no table's header (F-079-R4-01): `-- ` continues the paragraph,
+# which is then underlined.
+_notice = "Build passed; see [log].\n\n[log]: /build/42\n"
+add("definition_before_signature", [(_notice, 0, ()), ("-- \nCI bot\n---\nNext deployment: staging.\n", 1, ("-- CI bot",))])
