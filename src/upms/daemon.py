@@ -250,8 +250,6 @@ class Instance:
         self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, remote),
                                        handlers(self.cfg.tenant, committer=self.committer,
                                                 store=self.store, hook=lambda name: self.failpoints.hit(name)))
-        if self.delivery is not None:
-            self.delivery.logged = self.logged
         self._server_key = credentials.server_key(self.kms)
         if self.replica is None:
             self.complete_key_destructions()

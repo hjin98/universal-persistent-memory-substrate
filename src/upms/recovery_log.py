@@ -46,7 +46,7 @@ OPERATION_KINDS = frozenset({
     "backup_config", "archive_copy",
     # Restore (§14.1, §14.4, §14.6). Replica continuity uses the existing typed
     # attestation operation. Resolution and scope review have their own kinds.
-    "restore_resolution", "restore_review", "retrieval_escalation",
+    "restore_resolution", "restore_review",
 })
 # Core §12.4 kinds that do not occur in this slice; the format reserves them (§14.1).
 RESERVED_KINDS = frozenset({

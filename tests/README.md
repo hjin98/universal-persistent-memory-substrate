@@ -1006,10 +1006,12 @@ Test hygiene (Owner Questions 23 §4): `EmbeddingCase` in `test_increment10b_db`
 
 | Cases | Exercise |
 | --- | --- |
-| T158, T166, V-50, Q3-2, C-10.6-1 and -4–8, C-20-4 | Independent task ledgers, a four-second estimate, actual bounded execution, direct approval, wrong-task and wrong-session refusals, expiry, one-time use, log replay, and a budget-limited search recovered by its plan reference |
+| T158, T166, V-50, Q3-2, C-10.6-1 and -4–8, C-20-4 | Independent task ledgers, an injected four-second predictor, actual bounded execution, direct approval, wrong-task and wrong-session refusals, expiry, one-time use, and invalidation by the proven restore-record operation |
 | CM-6, X21, T160, Q3-9(k), C-10.5-13–16, C-10.8-1 and -9 | Retrieval of an independent hit at both context layers, cited unassessed support, an uncited orientation line, and verbatim continuation with its task |
 | AC7, V-1, V-35, C-7.1-2, C-10.10-12, C-20-1 | The owner's CLI reads with a write-only/curate/manage scope entry, and a 30-item search above the agent payload bound |
 | DEC-1, T62, T163, CH-3, P-RES, T164, C-9.4-2 and -4, C-10.5-8, C-12.1-10–13 | Search decision status and three qualifications, original beside rendering, a rendering-vector proposal checked across a barrier, declared resolution, and session capture indications |
 | POS-1, SLICE-1, C-6.4-3, C-5.3-1 | A committed eligible delta position on both sides of an injected work stop, and refusal of later-slice coordination kinds through CLI and MCP |
 
 `test_skeleton.Tokenizer` measures both tool configurations against CM-7. The 11e definitions measure 1,925 and 1,951 pinned reference tokens. The procedure measures 153. The 11e mutants are registered in `review_mutants.py` with the `c11e_` prefix. Execution and coverage limits are in [the 11e mutant report](review_mutants_result_increment_11e.md).
+
+The round-one database controls in `tests.test_increment11e_repair_db` cover approval from a later page, exhausted engine allowance, reassembly, unavailable log copies, additive declared resolution, cold admission, the processor gate, context recovery sizing, keyed metadata lookup, refused-run accounting, independent checkpoint-derived retrieval, schema ownership and candidate-bound continuation. They include the final confirmation token in a paginated deletion preview and the final key-offer page before key choice. The two restored RF-1 and direct context assertions check the full offer shape and exact empty coverage projection.

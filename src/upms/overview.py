@@ -86,6 +86,8 @@ class Line:
                         "unknown_conflicts_omitted", "possible_duplicate_key", "more_possible_duplicates",
                         "headings", "availability")
             result.update({name: self.fields[name] for name in metadata if name in self.fields})
+            if "checkpoint" in self.fields:
+                result["headings"] = CHECKPOINT_HEADINGS
             if "decision" in self.fields:
                 decision = self.fields["decision"]
                 result["decision"] = {"status": decision["status"], "labels": decision["labels"]}
@@ -209,6 +211,7 @@ class Projection:
                         fields["excerpt_omitted"] = True
                     else:
                         fields["checkpoint"] = doc
+                        fields.pop("headings")  # The excerpt already carries the named checkpoint fields.
                 yield self.line("Task checkpoint", scope, fields, refs if "checkpoint" in fields else [rev])
 
     def controls(self, position):
@@ -444,15 +447,27 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                             conn, delivery, jobs, state.caller, query, processing,
                             search.served(configuration, ordering), scopes,
                             snapshot if retrieval_position is None else retrieval_position, home_scope, cursor,
-                            budget, checkpoint_ref)
+                            budget, checkpoint_ref if state.checkpoint_objectives.get(checkpoint_ref) else None,
+                            task_ref)
                     scan.deadline += time.monotonic() - started
-            result = pack(lines, earlier, cp_cut, position, stale, start, expected, detail,
-                          level, operation, selection, opaque, release_id, bound, delivery.sizer,
-                          as_of=as_of, check=scan.check, budget_next_calls=budget_next_calls,
-                          restore_lines=restore_lines,
-                          continuation_args={k: v for k, v in args.items() if k != "continuation_token"},
-                          retrieval=retrieval, hit_start=hit_start, hit_expected=hit_expected, cursor=cursor,
-                          retrieval_position=snapshot if retrieval_position is None else retrieval_position)
+            def project(layer, selection_key, fingerprint):
+                return pack(lines, earlier, cp_cut, position, stale, start, fingerprint, layer,
+                            level, operation, selection_key, opaque, release_id, bound, delivery.sizer,
+                            as_of=as_of, check=scan.check, budget_next_calls=budget_next_calls,
+                            restore_lines=restore_lines,
+                            continuation_args={**{k: v for k, v in args.items() if k != "continuation_token"},
+                                               **({"detail": layer} if layer != detail else {})},
+                            retrieval=retrieval, hit_start=hit_start, hit_expected=hit_expected, cursor=cursor,
+                            retrieval_position=snapshot if retrieval_position is None else retrieval_position)
+
+            try:
+                result = project(detail, selection, expected)
+            except NothingFits:
+                if page_token is None or detail == "index" or escalation.grant.get() is None:
+                    raise
+                index_selection = hashlib.sha256(canonical.dumps(
+                    [operation, level, "index", task_ref, revision])).hexdigest()
+                result = project("index", index_selection, None)
             scan.check()
         except (ScanExpired, psycopg.errors.QueryCanceled):
             if restore_lines is None:
@@ -772,8 +787,11 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             counts["omitted"] = dependency_omitted
         need = reads.first_page_size(sizer, total, lambda end: page(
             end, 0, measure=True, hit_first=0, hit_end=int(bool(hits) and not total)))
-        row = reads.later_page_size(sizer, start, total, lambda end: page(
-            end, measure=True, hit_end=hit_start + int(start == total and hit_start < len(hits))))
+        if start == total and hit_start < len(hits) and (start or hit_start or cursor is not None):
+            row = reads.first_page_size(sizer, len(hits) - hit_start, lambda count: page(
+                start, measure=True, hit_end=hit_start + count))
+        else:
+            row = reads.later_page_size(sizer, start, total, lambda end: page(end, measure=True))
         if detail != "index" and calls:
             try:
                 pack(lines, earlier, cp_cut, position, stale, start, None, "index", level, operation, selection,

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import SkipTest
 from unittest.mock import patch
 
-from upms import authz, delivery, embedding, escalation, mcp, overview, refsize, restore, search, tokens
+from upms import authz, delivery, embedding, escalation, mcp, overview, refsize, search, tokens
 from upms.ids import new_id
 
 from . import test_coordination, test_increment11a_db, test_increment16b_db, test_skeleton
@@ -18,7 +18,7 @@ from .test_overview import SCAN_CLOCK
 from .test_session_capture import NONE, fields
 
 
-class Retrieval11e(test_increment11a_db.SearchCase, test_coordination.CoordinationCase):
+class RetrievalFixture(test_increment11a_db.SearchCase, test_coordination.CoordinationCase):
     direct_cli = test_increment16b_db.DaemonBranches.direct_cli
     decision = test_coordination.DecisionIntegrity.decision
     record_decision = test_coordination.DecisionIntegrity.record_decision
@@ -70,9 +70,13 @@ class Retrieval11e(test_increment11a_db.SearchCase, test_coordination.Coordinati
     def engine_used(self, conn, task):
         caller = authz.Caller(self.ids["owner"], conn.session_id)
         key = self.inst.delivery.allowance(caller, task).task_key
-        return self.sql("SELECT engine_used_ms FROM canonical.task_allowance WHERE tenant_id = %s"
-                        " AND session_id = %s AND task_key = %s", (self.tenant, conn.session_id, key))[0][0]
+        rows = self.sql("SELECT engine_used_ms FROM canonical.task_allowance WHERE tenant_id = %s"
+                        " AND session_id = %s AND task_key = %s", (self.tenant, conn.session_id, key))
+        return rows[0][0] if rows else 0
 
+
+
+class Retrieval11e(RetrievalFixture):
     def test_T158_V50_owner_approval_is_bound_and_task_escalation_is_independent(self):
         needle = word()
         revision = self.put(needle + " decision basis")
@@ -121,9 +125,9 @@ class Retrieval11e(test_increment11a_db.SearchCase, test_coordination.Coordinati
             self.assertEqual(self.tool(server, out, "search", **call["args"])[0]["error"]["error"],
                              "not_found_or_unauthorized")
 
-    def test_T166_expires_and_replays_a_consumed_grant_from_the_recovery_log(self):
+    def test_T166_expires_and_ends_open_capabilities_at_a_proven_restore(self):
         needle = word()
-        self.put(needle + " durable")
+        revision = self.put(needle + " durable")
         task = "durable-" + needle
         with patch.object(escalation, "estimate", self.four_seconds), patch.object(search, "WORK_BUDGET", 2):
             env, result, _ = self.search(query_text=needle, task_ref=task, consequence_class="decision_basis")
@@ -137,10 +141,28 @@ class Retrieval11e(test_increment11a_db.SearchCase, test_coordination.Coordinati
             _, second, _ = self.search(**call["args"])
             self.assertNotEqual(second["plan_ref"], ref)
             self.assertEqual(self.grant_state(ref)[0], escalation.USED)
-        self.sql("DELETE FROM canonical.retrieval_escalation WHERE approval_ref = %s", (ref,))
+            _, pending, _ = self.search(query_text=needle, task_ref=task, consequence_class="decision_basis")
+
+        from upms.restore import utc
+        from datetime import datetime, timezone
+
         logged = self.inst.logged
-        self.assertFalse(restore.replay(logged, new_id(), logged.log.head)["unresolved_entries"])
+        with patch.object(self.inst.delivery, "initial_allowance", 1):
+            envelope = self.envelope(self.send(self.mcp, "expand", revision=revision, task_ref=word(), max_content=0))
+        approved = envelope["next_calls"][0]["approval_ref"]
+        self.ok(self.owner, "approve", approval_ref=approved)
+        head = logged.log.head
+        restore_id = new_id()
+        outcome = logged.run(principal=self.ids["owner"], request_id="restore:" + restore_id, operation="restore",
+                             args={"restore_id": restore_id, "archive_id": None, "cut": 0,
+                                   "cut_at": utc(datetime.now(timezone.utc)), "log_position_applied": head,
+                                   "proof": "proven", "unproven_interval": None, "acknowledged_at": None,
+                                   "unresolved_entries": [], "missing_references": [], "credentials_replaced": None})
+        self.assertEqual(outcome.outcome, "committed")
         self.assertEqual(self.grant_state(ref)[0], escalation.USED)
+        self.assertEqual(self.grant_state(pending["plan_ref"])[0], escalation.ENDED)
+        self.assertEqual(self.grant_state(approved)[0], escalation.ENDED)
+        self.assertNotIn("retrieval_escalation", [entry.body["kind"] for entry in logged.log.entries()])
 
     def test_T166_only_the_grant_can_run_past_the_two_second_cap(self):
         needle = word()
@@ -288,8 +310,12 @@ class Retrieval11e(test_increment11a_db.SearchCase, test_coordination.Coordinati
         decision = self.create(kind="decision", value=needle + " fixture decision",
                                decision=self.decision([rendered, source]))["revision_id"]
         self.close_record(source, "withdrawn")
-        result, text = self.visible_search(needle)
+        envelope, result, text = self.search(query_text=needle)
+        self.assertIsNone(envelope["error"])
         item = next(i for i in result["items"] if i["revision_ref"] == decision)
+        self.assertTrue(item["source_refs"])
+        recorded = self.release_row(envelope["release_record_ref"])[5]
+        self.assertTrue(set(item["source_refs"]) <= set(recorded))
         self.assertEqual(item["decision"]["status"], "reported")
         for label in ("cites an interpretation", "cites a withdrawn record",
                       "evidential routes: none recorded in Slice 1"):
@@ -330,18 +356,25 @@ class Retrieval11e(test_increment11a_db.SearchCase, test_coordination.Coordinati
                       "artifact_refs": [], "confirmed_work": []}
         self.assertIsNone(self.checkpoint(checkpoint, conn, declarations=NONE)["error"])
         for detail, expected in (("index", "index"), ("full", "excerpt")):
+            args = {"task_ref": task, "detail": detail}
             with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)), \
                     patch.object(overview, "time", SCAN_CLOCK):
-                env, view, text = self.tool(server, out, "get_context", task_ref=task, detail=detail)
-            problem = (env.get("error") or {}).get("error", "none")
-            self.assertEqual(env["detail"], expected, f"context status={env['status']} error={problem}")
-            self.assertIsNotNone(view)
-            retrieval = view["retrieval"]
-            self.assertNotIn(revision, [r.get("revision_id") for r in view["lines"]])
-            self.assertIn(revision, [r["revision_ref"] for r in retrieval["items"]])
-            self.assertIn(f"record {revision} span 0", text)
-            self.assertIn("support unassessed", text)
-            self.assertLessEqual(env["sizes"]["content_ref"], env["bounds"]["class_limit"])
+                for _ in range(8):
+                    env, view, text = self.tool(server, out, "get_context", **args)
+                    problem = (env.get("error") or {}).get("error", "none")
+                    self.assertEqual(env["detail"], expected, f"context status={env['status']} error={problem}")
+                    self.assertIsNotNone(view)
+                    self.assertNotIn(revision, [r.get("revision_id") for r in view["lines"]])
+                    self.assertLessEqual(env["sizes"]["content_ref"], env["bounds"]["class_limit"])
+                    if revision in [row["revision_ref"] for row in view["retrieval"]["items"]]:
+                        self.assertIn(f"record {revision} span 0", text)
+                        self.assertIn("support unassessed", text)
+                        break
+                    token = view["continuation_token"]
+                    self.assertIsNotNone(token, "retrieval source never appeared")
+                    args["continuation_token"] = token
+                else:
+                    self.fail("retrieval source never appeared within the bounded context walk")
         with patch.object(overview, "time", SCAN_CLOCK):
             _, view, text = self.tool(server, out, "get_overview")
         self.assertIsNotNone(view)

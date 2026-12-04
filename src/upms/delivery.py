@@ -217,7 +217,6 @@ class Delivery:
         self.failpoints = failpoints or Failpoints()
         self.initial_allowance = allowance
         self.initial_engine_ms = engine_ms
-        self.logged = None
 
     # -------------------------------------------------- the task allowance
     def allowance(self, caller: authz.Caller, task_ref: str | None) -> release.Allowance | None:
@@ -330,18 +329,23 @@ class Delivery:
                 else:
                     calls, reason = failure.recovery(remaining, class_limit)
                     counts = failure.counts
-                    if self.logged is not None and calls and calls[0].get("call") == "escalate":
+                    if allowance is not None and calls and calls[0].get("call") == "escalate":
                         recovery = failure.replay or next(iter(failure.next_calls), {})
                         op = recovery.get("tool", "upms_" + operation).removeprefix("upms_")
                         args = recovery.get("args")
                         if args is None:
                             args = escalation.arguments.get() or {}
-                        replay = {key: value for key, value in args.items() if key in escalation.REPLAY_FIELDS}
-                        # Result redisplay of a preview or offer must use its reference route.
+                        current = escalation.arguments.get() or {}
+                        page = {key: current[key] for key in ("continuation", "continuation_token") if key in current}
+                        replay = {key: value for key, value in (current if page else args).items()
+                                  if key in escalation.REPLAY_FIELDS}
+                        # Redisplay these recorded results through the read-only reference route.
                         if deletion_preview_ref is not None:
-                            op, replay = "delete_preview", {"preview_ref": deletion_preview_ref}
+                            op, replay = "delete_preview", {"preview_ref": deletion_preview_ref, **page}
                         if budget_key_offer_ref is not None:
-                            op, replay = "record_coordination", {"offer_ref": budget_key_offer_ref}
+                            op, replay = "record_coordination", {"offer_ref": budget_key_offer_ref, **page}
+                        if page and op in ("search", "discover"):
+                            replay.pop("plan_ref", None)
                         replay.pop("max_content", None)
                         estimate = calls[0]["estimated_content_ref"] + calls[0].get("estimated_structure_ref", 0)
                         ref = escalation.offer(

@@ -788,11 +788,7 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             from . import release
             release.exposure_edge(txn, rev, source.session_id)     # §13.3
         for no, d in enumerate(declarations or []):
-            txn.insert("declaration", {
-                "revision_id": rev, "declaration_no": no, "declaration_kind": d["kind"],
-                "referent_ref": d.get("referent_ref"),
-                "sealed": txn.seal(rev, scope, f"declaration:{no}",
-                                   {"mention": d.get("mention"), "term": d.get("term")})})
+            store_declaration(txn, rev, scope, no, d)
         if not eligible:
             txn.advance_epoch(scope)
             txn.outbox("event_committed", [rev])
@@ -867,6 +863,27 @@ def parse_marks(value: object) -> list[ClassRun]:
             and isinstance(m[2], str) for m in value):
         raise UpmsError("capture_rejected", reason="input_mode_marks")
     return [ClassRun(*m) for m in value]
+
+
+def mention_words(text):
+    return tuple(word.strip(".,;:!?").casefold() for word in text.split())
+
+
+def mention_prefix(key, first):
+    return hmac.digest(key, canonical.dumps(["referent-prefix", first]), "sha256")
+
+
+def store_declaration(txn, revision, scope, number, declaration):
+    kind = declaration["kind"]
+    mention = declaration.get("mention")
+    words = mention_words(mention or "")
+    txn.insert("declaration", {
+        "revision_id": revision, "declaration_no": number, "declaration_kind": kind,
+        "referent_ref": declaration.get("referent_ref"),
+        "mention_prefix": (mention_prefix(txn._committer.content_key(), next(iter(words), ""))
+                           if kind == "referent" else None),
+        "sealed": txn.seal(revision, scope, f"declaration:{number}",
+                           {"mention": mention, "term": declaration.get("term")})})
 
 
 def parse_declarations(args: dict) -> list[dict] | None:

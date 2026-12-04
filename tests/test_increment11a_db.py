@@ -225,7 +225,7 @@ class SimilaritySearch(SearchCase):
         plan = result["plan_ref"]
         fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (plan,))[0]
         self.assertEqual((fields["compiler_version"], fields["ordering_version"], fields["configuration"]),
-                         ("2", 1, 1))
+                         ("3", 1, 1))
         self.assertNotIn(w, json.dumps(fields))          # the asker's text is sealed, not in the clear
         self.assertEqual(self.sql("SELECT plan_ref FROM canonical.release WHERE release_id = %s",
                                   (envelope["release_record_ref"],)), [(plan,)])
@@ -1978,7 +1978,7 @@ class OwnerD187(SearchCase):
         self.assertEqual(call["args"], {"plan_ref": result["plan_ref"], "consequence_class": "recall",
                                         "task_ref": task})
 
-    def test_D187_2_a_terminal_window_at_the_largest_cap_offers_nothing(self):
+    def test_D187_2_a_terminal_window_at_the_largest_cap_offers_only_deep_escalation(self):
         w = word()
         self.five(w)
         for cls in ("explanation", "decision_basis"):
@@ -1986,4 +1986,6 @@ class OwnerD187(SearchCase):
                 envelope, result, _ = self.terminal(w, cls)
                 self.assertIn("work_budget", result["coverage"]["execution"]["events"])
                 self.assertIsNone(result["continuation_token"])
-                self.assertEqual(envelope["next_calls"], [])
+                call, = envelope["next_calls"]
+                self.assertEqual(call["args"], {"plan_ref": result["plan_ref"], "escalate": True})
+                self.assertIsNone(result["plan"]["admission"]["estimate"])

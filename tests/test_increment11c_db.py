@@ -10,7 +10,7 @@ import psycopg
 
 from upms import authz, coordination, deletion, delivery, discover, history, mcp, overview, reads, refsize, restore_coverage, search
 from upms.errors import UpmsError
-from upms.ids import new_id
+from upms.ids import is_id, new_id
 
 from . import test_deletion
 from .test_overview import SCAN_CLOCK
@@ -548,9 +548,10 @@ class ReadRecovery(RecoveryFixture):
         self.assertLess(first + 1, row)
         self.assertLessEqual(row, delivery.CLASS_LIMITS["recall"])
         call, = env["next_calls"]
-        self.assertEqual((call["call"], call["by"]), ("escalate", "owner_direct_entry"))
-        self.assertEqual(call["estimated_content_ref"], row)
-        self.assertIn("approval_ref", call)
+        self.assertTrue(is_id(call["approval_ref"]))
+        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
+                                             "estimated_content_ref": row,
+                                             "approval_ref": call["approval_ref"], "task_ref": task}])
         # (p2) Between the pages: an escalation for the later page, never a restart that could
         # only send again the bytes the agent holds.
         between = (first + row) // 2
@@ -560,9 +561,10 @@ class ReadRecovery(RecoveryFixture):
         self.assertLess(measured.minimum, between)
         self.assertLess(between, measured.later_minimum)
         call, = env["next_calls"]
-        self.assertEqual((call["call"], call["by"]), ("escalate", "owner_direct_entry"))
-        self.assertEqual(call["estimated_content_ref"], measured.later_minimum)
-        self.assertIn("approval_ref", call)
+        self.assertTrue(is_id(call["approval_ref"]))
+        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
+                                             "estimated_content_ref": measured.later_minimum,
+                                             "approval_ref": call["approval_ref"], "task_ref": task}])
         # With the later page's measure and a margin for a fresh token, the continuation is served.
         out, env = later(row + 40)
         self.assertEqual(raised, [])
@@ -709,9 +711,10 @@ class InspectionRecovery(RecoveryFixture):
         self.assertLess(150, index_size)
         self.assertLess(index_size, delivery.CLASS_LIMITS["recall"])
         call, = env["next_calls"]
-        self.assertEqual((call["call"], call["by"]), ("escalate", "owner_direct_entry"))
-        self.assertEqual(call["estimated_content_ref"], index_size)
-        self.assertIn("approval_ref", call)
+        self.assertTrue(is_id(call["approval_ref"]))
+        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
+                                             "estimated_content_ref": index_size,
+                                             "approval_ref": call["approval_ref"], "task_ref": args["task_ref"]}])
 
     def test_F_11D_02_index_history_later_row_controls_recovery(self):
         # Q3-9 (p2), (p3) for `get_history` at index, with no fallback (D4 0.69 §10.10, D-202;

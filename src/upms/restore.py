@@ -607,7 +607,6 @@ def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bo
 
 def handlers(tenant_id: str, *, committer=None, store=None, hook=None) -> dict:
     from .deletion import Attestation, Operation
-    from .escalation import KIND, Operation as RetrievalEscalation
     from .lifecycle import Barrier
     from .scope_controls import RestrictionTag, ScopeConfig
 
@@ -618,7 +617,7 @@ def handlers(tenant_id: str, *, committer=None, store=None, hook=None) -> dict:
             **{kind: Barrier(kind, tenant_id, committer, store, hook) for kind in ("correction", "redaction")},
             "session_grant": SessionGrant(), "attestation": Attestation(tenant_id),
             "restore": RestoreRecord(), "restore_resolution": RestoreResolution(),
-            "restore_review": RestoreReview(), KIND: RetrievalEscalation(tenant_id)}
+            "restore_review": RestoreReview()}
 
 
 def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remote=None, scratch=False) -> dict:
@@ -933,6 +932,9 @@ class RestoreRecord:
         return True
 
     def _write(self, txn: Txn, entry: dict) -> None:
+        from .escalation import end_at_restore
+
+        end_at_restore(txn)
         s = entry["replayable_state"]
         rid = s["restore_id"]
         scope = backup._personal_scope(txn.conn, txn.tenant_id)

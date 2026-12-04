@@ -313,8 +313,14 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
     if args.get("continuation_token") is not None:
         extra = tokens.verify(server_key, args["continuation_token"], kind="continuation",
                               tenant=tenant, principal=caller.principal, bind=caller.session_id).extra or {}
+        from . import escalation
+
+        previous = extra.get("selection")
+        transferred = (operation == "delete_preview" and "preview_ref" in args and escalation.grant.get() is not None
+                       and isinstance(previous, list) and previous[1:] == selection[1:]
+                       and previous[0] in ("delete_confirm", "cancel_deletion", "deletion_status"))
         with reads.read_snapshot(committer.conninfo) as conn:
-            if extra.get("selection") != selection or not _sent(conn, tenant, extra.get("release")):
+            if (previous != selection and not transferred) or not _sent(conn, tenant, extra.get("release")):
                 raise _absent()
         start = extra["offset"]
     scope = document["scope"]

@@ -253,11 +253,7 @@ def _ancestry_and_declarations(txn, revision, scope, caller, declarations):
     if caller.session_id is not None:
         release.exposure_edge(txn, revision, caller.session_id)
     for no, d in enumerate(declarations):
-        txn.insert("declaration", {
-            "revision_id": revision, "declaration_no": no, "declaration_kind": d["kind"],
-            "referent_ref": d.get("referent_ref"),
-            "sealed": txn.seal(revision, scope, f"declaration:{no}",
-                               {"mention": d.get("mention"), "term": d.get("term")})})
+        capture.store_declaration(txn, revision, scope, no, d)
 
 
 def _basis(conn, caller, decider, refs):

@@ -63,10 +63,11 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
 
     def test_X23_V66_owner_context_route_reports_retrieval_not_evaluated(self):
         self.direct("context route fixture")
-        out, _ = self.direct_cli(["context", "--task-ref", new_id()], operation="get_context")
+        out, _ = self.direct_cli(["context"], operation="get_context")
         retrieval = json.loads(out.splitlines()[1])["retrieval"]
-        self.assertEqual(retrieval["items"], [])
-        self.assertIn("status", retrieval["coverage"])
+        self.assertEqual(retrieval, {"items": [], "coverage": {"status": "not_evaluated",
+                                                              "reason": "no_task_query"},
+                                     "returned": 0, "omitted": 0, "more_windows": False})
 
     def test_X23_V66_owner_set_permissions_route(self):
         out, _ = self.direct_cli(["set-permissions"], json.dumps(self.permission_change("r---")),

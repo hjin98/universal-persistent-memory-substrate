@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from datetime import timezone
 
-from . import restore_coverage
-from dataclasses import dataclass
-
-from . import authz, canonical, coordination, graph, lifecycle, overview, reads, release, tokens
+from . import authz, canonical, coordination, escalation, graph, lifecycle, overview, reads, release, restore_coverage, tokens
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
 from .ids import is_id
@@ -90,6 +88,9 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             raise UpmsError("position_unsatisfied", reason="history_changed")
         name = "revisions" if history else "evidence"
 
+        served_detail = detail
+        served_selection = selection
+
         def page(end, first=start, projected=None):
             projected = rows if projected is None else projected
             selected = [row for row, _ in projected[first:end]]
@@ -100,15 +101,28 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 continuation = tokens.issue(
                     server_key, kind="continuation", tenant=tenant, principal=caller.principal, scopes=scopes,
                     bind=caller.session_id, position=position,
-                    extra={"selection": selection, "start": end, "fingerprint": digest})
+                    extra={"selection": served_selection, "start": end, "fingerprint": digest})
                 body["continuation_token"] = continuation
                 next_calls = [{"tool": "upms_" + operation,
-                               "args": {**next_base, "continuation_token": continuation}}]
+                               "args": {**next_base, "detail": served_detail,
+                                        "continuation_token": continuation}}]
             if restore_lines:
                 body["restore_coverage"] = restore_lines
             return render(body), DATA_NOTICE + "\n" + "\n".join([*restore_lines, *map(render, selected)]), next_calls
 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
+        if fitted is None and history and detail != "index" and start and escalation.grant.get() is not None:
+            # The authorized cursor has already validated its original projection. Try the
+            # smaller layer at that same row, and bind any new continuation to that layer.
+            with reads.read_snapshot(committer.conninfo) as conn:
+                index_rows = _revisions(conn, committer, store, caller, identity, "index")
+            if [row["revision_id"] for row, _ in index_rows] != [row["revision_id"] for row, _ in rows]:
+                raise UpmsError("position_unsatisfied", reason="history_changed")
+            served_detail = "index"
+            served_selection = [operation, identity, served_detail, args.get("task_ref")]
+            digest = hashlib.sha256(canonical.dumps([row for row, _ in index_rows])).hexdigest()
+            rows = index_rows
+            fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
             retry = dict(recovery)
             need = reads.first_page_size(delivery.sizer, len(rows), lambda end: page(end, 0))
@@ -127,7 +141,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             raise NothingFits([{"tool": "upms_" + operation, "args": retry}], minimum=need, later_minimum=row)
         end, (result, text, next_calls) = fitted
         refs = support | {ref for _, used in rows[start:end] for ref in used}
-        return Content(text, sorted(refs), "cut" if next_calls else "complete", detail,
+        return Content(text, sorted(refs), "cut" if next_calls else "complete", served_detail,
                        {"returned": end - start, "remaining": len(rows) - end}, next_calls,
                        result=result, validate=lambda txn: overview._accounting_check(txn, scopes, epochs))
 
