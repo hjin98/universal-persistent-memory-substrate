@@ -225,7 +225,7 @@ def parse(text: str) -> Node:
                 stack.append(item)
                 rest = after[gap:]
                 continue
-            if paragraph and "|" in paragraph.lines[-1] and _DELIMITERS.match(body) \
+            if paragraph and _DELIMITERS.match(body) \
                     and _cells(body) == _cells(paragraph.lines[-1]):
                 if len(paragraph.lines) == 1:
                     stack[-1].children.remove(paragraph)

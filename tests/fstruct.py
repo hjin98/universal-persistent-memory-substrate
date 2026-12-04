@@ -316,3 +316,10 @@ add("list_before_table_fence", [("a | b\n- | -\n", 0, ()), ("    ```\n    x\n   
 # table is followed by a thematic break, not underlined as a heading.
 for _name, _row in (("first", "\\| | OR"), ("last", "a | \\|"), ("outside", "| \\| | OR |")):
     add(f"escaped_pipe_{_name}", [(_row + "\n--- | ---\npipe | either\n---\n", 0, ())])
+
+# Outside pipes are optional in each row, so a one-column table's header may have none
+# (F-079-R3-01). Without any pipe, `---` underlines a heading, and `:--` is a table.
+for _name, _rows in (("english", "Status\n| --- |\nReady\n"), ("chinese", "状态\n| :-- |\n就绪\n"),
+                     ("aligned", "Status\n:--\nReady\n")):
+    add(f"bare_header_{_name}", [(_rows + "---\n", 0, ())])
+add("bare_heading", [("Status\n---\nReady\n", 0, ("Status",))], v1=[(0, 17, ("Status",), 0)])
