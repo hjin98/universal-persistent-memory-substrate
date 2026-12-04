@@ -380,11 +380,9 @@ class DaemonBranches(test_lifecycle.LifecycleCase):
             return manifest
 
         with patch.object(deletion, "_fresh", side_effect=large_manifest):
-            refused = self.ok(owner, "delete_confirm", confirmation_token=preview["confirmation_token"],
-                              request_id=new_id())
-        self.assertEqual(self.envelope(refused)["error"], {"error": "plan_invalid", "reason": "deletion_manifest_limit"})
-        self.assertIsNone(refused["result"])
-        self.assertIsNone(refused["right_id"])
-        self.assertEqual(self.inst.logged.log.head, head)
-        self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion"), deletion_rows)
+            confirmed = self.ok(owner, "delete_confirm", confirmation_token=preview["confirmation_token"],
+                                request_id=new_id())
+        self.assertIsNone(self.envelope(confirmed)["error"])
+        self.assertGreater(self.inst.logged.log.head, head + 2)
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion"), [(deletion_rows[0][0] + 1,)])
         self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone"), tombstones)

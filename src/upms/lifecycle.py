@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from . import authz, canonical, capture, checkpoint, coordination, crypto, reads, release, rendering
 from . import mirror
+from .committer import request_ref
 from .errors import UpmsError
 from .objectstore import ObjectUnavailable
 from .ids import is_id, new_id
@@ -250,6 +251,8 @@ class Barrier:
         scope = prepared.result_scope
         revision = prepared.replayable_state["replacement"]
         def write(txn):
+            if prepared.reserved_bytes is not None:
+                capture._quota(txn.conn, scope, prepared.reserved_bytes)
             key_id = new_id()
             scope_key = self.committer.scope_key_ref(txn.conn, scope)
             key = os.urandom(crypto.KEY_BYTES)
@@ -342,16 +345,29 @@ class Barrier:
         if missing:
             ops.committer.internal(lambda txn: self._restore_deletion(txn, entry))
 
-    def _publish(self, txn, state, principal, kind):
-        revision, scope, target = (state[f] for f in ("replacement", "scope_id", "target"))
-        row = txn.conn.execute(
+    def _open_stage(self, conn, revision):
+        row = conn.execute(
             "SELECT key_id, scope_key_ref, wrapped_key, sealed FROM upms_meta.lifecycle_stage"
-            " WHERE tenant_id = %s AND revision_id = %s", (txn.tenant_id, revision)).fetchone()
+            " WHERE tenant_id = %s AND revision_id = %s", (self.tenant, revision)).fetchone()
         if row is None:
             raise UpmsError("payload_unavailable", reason="lifecycle_stage")
         key_id, wrapper, wrapped, sealed = row
         key, _ = self.committer.unwrap_with_time(key_id, 1, revision, bytes(wrapped), wrapper, cache=False)
-        data = json.loads(crypto.open_sealed(key, txn.tenant_id, revision, "lifecycle_stage", bytes(sealed)))
+        data = json.loads(crypto.open_sealed(key, self.tenant, revision, "lifecycle_stage", bytes(sealed)))
+        return key_id, wrapper, wrapped, key, data
+
+    def replacement_for_reissue(self, conn, revision):
+        *_, data = self._open_stage(conn, revision)
+        if "checkpoint" in data:
+            return data["checkpoint"]
+        if "rendering" in data:
+            edit = data["rendering"]
+            return {field: edit[field] for field in ("edits", "context_drawn_on")}
+        return data["payload"]
+
+    def _publish(self, txn, state, principal, kind):
+        revision, scope, target = (state[f] for f in ("replacement", "scope_id", "target"))
+        key_id, wrapper, wrapped, key, data = self._open_stage(txn.conn, revision)
         current = self.committer.scope_key_ref(txn.conn, scope)
         if current != wrapper:
             wrapped = self.committer.kms.wrap(
@@ -500,12 +516,24 @@ def _copy_spans(txn, target, revision, offsets):
                 number += 1
 
 
+def _awaits_reissue(ops, entry, decided):
+    """Whether the owner chose to re-issue the entry and the new request has no result yet (§14.4)."""
+    disposition = decided[entry.position].body
+    if disposition["kind"] != "disposition" or disposition["choice"] != "reissue":
+        return False
+    committer, principal = ops.committer, entry.body["request_binding"]["principal"]
+    child = ops.log.entry(disposition["resolution"]).body["replayable_state"]["reissue_request"]
+    ref = request_ref(committer.request_key, committer.tenant_id, principal, child).hex()
+    with psycopg.connect(committer.conninfo, autocommit=True) as conn:
+        return committer.stored(conn, {"principal": principal, "request_ref": ref}) is None
+
+
 def expire_stages(ops):
     """Keep preparation only for operations whose outcome the log still needs."""
     with ops._lock:
         decided = ops.log.resolved()
-        pending = [ref for e in ops.log.entries() if e.position not in decided
-                   and e.body["kind"] in ("correction", "redaction")
+        pending = [ref for e in ops.log.entries() if e.body["kind"] in ("correction", "redaction")
+                   and (e.position not in decided or _awaits_reissue(ops, e, decided))
                    for ref in [e.body["replayable_state"].get("replacement")] if ref is not None]
         committer = ops.committer
         def expire(txn):

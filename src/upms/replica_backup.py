@@ -217,6 +217,8 @@ class Repository:
         self.replication_dsn = replication_dsn
         self.clock = clock
         self.last_failure = None
+        self._base_retry_at = None
+        self._retry_rewrite = None
 
     def tick(self, instance):
         try:
@@ -286,8 +288,10 @@ class Repository:
             for name in sorted(names):
                 kind = artifacts[name]
                 positions = Range(0, txn.position + 1) if kind == "wal_segment" else Range(None, None)
+                rewrite = self._wal_rewrite(txn, name) if kind == "wal_segment" else None
                 due = None if kind == "physical_residual" else at + RETENTION
-                self._inventory(txn, kind, name, positions, at, due, state="staged", target=target)
+                self._inventory(txn, kind, name, positions, at, due, state="staged",
+                                target=target, key_rewrite_position=rewrite)
             if clear_unknown:
                 txn.conn.execute(
                     "UPDATE canonical.backup_inventory SET state = 'removed', may_exist = false,"
@@ -348,8 +352,15 @@ class Repository:
                     _sync_dir(work)
             self._rotate(instance, at)
             self._send_wal(instance, work, recipient, at)
-        if not pending.is_dir() and day_due(last, at):
-            self._build(instance, work, pending, recipient, at)
+        if (not pending.is_dir() and day_due(last, at)
+                and (self._base_retry_at is None or at >= self._base_retry_at)):
+            try:
+                self._build(instance, work, pending, recipient, at)
+            except Exception:
+                self._base_retry_at = at + dt.timedelta(minutes=1)
+                raise
+            else:
+                self._base_retry_at = self._retry_rewrite = None
         with instance.committer._commit_lock:
             if replica.active and pending.is_dir():
                 self._finish(instance, pending)
@@ -359,16 +370,6 @@ class Repository:
         identity = new_id()
         due = at + RETENTION
         scratch = work / ("building-" + identity)
-        with instance.committer._commit_lock:
-            if not instance.replica.active:
-                return
-
-            def stage(txn):
-                # A physical base copies pages while PostgreSQL is still
-                # accepting commits. Its custody holds start before that copy.
-                for kind, name in zip(KINDS, NAMES):
-                    self._inventory(txn, kind, f"{identity}/{name}", Range(None, None), at, due, state="staged")
-            instance.committer.internal(stage)
         scratch.mkdir(mode=0o700)
         _sync_dir(work)
         try:
@@ -382,6 +383,22 @@ class Repository:
                 estimate = conn.execute(
                     "SELECT coalesce(sum(pg_database_size(oid)), 0) FROM pg_database WHERE datallowconn").fetchone()[0]
             admission.require(int(estimate))
+            with instance.committer._commit_lock:
+                if not instance.replica.active:
+                    return
+
+                def stage(txn):
+                    rewrite = self._physical_rewrite(txn)
+                    for kind, name in zip(KINDS, NAMES):
+                        self._inventory(txn, kind, f"{identity}/{name}", Range(None, None), at,
+                                        due, state="staged", key_rewrite_position=rewrite if kind == "base" else None)
+                    return rewrite
+
+                self._retry_rewrite = instance.committer.internal(stage)
+                # pg_basebackup can include WAL from the beginning of its first
+                # segment. Leave the segment that spanned the rewrite behind.
+                with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
+                    conn.execute("SELECT pg_catalog.pg_switch_wal()")
             pg_bin = instance.cfg.pg_bin
             def pg(args):
                 if subprocess.run([str(Path(pg_bin) / "pg_basebackup"), *args],
@@ -468,6 +485,29 @@ class Repository:
             shutil.rmtree(scratch)
             _sync_dir(work)
 
+    def _physical_rewrite(self, txn):
+        conn, tenant = txn.conn, txn.tenant_id
+        if self._retry_rewrite is not None and not conn.execute(
+                "SELECT 1 FROM canonical.key_inventory WHERE tenant_id = %s"
+                " AND (wrapped_removed_position > %s"
+                " OR (wrapped_removed_position IS NULL AND destroyed_position > %s)) LIMIT 1",
+                (tenant, self._retry_rewrite, self._retry_rewrite)).fetchone():
+            return self._retry_rewrite
+        try:
+            with conn.transaction():
+                rewritten, = conn.execute("SELECT upms_meta.rewrite_key_inventory()").fetchone()
+                if not rewritten:
+                    return None
+        except psycopg.Error:
+            # A refused or failed rewrite has no exclusion proof. The staged
+            # and published base remain on the custody ledger until rotation.
+            return None
+        conn.execute(
+            "INSERT INTO upms_meta.key_inventory_rewrite (tenant_id, wal_segment, commit_position)"
+            " SELECT %s, pg_walfile_name(pg_current_wal_insert_lsn()), %s",
+            (tenant, txn.position))
+        return txn.position
+
     def _send_wal(self, instance, work, recipient, at):
         for segment in sorted(self.spool.iterdir()):
             if not WAL_NAME.fullmatch(segment.name):
@@ -485,7 +525,8 @@ class Repository:
             if found is None:
                 def record(txn):
                     self._inventory(txn, "wal_segment", dest.name, Range(0, txn.position + 1),
-                                    at, at + RETENTION, state="staged")
+                                    at, at + RETENTION, state="staged",
+                                    key_rewrite_position=self._wal_rewrite(txn, dest.name))
                 instance.committer.internal(record)
             if found is None or found == ("staged", None):
                 # Retain an encrypted staging file across an uncertain publish.
@@ -558,11 +599,22 @@ class Repository:
         _sync_dir(pending.parent)
 
     @staticmethod
-    def _inventory(txn, kind, path, positions, cut_at, due, *, state="current", target="secondary"):
+    def _wal_rewrite(txn, name):
+        segment = name.removesuffix(".age")
+        rewrite, = txn.conn.execute(
+            "SELECT max(commit_position) FROM upms_meta.key_inventory_rewrite"
+            " WHERE tenant_id = %s AND left(wal_segment, 8) = %s AND wal_segment < %s",
+            (txn.tenant_id, segment[:8], segment)).fetchone()
+        return rewrite
+
+    @staticmethod
+    def _inventory(txn, kind, path, positions, cut_at, due, *, state="current", target="secondary",
+                   key_rewrite_position=None):
         txn.insert("backup_inventory", {"backup_id": new_id(), "kind": kind, "location": path, "target": target,
                                         "covered_positions": positions, "rotation_due": due, "cut_at": cut_at,
                                         "state": state, "state_at": txn.committed_at, "may_exist": True,
-                                        "current_at": txn.committed_at if state == "current" else None})
+                                        "current_at": txn.committed_at if state == "current" else None,
+                                        "key_rewrite_position": key_rewrite_position})
 
     @staticmethod
     def inventory(conn, tenant):

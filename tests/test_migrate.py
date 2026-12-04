@@ -26,7 +26,8 @@ SUPPORT_TABLES = {"principal", "session", "result_record",
                   "e1_pruning_incident", # a detected false-negative prune (§9.3; reading I-90)
                   "checkpoint_reference",  # authored citation identities (§12.6)
                   "restore_continuity",     # step 2's attestation can precede the restore record
-                  "retrieval_escalation"}   # logged request, approval and consumption (§10.6)
+                  "retrieval_escalation",   # logged request, approval and consumption (§10.6)
+                  "deletion_unit"}          # bounded work and custody for a deletion barrier
 A_SERVING_TABLES = {"a_body", "a_ready", "a_rebuild", "a_rewrite", "a_unprocessed", "a_label", "a_cleanup"}
 NEXT = migrate.CODE_VERSION + 1     # a version no real migration uses
 

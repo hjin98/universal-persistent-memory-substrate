@@ -9,8 +9,8 @@ definition, so a changed migration file is detected rather than silently
 trusted. Two kinds exist:
 
 * ``ddl``: one SQL file applied in a single transaction together with its
-  record row. An interruption rolls the whole step back, so nothing is half
-  applied and no row of any kind is dropped.
+  record row. If it requires autocommit maintenance, the record remains
+  running until that repeatable maintenance succeeds.
 * ``batched``: a function applied batch by batch, each batch in its own
   transaction together with the cursor it reached. An interruption leaves the
   record ``running`` at the last committed cursor; the next run resumes from
@@ -45,6 +45,9 @@ class Migration:
     sql_file: str | None = None
     batch: BatchFn | None = None
     batch_identity: str | None = None  # stable text hashed in place of SQL for batched steps
+    maintenance_sql: str | None = None
+    maintenance_guard: str | None = None
+    maintenance_on_upgrade_only: bool = False
 
     def definition(self) -> bytes:
         if self.kind == "ddl":
@@ -52,8 +55,22 @@ class Migration:
         return (self.batch_identity or "").encode("utf-8")
 
     def digest(self) -> str:
-        return hashlib.sha256(self.definition()).hexdigest()
+        definition = self.definition()
+        if self.maintenance_sql is not None:
+            maintenance = (self.maintenance_sql, self.maintenance_guard or "", str(self.maintenance_on_upgrade_only))
+            definition += ("\0" + "\0".join(maintenance)).encode("utf-8")
+        return hashlib.sha256(definition).hexdigest()
 
+
+_CATALOGUE_REWRITE_READY = """
+SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                   AND pid <> pg_backend_pid() AND (backend_xid IS NOT NULL OR backend_xmin IS NOT NULL))
+   AND NOT EXISTS (SELECT 1 FROM pg_replication_slots
+                   WHERE (xmin IS NOT NULL OR catalog_xmin IS NOT NULL)
+                     AND (database IS NULL OR database = current_database()))
+   AND NOT EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = current_database())
+"""
+PHYSICAL_CUSTODY_SCHEMA = 32
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "canonical", "ddl", sql_file="0001_canonical.sql"),
@@ -81,6 +98,11 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(23, "structure_size", "ddl", sql_file="0023_structure_size.sql"),
     Migration(24, "preview_release", "ddl", sql_file="0024_preview_release.sql"),
     Migration(25, "retrieval_escalation", "ddl", sql_file="0025_retrieval_escalation.sql"),
+    Migration(30, "wrapped_key_custody", "ddl", sql_file="0030_wrapped_key_custody.sql"),
+    Migration(31, "purge_work", "ddl", sql_file="0031_purge_work.sql"),
+    Migration(PHYSICAL_CUSTODY_SCHEMA, "physical_custody", "ddl", sql_file="0032_physical_custody.sql",
+              maintenance_sql="VACUUM (FULL) pg_catalog.pg_statistic", maintenance_guard=_CATALOGUE_REWRITE_READY,
+              maintenance_on_upgrade_only=True),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 
@@ -167,12 +189,23 @@ def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ..
             if state and state[1] == "applied":
                 continue
             if m.kind == "ddl":
-                with conn.transaction():
-                    conn.execute(m.definition().decode("utf-8"))
-                    conn.execute(
-                        "INSERT INTO upms_migration.record (version, name, digest, state, finished_at)"
-                        " VALUES (%s, %s, %s, 'applied', clock_timestamp())",
-                        (m.version, m.name, m.digest()))
+                maintain = m.maintenance_sql is not None and (bool(recorded) or not m.maintenance_on_upgrade_only)
+                if state is None:
+                    with conn.transaction():
+                        conn.execute(m.definition().decode("utf-8"))
+                        conn.execute(
+                            "INSERT INTO upms_migration.record (version, name, digest, state, finished_at)"
+                            " VALUES (%s, %s, %s, %s, CASE WHEN %s THEN clock_timestamp() END)",
+                            (m.version, m.name, m.digest(),
+                             "running" if maintain else "applied", not maintain))
+                else:
+                    report.resumed.append(m.version)
+                if maintain:
+                    if m.maintenance_guard is not None and not conn.execute(m.maintenance_guard).fetchone()[0]:
+                        raise UpmsError("schema_unsupported", schema_version=m.version, reason="migration_snapshot_active")
+                    conn.execute(m.maintenance_sql)
+                    conn.execute("UPDATE upms_migration.record SET state = 'applied',"
+                                 " finished_at = clock_timestamp() WHERE version = %s", (m.version,))
                 report.applied.append(m.version)
             elif m.kind == "batched":
                 cursor = None

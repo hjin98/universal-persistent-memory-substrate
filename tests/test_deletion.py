@@ -902,6 +902,7 @@ class ReplayDeletion(test_restore.RestoreCase):
                    " FROM canonical.key_inventory WHERE key_kind = 'unit_data' AND subject_ref = %s")
         key, version, wrapped, wrapper, unused, state = self.q(self.super_dsn, get_key, (target,))[0]
         self.assertEqual(state, "destroy_pending")
+        self.assertEqual(bytes(wrapped), b"")
 
         second = self.archive_cls()
         verified = self.validated(second)
@@ -913,7 +914,7 @@ class ReplayDeletion(test_restore.RestoreCase):
         self.assertTrue(any((ref, int(v), scope_key) == (key, version, wrapper)
                             and material.lstrip("\\") == "x" + bytes(wrapped).hex()
                             for ref, v, material, scope_key in archived_keys))
-        self.assertTrue(wrapper in verified.keys()["scope_keys"], "the later archive should contain the wrapping key")
+        self.assertIn(wrapper, verified.keys()["scope_keys"])
 
         destination = backup.LocalTarget(self.target["target_id"], self.target["locator"]["path"])
         writer = self.writer()
@@ -922,11 +923,11 @@ class ReplayDeletion(test_restore.RestoreCase):
         self.assertIn((os.path.basename(second), "current"), self.state_of(self.target["target_id"]))
         self.assertTrue(os.path.isfile(second))
         controller.tick()
-        self.assertEqual(self.q(self.super_dsn, get_key, (target,))[0][-1], "destroy_pending")
+        self.assertEqual(self.q(self.super_dsn, get_key, (target,))[0][-1], "destroyed")
         with reads.read_snapshot(self.core_dsn) as conn:
             row = deletion._row(conn, self.tenant, identity)
             state, details = deletion._status(conn, self.tenant, authz.Caller(self.owner), row)
         second_copy, = (copy for copy in writer.copies(self.target["target_id"])
                         if copy["name"] == os.path.basename(second))
-        self.assertEqual(state["state"], "purged_live")
-        self.assertIn(second_copy["backup_id"], {copy["copy"] for copy in details["backups"] if copy["may_exist"]})
+        self.assertEqual(state["state"], "managed_complete")
+        self.assertNotIn(second_copy["backup_id"], {copy["copy"] for copy in details["backups"]})

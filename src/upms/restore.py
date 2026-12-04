@@ -71,6 +71,7 @@ from psycopg.types.range import Range
 
 from . import embedding, similarity
 from . import archive, authz, backup, credentials as creds, crypto, keys as scope_keys, recovery_log as rl
+from . import deletion, reads, release
 from .capture import parse_payload_ref
 from .committer import CommitResult, Committer, Txn, derive_request_key, request_ref
 from .config import Config, local_log_path
@@ -146,6 +147,7 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
           credential_places: creds.CredentialPlaces, hook: Callable[[str], None]) -> dict:
     m = v.manifest
     _schema_admissible(m)
+    archive_version = max(ver for ver, _ in m["schema"])
     migrate.migrate(admin_conninfo)
     with psycopg.connect(admin_conninfo, autocommit=True) as c:
         # Written before any archived row: an interrupted restore is never served (I-40).
@@ -158,7 +160,15 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
                            capture_output=True, text=True)
         if p.returncode != 0:
             raise UpmsError("archive_failed", reason="verification_failed", part=part)
-    if max(ver for ver, _ in m["schema"]) < scope_keys.FIRST_SCHEMA:
+    with psycopg.connect(admin_conninfo, autocommit=True) as c:
+        c.execute("SELECT upms_meta.index_deletion_units(tenant_id, deletion_id) FROM canonical.deletion"
+                  " WHERE barrier_position IS NOT NULL AND custody_summary IS NULL")
+        if archive_version < migrate.PHYSICAL_CUSTODY_SCHEMA:
+            # The import follows migration, so an older dump can reintroduce
+            # exclusion proofs that covered only the wrapped-key heap.
+            c.execute("UPDATE canonical.backup_inventory SET key_rewrite_position = NULL"
+                      " WHERE tenant_id = %s AND key_rewrite_position IS NOT NULL", (m["tenant_id"],))
+    if archive_version < scope_keys.FIRST_SCHEMA:
         # An archive of an earlier schema has no scope-key versions: each scope's key is its
         # version 1, as migration 5 records it (readings I-41, I-61).
         with psycopg.connect(admin_conninfo, autocommit=True) as c:
@@ -982,7 +992,30 @@ class RestoreRecord:
 # ==================================================================== kind ``restore_resolution``
 
 RESOLUTION_CHOICES = ("set_aside", "reissue")
-REISSUABLE = ("permission_revision",)
+REISSUABLE = frozenset({"permission_revision", "scope_config", "restriction_tag", "session_grant",
+                        "redaction", "correction", "deletion_barrier", "deletion_schedule",
+                        "deletion_cancel", "backup_config", "restore_review"})
+
+
+def _needs_deletion_confirmation(old):
+    return old["kind"] in ("deletion_schedule", "deletion_barrier")
+
+
+def _replacement_lost():
+    return UpmsError("payload_unavailable", reason="reissue_replacement_lost", disposition="set_aside")
+
+
+def _correction_replacement(ops, conn, state):
+    from cryptography.exceptions import InvalidTag
+
+    try:
+        return ops.handlers["correction"].replacement_for_reissue(conn, state["replacement"])
+    except (crypto.ScopeKeyAbsent, InvalidTag, ValueError, KeyError):
+        raise _replacement_lost() from None
+    except UpmsError as error:
+        if error.code != "payload_unavailable":
+            raise
+        raise _replacement_lost() from None
 
 
 class RestoreResolution:
@@ -1011,7 +1044,8 @@ class RestoreResolution:
         _require_owner(conn, principal)
 
     def _old(self, position: int) -> dict:
-        old = next((e.body for e in self.ops.log.entries() if e.position == position), None)
+        entry = self.ops.log.entry(position)
+        old = entry.body if entry is not None else None
         if old is None or old["kind"] not in rl.OPERATION_KINDS or position not in self.ops.unresolved:
             raise UpmsError("plan_invalid", reason="not_restore_unresolved")
         if position in self.ops.log.resolved():
@@ -1020,8 +1054,27 @@ class RestoreResolution:
 
     def prepare(self, conn, principal: str, state: dict) -> Prepared:
         old = self._old(state["position"])
-        if state["choice"] == "reissue" and old["kind"] not in REISSUABLE:
-            raise UpmsError("unsupported_in_slice", reason="reissue_kind")
+        if state["choice"] == "reissue":
+            kind, original = old["kind"], old["replayable_state"]
+            if kind not in REISSUABLE or (kind == "deletion_cancel" and original.get("reason_class") == "preview_changed"):
+                raise UpmsError("unsupported_in_slice", reason="reissue_kind")
+            if kind == "correction" and original.get("mode") != "retraction":
+                _correction_replacement(self.ops, conn, original)
+            if kind == "redaction":
+                committer = self.ops.committer
+                caller = authz.Caller(old["request_binding"]["principal"], original["actor_session"])
+                try:
+                    target = reads.target(conn, caller, committer.tenant_id, original["target"])
+                    reads._text(committer, self.ops.handlers[kind].store, target)
+                except UpmsError as error:
+                    if error.code == "payload_unavailable" or (error.code == "not_found_or_unauthorized"
+                            and conn.execute(
+                                "SELECT 1 FROM canonical.event e WHERE e.tenant_id = %s AND e.revision_id = %s"
+                                " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t"
+                                " WHERE t.tenant_id = e.tenant_id AND t.logical_or_revision_id = e.revision_id)",
+                                (committer.tenant_id, original["target"])).fetchone() is None):
+                        raise _replacement_lost() from None
+                    raise
         restore_id = next((r[0] for r in conn.execute(
             "SELECT restore_id FROM canonical.restore_record WHERE tenant_id = %s"
             " AND unresolved_entries @> %s::jsonb ORDER BY commit_position DESC",
@@ -1112,17 +1165,23 @@ def _resolve_serialized(ops: LoggedOperations, *, owner: str, position: int, cho
         # A new request: authorized first; then a repeated target returns its first disposition.
         # A known request identity is a retry of R, replayed or refused as a conflict (F-R6A-03).
         _require_owner(conn, owner)
-        for e in ops.log.entries():
-            if e.body["kind"] == "disposition" and e.body["decides"] == position:
-                return {"disposition": e.body, "repeated": True}
+        decision = ops.log.resolved().get(position)
+        if decision is not None and decision.body["kind"] == "disposition":
+            return {"disposition": decision.body, "repeated": True}
+        old = ops.log.entry(position)
+        if choice == "reissue" and old is not None and _needs_deletion_confirmation(old.body) \
+                and "targets" not in old.body["replayable_state"]:
+            # A repeated confirmation names no targets: the first one scheduled the deletion.
+            raise UpmsError("unsupported_in_slice", reason="reissue_duplicate_confirmation")
     r = ops.run(principal=owner, request_id=rid, operation="restore_resolution", args=args)
     out = {"resolution": r}
     if r.outcome == "committed" and choice == "reissue":
-        out["reissue"] = _deliver_reissue(ops, binding)
+        delivery = _deliver_reissue(ops, binding)
+        out["reissue" if isinstance(delivery, CommitResult) else "reissue_confirmation"] = delivery
     return out
 
 
-def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
+def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult | dict:
     """The reissued request N, by its own pre-allocated identity (§14.4 step 3; F-R6R-02, F-R6R-03,
     F-R6S-01, F-R6S-03).
 
@@ -1136,9 +1195,11 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
     rebuilt (F-R6T-01)."""
     c = ops.committer
     row = c.stored(c._connection(), binding)
-    r_entry = next(e.body for e in ops.log.entries() if e.position == row[4])
+    r_entry = ops.log.entry(row[4]).body
     s = r_entry["replayable_state"]
-    principal, nid = s["old_binding"]["principal"], s["reissue_request"]
+    old = ops.log.entry(s["old_position"]).body
+    principal = binding["principal"] if _needs_deletion_confirmation(old) else s["old_binding"]["principal"]
+    nid = s["reissue_request"]
     ref = request_ref(c.request_key, c.tenant_id, principal, nid).hex()
     entry = next((e.body for e in ops.log.entries() if e.body["kind"] in rl.OPERATION_KINDS
                   and e.body["request_binding"]["principal"] == principal
@@ -1150,7 +1211,15 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
             (c.tenant_id, principal, bytes.fromhex(ref))).fetchone()
         if done is not None:            # submitted, and refused before it was logged (F-R6T-01)
             return CommitResult(done[2], done[0], c.open_result(c._connection(), done[1]), True, done[1])
-        old = next(e.body for e in ops.log.entries() if e.position == s["old_position"])
+        if _needs_deletion_confirmation(old):
+            original = old["replayable_state"]
+            scope = original["scope_id"]
+            bulk = old["kind"] == "deletion_schedule" or original.get("execute_at") is not None
+            preview = deletion.preview(c, authz.Caller(principal), scope, new_id(),
+                                       {"targets": original["targets"]}, reissue_request=nid, reissue_bulk=bulk)
+            if preview.outcome != "committed":
+                return preview
+            return {"request_id": nid, "preview_ref": preview.result_id, **preview.result["preview"]}
         return _reissue(ops, old, nid)
     with ops._lock:
         try:
@@ -1159,20 +1228,69 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
             raise UpmsError("recovery_log_unavailable", pending=True, request_id=nid,
                             copy="offsite", reason="unreachable") from None
         ops._resolve_before(entry["position"])
-        return ops._resolve(entry, request_id=None)
+        result = ops._resolve(entry, request_id=None)
+    return _finish_reissue(ops, entry["kind"], result)
+
+
+def _finish_reissue(ops, kind, result):
+    if kind == "deletion_barrier" and result.outcome == "committed":
+        deletion.finish(ops, result.result["deletion_id"])
+        deletion.seal_pending_receipt(ops.committer, result.result_id)
+    elif result.outcome == "committed" and result.result.get("barrier_cutoff") is not None:
+        if kind in ("correction", "redaction"):
+            ops.handlers[kind].finish(result)
+        elif kind == "session_grant":
+            release.wait_for_senders(ops.committer, result.result["barrier_cutoff"])
+    return result
 
 
 def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:
     """A new request of the old kind over the same targets, validated afresh (§14.4 step 3)."""
     s = old["replayable_state"]
-    if old["kind"] == "permission_revision":
-        conn = ops.committer._connection()
-        current = conn.execute("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
-                               (s["scope_id"],)).fetchone()[0]
-        return ops.run(principal=old["request_binding"]["principal"], request_id=request_id,
-                       operation="permission_revision",
-                       args={"scope_id": s["scope_id"], "expected_revision": current, "entries": s["entries"]})
-    raise UpmsError("unsupported_in_slice", reason="reissue_kind")
+    kind = old["kind"]
+    conn = ops.committer._connection()
+    handler = ops.handlers[kind]
+    transmitter = None
+    if kind in ("permission_revision", "scope_config"):
+        current = handler._current(conn, s["scope_id"])
+        fields = (("entries",) if kind == "permission_revision" else
+                  ("eligible_processors", "quota_bytes", "default_session_grant"))
+        args = {key: s[key] for key in ("scope_id", *fields)}
+        args["expected_revision"] = current or 1
+    elif kind == "session_grant":
+        args = {key: s[key] for key in ("scope_id", "session_id", "grant")}
+        args["expected_revision"] = handler._current(conn, s)
+        transmitter = s.get("transmitter") or conn.execute(
+            "SELECT principal_id FROM canonical.principal WHERE tenant_id = %s AND service_name = 'cli'",
+            (ops.committer.tenant_id,)).fetchone()[0]
+        args["transmitter"] = transmitter
+    elif kind == "restriction_tag":
+        args = {key: s[key] for key in ("target", "tag")}
+    elif kind == "redaction":
+        args = {"event_revision": s["target"],
+                "remove_spans": [{"byte_start": start, "byte_end": end} for start, end in s["remove_spans"]],
+                "actor_session": s["actor_session"]}
+    elif kind == "correction":
+        args = {"target_revision": s["target"], "actor_session": s["actor_session"]}
+        if s["mode"] == "retraction":
+            args["retraction"] = True
+        else:
+            args["replacement"] = _correction_replacement(ops, conn, s)
+    elif kind == "deletion_cancel":
+        args = {key: s[key] for key in ("deletion_id", "actor_session")}
+    elif kind == "backup_config":
+        args = {key: s[key] for key in ("replica_enabled", "targets", "recovery_public_key", "signing_public_key")}
+        args["expected_revision"] = handler._current(conn)
+    elif kind == "restore_review":
+        args = {"scope_id": s["review_scope"], "restore_id": s["restore_id"],
+                "eligible_processors": s["config"]["eligible_processors"],
+                "default_session_grant": s["config"]["default_session_grant"],
+                "entries": s["permission"]["entries"]}
+    else:
+        raise UpmsError("unsupported_in_slice", reason="reissue_kind")
+    result = ops.run(principal=old["request_binding"]["principal"], request_id=request_id,
+                     operation=kind, args=args, transmitter=transmitter)
+    return _finish_reissue(ops, kind, result)
 
 
 # ==================================================================== kind ``restore_review`` (§14.6)

@@ -1291,7 +1291,7 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
         self.mirror.stage(new_id(), revision, b"fixture abandoned ciphertext")
         identity = self.delete(revision)
         self.inst.purge.tick()  # serving_blocked -> purging
-        with patch.object(self.mirror, "remove", side_effect=OSError):
+        with patch.object(self.mirror, "purge", side_effect=OSError):
             self.inst.purge.tick()
             held = self.status(identity)
             self.assertEqual(held["state"], "purge_failed")
@@ -1380,8 +1380,11 @@ class ReplicaContinuityLogic(unittest.TestCase):
         for verified in (None, 30):
             with self.subTest(verified=verified):
                 conn = Mock()
+                row = ("key", 1, "unit_data", "result", 10, 40, "scope-key", None)
                 conn.execute.side_effect = [
-                    Mock(fetchall=lambda: [("key", 1, "unit_data", "result", 10, 40, "scope-key", None)]),
+                    Mock(fetchall=lambda: [row]),
+                    Mock(),
+                    Mock(fetchall=lambda: [row]),
                     Mock(fetchone=lambda: None),
                     Mock(),
                 ]
@@ -1394,7 +1397,7 @@ class ReplicaContinuityLogic(unittest.TestCase):
                       patch.object(keys, "_staging_holding", return_value=False),
                       patch.object(keys, "_archive_copies_holding", return_value=False)):
                     keys.destroy_retired(txn)
-                destroyed = [c for c in conn.execute.call_args_list if "SET wrapped_key" in c.args[0]]
+                destroyed = [c for c in conn.execute.call_args_list if "state = 'destroyed'," in c.args[0]]
                 self.assertEqual(len(destroyed), int(verified is not None))
 
     def test_T84_secondary_listing_error_preserves_holds_and_allows_custody(self):
@@ -1415,7 +1418,8 @@ class ReplicaContinuityLogic(unittest.TestCase):
             iterdir = Path.iterdir
             for unreadable in (secondary, bundle):
                 with self.subTest(nested=unreadable == bundle):
-                    txn = SimpleNamespace(tenant_id="fixture", position=8, committed_at=at, insert=Mock())
+                    txn = SimpleNamespace(tenant_id="fixture", position=8, committed_at=at, conn=Mock(), insert=Mock())
+                    txn.conn.execute.return_value.fetchone.return_value = (None,)
                     committer = SimpleNamespace(conninfo=None, tenant_id=txn.tenant_id, _commit_lock=threading.RLock(),
                                                 internal=lambda fn: fn(txn))
                     conn = Mock()
@@ -1525,6 +1529,7 @@ replica_backup._publish(Path(sys.argv[1]), Path(sys.argv[2]))
             at = replica_backup.now()
             repo = replica_backup.Repository(root=secondary, spool_dir=root, replication_dsn=None, clock=lambda: at)
             txn = SimpleNamespace(tenant_id="fixture", position=8, committed_at=at, conn=Mock(), insert=Mock())
+            txn.conn.execute.return_value.fetchone.return_value = (None,)
             committer = SimpleNamespace(conninfo=None, tenant_id=txn.tenant_id, internal=lambda fn: fn(txn))
             conn = Mock()
             conn.execute.return_value = []
@@ -1534,6 +1539,8 @@ replica_backup._publish(Path(sys.argv[1]), Path(sys.argv[2]))
                 _, record = txn.insert.call_args.args
                 self.assertEqual((record["target"], record["kind"], record["location"], record["state"]),
                                  ("secondary", "wal_segment", dest.name, "staged"))
+                self.assertIsNone(record["key_rewrite_position"])
+                txn.conn.execute.reset_mock()
                 replica_backup._publish(source, dest)
                 self.assertTrue(residue.exists())
                 conn.execute.return_value = Mock(fetchall=lambda: [(record["backup_id"], dest.name, "wal_segment")])
@@ -1915,9 +1922,8 @@ class ReplicaHistoricalBase(ReplicaDeletionFixture):
         backup_status = self.call("backup_status")["result"]["physical_backup"]
         self.assertIsNotNone(backup_status["current_cut"])
         status = self.status(identity)
-        self.assertEqual(status["state"], "purged_live")
-        (base,) = [c for c in status["backups"] if c["kind"] == "base" and c["may_exist"]]
-        self.assertTrue(any(c.get("backup_id") == base["copy"] for c in self.key_copies(revision)[1]))
+        self.assertTrue(all(c["kind"] != "base" for c in status["backups"]))
+        self.assertTrue(all(c.get("copy_kind") != "base" for c in self.key_copies(revision)[1]))
 
         # After retention, a failed new build must expose the missing cut and failure on both surfaces.
         from datetime import timedelta

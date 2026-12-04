@@ -301,8 +301,10 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         again = self.status(identity, direct)
         self.assertEqual(again["state"], "purged_live")
         self.assertFalse(next(s["erasure_claimed"] for s in again["surfaces"] if s["surface"] == "keys"))
-        self.assertTrue(any(c["copy"] == new["backup_id"] and c["closure"]["closure"] == "closed"
-                            and c["may_exist"] for c in again["backups"]))
+        self.assertEqual(new["closure"], {"closure": "closed"})
+        self.assertNotIn(new["backup_id"], {copy["copy"] for copy in again["backups"]})
+        dated_copy = next(item for item in before if item["target_id"] == dated["target_id"])
+        self.assertIn(dated_copy["backup_id"], {copy["copy"] for copy in again["backups"] if copy["may_exist"]})
 
     def test_BK5_unknown_provider_copy_waits_for_owner_and_standing_attestation(self):
         target = self.put("provider-copy fixture")
@@ -594,7 +596,7 @@ class ArchiveDeletion(test_lifecycle.LifecycleCase, test_index.ServingCase):
         self.assertEqual(status["state"], "purged_live")
         held = next(item for item in status["backups"] if item["copy"] == copy)
         self.assertEqual((held["state"], held["may_exist"]), ("failed", True))
-        self.assertEqual(self.sql(key, (revision,)), [("destroy_pending", True)])
+        self.assertEqual(self.sql(key, (revision,)), [("destroy_pending", False)])
 
         receipt = self.envelope(self.send(direct, "deletion_attest", deletion_id=identity, request_id=new_id(),
                                           kind="attest_copy", copy=copy, **self.owner_entry()))
