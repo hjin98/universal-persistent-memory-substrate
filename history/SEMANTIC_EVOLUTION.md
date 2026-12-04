@@ -557,3 +557,17 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** Claude's F-11C-R4-01 and the owner's ruling on Owner Questions 23 §3.
 - **Affected:** D4 §10.10 and reading R-41; evidence Q3-9 (p) and row C-10.10-21. D1 1.22, D2 1.14, core 6.30 and annexes 6.28 and 6.7 are unchanged.
 - **Disposition:** ratified by the owner on 3 December 2026, with increment 11d accepted at `6a333a8` (D-203, D-204, `UPMS_Owner_Ratification_D4_0_69_Evidence_1_71_Increment_11d_2026-12-03.md`), after Astra's PASS for the texts and round-two PASS for the code.
+
+## The open rulings of 23 to 27 November are written into the texts, and the study's statistics are suspended (3 December 2026)
+
+- **Previous:** Owner question sets 10 to 16 proposed changes for "D4 0.52". That revision was used for D-186 to D-190, and the proposals reached no accepted text. Two definitions of the indexing delta stood side by side, a deleted unit's key could never be destroyed while archives continued, and a whole-scope deletion above about 4,000 units was refused.
+- **Replacement (D-205, D-206):**
+  - one delta: the eligible spans that no used, published segment of the plan's own version covers;
+  - a large deletion is one logged operation written in parts;
+  - a purged unit's wrapped key leaves the live store, so deletions complete;
+  - a tag correction re-analyzes its span under a new analysis generation, and restriction tags apply per index entry;
+  - a named task's records lead a search, and the valid-time filter is withdrawn from this slice;
+  - the comparative study's interval method is stated as open, and every use that depends on it is suspended.
+- **Trigger:** the closure audit of increment 16c, which found the proposals unwritten; Astra's five rounds on the package; the Claude review of the study programs.
+- **Affected:** D2 §2; core §§5.4 and 7.4, T04 and T177; annex R4, R6, R14, R15 and T159; D4 §§2, 5, 8 to 10, 12, 14 to 16, 18, 20, 22 and 24; evidence §§4.15, 6.5, 6.6, 6.10 and Appendix B; the bench plan. D1 1.22 is unchanged.
+- **Disposition:** ratified by the owner on 3 December 2026 (D-206, `UPMS_Owner_Ratification_D205_Package_2026-12-03.md`), after Astra's PASS for each text.
