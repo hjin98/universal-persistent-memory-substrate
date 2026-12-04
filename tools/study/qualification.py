@@ -7,6 +7,7 @@ import json
 from math import floor, fsum, isfinite
 from pathlib import Path
 import re
+import secrets
 
 import numpy as np
 
@@ -152,6 +153,7 @@ def freeze(record):
             set(record["sizes"]) != {"/".join(population) for population in expected}):
         raise ValueError("frozen populations and sizes must cover exactly the declared claims")
     if "comparative_roster" in record:
+        require_development(record)
         _check_comparative_roster(record["comparative_roster"])
     return {"valid": True, "record": record, "freeze_digest": digest(record)}
 
@@ -179,7 +181,7 @@ def _check_comparative_roster(roster):
         raise ValueError("empty comparative roster")
     episodes, question_ids = set(), set()
     for item in roster:
-        if (not isinstance(item, dict) or not _text(item.get("episode")) or item.get("split") != "held_out"
+        if (not isinstance(item, dict) or not _text(item.get("episode")) or item.get("split") != "development"
                 or type(item.get("b2_applicable")) is not bool):
             raise ValueError("invalid comparative episode")
         counts, ids = item.get("questions"), item.get("question_ids")
@@ -191,6 +193,62 @@ def _check_comparative_roster(roster):
             raise ValueError("invalid comparative question inventory")
         episodes.add(item["episode"])
         question_ids.update(ids.values())
+
+
+def require_development(record):
+    if record.get("analysis_use") != "development" or record.get("qualification_allowed", False) is not False:
+        raise ValueError("SC-D205-R3-01 open: comparative analysis is development only")
+
+
+def register_comparison(root, *, settings, generator_record, b2_applicable):
+    """Seal one complete generator-produced cohort before its result slot exists."""
+    from .plant import GENERATOR, development_roster
+
+    root = Path(root)
+    require_development(settings)
+    if "comparative_roster" in settings:
+        raise ValueError("the roster comes from generation, not from the analysis packet")
+    raw = Path(generator_record).read_bytes()
+    source = json.loads(raw)
+    configuration = source["configuration"]
+    generated = source["development_roster_source"]
+    if (source["version"] != GENERATOR or configuration["purpose"] != "comparative"
+            or settings["generator_versions"].get("f-plant") != source["version"]
+            or settings["generator_seeds"].get("development") != source["seed"]
+            or configuration["development"] != 100 or len(generated) != 100
+            or len(source["episodes"]) != 100
+            or [row["reference"]["episode"] for row in source["episodes"]] !=
+            [row["episode"] for row in generated]
+            or any(row["leak"]["void"] for row in source["episodes"])
+            or any(row["void"] for row in generated)):
+        raise ValueError("comparison requires its complete generated development cohort")
+    record = {**settings, "comparative_roster": development_roster(generated, b2_applicable=b2_applicable)}
+    freeze(record)
+    registration = {"settings": record, "generator_digest": hashlib.sha256(raw).hexdigest(),
+                    "registration_nonce": secrets.token_hex(16), "issue": "SC-D205-R3-01"}
+    root.mkdir(mode=0o700)
+    write(root / "registration.json", registration)
+    return {"registration_digest": digest(registration), "generator_digest": registration["generator_digest"],
+            "result_kind": "development", "qualification_allowed": False}
+
+
+def comparison_registration(root):
+    seal = read(Path(root) / "registration.json")
+    require_development(seal["settings"])
+    if seal["issue"] != "SC-D205-R3-01" or len(seal["settings"]["comparative_roster"]) != 100:
+        raise ValueError("unregistered comparative cohort")
+    freeze(seal["settings"])
+    return seal
+
+
+def submit_comparison(root, *, registration_digest, episodes):
+    """Deposit an immutable development packet produced under the preregistration."""
+    record = comparison_registration(root)
+    if digest(record) != registration_digest:
+        raise ValueError("results do not identify the preregistration")
+    write(Path(root) / "results.json", {"registration_digest": registration_digest, "episodes": episodes})
+    return {"registration_digest": registration_digest, "rows_digest": digest(episodes),
+            "result_kind": "development", "qualification_allowed": False}
 
 
 def _indicators(row, x_max):

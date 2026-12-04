@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from fractions import Fraction
 from math import exp, fsum, isfinite, lcm, lgamma, log, log1p
+from pathlib import Path
 from statistics import NormalDist
 
 import numpy as np
 
 from .plant import CATEGORIES
-from .records import digest
+from .records import digest, read
 
 SYSTEMS = ("UPMS", "B0", "B1", "B2")
 RUBRIC = {"correct_grounded", "correct_ungrounded", "wrong", "abstained", "correct_abstention"}
@@ -39,9 +40,7 @@ def bca(differences, *, seed, denominator=1):
         result["reason"] = "too_few_units"
         return result
     if all(item == totals[0] for item in totals):
-        constant = ratios[0]
-        result.update(interval=[mean, mean], reason="degenerate",
-                      exact_interval=[[constant.numerator, constant.denominator]] * 2)
+        result["reason"] = "zero_jackknife_variation"
         return result
     dtype = np.int64 if n * max(map(abs, totals)) <= np.iinfo(np.int64).max else object
     values = np.asarray(totals, dtype=dtype)
@@ -123,13 +122,23 @@ def _episode_scores(episode, answer_seeds):
     return scores, exclusions
 
 
-def comparative(episodes, *, freeze_record, freeze_digest):
-    """Test fixed result rows against the independently frozen study roster."""
-    from .qualification import freeze
+def comparative(root):
+    """Read only the result slot of a preregistered development comparison."""
+    from .qualification import comparison_registration
 
-    frozen = freeze(freeze_record)
-    if freeze_digest != frozen["freeze_digest"] or "comparative_roster" not in freeze_record:
-        raise ValueError("comparative freeze or roster is unbound")
+    registration = comparison_registration(root)
+    results = read(Path(root) / "results.json")
+    identity = digest(registration)
+    if results["registration_digest"] != identity:
+        raise ValueError("unbound comparative results")
+    return {**_compare_development(results["episodes"], registration["settings"]),
+            "registration_digest": identity, "generator_digest": registration["generator_digest"]}
+
+
+def _compare_development(episodes, freeze_record):
+    from .qualification import require_development
+
+    require_development(freeze_record)
     roster = {item["episode"]: item for item in freeze_record["comparative_roster"]}
     answer_seeds = freeze_record["answer_seeds"]
     bootstrap_seed = freeze_record["bootstrap_seed"]
@@ -143,7 +152,7 @@ def comparative(episodes, *, freeze_record, freeze_digest):
         if key not in by_id:
             continue
         item = by_id[key]
-        if (item["split"] != "held_out" or type(item["invariants_pass"]) is not bool
+        if (item["split"] != "development" or type(item["invariants_pass"]) is not bool
                 or item["context_budget"] != context_budget
                 or any(item.get(field) != frozen_episode[field] for field in ("questions", "question_ids"))):
             raise ValueError("result differs from the frozen comparative roster or settings")
@@ -169,7 +178,8 @@ def comparative(episodes, *, freeze_record, freeze_digest):
     primary = descriptive["B1"]
     category_reports = {}
     for category in CATEGORIES:
-        population = sum(category in item["questions"] for item in roster.values())
+        category_roster = [item for item in roster.values() if category in item["questions"]]
+        population = len(category_roster)
         results = {}
         for baseline in ("B0", "B1", "B2"):
             paired = [(scores[baseline][category], scores["UPMS"][category])
@@ -180,13 +190,17 @@ def comparative(episodes, *, freeze_record, freeze_digest):
             snapshot["baseline_completion_total"] = total
             snapshot["baseline_mean"] = total / (3 * len(paired)) if paired else None
             results[baseline] = snapshot
-        full = [system for system, result in results.items() if result["n"] == population and population]
-        best_total = max((results[system]["baseline_completion_total"] for system in full), default=None)
+        full = ["B0", "B1"] if population else []
+        if population and all(item["b2_applicable"] for item in category_roster):
+            full.append("B2")
+        complete_category = bool(full) and all(results[system]["n"] == population for system in full)
+        best_total = (max(results[system]["baseline_completion_total"] for system in full)
+                      if complete_category else None)
         best = [system for system in full if results[system]["baseline_completion_total"] == best_total]
-        intervals = [_interval(results[system]) for system in full]
+        intervals = [_interval(results[system]) if complete_category else None for system in full]
         upper = [interval[1] if interval else None for interval in intervals]
         category_reports[category] = {"population": population, "baselines": results,
-                                      "full_baselines": full, "best": best,
+                                      "full_baselines": full, "complete": complete_category, "best": best,
                                       "upper_end": float(max(upper)) if upper and None not in upper else None,
                                       "shown": population >= 10 and bool(upper) and
                                       all(x is not None and x <= Fraction(1, 20) for x in upper)}
@@ -202,11 +216,12 @@ def comparative(episodes, *, freeze_record, freeze_digest):
         status = "pass"
     else:
         status = "inconclusive"
-    return {"status": status, "primary": primary, "comparisons": descriptive,
+    return {"status": status, "result_kind": "development", "qualification_allowed": False,
+            "open_issue": "SC-D205-R3-01", "primary": primary, "comparisons": descriptive,
             "categories": category_reports, "regression_margin": 0.05, "complete": complete,
             "invariant_failure": invariant_failure, "expected_episodes": expected_episodes,
             "answer_seeds": answer_seeds, "items": rows, "input_digest": digest(episodes),
-            "freeze_digest": freeze_digest, "missing_episodes": missing,
+            "settings_digest": digest(freeze_record), "missing_episodes": missing,
             "context_budget": context_budget, "numpy_version": np.__version__}
 
 

@@ -170,7 +170,7 @@ class KStarCases(unittest.TestCase):
         floor = ContextFloor({"a": "An answer.", "b": "中文测试"}, tokenizer_path=tokenizer,
                              records={"one": "An answer.", "two": "中文测试"},
                              ranges={"a": ("one", 0, 10), "b": ("two", 0, 12)},
-                             margin=1, certificate="fixture")
+                             margin=1, certificate={"covers_all_releases": True, "evidence": "bounded fixture layouts"})
         self.assertEqual(floor({"a", "b"}), 4)
 
     def test_6_4_overlapping_and_adjacent_ranges_do_not_overcharge(self):
@@ -183,9 +183,10 @@ class KStarCases(unittest.TestCase):
         cap = tokenizer.count(text)
         self.assertGreater(tokenizer.count(left) + tokenizer.count(right), cap)
         spans = {"left": left, "right": right, "all": text}
-        layout = ContextFloor(spans, tokenizer_path=path, records={"r": text},
+        layout = ContextFloor(spans, tokenizer_path=path,
+                              records={"r": text + " Unrelated material follows this source."},
                               ranges={"left": ("r", 0, len(left)), "right": ("r", len(left), len(text)),
-                                      "all": ("r", 0, len(text))}, margin=0, certificate="fixture")
+                                      "all": ("r", 0, len(text))}, margin=0, certificate={"covers_all_releases": True, "evidence": "bounded fixture layouts"})
         self.assertEqual(layout({"left", "right"}), cap)
         self.assertEqual(layout({"left", "all", "right"}), cap)
         result, _ = run([part(i, {name}) for i, name in enumerate(("left", "right", "all"))],
@@ -198,6 +199,29 @@ class KStarCases(unittest.TestCase):
                         lambda _, names, __: (0.1, Cost(108 if names else 0), True))
         self.assertEqual(result["kstar"], "unknown")
         self.assertFalse(result["attempts"][0]["witness"])
+
+    def test_6_4_whole_record_may_be_cheaper_than_disjoint_slices(self):
+        from upms.refsize import ReferenceTokens
+
+        path = Path(os.environ["UPMS_TOKENIZER_DIR"]) / "tokenizer" / "o200k_base.tiktoken"
+        tokenizer = ReferenceTokens(path)
+        record = "abcdefghijklmnopqrstuvwxyz internationalization of the replay"
+        cap = tokenizer.count(record)
+        left_end, right_start = next((i, j) for i in range(1, len(record) - 2)
+                                     for j in range(i + 1, min(i + 4, len(record) - 1))
+                                     if tokenizer.count(record[:i]) + tokenizer.count(record[j:]) > cap)
+        spans = {"left": record[:left_end], "right": record[right_start:]}
+        options = {"tokenizer_path": path, "records": {"r": record}, "margin": 0,
+                   "ranges": {"left": ("r", 0, left_end), "right": ("r", right_start, len(record))}}
+        with self.assertRaises(ValueError):
+            ContextFloor(spans, **options, certificate={"evidence": "slices only, bridging unknown"})
+        floor = ContextFloor(spans, **options,
+                             certificate={"covers_all_releases": True,
+                                          "evidence": "fixture admits exactly disjoint slices or whole source"})
+        result, _ = run([part(i, {name}) for i, name in enumerate(spans)], dict.fromkeys(spans, Cost()),
+                        lambda *_: (0.1, Cost(cap), True), limit=Cost(cap, 1, 1), context_floor=floor)
+        self.assertEqual(result["kstar"], 2)
+        self.assertEqual(result["attempts"][0]["joint_floor"]["returned_context"], cap)
 
     def test_6_4_witness_must_release_evidence(self):
         class OmitsSpan(FixtureProduct):

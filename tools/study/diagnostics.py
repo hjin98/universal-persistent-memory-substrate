@@ -1,9 +1,4 @@
-"""Synthetic generator checks using only question text and captured passages.
-
-A passage heuristic gets optimistic credit when one selected passage contains
-every keyed value. This scores the evidence it could use, independent of prose
-generation or an answer model. Absent questions are credited only on abstention.
-"""
+"""Synthetic shortcut checks, scored part by part against the private key."""
 from __future__ import annotations
 
 from collections import Counter
@@ -13,13 +8,23 @@ import re
 from . import plant
 from .records import digest
 
-# Set before measuring any repair variant. Individual nonempty category/language
-# cells, with 100% allowed for the deliberately absent category.
-CEILINGS = {"name_lookup": 0.75, "latest_mention": 0.75, "longest_passage": 0.55, "fixed_guess": 0.45}
+CEILINGS = {"name_lookup": 0.75, "latest_mention": 0.75, "longest_passage": 0.55,
+            "fixed_guess": 0.45, "keyword_captures": 0.75, "keyword_transcript": 0.75,
+            "nearest_value": 0.75}
 ABSENCE = "absence_and_abstention"
 _FUNCTION_WORDS = frozenset("a an and as at be by can d did do for from had has have how i in is it ll m "
                            "of on or our re s t that the their this to use ve was what when where which "
                            "who will with you".split())
+# Reviewer's keyword and hedge rules, including the bilingual alternatives.
+VERB = re.compile(r"signed (?:choice|off)|closed the release review|gave my word|confirmed|accepted it|"
+                  r"publish|rename landed|still outstanding|签下来|应下|缺的那项|本人也接|签字同意|"
+                  r"正式定为|改名已上线|确认了|正式交给", re.I)
+HEDGE = re.compile(r"discussion, nothing|my vote|suggestion|sandbox|rehearsal|local run|"
+                   r"备选|要不试试|选项|沙箱|测试组|本地", re.I)
+FIRST = re.compile(r"first[- ]sheet|最早的表格|第一份表", re.I)
+_VALUES = sorted({value for kind in plant.KINDS.values() for forms in kind for value in forms},
+                 key=lambda value: (-len(value), value))
+VALUE = re.compile("|".join(re.escape(value) + r"(?:-\d{7})?" for value in _VALUES), re.I)
 
 
 def content_words(text):
@@ -29,39 +34,66 @@ def content_words(text):
     return latin | han
 
 
-def _matches(question, passages):
-    prompt = question["text"].casefold()
-    # Exact subject labels are recognized from the question, with a lexical
-    # fallback for descriptions. The candidate passages are in transcript order.
-    labeled = re.findall(r"「([^」]+)」|“([^”]+)”", prompt)
-    if labeled:
-        labels = [next(word for word in pair if word) for pair in labeled]
-        return [text for text, _ in passages if any(label in text.casefold() for label in labels)]
-    words = content_words(prompt)
-    ranked = [(text, len(words & index)) for text, index in passages]
-    best = max((overlap for _, overlap in ranked), default=0)
-    return [text for text, overlap in ranked if overlap == best] if best else []
+def _captures(public):
+    """In chronological order, return a capture body and the visible dialogue exchange."""
+    captures = []
+    for session in public["sessions"]:
+        turns = session["turns"]
+        for first, second in zip(turns[::2], turns[1::2], strict=True):
+            capture = first if first["capture_event"] else second
+            text = first["text"] + " " + second["text"]
+            captures.append((capture["text"], text.casefold(), content_words(text)))
+    return captures
+
+
+def _keyword(part, matching):
+    if not matching:
+        return None
+    if FIRST.search(part["prompt"]):
+        chosen = matching[0]
+    else:
+        chosen = next((text for text in reversed(matching) if VERB.search(text) and not HEDGE.search(text)),
+                      matching[-1])
+    value = VALUE.search(chosen)
+    return value.group(0) if value else None
+
+
+def _nearest(part, captures):
+    words = content_words(part["prompt"])
+    _, text, _ = max(captures, key=lambda row: len(words & row[2]))
+    offsets = [m.start() for word in sorted(words) for m in re.finditer(re.escape(word), text)]
+    if not offsets:
+        return None
+    choices = [(min(abs(m.start() - offset) for offset in offsets), m.group(0))
+               for m in VALUE.finditer(text)]
+    return min(choices)[1] if choices else None
 
 
 def _scores(public, oracle):
-    passages = [(event["arguments"]["text"], content_words(event["arguments"]["text"]))
-                for event in public["events"]]
-    for question, key in zip(public["questions"], oracle["answers"], strict=True):
-        matches = _matches(question, passages)
+    captures = _captures(public)
+    for position, (question, key) in enumerate(zip(public["questions"], oracle["answers"], strict=True)):
         category = question["category"]
-        kind = plant.CATEGORIES[category][0]
-        choices = plant.KINDS[kind]
-        guess = choices[-2 if question["language"] == "en" else -1][0]
-        candidates = {"name_lookup": matches[0] if matches else None,
-                      "latest_mention": matches[-1] if matches else None,
-                      "longest_passage": max(matches, key=len) if matches else None}
-        values = [p["value"] for p in key["parts"]]
-        absent = key["verdict"] == "absent"
-        scores = {name: passage is None if absent else passage is not None and
-                  all(str(value).casefold() in passage.casefold() for value in values)
-                  for name, passage in candidates.items()}
-        scores["fixed_guess"] = not absent and all(value == guess for value in values)
-        yield category, public["language"], absent, scores
+        choices = plant.KINDS[plant.CATEGORIES[category][0]]
+        guess = choices[0 if question["language"] == "en" else 1][0]
+        for part, expected in zip(question["parts"], key["parts"], strict=True):
+            phrase = part["subject_phrase"].casefold()
+            matches = [text for text, _, _ in captures if phrase in text.casefold()]
+            transcript_matches = [text for text, joined, _ in captures if phrase in joined]
+            passages = {"name_lookup": matches[0] if matches else None,
+                        "latest_mention": matches[-1] if matches else None,
+                        "longest_passage": max(matches, key=len) if matches else None}
+            predictions = {"fixed_guess": guess, "keyword_captures": _keyword(part, matches),
+                           "keyword_transcript": _keyword(part, transcript_matches),
+                           "nearest_value": _nearest(part, captures)}
+            absent = expected["value"] is None
+            expected_value = None if absent else str(expected["value"]).casefold()
+            scores = {name: text is None if absent else text is not None and expected_value in text.casefold()
+                      for name, text in passages.items()}
+            scores.update({name: (str(value).casefold() if value is not None else None) == expected_value
+                           for name, value in predictions.items()})
+            yield {"question_index": position, "part": part["part"], "category": category,
+                   "subject_form": part["subject_form"], "language": public["language"], "absent": absent,
+                   "scores": scores}
 
 
 def measure(pairs):
@@ -73,21 +105,18 @@ def measure(pairs):
         episodes += 1
         episode_digest = digest([public, oracle])
         population.update(bytes.fromhex(episode_digest))
-        for position, (category, language, absent, scores) in enumerate(_scores(public, oracle)):
-            for stratum in (language, "all"):
-                key = category, stratum
-                denominators[key] += 1
-                for name, hit in scores.items():
-                    hits[(*key, name)] += hit
-            items.append({"episode_digest": episode_digest, "question_index": position,
-                          "category": category, "language": language, "absent": absent, "scores": scores})
+        for item in _scores(public, oracle):
+            cell = item["category"], item["language"], item["subject_form"]
+            denominators[cell] += 1
+            for name, hit in item["scores"].items():
+                hits[(*cell, name)] += hit
+            items.append({"episode_digest": episode_digest, **item})
     cells = []
-    for (category, language), denominator in sorted(denominators.items()):
+    for (category, language, form), denominator in sorted(denominators.items()):
         for name, default in CEILINGS.items():
             limit = 1.0 if category == ABSENCE else default
-            numerator = hits[category, language, name]
-            cells.append({"category": category, "language": language, "heuristic": name,
-                          "correct": numerator, "n": denominator, "ceiling": limit,
+            numerator = hits[category, language, form, name]
+            cells.append({"category": category, "language": language, "subject_form": form,
+                          "heuristic": name, "correct": numerator, "n": denominator, "ceiling": limit,
                           "passes": numerator / denominator <= limit})
-    return {"episodes": episodes, "population_digest": population.hexdigest(),
-            "cells": cells, "items": items}
+    return {"episodes": episodes, "population_digest": population.hexdigest(), "cells": cells, "items": items}

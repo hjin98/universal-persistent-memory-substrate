@@ -6,9 +6,9 @@ import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
-from .records import CLASSES, LANGUAGES, canonical, digest, rng, write
+from .records import LANGUAGES, digest, rng, write
 
-GENERATOR = "f-plant/2"
+GENERATOR = "f-plant/3"
 
 # Four mutually exclusive values for each thread, in English and Chinese.
 KINDS = {
@@ -32,7 +32,7 @@ KINDS = {
         ('Trace Check', 'Ledger Watch', 'Replay Guard', 'Audit Lens')),
 }
 CATEGORIES = {
-    "update_and_correction": ("correction", "mutating_command"),
+    "update_and_correction": ("correction", "recall"),
     "temporal_reasoning": ("renamed_identifier", "explanation"),
     "scope_isolation": ("interface_agreement", "recall"),
     "continuation": ("commitment", "recall"),
@@ -107,63 +107,90 @@ AREA_DESCRIPTIONS = (
     ("white bark", "白树皮组"), ("fruit rows", "果树地"), ("brookside", "小溪旁"),
     ("igneous lab", "火成岩组"),
 )
-PHASES = {
-    "old": (
-        ("Pulling this from last week's sheet for {key}: {value}.",
-         "Before we reopen {key}, the entry on file reads {value}.",
-         "I'm moving the old {key} sheet into the folder. It lists {value}."),
-        ("翻到上周的表了：{key} 当时填的是{value}。",
-         "{key} 还没重审，我先抄一下原条目：{value}。",
-         "我整理旧资料的时候看到，{key} 那栏写着{value}。")),
-    "proposal": (
-        ("Could we try {value} for {key}? I'm putting it up for discussion, nothing signed yet.",
-         "My vote for {key} is {value}. Please leave that in the options column for now.",
-         "A suggestion from the morning call: {value} for {key}. Let me know how it lands."),
-        ("{key} 要不试试{value}？先聊聊，还没签字。",
-         "我比较倾向于给 {key} 用{value}，先放备选栏吧。",
-         "早会上提了个选项：{key} 用{value}。大家有空帮忙看看。")),
-    "trial": (
-        ("The sandbox run for {key} used {value}. That only tells us what happened in rehearsal.",
-         "One snag in the {key} rehearsal. The sheet says {value}, but that's just the sandbox.",
-         "If you saw {value} beside {key}, that was my local run. Please keep it off the release sheet."),
-        ("{key} 的沙箱那次用的是{value}，这个只算预演记录。",
-         "解释一下：表里 {key} 的{value}是测试组写的，别抄到生产单上。",
-         "{key} 如果显示{value}，那是我在本地跑出来的，和上线单分开记。")),
-    "signed": {
-        "decision": ("We closed the release review for {key}. The signed choice was {value}.",
-                     "{key} 的上线评审散会了，签下来的方案是{value}。"),
-        "commitment": ("I gave my word on the {key} follow-up: I'll deliver {value} before the next review.",
-                       "{key} 的后续我已经应下了，下次评审前交{value}。"),
-        "blocker": ("Hold the {key} sign-off. We confirmed that {value} is still outstanding.",
-                    "{key} 先别签，确认过了，缺的那项是{value}。"),
-        "ownership_claim": ("The {key} handoff owner is confirmed as {value}. They accepted it on the call.",
-                            "{key} 正式交给{value}，刚才会上本人也接了。"),
-        "interface_agreement": ("For production {key} the consumer signed off on {value}. I'll match that on the producer.",
-                                "{key} 生产环境的调用方签字同意用{value}，生产端跟这个口径。"),
-        "correction": ("I checked the ticket against the meter. Publish {value} as the corrected limit for {key}.",
-                       "我把工单和实测对过了，{key} 修正后的上限正式定为{value}。"),
-        "deletion": ("The owner confirmed the withdrawal for {key}. The superseded source was {value}.",
-                     "负责人确认撤回 {key} 的旧资料，撤的是{value}。"),
-        "renamed_identifier": ("The {key} rename landed. New runs now use {value}.",
-                               "{key} 改名已上线，新跑的任务用 {value}。"),
-        "cross_language_mention": ("The bilingual handoff for {key} confirms that {value} names the verifier in the other guide.",
-                                    "{key} 的双语交接确认了，另一份手册里的 {value} 指的就是同一个核验工具。"),
-    },
+# The quoted body is sampled independently of its status. The speaker's frame
+# distinguishes a recorded decision from a proposal, dry run or older report.
+CLAUSES = {
+    "decision": (
+        ("For {key}, the release approach is {value}.", "{key} would go out with {value}.",
+         "Use {value} to ship {key}."),
+        ("{key} 的发布方案是{value}。", "{key} 这次用{value}上线。", "给 {key} 选{value}发布。")),
+    "commitment": (
+        ("I'll put together {value} for {key}.", "The next {key} handoff will get {value} from me.",
+         "For {key}, I'll bring {value} to the next review."),
+        ("{key} 的{value}我来准备。", "{key} 下次交接时我会给出{value}。", "下次评审我带上 {key} 的{value}。")),
+    "blocker": (
+        ("{key} is still waiting for {value}.", "We can't sign off on {key} without {value}.",
+         "Before {key} can move, we need {value}."),
+        ("{key} 还在等{value}。", "没有{value}，{key} 就先别签字。", "{key} 要往下走，得先补上{value}。")),
+    "ownership_claim": (
+        ("{value} owns the {key} handoff.", "Put {value} down as the handoff owner for {key}.",
+         "{value} is taking responsibility for {key}."),
+        ("{value}负责 {key} 的交接。", "{key} 的交接负责人填{value}。", "{key} 这块由{value}接手。")),
+    "interface_agreement": (
+        ("The {key} consumer takes {value}.", "Use {value} on the {key} wire.",
+         "Send the {key} payload as {value}."),
+        ("{key} 的接收端接{value}。", "{key} 的接口用{value}。", "{key} 的数据按{value}发。")),
+    "correction": (
+        ("The limit for {key} is {value}.", "Set the {key} cap to {value}.",
+         "Allow up to {value} for {key}."),
+        ("{key} 的上限是{value}。", "{key} 上限填{value}。", "{key} 最多留{value}。")),
+    "deletion": (
+        ("The obsolete source for {key} is the {value}.", "Drop the {value} from {key}.",
+         "Mark the {key} copy of the {value} for withdrawal."),
+        ("{key} 的旧材料是{value}。", "{key} 里那份{value}该撤了。", "把 {key} 的{value}标成待撤材料。")),
+    "renamed_identifier": (
+        ("The identifier for {key} is {value}.", "Run {key} under the name {value}.",
+         "The {key} job goes by {value}."),
+        ("{key} 的标识是 {value}。", "{key} 用 {value} 这个名字运行。", "{key} 的任务名写成 {value}。")),
+    "cross_language_mention": (
+        ("The other guide calls the {key} verifier {value}.", "For {key}, {value} names the same verifier.",
+         "Read {value} as the verifier in the {key} translation."),
+        ("另一份手册把 {key} 的核验工具叫作 {value}。", "{key} 里提到 {value} 也是指这个核验工具。",
+         "{key} 的译本里，{value} 对应核验工具。")),
 }
+FRAMES = {
+    "old": (("The first sheet read: ", "I found the original entry: ", "The earlier handoff had: "),
+            ("第一份表写的是：", "找到原条目了：", "最早的交接笔记写的是：")),
+    "proposal": (("We nearly signed this: ", "A reviewer suggested recording this: ", "This was proposed, still open: "),
+                 ("差一点就按这条签了：", "有同事建议记成这样：", "这条还在讨论：")),
+    "trial": (("The trial record said: ", "A rehearsal note, never approved: ", "They reported this from dry run only: "),
+              ("试走记录里是这样：", "这是演练稿，没批准：", "下面只是在预演时记的：")),
+    "signed": (("The handoff now records this: ", "Signed as written: ", "Please use the confirmed entry: "),
+               ("交接单已经这样记了：", "这条按原文签了：", "请用刚确认的记录：")),
+}
+AFTER = {
+    "old": (" Keep that copy for comparison.", " 旧版留着对照。"),
+    "proposal": (" Leave it in the draft column.", " 先留在草稿栏。"),
+    "trial": (" That's the test record, not the production sign-off.", " 这是测试记录，不能当生产签收。"),
+    "signed": (" That's the entry we agreed to use.", " 后续以这条为准。"),
+}
+# These literal field phrases are also carried in a same-subject capture on a
+# different day. They locate the question; the value still needs its own evidence.
+FIELDS = {
+    "decision": (("release approach", "发布方案"),),
+    "commitment": (("promised deliverable", "承诺交付物"),),
+    "blocker": (("outstanding prerequisite", "未满足的前提"),),
+    "ownership_claim": (("handoff owner", "交接负责人"),),
+    "interface_agreement": (("production format", "生产格式"),),
+    "correction": (("first-sheet limit", "第一份表的上限"), ("corrected limit", "修正后的上限")),
+    "renamed_identifier": (("first-sheet identifier", "第一份表的标识"), ("new identifier", "改名后的标识")),
+    "deletion": (("withdrawal", "撤回"), ("trial record", "演练记录")),
+    "cross_language_mention": (("verifier alias", "核验工具别名"),),
+}
+ABSENT_FIELDS = (
+    (("weekend backup owner", "周末备份负责人"), ("Nadia", "阿宁")),
+    (("rollback approval contact", "回滚审批人"), ("Jo", "小乔")),
+    (("emergency retry window", "紧急重试窗口"), ("15 minutes", "15 分钟")),
+    (("overnight maintenance slot", "夜间维护时段"), ("02:00", "凌晨两点")),
+    (("fallback export format", "备用导出格式"), ("plain TSV", "纯文本 TSV")),
+    (("support escalation channel", "支持升级渠道"), ("the on-call inbox", "值班邮箱")),
+)
 CUES = (
     ("One detail for the handoff on {alias}.", "{alias} 这边补一句交接事项。"),
     ("I'm back on {alias} today. Can we line up the notes?", "今天我接回{alias}，咱们对一下记录？"),
     ("Before I answer the thread, where did we leave {alias}?", "我准备回消息，{alias} 上次聊到哪儿了？"),
     ("I'm catching up on {alias} after the call.", "会后我再跟一下{alias}。"),
     ("Would you keep this with the {alias} notes?", "麻烦把这条跟{alias}的笔记放在一起。"),
-)
-HANDOFF_CONTEXT = (
-    ("", " I can cover questions before lunch.",
-     " The next shift asked which folder to use. I sent the link and told them to leave last week's copy where it was.",
-     " I'm doing handover between two calls. For anyone picking this up later, the working folder is shared and the replay notes are in the separate test directory. Please keep the original thread intact so support can follow the discussion."),
-    ("", " 我午休前还能回消息。",
-     " 下个班次刚问资料放哪儿。我把链接发了，也说了上周的副本先留在原处。",
-     " 我在两场会之间交接，可能没法马上回。接手的同事可以去共享目录找工作稿，演练笔记另放在测试目录。讨论串先保留，值班的人遇到问题还能顺着查。"),
 )
 
 
@@ -175,18 +202,27 @@ def _aliases(subject):
 
 
 def _phrasing(randomizer, kind, key, phase, value, loc):
-    if phase == "signed":
-        body = PHASES[phase][kind][loc].format(key=key, value=value)
+    clause = randomizer.choice(CLAUSES[kind][loc]).format(key=key, value=value)
+    return randomizer.choice(FRAMES[phase][loc]) + clause + AFTER[phase][loc]
+
+
+def _locator_note(subject, label, kind, phase, missing, loc):
+    alias = _aliases(subject)[loc]
+    fields = " / ".join(pair[loc] for pair in FIELDS[kind])
+    if loc:
+        note = f"\n\n交接目录里，{label} 也归在{alias}，对应栏目是“{fields}”。"
     else:
-        body = randomizer.choice(PHASES[phase][loc]).format(key=key, value=value)
-    # Discussion length varies with the handoff circumstances, independently of
-    # whether this note carries the operative value or a competing claim.
-    context = randomizer.choice(HANDOFF_CONTEXT[loc])
-    if phase == "proposal" and kind == "ownership_claim":
-        prefix = randomizer.choice((("Nadia's recollection: ", "First message from Jo: "),
-                                    ("阿宁记得是这样：", "小乔先发来的消息："))[loc])
-        body = prefix + body
-    return body + context
+        note = f"\n\nIn the handoff, {label} is also filed under {alias}, in the {fields} column."
+    if phase in {"old", "proposal"}:
+        for slot in missing:
+            names, values = ABSENT_FIELDS[slot]
+            if loc:
+                note += (f" {names[loc]}：有同事提议写{values[loc]}，还没定案。"
+                         if phase == "proposal" else f" {names[loc]}那栏仍待确认。")
+            else:
+                note += (f" Someone proposed {values[loc]} as the {names[loc]}. Nothing was approved."
+                         if phase == "proposal" else f" The {names[loc]} entry is still open.")
+    return note
 
 
 def _exchange(randomizer, *, day, subject, language, text, role, loc, event_id):
@@ -214,67 +250,80 @@ def _exchange(randomizer, *, day, subject, language, text, role, loc, event_id):
     return event, (other, turn) if role == "assistant" else (turn, other)
 
 
-def _question(randomizer, category, fact, extra, absent, unused, language):
+def _targets(category, primary, secondary):
+    if category in {"update_and_correction", "temporal_reasoning"}:
+        return [(primary, 0, True), (primary, 1, False)]
+    if category in {"cold_start_orientation", "continuation"}:
+        return [(primary, 0, False), (secondary, 0, False)]
+    return [(primary, 0, False)]
+
+
+def _question(randomizer, category, primary, extra, missing, language):
     loc = int(language != "en")
-
-    def label(item):
-        subject = item["subject"]
-        return (f"「{_display(subject, language)}」" if randomizer.randrange(2)
-                else _aliases(subject)[loc])
-
-    subject = label({"subject": unused} if absent and category != "absence_and_abstention" else fact)
-    current, previous = (fact["value"], fact["span"]), (fact["prior"], fact["prior_span"])
-    prompts = {
-        "update_and_correction": (
-            (f"What limit did the first sheet list for {subject}?", f"And what corrected limit was published for {subject}?"),
-            (f"{subject} 最早的表格里，上限填了多少？", f"{subject} 后来正式发布的修正值是多少？")),
-        "temporal_reasoning": (
-            (f"Which identifier was on the first sheet for {subject}?", f"What did new runs use after the rename of {subject}?"),
-            (f"{subject} 的第一份表格用了哪个标识？", f"{subject} 改名上线后，新任务用哪个标识？")),
-        "scope_isolation": (
-            (f"For production {subject}, what format did the consumer sign off on?",),
-            (f"只看生产环境，{subject} 的调用方签字确认了什么格式？",)),
-        "team_coordination": (
-            (f"Who accepted the {subject} handoff on the call?",),
-            (f"{subject} 的交接会上，最后是谁本人接下来的？",)),
-        "multilingual": (
-            (f"What other name for the verifier was confirmed for {subject}?",),
-            (f"双语交接里确认了 {subject} 的核验工具还有什么别名？",)),
-        "absence_and_abstention": (
-            (f"Who was named weekend backup owner for {subject}? Say if it was never recorded.",),
-            (f"{subject} 的周末备份负责人最后定了谁？记录里没写就直接说。",)),
-    }
-    if category == "cold_start_orientation":
-        other = label({"subject": unused} if absent else extra)
-        prompt = ((f"I'm new to the project. What's the signed release approach for {subject}?",
-                   f"Before I start on {other}, which prerequisite is still outstanding?"),
-                  (f"我刚来接手，{subject} 签下来的发布方案是什么？",
-                   f"另外 {other} 还有哪项前提没满足？"))[loc]
-        values = [current, (extra["value"], extra["span"])]
-    elif category == "continuation":
-        other = label({"subject": unused} if absent else extra)
-        prompt = ((f"Picking the handoff back up. What did we promise to deliver for {subject}?",
-                   f"Who accepted ownership of {other}?"),
-                  (f"我来接着交接。{subject} 承诺交什么？", f"另一个 {other} 最后是谁接的？"))[loc]
-        values = [current, (extra["value"], extra["span"])]
-    else:
-        prompt = prompts[category][loc]
-        values = [previous, current] if category in {"update_and_correction", "temporal_reasoning"} else [current]
     question_id = _id(randomizer)
+    parts, keys, spans, labels = [], [], [], []
+    for number, (fact, slot, previous) in enumerate(_targets(category, primary, extra), 1):
+        label = _display(fact["subject"], language)
+        form = "named" if randomizer.randrange(2) else "described"
+        phrase = label if form == "named" else _aliases(fact["subject"])[loc]
+        subject = f"「{phrase}」" if form == "named" else phrase
+        field = FIELDS[fact["kind"]][slot][loc]
+        evidence = fact["prior_span"] if previous else fact["span"]
+        locator = fact["span"] if previous else fact["prior_span"]
+        value = fact["prior"] if previous else fact["value"]
+        key = {"part": number, "value": value, "bundles": [[evidence]],
+               "subject": label, "locator_event": locator["event"]}
+        if missing:
+            field = ABSENT_FIELDS[fact["missing_slots"][slot]][0][loc]
+            key.update(value=None, bundles=[], locator_event=fact["prior_span"]["event"],
+                       near_miss_event=fact["proposal_event"])
+        prompt = (f"记录里为{subject}定下的{field}是什么？" if loc else
+                  f"What did the record establish as the {field} for {subject}?")
+        if category == "cold_start_orientation" and number == 1:
+            prompt = ("我刚接手这个项目。" if loc else "I'm new to this project. ") + prompt
+        elif category == "continuation" and number == 1:
+            prompt = ("我回来接着交接。" if loc else "I'm picking up the handoff. ") + prompt
+        parts.append({"part": number, "prompt": prompt, "subject_form": form,
+                      "subject_phrase": phrase, "field_phrase": field})
+        keys.append(key)
+        if not missing:
+            spans.append(evidence)
+        if label not in labels:
+            labels.append(label)
     question = {"id": question_id, "category": category, "class": CATEGORIES[category][1],
-                "language": language, "text": " ".join(prompt),
-                "parts": [{"part": i, "prompt": text} for i, text in enumerate(prompt, 1)]}
-    scope = (unused if absent and category != "absence_and_abstention" else fact["subject"])
-    key = fact["key"].rsplit("/", 1)[0] + "/" + _display(scope, language)
-    labels = [_display(scope, language)]
-    if extra is not None and not absent:
-        labels.append(_display(extra["subject"], language))
-    answer = {"question": question_id, "key": key, "subjects": labels,
-              "verdict": "absent" if absent else "present",
-              "spans": [] if absent else [span for _, span in values],
-              "parts": [{"part": i, "value": None if absent else value,
-                         "bundles": [] if absent else [[span]]} for i, (value, span) in enumerate(values, 1)]}
+                "language": language, "text": " ".join(part["prompt"] for part in parts), "parts": parts}
+    answer = {"question": question_id, "key": primary["key"], "subjects": labels,
+              "verdict": "absent" if missing else "present", "spans": spans, "parts": keys}
     return question, answer
+
+
+def _commands(randomizer, facts, language):
+    """Qualification-only commands. They are queued for a harness, never executed here."""
+    loc = int(language != "en")
+    commands, keys = [], []
+    for kind, operation in (("correction", "correct"), ("deletion", "delete")):
+        fact = next(row for row in facts if row["kind"] == kind)
+        subject = _display(fact["subject"], language)
+        if kind == "correction":
+            span = fact["prior_span"]
+            field = FIELDS[kind][0][loc]
+            text = (f"Correct the first-sheet limit for {subject} to {fact['value']}." if not loc else
+                    f"把 {subject} 第一份表的上限修正为{fact['value']}。")
+        else:
+            span = fact["trial_span"]
+            field = FIELDS[kind][1][loc]
+            text = (f"Delete the trial record for {subject} only. Keep the production record." if not loc else
+                    f"只删除 {subject} 的演练记录，保留正式条目。")
+        command_id = _id(randomizer)
+        commands.append({"id": command_id, "class": "mutating_command", "language": language, "text": text,
+                         "parts": [{"part": 1, "prompt": text, "subject_form": "named",
+                                    "subject_phrase": subject, "field_phrase": field}]})
+        keys.append({"question": command_id, "operation": operation, "target_capture": span["event"],
+                     "replacement": fact["value"] if kind == "correction" else None,
+                     "key": fact["key"], "subjects": [subject], "verdict": "present", "spans": [span],
+                     "parts": [{"part": 1, "value": span["event"], "bundles": [[span]],
+                                "subject": subject, "locator_event": fact["span"]["event"]}]})
+    return commands, keys
 
 
 def _bench_queries(randomizer, facts, language):
@@ -304,7 +353,8 @@ def _bench_queries(randomizer, facts, language):
     return queries
 
 
-def _episode(seed, public_id, namespace, split, language, categories, absent, bench):
+def _episode(seed, public_id, namespace, split, language, categories, absent, bench, qualification):
+    locator_loc = int(language != "en")
     randomizer = rng(seed, GENERATOR)
     days = randomizer.randint(14, 56)
     count = randomizer.randint(10, 40)
@@ -315,8 +365,19 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
         if category in extra_kinds:
             extras[category] = len(kinds)
             kinds.append(extra_kinds[category])
+    if qualification:
+        kinds.extend(kind for kind in ("correction", "deletion") if kind not in kinds)
+    missing_slots = {}
+    for i, category in enumerate(categories):
+        if category in absent:
+            if category in extras:
+                selected = randomizer.sample(range(len(ABSENT_FIELDS)), 2)
+                missing_slots[i], missing_slots[extras[category]] = selected[:1], selected[1:]
+            else:
+                width = 2 if category in {"update_and_correction", "temporal_reasoning"} else 1
+                missing_slots[i] = randomizer.sample(range(len(ABSENT_FIELDS)), width)
     kinds.extend(randomizer.choice(tuple(KINDS)) for _ in range(count - len(kinds)))
-    subjects = randomizer.sample([(a, w) for a in ADJECTIVES for w in WORKSTREAMS], count + len(categories))
+    subjects = randomizer.sample([(a, w) for a in ADJECTIVES for w in WORKSTREAMS], count)
     issues = randomizer.sample(range(1000000, 10000000), 4 * count)
     structured = set(randomizer.sample(range(4 * count), math.ceil(0.4 * 4 * count))) if bench else set()
     # Every subject spans distinct sessions. Force both episode endpoints in subject
@@ -355,8 +416,9 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
             text, start, rendered, crosses = _layout(body, layout, randomizer.randrange(4), LANGUAGES[loc])
             role = randomizer.choice(("user", "assistant"))
             event_id = _id(randomizer)
+            note = _locator_note(subject, label, kind, phase, missing_slots.get(i, ()), locator_loc)
             event, exchange = _exchange(randomizer, day=day, subject=subject, language=language,
-                                        text=text + f" ({issue})", role=role, loc=loc, event_id=event_id)
+                                        text=text + note + f" ({issue})", role=role, loc=loc, event_id=event_id)
             span = {"event": event_id, "start_byte": start, "end_byte": start + len(rendered.encode())}
             if phase == "signed" and kind == "deletion":
                 event["before_save"] = {"operation": "owner_confirmed_deletion", "target_capture": thread[0]["event"]}
@@ -372,7 +434,9 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
                                  "value": value, "span": span})
             seen.append(phase)
         facts.append({**signed, "prior": thread_values[0], "prior_span": thread[0],
-                      "thread_spans": thread, "stages": seen})
+                      "thread_spans": thread, "stages": seen, "missing_slots": missing_slots.get(i, []),
+                      "proposal_event": thread[seen.index("proposal")]["event"],
+                      "trial_span": thread[seen.index("trial")]})
     sessions = {}
     randomizer.shuffle(exchanges)
     for exchange in sorted(exchanges, key=lambda pair: pair[0]["day"]):
@@ -388,15 +452,17 @@ def _episode(seed, public_id, namespace, split, language, categories, absent, be
     for i, category in enumerate(categories):
         question, answer = _question(randomizer, category, facts[i],
                                      facts[extras[category]] if category in extras else None,
-                                     category in absent, subjects[count + i], language)
+                                     category in absent, language)
         questions.append(question)
         answers.append(answer)
+    commands, command_keys = _commands(randomizer, facts, language) if qualification else ([], [])
     queries = _bench_queries(randomizer, facts, language) if bench else []
     public = {"episode": public_id, "project": namespace, "language": language, "split": split, "days": days,
               "sessions": list(sessions.values()), "events": events, "questions": questions,
-              "bench_queries": queries}
+              "bench_queries": queries, "commands": commands,
+              "replay_context": {"memory_scope": "exclusive_episode", "scope_key": public_id}}
     oracle = {"episode": public_id, "version": GENERATOR, "seed": seed, "facts": facts,
-              "answers": answers, "categories": list(categories), "split": split,
+              "answers": answers, "command_keys": command_keys, "categories": list(categories), "split": split,
               "coordination_acts": acts,
               "independence": {"seeds": [str(seed)], "facts": [digest([f["kind"], f["key"], f["value"]])
                                                                for f in facts], "source_sessions": []},
@@ -411,9 +477,12 @@ def episodes(seed, *, development, held_out, category_minimum, bench=False, purp
     """Independent streams and a unique subject namespace for each purpose and episode."""
     if not isinstance(purpose, str) or not purpose.strip() or type(category_minimum) is not int or category_minimum < 0:
         raise ValueError("invalid generator purpose or category minimum")
+    if type(seed) is not int or seed.bit_length() < 128 or seed < 0:
+        raise ValueError("supply a nonnegative master seed with at least 128 random bits")
     stream = [purpose, "structured-bench"] if bench else purpose
     randomizer = rng(seed, ["population", stream])
-    run = digest([seed, stream, GENERATOR])[:20]
+    names = rng(seed, ["project names", stream])
+    used_names = set()
     categories = list(CATEGORIES)
     outputs = []
     for split, count in (("development", development), ("held_out", held_out)):
@@ -439,24 +508,49 @@ def episodes(seed, *, development, held_out, category_minimum, bench=False, purp
                 absent[index].add(category)
         for index, group in enumerate(covered):
             private_seed = int(digest([seed, GENERATOR, stream, split, index]), 16)
-            namespace = f"{run}-{split[0]}{index + 1}"
+            namespace = f"Project-{names.getrandbits(96):024x}"
+            if namespace in used_names:
+                raise ValueError("project namespace collision")
+            used_names.add(namespace)
             lang = randomizer.choices(LANGUAGES, weights=(40, 30, 30))[0]
             outputs.append(_episode(private_seed, _id(randomizer), namespace, split, lang,
-                                    sorted(group), absent[index], bench))
+                                    sorted(group), absent[index], bench, purpose == "supplementary"))
     return outputs
 
 
-def comparative_roster(pairs, *, b2_applicable):
-    """Pre-results roster from generated questions, excluding all oracle fields."""
-    held = [public for public, _ in pairs if public["split"] == "held_out"]
-    if (set(b2_applicable) != {public["episode"] for public in held}
+def development_roster(generated, *, b2_applicable):
+    """Pre-results inventory from the generator's full development roster source."""
+    if (set(b2_applicable) != {row["episode"] for row in generated}
             or any(type(value) is not bool for value in b2_applicable.values())):
-        raise ValueError("supply the pre-results B2 fit decision for every held-out episode")
-    return [{"episode": public["episode"], "split": public["split"],
-             "b2_applicable": b2_applicable[public["episode"]],
-             "questions": {q["category"]: len(q["parts"]) for q in public["questions"]},
-             "question_ids": {q["category"]: q["id"] for q in public["questions"]}}
-            for public in held]
+        raise ValueError("supply the pre-results B2 fit decision for every development episode")
+    return [{**row, "b2_applicable": b2_applicable[row["episode"]]} for row in generated]
+
+
+def validate_question_locators(public, oracle):
+    """Check each locator in its prompt and on a distinct, captured day in the transcript."""
+    events = {row.get("id"): row for row in public["events"]}
+    transcript = {turn["capture_event"]: turn["text"] for session in public["sessions"]
+                  for turn in session["turns"] if turn.get("capture_event")}
+    checked = 0
+    for question, answer in zip([*public["questions"], *public.get("commands", [])],
+                                [*oracle["answers"], *oracle.get("command_keys", [])], strict=True):
+        for part, key in zip(question["parts"], answer["parts"], strict=True):
+            locator = events[key["locator_event"]]
+            origin = (key["near_miss_event"] if key["value"] is None
+                      else key["bundles"][0][0]["event"])
+            phrases = (part["subject_phrase"], part["field_phrase"])
+            text = locator["arguments"]["text"]
+            if (key["subject"] not in text or locator["day"] == events[origin]["day"]
+                    or transcript.get(locator["id"]) != text
+                    or any(phrase not in part["prompt"] or phrase not in text for phrase in phrases)):
+                raise ValueError("a question part lacks distinct captured locator evidence in the transcript")
+            if key["value"] is None:
+                near_miss = events[origin]["arguments"]["text"]
+                if (part["field_phrase"] not in near_miss or key["subject"] not in near_miss
+                        or transcript.get(origin) != near_miss):
+                    raise ValueError("an absence part lacks its captured near miss")
+            checked += 1
+    return checked
 
 
 def audit_sheet(pairs, *, seed, size):
@@ -466,9 +560,11 @@ def audit_sheet(pairs, *, seed, size):
         raise ValueError("audit each generator version separately")
     population = []
     for public, _ in pairs:
-        classes = {q["class"] for q in public["questions"]}
+        classes = {q["class"] for q in [*public["questions"], *public.get("commands", [])]}
         population.append(classes | {public["language"]})
-    required = set(LANGUAGES) | set(CLASSES)
+    required = set(LANGUAGES) | {cls for _, cls in CATEGORIES.values()}
+    if any(public.get("commands") for public, _ in pairs):
+        required.add("mutating_command")
     selected = set()
     for label in sorted(required):
         options = [i for i, labels in enumerate(population) if label in labels]
@@ -484,7 +580,8 @@ def audit_sheet(pairs, *, seed, size):
         public, oracle = pairs[index]
         episodes_by_id[public["episode"]] = public
         event_by_id = {event["id"]: event for event in public["events"]}
-        for question, key in zip(public["questions"], oracle["answers"], strict=True):
+        for question, key in zip([*public["questions"], *public.get("commands", [])],
+                                 [*oracle["answers"], *oracle.get("command_keys", [])], strict=True):
             spans = []
             for span in key["spans"]:
                 text = event_by_id[span["event"]]["arguments"]["text"].encode()
@@ -542,16 +639,23 @@ def write_stores(public_dir, oracle_dir, pairs, *, questions_dir, seed, configur
     public_dir.mkdir(mode=0o700)
     oracle_dir.mkdir(mode=0o700)
     questions_dir.mkdir(mode=0o700)
-    available, approved_questions, assessed = [], [], []
+    available, approved_questions, assessed, development = [], [], [], []
     for public, oracle in pairs:
+        validate_question_locators(public, oracle)
         leak = check_leaks(public, oracle)
         assessed.append({"reference": oracle, "public_digest": digest(public), "leak": leak,
                          **({"void_input": public} if leak["void"] else {})})
+        if public["split"] == "development":
+            development.append({"episode": public["episode"], "split": "development",
+                                "void": leak["void"],
+                                "questions": {q["category"]: len(q["parts"]) for q in public["questions"]},
+                                "question_ids": {q["category"]: q["id"] for q in public["questions"]}})
         if not leak["void"]:
-            fields = ("questions", "bench_queries")
+            fields = ("questions", "bench_queries", "commands")
             available.append({name: value for name, value in public.items() if name not in fields})
             approved_questions.append({"episode": public["episode"], **{name: public[name] for name in fields}})
     write(oracle_dir / "oracle.json", {"version": GENERATOR, "seed": seed,
-                                       "configuration": configuration, "episodes": assessed})
+                                       "configuration": configuration, "episodes": assessed,
+                                       "development_roster_source": development})
     write(public_dir / "episodes.json", available)
     write(questions_dir / "questions.json", approved_questions)

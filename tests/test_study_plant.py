@@ -24,8 +24,8 @@ from upms.mcp import tool_args
 class PlantCases(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.pairs = plant.episodes(741, development=100, held_out=100, category_minimum=10)
-        cls.bench = plant.episodes(53, development=10, held_out=0, category_minimum=0, bench=True)
+        cls.pairs = plant.episodes((1 << 128) + 741, development=100, held_out=100, category_minimum=10)
+        cls.bench = plant.episodes((1 << 128) + 53, development=10, held_out=0, category_minimum=0, bench=True)
 
     def test_6_1_category_coverage_and_split(self):
         counts = collections.Counter(public["split"] for public, _ in self.pairs)
@@ -36,7 +36,7 @@ class PlantCases(unittest.TestCase):
                                    if episode["split"] == "held_out" for q in episode["questions"])
         self.assertEqual(set(held), set(plant.CATEGORIES))
         self.assertTrue(all(n >= 10 for n in held.values()))
-        tight = plant.episodes(7, development=0, held_out=3, category_minimum=1)
+        tight = plant.episodes((1 << 128) + 7, development=0, held_out=3, category_minimum=1)
         self.assertEqual({q["category"] for public, _ in tight for q in public["questions"]},
                          set(plant.CATEGORIES))
 
@@ -99,7 +99,10 @@ class PlantCases(unittest.TestCase):
             members = [events[span["event"]] for span in fact["thread_spans"]]
             self.assertEqual(len({event["day"] for event in members}), 4)
             name = fact["key"].rsplit("/", 1)[1]
-            self.assertTrue(all(name in event["arguments"]["text"] for event in members))
+            for event, span in zip(members, fact["thread_spans"], strict=True):
+                encoded = event["arguments"]["text"].encode()
+                statement = encoded[span["start_byte"]:span["end_byte"]].decode()
+                self.assertTrue(name in statement)
             self.assertIn(fact["span"], fact["thread_spans"])
 
     def test_6_9_coordination_acts_are_confirmed_actions(self):
@@ -158,11 +161,11 @@ class PlantCases(unittest.TestCase):
         self.assertGreater(min(deletions, exact, descriptive), 0)
 
     def test_10_6_555_generated_fact_sets_and_purpose_seed_disjoint(self):
-        main = plant.episodes(5, development=10, held_out=10, category_minimum=1,
+        main = plant.episodes((1 << 128) + 5, development=10, held_out=10, category_minimum=1,
                               purpose="comparative")
-        supplemental = plant.episodes(5, development=0, held_out=555, category_minimum=0,
+        supplemental = plant.episodes((1 << 128) + 5, development=0, held_out=555, category_minimum=0,
                                       purpose="supplementary")
-        bench = plant.episodes(5, development=10, held_out=10, category_minimum=1,
+        bench = plant.episodes((1 << 128) + 5, development=10, held_out=10, category_minimum=1,
                                bench=True, purpose="comparative")
         def origins(pairs):
             return {origin for _, private in pairs for field in ("seeds", "facts")
@@ -177,19 +180,77 @@ class PlantCases(unittest.TestCase):
         with self.assertRaises(ValueError):
             _identities([{**roster[0], "independence": {"seeds": ["fixture"]}}])
 
-    def test_6_6_heuristic_ceilings_on_development_fixture(self):
-        report = diagnostics.measure(self.pairs[:100])
-        self.assertEqual(report["episodes"], 100)
-        for name in diagnostics.CEILINGS:
-            global_cells = [row for row in report["cells"] if row["language"] == "all"
-                            and row["heuristic"] == name and row["category"] != diagnostics.ABSENCE]
-            self.assertTrue(global_cells and all(row["passes"] for row in global_cells), name)
+    def test_6_6_heuristics_score_parts_and_stratify_forms(self):
+        public, oracle = next((p, o) for p, o in self.pairs if any(len(q["parts"]) > 1 for q in p["questions"]))
+        report = diagnostics.measure([(public, oracle)])
+        expected = [(position, part["part"], part["subject_form"])
+                    for position, question in enumerate(public["questions"]) for part in question["parts"]]
+        self.assertEqual([(row["question_index"], row["part"], row["subject_form"])
+                          for row in report["items"]], expected)
+        self.assertTrue(all(set(row["scores"]) == set(diagnostics.CEILINGS) for row in report["items"]))
+        self.assertEqual({row["subject_form"] for row in report["cells"]}, {row[2] for row in expected})
+        self.assertEqual(sum(row["n"] for row in report["cells"] if row["heuristic"] == "nearest_value"),
+                         len(expected))
+
+    def test_6_6_all_parts_have_captured_distinct_day_locators(self):
+        cases = self.pairs + self.bench
+        parts = sum(len(q["parts"]) for public, _ in cases for q in public["questions"])
+        try:
+            checked = sum(plant.validate_question_locators(public, oracle) for public, oracle in cases)
+        except ValueError:
+            self.fail("a generated question part failed captured locator validation")
+        self.assertEqual(checked, parts)
+        absent_fields = {p["field_phrase"] for public, oracle in cases
+                         for q, a in zip(public["questions"], oracle["answers"], strict=True)
+                         if q["category"] == diagnostics.ABSENCE and a["verdict"] == "absent"
+                         for p in q["parts"]}
+        self.assertGreaterEqual(len(absent_fields), len(plant.ABSENT_FIELDS))
+
+    def test_6_6_draft_stages_share_clauses_and_approval_is_not_always_last(self):
+        signed_stages = {fact["stages"].index("signed") for _, private in self.pairs for fact in private["facts"]}
+        self.assertEqual(signed_stages, {1, 2, 3})
+        for kind in plant.KINDS:
+            for loc in (0, 1):
+                self.assertGreaterEqual(len(plant.CLAUSES[kind][loc]), 3)
+                class First:
+                    @staticmethod
+                    def choice(values):
+                        return values[0]
+                clause = plant.CLAUSES[kind][loc][0].format(key="fixture", value="example")
+                for phase in ("old", "proposal", "trial", "signed"):
+                    self.assertIn(clause, plant._phrasing(First(), kind, "fixture", phase, "example", loc))
+
+    def test_10_6_commands_only_for_qualification_with_private_live_target(self):
+        self.assertTrue(all(not public["commands"] for public, _ in self.pairs + self.bench))
+        cases = plant.episodes((1 << 128) + 101, development=8, held_out=0, category_minimum=0,
+                               purpose="supplementary")
+        for public, oracle in cases:
+            self.assertEqual(len(public["commands"]), 2)
+            self.assertEqual({key["operation"] for key in oracle["command_keys"]}, {"correct", "delete"})
+            deleted = {row["before_save"]["target_capture"] for row in public["events"] if "before_save" in row}
+            for command, answer in zip(public["commands"], oracle["command_keys"], strict=True):
+                self.assertEqual(command["class"], "mutating_command")
+                self.assertNotIn("target_capture", command)
+                self.assertNotIn(answer["target_capture"], deleted)
+            self.assertGreater(plant.validate_question_locators(public, oracle), 2)
+        recall = [q for public, _ in self.pairs for q in public["questions"]
+                  if q["category"] == "update_and_correction"]
+        self.assertTrue(recall and all(q["class"] == "recall" for q in recall))
+
+    def test_6_3_short_master_seeds_refused_and_scopes_exclusive(self):
+        with self.assertRaises(ValueError):
+            plant.episodes(31337, development=1, held_out=0, category_minimum=0)
+        scopes = [row["replay_context"] for row, _ in self.pairs]
+        self.assertEqual({scope["memory_scope"] for scope in scopes}, {"exclusive_episode"})
+        self.assertEqual(len({scope["scope_key"] for scope in scopes}), len(scopes))
 
     def test_6_10_structured_bench_targets_and_language(self):
         crossings = 0
         for public, oracle in self.bench:
             events = {row["id"]: row["arguments"]["text"] for row in public["events"]}
-            structured = sum("\n" in text for text in events.values())
+            markers = ("# Review notes", "# 评审笔记", "- Check that", "- 检查任务",
+                       "| Check |", "| 检查项 |", "```text", "09:41 INFO")
+            structured = sum(any(marker in text for marker in markers) for text in events.values())
             self.assertGreaterEqual(structured / len(events), 0.4)
             self.assertGreaterEqual(sum(q["language"] != "en" for q in public["bench_queries"]) /
                                     len(public["bench_queries"]), 0.3)
@@ -211,13 +272,13 @@ class PlantCases(unittest.TestCase):
     def test_6_3_process_and_hash_seed_stability(self):
         self.assertTrue(all(oracle["categories"] == sorted(oracle["categories"]) for _, oracle in self.pairs))
         code = ("from tools.study.plant import episodes; from tools.study.records import digest;"
-                "print(digest(episodes(45, development=5, held_out=8, category_minimum=2, bench=True)))")
+                "print(digest(episodes((1 << 128) + 45, development=5, held_out=8, category_minimum=2, bench=True)))")
         outputs = [subprocess.check_output([sys.executable, "-B", "-c", code],
                                            env={**os.environ, "PYTHONHASHSEED": value})
                    for value in ("13", "912")]
         self.assertTrue(outputs[0] == outputs[1])
         self.assertNotEqual(outputs[0].strip().decode(),
-                            digest(plant.episodes(46, development=5, held_out=8, category_minimum=2, bench=True)))
+                            digest(plant.episodes((1 << 128) + 46, development=5, held_out=8, category_minimum=2, bench=True)))
 
     def test_6_3_human_audit_self_contained_and_void(self):
         sheet = plant.audit_sheet(self.pairs, size=50, seed=109)
@@ -228,7 +289,7 @@ class PlantCases(unittest.TestCase):
         self.assertIn("### Justifying text", plant.audit_markdown(sheet))
         self.assertIn("### Statements about the same subject", plant.audit_markdown(sheet))
         self.assertEqual({row["language"] for row in sheet["items"]}, set(LANGUAGES))
-        self.assertEqual({row["question"]["class"] for row in sheet["items"]}, set(CLASSES))
+        self.assertEqual({row["question"]["class"] for row in sheet["items"]}, set(CLASSES) - {"mutating_command"})
         self.assertTrue(all(bool(row["spans"]) == (row["key"]["verdict"] == "present")
                             for row in sheet["items"]))
         with self.assertRaises(ValueError):
@@ -242,7 +303,7 @@ class PlantCases(unittest.TestCase):
 
 class IsolationCases(unittest.TestCase):
     def setUp(self):
-        self.public, self.oracle = plant.episodes(778, development=1, held_out=0, category_minimum=0)[0]
+        self.public, self.oracle = plant.episodes((1 << 128) + 778, development=1, held_out=0, category_minimum=0)[0]
         self.key = canonical(self.oracle["answers"][0])
 
     def add(self, *pieces):
@@ -254,7 +315,7 @@ class IsolationCases(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             p, o = Path(root) / "visible", Path(root) / "oracle"
             plant.write_stores(p, o, [(self.public, self.oracle)], questions_dir=Path(root) / "queries",
-                               seed=778, configuration={"fixture": True})
+                               seed=(1 << 128) + 778, configuration={"fixture": True})
             self.assertEqual(read(p / "episodes.json"), [])
             record = read(o / "oracle.json")
             self.assertTrue(record["episodes"][0]["leak"]["void"])
@@ -375,7 +436,7 @@ else:
             packet, public, oracle, run, questions = (root / name for name in
                                                      ("packet", "public", "oracle", "run", "questions"))
             raw = canonical({"purpose": "supplementary", "development": 1, "held_out": 0,
-                             "category_minimum": 0, "seed": 4})
+                             "category_minimum": 0, "seed": (1 << 128) + 4})
             packet.write_bytes(raw)
             out, err = StringIO(), StringIO()
             with redirect_stdout(out), redirect_stderr(err):
@@ -384,7 +445,7 @@ else:
             self.assertEqual(status, 0)
             self.assertFalse(out.getvalue() or err.getvalue())
             self.assertEqual(read(run / "manifest.json")["input_sha256"], hashlib.sha256(raw).hexdigest())
-            self.assertEqual(read(oracle / "oracle.json")["seed"], 4)
+            self.assertEqual(read(oracle / "oracle.json")["seed"], (1 << 128) + 4)
             self.assertFalse("seed" in read(public / "episodes.json")[0])
             self.assertNotIn("questions", read(public / "episodes.json")[0])
             self.assertIn("questions", read(questions / "questions.json")[0])

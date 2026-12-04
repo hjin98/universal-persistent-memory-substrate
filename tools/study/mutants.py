@@ -41,14 +41,15 @@ add("missing_fact_kind", "plant", "randomizer.choice(tuple(KINDS))",
     "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
 add('missing_distractor', 'plant', '"events": events, "questions": questions',
     '"events": events[:-1], "questions": questions', 'plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds')
-add('question_omitted', 'plant', 'for i, category in enumerate(categories):',
-    'for i, category in enumerate(categories[:-1]):', 'plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds')
+add("question_omitted", "plant", 'for i, category in enumerate(categories):\n        question, answer',
+    'for i, category in enumerate(categories[:-1]):\n        question, answer',
+    "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
 add("rounded_down_absence", "plant", "math.ceil(len(candidates) / 10)", "len(candidates) // 10",
     "plant.PlantCases.test_6_6_seeded_draws_and_nine_fact_kinds")
 add("raw_turn_capture", "plant", 'operation = "upms_save_note"', 'operation = "capture_turn"',
     "plant.PlantCases.test_6_6_products_match_capture_and_distractors")
-add('surface_answer_marker', 'plant', 'text=text + f" ({issue})",',
-    'text=text + f" ({issue})" + (" [reference]" if phase == "signed" else ""),', 'plant.PlantCases.test_6_6_products_match_capture_and_distractors')
+add('surface_answer_marker', 'plant', 'text=text + note + f" ({issue})",',
+    'text=text + note + f" ({issue})" + (" [reference]" if phase == "signed" else ""),', 'plant.PlantCases.test_6_6_products_match_capture_and_distractors')
 add('shared_episode_seed', 'plant', 'int(digest([seed, GENERATOR, stream, split, index]), 16)',
     'seed', 'plant.PlantCases.test_6_1_category_coverage_and_split')
 add('hash_order', 'plant', 'sorted(group), absent[index], bench',
@@ -59,8 +60,9 @@ add("bench_evidence_offsets", "plant", '"start_byte": start,', '"start_byte": 0,
     "plant.PlantCases.test_6_10_structured_bench_targets_and_language")
 add('omit_confirmed_acts', 'plant', 'if kind in tuple(KINDS)[:5]:',
     'if kind == "decision":', 'plant.PlantCases.test_6_9_coordination_acts_are_confirmed_actions')
-add('correction_requires_capture_uuid', 'plant', 'values = [previous, current] if category',
-    'values = [(fact["prior_span"]["event"], fact["prior_span"]), current] if category', 'plant.PlantCases.test_6_6_transcript_support_lifecycle_order_and_multi_session_questions')
+add("correction_requires_capture_uuid", "plant", 'value = fact["prior"] if previous else fact["value"]',
+    'value = fact["prior_span"]["event"] if previous else fact["value"]',
+    "plant.PlantCases.test_6_6_transcript_support_lifecycle_order_and_multi_session_questions")
 add('foils_use_different_subject', 'plant', 'body = _phrasing(randomizer, kind, label, phase, value, loc)',
     'body = _phrasing(randomizer, kind, label if phase == "signed" else "Other subject", phase, value, loc)', 'plant.PlantCases.test_6_6_products_match_capture_and_distractors')
 add("audit_failure_ignored", "plant", '"void_version": bool(failures)', '"void_version": False',
@@ -112,8 +114,9 @@ add("resample_count", "analysis", "RESAMPLES = 10000", "RESAMPLES = 9999",
     "analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe")
 add('no_acceleration', 'analysis', 'correction = 1 - acceleration * adjusted',
     'correction = 1', 'analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe')
-add('constant_interval_missing', 'analysis', 'result.update(interval=[mean, mean], reason="degenerate",',
-    'result.update(interval=None, reason="missing",', 'analysis.ComparativeCases.test_6_6_degenerate_differences')
+add("constant_interval_fabricated", "analysis", 'result["reason"] = "zero_jackknife_variation"',
+    'result.update(interval=[mean, mean], reason="degenerate", exact_interval=[[mean, 1]] * 2)',
+    "analysis.ComparativeCases.test_6_6_degenerate_differences")
 add("touching_zero_passes", "analysis", "interval[0] > 0 and all(", "interval[0] >= 0 and all(",
     "analysis.ComparativeCases.test_6_6_gate_interval_touching_zero")
 add("ignore_best_baseline_regression", "analysis", 'row["shown"] for row in category_reports.values()',
@@ -209,15 +212,14 @@ add("r1_some_tied_baseline_enough", "analysis", "all(x is not None and x <= Frac
     "analysis.ComparativeCases.test_6_6_full_baseline_ties_use_totals_and_all_bounds")
 add("r1_missing_episodes_ignored", "analysis", "complete = not missing and not any(", "complete = not any(",
     "analysis.ComparativeCases.test_6_6_missing_frozen_episode_prevents_pass")
-add("r1_full_b2_ignored", "analysis", 'if result["n"] == population and population]',
-    'if system != "B2" and result["n"] == population and population]',
+add("r1_full_b2_ignored", "analysis", 'full.append("B2")', "pass",
     "analysis.ComparativeCases.test_6_6_fully_applicable_b2_can_block")
 add("r1_abstained_scores_success", "analysis", 'SUCCESS = {"correct_grounded", "correct_abstention"}',
     'SUCCESS = {"correct_grounded", "correct_abstention", "abstained"}',
     "analysis.ComparativeCases.test_6_6_abstained_is_not_correct_abstention")
-add("r1_development_rows_allowed", "analysis", 'if (item["split"] != "held_out" or type(item["invariants_pass"]) is not bool',
+add("r2_held_out_rows_allowed", "analysis", 'if (item["split"] != "development" or type(item["invariants_pass"]) is not bool',
     'if (type(item["invariants_pass"]) is not bool',
-    "analysis.ComparativeCases.test_6_6_development_rows_rejected")
+    "analysis.ComparativeCases.test_6_6_held_out_rows_rejected")
 add("r1_unequal_question_weights", "analysis",
     "sum(categories.values()) * (6 // len(categories)) if categories else None",
     "max(categories.values()) * 6 if categories else None",
@@ -241,8 +243,9 @@ add("r1_facts_always_direct", "plant", 'role = randomizer.choice(("user", "assis
 add("r1_facts_always_first_value", "plant", 'value = KINDS[kind][loc][option]',
     'value = KINDS[kind][loc][0 if phase == "signed" else option]',
     "plant.PlantCases.test_6_6_planted_role_and_value_vary")
-add("r1_partial_b2_hides_full_regression", "analysis", 'intervals = [_interval(results[system]) for system in full]',
-    'intervals = [_interval(results[system]) for system in ["B2"] if results[system]["n"]]',
+add("r1_partial_b2_hides_full_regression", "analysis",
+    'intervals = [_interval(results[system]) if complete_category else None for system in full]',
+    'intervals = [_interval(results["B2"])] if results["B2"]["n"] else []',
     "analysis.ComparativeCases.test_6_6_partial_b2_cannot_hide_full_b1_regression")
 add("r1_strict_bias_ties", "analysis", "rank = (2 * less + tied) / (2 * RESAMPLES)", "rank = less / RESAMPLES",
     "analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe")
@@ -278,6 +281,49 @@ add("r1_only_first_root_protected", "isolation", "for private in protected):", "
     "plant.IsolationCases.test_6_3_process_boundary_all_three_roles")
 add("r1_audit_duplicates_transcripts", "plant", 'items.append({"episode": public["episode"],',
     'items.append({"episode": public,', "plant.PlantCases.test_6_3_human_audit_self_contained_and_void")
+
+
+add("r2_locator_only_in_dialogue", "plant",
+    'text=text + note + f" ({issue})",', 'text=text + f" ({issue})",',
+    "plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators")
+add("r2_approval_always_last", "plant", "randomizer.shuffle(phases)", "pass",
+    "plant.PlantCases.test_6_6_draft_stages_share_clauses_and_approval_is_not_always_last")
+add("r2_one_kind_for_all_competitors", "plant", "randomizer.choice(CLAUSES[kind][loc])",
+    'randomizer.choice(CLAUSES["decision"][loc])',
+    "plant.PlantCases.test_6_6_draft_stages_share_clauses_and_approval_is_not_always_last")
+add("r2_parts_collapsed", "diagnostics",
+    'for part, expected in zip(question["parts"], key["parts"], strict=True):',
+    'for part, expected in zip(question["parts"][:1], key["parts"][:1], strict=True):',
+    "plant.PlantCases.test_6_6_heuristics_score_parts_and_stratify_forms")
+add("r2_absence_near_miss_omitted", "plant", 'if phase in {"old", "proposal"}:',
+    'if phase == "old":', "plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators")
+add("r2_absence_repeated_field", "plant", "randomizer.sample(range(len(ABSENT_FIELDS)), width)",
+    "[0] * width", "plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators")
+add("r2_compare_label_qualifying", "analysis", '"result_kind": "development", "qualification_allowed": False',
+    '"result_kind": "qualification", "qualification_allowed": True',
+    "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
+add("r2_claimed_qualification_allowed", "qualification",
+    'if record.get("analysis_use") != "development" or record.get("qualification_allowed", False) is not False:',
+    "if False:", "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
+add("r2_roster_can_be_curated", "qualification",
+    'or len(source["episodes"]) != 100\n            or [row["reference"]["episode"] for row in source["episodes"]] !=\n            [row["episode"] for row in generated]',
+    'or len(source["episodes"]) < 100',
+    "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
+add("r2_reused_question_identity", "qualification", 'or question_ids.intersection(ids.values())',
+    "or False", "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
+add("r2_replace_preregistered_results", "qualification",
+    'write(Path(root) / "results.json", {"registration_digest": registration_digest, "episodes": episodes})',
+    '(Path(root) / "results.json").write_bytes(canonical({"registration_digest": registration_digest, "episodes": episodes}))',
+    "analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot")
+add("r2_correction_recall_mislabeled", "plant", '"update_and_correction": ("correction", "recall")',
+    '"update_and_correction": ("correction", "mutating_command")',
+    "plant.PlantCases.test_10_6_commands_only_for_qualification_with_private_live_target")
+add("r2_short_seed_accepted", "plant", "or seed.bit_length() < 128", "",
+    "plant.PlantCases.test_6_3_short_master_seeds_refused_and_scopes_exclusive")
+add("r2_fact_scopes_shared", "plant", '"scope_key": public_id', '"scope_key": "shared"',
+    "plant.PlantCases.test_6_3_short_master_seeds_refused_and_scopes_exclusive")
+add("r2_whole_record_cost_ignored", "kstar", "total += min(separate, self.full_record_tokens[record])",
+    "total += separate", "kstar.KStarCases.test_6_4_whole_record_may_be_cheaper_than_disjoint_slices")
 
 
 class ChangedLoader(importlib.machinery.SourceFileLoader):

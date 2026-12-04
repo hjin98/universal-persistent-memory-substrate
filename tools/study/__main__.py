@@ -36,6 +36,8 @@ OPERATIONS = {
     "kstar": _kstar, "kstar-inventory": kstar.inventory, "kstar-sample": kstar.second_sample,
     "kstar-disagreement": kstar.disagreement,
     "compare": analysis.comparative, "calibration": analysis.calibration,
+    "register-comparison": qualification.register_comparison,
+    "submit-comparison": qualification.submit_comparison,
     "calibration-rates": qualification.calibration_rates, "check-freeze": qualification.freeze,
     "declaration-sample": reports.declaration_sample, "declaration-report": reports.declaration_report,
     "judge-sample": reports.judge_sample, "judge-report": reports.judge_report,
@@ -53,9 +55,11 @@ def _adapter(name):
 
 
 def _generate(packet, public_dir, oracle_dir, questions_dir):
-    # Fixed comparative population; supplementary bench/qualification sizes come from a plan.
+    # Held-out generation for the CLI stays disabled while the method is open.
+    if packet.get("held_out", 0):
+        raise ValueError("SC-D205-R3-01 open: CLI generation is development only")
     if packet["purpose"] == "comparative":
-        sizes = {"development": 100, "held_out": 100, "category_minimum": 10, "bench": False}
+        sizes = {"development": 100, "held_out": 0, "category_minimum": 10, "bench": False}
     elif packet["purpose"] in {"bench", "supplementary"}:
         sizes = {key: packet[key] for key in ("development", "held_out", "category_minimum")}
         sizes["bench"] = packet["purpose"] == "bench"
@@ -89,9 +93,12 @@ def main(argv=None):
         isolation.separate(args.public, run)
         isolation.separate(args.oracle, run)
         isolation.separate(args.questions, run)
+    development = ({"result_kind": "development", "qualification_allowed": False,
+                    "open_issue": "SC-D205-R3-01"} if args.action == "compare" else {})
     run.mkdir(mode=0o700)
     write(run / "manifest.json", {
         "operation": args.action, "version": VERSION, "input_sha256": hashlib.sha256(raw).hexdigest(),
+        **development,
         "python": sys.version.split()[0], "adapter": getattr(args, "adapter", None),
         "implementation": {file.name: hashlib.sha256(file.read_bytes()).hexdigest()
                            for file in sorted(Path(__file__).resolve().parent.glob("*.py"))},
@@ -116,8 +123,6 @@ def main(argv=None):
         elif args.action == "lineage-assess":
             result = qualification.Lineage(packet["root"]).assess(packet["number"], packet["rows"])
         else:
-            if args.action == "compare" and len(packet["freeze_record"]["comparative_roster"]) != 100:
-                raise ValueError("the comparative procedure requires 100 frozen episodes")
             if args.action == "kstar":
                 packet["adapter"] = _adapter(args.adapter)
                 journal = run / "attempts"
@@ -134,7 +139,7 @@ def main(argv=None):
         write(run / "result.json", result)
     except Exception as error:
         # A run manifest shows its failure. Do not print input fragments in a diagnostic.
-        write(run / "failure.json", {"error_type": type(error).__name__})
+        write(run / "failure.json", {"error_type": type(error).__name__, **development})
         print("study command failed; consult the private run record", file=sys.stderr)
         return 1
     return 0

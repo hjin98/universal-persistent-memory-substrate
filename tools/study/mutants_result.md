@@ -47,7 +47,7 @@ No product witness, model, judge, human adjudication, or study ran.
 | unrecorded_disagreement | `tests.test_study_reports.JudgeCases.test_6_6_adjudicators_and_resolution_are_required` | pass | killed |
 | resample_count | `tests.test_study_analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe` | pass | killed |
 | no_acceleration | `tests.test_study_analysis.ComparativeCases.test_6_6_bca_acceleration_and_resampling_recipe` | pass | killed |
-| constant_interval_missing | `tests.test_study_analysis.ComparativeCases.test_6_6_degenerate_differences` | pass | killed |
+| constant_interval_fabricated | `tests.test_study_analysis.ComparativeCases.test_6_6_degenerate_differences` | pass | killed |
 | touching_zero_passes | `tests.test_study_analysis.ComparativeCases.test_6_6_gate_interval_touching_zero` | pass | killed |
 | ignore_best_baseline_regression | `tests.test_study_analysis.ComparativeCases.test_6_6_baseline_only_best_not_primary_baseline` | pass | killed |
 | missing_repetition_allowed | `tests.test_study_analysis.ComparativeCases.test_6_6_missing_repetition_blocks_pass` | pass | killed |
@@ -91,7 +91,7 @@ No product witness, model, judge, human adjudication, or study ran.
 | r1_missing_episodes_ignored | `tests.test_study_analysis.ComparativeCases.test_6_6_missing_frozen_episode_prevents_pass` | pass | killed |
 | r1_full_b2_ignored | `tests.test_study_analysis.ComparativeCases.test_6_6_fully_applicable_b2_can_block` | pass | killed |
 | r1_abstained_scores_success | `tests.test_study_analysis.ComparativeCases.test_6_6_abstained_is_not_correct_abstention` | pass | killed |
-| r1_development_rows_allowed | `tests.test_study_analysis.ComparativeCases.test_6_6_development_rows_rejected` | pass | killed |
+| r2_held_out_rows_allowed | `tests.test_study_analysis.ComparativeCases.test_6_6_held_out_rows_rejected` | pass | killed |
 | r1_unequal_question_weights | `tests.test_study_analysis.ComparativeCases.test_6_6_equal_weight_across_questions_in_an_episode` | pass | killed |
 | r1_resource_cap_ignored | `tests.test_study_qualification.QualificationCases.test_10_6_engine_and_token_caps_both_gate` | pass | killed |
 | r1_schedule_exceeds_five_percent | `tests.test_study_qualification.QualificationCases.test_10_6_explicit_schedule_cannot_spend_above_five_percent` | pass | killed |
@@ -114,23 +114,38 @@ No product witness, model, judge, human adjudication, or study ran.
 | r1_bench_shares_answer_word | `tests.test_study_plant.PlantCases.test_6_10_structured_bench_targets_and_language` | pass | killed |
 | r1_only_first_root_protected | `tests.test_study_plant.IsolationCases.test_6_3_process_boundary_all_three_roles` | pass | killed |
 | r1_audit_duplicates_transcripts | `tests.test_study_plant.PlantCases.test_6_3_human_audit_self_contained_and_void` | pass | killed |
+| r2_locator_only_in_dialogue | `tests.test_study_plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators` | pass | killed |
+| r2_approval_always_last | `tests.test_study_plant.PlantCases.test_6_6_draft_stages_share_clauses_and_approval_is_not_always_last` | pass | killed |
+| r2_one_kind_for_all_competitors | `tests.test_study_plant.PlantCases.test_6_6_draft_stages_share_clauses_and_approval_is_not_always_last` | pass | killed |
+| r2_parts_collapsed | `tests.test_study_plant.PlantCases.test_6_6_heuristics_score_parts_and_stratify_forms` | pass | killed |
+| r2_absence_near_miss_omitted | `tests.test_study_plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators` | pass | killed |
+| r2_absence_repeated_field | `tests.test_study_plant.PlantCases.test_6_6_all_parts_have_captured_distinct_day_locators` | pass | killed |
+| r2_compare_label_qualifying | `tests.test_study_analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot` | pass | killed |
+| r2_claimed_qualification_allowed | `tests.test_study_analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot` | pass | killed |
+| r2_roster_can_be_curated | `tests.test_study_analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot` | pass | killed |
+| r2_reused_question_identity | `tests.test_study_analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot` | pass | killed |
+| r2_replace_preregistered_results | `tests.test_study_analysis.ComparativeCases.test_6_6_comparison_registration_and_result_slot` | pass | killed |
+| r2_correction_recall_mislabeled | `tests.test_study_plant.PlantCases.test_10_6_commands_only_for_qualification_with_private_live_target` | pass | killed |
+| r2_short_seed_accepted | `tests.test_study_plant.PlantCases.test_6_3_short_master_seeds_refused_and_scopes_exclusive` | pass | killed |
+| r2_fact_scopes_shared | `tests.test_study_plant.PlantCases.test_6_3_short_master_seeds_refused_and_scopes_exclusive` | pass | killed |
+| r2_whole_record_cost_ignored | `tests.test_study_kstar.KStarCases.test_6_4_whole_record_may_be_cheaper_than_disjoint_slices` | pass | killed |
 
-**108/108 killed.** 77/77 targeted controls passed.
+**123/123 killed.** 84/84 targeted controls passed.
 
 ## Files under test
 
-- `2395f00ec341daa42717123d52ba05715099acf061f4e828449a15e662a8af95` `tools/study/__main__.py`
-- `fbc8083927ccdd248625209a62a031815474691701372e1246421159a95e3e9e` `tools/study/analysis.py`
-- `b48783bfa570f6e4d6797d095590943497d0e845cb87ad850cabc01e7dd46ef1` `tools/study/diagnostics.py`
-- `dd323995b2b73a5b43d025985026ed50e41a9c48cb5f77f3681076590d7bb6a3` `tools/study/isolation.py`
-- `498bcc025333f3cb7d9dcb37ac4a76a608981394682f56752946361572539a2b` `tools/study/kstar.py`
-- `84ab36414861bbe1abe12c9ffb786119ba23ae7b3159c6b98fb0888455828d2e` `tools/study/mutants.py`
-- `83d3393b55de94be8d8879180a51df649f181f4b2f23c87fa0166b98377a0690` `tools/study/plant.py`
-- `cf8cb677ac95a176bef95b4ca8e76a6d60ac127bcadd4efa76dce78893912eee` `tools/study/qualification.py`
-- `0040db1491422cbca14f8dc59cf301efc066647d20d1576905d2b04f6b65b8e7` `tools/study/records.py`
+- `1ab166aa829d3c8ef07a1f32e6bb440eda4e1bd7bd6c15b2b58b1805f0272215` `tools/study/__main__.py`
+- `02e2c2a7e4f74fe943441e016e4dca07eca8641c16aafc23b88c2841a68672bb` `tools/study/analysis.py`
+- `521c51ae73998e293ce2d5a51d1410e188a7a843e3d0879e07c84c27c6ebe565` `tools/study/diagnostics.py`
+- `69f029374a79e3cda815ae915e0323109f3499fd67adcab0ca690b799b2c3a73` `tools/study/isolation.py`
+- `7cf328ef9e7e770b47fe6f545248960718abf97115c9fa02a596d4be0e2d649c` `tools/study/kstar.py`
+- `cb8056b467dc836959d1d41f0063dac844d4b668ccdd18d011dfd0cdae54ffa0` `tools/study/mutants.py`
+- `6a525362e876f66e8f172f6edbef5f213e5e358cab8bb26386ae7a0fed00db2e` `tools/study/plant.py`
+- `5cda49af55711e48141e54e1865b48c6fed058200244b0515e9ca10b205e9849` `tools/study/qualification.py`
+- `f65739613abb608ef694c7b6a521b40bc78dd64c9d6f86199be643c6b42526ca` `tools/study/records.py`
 - `59d7fa864e6df46c7bbe2e09a36044efb8f873543ecece54ef59dff1c935917e` `tools/study/reports.py`
-- `9c3d4fa9b52ddbfa9525714cc056c22521927da8eb4a4702ef47b2dcbbaad772` `tests/test_study_analysis.py`
-- `e395f89f1d26d55b2a6aeb092c468d4dcebd272958f04fb57190c01964d74034` `tests/test_study_kstar.py`
-- `da419ec332bf40ea6545ff997c159509ff7abfe38596da83f6899a1924a15314` `tests/test_study_plant.py`
+- `e1d15e303fa74c3227fa18f5fb43e74bc7d0d1027deaf5c856755c8ab83e527c` `tests/test_study_analysis.py`
+- `0af671d07b70e1fee83146fd92cc8da08d1ebc684362089feb2ae2e7ac69b866` `tests/test_study_kstar.py`
+- `ea5d54cd263e2c7e894eef8829b4a2cb348ef94bee3e103c7690ac43242748f2` `tests/test_study_plant.py`
 - `7b6ed81fef8a85807034211c5a81f4650d73d1e8cd39771d6e72c9c5ad6c68ba` `tests/test_study_qualification.py`
 - `7a5422d4fb78fcb06153e911b2c8fad8e0dff540dfe67d85d9db873f794b0574` `tests/test_study_reports.py`

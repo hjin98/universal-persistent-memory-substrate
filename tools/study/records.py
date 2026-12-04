@@ -6,7 +6,7 @@ import json
 import random
 from pathlib import Path
 
-VERSION = "study/2"
+VERSION = "study/3"
 LANGUAGES = ("en", "zh", "mixed")
 CLASSES = ("orientation", "recall", "explanation", "decision_basis", "mutating_command")
 

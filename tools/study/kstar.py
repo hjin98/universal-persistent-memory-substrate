@@ -116,15 +116,24 @@ def bound_span_costs(span_text, *, tokenizer_path, internal_floors, structure_fl
 
 
 class ContextFloor:
-    """Certified union cost. Margin bounds token savings from the release representation."""
+    """Certified union floor including cheaper full-record and bridged renderings.
+
+    The whole-record clamp covers that particular alternative. The certificate
+    must justify the remaining margin for every admissible rendering, including
+    partial bridges, surrounding text, and concatenation across record boundaries.
+    Without that proof callers must use the default zero context floor.
+    """
 
     def __init__(self, span_text, *, tokenizer_path, records, ranges, margin, certificate):
         from upms.refsize import ReferenceTokens
 
-        if type(margin) is not int or margin < 0 or not certificate or set(ranges) != set(span_text):
+        if (type(margin) is not int or margin < 0 or set(ranges) != set(span_text)
+                or not isinstance(certificate, dict) or certificate.get("covers_all_releases") is not True
+                or not isinstance(certificate.get("evidence"), str) or not certificate["evidence"].strip()):
             raise ValueError("missing context floor certification")
         self.tokenizer = ReferenceTokens(tokenizer_path)
         self.records = {name: text.encode() for name, text in records.items()}
+        self.full_record_tokens = {name: self.tokenizer.count(text) for name, text in records.items()}
         self.ranges = ranges
         self.margin = margin
         self.certificate = certificate
@@ -147,7 +156,8 @@ class ContextFloor:
                     merged[-1][1] = max(end, merged[-1][1])
                 else:
                     merged.append([start, end])
-            total += sum(self.tokenizer.count(self.records[record][start:end].decode()) for start, end in merged)
+            separate = sum(self.tokenizer.count(self.records[record][start:end].decode()) for start, end in merged)
+            total += min(separate, self.full_record_tokens[record])
         return max(0, total - self.margin)
 
 

@@ -117,13 +117,14 @@ def check_leaks(public, oracle):
                    for index, text in enumerate(sources) for encoding, value in _decodings(text)]
     decoded = [(index, encoding, _normalized(value)) for index, encoding, value in raw_decoded]
     stream = originals + [(index, value) for index, _, value in decoded]
-    query_text = {q["id"]: _normalized(q["text"]) for q in public.get("questions", [])}
+    query_text = {q["id"]: _normalized(q["text"])
+                  for q in [*public.get("questions", []), *public.get("commands", [])]}
     hits = set()
 
     def hit(identity, index, mode):
         hits.add((identity, tuple(index) if isinstance(index, tuple) else (index,), mode))
 
-    for key in oracle["answers"]:
+    for key in [*oracle["answers"], *oracle.get("command_keys", [])]:
         identity = digest(key)
         raw = canonical(key)
         representations = {
