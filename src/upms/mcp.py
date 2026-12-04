@@ -99,7 +99,7 @@ TOOLS = [
          "task_ref": {}, "request_id": {}},
          "required": ["declarations"]}},
     {"name": "upms_save_checkpoint",
-     "description": "Save a checkpoint.",
+     "description": _DATA,
      "inputSchema": {"type": "object", "properties": {
          "task_ref": {}, "objective": {},
          "confirmed_work": {"type": "array", "items": {"properties": {
@@ -146,7 +146,7 @@ TOOLS = [
                            "description": "{reuse:key_id}, {supersede:revision}, or {new:{label,language}}"},
          **_WRITE_OPTIONS, **_APPROVABLE_READ}}},
     {"name": "upms_close_coordination",
-     "description": "Close coordination.",
+     "description": _DATA,
      "inputSchema": {"type": "object", "properties": {
          "revision": {}, "expected_revision": {},
          "to_status": {"enum": ["superseded", "fulfilled", "released", "withdrawn"]},
@@ -178,15 +178,14 @@ _LIFECYCLE_FIELDS = {
 }
 _INSPECTION_FIELDS = {"get_history": "logical_id", "get_evidence": "item"}
 for operation, (target, fields) in _LIFECYCLE_FIELDS.items():
-    TOOLS.append({"name": "upms_" + operation, "description": operation.replace("_", " ").capitalize(),
+    TOOLS.append({"name": "upms_" + operation, "description": _DATA,
                   "inputSchema": {"type": "object", "required": [target, *(["remove_spans"]
                                                                            if operation == "redact" else [])],
                                   "properties": {target: {}, **fields,
                                                  "expected_revision": {},
                                                  "request_id": {}, **_READ_OPTIONS}}})
 for operation, field in _INSPECTION_FIELDS.items():
-    TOOLS.append({"name": "upms_" + operation, "description": operation.replace("_", " ").capitalize()
-                  + f". Supply {field}, or approval_ref to resume. " + _DATA,
+    TOOLS.append({"name": "upms_" + operation, "description": f"Pass {field} or approval_ref. " + _DATA,
                   "inputSchema": {"type": "object",
                                   "properties": {field: {}, "min_position": {}, **_APPROVABLE_READ}}})
 
@@ -221,10 +220,14 @@ PROCEDURE = (
 
 def tools(configuration: int = 1) -> list[dict]:
     """The tool list a session sees: configuration 2 adds the search guidance (SRCH-1)."""
-    if configuration != 2:
-        return TOOLS
-    return [{**tool, "description": tool["description"] + SEARCH_GUIDANCE} if tool["name"] == "upms_search" else tool
-            for tool in TOOLS]
+    return [
+        {**tool, "description": (
+            tool["description"]
+            + ("" if _DATA in tool["description"] else " " + _DATA)
+            + (SEARCH_GUIDANCE if configuration == 2 and tool["name"] == "upms_search" else "")
+        )}
+        for tool in TOOLS
+    ]
 
 
 TOOL_OPERATIONS = {"upms_save_note": "save_note", "upms_add_rendering": "add_rendering", "upms_expand": "expand",

@@ -175,6 +175,7 @@ class Content:
     memory_ref: int | None = None
     structure_limit: int | None = None   # the answer's own structure limit, when it differs (SC-D186R-A)
     inspection_items: frozenset[str] = frozenset()  # Historical support for labels on released items.
+    spans: list[tuple[str, int, int]] = field(default_factory=list)  # Revision and UTF-8 byte interval.
 
 
 @dataclass(frozen=True)
@@ -393,7 +394,8 @@ class Delivery:
                                release_id=release_id, sizes=sizes, allowance=allowance, require_all=True,
                                hub_lines=content.hub_lines, key_offer_ref=content.key_offer_ref,
                                validate=content.validate, plan_ref=content.plan_ref,
-                               deletion_preview_ref=deletion_preview_ref, inspection_items=content.inspection_items)
+                               deletion_preview_ref=deletion_preview_ref, inspection_items=content.inspection_items,
+                               spans=content.spans)
             except (release.Overdrawn, release.Reassemble):
                 release.cancel(self.committer, held.right_id)
                 continue                                   # assembled again under the new state

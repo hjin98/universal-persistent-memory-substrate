@@ -875,15 +875,29 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             if source.record_backed and source.revision not in seen:
                 seen.add(source.revision)
                 refs.append(source.revision)
-    for _, _, sources in hits[hit_start:hit_end]:
+    spans = []
+    for line, item in zip(returned, public[start:end], strict=True):
+        if item.get("excerpt") is not None:
+            spans.append((line.sources[0].revision, 0, len(item["excerpt"].encode("utf-8"))))
+    for index, (_, _, sources, *coverage) in enumerate(hits[hit_start:hit_end], start=hit_start):
         refs.extend(ref for ref in sources if ref not in refs)
+        if coverage:
+            base, more = coverage[0]
+            if detail == "index":
+                spans.extend(base)
+            elif more != base:
+                rev, start_byte, _ = more[0]
+                excerpt = projected_hits[index]["excerpt"]
+                spans.append((rev, start_byte, start_byte + len(excerpt.encode("utf-8"))))
+            else:
+                spans.extend(base)
     calls = []
     if token is not None and operation != "expand":
         calls = [{"tool": "upms_" + operation,
                   "args": {**(continuation_args or {}), "continuation_token": token},
                   "estimated_content_ref": None}]
     return Content(text, refs, "cut" if token or partial else "complete", detail, counts, calls, result=result,
-                   hub_lines=[line.handle for line in returned] if operation != "expand" else [])
+                   hub_lines=[line.handle for line in returned] if operation != "expand" else [], spans=spans)
 
 
 def _retrieval_text(item):

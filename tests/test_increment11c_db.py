@@ -726,7 +726,7 @@ class InspectionRecovery(RecoveryFixture):
 
         def wide_second(*args):
             rows = revisions(*args)
-            for item, _ in rows:
+            for item, *_ in rows:
                 if item["revision_id"] == second:
                     item["controls"] += [{"control_id": f"fixture-control-{n:03}", "kind": "suppression",
                                           "state": "active", "time": item["committed_at"]} for n in range(25)]

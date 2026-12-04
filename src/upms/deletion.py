@@ -12,7 +12,7 @@ from psycopg.types.json import Jsonb
 from . import reconcile
 from . import authz, canonical, capture, graph, reads, release, tokens
 from .committer import request_ref
-from .delivery import CLASS_LIMITS, Content, NothingFits, render
+from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
 from .ids import is_id, new_id
 from .logged import Prepared
@@ -415,7 +415,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                     server_key, kind="continuation", tenant=tenant, principal=caller.principal,
                     scopes=[scope], position=0, bind=caller.session_id,
                     extra={"selection": selection, "offset": end, "release": release_id})
-            return render(body), NOTICE, body
+            return render(body), DATA_NOTICE + "\n" + NOTICE, body
 
         # Bound the direct-entry frame before rendering it. For an unbounded direct
         # preview, measuring every growing prefix would repeatedly serialize the page.
@@ -1043,7 +1043,7 @@ def status_page(delivery, server_key, caller, home, connection_id, process_id, a
                     server_key, kind="continuation", tenant=tenant, principal=caller.principal,
                     scopes=[scope], position=0, bind=caller.session_id,
                     extra={"status_selection": selection, "offset": end, "digest": digest})
-            return render(body), "Deletion " + summary["state"], body
+            return render(body), DATA_NOTICE + "\nDeletion " + summary["state"], body
 
         fitted = reads.fit_page(delivery.sizer, bound, start, len(entries), page)
         if fitted is None:

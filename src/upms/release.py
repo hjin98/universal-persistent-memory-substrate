@@ -192,7 +192,8 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
            sizes: Sizes | None = None, allowance: Allowance | None = None,
            require_all: bool = False, hub_lines: list[str] | None = None,
            key_offer_ref: str | None = None, validate: Callable | None = None,
-           deletion_preview_ref: str | None = None, inspection_items: frozenset[str] = frozenset()) -> dict:
+           deletion_preview_ref: str | None = None, inspection_items: frozenset[str] = frozenset(),
+           spans: tuple | list = ()) -> dict:
     """Commit the release record for ``items`` (record revisions) under ``held`` (§13.1, §13.2).
 
     Each item must still be readable by the caller at this commit; an item that
@@ -211,7 +212,7 @@ def commit(committer: Committer, held: Held, *, caller: authz.Caller, operation:
         return _internal(committer, lambda txn: _commit(txn, held, caller, operation, items, plan_ref,
                                                         release_id, sizes, allowance, require_all,
                                                         hub_lines, key_offer_ref, validate, deletion_preview_ref,
-                                                        inspection_items))
+                                                        inspection_items, spans))
     except UpmsError:
         raise
     except psycopg.Error:
@@ -222,7 +223,7 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
             plan_ref: str | None, release_id: str | None, sizes: Sizes | None,
             allowance: Allowance | None, require_all: bool, hub_lines: list[str] | None,
             key_offer_ref: str | None, validate: Callable | None, deletion_preview_ref: str | None,
-            inspection_items: frozenset[str]) -> dict:
+            inspection_items: frozenset[str], spans) -> dict:
     state, scopes, recorded, _ = _state(txn.conn, txn.tenant_id, held.right_id)
     if state != "held":
         raise UpmsError("release_revoked")
@@ -262,8 +263,9 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
         if sizes.c_ref + sizes.g_ref > left:
             raise Overdrawn(left)
     release_id = release_id or new_id()
+    write_spans = [(rev, start, end) for rev, start, end in spans if rev in released]
     _release_row(txn, release_id, sorted(scopes)[0], caller, operation, "content", released, plan_ref,
-                 sizes, allowance, hub_lines, key_offer_ref, deletion_preview_ref)
+                 sizes, allowance, hub_lines, key_offer_ref, deletion_preview_ref, write_spans)
     txn.conn.execute("UPDATE canonical.release_right SET state = 'committed', release_id = %s"
                      " WHERE right_id = %s", (release_id, held.right_id))
     return {"release_id": release_id, "released": released,
@@ -273,13 +275,15 @@ def _commit(txn: Txn, held: Held, caller: authz.Caller, operation: str, items: l
 def _release_row(txn: Txn, release_id: str, home_scope: str, caller: authz.Caller, operation: str,
                  kind: str, released: list[str], plan_ref: str | None, sizes: Sizes | None,
                  allowance: Allowance | None, hub_lines: list[str] | None = None,
-                 key_offer_ref: str | None = None, deletion_preview_ref: str | None = None) -> None:
+                 key_offer_ref: str | None = None, deletion_preview_ref: str | None = None, spans=()) -> None:
     txn.insert("record", {"revision_id": release_id, "logical_id": release_id, "kind": "release",
                           "home_scope": home_scope, "owner": caller.principal, "schema_version": 1,
                           "source_classes": ["M"] if caller.session_id else ["A"]})
     row = {"release_id": release_id, "principal": caller.principal, "session_id": caller.session_id,
            "operation": operation, "plan_ref": plan_ref, "released_revisions": released,
-           "entry_kind": kind}
+           "entry_kind": kind,
+           "released_spans": Jsonb([{"revision_id": rev, "bytes": [start, end]}
+                                    for rev, start, end in sorted(set(spans)) if 0 <= start < end])}
     if hub_lines:
         row["released_hub_lines"] = hub_lines
     if key_offer_ref is not None:

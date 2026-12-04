@@ -118,7 +118,7 @@ def _canonical_match(snapshot, span, atom, locator, jobs):
         text = payload[lo:hi].decode()
         lease.use(jobs.clock)
     extra = {}
-    via = "original" if matched is None else "extraction"
+    via = {"tag": "tag", "declared": "declaration", "referent": "declaration"}.get(atom.kind, "extraction")
     if span.original_revision is not None:
         inserted, original, source = jobs.render_input(conn, span)
         if matched is not None:
@@ -173,14 +173,12 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
             bindings = (tenant, scope, segment.identity)
             with lexical.statement_deadline(conn, min(lease.deadline, current.deadline), jobs.clock):
                 row = conn.execute(
-                    "SELECT b.postings, b.summary, b.statistics, r.restriction_tags FROM serving.e2_body b"
-                    " JOIN canonical.record r ON (r.tenant_id, r.revision_id) = (b.tenant_id, b.segment_id)"
+                    "SELECT b.postings, b.summary, b.statistics FROM serving.e2_body b"
                     " WHERE b.tenant_id = %s AND b.scope_id = %s AND b.segment_id = %s", bindings).fetchone()
             if row is None:
                 raise UpmsError("payload_unavailable", reason="body_missing")
-            postings, summary, stats, tags = row
-            if snapshot.caller is not None and not authz.tags_allow(snapshot.caller, tags):
-                raise UpmsError("payload_unavailable", reason="output_ineligible")
+            # Each posting is authorized by the eligible canonical span in this snapshot.
+            postings, summary, stats = row
             key = lease.use(jobs.clock)
             if summary is None or stats is None or (index.digest(summary), index.digest(stats)) != (
                     segment.summary_ref, segment.stats_ref):
