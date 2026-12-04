@@ -55,8 +55,10 @@ BEGIN
   CLUSTER serving.e1_body USING e1_body_pkey;
   CLUSTER serving.e2_body USING e2_body_pkey;
   CLUSTER serving.a_body USING a_body_pkey;
-  -- CLUSTER records as relfrozenxid the cutoff below which it dropped removed rows.
-  -- At this transaction, nothing that was removed before it remains.
+  -- CLUSTER never sets relfrozenxid above the cutoff it dropped removed rows by, unless
+  -- an earlier one was already higher. At this transaction, nothing remains of what other
+  -- transactions removed and committed before the locks. The caller must have removed
+  -- nothing itself: CLUSTER keeps what its own transaction removed.
   RETURN NOT EXISTS (
     SELECT 1 FROM pg_class WHERE relfrozenxid <> own::xid AND oid IN (
       'canonical.key_inventory'::regclass, 'upms_meta.lifecycle_stage'::regclass,
