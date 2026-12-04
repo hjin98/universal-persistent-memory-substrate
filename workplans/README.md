@@ -646,6 +646,17 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Retrieval_Bench_Plan_Candidate_1_3_Change_History.md` | Change map | Bench plan 1.2 → 1.3 |
 | `UPMS_Review_Request_D205_Package_Independent.md` | Review request (to Astra) | The D-205 package: six candidate texts |
 | `UPMS_D205_Package_Independent_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D2 1.15; **NO-PASS** for D4 0.70 with evidence 1.72 and bench plan 1.3, and for core and annex 6.31: SC-D205-01 (hidden-key exception too wide), SC-D205-02 (non-retention against recorded plans), F-D205-01 to -07 |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_71.md` | D4 specification candidate | D4 0.71: repairs Astra's review of 0.70; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_71_Change_History.md` | Change map | D4 0.70 → 0.71 |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_73.md` | Evidence specification candidate | Evidence 1.73: repairs Astra's review of 1.72; §6.6's baselines, ties and constant samples; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_73_Change_History.md` | Change map | Evidence 1.72 → 1.73 |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_4.md` | Bench plan candidate | Names D4 0.71's contracts; proposed, review requested |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_4_Change_History.md` | Change map | Bench plan 1.3 → 1.4 |
+| `UPMS_Architecture_Manual_Review_Candidate_6_32.md` | Core candidate (proposed D3) | Core 6.32: SC-D205-01 repaired in §5.4; proposed, review requested |
+| `UPMS_Architecture_Manual_Candidate_6_32_Change_History.md` | Change history A.42 | Core 6.31 → 6.32 |
+| `UPMS_Architecture_Manual_Review_Candidate_6_32_Annex_Retrieval_Scale.md` | Annex candidate (proposed D3) | Retrieval annex 6.32: names core 6.32; no rule changes |
+| `UPMS_Architecture_Manual_Candidate_6_32_Annex_Retrieval_Scale_Change_History.md` | Change map | Annex 6.31 → 6.32 |
+| `UPMS_Review_Request_D205_Package_Independent_2.md` | Review request (to Astra) | The D-205 package, round two |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review.md` | Review record (Claude) | **NO-PASS** for the study machinery (16c-1, written by Sol) at `eee9807`: three High findings on the gate's baseline choice, a correction question only UPMS could answer, and a corpus one name lookup answers; 13 Medium, 2 Low; repairs with Sol |
 | `UPMS_Owner_Ratification_D4_0_69_Evidence_1_71_Increment_11d_2026-12-03.md` | Owner ratification and decision record | D-203: D4 0.69 and evidence 1.71 ratified, replacing D4 0.68 and evidence 1.70; D-204: increment 11d accepted at `6a333a8` within its stated scope (OQ24); no push, merge or tag |
 | `UPMS_Owner_Ratification_D4_0_68_Evidence_1_70_Increment_11c_2026-11-30.md` | Owner ratification and decision record | D-200: D4 0.68 and evidence 1.70 ratified, replacing D4 0.61 and evidence 1.63; D-201: increment 11c accepted at `3d58c86` within its stated scope; D-202: R-41 at the next D4 revision answers `page_over_limits` before the allowance judgment for a later row no permitted page can hold (OQ23 §3(a)); no push, merge or tag |
