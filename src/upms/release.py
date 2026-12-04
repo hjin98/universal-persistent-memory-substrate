@@ -113,6 +113,7 @@ class Allowance:
     task_key: str
     initial: int
     legacy_key: str | None = None
+    approved_content: int = 0
 
 
 class Overdrawn(Exception):
@@ -140,20 +141,23 @@ def allowance_remaining(conn: psycopg.Connection, tenant: str, session_id: str, 
         txn.conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                          (f"upms/task_allowance|{tenant}|{session_id}|{allowance.task_key}",))
     row = conn.execute("SELECT content_ref_tokens FROM canonical.task_allowance WHERE tenant_id = %s"
-                       " AND session_id = %s AND task_key = ANY(%s)"
+                       " AND session_id = %s AND task_key = ANY(%s) AND content_ref_tokens IS NOT NULL"
                        " ORDER BY (task_key = %s) DESC LIMIT 1",
                        (tenant, session_id, keys, allowance.task_key)).fetchone()
     granted = allowance.initial if row is None else row[0]
     if txn is not None:
         txn.conn.execute(
             "INSERT INTO canonical.task_allowance (tenant_id, session_id, task_key, commit_position,"
-            " committed_at, content_ref_tokens) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            " committed_at, content_ref_tokens) VALUES (%s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (tenant_id, session_id, task_key) DO UPDATE"
+            " SET content_ref_tokens = EXCLUDED.content_ref_tokens"
+            " WHERE canonical.task_allowance.content_ref_tokens IS NULL",
             (tenant, session_id, allowance.task_key, txn.position, txn.committed_at, granted))
     spent = conn.execute("SELECT coalesce(sum(coalesce(c_ref, 0) + g_ref), 0) FROM canonical.release"
                          " WHERE tenant_id = %s"
                          " AND session_id = %s AND task_key = ANY(%s)",
                          (tenant, session_id, keys)).fetchone()[0]
-    return max(0, granted - int(spent))
+    return max(0, granted - int(spent)) + allowance.approved_content
 
 
 @dataclass(frozen=True)

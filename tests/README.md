@@ -379,8 +379,7 @@ The 42 `c16b_` entries in `review_mutants.py` name their intended tests. For the
 The X23/V-66 owner-route cases have separate methods. The CLI loads a fixture TOML file and applies it through the registered handler, which checks the file digest against the daemon's loaded configuration. `c16b_no_direct_expand` targets `test_X23_V66_owner_expand_route` and fails its CLI success assertion. `c16b_wrong_evidence_route` targets `test_X23_V66_owner_evidence_route` and fails its first-operation assertion. The first PostgreSQL run at `dddff56` had a failing config fixture in their shared intended test, so the recorded kills for those two mutants require a rerun.
 
 Round one adds separate X23/V-66 methods for `set-permissions` and the routed
-partial `context` projection with `retrieval=not_evaluated`. Full retrieval
-remains with 11. The 26 `c16br1_` mutants target the repaired and strengthened
+owner `context` projection. Increment 11e adds the retrieval component and covers its two layers through MCP. The 26 `c16br1_` mutants target the repaired and strengthened
 branches above. Use the same module list as 16b with
 `UPMS_MUTANT_PREFIX=c16br1_`. The five native mutants compile from the guard
 source in the mutation workspace. Their compat, netlink and declared-role
@@ -417,7 +416,7 @@ Run the offline checks with the pinned environment and `ORT_DISABLE_TELEMETRY=1 
 | X25, X6, W-18, V-37; C-16-3–8/13–15, N-18 | `Scheduling.test_X27_A_scheduler_honors_age_span_and_lane_admission` and `Disk.test_X25_W18_A_disk_reserve_at_begin_and_publish_preserves_old_set`. A shares the ordinary and sweep lanes, respects capture priority on the ordinary lane, and rechecks reserve after staging. | 16c owes the measured 20% age-sweep share, accounting and queue trajectories. 20 owes the concurrent pilot disk and purge workload. |
 | BK-3, T156, S-1; C-3.1-2, C-5.2-28, C-9.5 | `AppliedSchema.test_A_private_staging_and_core_owned_publication` inspects migration 20 and 21 grants. Publication and scheduling tests exercise ready, unbuilt and processor-disabled states. | Restore and containment trajectories on the assembled host, public retrieval coverage, S-1 process inspection. |
 
-W-17/X31(b) still needs the 11 retrieval plan's internal-token accounting. W-27/N-27 still needs 20's frozen envelope qualification for the exact flat index. X5's large-cut and X6's age-sweep evidence remain with 16c. X27 supplies a lower-threshold scheduling stimulus in 10b. The actual 10,000-span and 60-second publication trajectory remains open.
+Search tracks and caps embedding tokens. W-17/X31(b) still requires the dedicated whole-path resource witness. W-27/N-27 still needs 20's frozen envelope qualification for the exact flat index. X5's large-cut and X6's age-sweep evidence remain with 16c. X27 supplies a lower-threshold scheduling stimulus in 10b. The actual 10,000-span and 60-second publication trajectory remains open.
 
 `review_mutants.py` registers the `c10b_` variants with exact source anchors and intended tests. Offline cases discriminate changed version identity, window/region policy, model/tokenizer digests, prefix/header rules, encryption, exact ranking, representation and threshold. Database cases discriminate committed binding, old-version exclusion, interrupted publication, scheduling, disk and processor admission, barrier filtering, physical rewrite and aborted staging cleanup. The full mutation run requires PostgreSQL and the model binding.
 
@@ -514,7 +513,7 @@ Database tests are in `tests/test_increment11a_db.py`, through the registered da
 | ORD-1 unspecified configuration refused | `Configurations.test_ORD_1_an_unspecified_configuration_is_refused_at_start` | `c11a_unspecified_configuration_accepted` |
 | SRCH-1 guidance only under configuration 2; tools fit | `Configurations.test_SRCH_1_guidance_only_under_configuration_2_and_the_tools_fit`, `test_skeleton.Tokenizer` | `c11a_guidance_always` |
 
-**Branches left for 11a-3 or 11b:** TOPK-1's distinct-chunk count against the vector-first mutant (needs more than 50 vectors), PG-1's content cut and continuation over proposals, T165's 120-item run, the full 3-month V-46 grid (11b), P-RES's declared-referent branch, DENY-1 and T148/T167 over search, X24's whole-schema check, CAP-1's internal-token cap through the daemon, ordering version 2 over real data, and every §10.6–§10.9 branch (11b).
+**Branches left for 11a-3 or 11b:** TOPK-1's distinct-chunk count against the vector-first mutant (needs more than 50 vectors), PG-1's content cut and continuation over proposals, T165's 120-item run, the full 3-month V-46 grid (11b), DENY-1 and T148/T167 over search, X24's whole-schema check, CAP-1's internal-token cap through the daemon, ordering version 2 over real data, and every §10.6–§10.9 branch (11b).
 
 #### Increment 11a round-one review repairs (written by Claude under D-147)
 
@@ -796,7 +795,7 @@ Notes on the tests:
 | F-I11AR4-01 a terminal re-issue keeps the caller's task | `OwnerD187.test_F_I11AR4_01_a_terminal_reissue_keeps_the_callers_task` | `c11a_r4a_terminal_task_dropped` |
 | F-I11AR4-04 an answer without memory text names its content parts | `OwnerD186.test_F_I11AR4_04_an_answer_without_memory_text_names_its_content_parts` | `c11a_r4a_parts_from_memory` |
 
-- **Stated, not built: F-I11AR4-02.** The escalation is a notice without an `approval_ref` until increment 16 builds `upms approve` (I-212).
+- **F-I11AR4-02.** Increment 11e adds the `approval_ref` and `upms approve` to the R-41 recovery path.
 - **Specification only.** SC-I11AR4-01 is the specification's (D4 0.54 R-35); the code already cut inside an oversized group. F-I11AR4-03 and -05 are the evidence's and the change maps'.
 - **Re-anchored.** `c11a_r10_recovery_page_size` and `c11a_d186r_escalate_without_structure` follow the changed recovery.
 - **Runs.** The affected modules: 306 tests OK (`.dev/logs/i11r_d186e_mod.log`). 21 targeted mutants were killed by their intended tests (`tests/review_mutants_result_increment_11a_d186d.md`).
@@ -999,3 +998,18 @@ After Astra's review of `b75ce99` (NO-PASS, F-11D-01 and -02):
 The F-11C-R4-02 follow-up adds `c11c_r6_overview_index_repack_from_zero`, which sizes the overview's index re-pack from the first row, for `test_R3_04_later_overview_and_context_line_controls_recovery`.
 
 Test hygiene (Owner Questions 23 §4): `EmbeddingCase` in `test_increment10b_db` registers `release_model` as a class cleanup that runs after its instance closes. It drops the class's references to the e5 model, collects them and returns the freed heap, so an embedding class no longer keeps about 1.3 GB for the rest of the process. `test_increment10b_db`, `11a_db` and `11b_db` now run whole under the suite's memory cap; 10b_db's peak is 2.0 GB.
+
+
+### Increment 11e
+
+`tests.test_increment11e_db` drives the registered daemon, the CLI's owner transport and the MCP server's JSON-RPC and send path. It uses the pinned reference tokenizer and local model fixtures. The applicable Appendix B rows are exercised through these named cases.
+
+| Cases | Exercise |
+| --- | --- |
+| T158, T166, V-50, Q3-2, C-10.6-1 and -4–8, C-20-4 | Independent task ledgers, a four-second estimate, actual bounded execution, direct approval, wrong-task and wrong-session refusals, expiry, one-time use, log replay, and a budget-limited search recovered by its plan reference |
+| CM-6, X21, T160, Q3-9(k), C-10.5-13–16, C-10.8-1 and -9 | Retrieval of an independent hit at both context layers, cited unassessed support, an uncited orientation line, and verbatim continuation with its task |
+| AC7, V-1, V-35, C-7.1-2, C-10.10-12, C-20-1 | The owner's CLI reads with a write-only/curate/manage scope entry, and a 30-item search above the agent payload bound |
+| DEC-1, T62, T163, CH-3, P-RES, T164, C-9.4-2 and -4, C-10.5-8, C-12.1-10–13 | Search decision status and three qualifications, original beside rendering, a rendering-vector proposal checked across a barrier, declared resolution, and session capture indications |
+| POS-1, SLICE-1, C-6.4-3, C-5.3-1 | A committed eligible delta position on both sides of an injected work stop, and refusal of later-slice coordination kinds through CLI and MCP |
+
+`test_skeleton.Tokenizer` measures both tool configurations against CM-7. The 11e definitions measure 1,925 and 1,951 pinned reference tokens. The procedure measures 153. The 11e mutants are registered in `review_mutants.py` with the `c11e_` prefix. Execution and coverage limits are in [the 11e mutant report](review_mutants_result_increment_11e.md).

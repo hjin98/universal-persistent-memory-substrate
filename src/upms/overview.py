@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 
-from . import authz, backup, canonical, checkpoint, coordination, outbox, reads, release, rendering, tokens
+from . import authz, backup, canonical, checkpoint, coordination, escalation, outbox, reads, release, rendering, tokens
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits
 from .errors import UpmsError
 from .ids import is_id
@@ -51,6 +51,7 @@ class Source:
     classes: tuple[str, ...]
     tags: tuple[str, ...]
     record_backed: bool = True
+    spans: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -67,11 +68,16 @@ class Line:
             if check is not None:
                 check()
             if len(sources) < LINE_SOURCE_LIMIT:
-                sources.append({"revision_id": source.revision, "classes": list(source.classes)})
+                cited = {"revision_id": source.revision, "classes": list(source.classes)}
+                if source.spans:
+                    cited.update(spans=list(source.spans), support="unassessed")
+                sources.append(cited)
             tags.update(source.tags)
             classes.update(source.classes)
         result = {"handle": self.handle, "title": self.title, "scope": self.scope, "sources": sources,
                   "tags": sorted(tags), "source_classes": sorted(classes), "stale": stale, "partial": stale}
+        if not any(source.get("spans") for source in sources):
+            result["label"] = "orientation"
         omitted = len(self.sources) - len(sources)
         if omitted:
             result["sources_omitted"] = omitted
@@ -123,6 +129,8 @@ class Projection:
         self.caller = replace(caller, route="proactive") if proactive else caller
         self.checked = {}
         self.source_meta = {}
+        self.context_checkpoint = None
+        self.checkpoint_objectives = {}
 
     def token(self, namespace, value):
         return hmac.digest(self.committer.content_key(), canonical.dumps(["hub", namespace, value]), "sha256")[:16].hex()
@@ -140,10 +148,13 @@ class Projection:
 
     def source(self, revision):
         if revision not in self.source_meta:
-            classes, tags = self.conn.execute(
-                "SELECT source_classes, restriction_tags FROM canonical.record"
-                " WHERE tenant_id = %s AND revision_id = %s", (self.tenant, revision)).fetchone()
-            self.source_meta[revision] = Source(revision, tuple(sorted(classes)), tuple(sorted(tags)))
+            classes, tags, spans = self.conn.execute(
+                "SELECT source_classes, restriction_tags, ARRAY(SELECT span_no FROM canonical.span s"
+                " WHERE (s.tenant_id, s.revision_id) = (r.tenant_id, r.revision_id) ORDER BY span_no LIMIT %s)"
+                " FROM canonical.record r WHERE tenant_id = %s AND revision_id = %s",
+                (LINE_SOURCE_LIMIT, self.tenant, revision)).fetchone()
+            self.source_meta[revision] = Source(revision, tuple(sorted(classes)), tuple(sorted(tags)),
+                                                spans=tuple(spans))
         return self.source_meta[revision]
 
     def line(self, title, scope, fields, refs, *, identity=None, bounded=True):
@@ -186,6 +197,7 @@ class Projection:
                 continue
             state = doc["task_state"]
             if state == "open" or include_closed:
+                self.checkpoint_objectives[rev] = doc["objective"]
                 fields = {"kind": "task_checkpoint", "status": state, "author": doc["author"],
                           "headings": CHECKPOINT_HEADINGS, "revision_id": rev}
                 if detail != "index":
@@ -298,7 +310,7 @@ def _accounting_check(txn, scopes, expected):
 
 
 def get(delivery, store, server_key, *, caller, connection_id, process_id, args, home_scope,
-        operation="get_overview", revision=None):
+        operation="get_overview", revision=None, jobs=None, processing=None, configuration=1, ordering=1):
     deadline = time.monotonic() + SCAN_SECONDS
     when = datetime.now(timezone.utc)
     committer = delivery.committer
@@ -340,15 +352,15 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
         elif scope is not None:
             if not is_id(scope):
                 raise UpmsError("not_found_or_unauthorized")
-            authz.require_scope(conn, caller, scope, "r")
+            authz.require_record_scope(conn, caller, scope)
             scopes = [scope]
         else:
             scopes = reads.readable_scopes(conn, tenant, caller)
             if not scopes:
-                authz.require_scope(conn, caller, home_scope, "r")
+                authz.require_record_scope(conn, caller, home_scope)
                 scopes = [home_scope]
     selection = hashlib.sha256(canonical.dumps([operation, level, detail, task_ref, revision])).hexdigest()
-    start, expected = 0, None
+    start, expected, hit_start, hit_expected, cursor, retrieval_position = 0, None, 0, None, None, None
     if page_token is not None:
         token = tokens.verify(server_key, page_token, kind="continuation", tenant=tenant,
                               principal=caller.principal, bind=caller.session_id)
@@ -357,6 +369,13 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 or type(extra.get("n")) is not int or not isinstance(extra.get("f"), str)):
             raise UpmsError("position_unsatisfied", reason="token")
         start, expected = extra["n"], extra["f"]
+        if operation == "get_context":
+            hit_start, cursor, retrieval_position = extra.get("h", 0), extra.get("c"), token.position
+            hit_expected = extra.get("g")
+            if (type(hit_start) is not int or hit_start < 0 or cursor is not None
+                    and (not isinstance(cursor, list) or len(cursor) != 3 or type(cursor[0]) is not int
+                         or not all(is_id(value) for value in cursor[1:]))):
+                raise UpmsError("position_unsatisfied", reason="token")
 
     def opaque(kind, position, extra=None):
         return tokens.issue(server_key, kind=kind, tenant=tenant, principal=caller.principal, scopes=scopes,
@@ -375,7 +394,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 state = Projection(scan, committer, store, caller, scopes, when, proactive=revision is None)
                 if revision is None:
                     for s in scopes:
-                        authz.require_scope(scan, caller, s, "r")
+                        authz.require_record_scope(scan, caller, s)
                 else:
                     authz.require(scan, caller, revision, "r")
                 snapshot, snapshot_time = scan.execute(
@@ -410,10 +429,30 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 known_total = len(lines)
                 if revision is not None and not lines:
                     raise UpmsError("not_found_or_unauthorized")
+                retrieval = None
+                if operation == "get_context":
+                    from . import search
+
+                    checkpoint_ref = state.context_checkpoint
+                    query = state.checkpoint_objectives.get(checkpoint_ref) or task_ref
+                    scan.check()
+                    started = time.monotonic()
+                    conn.execute("SELECT set_config('statement_timeout', '0', true)")
+                    cap = min(search.CLASS_CAPS["recall"][0], search.WORK_BUDGET)
+                    with escalation.engine_window(delivery, caller, task_ref, cap) as budget:
+                        retrieval = search.context_hits(
+                            conn, delivery, jobs, state.caller, query, processing,
+                            search.served(configuration, ordering), scopes,
+                            snapshot if retrieval_position is None else retrieval_position, home_scope, cursor,
+                            budget, checkpoint_ref)
+                    scan.deadline += time.monotonic() - started
             result = pack(lines, earlier, cp_cut, position, stale, start, expected, detail,
                           level, operation, selection, opaque, release_id, bound, delivery.sizer,
                           as_of=as_of, check=scan.check, budget_next_calls=budget_next_calls,
-                          restore_lines=restore_lines)
+                          restore_lines=restore_lines,
+                          continuation_args={k: v for k, v in args.items() if k != "continuation_token"},
+                          retrieval=retrieval, hit_start=hit_start, hit_expected=hit_expected, cursor=cursor,
+                          retrieval_position=snapshot if retrieval_position is None else retrieval_position)
             scan.check()
         except (ScanExpired, psycopg.errors.QueryCanceled):
             if restore_lines is None:
@@ -461,6 +500,8 @@ def assemble(state, scopes, position, projected, detail, task_ref, operation, ho
             if row[2] == state.caller.principal and (latest is None or row[4] > latest[4]):
                 latest = row
         cp_cut = latest[4] if latest is not None else None
+        if operation == "get_context" and latest is not None:
+            state.context_checkpoint = latest[0]
         if operation == "get_context" and task_ref is not None:
             lines[:0] = state.checkpoints([latest] if latest else [], detail, include_closed=True)
         else:
@@ -539,7 +580,8 @@ def _fingerprint_line(digest, value, check):
 
 def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level, operation, selection, opaque,
          release_id, bound, sizer, *, as_of=None, check=None, partial_total=None, enumerated=None,
-         budget_next_calls=(), restore_lines=()):
+         budget_next_calls=(), restore_lines=(), continuation_args=None, retrieval=None, hit_start=0,
+         cursor=None, retrieval_position=None, hit_expected=None):
     public, selected = [], []
     digest = hashlib.sha256()
     has_coordination = False
@@ -555,6 +597,15 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             _fingerprint_line(digest, item, check)
         has_coordination |= line.title == "Coordination"
     total = len(selected)
+    hits, retrieval_coverage, next_cursor = retrieval or (
+        [], {"status": "not_evaluated", "reason": "overview_scan_stopped"}, None)
+    hit_fingerprint = hashlib.sha256(canonical.dumps(
+        [(row[0]["revision_ref"], row[0].get("proposal_ref"), row[0]["selected_span"]) for row in hits]
+    )).hexdigest() if operation == "get_context" else None
+    if hit_start > len(hits) or hit_expected is not None and hit_expected != hit_fingerprint:
+        raise UpmsError("position_unsatisfied", reason="context_projection_changed")
+    if next_cursor is not None and cursor is not None and tuple(next_cursor) <= tuple(cursor):
+        next_cursor = None
     dependency_omitted = len(lines) - total
     digest.update(str(dependency_omitted).encode("ascii"))
     fingerprint = digest.hexdigest()
@@ -565,15 +616,28 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
     partial = stale or bool(dependency_omitted)
     watermark = opaque("watermark", position)
     consistent = None if stale else opaque("snapshot", position)
+    hit_snapshot = opaque("snapshot", retrieval_position) if hits else None
+    projected_hits = []
+    for row in hits:
+        item = row[0 if detail == "index" else 1]
+        projected_hits.append({**item, "exact_facts": {**item["exact_facts"], "eligible_at": hit_snapshot}})
     checkpoint_watermark = None if cp_cut is None else opaque("watermark", cp_cut)
     coverage = COVERAGE if operation != "expand" and (level == "L0" or has_coordination) else None
     coverage_chars = len(_render(restore_lines, check, limit=None)) + 32 if restore_lines else 0
 
-    def page(end, first=start, *, measure=False):
+    def page(end, first=start, *, measure=False, hit_end=hit_start, hit_first=hit_start):
         if check is not None:
             check()
-        token = None if end == total or enumerated is not None else opaque("continuation", position,
-                                                 {"s": selection, "f": fingerprint, "n": end})
+        token = None
+        if enumerated is None and (end < total or hit_end < len(hits) or next_cursor is not None):
+            fields = {"s": selection, "f": fingerprint, "n": end}
+            if operation == "get_context":
+                advance = hit_end == len(hits) and next_cursor is not None
+                if hit_end and not advance:
+                    fields.update(h=hit_end, g=hit_fingerprint)
+                if current_cursor := next_cursor if advance else cursor:
+                    fields["c"] = current_cursor
+            token = opaque("continuation", retrieval_position if operation == "get_context" else position, fields)
         counts = {"returned": end - first, "total": known_total,
                   "remaining": remaining_total - end if remaining_total is not None else None}
         if enumerated is not None:
@@ -587,7 +651,9 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                    "stale": stale, "partial": partial, "earlier_changes": earlier,
                    "release_record_ref": release_id, **counts}
         if operation == "get_context":
-            content["retrieval"] = "not_evaluated"
+            content["retrieval"] = {"items": projected_hits[hit_first:hit_end], "coverage": retrieval_coverage,
+                                    "returned": hit_end - hit_first, "omitted": len(hits) - hit_end,
+                                    "more_windows": next_cursor is not None}
         if restore_lines:
             content["restore_coverage"] = restore_lines
         text = [DATA_NOTICE]
@@ -610,16 +676,93 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
                     part = line["status"]
                 else:
                     part = f"{line['title']} [{line['handle']}] " + _line_text(line, check)
+                if operation != "expand":
+                    citations = [f"record {source['revision_id']} span {span}; support unassessed"
+                                 for source in line["sources"] for span in source.get("spans", ())]
+                    part = f"[{' | '.join(citations) if citations else 'orientation'}] {part}"
                 text_length += len(part) + 1
                 if not measure and text_length > PAGE_CHARS:
                     return None
                 text.append(part)
+            if operation == "get_context":
+                text.append(f"Retrieval: {retrieval_coverage['status']}; "
+                            f"{hit_end - hit_first} returned, {len(hits) - hit_end} omitted from this window.")
+                skipped = ", ".join(sorted({part["reason"] for part in retrieval_coverage.get("skipped", [])}))
+                if limitation := retrieval_coverage.get("reason") or skipped:
+                    text.append(f"Retrieval limitation: {limitation}.")
+                for item in projected_hits[hit_first:hit_end]:
+                    text.append(_retrieval_text(item))
             result = _render(content, check, limit=None if measure else PAGE_CHARS + coverage_chars)
         except ProjectionTooLarge:
             return None
         return result, "\n".join(text), token, counts
 
-    fit = reads.fit_page(sizer, bound, start, total, page, check=check)
+    hit_end = hit_start
+    if operation == "get_context":
+        # Meter the two components before combining them, then verify the exact
+        # serialized response against the shared bound.
+        end = start
+        hub_quota = bound // 4
+        retrieval_quota = bound - hub_quota
+        hub_size = retrieval_size = 0
+        hub_costs, retrieval_costs = [], []
+
+        def grow_hub(limit):
+            nonlocal end, hub_size
+            while end < total:
+                row = public[end]
+                size = sizer.count(_render(row, check)) + sizer.count(_line_text(row, check))
+                if hub_size + size > limit:
+                    return
+                end += 1
+                hub_size += size
+                hub_costs.append(size)
+
+        def grow_retrieval(limit):
+            nonlocal hit_end, retrieval_size
+            while hit_end < len(hits):
+                row = projected_hits[hit_end]
+                size = sizer.count(_render(row, check)) + sizer.count(_retrieval_text(row))
+                if retrieval_size + size > limit:
+                    return
+                hit_end += 1
+                retrieval_size += size
+                retrieval_costs.append(size)
+
+        grow_hub(hub_quota)
+        grow_retrieval(retrieval_quota)
+        if end in (start, total):
+            grow_retrieval(bound - hub_size)
+        if hit_end in (hit_start, len(hits)):
+            grow_hub(bound - retrieval_size)
+        fit = None
+        while end > start or hit_end > hit_start or end == total and hit_end == len(hits):
+            parts = page(end, hit_end=hit_end)
+            if parts is not None and reads.page_size(sizer, parts) <= bound:
+                fit = end, parts
+                break
+            if hit_end > hit_start and (retrieval_size > retrieval_quota or end == start):
+                hit_end -= 1
+                retrieval_size -= retrieval_costs.pop()
+            elif end > start and (hub_size > hub_quota or hit_end == hit_start):
+                end -= 1
+                hub_size -= hub_costs.pop()
+            elif hit_end > hit_start:
+                hit_end -= 1
+                retrieval_size -= retrieval_costs.pop()
+            else:
+                break
+        if fit is None:
+            candidates = [(start, hit_start + 1)] if hit_start < len(hits) else []
+            if start < total:
+                candidates.append((start + 1, hit_start))
+            for end, hit_end in candidates:
+                parts = page(end, hit_end=hit_end)
+                if parts is not None and reads.page_size(sizer, parts) <= bound:
+                    fit = end, parts
+                    break
+    else:
+        fit = reads.fit_page(sizer, bound, start, total, page, check=check)
     if fit is None:
         # Smaller-layer requests restart enumeration; their pagination identity
         # differs because they project a different set of fields.
@@ -627,13 +770,16 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         counts = {"returned": 0, "remaining": remaining_total - start if remaining_total is not None else None}
         if dependency_omitted:
             counts["omitted"] = dependency_omitted
-        need = reads.first_page_size(sizer, total, lambda end: page(end, 0, measure=True))
-        row = reads.later_page_size(sizer, start, total, lambda end: page(end, measure=True))
+        need = reads.first_page_size(sizer, total, lambda end: page(
+            end, 0, measure=True, hit_first=0, hit_end=int(bool(hits) and not total)))
+        row = reads.later_page_size(sizer, start, total, lambda end: page(
+            end, measure=True, hit_end=hit_start + int(start == total and hit_start < len(hits))))
         if detail != "index" and calls:
             try:
                 pack(lines, earlier, cp_cut, position, stale, start, None, "index", level, operation, selection,
                      opaque, release_id, 0, sizer, as_of=as_of, check=check, partial_total=partial_total,
-                     enumerated=enumerated, budget_next_calls=[], restore_lines=restore_lines)
+                     enumerated=enumerated, budget_next_calls=[], restore_lines=restore_lines,
+                     retrieval=retrieval, hit_start=hit_start, cursor=cursor, retrieval_position=retrieval_position)
             except NothingFits as index:
                 need, row = index.minimum, index.later_minimum
         raise NothingFits(calls, counts, minimum=need, later_minimum=row)
@@ -647,8 +793,30 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
             if source.record_backed and source.revision not in seen:
                 seen.add(source.revision)
                 refs.append(source.revision)
-    return Content(text, refs, "cut" if token or partial else "complete", detail, counts, result=result,
+    for _, _, sources in hits[hit_start:hit_end]:
+        refs.extend(ref for ref in sources if ref not in refs)
+    calls = []
+    if token is not None and operation != "expand":
+        calls = [{"tool": "upms_" + operation,
+                  "args": {**(continuation_args or {}), "continuation_token": token},
+                  "estimated_content_ref": None}]
+    return Content(text, refs, "cut" if token or partial else "complete", detail, counts, calls, result=result,
                    hub_lines=[line.handle for line in returned] if operation != "expand" else [])
+
+
+def _retrieval_text(item):
+    citation = item["selected_span"]
+    span = citation["span"] if citation is not None else None
+    where = f"record {span[0]} span {span[1]}" if span is not None else f"record {item['revision_ref']}"
+    attribution = item["attribution"]
+    qualifications = item.get("interpretation") or item.get("label") or "exact match"
+    if "decision" in item:
+        decision = item["decision"]
+        qualifications += "; " + "; ".join([decision["status"], *decision["labels"]])
+    return (f"[{where}; {qualifications}; source classes {','.join(item['source_classes'])}; "
+            f"{attribution['channel']} by {attribution['witness']}; support unassessed] "
+            + (item.get("excerpt") or "(source unavailable)")
+            + (" Original: " + item["original_excerpt"] if item.get("original_excerpt") else ""))
 
 
 def _line_text(line, check=None):

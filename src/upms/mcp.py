@@ -81,6 +81,7 @@ _STRING_LIST = {}
 _READ_OPTIONS = {"detail": {"enum": ["index", "excerpt", "full"]},
                  "task_ref": {}, "max_content": {},
                  "continuation_token": {}}
+_APPROVABLE_READ = {**_READ_OPTIONS, "approval_ref": {}}
 _WRITE_OPTIONS = {"declarations": _DECLARATIONS, "request_id": {},
                   "marks": {"type": "array"}, "restriction_tags": _STRING_LIST}
 
@@ -128,7 +129,7 @@ TOOLS = [
          "neighbors": {},
          "detail": {"enum": ["index", "excerpt", "full"]},
          "max_content": {}, "task_ref": {},
-         "continuation": {}}}},
+         "continuation": {}, "approval_ref": {}}}},
     {"name": "upms_explain_access",
      "description": _DATA,
      "inputSchema": {"type": "object", "properties": {
@@ -143,7 +144,7 @@ TOOLS = [
          "decision": {},
          "offer_ref": {}, "key_offer_ref": {}, "key_choice": {"type": "object",
                            "description": "{reuse:key_id}, {supersede:revision}, or {new:{label,language}}"},
-         **_WRITE_OPTIONS, **_READ_OPTIONS}}},
+         **_WRITE_OPTIONS, **_APPROVABLE_READ}}},
     {"name": "upms_close_coordination",
      "description": "Close coordination.",
      "inputSchema": {"type": "object", "properties": {
@@ -153,16 +154,17 @@ TOOLS = [
          "required": ["revision", "to_status", "declarations"]}},
     {"name": "upms_get_overview", "description": _DATA,
      "inputSchema": {"type": "object", "properties": {
-         "level": {"enum": ["L0", "L1"]}, "scope": {}, **_READ_OPTIONS}}},
+         "level": {"enum": ["L0", "L1"]}, "scope": {}, **_APPROVABLE_READ}}},
     {"name": "upms_get_context", "description": _DATA,
-     "inputSchema": {"type": "object", "properties": _READ_OPTIONS}},
+     "inputSchema": {"type": "object", "properties": _APPROVABLE_READ}},
     {"name": "upms_search", "description": _SEARCH,
      "inputSchema": {"type": "object", "properties": {
          "query_text": {}, "semantic_text": {}, "alternatives": {"type": "array"},
          "intent": {}, "consequence_class": {}, "filters": {}, "routes": {},
-         "min_position": {}, "page_size": {}, "request_id": {}, "refines_plan": {}, "plan_ref": {}, **_READ_OPTIONS}}},
+         "min_position": {}, "page_size": {}, "request_id": {}, "refines_plan": {}, "plan_ref": {},
+         "escalate": {"type": "boolean"}, **_APPROVABLE_READ}}},
     {"name": "upms_discover", "description": _DATA,
-     "inputSchema": {"type": "object", "properties": {"filters": {}, "plan_ref": {}, **_READ_OPTIONS}}},
+     "inputSchema": {"type": "object", "properties": {"filters": {}, "plan_ref": {}, **_APPROVABLE_READ}}},
 ]
 
 _LIFECYCLE_FIELDS = {
@@ -184,9 +186,9 @@ for operation, (target, fields) in _LIFECYCLE_FIELDS.items():
                                                  "request_id": {}, **_READ_OPTIONS}}})
 for operation, field in _INSPECTION_FIELDS.items():
     TOOLS.append({"name": "upms_" + operation, "description": operation.replace("_", " ").capitalize()
-                  + ". " + _DATA,
-                  "inputSchema": {"type": "object", "required": [field], "properties": {
-                      field: {}, "min_position": {}, **_READ_OPTIONS}}})
+                  + f". Supply {field}, or approval_ref to resume. " + _DATA,
+                  "inputSchema": {"type": "object",
+                                  "properties": {field: {}, "min_position": {}, **_APPROVABLE_READ}}})
 
 _DELETION_FIELDS = {
     "delete_preview": {"targets": {}, "preview_ref": {}, "detail": {}},
@@ -199,6 +201,7 @@ for operation, fields in _DELETION_FIELDS.items():
     TOOLS.append({"name": "upms_" + operation, "description": _DATA,
                   "inputSchema": {"type": "object", "properties": {
                       **fields, **({"request_id": {}} if write else {}),
+                      **({"approval_ref": {}} if operation in ("delete_preview", "deletion_status") else {}),
                       "continuation_token": {}, "max_content": {}, "task_ref": {}}}})
 
 
@@ -245,7 +248,8 @@ def tool_args(name: str, arguments: object) -> dict:
     if name in ("upms_save_note", "upms_add_rendering", "upms_save_checkpoint",
                 "upms_record_coordination", "upms_close_coordination",
                 *("upms_" + op for op in (*_LIFECYCLE_FIELDS, "delete_preview", "delete_confirm", "cancel_deletion"))) \
-            and "request_id" not in args and not (name == "upms_delete_preview" and "preview_ref" in args) \
+            and not {"request_id", "approval_ref"} & args.keys() \
+            and not (name == "upms_delete_preview" and "preview_ref" in args) \
             and not (name == "upms_record_coordination" and ("offer_ref" in args or "continuation_token" in args)):
         args["request_id"] = new_id()
     return args

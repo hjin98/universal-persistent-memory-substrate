@@ -30,7 +30,7 @@ import hashlib
 import time
 from datetime import datetime, timezone
 
-from . import analyzer, authz, embedding, index, rendering, search, tokens
+from . import analyzer, authz, embedding, escalation, index, rendering, search, tokens
 from . import restore_coverage
 from .delivery import DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
@@ -392,7 +392,7 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         if not filters_fit(delivery.sizer, filters):            # a re-issued plan's too (F-I11BR3-02)
             raise UpmsError("plan_invalid", reason="filters")
     with read_snapshot(committer.conninfo) as conn:
-        authz.require_scope(conn, caller, home_scope, "r")
+        authz.require_record_scope(conn, caller, home_scope)
         scopes = readable_scopes(conn, tenant, caller)
         if position is None:
             position = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
@@ -405,8 +405,9 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
         # current eligibility: only an eligibility change refuses a later page (F-11B-R2-02, -06).
         with read_snapshot(committer.conninfo) as conn:
             restore_lines = restore_coverage.required(restore_coverage.gap_lines, conn, tenant)
-            _, counted_scopes, rows, unknown, skipped = count(conn, committer, caller, filters, bound=position,
-                                                              within=frozenset(scopes))
+            with escalation.engine_window(delivery, caller, task_ref, _cap()) as budget:
+                _, counted_scopes, rows, unknown, skipped = count(conn, committer, caller, filters, bound=position,
+                                                                 budget=budget, within=frozenset(scopes))
         fingerprint = hashlib.sha256(render([[r["scope"], r["month"], r["kind"], r["count"]] for r in rows])
                                      .encode("utf-8")).hexdigest()
         if expected is not None and fingerprint != expected:
@@ -444,7 +445,8 @@ def discover(delivery, server_key, *, caller, connection_id, process_id, args, h
                               counted_scopes, token(end) if end < len(rows) else None, context, **coverage))
             remaining = delivery.remaining(caller, delivery.allowance(caller, task_ref))
             raise NothingFits(_recovery(need, class_limit, 0 if offset else max_content, remaining, plan_id, context),
-                              {"items": 0})
+                              {"items": 0}, replay={"tool": "upms_discover",
+                                                     "args": {"plan_ref": plan_id, "detail": detail}})
         return Content(best[1], [], "cut", detail, {"items": lo - offset},
                        [{"tool": "upms_discover", "args": {"continuation_token": token(lo), **context},
                          "estimated_content_ref": None}], result=best[0], plan_ref=plan_id)

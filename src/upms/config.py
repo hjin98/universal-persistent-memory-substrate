@@ -52,10 +52,12 @@ from .ids import is_id
 SCHEMA = 1
 DEFAULT_SCOPE_QUOTA = 10 << 30        # core 6.29 §14.2, protected payloads
 DEFAULT_ALLOCATION = 64 << 30  # profile 0.60 §3.4, D-127
+DEFAULT_TASK_ENGINE_MS = 30_000
+DEFAULT_TASK_CONTENT_REF = 50_000
 SOCKET_PATH_MAX = 107               # sun_path, including its terminating byte
 _TOP = {"schema", "tenant", "data_dir", "socket", "pg_socket_dir", "database", "pg_bin", "owner_dir",
         "service_dir", "sessions", "allocation_bytes", "embedding_model_dir", "retrieval_configuration",
-        "retrieval_ordering"}
+        "retrieval_ordering", "task_engine_ms", "task_content_ref"}
 RETRIEVAL_CONFIGURATIONS = (1, 2)    # D4 §9.7 item 6; any other value is refused at start
 RETRIEVAL_ORDERINGS = (1, 2)         # D4 §10.3 item 6: version 2 for evaluation until the bench adopts it
 _PATHS = ("data_dir", "socket", "pg_socket_dir", "pg_bin", "owner_dir", "service_dir")
@@ -87,6 +89,8 @@ class Config:
     embedding_model_dir: str | None = None
     retrieval_configuration: int = 1
     retrieval_ordering: int = 1
+    task_engine_ms: int = DEFAULT_TASK_ENGINE_MS
+    task_content_ref: int = DEFAULT_TASK_CONTENT_REF
 
     def settings(self) -> dict:
         """What a configuration revision records: every setting, and no secret."""
@@ -101,6 +105,10 @@ class Config:
             out["retrieval_configuration"] = self.retrieval_configuration
         if self.retrieval_ordering != 1:
             out["retrieval_ordering"] = self.retrieval_ordering
+        if self.task_engine_ms != DEFAULT_TASK_ENGINE_MS:
+            out["task_engine_ms"] = self.task_engine_ms
+        if self.task_content_ref != DEFAULT_TASK_CONTENT_REF:
+            out["task_content_ref"] = self.task_content_ref
         if self.capture_adapter_principal is not None:
             out["sessions"]["capture_adapter_principal"] = self.capture_adapter_principal
         return out
@@ -177,9 +185,14 @@ def parse(raw: bytes) -> Config:
     ordering = doc.get("retrieval_ordering", 1)
     if type(ordering) is not int or ordering not in RETRIEVAL_ORDERINGS:
         raise ConfigError("retrieval_ordering must be 1 or 2")
+    engine = doc.get("task_engine_ms", DEFAULT_TASK_ENGINE_MS)
+    content = doc.get("task_content_ref", DEFAULT_TASK_CONTENT_REF)
+    for field, value in (("task_engine_ms", engine), ("task_content_ref", content)):
+        if type(value) is not int or not 0 <= value <= 9_999_999_999:
+            raise ConfigError(f"{field} must be a non-negative integer of at most ten digits")
     return Config(doc["tenant"], doc["data_dir"], doc["socket"], doc["pg_socket_dir"], doc["database"],
                   doc["pg_bin"], doc["owner_dir"], doc["service_dir"], s["binding"],
-                  hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir, retrieval, ordering)
+                  hashlib.sha256(raw).hexdigest(), adapter, allocation, model_dir, retrieval, ordering, engine, content)
 
 
 def load(path: str) -> Config:
@@ -191,7 +204,8 @@ def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bi
            service_dir: str, database: str = "upms", binding: str = "conservative",
            capture_adapter_principal: str | None = None, allocation_bytes: int = DEFAULT_ALLOCATION,
            embedding_model_dir: str | None = None, retrieval_configuration: int | None = None,
-           retrieval_ordering: int | None = None) -> bytes:
+           retrieval_ordering: int | None = None, task_engine_ms: int | None = None,
+           task_content_ref: int | None = None) -> bytes:
     """The file ``upms init`` writes. Values are quoted as TOML basic strings."""
     def q(v: str) -> str:
         if any(ch in v for ch in '"\\\n\r'):
@@ -208,6 +222,9 @@ def render(*, tenant: str, data_dir: str, socket: str, pg_socket_dir: str, pg_bi
         text = f"retrieval_configuration = {int(retrieval_configuration)}\n" + text
     if retrieval_ordering is not None:
         text = f"retrieval_ordering = {int(retrieval_ordering)}\n" + text
+    for field, value in (("task_engine_ms", task_engine_ms), ("task_content_ref", task_content_ref)):
+        if value is not None:
+            text = f"{field} = {value}\n" + text
     raw = text.encode("utf-8")
     parse(raw)
     return raw

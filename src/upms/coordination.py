@@ -583,6 +583,8 @@ def record(committer, caller, scope, request_id, args, transmitter, *, processin
     semantic, unevaluated, applicable = _prepare_offer(committer, caller, scope, request_id, args, processing)
 
     def apply(txn):
+        if args.get("kind") in ("claim", "judgment", "objection"):
+            raise UpmsError("unsupported_in_slice")
         if set(args) - RECORD_FIELDS or args.get("kind") not in KINDS:
             raise _invalid("coordination")
         declarations = _declarations(txn.conn, caller, args)

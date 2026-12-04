@@ -138,9 +138,12 @@ def _default_config() -> str:
     return os.environ.get("UPMS_CONFIG") or os.path.join(_init_directories()[1], "config.toml")
 
 
-def _print_released(client, reply):
+def _print_released(client, reply, *, as_json=False):
     envelope = json.loads(reply["envelope"])
     right = reply.get("right_id")
+    if right is None and as_json:
+        print(json.dumps({"envelope": envelope, "result": None, "rendering": None}, ensure_ascii=False))
+        return int(envelope["error"] is not None)
     if envelope["error"] is not None and right is None:
         print(f"upms: refused: {envelope['error']['error']}", file=sys.stderr)
         return 1
@@ -152,7 +155,11 @@ def _print_released(client, reply):
     timer = threading.Timer(1.0, os._exit, (3,))
     timer.start()
     try:
-        print(reply["envelope"], reply["result"], reply["content"], sep="\n", flush=True)
+        if as_json:
+            print(json.dumps({"envelope": envelope, "result": json.loads(reply["result"]),
+                              "rendering": reply["content"]}, ensure_ascii=False), flush=True)
+        else:
+            print(reply["envelope"], reply["result"], reply["content"], sep="\n", flush=True)
     finally:
         timer.cancel()
     client.call("end_send", right_id=right)
@@ -432,6 +439,26 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--detail", choices=("index", "excerpt", "full"))
         p.add_argument("--max-content", type=int)
         p.add_argument("--continuation-token")
+    for command in ("search", "discover"):
+        p = sub.add_parser(command)
+        p.add_argument("--json", action="store_true")
+        p.add_argument("--filters", type=json.loads)
+        p.add_argument("--plan-ref")
+        p.add_argument("--continuation-token")
+        p.add_argument("--detail", choices=("index", "excerpt", "full"))
+        p.add_argument("--task-ref")
+        if command == "search":
+            p.add_argument("query_text", nargs="?")
+            p.add_argument("--semantic-text")
+            p.add_argument("--alternative", dest="alternatives", action="append")
+            p.add_argument("--routes", type=json.loads)
+            p.add_argument("--page-size", type=int)
+            p.add_argument("--intent")
+            p.add_argument("--consequence-class")
+            p.add_argument("--min-position")
+    p = sub.add_parser("approve")
+    p.add_argument("approval_ref")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("set-session-grant")
     p.add_argument("session_id")
     p.add_argument("--expected-revision", type=int, required=True, help="0 selects the configured default")
@@ -564,6 +591,16 @@ def main(argv: list[str] | None = None) -> int:
                         fields["continuation"] = fields.pop("continuation_token")
                     return _print_released(cl, cl.call("expand", **fields))
                 return _print_released(cl, cl.call("get_" + a.cmd, **fields))
+            elif a.cmd in ("search", "discover", "approve"):
+                fields = {k: v for k, v in vars(a).items()
+                          if k not in ("cmd", "config", "json") and v is not None}
+                if a.cmd == "approve":
+                    result = cl.call("approve", **fields)
+                    print(json.dumps(result, sort_keys=True))
+                    return 0
+                if a.cmd == "search":
+                    fields["request_id"] = new_id()
+                return _print_released(cl, cl.call(a.cmd, **fields), as_json=a.json)
             elif a.cmd == "set-session-grant":
                 grant = {right: right in a.allow for right in bootstrap.DEFAULT_SESSION_GRANT}
                 r = cl.call("set_session_grant", session_id=a.session_id, request_id=new_id(),

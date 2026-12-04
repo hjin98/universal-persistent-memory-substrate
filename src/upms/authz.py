@@ -306,6 +306,21 @@ def require_scope(conn: psycopg.Connection, caller: Caller, scope_id: str, right
         raise UpmsError("forbidden")
 
 
+def require_record_scope(conn, caller: Caller, scope_id: str) -> None:
+    """Admit a population read when scope rights or an own-record entitlement allow it."""
+    try:
+        require_scope(conn, caller, scope_id, "r")
+    except UpmsError as error:
+        if error.code not in ("forbidden", "not_found_or_unauthorized"):
+            raise
+        for revision, in conn.execute(
+                "SELECT revision_id FROM canonical.record WHERE home_scope = %s AND owner = %s",
+                (scope_id, caller.principal)):
+            if readable(conn, caller, revision):
+                return
+        raise
+
+
 def explain(conn, caller: Caller, home_scope: str, revision: str | None, detail: str) -> tuple[dict, str]:
     """Explain the same effective rights applied by the authorization path."""
     own = None

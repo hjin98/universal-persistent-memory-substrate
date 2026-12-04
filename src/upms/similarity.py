@@ -36,6 +36,16 @@ class Locator:
                 self.representation, self.version, self.rendering]
 
 
+def render_chunk(raw, start, end, edits):
+    covered = [(at, insertion) for at, insertion, span_end in edits
+               if start <= at < end or at == span_end == end]
+    parts = []
+    for at, insertion in covered:
+        parts.extend((raw[start:at], insertion.encode("utf-8")))
+        start = at
+    return b"".join((*parts, raw[start:end]))
+
+
 def vector_inputs(model, raw, revision, spans, channel, version, *, rendering=None, rendering_span=None, edits=()):
     """Yield locators and exact model inputs, with rendering bytes inserted into original chunks."""
     for chunk in chunks.split(model, raw, spans, version):
@@ -43,14 +53,7 @@ def vector_inputs(model, raw, revision, spans, channel, version, *, rendering=No
         if rendering is not None:
             if not any(number == rendering_span for number, _, _ in chunk.spans):
                 continue
-            covered = [(at, insertion) for at, insertion, span_end in edits
-                       if chunk.start <= at < chunk.end or at == span_end == chunk.end]
-            parts = []
-            start = chunk.start
-            for at, insertion in covered:
-                parts.extend((raw[start:at], insertion.encode("utf-8")))
-                start = at
-            text = b"".join((*parts, raw[start:chunk.end]))
+            text = render_chunk(raw, chunk.start, chunk.end, edits)
         yield Locator(revision, chunk.number, chunk.start, chunk.end, chunk.spans, chunk.region,
                       "rendering" if rendering else "original", version.number, rendering), text.decode(), chunk.headings
 

@@ -17,9 +17,10 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from time import monotonic as accounting_clock
+from dataclasses import dataclass, field, replace
 
-from . import analyzer, authz, coordination, embedding, eq, index, lexical, rendering, similarity, tokens
+from . import analyzer, authz, coordination, embedding, eq, escalation, index, lexical, rendering, similarity, tokens
 from . import restore_coverage
 from .delivery import DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
@@ -27,7 +28,7 @@ from .ids import is_id, new_id
 from .reads import (CAPTURE_GAP, CAPTURE_ROUTES, OBJECTION_STATEMENT, SCOPE_NOTE, _n, fit_page, read_snapshot,
                     readable_scopes, served_layer)
 
-COMPILER_VERSION = "1"
+COMPILER_VERSION = "2"
 RRF_K0 = 60                              # reciprocal rank fusion constant (D2 §6 item 2)
 
 
@@ -93,7 +94,7 @@ ARGUMENTS = {"query_text", "semantic_text", "alternatives", "intent", "consequen
              "plan_ref"}
 # A re-issue names a recorded plan and may change only its class and page size (I-212).
 REISSUE_ARGUMENTS = {"plan_ref", "consequence_class", "page_size", "min_position", "request_id", "task_ref",
-                     "max_content", "detail"}
+                     "max_content", "detail", "escalate"}
 FILTERS = {"time", "kinds", "channels", "source_classes", "languages", "archive_included"}
 ROUTE_KINDS = ("key", "path", "url", "issue", "tag", "declared")
 EXTRACTED_KINDS = ("path", "url", "issue")
@@ -376,7 +377,35 @@ def _conjunction(units):
     return terms[0] if len(terms) == 1 else lexical.And(terms)
 
 
-def compile_request(request: Request, caller: authz.Caller) -> Compiled:
+def _mention(word):
+    return word.strip(".,;:!?").casefold()
+
+
+def _declared_referents(conn, committer, caller, request, scopes):
+    if request.formula is not None:
+        return {}
+    phrases = [tuple(map(_mention, _units(text))) for text in (request.query_text, *request.alternatives)]
+    rows = conn.execute(
+        "SELECT d.revision_id, d.declaration_no, d.referent_ref, d.sealed"
+        " FROM canonical.declaration d JOIN canonical.record r USING (tenant_id, revision_id)"
+        " WHERE d.tenant_id = %s AND d.declaration_kind = 'referent' AND r.home_scope = ANY(%s)",
+        (committer.tenant_id, scopes))
+    found = {}
+    for revision, number, target, sealed in rows:
+        if not all(authz.readable(conn, caller, ref) for ref in (revision, target)):
+            continue
+        try:
+            doc = coordination._open(conn, committer, revision, f"declaration:{number}", sealed)
+        except UpmsError:
+            continue
+        alias = tuple(map(_mention, _units(doc.get("mention") or "")))
+        if alias and all(alias) and any(alias == words[i:i + len(alias)]
+                                       for words in phrases for i in range(len(words))):
+            found.setdefault(alias, set()).add(target)
+    return {alias: next(iter(refs)) for alias, refs in found.items() if len(refs) == 1}
+
+
+def compile_request(request: Request, caller: authz.Caller, declared=None) -> Compiled:
     """Deterministic compilation (§10.2): mandatory filters stay with the population; mentions
     resolve only by rule; every other mention stays unresolved and is searched lexically."""
     members, identifiers, resolved, unresolved = [], [], [], []
@@ -387,15 +416,16 @@ def compile_request(request: Request, caller: authz.Caller) -> Compiled:
             break
         units = []
         words = _units(text)
-        skip = False
+        skip_until = 0
+        names = tuple(map(_mention, words))
+        aliases = sorted(declared or {}, key=lambda alias: (-len(alias), alias))
         for index, unit in enumerate(words):
-            if skip:
-                skip = False
+            if index < skip_until:
                 continue
             word = unit.strip(".,;:!?").lower()
             following = words[index + 1].strip(".,;:!?").lower() if index + 1 < len(words) else None
             if word == "this" and following == "session" and caller.session_id is not None:
-                skip = True
+                skip_until = index + 2
                 resolved.append({"mention": f"{unit} {words[index + 1]}", "resolved_to": "calling_session",
                                  "basis": "this session", "member": name})
                 continue
@@ -412,7 +442,15 @@ def compile_request(request: Request, caller: authz.Caller) -> Compiled:
                 resolved.append({"mention": unit, "resolved_to": "calling_session", "basis": "second person",
                                  "member": name})
             else:
-                units.append(unit)
+                alias = next((a for a in aliases if names[index:index + len(a)] == a), None)
+                if alias is None:
+                    units.append(unit)
+                else:
+                    ref = declared[alias]
+                    identifiers.append(ref)
+                    skip_until = index + len(alias)
+                    resolved.append({"mention": " ".join(words[index:skip_until]), "resolved_to": ref,
+                                     "basis": "declaration", "member": name})
         if units:
             members.append(Member(name, "lexical", _conjunction(units)))
             unresolved.append(" ".join(units))
@@ -532,6 +570,8 @@ class Outcome:
     population_records: int = 0
     unavailable_records: int = 0
     watermarks: dict = field(default_factory=dict)
+    reached: int | None = None
+    capture_gaps: list[str] = field(default_factory=lambda: [CAPTURE_GAP])
 
 
 def _complete(ex) -> bool:
@@ -1175,6 +1215,13 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     out.keys = {revision: keys[revision] for revision in out.hits}
     out.discovered = sorted(out.hits, key=lambda revision: keys[revision])
     out.generation_stopped = stopped_early
+    if "work_budget" in out.events and (
+            not out.records_complete or len(snapshots) != len(scopes) or any(s.stopped for s in snapshots.values())):
+        out.reached = max(0, after[0] - 1) if after else 0
+    elif budget_block is not None or out.capped and stopped_early:
+        first_unchecked = next((key for key in items if frontier is None or key[:3] > frontier), None)
+        if first_unchecked is not None:
+            out.reached = max(0, first_unchecked[0] - 1)
 
     # BM25 over the eligible population only (reading R11-1).
     lexical_tokens = {name: _lexical_tokens(plan) for name, plan in plans.items()
@@ -1594,7 +1641,10 @@ def load_plan(conn, committer, caller, plan_id) -> Plan:
     fields, sealed = row
     text = coordination._open(conn, committer, plan_id, "plan", sealed)
     request = Request.restore(fields["request"], text)
-    return Plan(plan_id, request, compile_request(request, caller), fields)
+    declared = {tuple(map(_mention, _units(r["mention"]))): r["resolved_to"]
+                for r in text.get("resolved", []) if r["basis"] == "declaration"
+                and authz.readable(conn, caller, r["resolved_to"])}
+    return Plan(plan_id, request, compile_request(request, caller, declared), fields)
 
 
 def search(delivery, jobs, server_key, *, caller, connection_id, process_id, args, home_scope, processing,
@@ -1613,9 +1663,13 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     detail = served_layer(args.get("detail"), ("index",), "index")
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
     continuation = args.get("continuation_token")
+    if "escalate" in args and (args["escalate"] is not True or args.get("plan_ref") is None or continuation is not None):
+        raise _invalid("escalate")
     minimum = args.get("min_position")
     start, cursor, answered, expected, bound, unknown = (0, 0), None, 0, None, None, False
     floor, first_block, owed, unserved, partial, replay = None, None, False, False, False, None
+    approved = escalation.grant.get()
+    estimate = None
     if minimum is not None:
         floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)
     if continuation is not None:
@@ -1656,10 +1710,14 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             request, inherited = check(args, delivery.sizer, count), None
         else:
             request, inherited = _reissued(committer, caller, args)
-        compiled = compile_request(request, caller)
+        if args.get("escalate") is True:
+            if set(args) - {"plan_ref", "task_ref", "escalate", "request_id"} or delivery.logged is None:
+                raise _invalid("escalate")
+            approved = escalation.consume(delivery, caller, "search", task_ref, reissue, self_service=True)
         with read_snapshot(committer.conninfo) as conn:
             scopes = readable_scopes(conn, tenant, caller)
-            authz.require_scope(conn, caller, home_scope, "r")
+            authz.require_record_scope(conn, caller, home_scope)
+            compiled = compile_request(request, caller, _declared_referents(conn, committer, caller, request, scopes))
             if floor is not None:
                 reached = conn.execute("SELECT last_position FROM upms_meta.tenant WHERE tenant_id = %s",
                                        (tenant,)).fetchone()[0]
@@ -1677,36 +1735,85 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             if reissue is not None:
                 # A re-issue keeps the plan it re-issues and that plan's narrowing (I-212).
                 extra["reissue_of"] = reissue
-            extra = extra or None
+            if caller.session_id is not None:
+                estimate = escalation.estimate(conn, tenant, caller, scopes, request, compiled, delivery.sizer)
+                extra["admission"] = {"estimate": estimate, "interval": "unknown",
+                                      "note": NO_ESTIMATE + "; provisional planning allowance"}
+            if approved is not None:
+                extra["escalation"] = {"request": reissue, "estimate": approved["budget"],
+                                       "answer": "task" if approved["self_service"] else "approved"}
         plan = record_plan(committer, caller, request, compiled, home_scope, scopes, conf, extra)
     caps = CLASS_CAPS[request.consequence_class]
     class_limit = caps[2] if caller.session_id else 1 << 30
     readable = _scopes_of(committer, caller)
+    allowance = delivery.allowance(caller, task_ref)
+    engine_cap = int(1000 * min(caps[0], WORK_BUDGET))
+    engine_left = escalation.engine_remaining(delivery, caller, allowance)
+    needs_deep = estimate is not None and (
+        estimate["engine_ms"] > engine_cap or estimate["internal_tokens"] > caps[1]
+        or estimate["content_ref"] > class_limit)
+    offer = None
+    if needs_deep and request.consequence_class == "decision_basis" and approved is None and delivery.logged is not None:
+        task_left = delivery.remaining(caller, allowance)
+        fits = estimate["engine_ms"] <= engine_left and estimate["content_ref"] <= task_left
+        ref = escalation.offer(delivery, caller, home_scope, "search", task_ref, estimate, {"plan_ref": plan.plan_id},
+                               self_service=fits, ref=plan.plan_id)
+        if not fits:
+            raise UpmsError("escalation_required", estimate=estimate, approval_ref=ref)
+        offer = {"tool": "upms_search", "args": {"plan_ref": plan.plan_id, "escalate": True,
+                                                 **({"task_ref": task_ref} if task_ref is not None else {})}}
+
+    time_left = approved["budget"]["engine_ms"] if approved is not None else None
+    internal_limit = approved["budget"]["internal_tokens"] if approved is not None else caps[1]
     # The query embedding is request-local. ``execute`` computes it after the exact routes, within
     # the same engine cap, and only in the window that serves proposals (N-9; F-I11AR2-04, R10-1).
     def query(remaining):
-        return _query_vector(committer, processing, request.semantic_text or request.query_text, caps[1],
+        return _query_vector(committer, processing, request.semantic_text or request.query_text, internal_limit,
                              embedding.VERSIONS[conf.embedding], remaining=remaining)
 
     def build(bound_tokens, release_id):
+        nonlocal time_left
+        reserved = escalation.reserve_engine(
+            delivery, caller, allowance, engine_cap if time_left is None else time_left,
+            approved=approved is not None and not approved["self_service"])
+        spent = [reserved / 1000]
+        try:
+            return assemble(bound_tokens, release_id, reserved / 1000, spent)
+        finally:
+            escalation.settle_engine(delivery, caller, allowance, reserved, spent[0])
+            if time_left is not None:
+                time_left = max(0, time_left - reserved)
+
+    def assemble(bound_tokens, release_id, budget, spent):
         with read_snapshot(committer.conninfo) as conn:
+            started = accounting_clock()
+            declared = {tuple(map(_mention, _units(r["mention"]))): r["resolved_to"]
+                        for r in plan.compiled.resolved if r["basis"] == "declaration"}
+            if declared and _declared_referents(conn, committer, caller, request, readable) != declared:
+                raise UpmsError("position_unsatisfied", reason="declared_referents_changed")
             # Each build, a reassembled one too, runs under the class's whole engine cap (R10-7).
             outcome = execute(conn, committer, jobs, caller, request, plan.compiled, query, conf=conf,
                               bound=bound, cursor=cursor, answered=answered, unknown=unknown,
                               first_block=first_block, proposals_owed=owed, unserved=unserved,
-                              partial=partial, replay=replay, within=frozenset(readable))
+                              partial=partial, replay=replay, within=frozenset(readable), budget=budget)
+            outcome.versions["compiler"] = plan.fields["compiler_version"]
+            if floor is not None and outcome.reached is not None and floor.position > outcome.reached:
+                raise UpmsError("position_unsatisfied", reached=tokens.issue(
+                    server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
+                    scopes=sorted(outcome.scopes), position=outcome.reached))
+            outcome.capture_gaps = _capture_gaps(conn, tenant, caller, outcome)
             if plan.fields.get("root_plan") is not None:
                 from . import discover
                 # On execute's snapshot, after the right is held, within the plan's remaining engine
                 # time; a stop is named, never silent (F-11B-R2-02 to -04).
-                cap = min(CLASS_CAPS[request.consequence_class][0], WORK_BUDGET)
-                deadline = time.monotonic() + max(0.0, cap - outcome.elapsed)
+                deadline = time.monotonic() + max(0.0, budget - outcome.elapsed)
                 outcome.unexplored = discover.unexplored(
                     conn, committer, caller, plan.fields["root_plan"], request.filters,
                     stop=lambda _refs=(): "work_budget" if time.monotonic() >= deadline else None,
                     bound=outcome.position, within=frozenset(readable),
                     context={} if task_ref is None else {"task_ref": task_ref}, sizer=delivery.sizer)
                 outcome.skipped.extend(outcome.unexplored["skipped"])
+            spent[0] = accounting_clock() - started
             meta = _record_rows(conn, tenant, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
             ordered = order_exact(outcome.hits, meta, home_scope, conf.ordering)
             proposals = order_proposals(outcome.proposals)
@@ -1728,16 +1835,34 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             page_exact = ordered[start[0]:start[0] + request.page_size]
             texts = _page_texts(conn, jobs, outcome, page_exact,
                                 proposals[start[1]:start[1] + min(request.page_size, PROPOSALS_MAX)], delivery.sizer)
+            for hit in page_exact:
+                if meta[hit.revision]["coord_kind"] == "decision":
+                    meta[hit.revision].update(_decision_item(conn, tenant, caller, hit.revision, readable))
             suppressed = {h.revision for h in page_exact if _suppressed(conn, tenant, h.revision)}
             watermarks = {scope: {tier: None if pos is None else tokens.issue(
                 server_key, kind="watermark", tenant=tenant, principal=caller.principal, scopes=[scope], position=pos)
                 for tier, pos in tiers.items()} for scope, tiers in outcome.watermarks.items()}
             restore_lines = restore_coverage.required(restore_coverage.gap_lines, conn, tenant)
+            sensitive = declared or any("decision" in row for row in meta.values())
+            epochs = _release_epochs(conn, tenant, readable) if sensitive else None
         snapshot = tokens.issue(server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
                                 scopes=sorted(outcome.scopes), position=outcome.position)
-        return _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts,
+        content = _content(delivery, server_key, caller, plan, request, outcome, ordered, proposals, meta, texts,
                         suppressed, start, cursor, fingerprint, snapshot, watermarks, release_id, bound_tokens,
                         detail, max_content, task_ref, restore_lines)
+        if needs_deep and approved is None:
+            content.status = "budget_limited"
+        if offer is not None:
+            content.next_calls.insert(0, offer)
+        if epochs is not None:
+            from .release import Reassemble
+
+            def revalidate(txn):
+                if _release_epochs(txn.conn, tenant, readable) != epochs:
+                    raise Reassemble()
+
+            content.validate = revalidate
+        return content
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="search",
                          class_limit=class_limit, max_content=max_content, task_ref=task_ref,
@@ -1774,6 +1899,33 @@ def _scopes_of(committer, caller):
         return readable_scopes(conn, committer.tenant_id, caller)
 
 
+def _release_epochs(conn, tenant, scopes):
+    return conn.execute(
+        "SELECT scope_id, evidence_epoch, barrier_epoch FROM canonical.epoch"
+        " WHERE tenant_id = %s AND scope_id = ANY(%s) ORDER BY scope_id", (tenant, scopes)).fetchall()
+
+
+def _capture_gaps(conn, tenant, caller, outcome):
+    if caller.session_id is None:
+        return [CAPTURE_GAP]
+    rows = conn.execute(
+        "SELECT e.revision_id, e.declarations_state,"
+        " f.preceding_turn_refs = to_jsonb('unknown'::text) AND e.channel = 'captured_turn'"
+        " FROM canonical.event e JOIN canonical.record r USING (tenant_id, revision_id)"
+        " LEFT JOIN canonical.context_frame f USING (tenant_id, revision_id)"
+        " WHERE e.tenant_id = %s AND e.session_id = %s AND e.commit_position <= %s"
+        " AND r.home_scope = ANY(%s)",
+        (tenant, caller.session_id, outcome.position, outcome.scopes))
+    gaps = set()
+    for revision, declarations, unknown in rows:
+        if authz.readable(conn, caller, revision):
+            if declarations == "missing":
+                gaps.add("captured session records are missing declarations")
+            if unknown:
+                gaps.add("captured session turns have unknown preceding-turn references")
+    return [CAPTURE_GAP, *(sorted(gaps) or ["no additional session capture gaps recorded"])]
+
+
 def _suppressed(conn, tenant, revision):
     from . import lifecycle
     return lifecycle.suppressed(conn, tenant, revision)
@@ -1793,6 +1945,97 @@ def _cut(text, sizer, limit):
     piece = text[:lo]
     boundary = max(piece.rfind(" "), piece.rfind("\n"))
     return piece[:boundary] if boundary > 0 else piece
+
+
+def context_hits(conn, delivery, jobs, caller, query_text, processing, conf, scopes, position, home_scope, cursor,
+                 budget, checkpoint_ref=None):
+    """Get context candidates through the same eligible exact and similarity routes as search."""
+    if jobs is None or not query_text:
+        return [], {"status": "not_evaluated", "reason": "no_task_query" if not query_text else "retrieval_unavailable"}, None
+    committer = delivery.committer
+    request = Request(query_text, intent="task_continuation", page_size=PAGE_MAX)
+    proactive = replace(caller, route="proactive")
+    compiled = compile_request(request, proactive, _declared_referents(conn, committer, proactive, request, scopes))
+
+    def query(remaining):
+        if processing is None:
+            return None, "embedding_model", 0
+        return _query_vector(committer, processing, query_text, CLASS_CAPS["recall"][1],
+                             embedding.VERSIONS[conf.embedding], remaining=remaining)
+
+    outcome = execute(conn, committer, jobs, proactive, request, compiled, query, conf=conf,
+                      bound=position, cursor=cursor, within=frozenset(scopes), budget=budget)
+    meta = _record_rows(conn, committer.tenant_id, set(outcome.hits) | {p.locator.revision for p in outcome.proposals})
+    exact = order_exact(outcome.hits, meta, home_scope, conf.ordering)
+    proposals = order_proposals(outcome.proposals)
+    texts = _page_texts(conn, jobs, outcome, exact, proposals, delivery.sizer)
+    rows = []
+    for hit in exact:
+        if meta[hit.revision]["coord_kind"] == "decision":
+            meta[hit.revision].update(_decision_item(conn, committer.tenant_id, proactive, hit.revision, scopes))
+        item = _exact_item(hit, meta, position, outcome, texts.get(hit.revision), (),
+                           texts.get((hit.revision, "original")))
+        span = outcome.spans[_selected(hit)] if hit.revision not in outcome.coordination else None
+        rows.append((item, span, hit.revision, None))
+    for proposal in proposals:
+        locator = proposal.locator
+        item = _proposal_item(proposal, meta, texts.get(proposal.ref), outcome.versions, position,
+                              texts.get((proposal.ref, "original")))
+        span = outcome.spans.get((locator.revision, locator.spans[0][0])) if locator.spans else None
+        rows.append((item, span, locator.revision, locator.rendering))
+    hits = []
+    for item, span, revision, rendering_ref in rows:
+        if revision == checkpoint_ref:
+            continue
+        excerpt = item["excerpt"]
+        if span is not None and excerpt is not None and rendering_ref is None:
+            try:
+                from .reads import _section
+                payload = jobs.read(conn, span)
+                lo, hi = span.start, span.end
+                extent = _section(payload, lo, hi) or (max(0, lo - 160), min(len(payload), hi + 160))
+                excerpt = _cut(payload[extent[0]:extent[1]].decode("utf-8", errors="replace"),
+                               delivery.sizer, 240)
+            except UpmsError:
+                pass
+        cite = item["selected_span"]
+        ref = cite["span"][0] if cite is not None and cite["span"] else revision
+        refs = list(dict.fromkeys(r for r in (revision, ref, rendering_ref) if r is not None))
+        fields = ("revision_ref", "selected_span", "source_classes", "attribution", "modality", "act_state",
+                  "correction_or_deletion_status", "via", "interpretation", "excerpt", "original_excerpt",
+                  "decision", "proposal_ref", "label", "chunk", "representation", "rendering_ref")
+        projected = {key: item[key] for key in fields if item.get(key) is not None}
+        facts = item["exact_facts"]
+        projected["exact_facts"] = {
+            "source_integrity": facts["source_integrity"], "eligible_at": facts["eligible_at"],
+            "route_matches": [{key: match[key] for key in ("route", "representation", "match")}
+                              for match in facts["route_matches"]]}
+        projected["support"] = "unassessed"
+        hits.append((projected, {**projected, "excerpt": excerpt}, refs))
+    total = _total(outcome)
+    total["value"] -= int(checkpoint_ref in outcome.hits)
+    return hits, {"status": "complete" if outcome.complete else "partial", "exact": total,
+                  "similarity": outcome.similarity, "skipped": outcome.skipped, "events": outcome.events,
+                  "scope_note": SCOPE_NOTE}, outcome.next_cursor
+
+
+def _decision_item(conn, tenant, caller, revision, scopes):
+    status, kind, decider, authority, interval, basis = conn.execute(
+        "SELECT decision_status, decision_kind, decider, authority_basis_ref, effective_interval, basis_records"
+        " FROM canonical.coordination WHERE tenant_id = %s AND revision_id = %s",
+        (tenant, revision)).fetchone()
+    inspection = replace(caller, route="inspection")
+
+    def supported(ref):
+        row = conn.execute("SELECT home_scope FROM canonical.record WHERE tenant_id = %s AND revision_id = %s",
+                           (tenant, ref)).fetchone()
+        return row is not None and row[0] in scopes and authz.readable(conn, inspection, ref)
+
+    fields, support = coordination.decision_projection(
+        conn, tenant, None, supported, kind=kind, status=status, decider=decider, authority=authority,
+        interval=interval, basis=basis, deleted=lambda ref: authz.deleted_link(conn, inspection, ref))
+    return {"decision": {"status": fields["status"], "kind": fields["kind"], "labels": fields["labels"]},
+            "decision_sources": support}
 
 
 def _page_texts(conn, jobs, outcome, exact, proposals, sizer):
@@ -1818,6 +2061,16 @@ def _page_texts(conn, jobs, outcome, exact, proposals, sizer):
             cut = max(before.rfind(" ", 0, max(0, len(before) - 40)), 0)
             body = before[cut:].lstrip() + payload[span.start + lo:span.end].decode("utf-8", errors="replace")
         texts[hit.revision] = _cut(body, sizer, EXCERPT_TOKENS)
+        if span.original_revision is not None:
+            texts[hit.revision] = _cut(body, sizer, EXCERPT_TOKENS // 2)
+            try:
+                source = jobs.source_span(conn, span)
+                payload = jobs.read(conn, source)
+                original = payload[source.start:source.end].decode("utf-8", errors="replace")
+                texts[(hit.revision, "original")] = (_cut(original, sizer, EXCERPT_TOKENS // 2),
+                                                     [source.start, source.end])
+            except UpmsError:
+                texts[(hit.revision, "original")] = (None, None)
     for proposal in proposals:
         locator = proposal.locator
         span = outcome.spans.get((locator.revision, locator.spans[0][0])) if locator.spans else None
@@ -1825,8 +2078,22 @@ def _page_texts(conn, jobs, outcome, exact, proposals, sizer):
             payload = jobs.read(conn, span) if span is not None else None
         except UpmsError:
             payload = None
-        texts[proposal.ref] = None if payload is None else _cut(
-            payload[locator.start:locator.end].decode("utf-8", errors="replace"), sizer, EXCERPT_TOKENS)
+        excerpt = None if payload is None else payload[locator.start:locator.end].decode("utf-8", errors="replace")
+        texts[proposal.ref] = None if excerpt is None else _cut(excerpt, sizer, EXCERPT_TOKENS)
+        if locator.rendering is not None and payload is not None:
+            texts[(proposal.ref, "original")] = _cut(excerpt, sizer, EXCERPT_TOKENS // 2)
+            rendered_span = next((s for ref, s in outcome.spans.items() if ref[0] == locator.rendering), None)
+            if rendered_span is None:
+                texts[proposal.ref] = None
+                continue
+            try:
+                source = jobs.source_span(conn, rendered_span)
+                edits = [(source.start + edit["insert_at"], edit["text"], source.end)
+                         for edit in jobs.read_edits(conn, rendered_span)]
+                excerpt = similarity.render_chunk(payload, locator.start, locator.end, edits).decode("utf-8")
+                texts[proposal.ref] = _cut(excerpt, sizer, EXCERPT_TOKENS // 2)
+            except UpmsError:
+                texts[proposal.ref] = None
     return texts
 
 
@@ -1861,7 +2128,7 @@ def _common(row, *, source_integrity, snapshot, route_matches, selected_span, mo
     }
 
 
-def _exact_item(hit, meta, snapshot, outcome, text, suppressed):
+def _exact_item(hit, meta, snapshot, outcome, text, suppressed, original=None):
     row = meta.get(hit.revision, {})
     facts = [f for fs in hit.spans.values() for f in fs]
     record = outcome.coordination.get(hit.revision)
@@ -1870,7 +2137,9 @@ def _exact_item(hit, meta, snapshot, outcome, text, suppressed):
     else:
         ref = _selected(hit)
         span = outcome.spans[ref]
-        selected, span_classes = {"span": list(ref), "bytes": [span.start, span.end]}, list(span.source_classes or ())
+        extent = original[1] if original is not None else [span.start, span.end]
+        selected = {"span": list(span.citation), "bytes": extent}
+        span_classes = list(span.source_classes or ())
     via = "rendering_insertion" if all(f.get("via") == "rendering_insertion" for f in facts) else (
         "extraction" if any(f.get("route") == "structural" for f in facts) and not any(
             f.get("route") == "lexical" for f in facts) else "original")
@@ -1896,10 +2165,15 @@ def _exact_item(hit, meta, snapshot, outcome, text, suppressed):
                  "span_classes": span_classes, "via": via,
                  "interpretation": "interpretation, unconfirmed" if rendering_row else None,
                  "excerpt": text, "home_scope": hit.scope})
+    if original is not None:
+        item["original_excerpt"] = original[0]
+    if row.get("decision") is not None:
+        item["decision"] = row["decision"]
+        item["source_refs"] = row["decision_sources"]
     return item
 
 
-def _proposal_item(proposal, meta, text, versions, snapshot):
+def _proposal_item(proposal, meta, text, versions, snapshot, original=None):
     locator = proposal.locator
     row = meta.get(locator.revision, {})
     item = {"revision_ref": locator.revision, **_common(
@@ -1908,10 +2182,15 @@ def _proposal_item(proposal, meta, text, versions, snapshot):
                         "match": "similarity_only", "versions": versions}],
         selected_span={"span": [locator.revision, locator.spans[0][0]] if locator.spans else None,
                        "bytes": [locator.start, locator.end]},
-        modality=None, act_state=None)}
+        modality="interpretation" if locator.representation == "rendering" else None,
+        act_state="unconfirmed" if locator.representation == "rendering" else None)}
     item.update({"proposal_ref": proposal.ref, "label": "similarity proposal", "chunk": locator.chunk,
                  "spans": [list(s) for s in locator.spans], "representation": locator.representation,
-                 "rendering_ref": locator.rendering, "via": None, "interpretation": None, "excerpt": text})
+                 "rendering_ref": locator.rendering, "via": None,
+                 "interpretation": "interpretation, unconfirmed" if locator.representation == "rendering" else None,
+                 "excerpt": text})
+    if locator.rendering is not None:
+        item["original_excerpt"] = original
     return item
 
 
@@ -2017,8 +2296,10 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         cut = n < len(entries)
         more = next_e < len(ordered) or next_s < len(proposals)
         events = list(outcome.events) + (["page_limit"] if more and not cut else []) + (["content_cut"] if cut else [])
-        items = [_exact_item(h, meta, snapshot, outcome, texts.get(h.revision), suppressed) for h in exact]
-        items += [_proposal_item(p, meta, texts.get(p.ref), outcome.versions, snapshot) for p in props]
+        items = [_exact_item(h, meta, snapshot, outcome, texts.get(h.revision), suppressed,
+                             texts.get((h.revision, "original"))) for h in exact]
+        items += [_proposal_item(p, meta, texts.get(p.ref), outcome.versions, snapshot,
+                                 texts.get((p.ref, "original"))) for p in props]
         result = _memory_result(plan, request, outcome, snapshot, watermarks, release_id, detail, exact, props,
                                 items, total, events, cont, absent, max_content, outcome.answered)
         text = _rendering(plan, request, outcome, exact, props, items, total, events, absent)
@@ -2026,8 +2307,9 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
             result["coverage"]["restore"] = restore_lines
             text += "\n" + "\n".join(restore_lines)
         # The memory text is each item's excerpt, once in the JSON and once in the rendering (D-186).
-        memory = sum(sizer.count(item["excerpt"]) + sizer.count(json.dumps(item["excerpt"], ensure_ascii=False))
-                     for item in items if item["excerpt"] is not None)
+        memory = sum(sizer.count(text) + sizer.count(json.dumps(text, ensure_ascii=False))
+                     for item in items for text in (item["excerpt"], item.get("original_excerpt"))
+                     if text is not None)
         return render(result), text, cont, events, len(exact), len(props), memory
 
     # The structure limit of this window's own scopes (SC-D186R-A).
@@ -2043,9 +2325,14 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
 
     fit = None if max_content == 0 else fit_page(sizer, None, 0, len(entries), page, accept=accept)
     if fit is None:
-        raise NothingFits(_recovery(sizer, page, plan, request, max_content, limit, caller.session_id is not None,
-                                    bound.whole, context),
-                          {"returned": 0, "total": len(ordered)})
+        calls = _recovery(sizer, page, plan, request, max_content, limit, caller.session_id is not None,
+                          bound.whole, context)
+        replay = {"tool": "upms_search", "args": {"plan_ref": plan.plan_id, "page_size": 1}}
+        if calls and calls[0].get("call") == "escalate":
+            higher = _recovery(sizer, page, plan, request, 0, limit, True, None, context)
+            if higher:
+                replay = higher[0]
+        raise NothingFits(calls, {"returned": 0, "total": len(ordered)}, replay=replay)
     n, (result, text, cont, events, n_exact, n_props, memory) = fit
     status = "budget_limited" if limited else ("cut" if "content_cut" in events else "complete")
     counts = {"returned": n_exact, "total": total["value"], "total_status": total["status"],
@@ -2059,7 +2346,16 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         next_calls = [{"tool": "upms_search", "args": {"plan_ref": plan.plan_id, "consequence_class": larger,
                                                         **context},
                        "estimated_content_ref": None}]
-    shown = [e[1].revision if e[0] == "exact" else e[1].locator.revision for e in entries[:n]]
+    shown = []
+    for kind, hit in entries[:n]:
+        if kind == "exact":
+            shown.append(hit.revision)
+            if hit.revision not in outcome.coordination:
+                shown.append(outcome.spans[_selected(hit)].citation[0])
+        else:
+            shown.append(hit.locator.revision)
+            if hit.locator.rendering is not None:
+                shown.append(hit.locator.rendering)
     return Content(text, list(dict.fromkeys(shown)), status, detail, counts, next_calls, result=result,
                    plan_ref=plan.plan_id, memory_ref=memory, structure_limit=limit)
 
@@ -2130,12 +2426,13 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
                  "interpretation": "every unresolved word of a phrasing must occur in one span",
                  "routes": [{"member": m.name, "group": m.group} for m in plan.compiled.members]
                  + [{"member": "similarity", "group": "similarity", "k": K}],
-                 "admission": {"estimate": None, "note": NO_ESTIMATE}, "answered_before": answered},
+                 "admission": plan.fields.get("admission"), "escalation": plan.fields.get("escalation"),
+                 "answered_before": answered},
         "groups": {"exact": [h.revision for h in exact], "similarity_only": [p.ref for p in props]},
         "items": items,
         "absence": ABSENCE if absent else None,
         "coverage": {
-            "capture": {"capture_extent": {"routes": CAPTURE_ROUTES}, "known_gaps": [CAPTURE_GAP]},
+            "capture": {"capture_extent": {"routes": CAPTURE_ROUTES}, "known_gaps": outcome.capture_gaps},
             "execution": {"population": _n(outcome.population, "span"),
                           "coordination_records": _n(outcome.population_records, "record",
                                                      "exact" if outcome.records_complete else "lower_bound"),
@@ -2185,26 +2482,40 @@ def _rendering(plan, request, outcome, exact, props, items, total, events, absen
         routes = sorted({m["route"] for m in item["exact_facts"]["route_matches"]})
         where = (f"span {item['selected_span']['span'][1]}" if item["selected_span"] is not None
                  else f"{item['modality']} {item['act_state']}")
-        lines.append(f"[record {hit.revision} {where}; source classes {','.join(item['source_classes'])};"
+        origin = item["selected_span"]["span"][0] if item["selected_span"] is not None else hit.revision
+        lines.append(f"[record {origin} {where}; source classes {','.join(item['source_classes'])};"
                      f" {item['attribution']['channel']} by {item['attribution']['witness']}; via {item['via']};"
                      f" matched {','.join(routes)}; support unassessed"
                      + (f"; {item['modality']} {item['act_state']}" if item["modality"] and item["selected_span"] else "")
                      + (f"; status {item['correction_or_deletion_status']}" if item["correction_or_deletion_status"]
                         else "") + "]")
-        lines.append(item["excerpt"] if item["excerpt"] is not None else "(source unavailable)")
+        if "decision" in item:
+            decision = item["decision"]
+            lines.append(f"Decision status: {decision['status']}."
+                         + (" " + "; ".join(decision["labels"]) if decision["labels"] else ""))
+        if "original_excerpt" in item:
+            lines.append("Original: " + (item["original_excerpt"] or "(source unavailable)"))
+            lines.append("Rendering: " + (item["excerpt"] or "(source unavailable)"))
+        else:
+            lines.append(item["excerpt"] if item["excerpt"] is not None else "(source unavailable)")
     for proposal, item in zip(props, [i for i in items if "proposal_ref" in i]):
         spans = ",".join(str(s[0]) for s in item["spans"])
         lines.append(f"[similarity proposal {proposal.ref}: record {item['revision_ref']} chunk {item['chunk']}"
                      f" spans {spans}; source classes {','.join(item['source_classes'])};"
                      f" {item['attribution']['channel']} by {item['attribution']['witness']};"
-                     " not an exact match; support unassessed]")
-        lines.append(item["excerpt"] if item["excerpt"] is not None else "(source unavailable)")
+                     " not an exact match; support unassessed"
+                     + ("; interpretation, unconfirmed" if item["interpretation"] else "") + "]")
+        if "original_excerpt" in item:
+            lines.append("Original: " + (item["original_excerpt"] or "(source unavailable)"))
+            lines.append("Rendering: " + (item["excerpt"] or "(source unavailable)"))
+        else:
+            lines.append(item["excerpt"] if item["excerpt"] is not None else "(source unavailable)")
     if absent:
         lines.append(ABSENCE)
     skipped = "; ".join(f"{s['route']} {s['part']}" + (f" in {s['scope']}" if s["scope"] else "") + f": {s['reason']}"
                         for s in outcome.skipped) or "none"
     lines.append(f"[execution: {total['status']}; events: {','.join(events) or 'none'}; skipped: {skipped};"
-                 f" capture gaps: {CAPTURE_GAP}; {SCOPE_NOTE}]")
+                 f" capture gaps: {'; '.join(outcome.capture_gaps)}; {SCOPE_NOTE}]")
     left = outcome.unexplored
     if left is not None and (left["cells_total"] or left["status"] != "complete"):
         # What the narrowing did not pursue is a limitation the agent reads in text (F-49, F-54), with

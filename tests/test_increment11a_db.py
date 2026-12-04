@@ -225,7 +225,7 @@ class SimilaritySearch(SearchCase):
         plan = result["plan_ref"]
         fields, = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (plan,))[0]
         self.assertEqual((fields["compiler_version"], fields["ordering_version"], fields["configuration"]),
-                         ("1", 1, 1))
+                         ("2", 1, 1))
         self.assertNotIn(w, json.dumps(fields))          # the asker's text is sealed, not in the clear
         self.assertEqual(self.sql("SELECT plan_ref FROM canonical.release WHERE release_id = %s",
                                   (envelope["release_record_ref"],)), [(plan,)])

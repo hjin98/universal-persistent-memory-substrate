@@ -152,7 +152,7 @@ def readable_scopes(conn, tenant, caller):
     for scope, in conn.execute("SELECT scope_id FROM canonical.scope WHERE tenant_id = %s ORDER BY scope_id",
                                (tenant,)):
         try:
-            authz.require_scope(conn, caller, scope, "r")
+            authz.require_record_scope(conn, caller, scope)
         except UpmsError as error:
             if error.code not in ("not_found_or_unauthorized", "forbidden", "scope_contained"):
                 raise

@@ -547,8 +547,10 @@ class ReadRecovery(RecoveryFixture):
         first, row = measured.minimum, measured.later_minimum
         self.assertLess(first + 1, row)
         self.assertLessEqual(row, delivery.CLASS_LIMITS["recall"])
-        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
-                                             "estimated_content_ref": row}])
+        call, = env["next_calls"]
+        self.assertEqual((call["call"], call["by"]), ("escalate", "owner_direct_entry"))
+        self.assertEqual(call["estimated_content_ref"], row)
+        self.assertIn("approval_ref", call)
         # (p2) Between the pages: an escalation for the later page, never a restart that could
         # only send again the bytes the agent holds.
         between = (first + row) // 2
@@ -557,8 +559,10 @@ class ReadRecovery(RecoveryFixture):
         measured, = raised
         self.assertLess(measured.minimum, between)
         self.assertLess(between, measured.later_minimum)
-        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
-                                             "estimated_content_ref": measured.later_minimum}])
+        call, = env["next_calls"]
+        self.assertEqual((call["call"], call["by"]), ("escalate", "owner_direct_entry"))
+        self.assertEqual(call["estimated_content_ref"], measured.later_minimum)
+        self.assertIn("approval_ref", call)
         # With the later page's measure and a margin for a fresh token, the continuation is served.
         out, env = later(row + 40)
         self.assertEqual(raised, [])
@@ -704,8 +708,10 @@ class InspectionRecovery(RecoveryFixture):
         self.assertGreater(full_size, delivery.CLASS_LIMITS["recall"])
         self.assertLess(150, index_size)
         self.assertLess(index_size, delivery.CLASS_LIMITS["recall"])
-        self.assertEqual(env["next_calls"], [{"call": "escalate", "by": "owner_direct_entry",
-                                             "estimated_content_ref": index_size}])
+        call, = env["next_calls"]
+        self.assertEqual((call["call"], call["by"]), ("escalate", "owner_direct_entry"))
+        self.assertEqual(call["estimated_content_ref"], index_size)
+        self.assertIn("approval_ref", call)
 
     def test_F_11D_02_index_history_later_row_controls_recovery(self):
         # Q3-9 (p2), (p3) for `get_history` at index, with no fallback (D4 0.69 §10.10, D-202;

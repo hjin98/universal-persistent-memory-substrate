@@ -52,7 +52,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
     with reads.read_snapshot(committer.conninfo) as conn:
         scopes = reads.readable_scopes(conn, tenant, caller)
         if not scopes:
-            authz.require_scope(conn, caller, home_scope, "r")
+            authz.require_record_scope(conn, caller, home_scope)
             scopes = [home_scope]
 
     def build(bound, release_id):

@@ -162,7 +162,9 @@ class Instance:
         self.sizer = sizer
         if self.replica is not None:
             self.replica.hook = self.failpoints.hit
-        self.delivery = delivery.Delivery(self.committer, sizer, self.failpoints) if sizer is not None else None
+        self.delivery = (delivery.Delivery(self.committer, sizer, self.failpoints,
+                                           allowance=cfg.task_content_ref, engine_ms=cfg.task_engine_ms)
+                         if sizer is not None else None)
         self.payload_repairs: dict[str, str] = {}
         self._recover_payloads = True
         self.restore_pending = None
@@ -248,6 +250,8 @@ class Instance:
         self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, remote),
                                        handlers(self.cfg.tenant, committer=self.committer,
                                                 store=self.store, hook=lambda name: self.failpoints.hit(name)))
+        if self.delivery is not None:
+            self.delivery.logged = self.logged
         self._server_key = credentials.server_key(self.kms)
         if self.replica is None:
             self.complete_key_destructions()
@@ -499,7 +503,27 @@ class Connection:
                       "add_rendering"):
                 with self.daemon.processing.capture():
                     return {"id": rid, "result": fn(self, args)}
-            return {"id": rid, "result": fn(self, args)}
+            from . import escalation
+            approved = None
+            if op in escalation.READS and "approval_ref" in args:
+                if self.transmitter_name != "mcp":
+                    raise UpmsError("plan_invalid", reason="approval_ref")
+                caller = self._caller()
+                try:
+                    if set(args) - {"approval_ref", "task_ref"}:
+                        raise UpmsError("plan_invalid", reason="approval_ref")
+                    approved = escalation.consume(inst.delivery, caller, op, _budget_task(task),
+                                                  args["approval_ref"])
+                except UpmsError as error:
+                    return {"id": rid, "result": self._refusal(caller, op, error, None)}
+                args = {**approved["arguments"], **({"task_ref": task} if task is not None else {})}
+            current = escalation.arguments.set(args)
+            capability = escalation.grant.set(approved)
+            try:
+                return {"id": rid, "result": fn(self, args)}
+            finally:
+                escalation.grant.reset(capability)
+                escalation.arguments.reset(current)
         except PositionConflict as error:
             if inst.restored or restore_operation:
                 return {"id": rid, **log_refusal(error).to_dict()}
@@ -1276,6 +1300,15 @@ class Connection:
         except UpmsError as error:
             return self._refusal(caller, "search", error, task, bound)
 
+    def op_approve(self, args: dict) -> dict:
+        from . import escalation
+
+        if args.keys() != {"approval_ref"}:
+            raise UpmsError("plan_invalid", reason="approval_ref")
+        if self.daemon.instance.delivery is None:
+            raise UpmsError("release_unavailable")
+        return escalation.approve(self.daemon.instance.delivery, self.owner, args["approval_ref"])
+
     def op_discover(self, args: dict) -> dict:
         """``discover`` (D4 §10.7): counts over the eligible population, recorded as a plan."""
         from . import discover
@@ -1304,7 +1337,9 @@ class Connection:
             bound = _content_bound(args)
             out = overview.get(inst.delivery, inst.store, inst.server_key, caller=caller,
                                connection_id=self.connection_id, process_id=str(self.peer.pid), args=args,
-                               home_scope=self._home_scope(), operation=operation)
+                               home_scope=self._home_scope(), operation=operation, jobs=inst.index_jobs,
+                               processing=self.daemon.processing, configuration=inst.cfg.retrieval_configuration,
+                               ordering=inst.cfg.retrieval_ordering)
             return self._give(out)
         except UpmsError as error:
             return self._refusal(caller, operation, error, task, bound)
@@ -1684,6 +1719,7 @@ OPERATIONS = {
     "get_overview": (TRANSMITTERS, Connection.op_get_overview),
     "get_context": (TRANSMITTERS, Connection.op_get_context),
     "search": (TRANSMITTERS, Connection.op_search),
+    "approve": (("cli",), Connection.op_approve),
     "discover": (TRANSMITTERS, Connection.op_discover),
     "begin_send": (TRANSMITTERS, Connection.op_begin_send),
     "end_send": (TRANSMITTERS, Connection.op_end_send),
