@@ -1,6 +1,6 @@
-"""The reference chunker (evidence 1.80 §2.2, CH-1) on F-STRUCT and against production.
+"""The reference chunker (evidence 1.81 §2.2, CH-1) on F-STRUCT and against production.
 
-The reference follows D4 0.78 §9.7. Production still follows the earlier text, so
+The reference follows D4 0.79 §9.7. Production still follows the earlier text, so
 its comparisons are expected failures until the chunker is rewritten; they then
 hold byte for byte, with no reading left open between the two.
 """
@@ -258,6 +258,16 @@ class ReferenceOnFStruct(unittest.TestCase):
                     self.assertEqual(plain(got), plain(expected))
 
 
+    def test_definition_label_holds_999_characters(self):
+        """A longer label defines nothing, so its line belongs to the heading (F-078-02)."""
+        for label, headings in (("\\!" * 499 + "x", ["Heading"]), ("\\!" * 500, [None])):
+            text = f"[{label}]: foo\nHeading\n---\n"
+            found = reference.structure(text)
+            self.assertEqual([title for _, _, title in found.headings],
+                             [title or f"[{label}]: foo Heading" for title in headings])
+            self.assertEqual(len(found.regions), 2 if headings[0] else 1)
+
+
 # --------------------------------------------------------------- production
 
 def production(text, version, spans=None):
@@ -301,7 +311,7 @@ class ProductionOnFStruct(unittest.TestCase):
         # Outside the expected failure: an exception here is an error.
         cls.unchanged = fstruct_disagreements()
 
-    @unittest.expectedFailure  # D4 0.78 §9.7 is not built yet
+    @unittest.expectedFailure  # D4 0.79 §9.7 is not built yet
     def test_expected_chunks(self):
         self.assertEqual(self.unchanged, [])
 
@@ -352,7 +362,7 @@ class ProductionOnCorpus(unittest.TestCase):
     def test_determinism(self):
         self.assertEqual(self.unstable, [])
 
-    @unittest.expectedFailure  # D4 0.78 §9.7 is not built yet
+    @unittest.expectedFailure  # D4 0.79 §9.7 is not built yet
     def test_agrees_with_the_reference(self):
         self.assertEqual(self.disagree, [])
 

@@ -1,4 +1,4 @@
-"""Reference chunker: an independent oracle for D4 0.78 §9.7 (evidence 1.80 §2.2).
+"""Reference chunker: an independent oracle for D4 0.79 §9.7 (evidence 1.81 §2.2).
 
 Written from the specification text alone, without reading the production
 chunker. It imports nothing from `upms`. It favours obvious correctness over
@@ -6,7 +6,7 @@ speed. Positions are scalar (character) offsets inside this module and UTF-8
 byte offsets in its output.
 
 It was first written from D4 0.69, where 21 points were open. D4 0.70 to 0.74 and
-0.78 state them; `READINGS` lists what this module still had to choose.
+0.79 state them; `READINGS` lists what this module still had to choose.
 """
 
 from __future__ import annotations

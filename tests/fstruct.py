@@ -1,6 +1,6 @@
-"""F-STRUCT (evidence 1.80 §2.1, CH-1): fixed texts with their expected chunks.
+"""F-STRUCT (evidence 1.81 §2.1, CH-1): fixed texts with their expected chunks.
 
-The expectations were derived by hand from D4 0.78 §9.7, not by running a
+The expectations were derived by hand from D4 0.79 §9.7, not by running a
 chunker. Where a token count decides a boundary, the count was taken from the
 pinned tokenizer directly (`Tokenizer.encode`, without special tokens) and the
 arithmetic is in a comment. The long English texts use the words "one" to
@@ -306,3 +306,8 @@ add("chinese_brackets", [("今天开会。" + _bracketed * 32, 0, ()), (_bracket
 # A heading's text in the path is its source: inline marks, escapes and entities stay.
 add("heading_source", [("# *A* \\# &amp; `b` ##\nX\n", 0, ("*A* \\# &amp; `b`",))],
     v1=[(0, 24, ("*A* \\# &amp; `b`",), 0)])
+
+# A line that can start a list is no table's second row (F-078-01): the item holds a
+# heading, or a fence.
+add("list_before_table", [("a | b\n- | -\n", 0, ()), ("    # H\n", 1, ("H",))])
+add("list_before_table_fence", [("a | b\n- | -\n", 0, ()), ("    ```\n    x\n    ```\n", 1, ())])

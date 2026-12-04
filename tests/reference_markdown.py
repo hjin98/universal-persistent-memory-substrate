@@ -1,5 +1,5 @@
 """Block structure of CommonMark 0.31.2 with the tables of GFM 0.29, for the
-reference chunker (D4 0.78 §9.7; evidence 1.80 §2.2).
+reference chunker (D4 0.79 §9.7; evidence 1.81 §2.2).
 
 Written from the two specifications. It finds only what chunking needs: which
 lines are headings, fences, tables, list items and other blocks. Inline content
@@ -86,7 +86,7 @@ _HTML_7 = re.compile(rf"(?:<[a-zA-Z][a-zA-Z0-9-]*{_ATTRIBUTE}*[ \t]*/?>"
                      r"|</[a-zA-Z][a-zA-Z0-9-]*[ \t]*>)[ \t]*$")
 
 _DEFINITION = regex.compile(
-    r"\[(?![ \t\n]*\])(?:\\.|[^\\\[\]]){1,999}\]:[ \t]*\n?[ \t]*"
+    r"\[(?![ \t\n]*\])(?P<label>(?:\\.|[^\\\[\]])+)\]:[ \t]*\n?[ \t]*"
     r"(?:<(?:\\.|[^\\<>\n])*>"  # a destination: in angle brackets, or with balanced parentheses
     r"|(?!<)(?P<bare>(?:\\[!-~]|\\|[^\\()\x00-\x20\x7f]|\((?&bare)?\))+))"
     r"(?:(?:[ \t]+|[ \t]*\n[ \t]*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?"
@@ -96,7 +96,7 @@ _DEFINITION = regex.compile(
 def _definitions(lines: list[str]) -> int:
     """How many of a paragraph's first lines are link reference definitions."""
     text, at = "\n".join(map(_clean, lines)), 0
-    while match := _DEFINITION.match(text, at):
+    while (match := _DEFINITION.match(text, at)) and len(match["label"]) <= 999:
         at = match.end()
     return len(lines) if at >= len(text) else text.count("\n", 0, at)
 
@@ -215,13 +215,6 @@ def parse(text: str) -> Node:
             if _BREAK.match(body):
                 enter(Node("break", number))
                 break
-            if paragraph and "|" in paragraph.lines[-1] and _DELIMITERS.match(body) \
-                    and _cells(body) == _cells(paragraph.lines[-1]):
-                if len(paragraph.lines) == 1:
-                    stack[-1].children.remove(paragraph)
-                stack[-1].children.append(leaf_node := Node("table", number - 1))
-                leaf, started = leaf_node, True
-                break
             found = _ITEM.match(body)
             if found and not (paragraph and (_blank(body[found.end():])
                                              or found.group(2) and int(found.group(2)) != 1)):
@@ -232,6 +225,13 @@ def parse(text: str) -> Node:
                 stack.append(item)
                 rest = after[gap:]
                 continue
+            if paragraph and "|" in paragraph.lines[-1] and _DELIMITERS.match(body) \
+                    and _cells(body) == _cells(paragraph.lines[-1]):
+                if len(paragraph.lines) == 1:
+                    stack[-1].children.remove(paragraph)
+                stack[-1].children.append(leaf_node := Node("table", number - 1))
+                leaf, started = leaf_node, True
+                break
             break
 
         # 3. The text that remains.
