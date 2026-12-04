@@ -686,6 +686,17 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Owner_Ratification_D205_Package_2026-12-03.md` | Owner ratification record | D-206: D4 0.74, evidence 1.76, bench plan 1.7, core and annex 6.32 and D2 1.15 accepted-current; SC-D205-R3-01 open |
 | `UPMS_Owner_Questions_27_2026-12-03.md` | Owner questions (answered) | Answered "Adopt it" (D-207). Set 27: the study gate's decision rule and size (SC-D205-R3-01); recommends at most 5 points worse overall and 20 in any category, with 200 held-out conversations; needed before increment 17's confirmation and 18 to 20 |
 | `UPMS_Owner_Decision_Study_Rule_2026-12-03.md` | Owner decision record | D-207: the study may be at most 5 points worse overall and 20 in any category, with 200 held-out conversations; to be written into D2 and the evidence specification |
+| `UPMS_Retrieval_Method_D2_Candidate_1_16.md` | D2 candidate 1.16 | §10.8: the test for paired differences (D-207, SC-D205-R3-01); proposed, review requested |
+| `UPMS_Retrieval_Method_D2_Candidate_1_16_Change_History.md` | Change map | From its accepted predecessor |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_77.md` | Evidence specification candidate | Evidence 1.77: the study decides by D2 §10.8 with D-207's margins and 200 held-out episodes; text requirements; proposed, review requested |
+| `UPMS_Evidence_Specification_Slice_1a_Core_Candidate_1_77_Change_History.md` | Change map | From its accepted predecessor |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_75.md` | D4 specification candidate | D4 0.75: follows D2 1.16; session-level capture gaps; proposed, review requested |
+| `UPMS_D4_Specification_Slice_1a_Core_Candidate_0_75_Change_History.md` | Change map | From its accepted predecessor |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_8.md` | Bench plan candidate | Decides by D2 §10.8; margins and unit numbers from development data; proposed, review requested |
+| `UPMS_Retrieval_Bench_Plan_Candidate_1_8_Change_History.md` | Change map | From its accepted predecessor |
+| `UPMS_Architecture_Manual_Review_Candidate_6_33.md` | Core candidate (proposed D3) | Core 6.33: §15.2's size and regression condition (D-207); proposed, review requested |
+| `UPMS_Architecture_Manual_Candidate_6_33_Change_History.md` | Change history A.43 | Core 6.32 → 6.33 |
+| `UPMS_Review_Request_D207_Package_Independent.md` | Review request (to Astra) | The D-207 package |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review.md` | Review record (Claude) | **NO-PASS** for the study machinery (16c-1, written by Sol) at `eee9807`: three High findings on the gate's baseline choice, a correction question only UPMS could answer, and a corpus one name lookup answers; 13 Medium, 2 Low; repairs with Sol |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review_2.md` | Review record (Claude) | **NO-PASS** for 16c-1 at `e77019a`: 14 of 18 findings closed; questions use words UPMS never captures (High), five further findings; repairs with Sol |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review_3.md` | Review record (Claude) | **NO-PASS** for 16c-1 at `ef8cf15` on three small repairs, with no further round needed: a failing generate purpose, limits missing from the README, bench paraphrases that share words |
