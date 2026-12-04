@@ -37,6 +37,8 @@ class Segment:
     scan: list | None = None
     continuation: list | None = None
     span_count: int | None = None
+    analysis_generations: dict | None = None
+    windowed_renderings: bool = True
 
     def associated_data(self, part: str) -> str:
         return f"{self.tier.lower()}/{self.scope}/{self.first}/{self.last}/{self.key_version}/{self.version}/{part}"
@@ -113,7 +115,8 @@ def segments(conn, tenant, scope, tier, state, *, details=True):
     return [Segment(*row) for row in conn.execute(
         "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
         " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier,"
-        f" {ranges}, rebuild_cut, scan, continuation, span_count"
+        f" {ranges}, rebuild_cut, scan, continuation, span_count,"
+        f" {'analysis_generations' if details else 'NULL'}, windowed_renderings"
         " FROM canonical.segment WHERE tenant_id = %s AND scope_id = %s AND tier = %s AND state = %s"
         " ORDER BY first_position, covered_watermark, segment_id", (tenant, scope, tier, state))]
 
@@ -138,6 +141,21 @@ def covers_ref(segment, ref):
     return segment.span_ranges is None or any(lo <= ordinal < hi for lo, hi in segment.span_ranges.get(revision, ()))
 
 
+def analysis_generations(spans):
+    """Sparse generation map. A pre-generation segment declared generation zero."""
+    result = {}
+    for span in spans:
+        if span.generation:
+            result.setdefault(span.revision, {})[str(span.number)] = span.generation
+    return result or None
+
+
+def current_analysis(segment, span):
+    if segment.tier == "A":
+        return span.original_revision is None or segment.windowed_renderings
+    return (segment.analysis_generations or {}).get(span.revision, {}).get(str(span.number), 0) == span.generation
+
+
 def coverage(spans, segments, version=None, *, include_incompatible=False):
     """Covered population by segment and the remaining population in input order.
 
@@ -157,6 +175,7 @@ def coverage(spans, segments, version=None, *, include_incompatible=False):
         else:
             rows = [population[ref] for revision, runs in ranges.items() for start, end in runs
                     for number in range(start, end) if (ref := (revision, number)) in population]
+        rows = [span for span in rows if current_analysis(segment, span)]
         if compatible:
             owned = {span.ref: span for span in rows if span.ref not in assigned}
             assigned.update(owned)
@@ -376,31 +395,33 @@ class Snapshot:
         # check stays out of the population, and ``stopped`` names why.
         self.stopped = None
         kept = []
-        readable = {}
-        for count, s in enumerate(spans):
-            if stop is not None and count % 256 == 0 and stop() is not None:
-                self.stopped = stop()
+        checked, readable = set(), set()
+        for start in range(0, len(spans), 2048):
+            if stop is not None and (reason := stop()) is not None:
+                self.stopped = reason
                 break
-            if population is not None and s.ref not in population:
+            batch = [s for s in spans[start:start + 2048] if population is None or s.ref in population]
+            if caller is None:
+                kept.extend(batch)
                 continue
-            if caller is not None and s.revision not in readable:
-                readable[s.revision] = authz.readable(conn, caller, s.revision)
-            if caller is None or readable[s.revision]:
-                kept.append(s)
+            fresh = {s.revision for s in batch} - checked
+            readable.update(authz.readable_revisions(conn, caller, fresh))
+            checked.update(fresh)
+            if stop is not None and (reason := stop()) is not None:
+                self.stopped = reason
+                break
+            kept.extend(s for s in batch if s.revision in readable)
         self.spans = tuple(kept)
         rendering_refs = {s.revision for s in self.spans if s.original_revision is not None}
         if rendering_refs:
-            self.spans = tuple(s for s in self.spans if s.original_revision is None
-                               or self._rendering_eligible(s, population))
-
-    def _rendering_eligible(self, span, population):
-        refs, = self.conn.execute("SELECT edit_link_refs FROM canonical.rendering"
-                                  " WHERE tenant_id = %s AND revision_id = %s",
-                                  (self.tenant, span.revision)).fetchone()
-        if rendering.inactive(self.conn, self.tenant, {span.revision, span.original_revision, *refs}):
-            return False
-        return (population is None or span.citation in population
-                or self.caller is not None)
+            dependencies = {revision: (source, *links) for revision, source, links in conn.execute(
+                "SELECT revision_id, of_revision, edit_link_refs FROM canonical.rendering"
+                " WHERE tenant_id=%s AND revision_id=ANY(%s)", (tenant, list(rendering_refs)))}
+            inactive = rendering.inactive(conn, tenant, rendering_refs |
+                                          {ref for refs in dependencies.values() for ref in refs})
+            self.spans = tuple(s for s in self.spans if s.original_revision is None or (
+                s.revision in dependencies and not inactive.intersection((s.revision, *dependencies[s.revision]))
+                and (population is None or s.citation in population or caller is not None)))
 
     def compile(self, predicate, language, script=None) -> lexical.Plan:
         """Containment uses an und query, independently of the stored span tags."""

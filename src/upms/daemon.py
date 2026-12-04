@@ -685,7 +685,7 @@ class Connection:
                     raise UpmsError("not_found_or_unauthorized")
                 return recovery.review_items(conn, scope)
         fields = {k: v for k, v in args.items() if k not in ("scope", "credential", "reason", "request_id")}
-        if set(fields) != {"restore_id", "eligible_processors", "entries", "default_session_grant"}:
+        if set(fields) - {"language_binding"} != {"restore_id", "eligible_processors", "entries", "default_session_grant"}:
             raise UpmsError("plan_invalid", reason="review_arguments")
         return _commit_result(recovery.review(inst.logged, auth=inst.authenticator,
                                               owner_credential=bytes.fromhex(args["credential"]), scope_id=scope,
@@ -1574,7 +1574,7 @@ class Connection:
                     or (name == "failed" and (not isinstance(item[2], str) or item[2] not in RETRY_REASONS))
                     for item in items)
                     for name, items in args.items() if name != "continuation")
-                or (continuation is not None and (not isinstance(continuation, list) or len(continuation) != 3
+                or (continuation is not None and (not isinstance(continuation, list) or len(continuation) not in (3, 4)
                     or not is_id(continuation[0]) or any(type(n) is not int or n < 0 for n in continuation[1:])))
                 or ({"skipped", "continuation"} & args.keys() and job.segment.tier != "A")):
             raise UpmsError("forbidden", reason="index_attempt")
@@ -1916,6 +1916,7 @@ class Daemon:
         _log("serving", configured=self._configured)
         threading.Thread(target=self._expire_staging, daemon=True).start()
         threading.Thread(target=self._project_hubs, daemon=True).start()
+        threading.Thread(target=self._detect_deferred_languages, daemon=True).start()
         if hasattr(self.instance.committer, "label_model"):
             threading.Thread(target=self._embed_labels, daemon=True).start()
         if self.instance.purge is not None:
@@ -1927,6 +1928,16 @@ class Daemon:
             threading.Thread(target=self._retry_replica, daemon=True).start()
             if self.instance.replica.backups is not None:
                 threading.Thread(target=self._replica_backups, daemon=True).start()
+
+    def _detect_deferred_languages(self):
+        from . import deferred_language
+
+        while not self._stop.wait(0.5):
+            try:
+                inst = self.instance
+                deferred_language.run_once(inst.index_jobs, self.processing, inst.failpoints.hit)
+            except (psycopg.Error, UpmsError) as error:
+                _log("language_detection_deferred", kind=type(error).__name__)
 
     def _embed_labels_once(self):
         inst = self.instance

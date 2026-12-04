@@ -71,6 +71,7 @@ SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_databa
    AND NOT EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = current_database())
 """
 PHYSICAL_CUSTODY_SCHEMA = 32
+ANALYSIS_GENERATION_SCHEMA = 36
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "canonical", "ddl", sql_file="0001_canonical.sql"),
@@ -104,6 +105,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(PHYSICAL_CUSTODY_SCHEMA, "physical_custody", "ddl", sql_file="0032_physical_custody.sql",
               maintenance_sql="VACUUM (FULL) pg_catalog.pg_statistic", maintenance_guard=_CATALOGUE_REWRITE_READY,
               maintenance_on_upgrade_only=True),
+    Migration(ANALYSIS_GENERATION_SCHEMA, "analysis_generation", "ddl", sql_file="0036_analysis_generation.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 

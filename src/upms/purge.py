@@ -106,7 +106,7 @@ def _rewrite(txn, jobs, identity):
     conn, tenant = txn.conn, txn.tenant_id
     row = conn.execute(
         "SELECT segment_id, scope_id, first_position, covered_watermark, index_key_version,"
-        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier, span_ranges, rebuild_cut, scan, continuation, span_count, state"
+        " coalesce(analyzer_version, extractor_version, embedding_version), summary_ref, stats_ref, tier, span_ranges, rebuild_cut, scan, continuation, span_count, analysis_generations, windowed_renderings, state"
         " FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s AND state IN ('published','building')",
         (tenant, identity)).fetchone()
     if row is None:
@@ -141,7 +141,9 @@ def _rewrite(txn, jobs, identity):
                            VERSION_FIELD[previous.tier]: previous.version,
                            "summary_ref": index.digest(bodies[1]), "stats_ref": index.digest(bodies[2]),
                            "span_ranges": Jsonb(index.span_ranges(span.ref for span in survivors)),
-                           "span_count": len(survivors),
+                           "span_count": len(survivors), "windowed_renderings": previous.windowed_renderings,
+                           "analysis_generations": Jsonb(index.analysis_generations(survivors)
+                                                         if previous.tier != "A" else None),
                            "continuation": Jsonb(previous.continuation if any(
                                list(s.ref) == previous.continuation[:2] for s in spans if previous.continuation) else None)})
     conn.execute(f"DELETE FROM {relation} WHERE tenant_id = %s AND segment_id = %s", (tenant, identity))

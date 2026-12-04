@@ -169,7 +169,10 @@ TOOLS = [
 
 _LIFECYCLE_FIELDS = {
     "correct": ("target_revision", {"replacement": {},
-                                    "retraction": {"type": "boolean"}}),
+                                    "retraction": {"type": "boolean"},
+                                    "language_tag": {"type": "object", "required": ["span", "tag"],
+                                                     "properties": {"span": {"type": "integer"},
+                                                                    "tag": {"type": "string"}}}}),
     "redact": ("event_revision", {"remove_spans": {"type": "array", "items": {
         "type": "object", "properties": {"byte_start": {"type": "integer"}, "byte_end": {"type": "integer"}},
         "required": ["byte_start", "byte_end"]}}}),

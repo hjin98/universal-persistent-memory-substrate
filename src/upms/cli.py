@@ -397,6 +397,9 @@ def _restore_owner(client, args):
                 print(json.dumps(bindings, sort_keys=True), flush=True)
             if not _approved("Approve the scope bindings?"):
                 return 0
+            processors = bindings["eligible_processors"]
+            if isinstance(processors, list) and "upms.lang" in processors and offer.get("language_binding") is not None:
+                bindings["language_binding"] = offer["language_binding"]
             reply = client.call("restore_review", scope=args.subject, request_id=new_id(),
                                 restore_id=offer["restore_id"], **bindings, **fields)
     print(json.dumps(reply, sort_keys=True))

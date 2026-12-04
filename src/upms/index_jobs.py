@@ -53,6 +53,7 @@ class Job:
         s = self.segment
         return {"identity": s.identity, "scope": s.scope, "first": s.first, "last": s.last,
                 "key_version": s.key_version, "version": s.version, "span_ranges": s.span_ranges, "scan": self.resume,
+                "analysis_generations": s.analysis_generations, "windowed_renderings": s.windowed_renderings,
                 **({"tier": s.tier} if s.tier != "E1" else {})}
 
 
@@ -335,7 +336,10 @@ class IndexJobs:
             AND s.commit_position BETWEEN p.first_position AND p.covered_watermark
             AND (p.span_ranges IS NULL OR EXISTS (
                 SELECT 1 FROM jsonb_array_elements(coalesce(p.span_ranges->s.revision_id, '[]')) run
-                WHERE s.span_no >= (run->>0)::int AND s.span_no < (run->>1)::int)))"""
+                WHERE s.span_no >= (run->>0)::int AND s.span_no < (run->>1)::int))
+            AND (p.tier = 'A' OR s.analysis_generation =
+                 coalesce((p.analysis_generations->s.revision_id->>s.span_no::text)::int, 0))
+            AND (p.tier <> 'A' OR ren.revision_id IS NULL OR p.windowed_renderings))"""
         args = ([part.identity for part in used],)
         if tier == "A" and program == embedding.VERSIONS[1].identity:
             base += " AND ren.revision_id IS NULL"
@@ -426,14 +430,15 @@ class IndexJobs:
             shadow = {v.identity for v in embedding.VERSIONS.values()} - {program}
             building = [seg for seg in building if seg.version not in shadow]
         relation = table(tier, "body")
-        damaged = conn.execute(
-            "SELECT 1 FROM canonical.segment s WHERE s.segment_id = ANY(%s) AND (NOT EXISTS"
-            f" (SELECT 1 FROM {relation} b WHERE b.tenant_id = s.tenant_id AND b.segment_id = s.segment_id"
-            " AND b.summary IS NOT NULL AND b.statistics IS NOT NULL)"
-            " OR (s.tier = 'A' AND NOT EXISTS (SELECT 1 FROM canonical.key_inventory k"
-            " WHERE k.tenant_id = s.tenant_id AND k.key_kind = 'segment' AND k.subject_ref = s.segment_id"
-            " AND k.state = 'live'))) LIMIT 1",
-            ([s.identity for s in serving],)).fetchone()
+        # The catalog above already resolved the segment IDs. Probe only
+        # the bodies and, for A, their key custody instead of joining it again.
+        a_key = (" AND EXISTS (SELECT 1 FROM canonical.key_inventory k"
+                 " WHERE k.tenant_id=b.tenant_id AND k.key_kind='segment' AND k.subject_ref=b.segment_id"
+                 " AND k.state='live')") if tier == "A" else ""
+        damaged = bool(serving) and conn.execute(
+            f"SELECT count(*) FROM {relation} b WHERE b.tenant_id=%s AND b.segment_id=ANY(%s)"
+            " AND b.summary IS NOT NULL AND b.statistics IS NOT NULL" + a_key,
+            (self.tenant, [s.identity for s in serving])).fetchone()[0] != len(serving)
         incompatible = not serving and (published or tier == "A" and index.published(conn, self.tenant, scope, tier))
         replacing = requests or building or damaged or incompatible or any(s.key_version != live for s in serving)
         work = [(APPEND, waiting)] if waiting and not incompatible else []
@@ -629,9 +634,9 @@ class IndexJobs:
                 resume = {}
                 for part in used:
                     if part.continuation:
-                        revision, number, chunk = part.continuation
+                        revision, number, chunk, *window = part.continuation
                         ref = f"{revision}/{number}"
-                        resume[ref] = max(resume.get(ref, 0), chunk)
+                        resume[ref] = max(resume.get(ref, (0, 0)), (chunk, window[0] if window else 0))
         except UpmsError as error:
             if error.code == "disk_reserve":
                 self.committer.internal(lambda txn: self.discard_batch(txn, scope, tier))
@@ -709,7 +714,8 @@ class IndexJobs:
                                    "excluded": [{"revision_id": ref, "reason": "processor_ineligible" if tier == "A"
                                                  else "tags_unsatisfiable"} for ref in sorted(excluded)]}})
             job = Job(index.Segment(identity, scope, first, last, bound_key, program, tier=tier,
-                                    span_ranges=index.span_ranges(selected_refs), rebuild_cut=cut),
+                                    span_ranges=index.span_ranges(selected_refs), rebuild_cut=cut,
+                                    analysis_generations=index.analysis_generations(selected) if tier != "A" else None),
                       catalog, manifest, owner,
                       sorted({"M"}.union(*(set(row[0]) for row in inputs.values()))),
                       sorted(set().union(*(set(row[1]) for row in inputs.values()))), frozenset(inputs),
@@ -904,7 +910,10 @@ class IndexJobs:
                 if order[1:] in deferred:
                     break
                 scan = [job.barrier, *order]
-        output = replace(seg, span_ranges=index.span_ranges(covered), scan=scan, continuation=continuation)
+        generations = {rev: kept for rev, entries in (seg.analysis_generations or {}).items()
+                       if (kept := {no: gen for no, gen in entries.items() if (rev, int(no)) in covered})}
+        output = replace(seg, span_ranges=index.span_ranges(covered), scan=scan, continuation=continuation,
+                         analysis_generations=generations or None)
         complete = False
         partial = False
         isolated = False
@@ -1034,6 +1043,8 @@ class IndexJobs:
                                "index_key_version": seg.key_version, VERSION_FIELD[seg.tier]: seg.version,
                                "state": state, "summary_ref": seg.summary_ref, "stats_ref": seg.stats_ref,
                                "span_ranges": Jsonb(seg.span_ranges), "rebuild_cut": seg.rebuild_cut,
+                               "analysis_generations": Jsonb(seg.analysis_generations),
+                               "windowed_renderings": seg.tier == "A" and seg.windowed_renderings,
                                "scan": Jsonb(seg.scan), "continuation": Jsonb(seg.continuation),
                                "span_count": sum(hi-lo for runs in seg.span_ranges.values() for lo,hi in runs)})
 

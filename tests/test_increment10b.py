@@ -285,14 +285,18 @@ class PinnedModel(unittest.TestCase):
         for version in embedding.VERSIONS.values():
             np.testing.assert_array_equal(self.model.query("Recovery", version), reference("query: Recovery"))
 
-    def test_CH2_overlong_rendering_has_explicit_model_coverage_failure(self):
+    def test_CH2_overlong_rendering_windows_fit_the_pinned_model(self):
         raw = b"He fixed it yesterday."
         version = embedding.VERSIONS[2]
-        (_, text, headers), = similarity.vector_inputs(
-            self.model, raw, "rev", [(0, 0, len(raw))], CHANNEL, version, rendering="render",
-            rendering_span=0, edits=[(2, " the" * 600, len(raw))])
+        edits = [(2, " the" * 600, len(raw))]
+        windows = list(similarity.vector_inputs(self.model, raw, "rev", [(0, 0, len(raw))], CHANNEL, version,
+                                                rendering="render", rendering_span=0, edits=edits))
+        self.assertEqual([locator.window for locator, _, _ in windows], [0, 1, 2])
+        for _, text, headers in windows:
+            self.assertLessEqual(self.model.count(text), version.maximum)
+            self.assertEqual(self.model.passage(text, CHANNEL, headers, version).size, embedding.DIMENSIONS)
         with self.assertRaises(UpmsError) as refusal:
-            self.model.passage(text, CHANNEL, headers, version)
+            self.model.passage(similarity.render_chunk(raw, 0, len(raw), edits).decode(), CHANNEL, (), version)
         self.assertEqual(refusal.exception.fields["reason"], "embedding_input_too_long")
 
     def test_CH2_header_prunes_from_the_root_and_preserves_deep_heading(self):

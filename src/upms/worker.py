@@ -250,7 +250,7 @@ class Worker:
         selected = index.coverage(rows, (segment,))[0][segment.identity]
         units = {span.revision: span for span in selected}
         owned = {(span.revision, span.number) for span in selected}
-        skipped, failed, deferred = [], [], []
+        failed, deferred = [], []
         continuation = None
         passages = 0
         resume = segment.scan or {}
@@ -266,7 +266,7 @@ class Worker:
                     if parts is None:
                         raise UpmsError("payload_unavailable", reason="embedding_segment")
                     for locator, vector in similarity.vectors(self.tenant, previous, parts, prior_key, self.clock):
-                        if locator.survives(surviving):
+                        if similarity.current_rendering(previous, locator) and locator.survives(surviving):
                             builder.add(locator, vector, key.use(self.clock))
                         del vector
                 except Exception as error:
@@ -284,21 +284,21 @@ class Worker:
                 for locator, text, headings, channel, check in self._embedding_inputs(
                         units[unit], model, version, watchdog, lambda: key):
                     owner = (unit, 0 if locator.rendering is not None else locator.spans[0][0])
-                    if owner not in owned or owner in broken or locator.chunk < resume.get(f"{unit}/{owner[1]}", 0):
+                    cursor = (locator.chunk, locator.window)
+                    if owner not in owned or owner in broken or cursor < tuple(resume.get(f"{unit}/{owner[1]}", (0, 0))):
                         continue
                     if owner != current:
                         current = owner
                         start, count = len(builder.body), builder.count
                     try:
-                        if self._overlong_rendering(model, text, channel, headings, version, locator):
-                            skipped.append([unit, locator.chunk])
-                            continue
                         size = similarity.sealed_size(locator)
                         if 1 + size > cap:
                             raise UpmsError("processing_deferred", reason="embedding_segment_full")
                         if len(builder.body) + size > cap or passages >= 256:
                             if builder.count > count:
                                 continuation = [*owner, locator.chunk]
+                                if locator.rendering is not None:
+                                    continuation.append(locator.window)
                             rest = set(plan["selected"][i+1:])
                             deferred = [list(span.ref) for span in selected if span.revision in rest or
                                         (span.revision == unit and span.number >= owner[1]
@@ -331,17 +331,8 @@ class Worker:
         watchdog.hold(lease)
         parts = builder.seal(lease.use(self.clock))
         lease.use(self.clock)
-        blocked = {tuple(item[:2]) for item in failed + deferred}
-        completed = {span.revision for span in selected if span.ref not in blocked}
-        skipped = [item for item in skipped if item[0] in completed]
-        return parts, {field: value for field, value in (("skipped", skipped), ("failed", failed),
-                                                         ("deferred", deferred), ("continuation", continuation)) if value}
-
-    @staticmethod
-    def _overlong_rendering(model, text, channel, headings, version, locator):
-        return (locator.rendering is not None and
-                len(model.tokenizer.encode(model.passage_input(text, channel, headings, version)).ids)
-                > embedding.MODEL_LIMIT)
+        return parts, {field: value for field, value in
+                       (("failed", failed), ("deferred", deferred), ("continuation", continuation)) if value}
 
     def _embedding_inputs(self, span, model, version, watchdog, segment_key):
         unit = span.revision
