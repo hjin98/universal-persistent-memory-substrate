@@ -235,7 +235,7 @@ class Client:
             life = 0.4 if "unit" in args else 3
             return {"key": bytes(32).hex(), "deadline": time.monotonic() + life}
         if operation == "index_publish":
-            assert args["failed"] == [["revision", 0]]
+            assert args["failed"] == [["revision", 0, "payload_integrity"]]
             assert all(ref() is None for ref in held)
             raise UpmsError("payload_unavailable", reason="payload_integrity")
         assert operation == "index_abort"

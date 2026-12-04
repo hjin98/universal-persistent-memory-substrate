@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import psycopg
 
-from upms import _hostcheck_tool, authz, cli, config, daemon, delivery, e2, embedding, index, lexical, purge, resources, similarity, worker
+from upms import _hostcheck_tool, analyzer, authz, cli, config, daemon, delivery, e2, embedding, index, lexical, purge, resources, similarity, worker
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, MERGE, REBUILD, table, worker_lock
@@ -341,6 +341,137 @@ class FailedPostings(BatchFixture):
                     key = self.jobs.index_key(conn, self.scope, segment.key_version).use(self.jobs.clock)
                 postings = index.decode(self.tenant, segment, index.POSTINGS, key, sealed)
                 self.assertEqual({entry[0] for entries in postings.values() for entry in entries}, {good})
+
+
+class CoverageOwnership(SearchCase):
+    def test_R3_01_retry_crossing_cut_has_one_owner(self):
+        self.jobs.batch_spans = 2
+        for _ in range(4):
+            self.put("Settled fixture.")
+        for tier in ("E1", "E2", "A"):
+            with self.subTest(tier=tier):
+                def run(mode):
+                    return self.builder().run_scheduled(self.scope, mode, tier=tier, lane="ordinary")
+
+                def drain(mode):
+                    for _ in range(10):
+                        if not any(job["mode"] == mode for job in self.jobs.schedule(tier=tier)):
+                            return
+                        run(mode)
+                    self.fail("the tier did not settle")
+
+                drain(APPEND)
+                bad = self.put("alpha beta beta https://duplicate.example/fixture")
+                payload, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id=%s", (bad,))[0]
+                normal = lexical.payload
+
+                def unreadable(store, tenant, ref, lease, clock):
+                    if ref == payload:
+                        raise UpmsError("payload_unavailable", reason="payload_integrity")
+                    return normal(store, tenant, ref, lease, clock)
+
+                with patch.object(lexical, "payload", unreadable):
+                    run(APPEND)
+                self.jobs.queue(self.scope, new_id(), tier)
+                run(REBUILD)
+                new = self.put("alpha gamma delta")
+                self.sql("UPDATE serving.index_retry SET retry_at='-infinity'")
+                run(APPEND)
+                drain(REBUILD)
+                snap = self.snap()
+                segments = index.published(snap.conn, self.tenant, self.scope, tier)
+                copies = [seg for seg in segments if index.covers_ref(seg, (bad, 0))]
+                self.assertEqual(len(copies), 2)
+                assigned, delta = index.coverage(snap.spans, segments)
+                self.assertEqual(delta, [])
+                owners = [seg.identity for seg in segments if (bad, 0) in {s.ref for s in assigned[seg.identity]}]
+                self.assertEqual(owners, [copies[0].identity])
+                if tier == "E1":
+                    stats = snap.term_statistics(["alpha", "beta"], analyzer.ORIGINAL, {(bad, 0), (new, 0)},
+                                                 index_key=self.jobs.index_key, read=self.jobs.read, clock=self.jobs.clock)
+                    self.assertEqual((stats.documents, stats.df, stats.tf[(bad, 0)]["beta"]),
+                                     (len(snap.spans), {"alpha": 2, "beta": 1}, 2))
+                if tier == "A":
+                    seen = []
+                    best = similarity.best
+
+                    def observe(query, candidates, k):
+                        candidates = list(candidates)
+                        seen.extend(locator.revision for locator, _ in candidates)
+                        return best(query, candidates, k)
+
+                    with patch.object(similarity, "best", observe):
+                        envelope, _, _ = self.search(query_text="duplicate fixture")
+                    self.assertIsNone(envelope["error"])
+                    self.assertEqual(seen.count(bad), 1)
+
+
+class RebuildHoles(BatchFixture):
+    def test_R4_rebuild_publishes_local_hole_but_preserves_incumbent_in_outage(self):
+        bad = self.put("Unreadable fixture.")
+        self.put("Healthy fixture one.")
+        self.put("Healthy fixture two.")
+        self.build()
+        self.jobs.batch_spans = 2
+        unit, = self.sql("SELECT payload_ref FROM canonical.event WHERE revision_id=%s", (bad,))[0]
+        normal = lexical.payload
+        outage = False
+
+        def unreadable(store, tenant, ref, lease, clock):
+            if outage or ref == unit:
+                raise UpmsError("payload_unavailable", reason="payload_integrity")
+            return normal(store, tenant, ref, lease, clock)
+
+        for upgrade in (False, True):
+            with self.subTest(upgrade=upgrade):
+                rid = new_id()
+                if upgrade:
+                    # Restore a healthy incumbent even if the owner subtest failed.
+                    self.jobs.queue(self.scope, new_id())
+                    for _ in range(6):
+                        if not any(job["mode"] == REBUILD for job in self.jobs.schedule()):
+                            break
+                        self.run_due(REBUILD)
+                    self.sql("UPDATE canonical.segment SET analyzer_version='preceding' WHERE state='published'")
+                else:
+                    self.jobs.queue(self.scope, rid)
+                incumbent = [seg.identity for seg in self.catalog()]
+                with patch.object(lexical, "payload", unreadable):
+                    self.run_due(REBUILD)
+                    outage = True
+                    for _ in range(2):
+                        self.sql("UPDATE serving.index_retry SET retry_at=CASE WHEN revision_id=%s"
+                                 " THEN 'infinity'::timestamptz ELSE '-infinity'::timestamptz END", (bad,))
+                        self.run_due(REBUILD)
+                    self.assertEqual([seg.identity for seg in self.catalog()], incumbent)
+                    outage = False
+                    self.sql("UPDATE serving.index_retry SET retry_at=CASE WHEN revision_id=%s"
+                             " THEN '-infinity'::timestamptz ELSE 'infinity'::timestamptz END", (bad,))
+                    self.run_due(REBUILD)
+                    self.assertEqual([seg.identity for seg in self.catalog()], incumbent)
+                    self.sql("UPDATE serving.index_retry SET retry_at='-infinity' WHERE revision_id<>%s", (bad,))
+                    self.run_due(REBUILD)
+                    self.assertFalse(self.catalog(state="building"))
+                    if not upgrade:
+                        self.assertEqual(self.jobs.request_status(self.scope, rid), "published")
+                    _, delta = index.coverage(self.snap().spans, self.catalog(), analyzer.VERSION)
+                    self.assertEqual([span.ref for span in delta], [(bad, 0)])
+                    status = self.call(self.connection("cli"), "status")["result"]
+                    self.assertEqual(status["coverage"]["unindexed_spans"]["E1"], 1)
+                    snap = self.snap()
+                    result = self.evaluate(snap.compile(lexical.Term("fixture"), "en"), snap)
+                    self.assertEqual((result.delta.status, result.delta.spans), ("unevaluated", 1))
+                    self.assertEqual(self.sql("SELECT reason, isfinite(retry_at) AND retry_at > statement_timestamp()"
+                                              " FROM serving.index_retry"
+                                              " WHERE revision_id=%s AND tier='E1'", (bad,)),
+                                     [("payload_integrity", True)])
+                    with patch.object(self.jobs, "batch_spans", 4):
+                        self.assertTrue(self.builder().run_scheduled(self.scope, MERGE))
+                    self.put("Later healthy fixture.")
+                    self.assertTrue(self.run_due(APPEND))
+                self.sql("UPDATE serving.index_retry SET retry_at='-infinity'")
+                self.run_due(APPEND)
+                self.assertEqual(index.coverage(self.snap().spans, self.catalog(), analyzer.VERSION)[1], [])
 
 
 class MergeFailure(BatchFixture):

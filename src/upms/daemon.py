@@ -82,7 +82,7 @@ from .committer import CommitResult, Committer, CommitterBusy, derive_request_ke
 from .db import migrate
 from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
-from .index_jobs import MODES, REBUILD_QUEUE_LIMIT, VERSIONS, IndexJobs, Job, worker_lock
+from .index_jobs import MODES, REBUILD_QUEUE_LIMIT, RETRY_REASONS, VERSIONS, IndexJobs, Job, worker_lock
 from .logged import LoggedOperations
 from .objectstore import ObjectStore, ObjectUnavailable, STAGING_EXPIRY_SECONDS
 from .process import disable_dumps
@@ -1504,8 +1504,10 @@ class Connection:
         continuation = args.get("continuation")
         if (job is None or set(args) - {"skipped", "failed", "deferred", "continuation"} or
                 any(not isinstance(items, list) or any(
-                    not isinstance(item, list) or len(item) != 2 or not is_id(item[0])
-                    or type(item[1]) is not int or item[1] < 0 for item in items)
+                    not isinstance(item, list) or len(item) != (3 if name == "failed" else 2) or not is_id(item[0])
+                    or type(item[1]) is not int or item[1] < 0
+                    or (name == "failed" and (not isinstance(item[2], str) or item[2] not in RETRY_REASONS))
+                    for item in items)
                     for name, items in args.items() if name != "continuation")
                 or (continuation is not None and (not isinstance(continuation, list) or len(continuation) != 3
                     or not is_id(continuation[0]) or any(type(n) is not int or n < 0 for n in continuation[1:])))

@@ -19,7 +19,7 @@ import psycopg
 from . import config, credentials, e2, embedding, index, lexical, similarity
 from .client import IndexClient
 from .errors import UpmsError
-from .index_jobs import APPEND, MERGE, table, worker_lock
+from .index_jobs import APPEND, MERGE, RETRY_REASONS, table, worker_lock
 from .objectstore import ObjectStore
 from .process import disable_dumps
 from .resources import Processing
@@ -79,6 +79,13 @@ def _release_failure_frames(error: BaseException) -> None:
         pending.extend(cause for cause in (failure.__cause__, failure.__context__) if cause is not None)
         if isinstance(failure, BaseExceptionGroup):
             pending.extend(failure.exceptions)
+
+
+def _failure_reason(error):
+    if isinstance(error, OSError):
+        return "payload_io"
+    reason = error.fields.get("reason") if isinstance(error, UpmsError) else None
+    return reason if isinstance(reason, str) and reason in RETRY_REASONS else "index_input"
 
 
 class Worker:
@@ -193,8 +200,8 @@ class Worker:
                 watchdog.hold(index_lease, unit_lease)
                 text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
                 fields = self._fields(unit, lambda: unit_lease.use(self.clock)) if segment.tier == "E2" else None
-            except Exception:
-                failed.extend(list(span.ref) for span in spans)
+            except Exception as error:
+                failed.extend([*span.ref, _failure_reason(error)] for span in spans)
                 continue
             finally:
                 watchdog.hold(index_lease)
@@ -212,8 +219,8 @@ class Worker:
                             attempt.add(kind, value, ref, locator, key)
                     unit_lease.use(self.clock)
                     index_lease.use(self.clock)
-                except Exception:
-                    failed.append(list(span.ref))
+                except Exception as error:
+                    failed.append([*span.ref, _failure_reason(error)])
                 else:
                     for term, entries in attempt.postings.items():
                         if fields is None:
@@ -262,8 +269,8 @@ class Worker:
                         if locator.survives(surviving):
                             builder.add(locator, vector, key.use(self.clock))
                         del vector
-                except Exception:
-                    return None, {"failed": [list(span.ref) for span in selected
+                except Exception as error:
+                    return None, {"failed": [[*span.ref, _failure_reason(error)] for span in selected
                                               if index.covers_ref(previous, span.ref)]}
                 finally:
                     parts = prior_key = key = None
@@ -271,7 +278,7 @@ class Worker:
         for i, unit in enumerate(plan["selected"] if not plan["carry"] else ()):
             current = None
             unit_refs = [span.ref for span in selected if span.revision == unit]
-            broken = set()
+            broken = {}
             try:
                 key = self._lease()
                 for locator, text, headings, channel, check in self._embedding_inputs(
@@ -305,25 +312,27 @@ class Worker:
                         check()
                         builder.add(locator, vector, key.use(self.clock))
                         del vector
-                    except Exception:
+                    except Exception as error:
                         del builder.body[start:]
                         builder.count = count
-                        broken.add(owner)
-            except Exception:
+                        broken[owner] = _failure_reason(error)
+            except Exception as error:
                 if current is not None:
                     del builder.body[start:]
                     builder.count = count
-                broken.update(ref for ref in unit_refs if current is None or ref[1] >= current[1])
+                broken.update((ref, _failure_reason(error)) for ref in unit_refs
+                              if current is None or ref[1] >= current[1])
             finally:
                 watchdog.hold()
-            failed.extend(map(list, sorted(broken)))
+            failed.extend([*ref, reason] for ref, reason in sorted(broken.items()))
             if deferred:
                 break
         lease = self._lease()
         watchdog.hold(lease)
         parts = builder.seal(lease.use(self.clock))
         lease.use(self.clock)
-        completed = {span.revision for span in selected if list(span.ref) not in failed + deferred}
+        blocked = {tuple(item[:2]) for item in failed + deferred}
+        completed = {span.revision for span in selected if span.ref not in blocked}
         skipped = [item for item in skipped if item[0] in completed]
         return parts, {field: value for field, value in (("skipped", skipped), ("failed", failed),
                                                          ("deferred", deferred), ("continuation", continuation)) if value}

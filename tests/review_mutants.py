@@ -3824,8 +3824,8 @@ MUTANTS += [
        'sizes[left.identity] + sizes[right.identity] - 1 >= 0')],
      ['test_X27_R03_overcap_merge_is_refused_before_any_commit']),
     ('c10b_r3_carry_keeps_plaintext', 'A01: carried plaintext is released under its lease', 'upms/worker.py',
-     [('                        del vector\n                except Exception:',
-       '                        self.retained_vector = vector\n                except Exception:')],
+     [('                        del vector\n                except Exception as error:',
+       '                        self.retained_vector = vector\n                except Exception as error:')],
      ['test_X27_A01_carried_plaintext_is_released_before_new_inputs_are_embedded']),
     ("c10b_r3_transient_is_terminal", "A02: a transient inference failure is retried after backoff",
      "upms/label_index.py", [('            transient = reason in TRANSIENT_REASONS\n', '            transient = False\n')],
@@ -3873,7 +3873,7 @@ MUTANTS += [
      'upms/search.py', [('        snapshot = index.Snapshot(conn, tenant, scope, caller=caller, stop=budget_only)\n', '        snapshot = index.Snapshot(conn, tenant, scope, caller=None, stop=budget_only)\n')],
      ['test_T14_tagged_record_never_reaches_the_reader']),
     ('c11a_bm25_counts_hidden_records', 'R11-1: BM25 statistics count only the caller\'s eligible spans',
-     'upms/index.py', [('            if n and ref in population:\n', '            if n:\n')],
+     'upms/index.py', [('                         if (revision, no) in owned]', '                         if True]')],
      ['test_R11_1_hidden_records_never_order_visible_ones']),
     ('c11a_absence_without_complete_execution', 'T143: absence only when every exact part was evaluated and no cap reached',
      'upms/search.py', [('    absent = (exact_routes and not ordered and cursor is None and outcome.complete and not outcome.events\n', '    absent = (exact_routes and not ordered and cursor is None\n')],
@@ -3951,7 +3951,8 @@ MUTANTS += [
      'upms/search.py', [('            try:\n                lexical.compile_plan(leaf, "und")\n            except UpmsError as error:\n                # Refused where it stands, never repaired (§10.2 item 4).\n                raise _invalid(error.fields.get("reason") or "lexical_predicate", position=at) from None\n', '')],
      ['test_F11_this_session_resolves_and_a_term_without_letters_is_refused_with_its_position']),
     ('c11a_r2_statistics_ignore_checkpoint', 'F-I11A-03: ranking statistics stop at the checkpoint',
-     'upms/index.py', [('        for identity, rows in by_segment.items():\n            if stop is not None and stop(0) is not None:\n', '        for identity, rows in by_segment.items():\n            if False:\n')],
+     'upms/index.py', [('            if not rows:\n                continue\n            if stop is not None and stop(0) is not None:',
+                      '            if not rows:\n                continue\n            if False:')],
      ['test_R2_F03_statistics_and_E2_lookups_stop_at_the_checkpoint']),
     ('c11a_r2_e2_ignores_checkpoint', 'F-I11A-03: E2 lookups stop at the checkpoint',
      'upms/e2.py', [('        halt = stop(result.satisfied) if stop is not None else None\n', '        halt = None\n')],
@@ -5039,9 +5040,7 @@ MUTANTS += [
 # Increment 16c-2 round one, coverage-based indexing and host-check confinement.
 MUTANTS += [
     ('c16c_r1_disjoint_coverage', 'F-01: a later segment also removes its covered spans from delta', 'upms/index.py',
-     [('        if compatible:\n            assigned.update(span.ref for span in rows)',
-       '        if compatible and ranges is None:\n'
-       '            assigned.update(span.ref for span in rows)')],
+     [('            assigned.update(owned)', '            if ranges is None:\n                assigned.update(owned)')],
      ['test_F01_split_commit_has_no_delta_after_bounded_append']),
     ('c16c_r1_a_population_per_piece', 'F-01: compute the A population once per scope query', 'upms/similarity.py',
      [('yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible, surviving)',
@@ -5270,6 +5269,17 @@ MUTANTS += [
     ('c16c_r2_auth_per_span', 'Search: authorize each revision once in the read snapshot', 'upms/index.py',
      [('if caller is not None and s.revision not in readable:', 'if caller is not None:')],
      ['test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads']),
+]
+
+
+MUTANTS += [
+    ("c16c_r4_count_overlapping_spans_twice", "R3-01: only the first compatible segment owns a span",
+     "upms/index.py", [("for span in rows if span.ref not in assigned}", "for span in rows}")],
+     ["test_R3_01_retry_crossing_cut_has_one_owner"]),
+    ("c16c_r4_treat_outage_failures_as_isolated", "R4: whole-store outage failures do not qualify as isolated holes",
+     "upms/index_jobs.py", [("AND w.attempts >= 2 AND w.isolated", "AND w.attempts >= 2"),
+                           ("AND (w.attempts < 2 OR NOT w.isolated)", "AND w.attempts < 2")],
+     ["test_R4_rebuild_publishes_local_hole_but_preserves_incumbent_in_outage"]),
 ]
 
 

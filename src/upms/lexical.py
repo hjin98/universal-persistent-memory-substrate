@@ -228,6 +228,8 @@ def payload(store, tenant: str, ref: str, lease: Lease, clock) -> bytes:
         return text
     except (InvalidTag, ValueError, ObjectUnavailable):
         raise UpmsError("payload_unavailable", reason="payload_integrity") from None
+    except OSError:
+        raise UpmsError("payload_unavailable", reason="payload_io") from None
 
 
 def analyze_span(span: Span, text: bytes):

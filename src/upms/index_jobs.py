@@ -22,6 +22,10 @@ VERSION_FIELD = {"E1": "analyzer_version", "E2": "extractor_version", "A": "embe
 BATCH_SPANS = 256
 FIELD_PAGE_BYTES = 1 << 20
 REBUILD_QUEUE_LIMIT = 32  # optional explicit jobs; canonical span backlog stays in the delta
+RETRY_REASONS = frozenset({"key", "key_deadline", "key_statement_timeout", "payload_integrity", "payload_io",
+                           "embedding_dependency", "embedding_segment", "embedding_segment_full",
+                           "embedding_inference", "extraction_input", "rendering_input", "rendering_integrity",
+                           "index_input"})
 
 
 @dataclass
@@ -321,7 +325,7 @@ class IndexJobs:
         return spans
 
     def _missing(self, conn, scope, tier, program, used, barrier, *, cut=2**63 - 1, retry=True,
-                 exclude=(), limit=1):
+                 exclude=(), persistent=False, limit=1):
         # The durable seek point certifies the prefix at this barrier. Earlier failed
         # inputs are sought by primary key, independently of the new arrival scan.
         floor = max((tuple(part.scan[1:]) for part in used if part.scan and part.scan[0] == barrier),
@@ -343,7 +347,10 @@ class IndexJobs:
         failure_args = (self.tenant, scope, tier, program)
         delayed = (" AND NOT EXISTS (SELECT 1" + failures + " AND w.revision_id = s.revision_id"
                    " AND w.span_no = s.span_no AND w.retry_at > statement_timestamp())") if retry else ""
-        extra = failure_args if retry else ()
+        if persistent:
+            delayed = (" AND NOT EXISTS (SELECT 1" + failures + " AND (w.revision_id,w.span_no) ="
+                       " (s.revision_id,s.span_no) AND w.attempts >= 2 AND w.isolated)")
+        extra = failure_args if retry or persistent else ()
         # Only a segment touching the seek point can cover a tail candidate.
         possible = [part.identity for part in used if part.last >= floor[0]]
         tail = lexical.spans(conn, self.tenant, scope, max(1, floor[0]), cut, confidence=True, limit=limit,
@@ -354,6 +361,8 @@ class IndexJobs:
         if not conn.execute("SELECT 1" + failures + " LIMIT 1", failure_args).fetchone():
             return tail
         due = " AND w.retry_at <= statement_timestamp()" if retry else ""
+        if persistent:
+            due = " AND (w.attempts < 2 OR NOT w.isolated)"
         holes = lexical.spans(conn, self.tenant, scope, 1, min(cut, floor[0]), confidence=True, limit=limit,
                               where=" AND (s.revision_id,s.span_no) IN (SELECT w.revision_id,w.span_no"
                               + failures + due + ") AND (s.commit_position,s.revision_id,s.span_no) <= (%s,%s,%s)"
@@ -846,12 +855,42 @@ class IndexJobs:
             return self.committer.disk.staging(need)
         return nullcontext()
 
+    def _readable_stage(self, conn, pending):
+        # A fresh authenticated read distinguishes a persistent hole from an
+        # outage that began after the other pieces were staged. Stay outside
+        # the commit lock, and use only inputs that the tier could process.
+        tried = set()
+        for part in pending:
+            for revision, ranges in (part.span_ranges or {}).items():
+                if revision in tried:
+                    continue
+                if part.tier != "E1":
+                    tags, = conn.execute("SELECT restriction_tags FROM canonical.record WHERE tenant_id=%s"
+                                         " AND revision_id=%s", (self.tenant, revision)).fetchone()
+                    allowed = embedding.SATISFIED_TAGS if part.tier == "A" else authz.TAG_SEMANTICS
+                    if not set(tags) <= set(allowed):
+                        continue
+                rows = lexical.spans(conn, self.tenant, part.scope, part.first, part.last, revision=revision,
+                                     where=" AND s.span_no=%s", bindings=(ranges[0][0],), limit=1)
+                if not rows or part.tier == "A" and rows[0].original_revision:
+                    continue
+                tried.add(revision)
+                try:
+                    self.read(conn, rows[0])
+                except (UpmsError, OSError):
+                    if len(tried) >= 4:
+                        return False
+                    continue
+                return True
+        return False
+
     def publish(self, job: Job, skipped=(), *, failed=(), deferred=(), continuation=None, acquired=None) -> str:
         seg = job.segment
         tier = seg.tier
         body, ready, rebuild = (table(tier, part) for part in ("body", "ready", "rebuild"))
         selected = set(job.selected)
-        failed, deferred = set(map(tuple, failed)), set(map(tuple, deferred))
+        reasons = {(ref, no): reason for ref, no, reason in failed}
+        failed, deferred = set(reasons), set(map(tuple, deferred))
         if not (failed | deferred) <= selected or failed & deferred:
             raise UpmsError("forbidden", reason="index_attempt")
         covered = selected - failed - deferred
@@ -867,12 +906,28 @@ class IndexJobs:
                 scan = [job.barrier, *order]
         output = replace(seg, span_ranges=index.span_ranges(covered), scan=scan, continuation=continuation)
         complete = False
+        partial = False
+        isolated = False
         if job.mode == REBUILD:
             with self._snapshot() as c:
                 pending = [p for p in index.segments(c, self.tenant, seg.scope, tier, "building")
                            if p.identity in job.building]
                 complete = not self._missing(c, seg.scope, tier, seg.version, pending, job.barrier,
                                              cut=seg.rebuild_cut, retry=False, exclude=covered)
+                if not complete and (covered or pending):
+                    # Only evidence from a readable store can qualify a failed
+                    # span for omission, including after a full outage clears.
+                    isolated = (any(ref not in job.excluded for ref, _ in covered)
+                                or self._readable_stage(c, pending))
+                    recurring = set(c.execute(
+                        "SELECT revision_id,span_no FROM serving.index_retry"
+                        " WHERE tenant_id=%s AND scope_id=%s AND tier=%s AND program=%s AND attempts >= 1"
+                        " AND (revision_id,span_no) IN (SELECT * FROM unnest(%s::text[],%s::integer[]))",
+                        (self.tenant, seg.scope, tier, seg.version, *map(list, zip(*failed))))) if isolated and failed else set()
+                    partial = isolated and not self._missing(c, seg.scope, tier, seg.version, pending, job.barrier,
+                                                            cut=seg.rebuild_cut, retry=False, persistent=True,
+                                                            exclude=covered | recurring)
+                    complete = partial
         wrote = bool(covered or continuation or not selected)
         merged_bad = job.mode == MERGE and bool(failed)
         if merged_bad:
@@ -905,7 +960,7 @@ class IndexJobs:
                         (tier != "A" or seg.version == self.served.identity) and
                         _pending(c, self.tenant, seg.scope, tier) != job.requests):
                     raise UpmsError("revision_conflict", reason="index_selection")
-            self._record_failures(c, job, failed, covered if job.mode != REBUILD else ())
+            self._record_failures(c, job, reasons, covered if job.mode != REBUILD else (), isolated=isolated)
             if tier == "A" and self.hook is not None:
                 self.hook("segment.mid_publish")
             if wrote:
@@ -917,6 +972,7 @@ class IndexJobs:
                         if tier == "A" else {})
             if failed:
                 coverage["failed_spans"] = [list(ref) for ref in sorted(failed)]
+                coverage["failure_reasons"] = [[*ref, reasons[ref]] for ref in sorted(failed)]
             outcome = "failed" if not wrote else "partial" if failed or deferred else "completed"
             if coverage:
                 self._record(txn, job, new_id(), outcome, coverage)
@@ -926,21 +982,27 @@ class IndexJobs:
                 self._clean_orphans(c, seg)
                 if tier == "A":
                     self.retire_segment_keys(txn, [seg.identity])
-                return "failed"
+                if not complete or not pending:
+                    return "failed"
             if job.mode == REBUILD:
                 if not complete:
                     self._clean_orphans(c, seg)
                     return "staged"
-                # Keep served-prefix retry markers until the replacement is visible.
+                # Clear only retries handled by the replacement. Its holes still
+                # need their reason, backoff and durable seek-prefix entries.
+                replacements = [part.identity for part in pending] + ([output.identity] if wrote else [])
                 c.execute("DELETE FROM serving.index_retry w USING canonical.span s"
                           " WHERE w.tenant_id=%s AND w.scope_id=%s AND w.tier=%s AND w.program=%s"
                           " AND (s.tenant_id,s.revision_id,s.span_no)=(w.tenant_id,w.revision_id,w.span_no)"
-                          " AND s.commit_position <= %s",
-                          (self.tenant, seg.scope, tier, seg.version, seg.rebuild_cut))
+                          " AND s.commit_position <= %s AND (NOT %s OR EXISTS ("
+                          " SELECT 1 FROM canonical.segment p WHERE p.segment_id = ANY(%s)"
+                          " AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.span_ranges->w.revision_id) run"
+                          " WHERE w.span_no >= (run->>0)::int AND w.span_no < (run->>1)::int)))",
+                          (self.tenant, seg.scope, tier, seg.version, seg.rebuild_cut, partial, replacements))
                 replaced = job.retiring
                 self.discard_pieces(txn, seg.scope, tier, replaced)
                 c.execute("UPDATE canonical.segment SET state = 'published' WHERE tenant_id = %s AND segment_id = ANY(%s)",
-                          (self.tenant, [part.identity for part in pending] + [output.identity]))
+                          (self.tenant, replacements))
             elif job.mode == MERGE:
                 self.discard_pieces(txn, seg.scope, tier, job.carry)
 
@@ -981,7 +1043,7 @@ class IndexJobs:
                      " AND s.tenant_id = b.tenant_id AND s.scope_id = b.scope_id AND s.state IN ('published','building'))",
                      (self.tenant, seg.scope))
 
-    def _record_failures(self, conn, job, failed, covered):
+    def _record_failures(self, conn, job, failed, covered, *, isolated):
         seg = job.segment
         binding = (self.tenant, seg.scope, seg.tier, seg.version)
         if covered:
@@ -993,12 +1055,13 @@ class IndexJobs:
             return
         with conn.cursor() as cur:
             cur.executemany("INSERT INTO serving.index_retry VALUES (%s,%s,%s,%s,%s,%s,1,"
-                            " statement_timestamp() + interval '1 second')"
+                            " statement_timestamp() + interval '1 second', %s,%s)"
                             " ON CONFLICT (tenant_id,scope_id,tier,program,revision_id,span_no)"
-                            " DO UPDATE SET attempts = least(serving.index_retry.attempts + 1, 9),"
+                            " DO UPDATE SET attempts = least(serving.index_retry.attempts + 1, 9), reason = excluded.reason,"
+                            " isolated = excluded.isolated,"
                             " retry_at = statement_timestamp() + interval '1 second' *"
                             " power(2, least(serving.index_retry.attempts, 8))",
-                            [(*binding, *ref) for ref in failed])
+                            [(*binding, *ref, reason, isolated) for ref, reason in failed.items()])
 
     def _receipt(self, conn, segment, body, *, enforce_cap):
         refs = conn.execute(

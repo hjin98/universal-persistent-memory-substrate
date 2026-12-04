@@ -1294,7 +1294,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                                                                    and tuple(segment.continuation[:2]) in population)
 
                 def eligible(locator, population=population, renderings=renderings):
-                    return (all((locator.revision, no) in population for no, *_ in locator.spans)
+                    return (bool(locator.spans)
+                            and all((locator.revision, no) in population for no, *_ in locator.spans)
                             and (locator.rendering is None or locator.rendering in renderings))
                 try:
                     for segment, problem, segment_rows in similarity.published_vectors(
@@ -1308,7 +1309,14 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                             problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                              "spans": None, "reason": problem})
                             continue
+                        owned = {span.ref for span in assigned.get(segment.identity, ())}
+                        if segment.continuation is not None:
+                            owned.add(tuple(segment.continuation[:2]))
                         for locator, vec in segment_rows:
+                            origin = ((locator.rendering, 0) if locator.rendering is not None
+                                      else (locator.revision, locator.spans[0][0]))
+                            if origin not in owned:
+                                continue
                             # Reached once a vector is read: the rows are read lazily, so a key or
                             # body that fails is a problem before any vector (R16-1).
                             reached.add(scope)

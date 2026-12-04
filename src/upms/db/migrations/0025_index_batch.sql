@@ -16,6 +16,8 @@ CREATE TABLE serving.index_retry (
   span_no integer NOT NULL,
   attempts integer NOT NULL CHECK (attempts >= 0),
   retry_at timestamptz NOT NULL,
+  reason text NOT NULL,
+  isolated boolean NOT NULL,
   PRIMARY KEY (tenant_id, scope_id, tier, program, revision_id, span_no)
 );
 GRANT SELECT, INSERT, UPDATE, DELETE ON serving.index_retry TO upms_core;

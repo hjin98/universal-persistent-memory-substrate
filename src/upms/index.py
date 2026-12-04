@@ -142,11 +142,12 @@ def coverage(spans, segments, version=None, *, include_incompatible=False):
     """Covered population by segment and the remaining population in input order.
 
     The physical position range remains the envelope and crypto binding.
-    Pre-migration segments retain their original coverage declaration.
+    Pre-migration segments retain their original coverage declaration. The first
+    compatible segment in catalog order owns each span.
     """
     population = {span.ref: span for span in spans}
     covered, assigned = {}, set()
-    for segment in segments:
+    for segment in sorted(segments, key=lambda part: (part.first, part.last, part.identity)):
         compatible = version is None or segment.version == version
         if not compatible and not include_incompatible:
             continue
@@ -156,9 +157,11 @@ def coverage(spans, segments, version=None, *, include_incompatible=False):
         else:
             rows = [population[ref] for revision, runs in ranges.items() for start, end in runs
                     for number in range(start, end) if (ref := (revision, number)) in population]
-        covered[segment.identity] = sorted(rows, key=lambda span: (span.position, span.ref))
         if compatible:
-            assigned.update(span.ref for span in rows)
+            owned = {span.ref: span for span in rows if span.ref not in assigned}
+            assigned.update(owned)
+            rows = owned.values()
+        covered[segment.identity] = sorted(rows, key=lambda span: (span.position, span.ref))
     return covered, [span for ref, span in population.items() if ref not in assigned]
 
 
@@ -326,7 +329,7 @@ def _canonical_entries(tokens, start):
 
 
 def pruned_matches(segments, spans, matches) -> bool:
-    """A verified match in any pruned segment refutes its covering-summary premise."""
+    """A verified match in a pruned segment refutes its physical coverage claim."""
     if not matches:
         return False
     return any(coverage((span for span in spans if span.ref in matches), segments)[0].values())
@@ -593,7 +596,7 @@ class Snapshot:
                 return Part("unevaluated", len(rows), "index_key")
             if not _possible(keyed, lambda paths: any(
                     all(options & dictionary for options in path.positions) for path in paths)):
-                if pruned_matches((segment,), rows, out.satisfied):
+                if pruned_matches((segment,), spans, out.satisfied):
                     out.pruning_incident = out.pruning_disabled = True
                     prune = False
                     return rows, "false_negative_prune"
@@ -683,7 +686,6 @@ class Snapshot:
         stats = TermStatistics()
         tokens = frozenset(tokens)
         spans = [s for s in self.spans if s.representation == representation]
-        population = {s.ref for s in spans}
         usable = [g for g in self.segments if g.version == analyzer.VERSION]
         by_segment, canonical_rows = coverage(spans, usable)
 
@@ -693,7 +695,7 @@ class Snapshot:
 
         def occurrence(ref, token, n):
             # Every frequency is counted for a span of the caller's population only.
-            if n and ref in population:
+            if n:
                 frequencies = stats.tf.setdefault(ref, {})
                 if token not in frequencies:
                     stats.df[token] = stats.df.get(token, 0) + 1
@@ -701,6 +703,8 @@ class Snapshot:
 
         segments = {g.identity: g for g in usable}
         for identity, rows in by_segment.items():
+            if not rows:
+                continue
             if stop is not None and stop(0) is not None:
                 stats.uncounted += len(rows)
                 stats.stopped = stop(0)
@@ -720,9 +724,11 @@ class Snapshot:
             except (UpmsError, InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
                 stats.uncounted += len(rows)
                 continue
+            owned = {span.ref for span in rows}
             try:
                 found = [((revision, no), token, sum(len(positions) for _, positions, *_ in lanes))
-                         for term, token in keyed.items() for revision, no, lanes in postings.get(term, ())]
+                         for term, token in keyed.items() for revision, no, lanes in postings.get(term, ())
+                         if (revision, no) in owned]
             except (AttributeError, TypeError, ValueError):
                 stats.uncounted += len(rows)
                 continue
