@@ -17,6 +17,9 @@ from .index_jobs import VERSION_FIELD, table, worker_lock
 from .objectstore import ObjectUnavailable
 
 LIVE_STATES = ("requested", "serving_blocked", "purging", "purge_failed")
+CLEANUP_BATCH = 1024
+CUSTODY_BATCH = 16
+SCHEDULE_BATCH = 16
 # Leave a full hour for maintenance before the oldest pending barrier's deadline.
 ADMISSION_MARGIN = timedelta(hours=1)
 
@@ -218,7 +221,13 @@ def _step(txn, jobs, store, row, hook):
         conn.execute("UPDATE canonical.deletion SET rewrite_segments = %s WHERE tenant_id = %s AND deletion_id = %s",
                      (Jsonb(rest), tenant, identity))
         return
-    refs = [item["ref"] for item in row["units"]]
+    batch = conn.execute(
+        "SELECT u.revision_id, u.ctid::text FROM canonical.deletion_unit u"
+        " WHERE u.tenant_id = %s AND u.deletion_id = %s"
+        " AND u.pending AND NOT EXISTS (SELECT 1 FROM canonical.rendering r"
+        " WHERE r.tenant_id = u.tenant_id AND r.of_revision = u.revision_id)"
+        " ORDER BY u.revision_id LIMIT %s FOR UPDATE OF u", (tenant, identity, CLEANUP_BATCH)).fetchall()
+    refs = [ref for ref, _ in batch]
     wrappers = conn.execute(
         "SELECT DISTINCT scope_key_ref FROM canonical.key_inventory WHERE tenant_id = %s"
         " AND key_kind = 'unit_data' AND subject_ref = ANY(%s) AND state <> 'destroyed'", (tenant, refs))
@@ -238,10 +247,17 @@ def _step(txn, jobs, store, row, hook):
             mirror.purge(secondary, set(refs))
         except (OSError, ObjectUnavailable) as error:
             raise UpmsError("payload_unavailable", reason="mirror") from error
-    store.remove_staged(set(refs))
-    for ref in refs:
-        store.remove(ref)
+    store.purge(set(refs))
     _clean_fields(txn, refs)
+    # A large array of revisions can make the generic UPDATE plan rescan the
+    # whole deletion. The row locks keep these tuple locations valid until
+    # this transaction updates them or rolls back.
+    conn.execute("UPDATE canonical.deletion_unit SET pending = false WHERE ctid = ANY(%s::tid[])",
+                 ([location for _, location in batch],))
+    if conn.execute(
+            "SELECT 1 FROM canonical.deletion_unit WHERE tenant_id = %s AND deletion_id = %s"
+            " AND pending LIMIT 1", (tenant, identity)).fetchone():
+        return
     surfaces = [{"surface": s["surface"], "state": "complete", "committed_at": deletion._utc(txn.committed_at)}
                 for s in row["surfaces"] if s["surface"] != "keys"]
     if not any(s["surface"] == "result_records" for s in surfaces):
@@ -321,6 +337,9 @@ class Controller:
         self.ops, self.committer, self.jobs, self.store = ops, ops.committer, jobs, store
         self.report_error = report_error
         self.hook = hook
+        self._key_cursor = ("", 0)
+        self._custody_cursor = ""
+        self._due_cursor = (None, "")
 
     def tick(self):
         """Process schedules and at most one catalogued segment per tick."""
@@ -328,14 +347,17 @@ class Controller:
 
         tenant = self.committer.tenant_id
         with read_snapshot(self.committer.conninfo) as conn:
-            due = [ref for ref, in conn.execute(
-                "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s AND state = 'scheduled'"
-                " AND execute_at <= clock_timestamp() ORDER BY execute_at, deletion_id", (tenant,))]
+            due = conn.execute(
+                "SELECT execute_at, deletion_id FROM canonical.deletion WHERE tenant_id = %s AND state = 'scheduled'"
+                " AND execute_at <= clock_timestamp()"
+                " AND (execute_at, deletion_id) > (coalesce(%s::timestamptz, '-infinity'), %s)"
+                " ORDER BY execute_at, deletion_id LIMIT %s", (tenant, *self._due_cursor, SCHEDULE_BATCH)).fetchall()
             pending = conn.execute(
                 "SELECT deletion_id, state, barrier_ack_at FROM canonical.deletion"
-                " WHERE tenant_id = %s AND state = ANY(%s)"
-                " ORDER BY (state = 'purge_failed'), barrier_at, deletion_id LIMIT 1", (tenant, list(LIVE_STATES))).fetchone()
-        for ref in due:
+                " WHERE tenant_id = %s AND state IN ('requested', 'serving_blocked', 'purging', 'purge_failed')"
+                " ORDER BY (state = 'purge_failed'), barrier_at, deletion_id LIMIT 1", (tenant,)).fetchone()
+        self._due_cursor = due[-1] if len(due) == SCHEDULE_BATCH else (None, "")
+        for _, ref in due:
             try:
                 self._execute(ref)
             except Exception as error:
@@ -392,12 +414,11 @@ class Controller:
         from .reads import read_snapshot
 
         with read_snapshot(self.committer.conninfo) as conn:
-            pending_keys = conn.execute(
-                "SELECT 1 FROM canonical.key_inventory WHERE tenant_id = %s"
-                " AND state IN ('retired','destroy_pending') LIMIT 1", (self.committer.tenant_id,)).fetchone()
-        if pending_keys:
+            ready, cursor = keys.retirement_plan(conn, self.committer.tenant_id, self._key_cursor)
+        self._key_cursor = cursor
+        if ready:
             try:
-                self.committer.internal(keys.destroy_retired)
+                self.committer.internal(lambda txn: keys.destroy_retired(txn, planned=ready))
             except crypto.KmsUnavailable:
                 pass
         self._completion()
@@ -414,7 +435,7 @@ class Controller:
         if changed:
             args["reason_class"] = "preview_changed"
         operation = "deletion_cancel" if changed else "deletion_barrier"
-        result = self.ops.run(principal=caller.principal, request_id=f"{identity}:{operation}:{new_id()}",
+        result = self.ops.run(principal=caller.principal, request_id=f"{identity}:{operation}",
                               operation=operation, args=args)
         if result.outcome == "void" and result.result.get("error") not in ("preview_changed", "revision_conflict"):
             raise UpmsError(result.result["error"])
@@ -440,7 +461,7 @@ class Controller:
             return
 
         def step(txn):
-            _step(txn, self.jobs, self.store, deletion._row(txn.conn, txn.tenant_id, identity), self.hook)
+            _step(txn, self.jobs, self.store, deletion.work_row(txn.conn, txn.tenant_id, identity), self.hook)
 
         try:
             self.committer.internal(step)
@@ -451,7 +472,7 @@ class Controller:
             reason = ("kms" if isinstance(error, crypto.KmsUnavailable) or detail == "kms"
                       else "mirror" if detail == "mirror" else "live_surface")
             def failed(txn):
-                row = deletion._row(txn.conn, txn.tenant_id, identity)
+                row = deletion.work_row(txn.conn, txn.tenant_id, identity)
                 surface = {"kms": "keys", "mirror": "mirror"}.get(reason, "payload")
                 if row["rewrite_segments"]:
                     found = txn.conn.execute("SELECT tier FROM canonical.segment WHERE tenant_id = %s AND segment_id = %s",
@@ -476,18 +497,20 @@ class Controller:
         with read_snapshot(self.committer.conninfo) as conn:
             ids = [ref for ref, in conn.execute(
                 "SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s"
-                " AND state IN ('purged_live', 'managed_complete') ORDER BY barrier_at, deletion_id", (tenant,))]
+                " AND state IN ('purged_live', 'managed_complete') AND deletion_id > %s"
+                " ORDER BY deletion_id LIMIT %s", (tenant, self._custody_cursor, CUSTODY_BATCH))]
+            self._custody_cursor = ids[-1] if len(ids) == CUSTODY_BATCH else ""
             custody = bool(ids and data_dir and restore_custody(data_dir))
             ready = {}
             for ref in ids:
-                row = deletion._row(conn, tenant, ref)
+                row = deletion.work_row(conn, tenant, ref)
                 state = deletion.copy_state(conn, tenant, row, restore_staging=custody)
                 if state != row["state"]:
                     ready[ref] = state
         if ready:
             def publish(txn):
                 for ref in ready:
-                    row = deletion._row(txn.conn, txn.tenant_id, ref)
+                    row = deletion.work_row(txn.conn, txn.tenant_id, ref)
                     state = deletion.copy_state(txn.conn, txn.tenant_id, row,
                                                 restore_staging=bool(data_dir and restore_custody(data_dir)))
                     txn.conn.execute("UPDATE canonical.deletion SET state = %s WHERE tenant_id = %s AND deletion_id = %s",

@@ -344,16 +344,29 @@ class Barrier:
         if missing:
             ops.committer.internal(lambda txn: self._restore_deletion(txn, entry))
 
-    def _publish(self, txn, state, principal, kind):
-        revision, scope, target = (state[f] for f in ("replacement", "scope_id", "target"))
-        row = txn.conn.execute(
+    def _open_stage(self, conn, revision):
+        row = conn.execute(
             "SELECT key_id, scope_key_ref, wrapped_key, sealed FROM upms_meta.lifecycle_stage"
-            " WHERE tenant_id = %s AND revision_id = %s", (txn.tenant_id, revision)).fetchone()
+            " WHERE tenant_id = %s AND revision_id = %s", (self.tenant, revision)).fetchone()
         if row is None:
             raise UpmsError("payload_unavailable", reason="lifecycle_stage")
         key_id, wrapper, wrapped, sealed = row
         key, _ = self.committer.unwrap_with_time(key_id, 1, revision, bytes(wrapped), wrapper, cache=False)
-        data = json.loads(crypto.open_sealed(key, txn.tenant_id, revision, "lifecycle_stage", bytes(sealed)))
+        data = json.loads(crypto.open_sealed(key, self.tenant, revision, "lifecycle_stage", bytes(sealed)))
+        return key_id, wrapper, wrapped, key, data
+
+    def replacement_for_reissue(self, conn, revision):
+        *_, data = self._open_stage(conn, revision)
+        if "checkpoint" in data:
+            return data["checkpoint"]
+        if "rendering" in data:
+            edit = data["rendering"]
+            return {field: edit[field] for field in ("edits", "context_drawn_on")}
+        return data["payload"]
+
+    def _publish(self, txn, state, principal, kind):
+        revision, scope, target = (state[f] for f in ("replacement", "scope_id", "target"))
+        key_id, wrapper, wrapped, key, data = self._open_stage(txn.conn, revision)
         current = self.committer.scope_key_ref(txn.conn, scope)
         if current != wrapper:
             wrapped = self.committer.kms.wrap(

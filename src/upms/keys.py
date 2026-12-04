@@ -503,9 +503,10 @@ def _derived_in_use(conn, tenant, kind, subject, version):
 
 def _attested_unit_copies(conn, tenant, subject):
     return {ref for ref, in conn.execute(
-        """SELECT a->>'copy' FROM canonical.deletion d, jsonb_array_elements(d.attestations) a
-           WHERE d.tenant_id = %s AND a->>'kind' = 'attest_copy'
-             AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.units) u WHERE u->>'ref' = %s)""",
+        """SELECT a->>'copy' FROM canonical.deletion_unit u JOIN canonical.deletion d
+             ON d.deletion_id = u.deletion_id AND d.tenant_id = u.tenant_id
+           CROSS JOIN LATERAL jsonb_array_elements(d.attestations) a
+           WHERE u.tenant_id = %s AND u.revision_id = %s AND a->>'kind' = 'attest_copy'""",
         (tenant, subject))}
 
 
@@ -524,53 +525,104 @@ def _disabled_standby_hold(window, created, destroyed, copies):
     return verified_at is None
 
 
-def destroy_retired(txn):
-    """Finalize retired versions after the last listed copy has left."""
+RETIRE_BATCH = 64
+
+
+def _retirement_batch(conn, tenant, after):
+    return conn.execute(
+        "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position,"
+        " scope_key_ref, coalesce(wrapped_removed_position, destroyed_position)"
+        " FROM canonical.key_inventory WHERE tenant_id = %s AND state IN ('retired','destroy_pending')"
+        " AND (key_id,key_version) > (%s, %s) ORDER BY key_id, key_version LIMIT %s",
+        (tenant, *after, RETIRE_BATCH)).fetchall()
+
+
+def _retirement_ready(conn, tenant, row, window):
     from .deletion import unit_secondary_copies
+
+    key, version, kind, subject, created, unused, _, destroyed = row
+    if reconcile.holds_keys(conn, tenant, created):
+        return False
+    if kind == "unit_data":
+        if unused is None:
+            return False  # only the unit's completed live cleanup retires its data key
+    elif _derived_in_use(conn, tenant, kind, subject, version):
+        return False
+    if (_staging_holding(conn, tenant, created, destroyed)
+            or _archive_copies_holding(conn, tenant, created, destroyed)):
+        return False
+    if kind == "unit_data":
+        copies = unit_secondary_copies(conn, tenant, subject, window=window)
+        if any(copy["may_exist"] for copy in copies) or _disabled_standby_hold(window, created, destroyed, copies):
+            return False
+    attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
+    return conn.execute(
+        "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
+        " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
+        " AND (%s::bigint IS NULL OR coalesce(key_rewrite_position, lower(covered_positions)) IS NULL"
+        " OR coalesce(key_rewrite_position, lower(covered_positions)) < %s)"
+        " AND NOT (backup_id = ANY(%s)) LIMIT 1",
+        (tenant, created, destroyed, destroyed, sorted(attested))).fetchone() is None
+
+
+def retirement_plan(conn, tenant, after):
+    """Find one bounded page of actionable keys without holding the commit lock."""
+    from .replica import custody_window
+
+    if archive.pinned(conn, tenant):
+        return [], after
+    rows = _retirement_batch(conn, tenant, after)
+    window = custody_window(conn, tenant) if rows else None
+    ready = [row[:2] for row in rows if (row[2] == "unit_data" and row[5] is not None and row[7] is None)
+             or _retirement_ready(conn, tenant, row, window)]
+    return ready, rows[-1][:2] if len(rows) == RETIRE_BATCH else ("", 0)
+
+
+def destroy_retired(txn, *, after=("", 0), planned=None):
+    """Recheck and finalize retired versions after the last listed copy has left."""
     from .replica import custody_window
 
     conn, tenant = txn.conn, txn.tenant_id
     if archive.pinned(conn, tenant):
         return
-    # Pending keys brought forward by a schema upgrade or loaded from an older archive.
-    # Their completed payload cleanup lets this transaction retire the live form.
+    if planned is None:
+        planned = [row[:2] for row in _retirement_batch(conn, tenant, after)]
+    if not planned:
+        return
+    # Older archives can still hold wrapped forms after live payload cleanup.
+    # Report each exit to the affected deletion's compact custody summary.
+    ids, versions = map(list, zip(*planned))
     conn.execute(
-        "UPDATE canonical.key_inventory SET wrapped_key = ''::bytea, wrapped_removed_position = %s"
-        " WHERE tenant_id = %s AND key_kind = 'unit_data' AND state = 'destroy_pending'"
-        " AND unused_position IS NOT NULL AND wrapped_removed_position IS NULL",
-        (txn.position, tenant))
+        """WITH cleared AS (
+             UPDATE canonical.key_inventory k SET wrapped_key = ''::bytea, wrapped_removed_position = %s
+             FROM unnest(%s::text[], %s::integer[]) AS b(key_id,key_version)
+             WHERE k.tenant_id = %s AND (k.key_id,k.key_version) = (b.key_id,b.key_version)
+             AND k.key_kind = 'unit_data' AND k.state = 'destroy_pending'
+             AND k.unused_position IS NOT NULL AND k.wrapped_removed_position IS NULL
+             AND k.destroyed_position IS NULL
+             RETURNING k.tenant_id, k.subject_ref
+           ), exits AS (
+             SELECT u.deletion_id, count(*) AS count FROM cleared c JOIN canonical.deletion_unit u
+              ON u.tenant_id = c.tenant_id AND u.revision_id = c.subject_ref GROUP BY u.deletion_id
+           )
+           UPDATE canonical.deletion d SET custody_summary = d.custody_summary || jsonb_build_object(
+               'legacy_pending', greatest(0, (d.custody_summary->>'legacy_pending')::bigint - e.count),
+               'legacy_exit', greatest(%s, (d.custody_summary->>'legacy_exit')::bigint))
+           FROM exits e WHERE d.deletion_id = e.deletion_id
+             AND (d.custody_summary->>'legacy_pending')::bigint > 0""",
+        (txn.position, ids, versions, tenant, txn.position))
     candidates = conn.execute(
-        "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position,"
-        " scope_key_ref, coalesce(wrapped_removed_position, destroyed_position)"
-        " FROM canonical.key_inventory WHERE tenant_id = %s AND state IN ('retired','destroy_pending')"
-        " ORDER BY key_id, key_version", (tenant,)).fetchall()
+        "SELECT k.key_id, k.key_version, k.key_kind, k.subject_ref, k.commit_position, k.unused_position,"
+        " k.scope_key_ref, coalesce(k.wrapped_removed_position, k.destroyed_position)"
+        " FROM canonical.key_inventory k JOIN unnest(%s::text[], %s::integer[]) AS b(key_id,key_version)"
+        " USING (key_id,key_version) WHERE k.tenant_id = %s AND k.state IN ('retired','destroy_pending')",
+        (ids, versions, tenant)).fetchall()
     window = custody_window(conn, tenant) if candidates else None
-    for key, version, kind, subject, created, unused, wrapper, destroyed in candidates:
-        if reconcile.holds_keys(conn, tenant, created):
+    for row in candidates:
+        if not _retirement_ready(conn, tenant, row, window):
             continue
-        if kind == "unit_data":
-            if unused is None:
-                continue  # only the unit's completed live cleanup retires its data key
-        elif _derived_in_use(conn, tenant, kind, subject, version):
-            continue
-        attested = _attested_unit_copies(conn, tenant, subject) if kind == "unit_data" else set()
-        if kind == "unit_data":
-            copies = unit_secondary_copies(conn, tenant, subject, window=window)
-            if any(copy["may_exist"] for copy in copies) or _disabled_standby_hold(window, created, destroyed, copies):
-                continue
-        # Legacy rows can still hold a wrapped form up to their destruction.
-        if (_staging_holding(conn, tenant, created, destroyed)
-                or _archive_copies_holding(conn, tenant, created, destroyed)):
-            continue
-        if conn.execute(
-                "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
-                " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
-                " AND (%s::bigint IS NULL OR coalesce(key_rewrite_position, lower(covered_positions)) IS NULL"
-                " OR coalesce(key_rewrite_position, lower(covered_positions)) < %s)"
-                " AND NOT (backup_id = ANY(%s)) LIMIT 1", (tenant, created, destroyed, destroyed, sorted(attested))).fetchone():
-            continue
+        key, version, _, subject, _, _, wrapper, destroyed = row
         if destroyed is None:
-            # Both derived keys and legacy rows may still have an actual wrapped form.
             txn._committer.kms.has_scope_key(wrapper)
         txn._committer.key_cache.drop_subject(subject)
         conn.execute(

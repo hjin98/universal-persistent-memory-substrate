@@ -1291,7 +1291,7 @@ class ReplicaMirrorCases(ReplicaDeletionFixture):
         self.mirror.stage(new_id(), revision, b"fixture abandoned ciphertext")
         identity = self.delete(revision)
         self.inst.purge.tick()  # serving_blocked -> purging
-        with patch.object(self.mirror, "remove", side_effect=OSError):
+        with patch.object(self.mirror, "purge", side_effect=OSError):
             self.inst.purge.tick()
             held = self.status(identity)
             self.assertEqual(held["state"], "purge_failed")
@@ -1380,9 +1380,11 @@ class ReplicaContinuityLogic(unittest.TestCase):
         for verified in (None, 30):
             with self.subTest(verified=verified):
                 conn = Mock()
+                row = ("key", 1, "unit_data", "result", 10, 40, "scope-key", None)
                 conn.execute.side_effect = [
+                    Mock(fetchall=lambda: [row]),
                     Mock(),
-                    Mock(fetchall=lambda: [("key", 1, "unit_data", "result", 10, 40, "scope-key", None)]),
+                    Mock(fetchall=lambda: [row]),
                     Mock(fetchone=lambda: None),
                     Mock(),
                 ]

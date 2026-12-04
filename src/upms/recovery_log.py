@@ -191,7 +191,7 @@ def read_frames(raw: bytes) -> tuple[list[bytes], int]:
     return out, off
 
 
-def authenticated_prefix(key: bytes, frames: list[bytes]) -> list[Entry]:
+def authenticated_prefix(key: bytes, frames: list[bytes], *, materialize=True) -> list[Entry]:
     """The longest prefix of ``frames`` that is authenticated as a chain from position 1."""
     entries: list[Entry] = []
     prev = GENESIS
@@ -203,7 +203,9 @@ def authenticated_prefix(key: bytes, frames: list[bytes]) -> list[Entry]:
             try:
                 _validate(e.body)
                 if "state_parts" in e.body:
-                    e = Entry({**e.body, "replayable_state": _assemble(e.body, entries)}, e.framed)
+                    state = _assemble(e.body, len(entries), lambda pos: entries[pos - 1].body)
+                    if materialize:
+                        e = Entry({**e.body, "replayable_state": state}, e.framed)
             except (ValueError, KeyError, TypeError):
                 break
         entries.append(e)
@@ -211,7 +213,7 @@ def authenticated_prefix(key: bytes, frames: list[bytes]) -> list[Entry]:
     return entries
 
 
-def _assemble(body: dict, entries: list[Entry]) -> dict:
+def _assemble(body: dict, previous_count: int, part_at) -> dict:
     manifest = body["state_parts"]
     positions = manifest["positions"]
     if not positions or len(positions) != manifest["count"]:
@@ -219,9 +221,9 @@ def _assemble(body: dict, entries: list[Entry]) -> dict:
     pieces = []
     previous = 0
     for number, position in enumerate(positions):
-        if type(position) is not int or not previous < position <= len(entries):
+        if type(position) is not int or not previous < position <= previous_count:
             raise ValueError("invalid operation part position")
-        part = entries[position - 1].body
+        part = part_at(position)
         if (part["kind"], part.get("operation"), part.get("number")) != (PART_KIND, body["result_id"], number):
             raise ValueError("operation part binding mismatch")
         pieces.append(base64.b64decode(part["piece"], validate=True))
@@ -441,15 +443,17 @@ class RecoveryLog:
         self.local = local
         self.offsite = offsite
         self._lock = threading.Lock()
-        entries = authenticated_prefix(key, local.frames())
-        if len(entries) != len(local.frames()):
+        self._attempts = {}
+        self._uncertain = False
+        frames = local.frames()
+        entries = authenticated_prefix(key, frames, materialize=False)
+        if len(entries) != len(frames):
             raise LogError("unauthenticated local entries: run reconcile first")
         # Readable is not durable (F-I5-02): an append whose synchronization failed before a
         # restart left bytes that read back. Both copies are synchronized before their heads
         # are trusted; if the off-site copy cannot be, every entry counts as pending until it is.
         local.sync()
-        self._head = len(entries)
-        self._last_digest = entries[-1].digest if entries else GENESIS
+        self._index(entries)
         if offsite is None:
             self._offsite_head = self._head
             return
@@ -484,6 +488,74 @@ class RecoveryLog:
     def entries(self) -> list[Entry]:
         return authenticated_prefix(self.key, self.local.frames())
 
+    def entry(self, position):
+        offsets = self._offsets
+        if not 0 < position < len(offsets):
+            return None
+        with open(self.local.path, "rb") as file:
+            def read(pos):
+                parsed = parse(self.key, self._frame_at(file, offsets, pos))
+                if parsed is None or parsed.position != pos:
+                    raise LogError(reason="invalid_chain")
+                return parsed
+
+            entry = read(position)
+            if "state_parts" in entry.body:
+                state = _assemble(entry.body, position - 1, lambda pos: read(pos).body)
+                return Entry({**entry.body, "replayable_state": state}, entry.framed)
+            return entry
+
+    @staticmethod
+    def _frame_at(file, offsets, pos):
+        file.seek(offsets[pos - 1])
+        return file.read(offsets[pos] - offsets[pos - 1])
+
+    @staticmethod
+    def _reference(binding):
+        return binding["principal"], binding["request_ref"]
+
+    def pending_position(self, principal, reference):
+        # Capture calls this with the commit lock held. It must never wait on
+        # the independent copy or parse unrelated operation parts.
+        return next(iter(self._pending_operations.get((principal, reference), ())), None)
+
+    def unresolved_positions(self):
+        return sorted(pos for positions in self._pending_operations.copy().values() for pos in positions)
+
+    def _record(self, entry, pending, references, decisions):
+        body = entry.body
+        if body["kind"] in OPERATION_KINDS:
+            ref = self._reference(body["request_binding"])
+            pending[ref] = (*pending.get(ref, ()), entry.position)
+            references[entry.position] = ref
+        elif body["kind"] in DECISION_KINDS:
+            pos = body["decides"]
+            duplicate = pos in decisions
+            decisions[pos] = entry
+            ref = references.pop(pos, None)
+            if ref is not None:
+                rest = tuple(p for p in pending[ref] if p != pos)
+                if rest:
+                    pending[ref] = rest
+                else:
+                    del pending[ref]
+            return duplicate
+        return False
+
+    def _index(self, entries):
+        pending, references, decisions = {}, {}, {}
+        offsets = [0]
+        duplicate = False
+        for entry in entries:
+            offsets.append(offsets[-1] + len(entry.framed))
+            duplicate |= self._record(entry, pending, references, decisions)
+        self._offsets = offsets
+        self._pending_operations = pending
+        self._pending_bindings = references
+        self._decisions, self._duplicate_decision = decisions, duplicate
+        self._head = len(entries)
+        self._last_digest = entries[-1].digest if entries else GENESIS
+
     def _reload(self) -> None:
         """Re-establish the head from the local copy after an uncertain append (F-I4-02).
 
@@ -491,29 +563,46 @@ class RecoveryLog:
         before the head moves past an entry whose durability was uncertain.
         """
         self.local.sync()
-        entries = authenticated_prefix(self.key, self.local.frames())
-        self._head = len(entries)
-        self._last_digest = entries[-1].digest if entries else GENESIS
+        self._index(authenticated_prefix(self.key, self.local.frames(), materialize=False))
+        self._uncertain = False
 
     def append(self, body: dict, *, flush: bool = True) -> Entry:
         """Append locally (durably); then, unless ``flush`` is false, send pending entries off-site."""
         with self._lock:
+            if self._uncertain:
+                self._reload()
             entry = frame(self.key, {**body, "position": self._head + 1,
                                      "previous_digest": self._last_digest})
             try:
                 self.local.append(entry.position, entry.framed)
             except BaseException:
+                self._uncertain = True
                 try:
                     self._reload()
                 except OSError:
                     pass                          # still uncertain; the next call reloads again
                 raise
+            self._offsets.append(self._offsets[-1] + len(entry.framed))
+            self._duplicate_decision |= self._record(
+                entry, self._pending_operations, self._pending_bindings, self._decisions)
             self._head, self._last_digest = entry.position, entry.digest
             if self.offsite is None:
                 self._offsite_head = self._head  # one copy: local durability completes it
         if flush:
             self.flush_pending()
         return entry
+
+    def retry_operation(self, binding):
+        attempt = self._attempts.get(self._reference(binding))
+        if attempt is None:
+            return None
+        body, _ = attempt
+        if body["request_binding"] != binding:
+            raise UpmsError("idempotency_conflict")
+        return body
+
+    def finish_preparation(self, binding):
+        self._attempts.pop(self._reference(binding), None)
 
     def prepare_operation(self, body: dict, hook) -> dict:
         """Durably append any parts before the caller admits the operation entry."""
@@ -522,43 +611,56 @@ class RecoveryLog:
             return body
         state = canonical.dumps(body["replayable_state"])
         compact = {key: value for key, value in body.items() if key != "replayable_state"}
-        positions = []
+        reference = self._reference(body["request_binding"])
+        _, positions = self._attempts.get(reference, (body, []))
         digest = hashlib.sha256(state).hexdigest()
-        for number, start in enumerate(range(0, len(state), PART_BYTES)):
-            piece = base64.b64encode(state[start:start + PART_BYTES]).decode("ascii")
-            part = self.append({"kind": PART_KIND, "operation": body["result_id"], "number": number,
-                                "piece": piece, "time": body["time"]}, flush=False)
-            self.flush_pending(through=part.position)
-            positions.append(part.position)
-            hook("recovery_log.after_operation_part")
+        try:
+            if self._head > self._offsite_head:
+                self.flush_pending()
+            for number, start in enumerate(range(len(positions) * PART_BYTES, len(state), PART_BYTES),
+                                           start=len(positions)):
+                piece = base64.b64encode(state[start:start + PART_BYTES]).decode("ascii")
+                part = self.append({"kind": PART_KIND, "operation": body["result_id"], "number": number,
+                                    "piece": piece, "time": body["time"]}, flush=False)
+                positions.append(part.position)
+                self.flush_pending(through=part.position)
+                hook("recovery_log.after_operation_part")
+        except CopyUnavailable:
+            if positions:
+                self._attempts[reference] = (body, positions)
+            raise
         compact["state_parts"] = {"positions": positions, "count": len(positions), "digest": digest}
         return compact
 
     def flush_pending(self, *, through: int | None = None) -> None:
         """Send queued entries to the off-site copy in position order; raises ``CopyUnavailable``."""
         with self._lock:
-            if len(authenticated_prefix(self.key, self.local.frames())) != self._head:
-                self._reload()                    # an uncertain append left an entry in the file
+            if self._uncertain:
+                self._reload()
             if self.offsite is None:
                 self._offsite_head = self._head
                 return
-            frames = self.local.frames()
             deadline = time.monotonic() + COPY_DEADLINE
             append_until = getattr(self.offsite, "append_until", None)
             end = self._head if through is None else min(through, self._head)
-            for pos in range(self._offsite_head + 1, end + 1):
-                if append_until is None:
-                    self.offsite.append(pos, frames[pos - 1])
-                else:
-                    append_until(pos, frames[pos - 1], deadline)
-                self._offsite_head = pos
+            if self._offsite_head < end:
+                with open(self.local.path, "rb") as file:
+                    previous = (hashlib.sha256(self._frame_at(file, self._offsets, self._offsite_head)).hexdigest()
+                                if self._offsite_head else GENESIS)
+                    for pos in range(self._offsite_head + 1, end + 1):
+                        framed = self._frame_at(file, self._offsets, pos)
+                        entry = parse(self.key, framed)
+                        if entry is None or entry.position != pos or entry.body["previous_digest"] != previous:
+                            raise LogError(reason="invalid_chain")
+                        if append_until is None:
+                            self.offsite.append(pos, framed)
+                        else:
+                            append_until(pos, framed, deadline)
+                        previous = entry.digest
+                        self._offsite_head = pos
 
     def resolved(self) -> dict[int, Entry]:
         """Operation-entry positions mapped to the decision entry that resolves them."""
-        out = {}
-        for e in self.entries():
-            if e.body["kind"] in DECISION_KINDS:
-                if e.body["decides"] in out:
-                    raise LogError(f"entry {e.body['decides']} decided twice")
-                out[e.body["decides"]] = e
-        return out
+        if self._duplicate_decision:
+            raise LogError("entry decided twice")
+        return self._decisions.copy()

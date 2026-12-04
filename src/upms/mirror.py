@@ -42,14 +42,24 @@ def publish(secondary, unit, digest, run):
         raise UpmsError("replica_unavailable") from None
 
 
-def copy(source, destination, unit, digest, run):
+def copy(source, destination, unit, digest, run, *, repair=False):
     """Copy only ciphertext verified under the canonical payload reference."""
     source.check_available()
     destination.check_available()
     try:
         destination.make_durable(unit, digest)
     except ObjectUnavailable:
-        destination.publish(destination.stage(run, unit, source.get(unit, digest)))
+        pass
+    except ObjectConflict:
+        if not repair:
+            raise
+    else:
+        return
+    staged = destination.stage(run, unit, source.get(unit, digest))
+    if repair:
+        destination.publish(staged, repair=True)
+    else:
+        destination.publish(staged)
 
 
 def live_references(conn, tenant):
@@ -70,10 +80,7 @@ def tombstones(conn, tenant):
 
 
 def purge(store, units):
-    store.check_available()
-    store.remove_staged(units)
-    for unit in sorted(units):
-        store.remove(unit)
+    store.purge(units)
 
 
 def current(conn, tenant, secondary):

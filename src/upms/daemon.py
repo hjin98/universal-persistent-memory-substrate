@@ -621,16 +621,34 @@ class Connection:
 
     def op_restore_resolve(self, args):
         inst = self._backup_reauthenticate(args)
-        if set(args) == {"position", "credential", "reason"}:
-            position = args["position"]
-            if type(position) is not int or position not in inst.logged.unresolved:
+        if set(args) - {"target_offset"} == {"position", "credential", "reason"}:
+            position, offset = args["position"], args.get("target_offset", 0)
+            if type(position) is not int or type(offset) is not int or offset < 0:
                 raise UpmsError("plan_invalid", reason="not_restore_unresolved")
-            entry = next(entry.body for entry in inst.logged.log.entries() if entry.position == position)
-            return {"position": position, "kind": entry["kind"], "targets": entry["needed_refs"]}
-        if set(args) != {"position", "credential", "reason", "choice", "request_id"}:
+            entry = inst.logged.log.entry(position)
+            decision = inst.logged.log.resolved().get(position)
+            if entry is None or (position not in inst.logged.unresolved
+                    and (decision is None or decision.body["kind"] != "disposition")):
+                raise UpmsError("plan_invalid", reason="not_restore_unresolved")
+            targets = entry.body["needed_refs"]
+            if entry.body["kind"] in ("deletion_schedule", "deletion_barrier"):
+                targets = entry.body["replayable_state"].get("targets", targets)
+            end = offset + 5000
+            return {"position": position, "kind": entry.body["kind"], "targets": targets[offset:end],
+                    **({"target_offset": end} if end < len(targets) else {})}
+        if set(args) - {"request_id"} != {"position", "credential", "reason", "choice"}:
             raise UpmsError("plan_invalid", reason="resolution_arguments")
         reply = recovery.resolve(inst.logged, auth=inst.authenticator, owner_credential=bytes.fromhex(args["credential"]),
-                                 position=args["position"], choice=args["choice"], request_id=_request(args))
+                                 position=args["position"], choice=args["choice"],
+                                 request_id=_request(args) if "request_id" in args else None)
+        preview = reply.pop("reissue_confirmation", None)
+        if preview is not None:
+            page = deletion.preview_page(
+                inst.delivery, inst.server_key, authz.Caller(self.owner), preview["scope"], self.connection_id,
+                str(self.peer.pid), {"preview_ref": preview["preview_ref"]}, "delete_preview",
+                preview["preview_ref"], preview)
+            reply["reissue_confirmation"] = {"request_id": preview["request_id"],
+                                             "preview_ref": preview["preview_ref"], "page": self._give(page)}
         return {k: _commit_result(v) if isinstance(v, CommitResult) else v for k, v in reply.items()}
 
     def op_restore_review(self, args):
@@ -1207,7 +1225,7 @@ class Connection:
                     historical = selected is not None
                     if selected is None:
                         selected = deletion.confirmation(conn, inst.server_key, inst.cfg.tenant, caller,
-                                                         fields["confirmation_token"])
+                                                         fields["confirmation_token"], request_id=request)
                 kind = "deletion_schedule" if selected["bulk"] else "deletion_barrier"
                 result = inst.logged.run(principal=caller.principal, request_id=request, operation=kind,
                                          args={**selected, **fields, "actor_session": caller.session_id})

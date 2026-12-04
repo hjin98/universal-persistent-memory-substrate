@@ -59,7 +59,8 @@ def _selection(args, home):
 
 
 def is_bulk(selection, targets, population):
-    return "revisions" not in selection or len(targets) > 100 or targets == population
+    return (selection.get("reissue_bulk", False) or "revisions" not in selection
+            or len(targets) > 100 or targets == population)
 
 
 def _remaining(conn, tenant, scope):
@@ -226,15 +227,20 @@ def snapshot(conn, committer, caller, home, selection):
             "digest": _digest([selected, affected, visible, bindings, bulk])}
 
 
-def preview(committer, caller, home, request_id, args):
+def preview(committer, caller, home, request_id, args, *, reissue_request=None, reissue_bulk=False):
     caller = _caller(caller.principal, caller.session_id)
 
     def apply(txn):
         selection = _selection(args, home)
+        if reissue_request is not None:
+            selection.update(scope=home, reissue_request=reissue_request, reissue_bulk=reissue_bulk)
         return {"preview": snapshot(txn.conn, committer, caller, home, selection)}
 
     return committer.commit(principal=caller.principal, request_id=request_id, operation="delete_preview",
-                            logical_args={**args, "session": caller.session_id}, result_scope=home,
+                            logical_args={**args, "session": caller.session_id, **(
+                                {"reissue_request": reissue_request, "reissue_bulk": reissue_bulk}
+                                if reissue_request is not None else {})},
+                            result_scope=home,
                             authorize=lambda txn: _admit(txn.conn, txn.tenant_id, caller, home), apply=apply)
 
 
@@ -243,11 +249,12 @@ def _sent(conn, tenant, release_id):
                         " AND state = 'sent'", (tenant, release_id)).fetchone() is not None
 
 
-def confirmation(conn, server_key, tenant, caller, value):
+def confirmation(conn, server_key, tenant, caller, value, *, request_id=None):
     token = tokens.verify(server_key, value, kind="deletion_confirmation", tenant=tenant,
                           principal=caller.principal, bind=caller.session_id)
     extra = token.extra or {}
-    if not _sent(conn, tenant, extra.get("release")):
+    if (extra.get("reissue_request", request_id) != request_id
+            or not _sent(conn, tenant, extra.get("release"))):
         raise _absent()
     return {"preview_id": extra["result"], "bulk": extra["bulk"], "scope_id": token.scopes[0]}
 
@@ -390,10 +397,13 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
             if final and historical and prior_token is not None:
                 body["confirmation_token"] = prior_token
             elif final and issue:
+                extra = {"result": result_id, "release": release_id, "bulk": document["bulk"]}
+                if "reissue_request" in document["selection"]:
+                    extra["reissue_request"] = document["selection"]["reissue_request"]
                 body["confirmation_token"] = tokens.issue(
                     server_key, kind="deletion_confirmation", tenant=tenant, principal=caller.principal,
                     scopes=[scope], position=0, bind=caller.session_id,
-                    extra={"result": result_id, "release": release_id, "bulk": document["bulk"]})
+                    extra=extra)
             elif not final:
                 body["continuation_token"] = tokens.issue(
                     server_key, kind="continuation", tenant=tenant, principal=caller.principal,
@@ -451,6 +461,15 @@ def _row(conn, tenant, deletion_id):
     if row is None or row["scope_id"] is None:
         raise _absent()
     return row
+
+
+def work_row(conn, tenant, deletion_id):
+    """The purge controller needs custody and progress, independent of target count."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute(
+            "SELECT deletion_id, state, commit_position, purged_position, custody_summary, surfaces,"
+            " barrier_cutoff, attestations, rewrite_segments FROM canonical.deletion"
+            " WHERE tenant_id = %s AND deletion_id = %s", (tenant, deletion_id)).fetchone()
 
 
 def _status_access(conn, tenant, caller, row, *, cancel=False):
@@ -524,6 +543,7 @@ def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
         " WHERE deletion_id = %s",
         (Jsonb(targets), txn.position, at or txn.committed_at, Jsonb(cutoff), position, Jsonb(surfaces),
          Jsonb(segments), deletion_id))
+    txn.conn.execute("SELECT upms_meta.index_deletion_units(%s, %s)", (txn.tenant_id, deletion_id))
 
 
 def redaction_barrier(txn, entry, targets):
@@ -777,11 +797,11 @@ def secondary_copies(conn, tenant, row, *, window=None):
     from .replica import custody_window, disabled_standby_may_hold
 
     prior, verified_at, first_enable = custody_window(conn, tenant) if window is None else window
-    if not any(disabled_standby_may_hold(unit["created"], prior, verified_at) for unit in row["units"]):
+    created = _oldest_unit(row)
+    if created is None or not disabled_standby_may_hold(created, prior, verified_at):
         return []
     purged = row["purged_position"]
-    mirror_may_hold = (purged is None or purged >= first_enable) and any(
-        unit["created"] <= prior for unit in row["units"])
+    mirror_may_hold = (purged is None or purged >= first_enable) and created <= prior
     names = REPLICA_SURFACES if mirror_may_hold else ("standby",)
     surfaces = {s["surface"]: s for s in row["surfaces"]}
     attested = {a.get("copy") for a in row["attestations"] if a["kind"] == "attest_copy"}
@@ -802,24 +822,28 @@ def unit_secondary_copies(conn, tenant, subject, *, window=None):
     window = custody_window(conn, tenant) if window is None else window
     if window[0] is None:
         return []
-    ids = conn.execute("SELECT deletion_id FROM canonical.deletion WHERE tenant_id = %s AND units @> %s",
-                       (tenant, Jsonb([{"ref": subject}]))).fetchall()
+    ids = conn.execute("SELECT deletion_id FROM canonical.deletion_unit WHERE tenant_id = %s AND revision_id = %s",
+                       (tenant, subject)).fetchall()
     return [copy for identity, in ids
-            for copy in secondary_copies(conn, tenant, _row(conn, tenant, identity), window=window)]
+            for copy in secondary_copies(conn, tenant, work_row(conn, tenant, identity), window=window)]
+
+
+def _oldest_unit(row):
+    summary = row.get("custody_summary")
+    if summary is not None:
+        return summary["created"]
+    return min((unit["created"] for unit in row["units"]), default=None)
 
 
 def _copies(conn, tenant, row):
-    created = min((unit["created"] for unit in row["units"]), default=row["commit_position"])
+    created = _oldest_unit(row)
+    if created is None:
+        created = row["commit_position"]
+    summary = row.get("custody_summary")
     copy_until = row["purged_position"]
-    if copy_until is not None:
-        # A post-purge cut can carry a key even after the payload has left live storage.
-        count, pending, destroyed = conn.execute(
-            "SELECT count(*), bool_or(coalesce(wrapped_removed_position, destroyed_position) IS NULL),"
-            " max(coalesce(wrapped_removed_position, destroyed_position))"
-            " FROM canonical.key_inventory WHERE tenant_id = %s AND key_kind = 'unit_data'"
-            " AND subject_ref = ANY(%s)", (tenant, [unit["ref"] for unit in row["units"]])).fetchone()
-        if count:
-            copy_until = None if pending else max(copy_until, destroyed)
+    if copy_until is not None and summary is not None:
+        # A legacy row may have kept its wrapper past the last payload cleanup.
+        copy_until = None if summary["legacy_pending"] else max(copy_until, summary["legacy_exit"] or 0)
     attested = {a.get("copy") for a in row["attestations"] if a["kind"] == "attest_copy"}
     backups = []
     for identity, kind, target, state, basis, due, may_exist, closure, current_at in conn.execute(
@@ -843,11 +867,17 @@ def _copies(conn, tenant, row):
         if basis == "expired_by_provider_policy":
             item["exit_notice"] = reconcile.POLICY_NOTICE
         backups.append(item)
-    refs = [unit["ref"] for unit in row["units"]]
-    count, oldest = conn.execute("SELECT count(*), min(commit_position) FROM canonical.record"
-                                 " WHERE tenant_id = %s AND revision_id = ANY(%s)", (tenant, refs)).fetchone()
     # A replayed deletion can name a missing revision. Its absent row cannot prove a new unit.
-    restore_holds = reconcile.provider_entries(conn, tenant, created_position=oldest if count == len(refs) else None)
+    oldest = summary["restore_created"] if summary is not None else None
+    if summary is None and row.get("units"):
+        # A scheduled request has targets before its barrier builds the custody summary.
+        refs = [unit["ref"] for unit in row["units"]]
+        count, position = conn.execute("SELECT count(*), min(commit_position) FROM canonical.record"
+                                       " WHERE tenant_id = %s AND revision_id = ANY(%s)",
+                                       (tenant, refs)).fetchone()
+        if count == len(refs):
+            oldest = position
+    restore_holds = reconcile.provider_entries(conn, tenant, created_position=oldest)
     for entry in restore_holds:
         for item in entry["residual_entries"]:
             copy = {**item, "kind": "archive_residual", "restore_id": entry["restore_id"]}
@@ -871,7 +901,9 @@ def _copies(conn, tenant, row):
 def _archives_written(conn, tenant, row, backups):
     if any(item["kind"] in ("archive_residual", "archive_source") or item.get("was_published") for item in backups):
         return True
-    created = min((u["created"] for u in row["units"]), default=row["commit_position"])
+    created = _oldest_unit(row)
+    if created is None:
+        created = row["commit_position"]
     # The source archive is cut before recording its own publication. Its existence
     # can be known from the restore record even when it is absent from the inventory.
     return conn.execute(

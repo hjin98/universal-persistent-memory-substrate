@@ -76,7 +76,7 @@ class PartWireTests(TestCase):
                 secondary.up = True
                 compact = log.prepare_operation(body, lambda _: None)
                 self.assertEqual(secondary.frames(), local.frames())
-                self.assertNotIn(1, compact["state_parts"]["positions"])
+                self.assertIn(1, compact["state_parts"]["positions"])
                 log.append(compact)
                 self.assertEqual(secondary.frames(), local.frames())
             finally:
@@ -487,6 +487,8 @@ class ContainedRepair(test_restore.RestoreCase):
         offer = backup.offer_kit(self.kms, self.tenant)
         offer.activate(self.ops, owner=self.owner, typed_code=offer.code, targets=[self.target])
         self.kit = offer.kit
+        capture.capture_direct(self.committer, self.store, principal=self.owner, request_id=new_id(),
+                               scope=self.ids["scope"], text=b"Synthetic second repair candidate.")
         result, = self.writer().run()
         source = Path(self.target["locator"]["path"]) / result.name
         loaded = self.restore(str(source))
@@ -497,28 +499,35 @@ class ContainedRepair(test_restore.RestoreCase):
         session = sessions.session_open(
             committer, owner=self.owner, transmitter=self.ids["services"]["mcp"], request_id=new_id(),
             integration_name="fixture", integration_build="1", binding="conservative").result["session_id"]
-        (revision, ref) = conn.execute(
-            "SELECT revision_id, payload_ref FROM canonical.event ORDER BY revision_id LIMIT 1").fetchone()
+        (revision, ref), (other, other_ref) = conn.execute(
+            "SELECT revision_id, payload_ref FROM canonical.event ORDER BY revision_id LIMIT 2").fetchall()
         actor = authz.Caller(self.owner, session)
         kit_path = Path(self.dir("kit")) / "kit"
         recovery_path = kit_path.with_name("recovery-key")
         archive._write_file(str(kit_path), self.kit.dumps().encode())
         archive._write_file(str(recovery_path), self.kit.recovery_identity.encode())
         cfg = SimpleNamespace(tenant=self.tenant, data_dir=loaded["data"], pg_bin=PG_BIN)
-        with closing(ObjectStore(restore.Places(loaded["data"]).objects)) as store:
-            store.remove(revision)
+        with (closing(ObjectStore(restore.Places(loaded["data"]).objects)) as store,
+              closing(ObjectStore(str(Path(self.dir("mirror")) / "objects"))) as secondary):
+            path = next(Path(restore.Places(loaded["data"]).objects).rglob(revision))
+            raw = path.read_bytes()
+            path.chmod(0o600)
+            path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+            self.assertTrue(store.remove(other))
             startup = capture.recover_publishes(committer, store)
-            self.assertEqual(startup, {revision: ref})
-            self.assertFalse(store.exists(revision))
+            self.assertEqual(startup, {revision: ref, other: other_ref})
             instance = SimpleNamespace(cfg=cfg, committer=committer, core_conninfo=loaded["core"],
                                        store=store, payload_repairs=startup)
             head = log.head
             with self.assertRaises(UpmsError) as before:
                 authz.require(conn, actor, revision, "r")
-            outcome = restore_command.repair_payloads(instance, archive_name=str(source), kit_path=str(kit_path),
-                                                       recovery_key=str(recovery_path))
-            self.assertEqual(outcome, {"repaired": 1})
-            self.assertTrue(store.exists(revision))
+            with mock.patch.object(committer, "replica", SimpleNamespace(active=True, mirror=secondary)):
+                outcome = restore_command.repair_payloads(instance, archive_name=str(source),
+                                                           kit_path=str(kit_path), recovery_key=str(recovery_path))
+            self.assertEqual(outcome, {"repaired": 2})
+            for payload_ref in (ref, other_ref):
+                unit, digest, _ = capture.parse_payload_ref(payload_ref)
+                self.assertEqual(store.get(unit, digest), secondary.get(unit, digest))
             self.assertEqual(log.head, head)
             self.assertEqual(authz.containment(conn, actor, scope), loaded["restore_id"])
             with self.assertRaises(UpmsError) as after:
@@ -660,6 +669,7 @@ class RestoreRules(test_restore.RestoreCase):
                                 "remove_spans": [{"byte_start": 0, "byte_end": 9}]})
         self.assertEqual(outcome.outcome, "committed")
         replacement = outcome.result["revision_id"]
+        ops.handlers["redaction"].finish(outcome)
         restored = self.restore(path, surviving=self.log.local.raw(), in_place=True)
         self.assertEqual({item["ref"] for item in restored["missing_references"]}, {replacement})
         self.assertEqual(self.q(restored["core"], "SELECT count(*) FROM canonical.tombstone"
@@ -721,11 +731,14 @@ class PhysicalKeyExit(test_replica.ReplicaDeletionFixture):
         with psycopg.connect(self.core_dsn) as snapshot:
             snapshot.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             snapshot.execute("SELECT count(*) FROM canonical.record")
-            with self.assertRaises(UpmsError) as refused:
-                repository.tick(self.inst)
-            self.assertEqual(refused.exception.fields.get("part"), "key_rewrite_snapshot")
+            self.finish_physical_cut(repository)
+        held, = [p for p in repository.root.iterdir() if p.is_dir() and p != first]
+        backup_id, = self.sql("SELECT backup_id FROM canonical.backup_inventory WHERE location = %s",
+                              (held.name + "/base.age",))[0]
+        self.assertIn(backup_id, {item["copy"] for item in self.status(identity)["backups"] if item["may_exist"]})
+        repository.clock = lambda: at + timedelta(days=3)
         self.finish_physical_cut(repository)
-        second, = [p for p in repository.root.iterdir() if p.is_dir() and p != first]
+        second, = [p for p in repository.root.iterdir() if p.is_dir() and p not in (first, held)]
         recipient = x25519.Identity.from_str(self.inst.kms.get_secret(replica_backup.SECRET).decode("ascii"))
 
         def contains_key(base):

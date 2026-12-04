@@ -159,10 +159,13 @@ def _print_released(client, reply):
     return int(envelope["error"] is not None)
 
 
-def _delete(client, targets):
-    fields = {"targets": targets, "request_id": new_id()}
+def _delete(client, targets=None, *, reissue=None):
+    fields = ({"targets": targets, "request_id": new_id()} if reissue is None
+              else {"preview_ref": reissue["preview_ref"]})
+    first = reissue["page"] if reissue is not None else None
     while True:
-        reply = client.call("delete_preview", **fields)
+        reply = first if first is not None else client.call("delete_preview", **fields)
+        first = None
         if _print_released(client, reply):
             return 1
         if reply.get("result") is None:
@@ -188,7 +191,8 @@ def _delete(client, targets):
         return 1
     if answer != "yes":
         return 0
-    return _print_released(client, client.call("delete_confirm", confirmation_token=token, request_id=new_id()))
+    request = new_id() if reissue is None else reissue["request_id"]
+    return _print_released(client, client.call("delete_confirm", confirmation_token=token, request_id=request))
 
 
 def _backup_args(sub):
@@ -357,10 +361,16 @@ def _restore_owner(client, args):
                 raise UpmsError("plan_invalid", reason="restore_resolution_choice")
             offer = client.call("restore_resolve", position=position, **fields)
             print(json.dumps(offer, sort_keys=True), flush=True)
+            while "target_offset" in offer:
+                offer = client.call("restore_resolve", position=position, target_offset=offer["target_offset"],
+                                    **fields)
+                print(json.dumps(offer, sort_keys=True), flush=True)
             if not _approved("Resolve this entry?"):
                 return 0
-            reply = client.call("restore_resolve", position=position, request_id=new_id(),
-                                choice="set_aside" if args.set_aside else "reissue", **fields)
+            choice = "set_aside" if args.set_aside else "reissue"
+            reply = client.call("restore_resolve", position=position, choice=choice, **fields)
+            if "reissue_confirmation" in reply:
+                return _delete(client, reissue=reply["reissue_confirmation"])
         else:
             offer = client.call("restore_review", scope=args.subject, **fields)
             print(json.dumps(offer, sort_keys=True), flush=True)

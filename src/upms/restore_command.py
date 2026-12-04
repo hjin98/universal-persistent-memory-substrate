@@ -370,6 +370,7 @@ def repair_payloads(instance, *, archive_name, kit_path, recovery_key):
             remaining = dict(instance.payload_repairs)
             from . import mirror
 
+            secondary = mirror.pending_copy(instance.committer)
             for revision, ref in mirror.live_references(conn, cfg.tenant):
                 if remaining.get(revision) != ref:
                     continue
@@ -386,8 +387,10 @@ def repair_payloads(instance, *, archive_name, kit_path, recovery_key):
                     if hashlib.sha256(data).hexdigest() != digest:
                         raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
                     staged = instance.store.find_staged(run, unit, digest) or instance.store.stage(run, unit, data)
-                    instance.store.publish(staged)
+                    instance.store.publish(staged, repair=True)
                     instance.store.make_durable(unit, digest)
+                    if secondary is not None:
+                        mirror.copy(instance.store, secondary, unit, digest, run, repair=True)
                     recovered += 1
                     remaining.pop(revision)
             finally:

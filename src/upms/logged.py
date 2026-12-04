@@ -221,40 +221,43 @@ class LoggedOperations:
                 # A retry of an entry restore left unresolved is never executed (F-R6A-01).
                 raise UpmsError("restore_unresolved", scope=entry_scope(pending))
             if row is not None:
+                self.log.finish_preparation(binding)
                 if row[4] is not None and operation not in SCOPE_ADMISSION_EXEMPT:
-                    logged = next((e.body for e in self.log.entries() if e.position == row[4]), None)
-                    if logged is not None and entry_scope(logged) in self.contained:
+                    logged = self.log.entry(row[4])
+                    if logged is not None and entry_scope(logged.body) in self.contained:
                         raise UpmsError("restore_unresolved", scope=entry_scope(logged))
                 return self._stored(binding, operation, handler, state, row, request_id)
             if pending is None:
-                try:
-                    with conn.transaction():
-                        conn.execute("SET TRANSACTION READ ONLY")
-                        # The principal and scope belong to this committer's tenant, before the
-                        # entry can be appended (F-I8-01).
-                        self.committer.require_local(conn, principal=principal, scope=state.get("scope_id"))
-                        handler.authorize(conn, principal, state)
-                        p = handler.prepare(conn, principal, state)
-                except UpmsError as e:
-                    if e.code not in TERMINAL:
-                        raise
-                    return self._refuse_unlogged(binding, operation, e, scope=scope)
-                # Scope-level admission by the scope the entry would contain, which for kinds that
-                # name no scope is its result scope (F-R6A-01).
-                admit = scope or p.result_scope
-                if admit in self.contained and operation not in SCOPE_ADMISSION_EXEMPT:
-                    raise UpmsError("restore_unresolved", scope=admit)
-                if p.stage is not None:
+                body = self.log.retry_operation(binding)
+                if body is None:
                     try:
-                        handler.stage(p)
+                        with conn.transaction():
+                            conn.execute("SET TRANSACTION READ ONLY")
+                            # The principal and scope belong to this committer's tenant, before the
+                            # entry can be appended (F-I8-01).
+                            self.committer.require_local(conn, principal=principal, scope=state.get("scope_id"))
+                            handler.authorize(conn, principal, state)
+                            p = handler.prepare(conn, principal, state)
                     except UpmsError as e:
                         if e.code not in TERMINAL:
                             raise
-                        return self._refuse_unlogged(binding, operation, e, scope=admit)
-                body = {"kind": handler.kind, "time": _now(), "request_binding": binding,
-                        "allocated_ids": p.allocated_ids, "result_id": new_id(),
-                        "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
-                        "preconditions": p.preconditions, "result_scope": p.result_scope}
+                        return self._refuse_unlogged(binding, operation, e, scope=scope)
+                    # Scope-level admission by the scope the entry would contain, which for kinds that
+                    # name no scope is its result scope (F-R6A-01).
+                    admit = scope or p.result_scope
+                    if admit in self.contained and operation not in SCOPE_ADMISSION_EXEMPT:
+                        raise UpmsError("restore_unresolved", scope=admit)
+                    if p.stage is not None:
+                        try:
+                            handler.stage(p)
+                        except UpmsError as e:
+                            if e.code not in TERMINAL:
+                                raise
+                            return self._refuse_unlogged(binding, operation, e, scope=admit)
+                    body = {"kind": handler.kind, "time": _now(), "request_binding": binding,
+                            "allocated_ids": p.allocated_ids, "result_id": new_id(),
+                            "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
+                            "preconditions": p.preconditions, "result_scope": p.result_scope}
                 try:
                     wire_body = self.log.prepare_operation(body, self.hook)
                 except rl.CopyUnavailable:
@@ -268,6 +271,7 @@ class LoggedOperations:
                         entry = self.log.append(wire_body, flush=False).body
                         if "state_parts" in entry:
                             entry = {**entry, "replayable_state": body["replayable_state"]}
+                self.log.finish_preparation(binding)
                 if row is not None:
                     return self._stored(binding, operation, handler, state, row, request_id)
             else:
@@ -410,7 +414,8 @@ class LoggedOperations:
             apply=_never)                       # compares digests: idempotency_conflict if different
         log_position = row[4]
         if log_position is not None:
-            entry = next((e.body for e in self.log.entries() if e.position == log_position), None)
+            recorded = self.log.entry(log_position)
+            entry = recorded.body if recorded is not None else None
             if entry is not None and log_position not in self.log.resolved():
                 self._decide(entry, CommitResult(row[3], row[1], replay.result, True, row[2]),
                              request_id)
@@ -429,25 +434,17 @@ class LoggedOperations:
 
     def _pending_reference(self, principal: str, ref: bytes) -> bool:
         """Whether an unresolved operation entry holds this request reference (F-I4-01)."""
-        decided = self.log.resolved()
-        return any(e.body["kind"] in rl.OPERATION_KINDS and e.position not in decided
-                   and e.body["request_binding"]["principal"] == principal
-                   and e.body["request_binding"]["request_ref"] == ref.hex()
-                   for e in self.log.entries())
+        return self.log.pending_position(principal, ref.hex()) is not None
 
     def _pending_for(self, binding: dict) -> dict | None:
         """The unresolved entry of this request, matched by principal and reference (F-I2-03)."""
-        decided = self.log.resolved()
-        for e in self.log.entries():
-            b = e.body
-            if b["kind"] not in rl.OPERATION_KINDS or b["position"] in decided:
-                continue
-            rb = b["request_binding"]
-            if rb["principal"] == binding["principal"] and rb["request_ref"] == binding["request_ref"]:
-                if rb["request_digest"] != binding["request_digest"]:
-                    raise UpmsError("idempotency_conflict")
-                return b
-        return None
+        position = self.log.pending_position(binding["principal"], binding["request_ref"])
+        if position is None:
+            return None
+        entry = self.log.entry(position)
+        if entry.body["request_binding"]["request_digest"] != binding["request_digest"]:
+            raise UpmsError("idempotency_conflict")
+        return entry.body
 
     def _resolve(self, entry: dict, *, request_id: str | None, local_switch=False) -> CommitResult:
         """Steps 3 and 4 for one entry, from the entry alone; None if its scope is contained."""
@@ -512,13 +509,10 @@ class LoggedOperations:
     def _resolve_before(self, position: int) -> list[tuple[int, str]]:
         """Resolve every unresolved operation entry before ``position``, in position order."""
         out = []
-        decided = self.log.resolved()
-        for e in self.log.entries():
-            b = e.body
-            if b["position"] >= position:
+        for pending in self.log.unresolved_positions():
+            if pending >= position:
                 break
-            if b["kind"] not in rl.OPERATION_KINDS or b["position"] in decided:
-                continue
+            b = self.log.entry(pending).body
             if b["position"] in self.unresolved:        # decided by no rule (§14.2 (d))
                 out.append((b["position"], "restore_unresolved"))
                 continue

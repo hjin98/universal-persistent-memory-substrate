@@ -274,7 +274,7 @@ class ObjectStore:
 
     # ---------------------------------------------------------------- committed objects
 
-    def publish(self, staged: Staged) -> None:
+    def publish(self, staged: Staged, *, repair=False) -> None:
         """Publish the verified staged bytes under the committed name (F-I2-09, F-I3-02).
 
         The bytes are written to a temporary file in the shard and made durable,
@@ -309,7 +309,14 @@ class ObjectStore:
                 try:
                     os.link(tmp, staged.unit, src_dir_fd=shard, dst_dir_fd=shard, follow_symlinks=False)
                 except FileExistsError:
-                    self._check_existing(shard, staged)
+                    try:
+                        self._check_existing(shard, staged)
+                    except ObjectConflict:
+                        if not repair:
+                            raise
+                        # The repair owner holds the commit lock and verified the canonical
+                        # digest. Readers see either the old object or the fsynced replacement.
+                        os.replace(tmp, staged.unit, src_dir_fd=shard, dst_dir_fd=shard)
             finally:
                 try:
                     os.unlink(tmp, dir_fd=shard)
@@ -421,6 +428,43 @@ class ObjectStore:
                 finally:
                     os.close(shard)
         return False
+
+    def purge(self, units: set[str]) -> None:
+        """Remove one batch and verify its exit under the caller's purge exclusion."""
+        self.check_available()
+        by_shard: dict[str, set[str]] = {}
+        for unit in units:
+            _check_ids(unit)
+            by_shard.setdefault(unit[:2], set()).add(unit)
+        self.remove_staged(units)
+
+        missing_shard = False
+        for refs in by_shard.values():
+            shard = self._shard(next(iter(refs)), create=False)
+            if shard is None:
+                missing_shard = True
+                continue
+
+            def belongs(name):
+                if name.startswith(".tmp."):
+                    unit, dot, _ = name[5:].partition(".")
+                    return bool(dot) and unit in refs
+                return name in refs
+
+            try:
+                for name in os.listdir(shard):
+                    if belongs(name):
+                        try:
+                            os.unlink(name, dir_fd=shard)
+                        except FileNotFoundError:
+                            pass
+                os.fsync(shard)
+                if any(belongs(name) for name in os.listdir(shard)):
+                    raise OSError("purged payload publication remains")
+            finally:
+                os.close(shard)
+        if missing_shard:
+            os.fsync(self._objects)
 
     def remove(self, unit: str) -> bool:
         """Remove a committed object and its publication temporaries under purge exclusion."""

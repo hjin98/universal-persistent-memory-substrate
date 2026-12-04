@@ -217,6 +217,8 @@ class Repository:
         self.replication_dsn = replication_dsn
         self.clock = clock
         self.last_failure = None
+        self._base_retry_at = None
+        self._retry_rewrite = None
 
     def tick(self, instance):
         try:
@@ -350,8 +352,15 @@ class Repository:
                     _sync_dir(work)
             self._rotate(instance, at)
             self._send_wal(instance, work, recipient, at)
-        if not pending.is_dir() and day_due(last, at):
-            self._build(instance, work, pending, recipient, at)
+        if (not pending.is_dir() and day_due(last, at)
+                and (self._base_retry_at is None or at >= self._base_retry_at)):
+            try:
+                self._build(instance, work, pending, recipient, at)
+            except Exception:
+                self._base_retry_at = at + dt.timedelta(minutes=1)
+                raise
+            else:
+                self._base_retry_at = self._retry_rewrite = None
         with instance.committer._commit_lock:
             if replica.active and pending.is_dir():
                 self._finish(instance, pending)
@@ -379,18 +388,13 @@ class Repository:
                     return
 
                 def stage(txn):
-                    # The rewrite removes dead wrapped-key tuples before the base reads any pages.
-                    if not txn.conn.execute("SELECT upms_meta.rewrite_key_inventory()").fetchone()[0]:
-                        raise UpmsError("archive_failed", reason="incomplete", part="key_rewrite_snapshot")
-                    txn.conn.execute(
-                        "INSERT INTO upms_meta.key_inventory_rewrite (tenant_id, wal_segment, commit_position)"
-                        " SELECT %s, pg_walfile_name(pg_current_wal_insert_lsn()), %s",
-                        (tenant, txn.position))
+                    rewrite = self._physical_rewrite(txn)
                     for kind, name in zip(KINDS, NAMES):
-                        rewrite = txn.position if kind == "base" else None
                         self._inventory(txn, kind, f"{identity}/{name}", Range(None, None), at,
-                                        due, state="staged", key_rewrite_position=rewrite)
-                instance.committer.internal(stage)
+                                        due, state="staged", key_rewrite_position=rewrite if kind == "base" else None)
+                    return rewrite
+
+                self._retry_rewrite = instance.committer.internal(stage)
                 # pg_basebackup can include WAL from the beginning of its first
                 # segment. Leave the segment that spanned the rewrite behind.
                 with psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
@@ -480,6 +484,29 @@ class Repository:
         finally:
             shutil.rmtree(scratch)
             _sync_dir(work)
+
+    def _physical_rewrite(self, txn):
+        conn, tenant = txn.conn, txn.tenant_id
+        if self._retry_rewrite is not None and not conn.execute(
+                "SELECT 1 FROM canonical.key_inventory WHERE tenant_id = %s"
+                " AND (wrapped_removed_position > %s"
+                " OR (wrapped_removed_position IS NULL AND destroyed_position > %s)) LIMIT 1",
+                (tenant, self._retry_rewrite, self._retry_rewrite)).fetchone():
+            return self._retry_rewrite
+        try:
+            with conn.transaction():
+                rewritten, = conn.execute("SELECT upms_meta.rewrite_key_inventory()").fetchone()
+                if not rewritten:
+                    return None
+        except psycopg.Error:
+            # A refused or failed rewrite has no exclusion proof. The staged
+            # and published base remain on the custody ledger until rotation.
+            return None
+        conn.execute(
+            "INSERT INTO upms_meta.key_inventory_rewrite (tenant_id, wal_segment, commit_position)"
+            " SELECT %s, pg_walfile_name(pg_current_wal_insert_lsn()), %s",
+            (tenant, txn.position))
+        return txn.position
 
     def _send_wal(self, instance, work, recipient, at):
         for segment in sorted(self.spool.iterdir()):
