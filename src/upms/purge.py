@@ -226,6 +226,8 @@ def _step(txn, jobs, store, row, hook):
     # With the worker excluded, every unpublished body in the affected scopes is
     # either a failed attempt or an obsolete output. Rebuild selects fresh inputs.
     for tier in VERSION_FIELD:
+        for scope in scopes:
+            jobs.discard_batch(txn, scope, tier)
         conn.execute(f"DELETE FROM {table(tier, 'body')} b WHERE b.tenant_id = %s AND b.scope_id = ANY(%s)"
                      " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.tenant_id = b.tenant_id"
                      " AND s.segment_id = b.segment_id AND s.state = 'published')", (tenant, sorted(scopes)))
@@ -373,6 +375,7 @@ class Controller:
             if not txn.conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
                                     (worker_lock(tenant, scope, "A"),)).fetchone()[0]:
                 return
+            self.jobs.discard_batch(txn, scope, "A")
             txn.conn.execute("DELETE FROM serving.a_body b WHERE b.tenant_id = %s AND b.scope_id = %s"
                              " AND NOT EXISTS (SELECT 1 FROM canonical.segment s"
                              " WHERE s.tenant_id = b.tenant_id AND s.segment_id = b.segment_id"

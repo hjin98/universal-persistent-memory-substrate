@@ -11,6 +11,8 @@ import os
 import sys
 import time
 import traceback
+from contextlib import contextmanager
+from dataclasses import replace
 from itertools import groupby
 from threading import Condition, Event, Thread
 
@@ -23,6 +25,7 @@ from .errors import UpmsError
 from .index_jobs import AGE_TRIGGER, APPEND, MERGE, REBUILD, SPAN_TRIGGER, table, worker_lock
 from .objectstore import ObjectStore
 from .process import disable_dumps
+from .resources import Processing
 
 
 class _LeaseWatchdog:
@@ -51,6 +54,19 @@ class _LeaseWatchdog:
         with self._condition:
             self._deadline = min((lease.deadline for lease in leases), default=None)
             self._condition.notify()
+
+    @contextmanager
+    def also_hold(self, lease):
+        with self._condition:
+            prior = self._deadline
+            self._deadline = lease.deadline if prior is None else min(prior, lease.deadline)
+            self._condition.notify()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._deadline = prior
+                self._condition.notify()
 
     def _watch(self):
         with self._condition:
@@ -96,27 +112,36 @@ class Worker:
         lock = worker_lock(self.tenant, scope, tier)
         return conn.execute("SELECT pg_try_advisory_lock(%s)", (lock,)).fetchone()[0]
 
-    def _lease(self, unit=None, *, prior=None):
+    def _lease(self, unit=None, *, prior=None, piece=None):
         binding = {"unit": unit} if unit is not None else {"prior": prior} if prior is not None else {}
+        if piece is not None:
+            binding["piece"] = piece
         result = self.client.call("index_key", **binding)
         return lexical.Lease(bytes.fromhex(result["key"]), result["deadline"])
 
-    def build(self, scope, mode, *, before_publish=None, tier="E1", lane=None, embedding_version=1):
-        """Take the scope's worker lock, stage one immutable body, then submit publication."""
+    def build(self, scope, mode, *, before_publish=None, tier="E1", lane=None, embedding_version=1,
+              scheduled=False):
+        """Stage an immutable batch and submit it to the committer."""
         if tier == "A" and lane is None:
             lane = "ordinary"
         with psycopg.connect(self.conninfo, autocommit=True) as c:
-            if not self._lock_scope(c, scope, tier):
+            if not scheduled and not self._lock_scope(c, scope, tier):
                 return None
             seg = None
+            pieces = []
             try:
                 binding = {} if tier == "E1" else {"tier": tier}
                 if lane is not None:
                     binding["lane"] = lane
                 if tier == "A":
                     binding["embedding_version"] = embedding_version
+                if scheduled:
+                    binding["scheduled"] = True
                 seg = index.Segment(**self.client.call("index_begin", scope=scope, mode=mode, **binding))
-                skipped = self._stage(c, seg)
+                if scheduled and tier == "A":
+                    skipped = self._stage_a_batch(c, seg, pieces)
+                else:
+                    skipped = self._stage(c, seg)
                 if before_publish is not None:
                     before_publish(seg)
                 self.client.call("index_publish", **({"skipped": skipped} if skipped else {}))
@@ -129,13 +154,16 @@ class Worker:
                 if seg is not None:
                     # This connection is closed on exit from build.
                     c.execute("SET statement_timeout = '5s'")
-                    c.execute(f"DELETE FROM {table(seg.tier, 'body')} WHERE tenant_id = %s AND segment_id = %s",
-                              (self.tenant, seg.identity))
+                    for identity in (seg.identity, *pieces):
+                        c.execute(f"DELETE FROM {table(seg.tier, 'body')} WHERE tenant_id = %s AND segment_id = %s",
+                                  (self.tenant, identity))
                 self.client.call("index_abort")
                 raise
 
     def run_scheduled(self, scope, mode, *, tier="E1", lane=None, embedding_version=1):
-        """Keep publishing new A deltas while bounded multi-segment replacement is pending."""
+        """Real lanes publish bounded batches. Keep the unlaned maintenance caller compatible."""
+        if lane is not None:
+            return self.build(scope, mode, tier=tier, lane=lane, embedding_version=embedding_version, scheduled=True)
         options = {"tier": tier, "lane": lane}
         if tier == "A":
             options["embedding_version"] = embedding_version
@@ -162,12 +190,15 @@ class Worker:
                 parts, skipped = self._seal_a(conn, segment, watchdog)
             else:
                 parts, skipped = self._seal(conn, segment, watchdog), []
+        self._insert_body(conn, segment, parts)
+        return skipped
+
+    def _insert_body(self, conn, segment, parts):
         if self.admit_staging:
             self.client.call("index_stage", bytes=sum(map(len, parts)))
         conn.execute(f"INSERT INTO {table(segment.tier, 'body')}"
                      " (segment_id, tenant_id, scope_id, postings, summary, statistics)"
                      " VALUES (%s,%s,%s,%s,%s,%s)", (segment.identity, self.tenant, segment.scope, *parts))
-        return skipped
 
     def _seal(self, conn, segment, watchdog):
         # Unwind this frame before the watchdog clears any failure tracebacks.
@@ -216,6 +247,55 @@ class Worker:
         index_lease.use(self.clock)
         del index_lease
         return parts
+
+    def _stage_a_batch(self, conn, segment, pieces):
+        with _LeaseWatchdog(self.clock, self.watchdog_grace) as watchdog:
+            return self._seal_a_batch(conn, segment, pieces, watchdog)
+
+    def _seal_a_batch(self, conn, segment, pieces, watchdog):
+        model = self.model.get()
+        version = next(v for v in embedding.VERSIONS.values() if v.identity == segment.version)
+        plan = self._fields(None, lambda: None)
+        cap = plan["body_cap"]
+        builder = similarity.Builder(self.tenant, segment, cap=cap)
+        rows = lexical.spans(conn, self.tenant, segment.scope, segment.first, segment.last)
+        units = {span.revision: span for span in rows}
+        skipped = []
+
+        def output_lease():
+            return self._lease(piece=builder.segment.identity if builder.segment != segment else None)
+
+        def stage():
+            lease = output_lease()
+            with watchdog.also_hold(lease):
+                parts = builder.seal(lease.use(self.clock))
+                lease.use(self.clock)
+            del lease
+            self._insert_body(conn, builder.segment, parts)
+
+        for unit in plan["selected"]:
+            for locator, text, headings, channel, check in self._embedding_inputs(
+                    units[unit], model, version, watchdog):
+                if self._overlong_rendering(model, text, channel, headings, version, locator):
+                    skipped.append([unit, locator.chunk])
+                    continue
+                size = similarity.sealed_size(locator)
+                if 1 + size > cap:
+                    raise UpmsError("processing_deferred", reason="embedding_segment_full")
+                if len(builder.body) + size > cap:
+                    stage()
+                    identity = self.client.call("index_piece")["identity"]
+                    pieces.append(identity)
+                    builder = similarity.Builder(self.tenant, replace(segment, identity=identity), cap=cap)
+                vector = model.passage(text, channel, headings, version)
+                check()
+                lease = output_lease()
+                with watchdog.also_hold(lease):
+                    builder.add(locator, vector, lease.use(self.clock))
+                    lease.use(self.clock)
+                del vector, lease
+        stage()
+        return skipped
 
     def _seal_a(self, conn, segment, watchdog):
         model = self.model.get()
@@ -346,21 +426,25 @@ def _serve_lane(cfg, lane, stop=None, model=None):
         places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
         store = ObjectStore(cfg.objects)
         while True:
-            success = True
+            success, worked = True, False
             try:
                 with IndexClient(cfg.socket, places) as client:
                     worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client, admit_staging=True, model=model)
                     response = client.call("index_schedule", spans=SPAN_TRIGGER, seconds=AGE_TRIGGER, lane=lane)
                     for job in response["work"]:
                         try:
-                            worker.run_scheduled(**job, lane=lane)
+                            worked |= worker.run_scheduled(**job, lane=lane) is not None
                         except UpmsError as error:
                             print(f"upms-worker: index_job_refused {error.code}", file=sys.stderr)
                             success = False
             except (OSError, psycopg.Error, UpmsError) as error:
                 print(f"upms-worker: connection_unavailable {type(error).__name__}", file=sys.stderr)
                 success = False
-            if stop is None or stop.wait(0.5):
+            if stop is None or stop.is_set():
+                return success
+            if lane == "sweep" and success and worked:
+                continue
+            if stop.wait(Processing.RETRY_SECONDS):
                 return success
     except Exception as error:
         print(f"upms-worker: stopped {type(error).__name__}", file=sys.stderr)

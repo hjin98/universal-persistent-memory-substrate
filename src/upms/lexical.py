@@ -167,7 +167,7 @@ SURVIVING = """
 """
 
 
-def spans(conn, tenant: str, scope: str, first: int, last: int, *, confidence=False) -> list[Span]:
+def spans(conn, tenant: str, scope: str, first: int, last: int, *, confidence=False, revision=None) -> list[Span]:
     fields = ("s.revision_id, s.span_no, s.commit_position, e.payload_ref, s.byte_start,"
               " s.byte_end, s.language, s.script")
     if confidence:
@@ -178,9 +178,10 @@ def spans(conn, tenant: str, scope: str, first: int, last: int, *, confidence=Fa
     if confidence:
         # An author rendering has one span whose classes are the record's union.
         fields += ", CASE WHEN ren.revision_id IS NULL THEN ARRAY[s.source_class] ELSE r.source_classes END"
+    criterion = " AND s.revision_id = %s" if revision is not None else ""
+    args = (tenant, scope, first, last, revision) if revision is not None else (tenant, scope, first, last)
     rows = conn.execute(
-        "SELECT " + fields + SURVIVING + " ORDER BY s.commit_position, s.revision_id, s.span_no",
-        (tenant, scope, first, last))
+        "SELECT " + fields + SURVIVING + criterion + " ORDER BY s.commit_position, s.revision_id, s.span_no", args)
     return [Span(*row[:-1], tuple(row[-1])) if confidence else Span(*row) for row in rows]
 
 

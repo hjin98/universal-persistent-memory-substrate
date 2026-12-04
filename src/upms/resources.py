@@ -1,6 +1,7 @@
 """Admission for nonessential work in the instance's data directory (D4 §16)."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import threading
 import time
@@ -130,7 +131,15 @@ class Processing:
     both lanes in IndexJobs.begin.
     """
 
-    def __init__(self):
+    WINDOW_SECONDS = 600
+    RETRY_SECONDS = 0.5
+    PHASES = ("sweep", "ordinary", "idle", "purge_refused", "lock_wait")
+
+    def __init__(self, *, clock=time.monotonic):
+        self.clock = clock
+        self.started = clock()
+        self.active = {lane: ("idle", self.started) for lane in ("ordinary", "sweep")}
+        self.history = {lane: deque() for lane in self.active}
         self.lock = threading.Lock()
         self.captures = 0
         self.lanes = set()
@@ -147,19 +156,69 @@ class Processing:
             with self.lock:
                 self.captures -= 1
 
-    def enter(self, lane):
+    def enter(self, lane, *, phase=None):
         with self.lock:
             if lane in self.lanes or (lane == "ordinary" and self.captures):
                 raise UpmsError("processing_deferred", reason="capture_priority" if self.captures
                                 and lane == "ordinary" else "worker_saturated")
             self.lanes.add(lane)
+            self._transition(lane, phase or lane)
 
-    def leave(self, lane, elapsed):
+    def leave(self, lane, elapsed, *, next_phase="idle"):
         with self.lock:
             self.lanes.remove(lane)
+            self._transition(lane, next_phase)
             self.index_seconds += elapsed
             if lane == "sweep":
                 self.age_seconds += elapsed
+
+    def transition(self, lane, phase):
+        with self.lock:
+            if lane in self.lanes:
+                self._transition(lane, phase)
+
+    def idle_if_unassigned(self, lane):
+        with self.lock:
+            if lane not in self.lanes:
+                self._transition(lane, "idle")
+
+    def expire_refusals(self):
+        with self.lock:
+            now = self.clock()
+            for lane, (phase, since) in self.active.items():
+                expires = since + self.RETRY_SECONDS
+                if lane not in self.lanes and phase in ("purge_refused", "lock_wait") and now >= expires:
+                    self._transition(lane, "idle", at=expires)
+
+    def _transition(self, lane, phase, *, at=None):
+        now = self.clock() if at is None else at
+        previous, start = self.active[lane]
+        if phase != previous:
+            history = self.history[lane]
+            if now > start:
+                history.append((previous, start, now))
+            self.active[lane] = phase, now
+            cutoff = now - 2 * self.WINDOW_SECONDS
+            while history and history[0][2] <= cutoff:
+                history.popleft()
+
+    def window(self, *, end=None):
+        """A rolling ten-minute record, including open intervals on both lanes."""
+        with self.lock:
+            now = self.clock()
+            end = now if end is None else end
+            if not max(self.started, now - self.WINDOW_SECONDS) <= end <= now:
+                raise ValueError("end outside retained processing history")
+            start = max(self.started, end - self.WINDOW_SECONDS)
+            lanes = {}
+            for lane, history in self.history.items():
+                seconds = dict.fromkeys(self.PHASES, 0.0)
+                phase, since = self.active[lane]
+                for category, left, right in (*history, (phase, since, now)):
+                    seconds[category] += max(0.0, min(end, right) - max(start, left))
+                lanes[lane] = seconds
+            return {"start": start, "end": end, "lanes": lanes,
+                    **{phase: sum(v[phase] for v in lanes.values()) for phase in self.PHASES}}
 
     def status(self):
         with self.lock:

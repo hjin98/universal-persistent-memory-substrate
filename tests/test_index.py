@@ -950,13 +950,13 @@ connect = config.Config.worker_conninfo
 build = worker.Worker.build
 config.Config.worker_conninfo = lambda self: make_conninfo(
     connect(self), host=sys.argv[2], port=sys.argv[3], dbname=sys.argv[4])
-def paused(self, scope, mode, *, tier="E1", lane=None):
+def paused(self, scope, mode, *, tier="E1", **options):
     if tier != "E1":
-        return build(self, scope, mode, tier=tier, lane=lane)
+        return build(self, scope, mode, tier=tier, **options)
     def wait_for_release(_):
         print("staged", flush=True)
         sys.stdin.readline()
-    return build(self, scope, mode, before_publish=wait_for_release, lane=lane)
+    return build(self, scope, mode, before_publish=wait_for_release, **options)
 worker.Worker.build = paused
 raise SystemExit(worker.main(["--config", sys.argv[1], "--once"]))
 """

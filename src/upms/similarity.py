@@ -69,14 +69,15 @@ def _seal_vector(tenant, segment, key, locator, vector, number):
 
 class Builder:
     """Only sealed vectors accumulate across unit leases."""
-    def __init__(self, tenant, segment):
+    def __init__(self, tenant, segment, *, cap=None):
         self.tenant, self.segment = tenant, segment
         self.body = bytearray([_FORMAT])
         self.count = 0
+        self.cap = cap
 
     def add(self, locator, vector, key):
         sealed = _seal_vector(self.tenant, self.segment, key, locator, vector, self.count)
-        if len(self.body) + _LENGTH.size + len(sealed) > MAX_BODY_BYTES:
+        if len(self.body) + _LENGTH.size + len(sealed) > (self.cap or MAX_BODY_BYTES):
             raise UpmsError("processing_deferred", reason="embedding_segment_full")
         self.body.extend(_LENGTH.pack(len(sealed)))
         self.body.extend(sealed)

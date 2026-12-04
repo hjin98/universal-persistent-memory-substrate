@@ -5,10 +5,11 @@ import hashlib
 import os
 from contextlib import nullcontext
 from datetime import datetime
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 
 import psycopg
 from cryptography.exceptions import InvalidTag
+from psycopg.types.json import Jsonb
 
 from . import analyzer, authz, canonical, crypto, e2, embedding, eq, index, lexical, rendering, similarity
 from .errors import UpmsError
@@ -19,6 +20,7 @@ MODES = (APPEND, MERGE, REBUILD)
 VERSIONS = {"E1": analyzer.VERSION, "E2": eq.VERSION, "A": embedding.SERVED.identity}
 VERSION_FIELD = {"E1": "analyzer_version", "E2": "extractor_version", "A": "embedding_version"}
 SPAN_TRIGGER = 8_000
+BATCH_SPANS = 256
 AGE_TRIGGER = 45.0
 FIELD_PAGE_BYTES = 1 << 20
 REBUILD_QUEUE_LIMIT = 32  # optional explicit jobs; canonical span backlog stays in the delta
@@ -40,6 +42,9 @@ class Job:
     selected: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
     carry: tuple[index.Segment, ...] = ()
+
+    batch: dict | None = None
+    pieces: list[index.Segment] = field(default_factory=list)
 
     def descriptor(self) -> dict:
         s = self.segment
@@ -108,11 +113,15 @@ def ensure_scope_index_key(txn, scope):
     return key_id, version, wrapped, wrapper
 
 class IndexJobs:
-    def __init__(self, committer, store, *, model_directory=None, hook=None, served=embedding.SERVED):
+    def __init__(self, committer, store, *, model_directory=None, hook=None, served=embedding.SERVED,
+                 batch_spans=BATCH_SPANS, body_cap=None):
         self.committer, self.store, self.tenant = committer, store, committer.tenant_id
         # The embedding version the instance's retrieval configuration serves (D4 §9.7 item 6):
         # scheduling, building and coverage all follow it (F-I11A-01).
         self.served = served
+        if batch_spans < 1 or (body_cap is not None and not 1 < body_cap <= similarity.MAX_BODY_BYTES):
+            raise ValueError("invalid index batch limits")
+        self.batch_spans, self.body_cap = batch_spans, body_cap
         self.clock = committer.key_cache.clock
         self.model_directory = model_directory
         self.hook = hook
@@ -160,6 +169,9 @@ class IndexJobs:
             " WHERE k.tenant_id = %s AND k.key_kind = 'segment' AND k.state = 'live'"
             " AND k.tenant_id = r.tenant_id AND k.subject_ref = r.revision_id AND r.home_scope = %s"
             " AND p.processing_kind = 'embedding'"
+            " AND NOT EXISTS (SELECT 1 FROM serving.index_batch b, jsonb_array_elements(b.progress->'pieces') part"
+            " WHERE b.tenant_id = k.tenant_id AND b.scope_id = r.home_scope AND b.tier = 'A'"
+            " AND part->>'identity' = k.subject_ref)"
             " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.tenant_id = k.tenant_id"
             " AND s.segment_id = k.subject_ref AND s.state = 'published')",
             (txn.position, self.tenant, scope))
@@ -329,10 +341,17 @@ class IndexJobs:
                 selection = lexical.SURVIVING
                 if tier == "A":
                     selection += " AND ren.revision_id IS NULL"
-                if invalid or pending:
+                program = self.served.identity if tier == "A" else VERSIONS[tier]
+                checkpoint = self._progress(c, scope, tier, program)
+                progress = checkpoint if checkpoint and not checkpoint.get("finished") else None
+                if progress is not None:
+                    mode = progress["mode"]
+                elif invalid or pending:
                     mode = REBUILD
                 else:
                     low = min(s.last for s in segments)
+                    if checkpoint and checkpoint.get("finished"):
+                        low = max(low, checkpoint["target"])
                     high = max(s.last for s in segments)
                     count, age, newest = c.execute(
                         "SELECT count(*), extract(epoch FROM clock_timestamp() - min(s.committed_at)),"
@@ -347,7 +366,8 @@ class IndexJobs:
                 entry = {"scope": scope, "mode": mode, **({"tier": tier} if tier != "E1" else {}),
                          **({"embedding_version": self.served.number} if tier == "A" else {})}
                 if ranked:
-                    first = 1 if invalid else max(s.last for s in segments) + 1
+                    first = progress["next"] if progress else (
+                        1 if invalid or mode == REBUILD else max(s.last for s in segments) + 1)
                     count, oldest = c.execute("SELECT count(*), min(s.committed_at)" + selection,
                                               (self.tenant, scope, first, 2**63 - 1)).fetchone()
                     entry.update(oldest=oldest, pending_spans=count, requested=bool(pending))
@@ -416,15 +436,73 @@ class IndexJobs:
             raise UpmsError("not_found_or_unauthorized")
         return "published" if row[0] is not None else "pending"
 
-    def begin(self, scope, mode, tier="E1", embedding_version=1) -> Job:
+    def _progress(self, conn, scope, tier, program):
+        row = conn.execute("SELECT progress FROM serving.index_batch WHERE tenant_id = %s"
+                           " AND scope_id = %s AND tier = %s AND program = %s",
+                           (self.tenant, scope, tier, program)).fetchone()
+        return row[0] if row else None
+
+    def _batch_range(self, txn, scope, tier, program, mode, first, prior, barrier, key):
+        conn = txn.conn
+        last = txn.position - 1
+        progress = self._progress(conn, scope, tier, program)
+        if progress and progress.get("finished"):
+            progress = None
+        if progress and (progress["mode"] != mode or progress["barrier"] != barrier
+                         or progress["prior"] != list(prior) or progress["key"] != key):
+            self.discard_batch(txn, scope, tier, program)
+            progress = None
+        if mode != APPEND:
+            if progress is None:
+                complete_requests = mode == REBUILD and (tier != "A" or program == self.served.identity)
+                requests = list(_pending(conn, self.tenant, scope, tier)) if complete_requests else []
+                progress = {"mode": mode, "barrier": barrier, "prior": list(prior), "key": key,
+                            "next": first, "target": last, "pieces": [], "coverage": [],
+                            "requests": requests}
+            first, last = progress["next"], progress["target"]
+        # A contiguous position range cannot divide a canonical commit. End
+        # before the next cohort, or include the first cohort if it alone
+        # exceeds the target. V2 locators may also span an entire revision.
+        positions = conn.execute(
+            "SELECT s.commit_position" + lexical.SURVIVING +
+            " ORDER BY s.commit_position LIMIT %s",
+            (self.tenant, scope, first, last, self.batch_spans + 1)).fetchall()
+        if len(positions) > self.batch_spans:
+            overflow = positions[-1][0]
+            last = overflow if overflow == positions[0][0] else overflow - 1
+        return first, last, progress
+
+    def discard_batch(self, txn, scope, tier, program=None):
+        conn = txn.conn
+        cur = conn.execute("DELETE FROM serving.index_batch WHERE tenant_id = %s AND scope_id = %s"
+                           " AND tier = %s AND (%s::text IS NULL OR program = %s) RETURNING progress",
+                           (self.tenant, scope, tier, program, program))
+        pieces = [piece["identity"] for progress, in cur for piece in progress["pieces"]]
+        if pieces:
+            conn.execute(f"DELETE FROM {table(tier, 'body')} WHERE tenant_id = %s AND scope_id = %s"
+                         " AND segment_id = ANY(%s)", (self.tenant, scope, pieces))
+            if tier == "A":
+                self.retire_segment_keys(txn, pieces)
+
+    def check_purge(self, conn, scope, tier):
+        if conn.execute("SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = 'purging'"
+                        " AND EXISTS (SELECT 1 FROM jsonb_array_elements(units) u"
+                        " WHERE u->>'scope' = %s) LIMIT 1", (self.tenant, scope)).fetchone():
+            raise UpmsError("revision_conflict", reason="purge_priority")
+        if tier == "A" and conn.execute(
+                "SELECT 1 FROM serving.a_cleanup WHERE tenant_id = %s AND scope_id = %s"
+                " UNION ALL SELECT 1 FROM serving.a_rewrite WHERE tenant_id = %s AND scope_id = %s LIMIT 1",
+                (self.tenant, scope, self.tenant, scope)).fetchone():
+            raise UpmsError("processing_deferred", reason="purge_priority")
+
+    def begin(self, scope, mode, tier="E1", embedding_version=1, *, scheduled=False, acquired=None) -> Job:
         def bind(txn):
             c = txn.conn
             self.committer.require_local(c, scope=scope)
             self.committer.check_open(scope)
-            if c.execute("SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = 'purging'"
-                         " AND EXISTS (SELECT 1 FROM jsonb_array_elements(units) u"
-                         " WHERE u->>'scope' = %s) LIMIT 1", (self.tenant, scope)).fetchone():
-                raise UpmsError("revision_conflict", reason="purge_priority")
+            self.check_purge(c, scope, tier)
+            if acquired is not None:
+                acquired()
             if self.committer.disk is not None:
                 self.committer.disk.require()
             owner, barrier = c.execute(
@@ -432,7 +510,7 @@ class IndexJobs:
                 " USING (scope_id, tenant_id) WHERE tenant_id = %s AND scope_id = %s",
                 (self.tenant, scope)).fetchone()
             if tier == "A":
-                return self._begin_a(txn, scope, mode, embedding.VERSIONS[embedding_version], owner, barrier)
+                return self._begin_a(txn, scope, mode, embedding.VERSIONS[embedding_version], owner, barrier, scheduled)
             prior = index.published(c, self.tenant, scope, tier)
             ready = _ready(c, self.tenant, scope, tier)
             program = VERSIONS[tier]
@@ -442,6 +520,12 @@ class IndexJobs:
                 raise UpmsError("revision_conflict", reason="e1_requires_rebuild")
             first = max(s.last for s in prior) + 1 if mode == APPEND else 1
             last = txn.position - 1
+            batch = None
+            if scheduled:
+                first, last, batch = self._batch_range(
+                    txn, scope, tier, program, mode, first, [s.identity for s in prior], barrier, version)
+            else:
+                self.discard_batch(txn, scope, tier, program)
             manifest, identity = new_id(), new_id()
             inputs = c.execute(
                 "SELECT s.revision_id, r.source_classes, r.restriction_tags, count(*)" + lexical.SURVIVING +
@@ -472,21 +556,17 @@ class IndexJobs:
             job = Job(index.Segment(identity, scope, first, last, version, program, tier=tier),
                       tuple(s.identity for s in prior), manifest, owner, classes, tags,
                       frozenset(row[0] for row in inputs), barrier, mode, txn.committed_at,
-                      _pending(c, self.tenant, scope, tier) if mode == REBUILD else (), excluded=excluded)
+                      _pending(c, self.tenant, scope, tier) if mode == REBUILD else (), excluded=excluded, batch=batch)
             self._record(txn, job, identity, "uncertain")
             return job
 
         return self.committer.internal(bind)
 
-    def _begin_a(self, txn, scope, mode, version, owner, barrier):
+    def _begin_a(self, txn, scope, mode, version, owner, barrier, scheduled):
         conn = txn.conn
         policy = embedding.policy(conn, self.tenant, scope)
         if not self.model_directory or policy is None:
             raise UpmsError("processor_ineligible")
-        if conn.execute("SELECT 1 FROM serving.a_cleanup WHERE tenant_id = %s AND scope_id = %s"
-                        " UNION ALL SELECT 1 FROM serving.a_rewrite WHERE tenant_id = %s AND scope_id = %s LIMIT 1",
-                        (self.tenant, scope, self.tenant, scope)).fetchone():
-            raise UpmsError("processing_deferred", reason="purge_priority")
         prior = tuple(s for s in index.published(conn, self.tenant, scope, "A") if s.version == version.identity)
         sizes = dict(conn.execute(
             "SELECT segment_id, octet_length(postings) FROM serving.a_body"
@@ -500,7 +580,7 @@ class IndexJobs:
             raise UpmsError("revision_conflict", reason="embedding_requires_rebuild")
         # Only a scheduled MERGE carries vectors forward. An explicit REBUILD re-embeds from
         # the fidelity plane (D4 §9.5, F-C10B-R02), so a damaged prior body cannot block it.
-        carry = prior if mode == MERGE and complete else ()
+        carry = prior if mode == MERGE and complete and not scheduled else ()
         if carry and sum(sizes.values()) > similarity.MAX_BODY_BYTES:
             # Refuse before committing a manifest, attempt or key (F-C10B-R03); the
             # scheduler then appends while bounded replacement is owed (16c).
@@ -508,7 +588,19 @@ class IndexJobs:
         high = max((seg.last for seg in prior), default=0) if carry or mode == APPEND else 0
         first = high + 1 if mode == APPEND else 1
         last = txn.position - 1
-        spans = lexical.spans(conn, self.tenant, scope, 1, last)
+        batch = None
+        if scheduled:
+            first, last, batch = self._batch_range(
+                txn, scope, "A", version.identity, mode, first, [seg.identity for seg in prior], barrier, 1)
+        else:
+            self.discard_batch(txn, scope, "A", version.identity)
+        spans = lexical.spans(conn, self.tenant, scope, first if scheduled else 1, last)
+        if scheduled and version.renderings:
+            parents = {span.original_revision for span in spans if span.original_revision is not None}
+            # Renderings may refer to original revisions in earlier batches.
+            # Load only those prerequisite locators; they do not advance the cursor.
+            for parent in parents - {span.revision for span in spans}:
+                spans.extend(lexical.spans(conn, self.tenant, scope, 1, last, revision=parent))
         if not version.renderings:
             spans = [span for span in spans if span.original_revision is None]
         units = {span.revision: span for span in spans}
@@ -523,8 +615,10 @@ class IndexJobs:
                         if span.original_revision is not None and
                         (span.original_revision not in units or span.original_revision in excluded))
         selected = tuple(rev for rev, span in units.items()
-                         if rev not in excluded and span.position > high)
-        if mode == APPEND and not any(span.position > high for span in spans):
+                         if rev not in excluded and span.position >= (first if scheduled else high + 1))
+        if scheduled:
+            excluded = {rev for rev in excluded if units[rev].position >= first}
+        if mode == APPEND and not any(span.position >= first for span in spans):
             raise UpmsError("revision_conflict", reason="embedding_no_new_spans")
         parents = {units[rev].original_revision for rev in selected if units[rev].original_revision is not None}
         selected_set = set(selected)
@@ -560,7 +654,7 @@ class IndexJobs:
                   sorted(set().union(*(set(rows[rev][1]) for rev in inputs))), frozenset(model_inputs),
                   barrier, mode, txn.committed_at,
                   _pending(conn, self.tenant, scope, "A") if mode == REBUILD and version == self.served else (),
-                  selected, tuple(sorted(excluded)), carry)
+                  selected, tuple(sorted(excluded)), carry, batch=batch)
         self._record(txn, job, identity, "uncertain")
         return job
 
@@ -586,7 +680,18 @@ class IndexJobs:
         if job.segment.tier == "A" and embedding.policy(conn, self.tenant, scope) is None:
             raise UpmsError("processor_ineligible")
 
-    def lease(self, job: Job, unit: str | None, prior=None) -> lexical.Lease:
+    def extra_piece(self, job):
+        def allocate(txn):
+            self._check_barrier(txn.conn, job)
+            identity = self.new_segment_key_id(txn, job.segment.scope)
+            self._record(txn, job, identity, "uncertain", coverage=None)
+            return replace(job.segment, identity=identity)
+
+        piece = self.committer.internal(allocate)
+        job.pieces.append(piece)
+        return piece.identity
+
+    def lease(self, job: Job, unit: str | None, prior=None, piece=None) -> lexical.Lease:
         """Only keys for the bound attempt, and only against its barrier epoch."""
         with psycopg.connect(self.committer.conninfo, autocommit=True) as c:
             self._check_barrier(c, job)
@@ -595,6 +700,11 @@ class IndexJobs:
                 if segment is None:
                     raise UpmsError("forbidden", reason="index_attempt")
                 lease = self.segment_key(c, segment)
+            elif piece is not None:
+                output = next((segment for segment in job.pieces if segment.identity == piece), None)
+                if output is None:
+                    raise UpmsError("forbidden", reason="index_attempt")
+                lease = self.segment_key(c, output)
             elif unit is None:
                 lease = (self.segment_key(c, job.segment) if job.segment.tier == "A"
                          else self.index_key(c, job.segment.scope, job.segment.key_version))
@@ -611,7 +721,8 @@ class IndexJobs:
             with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
                 self._check_barrier(conn, job)
             return self._field_page({"selected": job.selected, "excluded": job.excluded,
-                                     "carry": [asdict(seg) for seg in job.carry]}, offset)
+                                     "carry": [asdict(seg) for seg in job.carry],
+                                     "body_cap": self.body_cap or similarity.MAX_BODY_BYTES}, offset)
         if unit is None and job.segment.tier == "E2":
             # The units left out of this E2 segment (R8-2); identities only.
             with psycopg.connect(self.committer.conninfo, autocommit=True) as conn:
@@ -687,14 +798,17 @@ class IndexJobs:
             return self.committer.disk.staging(need)
         return nullcontext()
 
-    def publish(self, job: Job, skipped=()) -> None:
+    def publish(self, job: Job, skipped=(), *, acquired=None) -> None:
         seg = job.segment
         tier = seg.tier
         body, ready, rebuild = (table(tier, part) for part in ("body", "ready", "rebuild"))
 
         def publish_(txn):
             c = txn.conn
+            if acquired is not None:
+                acquired()
             self._check_barrier(c, job)
+            self.check_purge(c, seg.scope, tier)
             disk = self.committer.disk
             if disk is not None:
                 disk.require()
@@ -708,13 +822,34 @@ class IndexJobs:
                 raise UpmsError("revision_conflict", reason="e1_publication")
             if live is None or live[1] != seg.key_version:
                 raise UpmsError("revision_conflict", reason="e1_publication")
-            # Hold staging until the publication transaction has committed.
-            refs = c.execute(
-                "SELECT encode(sha256(summary), 'hex'), encode(sha256(statistics), 'hex')"
-                f" FROM {body} WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s FOR SHARE",
-                (self.tenant, seg.scope, seg.identity)).fetchone()
-            if refs is None or None in refs:
-                raise UpmsError("revision_conflict", reason="e1_staging")
+            outputs = [seg, *job.pieces]
+            for i, output in enumerate(outputs):
+                if tier == "A" and _key_row(c, self.tenant, "segment", output.identity) is None:
+                    raise UpmsError("revision_conflict", reason="e1_publication")
+                outputs[i] = self._receipt(c, output, body, enforce_cap=tier == "A")
+            if job.batch is not None:
+                progress = job.batch
+                if tier == "A":
+                    self._validate_skipped(job.selected, skipped)
+                    progress["coverage"].append([list(job.selected), list(job.excluded), skipped])
+                progress["pieces"].extend(asdict(output) for output in outputs)
+                progress["next"] = seg.last + 1
+                if seg.last < progress["target"]:
+                    c.execute("INSERT INTO serving.index_batch VALUES (%s,%s,%s,%s,%s)"
+                              " ON CONFLICT (tenant_id, scope_id, tier, program) DO UPDATE"
+                              " SET progress = excluded.progress",
+                              (self.tenant, seg.scope, tier, seg.version, Jsonb(progress)))
+                    self._record(txn, job, new_id(), "completed")
+                    return
+                outputs = [index.Segment(**piece) for piece in progress["pieces"]]
+                for output in outputs:
+                    if self._receipt(c, output, body, enforce_cap=tier == "A") != output:
+                        raise UpmsError("revision_conflict", reason="e1_staging")
+                c.execute("INSERT INTO serving.index_batch VALUES (%s,%s,%s,%s,%s)"
+                          " ON CONFLICT (tenant_id, scope_id, tier, program) DO UPDATE"
+                          " SET progress = excluded.progress",
+                          (self.tenant, seg.scope, tier, seg.version,
+                           Jsonb({"finished": True, "target": seg.last, "pieces": []})))
             if tier != "A":
                 lease = self.index_key(c, seg.scope, seg.key_version)
                 check = index.key_check(lease.use(self.clock), self.tenant, seg.scope, seg.key_version, tier)
@@ -726,15 +861,20 @@ class IndexJobs:
                     self.retire_segment_keys(txn, job.prior)
             if tier == "A" and self.hook is not None:
                 self.hook("segment.mid_publish")
-            txn.insert("segment", {"segment_id": seg.identity, "scope_id": seg.scope,
-                                   "first_position": seg.first, "covered_watermark": seg.last, "tier": tier,
-                                   "index_key_version": seg.key_version,
-                                   VERSION_FIELD[tier]: seg.version,
-                                   "state": "published", "summary_ref": refs[0], "stats_ref": refs[1]})
+            for output in outputs:
+                txn.insert("segment", {"segment_id": output.identity, "scope_id": output.scope,
+                                       "first_position": output.first, "covered_watermark": output.last, "tier": tier,
+                                       "index_key_version": output.key_version,
+                                       VERSION_FIELD[tier]: output.version,
+                                       "state": "published", "summary_ref": output.summary_ref,
+                                       "stats_ref": output.stats_ref})
             c.execute(f"DELETE FROM {body} b WHERE b.tenant_id = %s AND b.scope_id = %s"
                       " AND NOT EXISTS (SELECT 1 FROM canonical.segment s WHERE s.segment_id = b.segment_id"
-                      " AND s.tenant_id = b.tenant_id AND s.scope_id = b.scope_id AND s.state = 'published')",
-                      (self.tenant, seg.scope))
+                      " AND s.tenant_id = b.tenant_id AND s.scope_id = b.scope_id AND s.state = 'published')"
+                      " AND NOT EXISTS (SELECT 1 FROM serving.index_batch p,"
+                      " jsonb_array_elements(p.progress->'pieces') part WHERE p.tenant_id = b.tenant_id"
+                      " AND p.scope_id = b.scope_id AND p.tier = %s AND part->>'identity' = b.segment_id)",
+                      (self.tenant, seg.scope, tier))
             if tier == "A":
                 c.execute(f"INSERT INTO {ready} (tenant_id, scope_id, embedding_version)"
                           " VALUES (%s,%s,%s) ON CONFLICT DO NOTHING", (self.tenant, seg.scope, seg.version))
@@ -744,26 +884,45 @@ class IndexJobs:
                           " key_version = excluded.key_version, key_check = excluded.key_check",
                           (self.tenant, seg.scope, seg.key_version, check))
             if tier == "A":
-                coverage = self._embedding_coverage(c, job, skipped)
+                batches = job.batch["coverage"] if job.batch is not None else [(job.selected, job.excluded, skipped)]
+                coverage = {"unprocessed": []}
+                for selected, excluded, skipped_chunks in batches:
+                    result = self._embedding_coverage(c, seg, selected, excluded, skipped_chunks)
+                    coverage["unprocessed"].extend(result["unprocessed"])
                 self._record(txn, job, new_id(), "completed", coverage)
             else:
                 self._record(txn, job, new_id(), "completed")
-            if job.requests:
+            requests = job.batch["requests"] if job.batch is not None else job.requests
+            if requests:
                 c.execute(f"UPDATE {rebuild} SET completed_at = %s WHERE tenant_id = %s AND scope_id = %s"
                           " AND request_id = ANY(%s)",
-                          (txn.committed_at, self.tenant, seg.scope, list(job.requests)))
+                          (txn.committed_at, self.tenant, seg.scope, list(requests)))
 
         self.committer.internal(publish_)
 
-    def _embedding_coverage(self, conn, job, skipped):
-        seg = job.segment
-        selected = set(job.selected)
+    def _receipt(self, conn, segment, body, *, enforce_cap):
+        refs = conn.execute(
+            "SELECT encode(sha256(summary), 'hex'), encode(sha256(statistics), 'hex'), octet_length(postings)"
+            f" FROM {body} WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s FOR SHARE",
+            (self.tenant, segment.scope, segment.identity)).fetchone()
+        if refs is None or None in refs:
+            raise UpmsError("revision_conflict", reason="e1_staging")
+        if enforce_cap and refs[2] > (self.body_cap or similarity.MAX_BODY_BYTES):
+            raise UpmsError("processing_deferred", reason="embedding_segment_full")
+        return replace(segment, summary_ref=refs[0], stats_ref=refs[1])
+
+    @staticmethod
+    def _validate_skipped(selected, skipped):
+        selected = set(selected)
         if any(ref not in selected for ref, _ in skipped):
             raise UpmsError("forbidden", reason="index_attempt")
+
+    def _embedding_coverage(self, conn, seg, selected, excluded, skipped):
+        self._validate_skipped(selected, skipped)
         identity = (self.tenant, seg.scope, seg.version)
         conn.execute("DELETE FROM serving.a_unprocessed WHERE tenant_id = %s AND scope_id = %s"
-                     " AND embedding_version = %s AND revision_id = ANY(%s)", (*identity, list(job.selected)))
-        unprocessed = {ref: "processor_ineligible" for ref in job.excluded}
+                     " AND embedding_version = %s AND revision_id = ANY(%s)", (*identity, list(selected)))
+        unprocessed = {ref: "processor_ineligible" for ref in excluded}
         unprocessed.update({ref: "embedding_input_too_long" for ref, _ in skipped})
         if unprocessed:
             with conn.cursor() as cur:

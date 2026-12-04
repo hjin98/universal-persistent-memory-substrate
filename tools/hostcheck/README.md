@@ -41,3 +41,34 @@ supervisor at the next check. The retired supervisor keeps collecting its own
 children after EOF or a broken pipe. The daemon persists only private notice digests
 in its data directory. HC-1(c), the whole-entry-point tracer with `upmsd`,
 is owed to 16c.
+
+## Daemon entry-point trace (HC-1(c))
+
+`tests.test_increment16c_db.HostEntryPoint` builds `trace_upmsd.c` with the
+local C compiler. It starts a private PostgreSQL cluster over a Unix socket,
+executes the real `upmsd`, waits for its startup report, and requests a second
+report through the owner socket. The trace starts before the daemon's exec.
+The tracer identifies the actual supervisor at the kernel exec stop and
+applies its syscall allowlist before the supervisor interpreter runs.
+The surrounding daemon can keep serving, including the writes needed to
+publish its received report and persist notice digests.
+
+The tracer follows forks and threads with ptrace. The supervisor can send
+output only to its original report pipe. Each checker can send output only
+to the pipe created for it, identified by descriptor and kernel pipe identity.
+The checker cannot create another process. Linux clone flags distinguish
+threads from processes. The read-only allowlist denies write access and
+creation flags on opens, file and host mutations, and new executables. An
+attempt counts even when the syscall would have failed independently or the
+process handles the denial. The tracer keeps per-role syscall totals and
+denial numbers. The test checks the number of actual checker processes,
+completed check records and the checker digest.
+
+The trace needs Linux x86-64 with `PTRACE_GET_SYSCALL_INFO` and same-user
+child tracing. An outer policy can deny ptrace or mask system calls before the
+kernel executes them. The tracer does not see vDSO calls, userspace reads or
+writes, kernel-only activity, side channels or operations of processes outside
+the tree. Its denial policy applies to the report subtree. The tracer counts
+the ambient daemon's syscalls to establish ancestry and follows its children,
+including bootstrap helpers. It does not classify unrelated daemon syscalls as
+host checks. This fixture checks one startup and one request on this host.
