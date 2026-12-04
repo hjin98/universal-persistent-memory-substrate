@@ -719,6 +719,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Architecture_Manual_Review_Candidate_6_34.md` | Core candidate (proposed D3) | Core 6.34: §15.2's improvement condition by the paired test; proposed, review requested |
 | `UPMS_Architecture_Manual_Candidate_6_34_Change_History.md` | Change history A.44 | Core 6.33 → 6.34 |
 | `UPMS_Review_Request_D207_Package_Independent_3.md` | Review request (to Astra) | The D-207 package, round three |
+| `UPMS_D207_Package_Independent_3_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for D2 1.18, evidence 1.79, D4 0.77, bench plan 1.10 and core 6.34; one editorial residue (F-D207-R3-01) |
+| `UPMS_Owner_Questions_28_2026-12-03.md` | Owner questions | Set 28: ratify the study's method (D2 1.18, evidence 1.79, D4 0.77, bench plan 1.10, core 6.34) |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review.md` | Review record (Claude) | **NO-PASS** for the study machinery (16c-1, written by Sol) at `eee9807`: three High findings on the gate's baseline choice, a correction question only UPMS could answer, and a corpus one name lookup answers; 13 Medium, 2 Low; repairs with Sol |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review_2.md` | Review record (Claude) | **NO-PASS** for 16c-1 at `e77019a`: 14 of 18 findings closed; questions use words UPMS never captures (High), five further findings; repairs with Sol |
 | `UPMS_Slice_1a_Core_Increment_16c1_Claude_Independent_Review_3.md` | Review record (Claude) | **NO-PASS** for 16c-1 at `ef8cf15` on three small repairs, with no further round needed: a failing generate purpose, limits missing from the README, bench paraphrases that share words |
