@@ -285,7 +285,7 @@ def _restore_args(sub):
 
     parser = sub.add_parser("restore")
     parser.add_argument("action", nargs="?", choices=("test", "acknowledge-unproven", "attest-continuity",
-                                                       "resolve", "review"))
+                                                       "resolve", "review", "repair-payloads"))
     parser.add_argument("subject", nargs="?")
     parser.add_argument("--review-settings")
     choices = parser.add_mutually_exclusive_group()
@@ -312,6 +312,14 @@ def _restore_job(config_path, args):
 def _restore_owner(client, args):
     from .restore_command import _approved
 
+    if args.action == "repair-payloads":
+        if args.subject is not None or not all((args.archive, args.kit, args.recovery_key)):
+            raise UpmsError("plan_invalid", reason="repair_arguments")
+        archive_name = os.path.abspath(args.archive) if os.path.isfile(args.archive) else args.archive
+        reply = client.call("restore_repair_payloads", archive=archive_name,
+                            kit=os.path.abspath(args.kit), recovery_key=os.path.abspath(args.recovery_key))
+        print(json.dumps(reply, sort_keys=True))
+        return 0
     if not args.reason or args.subject is None:
         raise UpmsError("plan_invalid", reason="restore_subject_and_reason")
     if args.action in ("acknowledge-unproven", "attest-continuity"):

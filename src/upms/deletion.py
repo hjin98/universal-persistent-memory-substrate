@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 
 import psycopg
 from psycopg.rows import dict_row
@@ -63,8 +64,10 @@ def is_bulk(selection, targets, population):
 
 def _remaining(conn, tenant, scope):
     return conn.execute(
-        "SELECT r.revision_id, r.kind, r.owner, r.commit_position"
-        " FROM canonical.record r WHERE r.tenant_id = %s AND r.home_scope = %s AND r.kind = ANY(%s)"
+        "SELECT r.revision_id, r.kind, r.owner, r.restriction_tags, coalesce(e.session_id, c.session_id)"
+        " FROM canonical.record r LEFT JOIN canonical.event e USING (tenant_id, revision_id)"
+        " LEFT JOIN canonical.coordination c USING (tenant_id, revision_id)"
+        " WHERE r.tenant_id = %s AND r.home_scope = %s AND r.kind = ANY(%s)"
         " AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t WHERE t.tenant_id = r.tenant_id"
         " AND t.logical_or_revision_id IN (r.revision_id, r.logical_id)) ORDER BY r.revision_id",
         (tenant, scope, list(KINDS))).fetchall()
@@ -99,7 +102,7 @@ def units(conn, committer, seeds):
     return out
 
 
-def _descendants(conn, tenant, refs, limit):
+def _descendants(conn, tenant, refs):
     # Exposure is a group and cutoff, not an edge to individual releases.
     return conn.execute(
         """WITH affected_release AS (
@@ -135,9 +138,9 @@ def _descendants(conn, tenant, refs, limit):
              FROM canonical.coordination c
              WHERE c.tenant_id = %s AND c.basis_records ?| %s
                AND NOT (c.revision_id = ANY(%s))
-           ORDER BY 1, 3 LIMIT %s""",
+           ORDER BY 1, 3""",
         (tenant, refs, tenant, list(AUTHORED), refs, refs, refs, refs, refs, refs, refs,
-         tenant, refs, refs, limit)).fetchall()
+         tenant, refs, refs))
 
 
 def _admit(conn, tenant, caller, scope):
@@ -157,7 +160,18 @@ def snapshot(conn, committer, caller, home, selection):
     scope = selection.get("scope", home)
     _admit(conn, tenant, caller, scope)
     population = _remaining(conn, tenant, scope)
-    metadata = {ref: (kind, owner) for ref, kind, owner, _ in population}
+    metadata = {ref: (kind, owner, tags, writer) for ref, kind, owner, tags, writer in population}
+    scope_permission = authz.scope_rights(conn, caller.principal, scope)
+    scope_grant = authz.session_grant(conn, caller.session_id, scope, caller.principal) if caller.session_id else None
+
+    def rights(ref):
+        kind, owner, tags, writer = metadata[ref]
+        if kind == "rendering":
+            return authz.rights_on(conn, caller, ref)
+        if not authz.tags_allow(caller, tags):
+            return set()
+        return authz.record_rights(scope_permission, owner == caller.principal,
+                                   caller.session_id, scope_grant, writer)
     if "revisions" in selection:
         selected = selection["revisions"]
         if any(ref not in metadata for ref in selected):
@@ -169,11 +183,15 @@ def snapshot(conn, committer, caller, home, selection):
             " AND (%s::text IS NULL OR logical_id = %s) ORDER BY revision_id",
             (tenant, scope, list(metadata), selection.get("tag"), selection.get("tag"),
              selection.get("logical_id"), selection.get("logical_id")))]
-        selected = [ref for ref in selected if authz.readable(conn, caller, ref)]
+        selected = [ref for ref in selected if "r" in rights(ref)]
     if not selected:
         raise _absent()
     for ref in selected:
-        authz.require(conn, caller, ref, "w" if metadata[ref][1] == caller.principal else "c")
+        effective = rights(ref)
+        if "r" not in effective:
+            raise _absent()
+        if ("w" if metadata[ref][1] == caller.principal else "c") not in effective:
+            raise UpmsError("forbidden")
     affected = units(conn, committer, selected)
     rooms = max(0, graph.NODES - len(selected))
     selected_refs = set(selected)
@@ -181,31 +199,31 @@ def snapshot(conn, committer, caller, home, selection):
     displayed = derived[:rooms]
     rooms -= len(displayed)
     # The omitted frontier never narrows the barrier or sets an absent result.
-    effects = _descendants(conn, tenant, [u["ref"] for u in affected[:graph.NODES]], rooms) if rooms else []
+    effects = (islice((row for row in _descendants(conn, tenant, [u["ref"] for u in affected[:graph.NODES]])
+                       if authz.readable(conn, caller, row[0])), rooms) if rooms else ())
     visible = [("target", ref, scope, metadata[ref][0]) for ref in selected]
     visible.extend(("derived", u["ref"], u["scope"], u["kind"]) for u in displayed
                    if authz.readable(conn, caller, u["ref"]))
-    visible.extend((role, ref, s, "input deleted") for ref, s, role in effects
-                   if authz.readable(conn, caller, ref))
+    visible.extend((role, ref, s, "input deleted") for ref, s, role in effects)
     # A cut flag may depend on facts the caller can see. Always disclose the
     # bound, but do not reveal that private effects consumed the budget.
     truncated = len(visible) >= graph.NODES
     scopes = sorted({scope, *(row[2] for row in visible)})
-    rights = []
+    bindings = []
     for s in scopes:
         permission = authz.scope_rights(conn, caller.principal, s)
         grant = authz.session_grant(conn, caller.session_id, s, caller.principal) if caller.session_id else None
-        rights.append([s, sorted(permission) if permission is not None else None, grant])
+        bindings.append([s, sorted(permission) if permission is not None else None, grant])
     targets = set(selected)
     bulk = is_bulk(selection, targets, set(metadata))
     if not bulk:
         # All selected targets passed the read check. One other readable record
         # is enough to rule out a whole-scope deletion.
-        bulk = not any(authz.readable(conn, caller, ref) for ref in metadata if ref not in targets)
+        bulk = not any("r" in rights(ref) for ref in metadata if ref not in targets)
     return {"scope": scope, "selection": selection, "targets": selected, "units": affected, "bulk": bulk,
             "actor_session": caller.session_id,
             "visible": [list(item) for item in visible], "ancestry_truncated": truncated,
-            "digest": _digest([selected, affected, visible, rights, bulk])}
+            "digest": _digest([selected, affected, visible, bindings, bulk])}
 
 
 def preview(committer, caller, home, request_id, args):
@@ -383,7 +401,13 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                     extra={"selection": selection, "offset": end, "release": release_id})
             return render(body), NOTICE, body
 
-        fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
+        # Bound the direct-entry frame before rendering it. For an unbounded direct
+        # preview, measuring every growing prefix would repeatedly serialize the page.
+        end = min(len(rows), start + 5000)
+        if bound == 1 << 30:
+            fitted = (end, page(end))
+        else:
+            fitted = reads.fit_page(delivery.sizer, bound, start, end, page)
         if fitted is None:
             need = reads.first_page_size(delivery.sizer, len(rows), lambda end: page(end, 0))
             row_size = reads.later_page_size(delivery.sizer, start, len(rows), page)
@@ -460,13 +484,12 @@ def _new_request(txn, state, deletion_id, principal, position, scheduled, execut
 
 def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
     scopes = {scope, *(item["scope"] for item in targets)}
-    for item in targets:
-        txn.conn.execute(
-            "INSERT INTO canonical.tombstone (tenant_id, logical_or_revision_id, unit_kind, deleted_at,"
-            " request_id, commit_position, committed_at, ingestion_identity)"
-            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-            (txn.tenant_id, item["ref"], item["kind"], at or txn.committed_at, deletion_id,
-             txn.position, txn.committed_at, bytes.fromhex(item["ingestion"]) if "ingestion" in item else None))
+    txn.conn.execute(
+        "INSERT INTO canonical.tombstone (tenant_id, logical_or_revision_id, unit_kind, deleted_at,"
+        " request_id, commit_position, committed_at, ingestion_identity)"
+        " SELECT %s, ref, kind, %s, %s, %s, %s, decode(ingestion, 'hex')"
+        " FROM jsonb_to_recordset(%s) AS unit(ref text, kind text, ingestion text) ON CONFLICT DO NOTHING",
+        (txn.tenant_id, at or txn.committed_at, deletion_id, txn.position, txn.committed_at, Jsonb(targets)))
     # The serving catalogue and release eligibility see the same transaction.
     # Projection bodies are built from current canonical rows at read time.
     cache = txn._committer.key_cache
@@ -616,10 +639,6 @@ class Operation:
             if self.kind == "deletion_cancel" and state.get("reason_class") != "preview_changed":
                 replay["actor_session"] = caller.session_id
             ids = []
-        from .recovery_log import MAX_ENTRY_BYTES
-
-        if len(canonical.dumps(replay)) > MAX_ENTRY_BYTES - 4096:
-            raise UpmsError("plan_invalid", reason="deletion_manifest_limit")
         return Prepared(replay, ids, [], {}, replay["scope_id"])
 
     def preconditions_hold(self, conn, entry):
@@ -795,7 +814,8 @@ def _copies(conn, tenant, row):
     if copy_until is not None:
         # A post-purge cut can carry a key even after the payload has left live storage.
         count, pending, destroyed = conn.execute(
-            "SELECT count(*), bool_or(destroyed_position IS NULL), max(destroyed_position)"
+            "SELECT count(*), bool_or(coalesce(wrapped_removed_position, destroyed_position) IS NULL),"
+            " max(coalesce(wrapped_removed_position, destroyed_position))"
             " FROM canonical.key_inventory WHERE tenant_id = %s AND key_kind = 'unit_data'"
             " AND subject_ref = ANY(%s)", (tenant, [unit["ref"] for unit in row["units"]])).fetchone()
         if count:
@@ -807,7 +827,8 @@ def _copies(conn, tenant, row):
                FROM canonical.backup_inventory WHERE tenant_id = %s
                  AND ((kind = 'archive' AND lower(covered_positions) >= %s)
                     OR (kind <> 'archive' AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)))
-                 AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)
+                 AND (%s::bigint IS NULL OR coalesce(key_rewrite_position, lower(covered_positions)) IS NULL
+                        OR coalesce(key_rewrite_position, lower(covered_positions)) < %s)
                ORDER BY backup_id""", (tenant, created, created, copy_until, copy_until)):
         possible_before_attest = may_exist
         if kind != "archive" and identity in attested:
@@ -855,7 +876,8 @@ def _archives_written(conn, tenant, row, backups):
     # can be known from the restore record even when it is absent from the inventory.
     return conn.execute(
         "SELECT 1 FROM canonical.restore_record WHERE tenant_id = %s AND archive_id IS NOT NULL"
-        " AND backup_position >= %s LIMIT 1", (tenant, created)).fetchone() is not None
+        " AND backup_position >= %s AND (%s::bigint IS NULL OR backup_position < %s) LIMIT 1",
+        (tenant, created, row["purged_position"], row["purged_position"])).fetchone() is not None
 
 
 def copy_state(conn, tenant, row, *, restore_staging=False):

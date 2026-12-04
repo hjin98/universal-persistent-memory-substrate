@@ -247,7 +247,8 @@ class Instance:
             reconcile(self._log_key, local, None)
         self.logged = LoggedOperations(self.committer, RecoveryLog(self._log_key, local, remote),
                                        handlers(self.cfg.tenant, committer=self.committer,
-                                                store=self.store, hook=lambda name: self.failpoints.hit(name)))
+                                                store=self.store, hook=lambda name: self.failpoints.hit(name)),
+                                       hook=self.failpoints.hit)
         self._server_key = credentials.server_key(self.kms)
         if self.replica is None:
             self.complete_key_destructions()
@@ -580,12 +581,13 @@ class Connection:
                 " AND channel = 'captured_turn' AND declarations_state = 'missing'"
                 " AND 'M' = ANY(r.source_classes)",
                 (tenant, self.owner)).fetchone()[0]}
+            repairs = inst.payload_repairs
             revisions = conn.execute(
                 "SELECT revision_id FROM canonical.event WHERE tenant_id = %s AND witness_principal = %s"
-                " AND revision_id = ANY(%s) ORDER BY revision_id", (tenant, self.owner, list(inst.payload_repairs)))
+                " AND revision_id = ANY(%s) ORDER BY revision_id", (tenant, self.owner, list(repairs)))
             result["payload_repairs"] = []
             for revision, in revisions:
-                unit, digest, _ = capture.parse_payload_ref(inst.payload_repairs[revision])
+                unit, digest, _ = capture.parse_payload_ref(repairs[revision])
                 try:
                     inst.store.get(unit, digest)
                 except ObjectUnavailable:
@@ -648,6 +650,18 @@ class Connection:
         return _commit_result(recovery.review(inst.logged, auth=inst.authenticator,
                                               owner_credential=bytes.fromhex(args["credential"]), scope_id=scope,
                                               request_id=_request(args), **fields))
+
+    def op_restore_repair_payloads(self, args):
+        from .restore_command import repair_payloads
+
+        inst = self._backup_owner()
+        if set(args) != {"archive", "kit", "recovery_key"} or not all(
+                isinstance(value, str) and value for value in args.values()):
+            raise UpmsError("plan_invalid", reason="repair_arguments")
+        result = repair_payloads(inst, archive_name=args["archive"], kit_path=args["kit"],
+                                 recovery_key=args["recovery_key"])
+        _log("payload_repair", repaired=result["repaired"])
+        return result
 
     def op_restore_prepare_live(self, args):
         from .restore_command import guard_archive
@@ -1638,6 +1652,7 @@ OPERATIONS = {
     "restore_attest_continuity": (("cli",), Connection.op_restore_attest_continuity),
     "restore_resolve": (("cli",), Connection.op_restore_resolve),
     "restore_review": (("cli",), Connection.op_restore_review),
+    "restore_repair_payloads": (("cli",), Connection.op_restore_repair_payloads),
     "restore_prepare_live": (("cli",), Connection.op_restore_prepare_live),
     "backup_status": (("cli",), Connection.op_backup_status),
     "backup_inventory": (("cli",), Connection.op_backup_inventory),

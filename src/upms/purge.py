@@ -178,9 +178,10 @@ def _clean_fields(txn, refs):
     for ref in results:
         txn._committer.key_cache.drop_subject(ref)
     conn.execute(
-        "UPDATE canonical.key_inventory SET state = 'destroy_pending', unused_position = %s"
+        "UPDATE canonical.key_inventory SET state = 'destroy_pending', unused_position = %s,"
+        " wrapped_key = ''::bytea, wrapped_removed_position = %s"
         " WHERE tenant_id = %s AND key_kind = 'unit_data' AND state IN ('live','retired')"
-        " AND subject_ref = ANY(%s)", (txn.position, tenant, refs + results))
+        " AND subject_ref = ANY(%s)", (txn.position, txn.position, tenant, refs + results))
 
 
 def _step(txn, jobs, store, row, hook):

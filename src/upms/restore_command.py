@@ -8,6 +8,7 @@ import fcntl
 from dataclasses import replace
 from datetime import datetime, timezone
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from . import archive, backup, backup_worker, credentials, crypto, delivery, rec
 from .client import Client
 from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
+from .capture import parse_payload_ref
 
 
 @contextlib.contextmanager
@@ -350,6 +352,47 @@ def _read_kit(cfg, args):
     if kit.instance != cfg.tenant:
         raise UpmsError("archive_identity_mismatch")
     return kit
+
+
+def repair_payloads(instance, *, archive_name, kit_path, recovery_key):
+    """Verify the whole archive and every selected digest before publishing any object."""
+    cfg = instance.cfg
+    args = argparse.Namespace(kit=kit_path, recovery_key=recovery_key)
+    kit = _read_kit(cfg, args)
+    recovered = 0
+    with tempfile.TemporaryDirectory(prefix="payload-repair-", dir=cfg.data_dir) as work:
+        validated = _archive_source(cfg, archive_name, kit, work)
+        if validated.manifest["tenant_id"] != cfg.tenant:
+            raise UpmsError("archive_identity_mismatch")
+        parts = validated.manifest["parts"]
+        with instance.committer._commit_lock, psycopg.connect(instance.core_conninfo, autocommit=True) as conn:
+            candidates = []
+            remaining = dict(instance.payload_repairs)
+            from . import mirror
+
+            for revision, ref in mirror.live_references(conn, cfg.tenant):
+                if remaining.get(revision) != ref:
+                    continue
+                unit, digest, run = parse_payload_ref(ref)
+                part = f"payloads/{unit}"
+                if part not in parts:
+                    continue
+                if parts[part] != digest:
+                    raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
+                candidates.append((revision, unit, digest, run, validated.part(part)))
+            try:
+                for revision, unit, digest, run, path in candidates:
+                    data = Path(path).read_bytes()
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        raise UpmsError("archive_failed", reason="verification_failed", part="payloads")
+                    staged = instance.store.find_staged(run, unit, digest) or instance.store.stage(run, unit, data)
+                    instance.store.publish(staged)
+                    instance.store.make_durable(unit, digest)
+                    recovered += 1
+                    remaining.pop(revision)
+            finally:
+                instance.payload_repairs = remaining
+    return {"repaired": recovered}
 
 
 def _scratch(base, socket, cfg):

@@ -19,6 +19,7 @@ committer integration and is not in this module.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -56,6 +57,9 @@ RESERVED_KINDS = frozenset({
 # `disposition` resolves an entry restore left unresolved, after the owner's resolution R, without
 # stating whether the operation historically committed (§14.2, §14.4 step 3).
 DECISION_KINDS = frozenset({"commit", "void", "disposition"})
+PART_KIND = "operation_part"
+PART_BYTES = 3 * (MAX_ENTRY_BYTES - 4096) // 4
+INLINE_OPERATION_BYTES = MAX_ENTRY_BYTES - 256
 VOID_REASONS = frozenset({"revision_changed", "authorization_changed", "target_absent",
                           "preview_changed", "schema"})
 GENESIS = "0" * 64
@@ -125,11 +129,17 @@ def _validate(body: dict) -> None:
         if kind == "disposition" and not isinstance(body.get("resolution"), int):
             raise ValueError("a disposition names the restore_resolution entry that caused it")
     elif kind in OPERATION_KINDS:
-        for f in ("request_binding", "allocated_ids", "replayable_state", "needed_refs",
-                  "preconditions"):
+        for f in ("request_binding", "allocated_ids", "needed_refs", "preconditions"):
             if f not in body:
                 raise ValueError(f"an operation entry carries {f}")
         check_binding(body["request_binding"])
+        if ("replayable_state" in body) == ("state_parts" in body):
+            raise ValueError("an operation carries inline state or a part manifest")
+    elif kind == PART_KIND:
+        if not isinstance(body.get("operation"), str) or type(body.get("number")) is not int:
+            raise ValueError("a part names its operation and number")
+        if not isinstance(body.get("piece"), str):
+            raise ValueError("a part carries a piece of state")
     elif kind in RESERVED_KINDS:
         raise ValueError(f"kind {kind!r} is reserved for a later slice")
     else:
@@ -151,6 +161,8 @@ def parse(key: bytes, framed: bytes) -> Entry | None:
         return None
     try:
         body = json.loads(data)
+        if not isinstance(body, dict):
+            return None
     except ValueError:
         return None
     return Entry(body, framed)
@@ -187,9 +199,40 @@ def authenticated_prefix(key: bytes, frames: list[bytes]) -> list[Entry]:
         e = parse(key, f)
         if e is None or e.body.get("position") != i or e.body.get("previous_digest") != prev:
             break
+        if "state_parts" in e.body or e.body.get("kind") == PART_KIND:
+            try:
+                _validate(e.body)
+                if "state_parts" in e.body:
+                    e = Entry({**e.body, "replayable_state": _assemble(e.body, entries)}, e.framed)
+            except (ValueError, KeyError, TypeError):
+                break
         entries.append(e)
         prev = e.digest
     return entries
+
+
+def _assemble(body: dict, entries: list[Entry]) -> dict:
+    manifest = body["state_parts"]
+    positions = manifest["positions"]
+    if not positions or len(positions) != manifest["count"]:
+        raise ValueError("invalid operation part count")
+    pieces = []
+    previous = 0
+    for number, position in enumerate(positions):
+        if type(position) is not int or not previous < position <= len(entries):
+            raise ValueError("invalid operation part position")
+        part = entries[position - 1].body
+        if (part["kind"], part.get("operation"), part.get("number")) != (PART_KIND, body["result_id"], number):
+            raise ValueError("operation part binding mismatch")
+        pieces.append(base64.b64decode(part["piece"], validate=True))
+        previous = position
+    state = b"".join(pieces)
+    if hashlib.sha256(state).hexdigest() != manifest["digest"]:
+        raise ValueError("operation state digest mismatch")
+    document = json.loads(state)
+    if not isinstance(document, dict):
+        raise ValueError("operation state must be an object")
+    return document
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -471,6 +514,25 @@ class RecoveryLog:
         if flush:
             self.flush_pending()
         return entry
+
+    def prepare_operation(self, body: dict, hook) -> dict:
+        """Durably append any parts before the caller admits the operation entry."""
+        # Account for framing and the position and digest added by append().
+        if len(canonical.dumps(body)) <= INLINE_OPERATION_BYTES:
+            return body
+        state = canonical.dumps(body["replayable_state"])
+        compact = {key: value for key, value in body.items() if key != "replayable_state"}
+        positions = []
+        digest = hashlib.sha256(state).hexdigest()
+        for number, start in enumerate(range(0, len(state), PART_BYTES)):
+            piece = base64.b64encode(state[start:start + PART_BYTES]).decode("ascii")
+            part = self.append({"kind": PART_KIND, "operation": body["result_id"], "number": number,
+                                "piece": piece, "time": body["time"]}, flush=False)
+            self.flush_pending(through=part.position)
+            positions.append(part.position)
+            hook("recovery_log.after_operation_part")
+        compact["state_parts"] = {"positions": positions, "count": len(positions), "digest": digest}
+        return compact
 
     def flush_pending(self, *, through: int | None = None) -> None:
         """Send queued entries to the off-site copy in position order; raises ``CopyUnavailable``."""

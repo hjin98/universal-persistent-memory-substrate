@@ -142,6 +142,20 @@ def _record_grant(grant: dict, own: bool) -> set[str]:
     return rights
 
 
+def record_rights(permission, owned, session, grant, writer):
+    """Apply own-record entitlement and session grant to a known permission revision."""
+    if permission is None:
+        return set()
+    rights = set(permission)
+    if owned:
+        rights.add("r")
+    if session is not None:
+        if grant is None:
+            return set()
+        rights &= _record_grant(grant, writer == session)
+    return rights
+
+
 def _target(conn: psycopg.Connection, revision_id: str):
     return conn.execute(
         "SELECT r.home_scope, r.owner, r.restriction_tags, r.archive_state, coalesce(e.session_id, c.session_id, a.session_id),"
@@ -172,16 +186,9 @@ def rights_on(conn: psycopg.Connection, caller: Caller, revision_id: str,
                                (caller.principal, tenant)).fetchone()
     if same_tenant is None:
         return set()                                  # another tenant's principal: no rights (F-I8-02)
-    rights = scope_rights(conn, caller.principal, scope)
-    if rights is None:
-        return set()                                  # unknown state denies, before entitlements
-    if caller.principal == owner:
-        rights.add("r")                               # own-record entitlement
-    if caller.session_id is not None:
-        grant = session_grant(conn, caller.session_id, scope, caller.principal)
-        if grant is None:
-            return set()
-        rights &= _record_grant(grant, writer_session == caller.session_id)
+    permission = scope_rights(conn, caller.principal, scope)
+    grant = session_grant(conn, caller.session_id, scope, caller.principal) if caller.session_id else None
+    rights = record_rights(permission, caller.principal == owner, caller.session_id, grant, writer_session)
     if tombstoned:
         from . import lifecycle
         # Redaction history keeps the original revision's metadata. The history

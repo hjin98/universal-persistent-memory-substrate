@@ -62,6 +62,7 @@ class Cluster:
             else:
                 dsn = make_conninfo(upstream.conninfo(user="upms_backup"), application_name=STANDBY_NAME)
                 self._run("pg_basebackup", "-D", self.data, "-d", dsn, "--wal-method=stream",
+                          "--checkpoint=fast",
                           "--write-recovery-conf", "--no-password", "--slot=upms_fixture", "--create-slot")
             self.resume()
         except BaseException:

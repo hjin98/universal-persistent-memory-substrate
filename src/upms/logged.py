@@ -119,11 +119,12 @@ def _now() -> str:
 
 class LoggedOperations:
     def __init__(self, committer: Committer, log: rl.RecoveryLog,
-                 handlers: dict[str, Handler]) -> None:
+                 handlers: dict[str, Handler], *, hook=lambda _: None) -> None:
         self.committer = committer
         self.log = log
         self.handlers = handlers
         self.replica = committer.replica
+        self.hook = hook
         self.contained = committer.contained     # shared: capture and release check it too (F-I6-04)
         # Positions of operation entries a restore left unresolved and nothing has decided since
         # (§14.2 (d), §14.4 step 3): no rule decides them.
@@ -244,18 +245,29 @@ class LoggedOperations:
                 if admit in self.contained and operation not in SCOPE_ADMISSION_EXEMPT:
                     raise UpmsError("restore_unresolved", scope=admit)
                 if p.stage is not None:
-                    handler.stage(p)
+                    try:
+                        handler.stage(p)
+                    except UpmsError as e:
+                        if e.code not in TERMINAL:
+                            raise
+                        return self._refuse_unlogged(binding, operation, e, scope=admit)
                 body = {"kind": handler.kind, "time": _now(), "request_binding": binding,
                         "allocated_ids": p.allocated_ids, "result_id": new_id(),
                         "replayable_state": p.replayable_state, "needed_refs": p.needed_refs,
                         "preconditions": p.preconditions, "result_scope": p.result_scope}
+                try:
+                    wire_body = self.log.prepare_operation(body, self.hook)
+                except rl.CopyUnavailable:
+                    raise UpmsError("recovery_log_unavailable", pending=True, request_id=request_id) from None
                 # Admission (F-I5-01): under the committer's commit lock, which every non-logged
                 # commit holds while it checks the reservation, confirm that no result was stored
                 # meanwhile and append the entry locally. The off-site send follows, outside it.
                 with self.committer._commit_lock:
                     row = self.committer.stored(conn, binding)
                     if row is None:
-                        entry = self.log.append(body, flush=False).body
+                        entry = self.log.append(wire_body, flush=False).body
+                        if "state_parts" in entry:
+                            entry = {**entry, "replayable_state": body["replayable_state"]}
                 if row is not None:
                     return self._stored(binding, operation, handler, state, row, request_id)
             else:

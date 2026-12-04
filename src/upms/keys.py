@@ -146,7 +146,7 @@ def rotate_scope_key(committer: Committer, scope_id: str, *,
             raise UpmsError("revision_conflict")
         rows = conn.execute(
             "SELECT key_id, key_version, subject_ref, wrapped_key, copies FROM canonical.key_inventory"
-            " WHERE tenant_id = %s AND scope_key_ref = %s AND state <> 'destroyed'"
+            " WHERE tenant_id = %s AND scope_key_ref = %s AND state <> 'destroyed' AND octet_length(wrapped_key) > 0"
             " ORDER BY key_id, key_version FOR UPDATE", (tenant, old)).fetchall()
         # Every wrap first, then every write: a KMS failure aborts before any row changes.
         rewrapped = []
@@ -396,7 +396,8 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
     - ``backup``: physical bases, archived WAL and matching key snapshots whose
       coverage may retain the version.
     """
-    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state, destroyed_position, subject_ref, key_kind"
+    row = conn.execute("SELECT commit_position, scope_key_ref, copies, state,"
+                       " coalesce(wrapped_removed_position, destroyed_position), subject_ref, key_kind"
                        " FROM canonical.key_inventory"
                        " WHERE tenant_id = %s AND key_id = %s AND key_version = %s",
                        (tenant_id, key_id, key_version)).fetchone()
@@ -412,10 +413,12 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
             continue
         ident = entry["identity"]
         wstate = vs[ident][1] if ident in vs else "unknown"
+        until = entry.get("until", destroyed)
         out.append({"kind": "wrapped", "identity": ident, "since": entry.get("since", created),
-                    "until": entry.get("until"), "wrapper_state": wstate,
-                    "current": ident == current_ref and "until" not in entry,
-                    "recoverable": _recoverable(wstate, ident, kms) if ident in vs else None})
+                    "until": until, "wrapper_state": wstate,
+                    "current": ident == current_ref and until is None,
+                    "recoverable": destroyed is None and
+                    (_recoverable(wstate, ident, kms) if ident in vs else None)})
     scope = vs[current_ref][0] if current_ref in vs else None
     for ref, (sid, vstate, cpos, dpos) in sorted(vs.items(), key=lambda kv: kv[1][2]):
         if sid != scope or vstate not in ("pending", "abandoned"):
@@ -458,7 +461,8 @@ def inventory_copies(conn: psycopg.Connection, tenant_id: str, key_id: str, key_
             "SELECT backup_id, kind, target, covered_positions, state, rotation_due"
             " FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
             " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
-            " AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)"
+            " AND (%s::bigint IS NULL OR coalesce(key_rewrite_position, lower(covered_positions)) IS NULL"
+            " OR coalesce(key_rewrite_position, lower(covered_positions)) < %s)"
             " ORDER BY backup_id", (tenant_id, created, destroyed, destroyed)):
         cut = coverage.upper - 1 if kind == "base" and target == "secondary" and coverage.upper is not None else coverage.lower
         copy = {"kind": "backup", "backup_id": identity, "copy_kind": kind, "target": target,
@@ -521,16 +525,23 @@ def _disabled_standby_hold(window, created, destroyed, copies):
 
 
 def destroy_retired(txn):
-    """Clear wrapped forms once their live subjects and known backup copies are gone."""
+    """Finalize retired versions after the last listed copy has left."""
     from .deletion import unit_secondary_copies
     from .replica import custody_window
 
     conn, tenant = txn.conn, txn.tenant_id
     if archive.pinned(conn, tenant):
         return
+    # Pending keys brought forward by a schema upgrade or loaded from an older archive.
+    # Their completed payload cleanup lets this transaction retire the live form.
+    conn.execute(
+        "UPDATE canonical.key_inventory SET wrapped_key = ''::bytea, wrapped_removed_position = %s"
+        " WHERE tenant_id = %s AND key_kind = 'unit_data' AND state = 'destroy_pending'"
+        " AND unused_position IS NOT NULL AND wrapped_removed_position IS NULL",
+        (txn.position, tenant))
     candidates = conn.execute(
         "SELECT key_id, key_version, key_kind, subject_ref, commit_position, unused_position,"
-        " scope_key_ref, destroyed_position"
+        " scope_key_ref, coalesce(wrapped_removed_position, destroyed_position)"
         " FROM canonical.key_inventory WHERE tenant_id = %s AND state IN ('retired','destroy_pending')"
         " ORDER BY key_id, key_version", (tenant,)).fetchall()
     window = custody_window(conn, tenant) if candidates else None
@@ -547,18 +558,20 @@ def destroy_retired(txn):
             copies = unit_secondary_copies(conn, tenant, subject, window=window)
             if any(copy["may_exist"] for copy in copies) or _disabled_standby_hold(window, created, destroyed, copies):
                 continue
-        # Cuts after live retirement still carry the wrapped key until destruction.
+        # Legacy rows can still hold a wrapped form up to their destruction.
         if (_staging_holding(conn, tenant, created, destroyed)
                 or _archive_copies_holding(conn, tenant, created, destroyed)):
             continue
         if conn.execute(
                 "SELECT 1 FROM canonical.backup_inventory WHERE tenant_id = %s AND kind <> 'archive'"
                 " AND exit_basis IS NULL AND (upper_inf(covered_positions) OR upper(covered_positions) > %s)"
-                " AND (%s::bigint IS NULL OR lower_inf(covered_positions) OR lower(covered_positions) < %s)"
+                " AND (%s::bigint IS NULL OR coalesce(key_rewrite_position, lower(covered_positions)) IS NULL"
+                " OR coalesce(key_rewrite_position, lower(covered_positions)) < %s)"
                 " AND NOT (backup_id = ANY(%s)) LIMIT 1", (tenant, created, destroyed, destroyed, sorted(attested))).fetchone():
             continue
-        # If the KMS is unavailable, retain the pending state for investigation and retry.
-        txn._committer.kms.has_scope_key(wrapper)
+        if destroyed is None:
+            # Both derived keys and legacy rows may still have an actual wrapped form.
+            txn._committer.kms.has_scope_key(wrapper)
         txn._committer.key_cache.drop_subject(subject)
         conn.execute(
             "UPDATE canonical.key_inventory SET wrapped_key = ''::bytea, state = 'destroyed',"

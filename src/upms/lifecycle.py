@@ -250,6 +250,8 @@ class Barrier:
         scope = prepared.result_scope
         revision = prepared.replayable_state["replacement"]
         def write(txn):
+            if prepared.reserved_bytes is not None:
+                capture._quota(txn.conn, scope, prepared.reserved_bytes)
             key_id = new_id()
             scope_key = self.committer.scope_key_ref(txn.conn, scope)
             key = os.urandom(crypto.KEY_BYTES)

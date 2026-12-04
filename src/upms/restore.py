@@ -979,7 +979,8 @@ class RestoreRecord:
 # ==================================================================== kind ``restore_resolution``
 
 RESOLUTION_CHOICES = ("set_aside", "reissue")
-REISSUABLE = ("permission_revision",)
+REISSUABLE = frozenset({"permission_revision", "scope_config", "restriction_tag", "session_grant",
+                        "redaction", "correction", "deletion_cancel", "backup_config", "restore_review"})
 
 
 class RestoreResolution:
@@ -1017,7 +1018,10 @@ class RestoreResolution:
 
     def prepare(self, conn, principal: str, state: dict) -> Prepared:
         old = self._old(state["position"])
-        if state["choice"] == "reissue" and old["kind"] not in REISSUABLE:
+        if state["choice"] == "reissue" and (
+                old["kind"] not in REISSUABLE or
+                (old["kind"] == "correction" and old["replayable_state"].get("mode") != "retraction") or
+                (old["kind"] == "deletion_cancel" and old["replayable_state"].get("reason_class") == "preview_changed")):
             raise UpmsError("unsupported_in_slice", reason="reissue_kind")
         restore_id = next((r[0] for r in conn.execute(
             "SELECT restore_id FROM canonical.restore_record WHERE tenant_id = %s"
@@ -1162,14 +1166,45 @@ def _deliver_reissue(ops: LoggedOperations, binding: dict) -> CommitResult:
 def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:
     """A new request of the old kind over the same targets, validated afresh (§14.4 step 3)."""
     s = old["replayable_state"]
-    if old["kind"] == "permission_revision":
-        conn = ops.committer._connection()
-        current = conn.execute("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
-                               (s["scope_id"],)).fetchone()[0]
-        return ops.run(principal=old["request_binding"]["principal"], request_id=request_id,
-                       operation="permission_revision",
-                       args={"scope_id": s["scope_id"], "expected_revision": current, "entries": s["entries"]})
-    raise UpmsError("unsupported_in_slice", reason="reissue_kind")
+    kind = old["kind"]
+    conn = ops.committer._connection()
+    handler = ops.handlers[kind]
+    transmitter = None
+    if kind in ("permission_revision", "scope_config"):
+        current = handler._current(conn, s["scope_id"])
+        fields = (("entries",) if kind == "permission_revision" else
+                  ("eligible_processors", "quota_bytes", "default_session_grant"))
+        args = {key: s[key] for key in ("scope_id", *fields)}
+        args["expected_revision"] = current or 1
+    elif kind == "session_grant":
+        args = {key: s[key] for key in ("scope_id", "session_id", "grant")}
+        args["expected_revision"] = handler._current(conn, s)
+        transmitter = s.get("transmitter") or conn.execute(
+            "SELECT principal_id FROM canonical.principal WHERE tenant_id = %s AND service_name = 'cli'",
+            (ops.committer.tenant_id,)).fetchone()[0]
+        args["transmitter"] = transmitter
+    elif kind == "restriction_tag":
+        args = {key: s[key] for key in ("target", "tag")}
+    elif kind == "redaction":
+        args = {"event_revision": s["target"],
+                "remove_spans": [{"byte_start": start, "byte_end": end} for start, end in s["remove_spans"]],
+                "actor_session": s["actor_session"]}
+    elif kind == "correction":
+        args = {"target_revision": s["target"], "retraction": True, "actor_session": s["actor_session"]}
+    elif kind == "deletion_cancel":
+        args = {key: s[key] for key in ("deletion_id", "actor_session")}
+    elif kind == "backup_config":
+        args = {key: s[key] for key in ("replica_enabled", "targets", "recovery_public_key", "signing_public_key")}
+        args["expected_revision"] = handler._current(conn)
+    elif kind == "restore_review":
+        args = {"scope_id": s["review_scope"], "restore_id": s["restore_id"],
+                "eligible_processors": s["config"]["eligible_processors"],
+                "default_session_grant": s["config"]["default_session_grant"],
+                "entries": s["permission"]["entries"]}
+    else:
+        raise UpmsError("unsupported_in_slice", reason="reissue_kind")
+    return ops.run(principal=old["request_binding"]["principal"], request_id=request_id,
+                   operation=kind, args=args, transmitter=transmitter)
 
 
 # ==================================================================== kind ``restore_review`` (§14.6)

@@ -80,6 +80,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(22, "label_outcomes", "ddl", sql_file="0022_label_outcomes.sql"),
     Migration(23, "structure_size", "ddl", sql_file="0023_structure_size.sql"),
     Migration(24, "preview_release", "ddl", sql_file="0024_preview_release.sql"),
+    Migration(30, "wrapped_key_custody", "ddl", sql_file="0030_wrapped_key_custody.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 
