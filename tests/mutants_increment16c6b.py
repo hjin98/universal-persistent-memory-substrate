@@ -106,4 +106,7 @@ MUTANTS = [
     ("c16c6b_r2_rehashes_embedding_version", "embedding.py",
      "    @cached_property\n    def identity", "    @property\n    def identity",
      "RenderingWindows.test_search_reuses_the_canonical_embedding_version_identity"),
+    ("c16c6b_r3_stops_transient_retries", "deferred_language.py",
+     "CASE WHEN NOT %s", "CASE WHEN NOT %s AND language_retry_at IS NULL",
+     "Recovery.test_F16C6B_R2_01_transient_failures_keep_retrying_until_detection_succeeds"),
 ]

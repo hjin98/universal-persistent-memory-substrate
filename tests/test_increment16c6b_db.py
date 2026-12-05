@@ -209,7 +209,6 @@ class Recovery(RestoreCase):
         out = self.restore(self.archive_cls())
         jobs, ops = self.restored_jobs(out)
         missing = self.record(jobs.committer, jobs.store, "This retained object will be missing.")
-        transient = self.record(jobs.committer, jobs.store, "This object simulates a transient outage.")
         good = self.record(jobs.committer, jobs.store, "The cache remains available in this fixture.")
         self.assertTrue(jobs.store.remove(missing))
         self.reviewed(out, jobs.committer, ops)
@@ -222,18 +221,35 @@ class Recovery(RestoreCase):
         cutoff, = self.q(out["core"], "SELECT language_retry_at='infinity'::timestamptz"
                          " FROM canonical.span WHERE revision_id=%s", (missing,))
         self.assertEqual(cutoff, (True,))
-        with patch.object(lexical, "payload", side_effect=UpmsError("payload_unavailable", reason="payload_io")):
-            self.assertTrue(run())
-            with psycopg.connect(out["admin"], autocommit=True) as conn:
-                conn.execute("UPDATE canonical.span SET language_retry_at='-infinity'"
-                             " WHERE revision_id=%s AND isfinite(language_retry_at)", (transient,))
-            self.assertTrue(run())
         self.assertTrue(run())
         self.assertFalse(run())
         self.assertEqual(self.q(out["core"], "SELECT language,analysis_generation FROM canonical.span"
                                " WHERE revision_id=%s", (good,)), [("en", 1)])
-        self.assertEqual(self.q(out["core"], "SELECT language_retry_at='infinity'::timestamptz"
-                               " FROM canonical.span WHERE revision_id=%s", (transient,)), [(True,)])
+
+    def test_F16C6B_R2_01_transient_failures_keep_retrying_until_detection_succeeds(self):
+        out = self.restore(self.archive_cls())
+        jobs, ops = self.restored_jobs(out)
+        ref = self.record(jobs.committer, jobs.store, "The cache remains available in this fixture.")
+        self.reviewed(out, jobs.committer, ops)
+        processing = Processing()
+
+        def run():
+            return deferred_language.run_once(jobs, processing, lambda _: None)
+
+        with psycopg.connect(out["admin"], autocommit=True) as conn:
+            for reason in ("kms", "payload_io", "key_deadline"):
+                with patch.object(lexical, "payload", side_effect=UpmsError("payload_unavailable", reason=reason)):
+                    self.assertTrue(run())
+                    self.assertFalse(run(), "a retry ran before its scheduled time")
+                advanced = conn.execute(
+                    "UPDATE canonical.span SET language_retry_at='-infinity'"
+                    " WHERE revision_id=%s AND isfinite(language_retry_at)"
+                    " AND language_retry_at > statement_timestamp()", (ref,))
+                self.assertEqual(advanced.rowcount, 1, "the transient failure did not schedule a finite retry")
+        self.assertTrue(run())
+        self.assertEqual(self.q(out["core"], "SELECT language,analysis_generation,language_deferred,language_retry_at"
+                               " FROM canonical.span WHERE revision_id=%s", (ref,)), [("en", 1, None, None)])
+        self.assertFalse(run())
 
     def test_BK3_deferred_detection_fences_fallback_and_keeps_corrected_tag(self):
         out = self.restore(self.archive_cls())

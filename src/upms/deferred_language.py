@@ -157,15 +157,16 @@ def run_once(jobs, processing, hook):
             if error.code != "payload_unavailable":
                 raise
 
-            retryable = error.fields.get("reason") in {"kms", "key", "key_deadline", "payload_io"}
+            # A missing or invalid object is terminal after checking committed staging.
+            payload_lost = error.fields.get("reason") in {"not_published", "integrity", "payload_integrity"}
 
             def failed(txn):
                 _current(txn.conn, tenant, binding, job)
                 txn.conn.execute(
-                    "UPDATE canonical.span SET language_retry_at=CASE WHEN %s AND language_retry_at IS NULL"
+                    "UPDATE canonical.span SET language_retry_at=CASE WHEN NOT %s"
                     " THEN statement_timestamp()+interval '30 seconds' ELSE 'infinity'::timestamptz END"
                     " WHERE tenant_id=%s AND revision_id=%s AND span_no=ANY(%s)",
-                    (retryable, tenant, revision, [no for no, _, _, _ in job.spans]))
+                    (payload_lost, tenant, revision, [no for no, _, _, _ in job.spans]))
                 _record(txn, job, "failed")
 
             committer.internal(failed)
