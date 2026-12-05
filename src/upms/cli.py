@@ -155,7 +155,7 @@ def _prompt_input(prompt: str) -> tuple[str, list | None]:
     parts = bytearray()
     runs = []
     confirming = True
-    confirmed = pasted = ambiguous = False
+    confirmed = pasted = seen_paste = ambiguous = False
     remaining = limit + 1
     sys.stderr.write(prompt + "\x1b[?2004h\x1b[?2004$p")
     sys.stderr.flush()
@@ -170,7 +170,8 @@ def _prompt_input(prompt: str) -> tuple[str, list | None]:
                     continue
                 if field == _PASTE_START:
                     ambiguous |= pasted
-                    pasted, confirming = True, False
+                    pasted = seen_paste = True
+                    confirming = False
                 elif field == _PASTE_END:
                     ambiguous |= not pasted
                     pasted, confirming = False, False
@@ -184,7 +185,8 @@ def _prompt_input(prompt: str) -> tuple[str, list | None]:
                         field = field.removesuffix(b"\n")
                     if not field:
                         continue
-                    mode = "R" if pasted else "A"
+                    # An end marker could itself be clipboard text.
+                    mode = "R" if seen_paste else "A"
                     start = len(parts)
                     parts.extend(field)
                     if runs and runs[-1][2] == mode:

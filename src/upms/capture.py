@@ -747,8 +747,6 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         if checkpoint_task is not None:
             event["checkpoint_task_key"] = checkpoint.task_key(committer, scope, checkpoint_task)
         txn.insert("event", event)
-        if hook is not None:
-            hook("commit.mid_canonical_transaction")
         if checkpoint_task is not None:
             checkpoint.record_references(txn, rev, fields)
         for no, (a, b, cls, t) in enumerate(payload_spans):
@@ -794,6 +792,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             release.exposure_edge(txn, rev, source.session_id)     # §13.3
         for no, d in enumerate(declarations or []):
             store_declaration(txn, rev, scope, no, d)
+        if hook is not None:
+            txn.before_commit = lambda: hook("commit.mid_canonical_transaction")
         if not eligible:
             txn.advance_epoch(scope)
             txn.outbox("event_committed", [rev])

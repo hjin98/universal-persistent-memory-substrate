@@ -24,7 +24,10 @@ class Terminal(unittest.TestCase):
         scenarios = (
             (b"\x1b[?2004;1$ytyped\n", "typed", [[0, 5, "A"]]),
             (b"\x1b[?2004;1$yA\x1b[200~" + "字\n".encode() + b"x\x1b[201~Z\n",
-             "A字\nxZ", [[0, 1, "A"], [1, 6, "R"], [6, 7, "A"]]),
+             "A字\nxZ", [[0, 1, "A"], [1, 7, "R"]]),
+            (b"\x1b[?2004;1$y\x1b[200~clip\x1b[201~middle\x1b[200~more\x1b[201~\n",
+             "clipmiddlemore", [[0, 14, "R"]]),
+            (b"\x1b[?2004;1$y\x1b[200~clip\x1b[201~tail\n", "cliptail", [[0, 8, "R"]]),
             (b"\x1b[200~pasted\x1b[201~\n", "pasted", None),
             (b"unmarked\n", "unmarked", None),
         )

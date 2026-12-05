@@ -102,12 +102,15 @@ class CanonicalCases(CaptureCase):
         typed = self.terminal_cli("add", report + plain + b"\n")
         pasted = self.terminal_cli("add", report + b"\x1b[200~" + plain + b"\x1b[201~\n")
         unknown = self.terminal_cli("add", plain + b"\n")
-        for ref, expected in ((typed, ["A"]), (pasted, ["R"]), (unknown, ["R"])):
+        embedded_markers = self.terminal_cli(
+            "add", report + b"\x1b[200~clip\x1b[201~middle\x1b[200~more\x1b[201~\n")
+        trailing_text = self.terminal_cli("add", report + b"\x1b[200~clip\x1b[201~tail\n")
+        for ref, expected in ((typed, ["A"]), (pasted, ["R"]), (unknown, ["R"]),
+                              (embedded_markers, ["R"]), (trailing_text, ["R"])):
             self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s",
                                       (ref,)), [(expected,)])
-        self.assertEqual(self.sql(
-            "SELECT DISTINCT source_class FROM canonical.span WHERE revision_id = %s AND byte_start < %s",
-            (pasted, len(plain))), [("R",)])
+            self.assertEqual(self.sql("SELECT DISTINCT source_class FROM canonical.span WHERE revision_id = %s",
+                                      (ref,)), [(expected[0],)])
         for bracketed, expected in ((False, "A"), (True, "R")):
             value = json.dumps(fields()).encode("utf-8")
             entered = b"\x1b[200~" + value + b"\x1b[201~" if bracketed else value
@@ -119,10 +122,32 @@ class CanonicalCases(CaptureCase):
 
     def test_W12_X29_capture_interruption_leaves_no_canonical_halves(self):
         source = self.direct("capture transaction fixture reference")
-        prior_epoch = self.sql("SELECT evidence_epoch, barrier_epoch FROM canonical.epoch WHERE scope_id = %s",
-                               (self.ids["scope"],))
-        outbox_count = self.sql("SELECT count(*) FROM canonical.outbox WHERE tenant_id = %s", (self.tenant,))
-        fp = delivery.Failpoints({"commit.mid_canonical_transaction": "fail"})
+        epoch = "SELECT evidence_epoch, barrier_epoch FROM canonical.epoch WHERE scope_id = %s"
+        scope = (self.ids["scope"],)
+        prior_epoch = self.sql(epoch, scope)
+        tables = (("record", "revision_id"), ("event", "revision_id"), ("span", "revision_id"),
+                  ("context_frame", "revision_id"), ("declaration", "revision_id"),
+                  ("ancestry_edge", "child_revision"), ("key_inventory", "subject_ref"))
+        outbox = ("SELECT count(*) FROM canonical.outbox WHERE tenant_id=%s AND commit_position=%s"
+                  " AND event_kind='event_committed' AND refs ? %s")
+        observed = []
+
+        def count(table, field):
+            return sql.SQL("SELECT count(*) FROM canonical.{} WHERE {} = %s").format(
+                sql.Identifier(table), sql.Identifier(field))
+
+        def before_commit(_):
+            conn = self.inst.committer._connection()
+            revision, position = conn.execute(
+                "SELECT revision_id,commit_position FROM canonical.event WHERE tenant_id=%s"
+                " ORDER BY commit_position DESC LIMIT 1", (self.tenant,)).fetchone()
+            for table, field in tables:
+                self.assertGreater(conn.execute(count(table, field), (revision,)).fetchone()[0], 0, table)
+            self.assertEqual(conn.execute(outbox, (self.tenant, position, revision)).fetchone(), (1,))
+            self.assertEqual(conn.execute(epoch, scope).fetchone(), (prior_epoch[0][0] + 1, prior_epoch[0][1]))
+            observed.append((revision, position))
+
+        fp = delivery.Failpoints({"commit.mid_canonical_transaction": "fail"}, log=before_commit)
         self.addCleanup(setattr, self.inst, "failpoints", self.inst.failpoints)
         self.inst.failpoints = fp
         with self.assertRaises(delivery._Injected):
@@ -132,16 +157,13 @@ class CanonicalCases(CaptureCase):
         (revision,), = self.sql(
             "SELECT input_revisions->0->>'revision_id' FROM canonical.input_manifest"
             " WHERE tenant_id = %s ORDER BY commit_position DESC LIMIT 1", (self.tenant,))
-        for table, field in (("record", "revision_id"), ("event", "revision_id"), ("span", "revision_id"),
-                             ("context_frame", "revision_id"), ("declaration", "revision_id"),
-                             ("ancestry_edge", "child_revision"), ("key_inventory", "subject_ref")):
+        (interrupted, position), = observed
+        self.assertTrue(revision == interrupted)
+        for table, field in tables:
             with self.subTest(table=table):
-                self.assertEqual(self.sql(sql.SQL("SELECT count(*) FROM canonical.{} WHERE {} = %s").format(
-                    sql.Identifier(table), sql.Identifier(field)), (revision,)), [(0,)])
-        self.assertEqual(self.sql("SELECT evidence_epoch, barrier_epoch FROM canonical.epoch WHERE scope_id = %s",
-                                  (self.ids["scope"],)), prior_epoch)
-        self.assertEqual(self.sql("SELECT count(*) FROM canonical.outbox WHERE tenant_id = %s",
-                                  (self.tenant,)), outbox_count)
+                self.assertEqual(self.sql(count(table, field), (revision,)), [(0,)])
+        self.assertEqual(self.sql(epoch, scope), prior_epoch)
+        self.assertEqual(self.sql(outbox, (self.tenant, position, revision)), [(0,)])
         stage = delivery.Failpoints({"capture.after_commit_before_rename": "fail"})
         with patch.object(self.inst, "failpoints", stage), self.assertRaises(delivery._Injected):
             self.call(self.connection("cli"), "capture_direct", request_id=new_id(),

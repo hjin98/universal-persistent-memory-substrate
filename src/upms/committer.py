@@ -117,6 +117,7 @@ class Txn:
     _outbox: list[tuple[str, list]] = field(default_factory=list)
     # unit -> (key, time of the unwrap or generation that produced this copy)
     _unit_keys: dict[str, tuple[bytes, float]] = field(default_factory=dict)
+    before_commit: Callable[[], None] | None = None
 
     def insert(self, table: str, row: dict) -> None:
         """Insert one canonical row, adding tenant_id, commit_position and committed_at (§5.1)."""
@@ -541,6 +542,8 @@ class Committer:
                                    operation=operation, digest=digest, outcome="committed",
                                    result=result, result_scope=result_scope,
                                    result_id=result_id, log_position=log_position)
+                if txn.before_commit is not None:
+                    txn.before_commit()
                 return CommitResult(position, "committed", result, False, result_id)
         except _Replay as r:
             return r.result
