@@ -2,11 +2,14 @@
 rows, through the real owners. Time is injected; no test sleeps."""
 from __future__ import annotations
 
+import io
 import json
 import sys
+import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Lock
 from unittest.mock import Mock, patch
@@ -17,10 +20,11 @@ from upms import archive, authz, delivery, overview, search
 from upms.errors import UpmsError
 from upms.ids import new_id
 
-from . import test_increment11e_db
+from . import test_increment11e_db, test_skeleton
 from .test_increment11a_db import word
 from .test_overview import SCAN_CLOCK
 from .test_session_capture import NONE, fields
+from tools.study import __main__ as study
 
 # Independent statements of the bounds, written from the texts rather than from the code.
 # D2 §7.3 per-response limits as D4 §10.6/§10.10 bind them (decision basis 8,000).
@@ -1259,3 +1263,42 @@ class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
         env, result, _ = self.search(query_text="alpha", consequence_class="decision_basis", page_size=1)
         self.assertIsNone(env.get("recovery_unavailable"), env)
         self.assertIsNotNone(result)
+
+
+class NodeLossEvidence(test_skeleton.SessionCase):
+    """W-28 (evidence 1.79; D4 §24 R-10): on a one-node instance, `upms status` and the evidence record
+    that the study's `evidence` program emits both leave the node-loss row unclaimed."""
+
+    def emit(self, root, name, **fields):
+        """Run the record producer as its command line does; (exit code, emitted record or failure)."""
+        packet = {"subject": "one-node test instance", "property": "the record carries the status protection row",
+                  "oracle": "upms status", "result": "pass", "limitations": ["synthetic instance"],
+                  "build_hashes": {}, "profile_revision": "p", "configuration_revision": "c",
+                  "fixture_seeds": [], "mutants": {"claim_shown": "killed"}, "executed": True,
+                  "failpoint_fired": None, **fields}
+        source, run = Path(root) / f"{name}.json", Path(root) / name
+        source.write_text(json.dumps(packet))
+        with patch("sys.stderr", io.StringIO()):
+            code = study.main(["evidence", str(source), str(run)])
+        emitted = run / ("result.json" if code == 0 else "failure.json")
+        self.assertFalse((run / ("failure.json" if code == 0 else "result.json")).exists())
+        return code, json.loads(emitted.read_text())
+
+    def test_W28_one_node_status_and_emitted_record_leave_node_loss_unclaimed(self):
+        self.assertIsNone(self.inst.replica)                    # one node: no data replica is bound
+        protection = self.ok(self.connection("cli"), "status")["protection"]
+        self.assertEqual((protection["configured_replica"], protection["replica_synchronized"],
+                          protection["would_lose"]["row"]), (False, False, "none"))
+        with tempfile.TemporaryDirectory() as root:
+            code, record = self.emit(root, "observed", protection=protection)
+            self.assertEqual(code, 0)
+            self.assertEqual((record["protection_row"], record["node_loss_durability"]),
+                             (protection["would_lose"]["row"], "unclaimed"))
+            # No field may describe this run as node-loss durable: prose that does is refused.
+            for field, claim in (("property", "survives node loss without losing acknowledged commits"),
+                                 ("limitations", ["durable across the loss of the primary node"]),
+                                 ("subject", "single-node-failure durable instance")):
+                with self.subTest(field=field):
+                    code, failure = self.emit(root, field, protection=protection, **{field: claim})
+                    self.assertEqual((code, failure.get("error_type")), (1, "ValueError"), field)
+

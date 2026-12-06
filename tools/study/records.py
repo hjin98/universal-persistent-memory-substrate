@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 from pathlib import Path
 
 VERSION = "study/4"
@@ -65,11 +66,31 @@ def stratified(rows, fields, *, seed, size=None, fraction=None):
             "items": [rows[index] for index in sorted(selected)]}
 
 
+# Evidence 1.79 W-28, D4 §24 R-10: node-loss durability needs a synchronized data replica. The
+# record states it only from the observed `upms status` protection object; its prose cannot.
+_NODE_LOSS = re.compile(r"node[\W_]*(?:loss|failure|outage)"
+                        r"|los(?:e|s|ing)[\W_]+(?:of[\W_]+)?(?:the[\W_]+)?(?:primary[\W_]+)?node", re.I)
+
+
+def _node_loss(protection):
+    """(the status's would-lose row, the node-loss claim) of an observed protection object."""
+    if protection is None:
+        return None, "not_observed"
+    row, synchronized = protection["would_lose"]["row"], protection["replica_synchronized"]
+    if (row not in {"replica", "verified_off_machine", "declared_only", "none"} or type(synchronized) is not bool
+            or synchronized != (row == "replica")):
+        raise ValueError("inconsistent protection state")
+    return row, "claimed" if synchronized else "unclaimed"
+
+
 def evidence(*, subject, property, oracle, result, limitations, build_hashes,
              profile_revision, configuration_revision, fixture_seeds, mutants,
-             executed, failpoint_fired, dependency_hashes=None):
+             executed, failpoint_fired, dependency_hashes=None, protection=None):
     if result not in {"pass", "fail", "gap"}:
         raise ValueError("invalid evidence result")
+    protection_row, node_loss = _node_loss(protection)
+    if node_loss != "claimed" and any(_NODE_LOSS.search(text) for text in (subject, property, oracle, *limitations)):
+        raise ValueError("node-loss durability is stated only from an observed synchronized replica")
     gap = not executed or failpoint_fired is False or not mutants or any(
         status != "killed" for status in mutants.values())
     return {"subject": subject, "property": property, "oracle": oracle,
@@ -78,4 +99,5 @@ def evidence(*, subject, property, oracle, result, limitations, build_hashes,
             "profile_revision": profile_revision, "configuration_revision": configuration_revision,
             "dependency_hashes": dependency_hashes,
             "fixture_seeds": fixture_seeds, "mutants": mutants, "executed": executed,
-            "failpoint_fired": failpoint_fired}
+            "failpoint_fired": failpoint_fired,
+            "protection_row": protection_row, "node_loss_durability": node_loss}

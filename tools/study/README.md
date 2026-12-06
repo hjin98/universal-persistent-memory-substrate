@@ -27,6 +27,7 @@ Run with the pinned offline Python, `PYTHONPATH=src:.`, and `ORT_DISABLE_TELEMET
 | Evidence §§6.2, 6.5 and D2 §§7.2, 10.6 | `calibration` in `analysis.py`, `calibration-rates`, `check-freeze` and `lineage-init/enroll/assess` in `qualification.py` |
 | Evidence §§6.7–6.9 | `declaration-sample/report`, `retrieval-sample/report` and `coordination-sample/report` in `reports.py` |
 | D2 §10.7 and Evidence §7 | `context-report` in `reports.py` and `evidence` in `records.py` |
+| Evidence §7, W-28 (D4 §24 R-10) | `evidence` takes the observed `upms status` `protection` object. The record's `protection_row` and `node_loss_durability` (`claimed` only with a synchronized replica, else `unclaimed`, or `not_observed`) come from it. Without a claim, `subject`, `property`, `oracle` and `limitations` may not name node loss or node failure. Paraphrases outside that vocabulary are not detected |
 
 ### Generation and custody
 

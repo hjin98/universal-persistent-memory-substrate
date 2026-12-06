@@ -4513,7 +4513,10 @@ def main(out: str) -> int:
             shutil.copytree(src, os.path.join(work, "src"), ignore=shutil.ignore_patterns("__pycache__"))
             if rel.startswith("../tools/egress/"):
                 shutil.copytree(Path(ROOT) / "tools" / "egress", Path(work) / "tools" / "egress")
-            if rel.startswith("../tests/"):
+            if rel.startswith("../tools/study/"):     # the overlay's tests import the mutated tools
+                shutil.copytree(Path(ROOT) / "tools" / "study", Path(work) / "tools" / "study",
+                                ignore=shutil.ignore_patterns("__pycache__"))
+            if rel.startswith(("../tests/", "../tools/study/")):
                 shutil.copytree(Path(ROOT) / "tests", Path(work) / "tests",
                                 ignore=shutil.ignore_patterns("__pycache__", "review_mutants_result_*.md"))
             path = os.path.join(work, "src", rel)
@@ -6124,6 +6127,24 @@ MUTANTS += [
      [('        result["budget"]["selected_tokens"] = _n(memory, sizer.identity)\n',
        '        result["budget"]["selected_tokens"] = _n(0, sizer.identity)\n')],
      ["test_X24_every_result_producer_states_every_field_also_after_payload_loss"]),
+]
+
+
+# Increment 16c-8c round three (Claude), after Astra's second review: F-A16C8R-05 (W-28's record).
+MUTANTS += [
+    ("c16c8c_r3_claim_shown", "F-A16C8R-05, W-28: the emitted record claims node-loss durability on one node",
+     "../tools/study/records.py",
+     [('    return row, "claimed" if synchronized else "unclaimed"\n', '    return row, "claimed"\n')],
+     ["test_W28_one_node_status_and_emitted_record_leave_node_loss_unclaimed"]),
+    ("c16c8c_r3_prose_claim_emitted", "F-A16C8R-05, W-28: a record's prose describes a one-node run as node-loss durable",
+     "../tools/study/records.py",
+     [('    if node_loss != "claimed" and any(_NODE_LOSS.search(text)',
+       '    if False and any(_NODE_LOSS.search(text)')],
+     ["test_W28_one_node_status_and_emitted_record_leave_node_loss_unclaimed"]),
+    ("c16c8c_r3_inconsistent_protection_accepted", "W-28: a replica row without a synchronized replica is recorded",
+     "../tools/study/records.py",
+     [("            or synchronized != (row == \"replica\")):", "            ):")],
+     ["test_W28_claim_follows_the_protection_state_and_refuses_an_inconsistent_one"]),
 ]
 
 
