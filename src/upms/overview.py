@@ -974,6 +974,9 @@ def _retrieval_text(item):
     where = f"record {span[0]} span {span[1]}" if span is not None else f"record {item['revision_ref']}"
     attribution = item["attribution"]
     qualifications = item.get("interpretation") or item.get("label") or "exact match"
+    if item.get("modality") and not item.get("interpretation"):
+        # A coordination hit's kind and status survive this rendering too (D4 §11.1, TE-02).
+        qualifications += "; " + " ".join(filter(None, (item["modality"], item.get("act_state"))))
     if "decision" in item:
         decision = item["decision"]
         qualifications += "; " + "; ".join([decision["status"], *decision["labels"]])
@@ -1010,5 +1013,8 @@ def _line_text(line, check=None):
                                      "possible_duplicate_key",
                                      "sources_omitted", "value_truncated",
                                      "excerpt_omitted") if line.get(k)}
+    if "status" in line and "checkpoint" not in line:
+        # A coordination line's kind and status survive its text rendering (D4 §11.1, TE-02).
+        related = {"kind": line.get("kind"), "status": line["status"], **related}
     more = " More possible duplicates may exist." if line.get("more_possible_duplicates") else ""
     return state + (" " + _render(related, check) if related else "") + more

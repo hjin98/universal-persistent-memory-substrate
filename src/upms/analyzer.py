@@ -81,7 +81,9 @@ def _word_ranges(text: str):
 def _stemmer():
     if not hasattr(_LOCAL, "stemmer"):
         import Stemmer
-        _LOCAL.stemmer = Stemmer.Stemmer("english")
+        # No word cache: it would keep words of queries, labels and memory text for the life of
+        # the thread (D4 §9.2, §16; Q4-6). The stems are the same without it.
+        _LOCAL.stemmer = Stemmer.Stemmer("english", 0)
     return _LOCAL.stemmer
 
 

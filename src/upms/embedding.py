@@ -87,6 +87,11 @@ class Model:
             self.tokenizer = Tokenizer.from_str(tokenizer.decode("utf-8"))
             self.tokenizer.no_truncation()
             self.tokenizer.no_padding()
+            # The pinned Unigram model keeps a native cache of input pieces (default 10,000), which
+            # would retain request text past its request (F-A16C8R-01). Capacity 0 stores nothing; the
+            # output is unchanged. Done before the model is shared, so no request races it.
+            self.tokenizer.model._resize_cache(0)
+            self.tokenizer.model._clear_cache()
             import onnxruntime as ort
 
             ort.disable_telemetry_events()

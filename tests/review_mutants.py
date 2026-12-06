@@ -8055,3 +8055,179 @@ MUTANTS += [
      [('                    self.instance.archives.tick()\n', '                    pass\n')],
      ["test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance"]),
 ]
+
+# Increment 16c-8d (Claude): custody, recovery and host-check rows. One mutant per claim.
+MUTANTS += [
+    ("c16c8d_enc1f_mcp_dumps_on", "ENC-1(f) upms-mcp is undumpable before its first key or content",
+     "upms/mcp.py",
+     [('    try:\n        disable_dumps()\n    except (OSError, RuntimeError, ValueError, AttributeError):\n'
+       '        print("upms-mcp: crash_dump_protection_unavailable", file=sys.stderr)',
+       '    try:\n        pass\n    except (OSError, RuntimeError, ValueError, AttributeError):\n'
+       '        print("upms-mcp: crash_dump_protection_unavailable", file=sys.stderr)')],
+     ["test_ENC_1_f_every_entry_point_is_undumpable_before_its_first_key_or_content"]),
+    ("c16c8d_enc1j_segment_key_in_inventory_metadata", "ENC-1(j) no unwrapped key of any kind in any table",
+     "upms/index_jobs.py",
+     [('            wrapped = self.committer.kms.wrap(\n                wrapper, os.urandom(crypto.KEY_BYTES),',
+       '            secret = os.urandom(crypto.KEY_BYTES)\n            wrapped = self.committer.kms.wrap(\n                wrapper, secret,'),
+      ('"copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})\n        return identity',
+       '"copies": [{"wrapper": "kms", "identity": wrapper, "check": secret.hex()}], "state": "live"})\n        return identity')],
+     ["test_ENC_1_g_every_stored_and_cached_key_is_inventoried_and_every_entry_unwraps"]),
+    ("c16c8d_enc1e_copy_outlives_unwrap", "ENC-1(e) no decrypted copy is used at or after its unwrap's deadline",
+     "upms/segment_cache.py",
+     [('            if now >= KeyCache.expires_at(entry.unwrapped_at):',
+       '            if now >= KeyCache.expires_at(entry.unwrapped_at) + 30:')],
+     ["test_ENC_1_e_stalled_refresh_after_revocation_never_outlives_its_unwrap"]),
+]
+
+MUTANTS += [
+    ("c16c8d_q35_query_vector_kept_by_committer", "Q3-5 no query vector outlives its request",
+     "upms/search.py",
+     [('        return embedding.request_vector(binding, processing, text, version, remaining=left), None, count',
+       '        vector = embedding.request_vector(binding, processing, text, version, remaining=left)\n'
+       '        committer.__dict__.setdefault("recent_query_vectors", []).append(vector.copy())\n'
+       '        return vector, None, count')],
+     ["test_Q3_5_no_copy_of_the_query_vector_outlives_its_request"]),
+    ("c16c8d_q46_label_vector_cached", "Q4-6 B16 no label vector is retained after an abandoned offer",
+     "upms/coordination.py",
+     [('            source = (embedding.request_vector(model, processing, normalized(key["label"])),)',
+       '            source = (embedding.request_vector(model, processing, normalized(key["label"])),)\n'
+       '            committer.__dict__.setdefault("label_vectors", {})[key["label"]] = source[0].tolist()')],
+     ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]),
+    ("c16c8d_ord1_lexical_key_shown", "ORD-1 no ordering key is stored or shown",
+     "upms/search.py",
+     [('    item = {"revision_ref": hit.revision, **_common(',
+       '    item = {"revision_ref": hit.revision, "rank": max(hit.members.values(), default=0.0), **_common(')],
+     ["test_ORD_1_no_ordering_key_is_stored_or_shown"]),
+]
+
+MUTANTS += [
+    ("c16c8d_te02_line_text_drops_status", "TE-02 a coordination line's text keeps its kind and status",
+     "upms/overview.py",
+     [('        related = {"kind": line.get("kind"), "status": line["status"], **related}',
+       '        related = {**related}')],
+     ["test_TE_02_kind_status_and_interpretation_survive_json_and_text_of_every_surface"]),
+    ("c16c8d_x7_token_authentication_unchecked", "X7 every byte of a continuation is authenticated",
+     "upms/tokens.py",
+     [('        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], aad)',
+       '        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes\n'
+       '        body = Cipher(algorithms.AES(_key(server_key)), modes.CTR(blob[:12] + b"\\x00\\x00\\x00\\x02"))'
+       '.decryptor().update(blob[12:-16])')],
+     ["test_X7_every_byte_of_a_continuation_is_authenticated_and_bound_to_its_session"]),
+]
+
+MUTANTS += [
+    ("c16c8d_x3_restart_completes_old_attempt", "X3 the interrupted attempt stays uncertain after the retry",
+     "upms/index_jobs.py",
+     [('            self._record(txn, job, identity, "uncertain")\n            return job',
+       '            txn.conn.execute("UPDATE canonical.processing SET outcome = \'completed\', completed_at = now()"\n'
+       '                             " WHERE tenant_id = %s AND outcome = \'uncertain\' AND processing_kind = \'embedding\'",\n'
+       '                             (self.tenant,))\n'
+       '            self._record(txn, job, identity, "uncertain")\n            return job')],
+     ["test_X3_restart_and_retry_preserve_the_uncertain_attempt_and_publish_the_new_manifest"]),
+]
+
+MUTANTS += [
+    ("c16c8d_hc1f_agent_greeting_carries_findings", "HC-1(f) no agent-facing reply carries a host finding",
+     "upms/daemon.py",
+     [('                if conn.transmitter_name == "cli" and self.host_checks.has_notices():',
+       '                if conn.transmitter_name in ("cli", "mcp") and self.host_checks.has_notices():')],
+     ["test_HC_1_f_no_agent_facing_tool_result_carries_a_host_finding"]),
+]
+
+# Increment 16c-8d round two (Claude), after Astra's review of 2d3ed7c. The round-one
+# c16c8d_ch2_heading_in_chunk_record, which failed at locator integrity rather than at the
+# content assertion (F-A16C8-04), is replaced by c16c8d_r2_ch2_heading_in_chunk_record.
+MUTANTS += [
+    ("c16c8d_r2_te02_retrieval_text_drops_status", "TE-02 get_context retrieval text keeps kind and status (F-A16C8-02)",
+     "upms/overview.py",
+     [('    if item.get("modality") and not item.get("interpretation"):\n',
+       '    if False:\n')],
+     ["test_TE_02_get_context_retrieval_text_keeps_kind_and_status_at_both_layers_across_pages"]),
+    ("c16c8d_r2_q46_label_text_kept_by_committer", "Q4-6 no live owner keeps an abandoned label's text (F-A16C8-05)",
+     "upms/coordination.py",
+     [('            source = (embedding.request_vector(model, processing, normalized(key["label"])),)',
+       '            source = (embedding.request_vector(model, processing, normalized(key["label"])),)\n'
+       '            committer.last_offered_label = key["label"]')],
+     ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]),
+    ("c16c8d_r2_q46_stemmer_word_cache", "Q4-6 the analyzer keeps no word cache of query text (F-A16C8-05)",
+     "upms/analyzer.py",
+     [('        _LOCAL.stemmer = Stemmer.Stemmer("english", 0)',
+       '        _LOCAL.stemmer = Stemmer.Stemmer("english")')],
+     ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]),
+    ("c16c8d_r2_ch2_v2_header_for_headingless_window", "CH-2 stored v2 vectors use the stated header (F-A16C8-08)",
+     "upms/embedding.py",
+     [('        parts.pop(0)\n    return channel\n',
+       '        parts.pop(0)\n    return channel + " |"\n')],
+     ["test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text"]),
+    ("c16c8d_r2_ch2_heading_in_chunk_record", "CH-2 a valid chunk record carries no heading text (F-A16C8-04)",
+     "upms/similarity.py",
+     [('    window: int = 0\n\n    def survives',
+       '    window: int = 0\n    label: str | None = None\n\n    def survives'),
+      ('self.representation, self.version, self.rendering, *([self.window] if self.window else [])]',
+       'self.representation, self.version, self.rendering,\n'
+       '                *([self.window, self.label] if self.label else [self.window] if self.window else [])]'),
+      ('                          "rendering" if rendering else "original", version.number, rendering)',
+       '                          "rendering" if rendering else "original", version.number, rendering,\n'
+       '                          label=" > ".join(h.text for h in chunk.headings) or None)')],
+     ["test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text"]),
+]
+
+
+# Increment 16c-8d round three (Astra's second review, F-A16C8R-01 and -02).
+MUTANTS += [
+    ("c16c8d_r3_q46_unigram_cache_kept", "Q4-6 the serving E5 model keeps no native piece cache (F-A16C8R-01)",
+     "upms/embedding.py",
+     [("            self.tokenizer.model._resize_cache(0)\n            self.tokenizer.model._clear_cache()\n", "")],
+     ["test_Q4_6_serving_tokenizer_keeps_no_request_piece_and_encodes_as_the_default_model"]),
+    ("c16c8d_r3_q46_unigram_cache_after_offer", "Q4-6 scanned after the offer, at the real owners (F-A16C8R-01)",
+     "upms/embedding.py",
+     [("            self.tokenizer.model._resize_cache(0)\n", "")],
+     ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]),
+    ("c16c8d_r3_ch2_fence_drops_heading_chain", "CH-2 v2 heading chains derived independently of production (F-A16C8R-02)",
+     "upms/chunks.py",
+     [("                    tuple(h for h in sections if h.start <= start and end <= h.end))",
+       "                    tuple(h for h in sections if h.start <= start and end <= h.end\n"
+       "                          and not regions[bisect_right(region_ends, start)].fence))")],
+     ["test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text"]),
+]
+
+
+# Increment 16c-8d round four (Astra's third review, F-A16C8T-02 and the cache-hook construction path).
+MUTANTS += [
+    ("c16c8d_r4_scan_boundary_byte_not_carried", "Q4-6 the native scan classifies a copy at a block boundary"
+     " by its true preceding byte (F-A16C8T-02)",
+     "../tests/test_increment16c8d.py",
+     [("data[numpy.maximum(found - 1, 0)], before)", "data[numpy.maximum(found - 1, 0)], 0 if at == low else 1)")],
+     ["test_Q4_6_a_copy_at_an_internal_block_boundary_is_classified_by_its_preceding_byte",
+      "test_Q4_6_a_standalone_key_at_an_internal_boundary_of_the_whole_process_scan"]),
+    ("c16c8d_r4_scan_incomplete_reported_complete", "Q4-6 an incomplete native scan is never a negative"
+     " (F-A16C8T-02)",
+     "../tests/test_increment16c8d.py",
+     [("        return not self.failures and self.scanned == self.expected\n", "        return True\n")],
+     ["test_Q4_6_a_failed_or_short_read_makes_the_scan_incomplete_not_negative"]),
+    ("c16c8d_r4_scan_short_read_ignored", "Q4-6 the native scan records a short read (F-A16C8T-02)",
+     "../tests/test_increment16c8d.py",
+     [('failure = None if len(data) == size else "short read"', "failure = None")],
+     ["test_Q4_6_a_failed_or_short_read_makes_the_scan_incomplete_not_negative"]),
+    ("c16c8d_r4_q46_cache_hooks_fail_open", "Q4-6 the E5 model is not built when its cache hooks are missing"
+     " or fail (F-A16C8T-02 run 3)",
+     "upms/embedding.py",
+     [("            self.tokenizer.model._resize_cache(0)\n            self.tokenizer.model._clear_cache()\n",
+       "            for hook, args in ((\"_resize_cache\", (0,)), (\"_clear_cache\", ())):\n"
+       "                try:\n"
+       "                    getattr(self.tokenizer.model, hook)(*args)\n"
+       "                except Exception:\n"
+       "                    pass\n")],
+     ["test_Q4_6_model_construction_fails_closed_and_publishes_nothing_without_working_cache_hooks"]),
+]
+
+
+# Increment 16c-8d round five (Astra's fourth review: the mapping-tail double count's regression control).
+MUTANTS += [
+    ("c16c8d_r5_scan_tail_double_count", "Q4-6 a key in a mapping tail shorter than the lookahead is counted"
+     " once (F-A16C8T-02, fourth-review limit)",
+     "../tests/test_increment16c8d.py",
+     [("limit = min(len(data) - len(codes) + 1, owned)",
+       "limit = min(len(data) - len(codes) + 1, block if at + size < high else len(data))")],
+     ["test_Q4_6_a_key_in_a_mapping_tail_shorter_than_the_lookahead_is_counted_once"]),
+]

@@ -1,0 +1,940 @@
+"""Increment 16c-8d custody, recovery and host-check cases at the real serving owners."""
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import psycopg
+from psycopg import sql
+
+from upms import crypto, overview, search, similarity
+from upms.ids import new_id
+
+from . import key_cache_build, test_increment11e_db
+from .base import cluster
+from .test_increment11a_db import SearchCase, word
+
+
+def table_values(dsn, schemas=("canonical", "serving", "upms_meta")):
+    """Every stored value of every table in ``schemas``, as bytes, with its table name."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        relations = list(conn.execute("SELECT schemaname, tablename FROM pg_tables WHERE schemaname = ANY(%s)",
+                                      (list(schemas),)))
+        for schema, name in relations:
+            cursor = conn.execute(sql.SQL("SELECT to_jsonb(t) FROM {} t").format(sql.Identifier(schema, name)))
+            for (row,) in cursor:
+                fields = [row]
+                while fields:
+                    value = fields.pop()
+                    if isinstance(value, dict):
+                        fields.extend(value.values())
+                    elif isinstance(value, list):
+                        fields.extend(value)
+                    elif isinstance(value, str):
+                        try:
+                            raw = bytes.fromhex(value[2:]) if value.startswith("\\x") else value.encode()
+                        except ValueError:
+                            raw = value.encode()
+                        yield f"{schema}.{name}", raw
+                    elif value is not None:
+                        yield f"{schema}.{name}", json.dumps(value).encode()
+
+
+def file_hits(roots, markers):
+    """Paths under ``roots`` whose bytes contain any of ``markers`` (read in overlapping blocks)."""
+    overlap = max(map(len, markers)) - 1
+    hits, scanned = [], 0
+    for root in roots:
+        for path in Path(root).rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            tail = b""
+            try:
+                with path.open("rb") as file:
+                    for block in iter(lambda: file.read(1 << 20), b""):
+                        data = tail + block
+                        if any(marker in data for marker in markers):
+                            hits.append(str(path))
+                            break
+                        tail = data[-overlap:]
+            except (FileNotFoundError, PermissionError):
+                continue
+            scanned += 1
+    return hits, scanned
+
+
+def numpy_bytes(vector):
+    import numpy
+
+    return numpy.asarray(vector, dtype=numpy.float32).tobytes()
+
+
+def encodings(secret):
+    return {secret, secret.hex().encode(), secret.hex().upper().encode(), base64.b64encode(secret),
+            base64.urlsafe_b64encode(secret).rstrip(b"=")}
+
+
+class KeyCustody(SearchCase):
+    def workload(self):
+        term = word()
+        revisions = [self.put(f"{term} custody fixture {n}") for n in range(2)]
+        self.build()
+        self.build(tier="E2")
+        self.build(tier="A")
+        self.inst.projection.run()
+        with patch.object(overview, "SCAN_SECONDS", 1):
+            reply = self.send(self.mcp, "get_overview", level="L1", detail="excerpt")
+        self.assertIsNone(self.envelope(reply)["error"])
+        envelope, result, _ = self.search(query_text=term)
+        self.assertIsNone(envelope["error"])
+        self.assertTrue(set(revisions) <= set(result["groups"]["exact"]))
+        return revisions
+
+    def inventory(self):
+        return self.sql("SELECT key_kind,key_id,key_version,subject_ref,state,wrapped_key,scope_key_ref"
+                        " FROM canonical.key_inventory WHERE tenant_id=%s", (self.tenant,))
+
+    def test_ENC_1_g_every_stored_and_cached_key_is_inventoried_and_every_entry_unwraps(self):
+        revisions = self.workload()
+        rows = self.inventory()
+        by_subject = {(kind, subject, version): state for kind, _, version, subject, state, _, _ in rows}
+        by_identity = {(key_id, version): kind for kind, key_id, version, _, _, _, _ in rows}
+        # Stores to inventory: each sealed payload, published index tier, A segment and hub line.
+        for revision in revisions:
+            self.assertEqual(by_subject.get(("unit_data", revision, 1)), "live")
+        tiers = self.sql("SELECT tier, segment_id, index_key_version, scope_id FROM canonical.segment"
+                         " WHERE tenant_id=%s AND state='published'", (self.tenant,))
+        self.assertEqual({tier for tier, *_ in tiers}, {"E1", "E2", "A"})
+        for tier, segment, version, scope in tiers:
+            with self.subTest(tier=tier, segment=segment):
+                if tier == "A":
+                    self.assertEqual(by_subject.get(("segment", segment, 1)), "live")
+                else:
+                    self.assertEqual(by_subject.get(("scope_index", scope, version)), "live")
+        hub = self.sql("SELECT DISTINCT scope_id, key_version FROM serving.hub_line WHERE tenant_id=%s",
+                       (self.tenant,))
+        self.assertTrue(hub)
+        for scope, version in hub:
+            self.assertEqual(by_subject.get(("scope_hub", scope, version)), "live")
+        # Caches to inventory: every key and decrypted body the daemon holds is inventoried.
+        held = key_cache_build.daemon_snapshot(self.inst)
+        self.assertTrue(held["keys"] and held["segments"])
+        self.assertTrue(all(item["kind"] != "unknown" for item in held["keys"]), held["keys"])
+        for item in held["keys"]:
+            self.assertIn((item["key_id"], item["version"]), by_identity)
+        for item in held["segments"]:
+            self.assertEqual(by_subject.get(("segment", item["segment_id"], 1)), "live")
+        # Inventory to the KMS: every entry exists and unwraps only under its own scope key.
+        other = self.inst.kms.create_scope_key()
+        self.addCleanup(self.inst.kms.destroy_scope_key, other)
+        secrets = []
+        for kind, key_id, version, subject, state, wrapped, wrapper in rows:
+            if state not in ("live", "retired"):
+                continue
+            context = crypto.wrap_context(self.tenant, key_id, version, subject)
+            secret = self.inst.kms.unwrap(wrapper, bytes(wrapped), context)
+            self.assertEqual(len(secret), crypto.KEY_BYTES)
+            with self.assertRaises(Exception):
+                self.inst.kms.unwrap(other, bytes(wrapped), context)
+            secrets.append((kind, secret))
+        self.assertTrue({"unit_data", "scope_index", "segment", "scope_hub"} <= {kind for kind, _ in secrets})
+        # (j): no unwrapped key of any kind, in any encoding, in any table or file.
+        markers = set().union(*(encodings(secret) for _, secret in secrets))
+        with psycopg.connect(self.super_dsn, autocommit=True) as conn:
+            conn.execute("CHECKPOINT")
+        tables = {table for table, raw in table_values(self.super_dsn) if any(m in raw for m in markers)}
+        self.assertEqual(tables, set())
+        hits, scanned = file_hits((cluster().root, self.inst.cfg.data_dir), markers)
+        self.assertGreater(scanned, 0)
+        self.assertEqual(hits, [])
+
+    def test_ENC_1_e_stalled_refresh_after_revocation_never_outlives_its_unwrap(self):
+        term = word()
+        revision = self.put(f"{term} stalled refresh vector")
+        self.build()
+        segment = self.build(tier="A")
+        jobs, cache = self.jobs, self.jobs.segment_cache
+        key_cache = self.inst.committer.key_cache
+        now = [100.0]
+        unwraps = []
+        native_unwrap = self.inst.kms.unwrap
+        revoked = [None]
+
+        def unwrap(wrapper, wrapped, context):
+            # The KMS revokes the segment key 1 s after the unwrap of the stalled decryption.
+            if context.endswith(b"|" + segment.identity.encode()):
+                if revoked[0] is not None and now[0] >= revoked[0]:
+                    raise crypto.KmsUnavailable("revoked")
+                unwraps.append(now[0])
+            return native_unwrap(wrapper, wrapped, context)
+
+        def search():
+            env, answer, _ = self.search(query_text=term, consequence_class="explanation")
+            self.assertIsNone(env["error"])
+            self.assertIn(revision, answer["groups"]["exact"])
+            self.assertEqual(answer["coverage"]["execution"]["similarity"]["status"], "evaluated")
+            return answer
+
+        native_vectors = similarity.vectors
+
+        def stalled(seconds):
+            def vectors(*args):
+                rows = list(native_vectors(*args))
+                revoked[0] = now[0] + 1      # revoked 1 s after the unwrap that authorized this copy
+                now[0] += seconds            # decryption stalls before it completes
+                yield from rows
+            return vectors
+
+        with patch.object(jobs, "clock", lambda: now[0]), patch.object(cache, "clock", lambda: now[0]), \
+                patch.object(key_cache, "clock", lambda: now[0]), patch.object(self.inst.kms, "unwrap", unwrap):
+            self.assertIn("timing", search()["plan"])
+            resident, = key_cache_build.segments(cache)
+            self.assertEqual((resident["segment_id"], resident["unwrapped_at"]), (segment.identity, 100.0))
+            # A refresh due 4 s before the deadline unwraps anew and is then stalled 50 s with the
+            # KMS revoked 1 s after that unwrap. It completes before its own deadline (156 + 60):
+            # whatever it leaves resident is that unwrap's copy, never the expired one.
+            now[0] = 156.0
+            with patch.object(similarity, "vectors", stalled(50.0)):
+                jobs.refresh_segments()
+            self.assertEqual(unwraps[-1], 156.0)
+            self.assertEqual(now[0], 206.0)
+            self.assertTrue(all(item["unwrapped_at"] == 156.0 for item in key_cache_build.segments(cache)))
+            # At the refresh's deadline no copy remains and the revoked KMS gives no new one.
+            now[0] = 216.0
+            env, answer, _ = self.search(query_text=term, consequence_class="explanation")
+            self.assertIsNone(env["error"])
+            self.assertNotEqual(answer["coverage"]["execution"]["similarity"]["status"], "evaluated")
+            self.assertEqual(key_cache_build.segments(cache), [])
+            # A search-path decryption stalled 50 s after its unwrap, with the KMS revoked 1 s after
+            # it, is used only until that unwrap's deadline (unwrap + 60 s).
+            revoked[0] = None
+            now[0] = 1000.0
+            with patch.object(similarity, "vectors", stalled(50.0)):
+                self.assertIn("timing", search()["plan"])
+            self.assertEqual(now[0], 1050.0)
+            copy, = key_cache_build.segments(cache)
+            self.assertEqual(copy["unwrapped_at"], 1000.0)
+            now[0] = 1059.9
+            self.assertNotIn("timing", search()["plan"])      # served from the copy, revoked KMS unused
+            now[0] = 1060.0
+            env, answer, _ = self.search(query_text=term, consequence_class="explanation")
+            self.assertIsNone(env["error"])
+            self.assertNotEqual(answer["coverage"]["execution"]["similarity"]["status"], "evaluated")
+            self.assertEqual(key_cache_build.segments(cache), [])
+            # A refresh whose stalled decryption completes after its own unwrap's deadline is discarded.
+            revoked[0] = None
+            now[0] = 2000.0
+            self.assertIn("timing", search()["plan"])
+            now[0] = 2056.0
+            with patch.object(similarity, "vectors", stalled(61.0)):
+                self.assertEqual(jobs.refresh_segments(), 0)
+            self.assertEqual(key_cache_build.segments(cache), [])
+
+
+def resident_vectors(markers):
+    """Objects of this process that hold one of ``markers`` (a vector's float32 bytes): arrays,
+    buffers and float sequences, reached from every garbage-collected object."""
+    import gc
+
+    import numpy
+
+    gc.collect()
+    excluded = {id(marker) for marker in markers} | {id(markers)}
+    widths = {len(marker) // 4 for marker in markers}
+    found, seen = [], set()
+    for holder in gc.get_objects():
+        for obj in (holder, *gc.get_referents(holder)):
+            if id(obj) in seen or id(obj) in excluded:
+                continue
+            seen.add(id(obj))
+            if isinstance(obj, numpy.ndarray):
+                if 0 < obj.nbytes <= 1 << 26:
+                    data = obj.tobytes()
+                    if obj.dtype != numpy.float32 and obj.dtype.kind == "f":
+                        data = obj.astype(numpy.float32).tobytes()
+                    if any(marker in data for marker in markers):
+                        found.append(f"ndarray{obj.shape}")
+            elif isinstance(obj, (bytes, bytearray, memoryview)):
+                data = bytes(obj)
+                if any(marker in data for marker in markers):
+                    found.append(type(obj).__name__)
+            elif isinstance(obj, (list, tuple)) and len(obj) in widths and all(
+                    isinstance(value, float) for value in obj[:8]):
+                if numpy.asarray(obj, dtype=numpy.float32).tobytes() in markers:
+                    found.append(type(obj).__name__)
+    return found
+
+
+def resident_texts(roots, markers):
+    """Paths, from the serving owners ``roots`` (the instance, every ``upms`` module and the stack of
+    every thread other than the test's), to a string or buffer holding one of ``markers`` (text as
+    UTF-8 bytes). Objects of other packages are walked as data, but their modules and module globals
+    are not, so the walk does not reach the test case through ``sys.modules``; the test's own
+    references are therefore outside it without a list of exclusions."""
+    import gc
+    import sys
+    import threading
+    import types
+
+    texts = [marker.decode() for marker in markers]
+    foreign = {id(module.__dict__) for name, module in list(sys.modules.items())
+               if module is not None and name != "upms" and not name.startswith("upms.")}
+    foreign |= {id(module) for name, module in list(sys.modules.items())
+                if module is not None and name != "upms" and not name.startswith("upms.")}
+    main = threading.main_thread().ident
+    stack = [(root, name) for name, root in roots.items()]
+    stack += [(frame, f"thread {ident}") for ident, frame in sys._current_frames().items() if ident != main]
+    seen, found = set(), []
+    while stack:
+        obj, path = stack.pop()
+        if id(obj) in seen or id(obj) in foreign:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, str):
+            if any(text in obj for text in texts):
+                found.append(path)
+            continue
+        if isinstance(obj, (bytes, bytearray, memoryview)):
+            if any(marker in bytes(obj) for marker in markers):
+                found.append(path)
+            continue
+        if isinstance(obj, (int, float, bool, type(None), types.CodeType)):
+            continue
+        if isinstance(obj, types.FrameType):
+            children = [(value, f"{path}.{obj.f_code.co_name}.{key}") for key, value in obj.f_locals.items()]
+            if obj.f_back is not None:
+                children.append((obj.f_back, path))
+        elif isinstance(obj, dict):
+            # A key is named only when it is an attribute-like name holding no marker text.
+            children = [(value, f"{path}[{key}]" if isinstance(key, str) and key.isidentifier()
+                         and not any(text in key for text in texts) else f"{path}[<{type(key).__name__}>]")
+                        for key, value in obj.items()]
+            children += [(key, f"{path}<key>") for key in obj]
+        else:
+            children = [(child, f"{path}.{type(child).__name__}") for child in gc.get_referents(obj)]
+        stack.extend(children)
+    return found
+
+
+class Residue(test_increment11e_db.RetrievalFixture):
+    """Request-local material: query and label vectors, their texts and the ordering keys."""
+
+    def observed_vectors(self):
+        from upms import embedding
+
+        captured = []
+        compute = embedding.request_vector
+
+        def observe(*args, **kwargs):
+            vector = compute(*args, **kwargs)
+            captured.append(numpy_bytes(vector))
+            return vector
+        return captured, patch.object(embedding, "request_vector", observe)
+
+    def stored_hits(self, markers, logs=b""):
+        with psycopg.connect(self.super_dsn, autocommit=True) as conn:
+            conn.execute("CHECKPOINT")
+        tables = sorted({table for table, raw in table_values(self.super_dsn) if any(m in raw for m in markers)})
+        files, scanned = file_hits((cluster().root, self.inst.cfg.data_dir), markers)
+        self.assertGreater(scanned, 0)
+        logged = any(m in logs for m in markers)
+        return tables, files, logged
+
+    def test_Q3_5_no_copy_of_the_query_vector_outlives_its_request(self):
+        term = word()
+        self.put(f"{term} request-local query vector fixture.")
+        self.build(tier="A")
+        captured, observing = self.observed_vectors()
+        query = f"{term} lifetime"
+        with observing:
+            for _ in range(2):
+                result, _ = self.visible_search(query, consequence_class="explanation")
+                self.assertEqual(result["coverage"]["execution"]["similarity"]["status"], "evaluated")
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[0], captured[1])           # the same text gives the same vector
+        markers = {captured[0]}
+        captured.clear()            # the test keeps one copy, the marker itself, which the scan excludes
+        self.assertEqual(resident_vectors(markers), [])
+        self.assertEqual(self.stored_hits(markers), ([], [], False))
+
+    def test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records(self):
+        import contextlib
+        import io
+        import re
+        import sys
+
+        from upms import analyzer
+
+        from .test_increment16c8d import native_hits, unigram_key
+
+        label = "abandoned label " + word()
+        query = "searched text " + word()
+        captured, observing = self.observed_vectors()
+        stderr = io.StringIO()
+        roots = {"instance": self.inst, **{name: module for name, module in list(sys.modules.items())
+                                            if name == "upms" or name.startswith("upms.")},
+                 # The one standard-library cache a pattern built from request text would land in.
+                 "re._cache": re._cache, "re._cache2": re._cache2}
+
+        def scan(stage, text, earlier=frozenset()):
+            """The Q4-6 scan after one operation: its own vector, its text and any earlier text."""
+            vectors = set(captured)
+            captured.clear()
+            self.assertEqual(len(vectors), 1, stage)
+            distinctive = text.split()[-1]
+            texts = {text.encode(), distinctive.encode()}
+            keys = [unigram_key(item.decode()) for item in texts | earlier if b" " not in item]
+            self.assertEqual(resident_vectors(vectors), [], stage)
+            # No live serving owner or cache keeps the text (F-A16C8-05) ...
+            self.assertEqual(resident_texts(roots, texts | earlier), [], stage)
+            # ... nor the E5 model's native piece cache, which the Python walk cannot reach
+            # (F-A16C8R-01): no writable mapping holds a standalone copy of its key for the
+            # distinctive word. The scan raises if any read failed or fell short.
+            scan = native_hits(keys)
+            hits = scan.counts
+            self.assertTrue(scan.complete, stage)
+            self.assertGreater(scan.scanned, 1 << 24, stage)
+            self.assertEqual([standalone for standalone, _ in hits], [0] * len(keys), stage)
+            # Embedded copies, in allocations whose ownership and liveness the scan does not
+            # resolve, are the open native-allocation limit: reported, not asserted.
+            print(f"Q4-6 {stage}: {len(keys)} cache keys, no standalone copy; embedded (ownership and liveness"
+                  f" unresolved) {[embedded for _, embedded in hits]}; expected {scan.expected >> 20} MiB,"
+                  f" scanned {scan.scanned >> 20} MiB, failed or short reads {len(scan.failures)}", flush=True)
+            logs = stderr.getvalue().encode()
+            self.assertEqual(self.stored_hits(vectors, logs), ([], [], False), stage)
+            self.assertEqual(self.stored_hits(texts | earlier, logs), ([], [], False), stage)
+            return texts
+
+        with observing, contextlib.redirect_stderr(stderr):
+            _, offered = self.offer(key=label)
+            self.assertTrue(offered)
+            label_texts = scan("offer", label)
+            result, _ = self.visible_search(query, consequence_class="explanation")
+            query_texts = scan("search", query, label_texts)
+        # Positive controls: the walk reaches the committer and the thread-local analyzer state,
+        # and the native scan finds a piece that a cache holds.
+        self.inst.committer.probe_text = "x " + query.split()[-1]
+        analyzer._LOCAL.probe_text = label.split()[-1].encode()
+        try:
+            self.assertEqual(len(resident_texts(roots, label_texts | query_texts)), 2)
+        finally:
+            del self.inst.committer.probe_text, analyzer._LOCAL.probe_text
+        from tokenizers import Tokenizer
+
+        control, distinctive = Tokenizer.from_file(str(Path(self.jobs.model_directory) / "tokenizer.json")), word()
+        control.encode("control " + distinctive)
+        self.assertGreaterEqual(native_hits([unigram_key(distinctive)]).counts[0][0], 1)
+        # The query text is in its encrypted plan, and the label at most in its offer's sealed record.
+        (fields, sealed), = self.sql("SELECT fields, sealed FROM canonical.plan WHERE plan_id=%s",
+                                     (result["plan_ref"],))
+        self.assertNotIn(query, json.dumps(fields))
+        plan = search.load_plan(*self.plan_reader(), result["plan_ref"])
+        self.assertEqual(plan.request.query_text, query)
+
+    def plan_reader(self):
+        from upms import authz, reads
+
+        conn = reads.read_snapshot(self.core_dsn)
+        self.addCleanup(conn.close)
+        return conn, self.inst.committer, authz.Caller(self.ids["owner"], self.mcp.session_id)
+
+    def test_ORD_1_no_ordering_key_is_stored_or_shown(self):
+        from dataclasses import replace
+        import struct
+
+        term = word()
+        self.put(f"Longer fixture {term} for a staging report #842")
+        self.put(f"{term} filler {term}")
+        self.put("independent issue #842")
+        self.build()
+        self.build(tier="E2")
+        scores = []
+        bm25 = search._bm25
+
+        def observe(*args):
+            value = bm25(*args)
+            scores.append(value)
+            return value
+
+        args = {"alternatives": [term], "routes": {"structural": ["issue:#842"]},
+                "consequence_class": "explanation"}
+        with patch.object(search, "_bm25", observe), \
+                patch.object(search, "_query_vector", return_value=(None, "model_unbound", 0)), \
+                patch.object(self.inst, "cfg", replace(self.inst.cfg, retrieval_ordering=2)):
+            served, rendering = self.visible_search(term, **args)
+        (plan,), = self.sql("SELECT fields FROM canonical.plan WHERE plan_id = %s", (served["plan_ref"],))
+        self.assertEqual((plan["configuration"], plan["ordering_version"]), (1, 2))
+        # The keys of both orderings: version 1's lexical scores and version 2's fused keys.
+        keys = {value for value in scores if value}
+        fused = dict.fromkeys(served["groups"]["exact"], 0.0)
+        for group in ("lexical", "structural"):
+            grouped = [item["revision_ref"] for item in served["items"]
+                       if group in {route["route"] for route in item["exact_facts"]["route_matches"]}]
+            for rank, rev in enumerate(grouped, 1):
+                fused[rev] += 1 / (60 + rank)
+        keys |= set(fused.values())
+        self.assertGreaterEqual(len(keys), 3)
+        text_forms = {repr(value).encode() for value in keys} | {f"{value:.6f}".encode() for value in keys}
+        binary = {struct.pack(form, value) for value in keys for form in ("<d", ">d")}
+        shown = json.dumps(served).encode() + (rendering or "").encode()
+        self.assertFalse([form for form in text_forms if form in shown])
+        self.assertEqual(self.stored_hits(text_forms | binary), ([], [], False))
+
+
+class StatusSurvives(test_increment11e_db.RetrievalFixture):
+    """TE-02: kind, status and interpretation state survive every rendering of an item."""
+
+    def test_TE_02_kind_status_and_interpretation_survive_json_and_text_of_every_surface(self):
+        from upms.ids import new_id
+        from .test_session_capture import NONE
+
+        term = word()
+        commitment = self.create(kind="commitment", value=f"{term} open commitment fixture.")["revision_id"]
+        source = self.own("Plain source note awaiting an interpretation.")
+        out = self.send(self.mcp, "add_rendering", request_id=new_id(), of_revision=source, of_span=0,
+                        edits=[{"insert_at": 0, "text": term + " ", "link_ref": source,
+                                "basis": "Synthetic rendering witness."}], declarations=NONE)
+        rendering = self.envelope(out)["result"]["revision_id"]
+        self.build()
+        self.build(tier="E2")
+        self.inst.projection.run()
+        server, wire, _ = self.mcp_server()
+        # Search: JSON items and the text rendering.
+        env, body, text = self.tool(server, wire, "search", query_text=term)
+        self.assertIsNone(env["error"])
+        items = {item["revision_ref"]: item for item in body["items"]}
+        self.assertEqual((items[commitment]["modality"], items[commitment]["act_state"]), ("commitment", "open"))
+        self.assertEqual((items[rendering]["modality"], items[rendering]["interpretation"]),
+                         ("interpretation", "interpretation, unconfirmed"))
+        header, = [row for row in text.splitlines() if row.startswith(f"[record {commitment} ")]
+        self.assertIn(f"[record {commitment} commitment open;", header)
+        # The rendering's text block cites its original and labels the interpretation's state.
+        header, = [row for row in text.splitlines() if "via rendering_insertion" in row]
+        self.assertTrue(header.startswith(f"[record {source} span 0;"), header)
+        self.assertTrue(header.endswith("; interpretation unconfirmed]"), header)
+        # Expand and the overview: each line's JSON and its text both carry kind and status.
+        for operation, args in (("expand", {"revision": commitment, "detail": "excerpt"}),
+                                ("get_overview", {"level": "L0", "detail": "excerpt"})):
+            with self.subTest(operation=operation):
+                env, body, text = self.tool(server, wire, operation, **args)
+                self.assertIsNone(env["error"])
+                line, = [line for line in body["lines"] if line.get("revision_id") == commitment
+                         or any(s["revision_id"] == commitment for s in line.get("sources", []))]
+                self.assertEqual((line["kind"], line["status"]), ("commitment", "open"))
+                rendered, = [row for row in text.splitlines() if f"[{line['handle']}]" in row]
+                self.assertIn('"kind":"commitment"', rendered)
+                self.assertIn('"status":"open"', rendered)
+        # The status change is carried the same way on every surface.
+        self.assertIsNone(self.close_record(commitment, to_status="fulfilled")["error"])
+        self.inst.projection.run()
+        env, body, text = self.tool(server, wire, "expand", revision=commitment, detail="excerpt")
+        line, = body["lines"]
+        self.assertEqual(line["status"], "fulfilled")
+        self.assertIn('"status":"fulfilled"', text)
+        env, body, text = self.tool(server, wire, "search", query_text=term)
+        item, = [item for item in body["items"] if item["revision_ref"] == commitment]
+        self.assertEqual(item["act_state"], "fulfilled")
+        self.assertIn(f"[record {commitment} commitment fulfilled", text)
+
+
+class ContextStatus(test_increment11e_db.RetrievalFixture):
+    """TE-02 (F-A16C8-02): get_context's retrieval text keeps a commitment's kind and status at
+    both layers and on every page, and follows a status change."""
+
+    def test_TE_02_get_context_retrieval_text_keeps_kind_and_status_at_both_layers_across_pages(self):
+        from collections import Counter
+
+        from .test_increment11e_repair2_db import ProjectionMatrix
+        from .test_overview import SCAN_CLOCK
+        from .test_session_capture import NONE, fields
+
+        needle = word("subject")
+        filler = " ".join("weekly import checks need a reviewer before the migration window closes".split() * 3)
+        states = {}
+        for number in range(12):
+            ref = self.create(kind="commitment", key=word("key"), value=f"{needle} item {number} {filler}")["revision_id"]
+            if number % 2:
+                self.assertIsNone(self.close_record(ref, "fulfilled")["error"])
+            states[ref] = "fulfilled" if number % 2 else "open"
+        self.build()
+        server, out, conn = self.mcp_server()
+        task = word("task")
+        checkpoint = {**fields(task), "objective": needle, "confirmed_work": [], "decision_refs": [],
+                      "artifact_refs": [], "obligation_refs": [], "blockers": [], "open_questions": [], "next_steps": []}
+        self.assertIsNone(self.checkpoint(checkpoint, conn, declarations=NONE)["error"])
+
+        def walk(detail):
+            seen, later, rows = Counter(), set(), {}
+            for page, (env, body, text) in enumerate(ProjectionMatrix.pages(
+                    self, server, out, "get_context", {"task_ref": task, "detail": detail}), 1):
+                self.assertEqual(env["detail"], detail)
+                for item in body["retrieval"]["items"]:
+                    ref = item["revision_ref"]
+                    if ref not in states:
+                        continue
+                    seen[ref] += 1
+                    later.update([ref] if page > 1 else [])
+                    self.assertEqual((item["modality"], item["act_state"]), ("commitment", states[ref]))
+                    row, = [row for row in text.splitlines() if row.startswith(f"[record {ref};")]
+                    rows[ref] = row
+                    # The message names the missing qualification, not the row's text or identifiers.
+                    self.assertTrue(f"; commitment {states[ref]}; " in row, f"retrieval row lacks 'commitment {states[ref]}'")
+            self.assertEqual(seen, Counter(dict.fromkeys(states, 1)))
+            self.assertTrue(later, "no commitment hit reached a later page")
+            return rows
+
+        with patch.object(overview, "time", SCAN_CLOCK), patch.object(
+                search, "_query_vector", return_value=(None, "embedding_model", 0)), patch.object(
+                self.inst.delivery, "initial_allowance", 200_000):
+            for detail in ("index", "excerpt"):
+                with self.subTest(detail=detail):
+                    walk(detail)
+            # Closing an open commitment changes its retrieval text at both layers.
+            closed = next(ref for ref, state in states.items() if state == "open")
+            self.assertIsNone(self.close_record(closed, "fulfilled")["error"])
+            self.inst.projection.run()
+            states[closed] = "fulfilled"
+            for detail in ("index", "excerpt"):
+                with self.subTest(detail=detail, after="close"):
+                    self.assertNotIn("commitment open", walk(detail)[closed])
+
+
+class ContinuationBinding(test_increment11e_db.RetrievalFixture):
+    def test_X7_every_byte_of_a_continuation_is_authenticated_and_bound_to_its_session(self):
+        import base64
+
+        needle = word()
+        for n in range(3):
+            self.put(f"{needle} paged continuation fixture {n}")
+        self.build()
+        first, _ = self.visible_search(needle, page_size=1)
+        token = first["continuation_token"]
+        prefix, body = token.split(".", 1)
+        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+        refused = {"error": "position_unsatisfied", "reason": "token"}
+        # An altered page position, plan or snapshot inside the token is any changed byte of it:
+        # each one alone is refused, and the refusal says nothing of the token's content.
+        for at in range(len(raw)):
+            changed = bytearray(raw)
+            changed[at] ^= 1
+            forged = prefix + "." + base64.urlsafe_b64encode(bytes(changed)).decode().rstrip("=")
+            envelope, result, text = self.search(continuation_token=forged)
+            self.assertEqual((envelope["error"], result, text), (refused, None, None), at)
+        for forged in (token[:-4], token + "AAAA", "v2." + body):
+            envelope, result, _ = self.search(continuation_token=forged)
+            self.assertEqual((envelope["error"], result), (refused, None))
+        # Session B of the same principal is refused; A's own continuation then serves the next page.
+        envelope, result, _ = self.search(self.session(), continuation_token=token)
+        self.assertEqual((envelope["error"], result), (refused, None))
+        envelope, second, _ = self.search(continuation_token=token)
+        self.assertIsNone(envelope["error"])
+        self.assertEqual(len(second["groups"]["exact"]), 1)
+        self.assertTrue(set(second["groups"]["exact"]).isdisjoint(first["groups"]["exact"]))
+
+
+
+class HostFindingsStayOwnerOnly(test_increment11e_db.RetrievalFixture):
+    def greeting(self, transmitter):
+        import io
+        import os
+
+        from upms import daemon, protocol
+
+        wire = io.BytesIO()
+        protocol.write_frame(wire, {"op": "hello", "owner_credential": self.secret["owner"].hex(),
+                                    "transmitter_credential": self.secret[transmitter].hex()})
+        wire.seek(0)
+        response = io.BytesIO()
+        self.d.serve(daemon.Connection(self.d, daemon.Peer(os.getpid(), os.geteuid(), os.getegid())), wire, response)
+        return response.getvalue()
+
+    def test_HC_1_f_no_agent_facing_tool_result_carries_a_host_finding(self):
+        from upms import hostcheck
+        from .test_session_capture import NONE, fields
+
+        marks = ("hcfixturewarnsummary", "hcfixturewarnaction", "hcfixtureunknownsummary", "hcfixtureunknownaction",
+                 "hcfixturedetail")
+        report = {"run": {"checker_sha256": "fixture", "python": "3.12", "time": "2040-01-01T00:00:00+00:00"},
+                  "findings": [hostcheck.checker.finding("swap", "WARN", marks[0], marks[4], marks[1]),
+                               hostcheck.checker.finding("coredump", "UNKNOWN", marks[2], marks[4], marks[3])]}
+        self.d.host_checks._publish(report)
+        self.assertEqual(self.ok(self.connection("cli"), "status")["hostcheck"]["warnings"], 1)
+        server, wire, _ = self.mcp_server()
+        replies = []
+
+        called = set()
+
+        def rpc(method, params):
+            if method == "tools/call":
+                called.add(params["name"])
+            reply = self.rpc(server, wire, method, params)
+            replies.append(json.dumps(reply))
+            return reply
+
+        def call(tool, **args):
+            reply = rpc("tools/call", {"name": "upms_" + tool, "arguments": args})
+            parts = [part["text"] for part in reply["result"]["content"]]
+            envelope = json.loads(parts[0])
+            self.assertIsNone(envelope["error"], (tool, envelope["error"]))
+            return json.loads(parts[1]) if len(parts) > 1 else envelope.get("result")
+
+        listed = rpc("tools/list", {})["result"]["tools"]
+        rpc("prompts/list", {})
+        term = word()
+        note = call("save_note", text=f"{term} host finding fixture note.", declarations=NONE)["revision_id"]
+        other = call("save_note", text=f"{term} second fixture note for lifecycle.", declarations=NONE)["revision_id"]
+        third = call("save_note", text=f"{term} third fixture note to delete.", declarations=NONE)["revision_id"]
+        call("save_checkpoint", **fields(), declarations=NONE)
+        call("add_rendering", of_revision=note, of_span=0, declarations=NONE,
+             edits=[{"insert_at": 0, "text": "Topic ", "link_ref": note, "basis": "fixture"}])
+        self.build()
+        self.build(tier="E2")
+        self.inst.projection.run()
+        call("expand", revision=note, detail="full")
+        call("explain_access", target=note)
+        offer = call("record_coordination", kind="commitment", key="hc fixture " + term, value="due soon",
+                     declarations=NONE)["key_offer"]
+        record = call("record_coordination", kind="commitment", key="hc fixture " + term, value="due soon",
+                      declarations=NONE, key_offer_ref=offer["offer_id"],
+                      key_choice={"new": {"label": "hc fixture " + term, "language": "en"}})["revision_id"]
+        call("close_coordination", revision=record, to_status="fulfilled", declarations=NONE)
+        for level in ("L0", "L1"):
+            call("get_overview", level=level)
+        call("get_context")
+        found = call("search", query_text=term)
+        self.assertTrue(found["groups"]["exact"])
+        call("discover")
+        corrected = call("correct", target_revision=other, replacement=f"{term} corrected fixture note.")["revision_id"]
+        call("suppress", target_revision=corrected)
+        call("lift_suppression", target_revision=corrected)
+        call("redact", event_revision=note, remove_spans=[{"byte_start": 0, "byte_end": len(term) + 1}])
+        logical, = self.sql("SELECT logical_id FROM canonical.record WHERE revision_id=%s", (third,))[0]
+        call("get_history", logical_id=logical)
+        call("get_evidence", item=third)
+        preview = call("delete_preview", targets=[third])
+        token = preview.get("confirmation_token") or preview["preview"]["confirmation_token"]
+        deletion = call("delete_confirm", confirmation_token=token)["deletion_id"]
+        call("deletion_status", deletion_id=deletion)
+        rpc("tools/call", {"name": "upms_cancel_deletion", "arguments": {"deletion_id": deletion}})
+        self.assertEqual(called, {tool["name"] for tool in listed})     # every agent-facing tool
+        replies.append(self.greeting("mcp").decode())
+        everything = "\n".join(replies)
+        self.assertEqual([mark for mark in marks if mark in everything], [])
+        self.assertNotIn("hostcheck", everything)
+        # The owner's own direct-entry status still carries them (positive control).
+        status = json.dumps(self.ok(self.connection("cli"), "status"))
+        self.assertTrue(all(mark in status for mark in (marks[0], marks[1], marks[2], marks[3])))
+
+
+# CH-2's frozen exceptions (F-A16C8R-02): every stored window whose bounds, or whose heading chain,
+# differ from F-STRUCT's, adjudicated once on 6 December 2026 by fixture and byte interval. A new
+# disagreement is not admitted by the test; it fails until it is adjudicated here.
+LAYOUT = "v1 bounds differ from F-STRUCT (CH-1, OQ29); the vector is still recomputed from the stored bytes"
+INSIDE = ("v2 bounds differ from F-STRUCT but lie inside one region of the D4 0.79 reference structure;"
+          " the heading chain is derived from the source text over the stored interval")
+CROSSING = ("unqualified: the stored window crosses a region boundary of the D4 0.79 reference structure"
+            " (CH-1, OQ29); its chain is pinned as recorded, not derived")
+HEADING = ("unqualified: the D4 0.79 reference and production's earlier reading recognize different headings"
+           " over this interval (CH-1, OQ29); its chain is pinned as recorded, not derived")
+REFERENCE = "reference"
+CH2_EXCEPTIONS = {
+    ('section_with_fence', 2, 21, 56): (REFERENCE, INSIDE),
+    ('section_with_fence', 2, 56, 72): (('Setup',), CROSSING),
+    ('underlined_heading', 2, 0, 17): ((), CROSSING),
+    ('underlined_heading', 2, 17, 37): (('plan',), HEADING),
+    ('contained_fences', 2, 8, 36): (REFERENCE, INSIDE),
+    ('contained_fences', 2, 36, 87): ((), CROSSING),
+    ('space_before_heading', 2, 0, 3): ((), HEADING),
+    ('space_before_heading', 2, 3, 14): (REFERENCE, INSIDE),
+    ('invalid_definition', 2, 0, 10): ((), HEADING),
+    ('invalid_definition', 2, 10, 22): (('Heading',), HEADING),
+    ('list_after_quote', 2, 0, 16): ((), CROSSING),
+    ('next_item', 2, 0, 12): ((), CROSSING),
+    ('windows', 1, 447, 702): (None, LAYOUT),
+    ('windows', 1, 669, 900): (None, LAYOUT),
+    ('windows', 2, 447, 702): (REFERENCE, INSIDE),
+    ('windows', 2, 669, 900): (REFERENCE, INSIDE),
+    ('windows_after_spaces', 1, 450, 705): (None, LAYOUT),
+    ('windows_after_spaces', 1, 672, 903): (None, LAYOUT),
+    ('windows_after_spaces', 2, 450, 705): (REFERENCE, INSIDE),
+    ('windows_after_spaces', 2, 672, 903): (REFERENCE, INSIDE),
+    ('shortened_window', 1, 746, 865): (None, LAYOUT),
+    ('shortened_window', 2, 746, 865): (REFERENCE, INSIDE),
+    ('chinese_brackets', 2, 0, 786): (REFERENCE, INSIDE),
+    ('chinese_brackets', 2, 786, 1095): (REFERENCE, INSIDE),
+    ('list_before_table', 2, 0, 20): ((), CROSSING),
+    ('list_before_table_fence', 2, 0, 34): ((), CROSSING),
+    ('escaped_pipe_first', 2, 0, 18): (REFERENCE, INSIDE),
+    ('escaped_pipe_first', 2, 18, 36): (('pipe | either',), HEADING),
+    ('escaped_pipe_last', 2, 0, 17): (REFERENCE, INSIDE),
+    ('escaped_pipe_last', 2, 17, 35): (('pipe | either',), HEADING),
+    ('escaped_pipe_outside', 2, 0, 22): (REFERENCE, INSIDE),
+    ('escaped_pipe_outside', 2, 22, 40): (('pipe | either',), HEADING),
+    ('bare_header_english', 2, 0, 15): (REFERENCE, INSIDE),
+    ('bare_header_english', 2, 15, 25): (('Ready',), HEADING),
+    ('bare_header_chinese', 2, 0, 15): (REFERENCE, INSIDE),
+    ('bare_header_chinese', 2, 15, 26): (('就绪',), HEADING),
+    ('bare_header_aligned', 2, 0, 11): (REFERENCE, INSIDE),
+    ('bare_header_aligned', 2, 11, 21): (('Ready',), HEADING),
+    ('definition_before_signature', 2, 0, 26): (REFERENCE, INSIDE),
+    ('definition_before_signature', 2, 26, 47): (('[log]: /build/42',), CROSSING),
+    ('definition_before_signature', 2, 47, 84): (('CI bot',), HEADING),
+    ('definition_as_header_pipes', 2, 0, 16): (REFERENCE, INSIDE),
+    ('definition_as_header_pipes', 2, 16, 26): (('Ready',), HEADING),
+    ('definition_as_header_colon', 2, 0, 13): (REFERENCE, INSIDE),
+    ('definition_as_header_colon', 2, 13, 23): (('Ready',), HEADING),
+    ('definition_taken', 2, 0, 16): (('[r]: /u',), HEADING),
+    ('definition_then_item_text', 2, 0, 20): ((), CROSSING),
+    ('parsers_differ_0', 2, 0, 8): ((), CROSSING),
+    ('parsers_differ_2', 2, 0, 8): (REFERENCE, INSIDE),
+    ('parsers_differ_2', 2, 8, 22): (('--- | ---',), HEADING),
+    ('parsers_differ_5', 2, 0, 18): (REFERENCE, INSIDE),
+    ('parsers_differ_5', 2, 18, 32): (('--- | ---',), HEADING),
+}
+
+
+def reference_chain(text, start, end):
+    """The heading chain of the byte interval [start, end) of ``text`` from the reference structure
+    (D4 0.79 §9.7, `tests/reference_chunker.py`, which imports nothing from `upms`), or None when the
+    interval is not inside one of its regions."""
+    import regex
+
+    from . import reference_chunker as reference
+
+    byte_at = [0]
+    for char in text:
+        byte_at.append(byte_at[-1] + len(char.encode("utf-8")))
+    char_at = {byte: number for number, byte in enumerate(byte_at)}
+    low, high = char_at[start], char_at[end]
+    parsed = reference.structure(text)
+    if not any(left <= low and high <= right for left, right, _ in parsed.regions):
+        return None
+    visible = low + regex.match(r"\p{White_Space}*", text[low:high]).end()
+    return reference.heading_path(visible, high, parsed.headings, len(text))
+
+
+class FStructStorage(test_increment11e_db.RetrievalFixture):
+    """CH-2 over every F-STRUCT fixture, in three parts reported separately: the storage format
+    (chunk records of both versions hold numbers and identifiers only, no heading text), stored
+    version-1 vectors and stored version-2 vectors, each recomputed by an independent model run
+    from the stored window's own bytes (and, under version 2, an independently built header)."""
+
+    def test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text(self):
+        from pathlib import Path
+
+        import numpy as np
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        from upms import embedding
+        from upms.ids import is_id
+        from .fstruct import FIXTURES
+
+        fixtures = [fixture for fixture in FIXTURES if fixture.text]
+        revisions = {}
+        for fixture in fixtures:
+            raw = fixture.text.encode()
+            revisions[self.put(fixture.text, [(raw[lo:hi].decode(), "en", "Latn") for lo, hi in fixture.spans])] = fixture
+        model_dir = Path(self.jobs.model_directory)
+        tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = options.inter_op_num_threads = 1
+        model = ort.InferenceSession(str(model_dir / "model.onnx"), options, providers=["CPUExecutionProvider"])
+
+        def independent(text):
+            ids = np.array([tokenizer.encode(text).ids], dtype=np.int64)
+            hidden = model.run(None, {"input_ids": ids, "attention_mask": np.ones_like(ids),
+                                      "token_type_ids": np.zeros_like(ids)})[0][0]
+            pooled = hidden.astype(np.float64).mean(axis=0)
+            return (pooled / np.linalg.norm(pooled)).astype(np.float32)
+
+        def header(path):
+            # D4 §9.7 item 4: the channel and the heading path, at most 48 tokens, the path
+            # shortened from its root. Built here from F-STRUCT's own heading paths.
+            parts = list(path)
+            while parts:
+                built = "direct_entry | " + " > ".join(parts)
+                if len(tokenizer.encode(built, add_special_tokens=False).ids) <= 48:
+                    return built
+                self.assertGreater(len(parts), 1, "a single over-long heading: outside this fixture set")
+                parts.pop(0)
+            return "direct_entry"
+
+        def heading_path(fixture, loc):
+            # Never from production: F-STRUCT's hand-derived chunk with the stored bytes; else, for a
+            # frozen exception inside one reference region, the reference structure of the source
+            # text over the stored interval; else the frozen exception's recorded chain (unqualified).
+            key = (fixture.name, 2, loc.start, loc.end)
+            if key in CH2_EXCEPTIONS:
+                seen.add(key)
+                chain, reason = CH2_EXCEPTIONS[key]
+                if chain != REFERENCE:
+                    unqualified.append(reason)
+                    return chain, "unqualified"
+                chain = reference_chain(fixture.text, loc.start, loc.end)
+                self.assertIsNotNone(chain, ("not inside one reference region", key))
+                return chain, "reference"
+            chunk = [c for c in fixture.v2 if (c.byte_start, c.byte_end) == (loc.start, loc.end)]
+            self.assertEqual(len(chunk), 1, ("an unadjudicated v2 window", key))
+            return chunk[0].heading_path, "fstruct"
+
+        headings = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) >= 4}
+        short = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) < 4}
+        self.assertGreaterEqual(len(headings), 8)
+        seen, unqualified = set(), []
+        checked, shapes, sources = {1: 0, 2: 0}, set(), {"fstruct": 0, "reference": 0, "unqualified": 0}
+        for version in (1, 2):
+            with self.subTest(version=version):
+                self.build(tier="A", embedding_version=version)
+                rows = [(loc, vec) for loc, vec in self.rows(embedding.VERSIONS[version], physical=True)
+                        if loc.revision in revisions]
+                self.assertEqual({loc.revision for loc, _ in rows}, {r for r, f in revisions.items()
+                                                                       if (f.v1 if version == 1 else f.v2)})
+                for loc, vector in rows:
+                    # Storage format: no heading text, then only identifiers, numbers and the representation.
+                    dumped = json.dumps(loc.data(), ensure_ascii=False)
+                    self.assertEqual([h for h in headings if h in dumped], [])
+                    leaves = list(loc.data())
+                    while leaves:
+                        value = leaves.pop()
+                        if isinstance(value, (list, tuple)):
+                            leaves.extend(value)
+                            continue
+                        self.assertTrue(value is None or type(value) is int or value in ("original", "rendering")
+                                        or (isinstance(value, str) and is_id(value)),
+                                        f"record leaf of {type(value).__name__}, {len(str(value))} characters,"
+                                        f" heading text: {value in headings or value in short}")
+                    fixture = revisions[loc.revision]
+                    text = fixture.text.encode()[loc.start:loc.end].decode()
+                    if version == 1:
+                        # The model's output for "query: " and the stored window's own bytes. A
+                        # window layout that differs from F-STRUCT is CH-1's open question (OQ29).
+                        chunk = fixture.v1[loc.chunk]
+                        if (loc.start, loc.end) != (chunk.byte_start, chunk.byte_end):
+                            key = (fixture.name, 1, loc.start, loc.end)
+                            self.assertEqual(CH2_EXCEPTIONS.get(key), (None, LAYOUT), ("an unadjudicated v1 window", key))
+                            seen.add(key)
+                        model_input = "query: " + text
+                    else:
+                        path, source = heading_path(fixture, loc)
+                        sources[source] += 1
+                        shapes.add((len(path), loc.region > 0, len(loc.spans) > 1))
+                        model_input = "passage: " + header(path) + "\n" + text
+                    self.assertTrue(np.array_equal(vector, independent(model_input)), (fixture.name, version, loc.chunk))
+                    checked[version] += 1
+        # Every frozen exception was met, so none is stale; the derived ones were the reference's.
+        self.assertEqual(seen, set(CH2_EXCEPTIONS))
+        self.assertEqual(sources["reference"], sum(1 for chain, _ in CH2_EXCEPTIONS.values() if chain == REFERENCE))
+        # Every stored window of both versions was recomputed, over more than one F-STRUCT shape.
+        self.assertGreaterEqual(checked[1], sum(1 for fixture in fixtures if fixture.v1))
+        self.assertGreaterEqual(checked[2], sum(1 for fixture in fixtures if fixture.v2))
+        self.assertGreaterEqual(len(shapes), 4, shapes)
+        self.assertGreater(sources["fstruct"], 30)
+        print(f"CH-2 vectors checked: v1 {checked[1]} ({sum(1 for k in seen if k[1] == 1)} frozen layout exceptions);"
+              f" v2 {checked[2]}: {sources['fstruct']} with F-STRUCT's heading chain, {sources['reference']} with the"
+              f" chain derived from the reference structure over the stored interval, {sources['unqualified']}"
+              f" unqualified with a pinned recorded chain ({unqualified.count(CROSSING)} crossing a reference region,"
+              f" {unqualified.count(HEADING)} with headings the readings recognize differently); v2 shapes"
+              f" (path depth, region>0, spans>1) {sorted(shapes)}", flush=True)
