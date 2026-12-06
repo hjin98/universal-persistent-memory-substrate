@@ -115,6 +115,7 @@ MIGRATIONS: tuple[Migration, ...] = (
               maintenance_on_upgrade_only=True),
     Migration(41, "unknown_observed_time", "ddl", sql_file="0041_unknown_observed_time.sql"),
     Migration(43, "observed_time_precision", "ddl", sql_file="0043_observed_time_precision.sql"),
+    Migration(44, "manifest_exclusions", "ddl", sql_file="0044_manifest_exclusions.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 

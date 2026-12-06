@@ -151,6 +151,32 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
     except UpmsError:
         result.unavailable = "index_key"
         return result
+
+    def protected_body(segment, fresh=False):
+        nonlocal current
+        if fresh or current is None or lexical.statement_milliseconds(current.deadline, jobs.clock) < 1:
+            current = None
+            current = _checked_key(jobs, conn, tenant, scope, ready, fresh=fresh)
+        lease = current if segment.key_version == ready[0] else jobs.index_key(
+            conn, scope, segment.key_version, fresh=fresh)
+        with lexical.statement_deadline(conn, min(lease.deadline, current.deadline), jobs.clock):
+            row = conn.execute(
+                "SELECT b.postings, b.summary, b.statistics FROM serving.e2_body b"
+                " WHERE b.tenant_id = %s AND b.scope_id = %s AND b.segment_id = %s",
+                (tenant, scope, segment.identity)).fetchone()
+        return row, lease
+
+    def body_with_renewal(segment):
+        nonlocal current
+        try:
+            return protected_body(segment), None
+        except UpmsError as exc:
+            if exc.fields.get("reason") not in ("key_deadline", "key_statement_timeout"):
+                raise
+        current = None
+        halt = stop(result.satisfied) if stop is not None else None
+        return (None, halt) if halt is not None else (protected_body(segment, fresh=True), None)
+
     assigned, uncovered = index.coverage(snapshot.spans, segments, eq.VERSION)
     delta = {s.ref for s in uncovered}
     for segment in segments:
@@ -164,17 +190,16 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
         if halt is not None:
             result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt)
             continue
+        lease = None
         try:
             if segment.version != eq.VERSION:
                 raise UpmsError("payload_unavailable", reason="extractor_version")
-            if jobs.clock() >= current.deadline:
-                current = _checked_key(jobs, conn, tenant, scope, ready)
-            lease = current if segment.key_version == ready[0] else jobs.index_key(conn, scope, segment.key_version)
-            bindings = (tenant, scope, segment.identity)
-            with lexical.statement_deadline(conn, min(lease.deadline, current.deadline), jobs.clock):
-                row = conn.execute(
-                    "SELECT b.postings, b.summary, b.statistics FROM serving.e2_body b"
-                    " WHERE b.tenant_id = %s AND b.scope_id = %s AND b.segment_id = %s", bindings).fetchone()
+            stored, halt = body_with_renewal(segment)
+            if halt is not None:
+                result.parts[segment.identity] = index.Part("unevaluated", len(spans), halt)
+                continue
+            row, lease = stored
+            del stored
             if row is None:
                 raise UpmsError("payload_unavailable", reason="body_missing")
             # Each posting is authorized by the eligible canonical span in this snapshot.
@@ -232,9 +257,9 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
     return result
 
 
-def _checked_key(jobs, conn, tenant, scope, ready):
+def _checked_key(jobs, conn, tenant, scope, ready, *, fresh=False):
     version, check = ready
-    lease = jobs.index_key(conn, scope, version)
+    lease = jobs.index_key(conn, scope, version, fresh=True) if fresh else jobs.index_key(conn, scope, version)
     if not hmac.compare_digest(index.key_check(lease.use(jobs.clock), tenant, scope, version, "E2"), check):
         raise UpmsError("payload_unavailable", reason="index_key")
     return lease

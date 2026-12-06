@@ -1781,6 +1781,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
     detail = served_layer(args.get("detail"), ("index",), "index")
     max_content, task_ref = args.get("max_content"), args.get("task_ref")
     continuation = args.get("continuation_token")
+    if continuation is not None and "plan_ref" in args:
+        raise _invalid("plan_ref")
     if "escalate" in args and (args["escalate"] is not True or args.get("plan_ref") is None or continuation is not None):
         raise _invalid("escalate")
     minimum = args.get("min_position")
@@ -1815,7 +1817,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         if floor is not None and floor.position > bound:
             raise UpmsError("position_unsatisfied", reason="restart_required", reached=tokens.issue(
                 server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
-                scopes=list(token.scopes), position=bound))
+                scopes=list(token.scopes), position=bound, compact=True))
         start, answered, expected, unknown = (page["e"], page["s"]), page["n"], page.get("f"), page.get("u", False)
         cursor = tuple(page["c"]) if page.get("c") is not None else None
         first_block, owed, unserved, partial = page.get("b"), "q" in page, "x" in page, "y" in page
@@ -1856,7 +1858,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                 if floor.position > reached:
                     raise UpmsError("position_unsatisfied", reached=tokens.issue(
                         server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
-                        scopes=sorted(scopes), position=reached))
+                        scopes=sorted(scopes), position=reached, compact=True))
             refined = _refined(conn, tenant, caller, args.get("refines_plan"))
             extra = dict(inherited or {})
             if refined is not None:
@@ -1963,7 +1965,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             if floor is not None and floor.position > reached:
                 raise UpmsError("position_unsatisfied", reached=tokens.issue(
                     server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
-                    scopes=sorted(outcome.scopes), position=reached))
+                    scopes=sorted(outcome.scopes), position=reached, compact=True))
             try:
                 outcome.capture_gaps = _capture_gaps(conn, tenant, caller, outcome, deadline)
             except MetadataBudget:
