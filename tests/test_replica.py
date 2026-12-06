@@ -785,7 +785,7 @@ class ReplicaMarkerLogic(unittest.TestCase):
             target = backup._check_target({"target_id": new_id(), "class": "local", "policy": "single",
                                            "locator": {"path": root}})
             identity = target["target_id"]
-            writer = SimpleNamespace(instance="fixture-1", transfer=None, rclone="unused",
+            writer = SimpleNamespace(instance="fixture-1", transfer=None, rclone="unused", hook=None,
                                      _history=lambda _: ({identity: {backup.physical_place(target, None)}},
                                                          {identity: {backup._binding(target)}}),
                                      copies=lambda: [])

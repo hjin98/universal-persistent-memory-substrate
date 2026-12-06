@@ -170,9 +170,9 @@ TOOLS = [
 _LIFECYCLE_FIELDS = {
     "correct": ("target_revision", {"replacement": {},
                                     "retraction": {"type": "boolean"},
-                                    "language_tag": {"type": "object", "required": ["span", "tag"],
-                                                     "properties": {"span": {"type": "integer"},
-                                                                    "tag": {"type": "string"}}}}),
+                                    # Field types are checked by upmsd; naming them here would put
+                                    # configuration 2 over the 2,000-token tool budget (CM-7).
+                                    "language_tag": {"type": "object", "required": ["span", "tag"]}}),
     "redact": ("event_revision", {"remove_spans": {"type": "array", "items": {
         "type": "object", "properties": {"byte_start": {"type": "integer"}, "byte_end": {"type": "integer"}},
         "required": ["byte_start", "byte_end"]}}}),
