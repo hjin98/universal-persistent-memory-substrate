@@ -228,6 +228,20 @@ class NativeScanControls(unittest.TestCase):
         self.assertEqual(scan.counts, [(1, 0), (0, 1), (1, 0), (1, 0)])
         self.assertEqual((scan.expected, scan.scanned, scan.failures), (4 * self.block, 4 * self.block, []))
 
+    def test_Q4_6_a_key_in_a_mapping_tail_shorter_than_the_lookahead_is_counted_once(self):
+        # The last block's read reaches the mapping's end while the remaining length lies strictly
+        # between ``block`` and ``block + longest``: the key starting in that tail belongs to the next
+        # block alone, though the previous block's lookahead also holds it.
+        block, key, longer = self.block, fresh_key(), unigram_key("w" + "0" * 20)
+        longest, tail = len(longer), block + len(key) + 4
+        self.assertTrue(block < tail < block + longest)
+        planted = Planted(2 * block)
+        self.addCleanup(planted.close)
+        planted.plant(block + 2, key, before=0)
+        scan = native_hits([key, longer], block=block, regions=[(planted.low, planted.low + tail)])
+        self.assertEqual(scan.counts, [(1, 0), (0, 0)], "a key in the mapping tail counted other than once")
+        self.assertEqual((scan.expected, scan.scanned, scan.failures), (tail, tail, []))
+
     def test_Q4_6_a_standalone_key_at_an_internal_boundary_of_the_whole_process_scan(self):
         block = 64 << 20  # the default block, over every writable mapping
         planted = Planted(block + (1 << 16))

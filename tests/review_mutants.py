@@ -6852,3 +6852,14 @@ MUTANTS += [
        "                    pass\n")],
      ["test_Q4_6_model_construction_fails_closed_and_publishes_nothing_without_working_cache_hooks"]),
 ]
+
+
+# Increment 16c-8d round five (Astra's fourth review: the mapping-tail double count's regression control).
+MUTANTS += [
+    ("c16c8d_r5_scan_tail_double_count", "Q4-6 a key in a mapping tail shorter than the lookahead is counted"
+     " once (F-A16C8T-02, fourth-review limit)",
+     "../tests/test_increment16c8d.py",
+     [("limit = min(len(data) - len(codes) + 1, owned)",
+       "limit = min(len(data) - len(codes) + 1, block if at + size < high else len(data))")],
+     ["test_Q4_6_a_key_in_a_mapping_tail_shorter_than_the_lookahead_is_counted_once"]),
+]
