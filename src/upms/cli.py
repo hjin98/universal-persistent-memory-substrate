@@ -575,6 +575,9 @@ def main(argv: list[str] | None = None) -> int:
     _restore_args(sub)
     keys = sub.add_parser("keys").add_subparsers(dest="action", required=True)
     keys.add_parser("rotate-scope").add_argument("--scope")
+    rotate = keys.add_parser("rotate-index")
+    rotate.add_argument("--scope")
+    rotate.add_argument("--request-id")
     p = sub.add_parser("rebuild")
     p.add_argument("--tier", choices=["E1", "E2", "A"], required=True)
     a = ap.parse_args(argv)
@@ -623,7 +626,12 @@ def main(argv: list[str] | None = None) -> int:
             elif a.cmd == "restore":
                 return _restore_owner(cl, a)
             elif a.cmd == "keys":
-                result = cl.call("scope_key_rotate", **({"scope": a.scope} if a.scope is not None else {}))
+                scope = {"scope": a.scope} if a.scope is not None else {}
+                if a.action == "rotate-index":
+                    request = a.request_id or new_id()
+                    result = {"request_id": request, **cl.call("index_key_rotate", request_id=request, **scope)}
+                else:
+                    result = cl.call("scope_key_rotate", **scope)
                 print(json.dumps(result, sort_keys=True))
             elif a.cmd == "save-checkpoint":
                 try:

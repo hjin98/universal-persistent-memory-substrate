@@ -147,11 +147,12 @@ class Instance:
         self.failpoints = failpoints or delivery.Failpoints()
         self.index_jobs = IndexJobs(self.committer, self.store, model_directory=cfg.embedding_model_dir,
                                     hook=lambda name: self.failpoints.hit(name),
-                                    served=embedding.VERSIONS[retrieval.served_embedding(cfg)])
+                                    served=embedding.VERSIONS[retrieval.served_embedding(cfg)],
+                                    segment_cache_bytes=cfg.segment_cache_bytes)
         embedding.serve(cfg.tenant, self.index_jobs.served)
         if cfg.embedding_model_dir is not None:
             self.committer.label_model = embedding.LocalModel(cfg.embedding_model_dir)
-        self.projection = overview.consumer(self.committer)
+        self.projection = overview.consumer(self.committer, self.store)
         self.index_outbox = outbox.index_consumer(self.index_jobs)
         # Reference tokens from the pinned encoding file; without it no agent-facing result can be
         # sized, so none is released (reading I-74).
@@ -328,6 +329,8 @@ class Instance:
         return row is not None and row[1] == self.cfg.digest
 
     def close(self) -> None:
+        self.index_jobs.segment_cache.close()
+        self.committer.key_cache.close()
         self.committer.close()
 
 
@@ -782,6 +785,16 @@ class Connection:
         if set(args) - {"scope"} or scope != self._home_scope():
             raise UpmsError("not_found_or_unauthorized")
         return inst.archives.rotate(scope)
+
+    def op_index_key_rotate(self, args):
+        inst = self._backup_owner()
+        scope = args.get("scope", self._home_scope())
+        request = args.get("request_id")
+        if set(args) - {"scope", "request_id"} or not is_id(request):
+            raise UpmsError("plan_invalid", reason="index_rotation")
+        if scope != self._home_scope():
+            raise UpmsError("not_found_or_unauthorized")
+        return inst.index_jobs.rotate(scope, request)
 
     def _backup_reauthenticate(self, args):
         if self.transmitter_name != "cli" or self.session_id is not None:
@@ -1776,6 +1789,7 @@ OPERATIONS = {
     "backup_kit": (("cli",), Connection.op_backup_kit),
     "backup_config_set": (("cli",), Connection.op_backup_config_set),
     "scope_key_rotate": (("cli",), Connection.op_scope_key_rotate),
+    "index_key_rotate": (("cli",), Connection.op_index_key_rotate),
     "ping": (TRANSMITTERS, Connection.op_ping),
     "index_schedule": (("indexer",), Connection.op_index_schedule),
     "index_begin": (("indexer",), Connection.op_index_begin),
@@ -1924,6 +1938,7 @@ class Daemon:
         _log("serving", configured=self._configured)
         threading.Thread(target=self._expire_staging, daemon=True).start()
         threading.Thread(target=self._project_hubs, daemon=True).start()
+        threading.Thread(target=self._refresh_segments, daemon=True).start()
         threading.Thread(target=self._detect_deferred_languages, daemon=True).start()
         if hasattr(self.instance.committer, "label_model"):
             threading.Thread(target=self._embed_labels, daemon=True).start()
@@ -1985,6 +2000,13 @@ class Daemon:
                 _log("purge_retry", kind=type(error).__name__)
                 if self._stop.wait(1):
                     return
+
+    def _refresh_segments(self):
+        while not self._stop.wait(1):
+            try:
+                self.instance.index_jobs.refresh_segments()
+            except (UpmsError, psycopg.Error) as error:
+                _log("segment_refresh_retry", kind=type(error).__name__)
 
     def _project_hubs(self) -> None:
         from . import referents

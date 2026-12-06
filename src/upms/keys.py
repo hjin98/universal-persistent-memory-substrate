@@ -490,7 +490,9 @@ def _derived_in_use(conn, tenant, kind, subject, version):
             "SELECT 1 FROM canonical.key_registry_entry WHERE tenant_id = %s AND scope = %s"
             " AND index_key_version = %s AND identifier_hmac IS NOT NULL LIMIT 1",
         ))
-    # This build projects hubs at read time and stores neither hub bodies nor their keys.
+    if kind == "scope_hub":
+        return conn.execute("SELECT 1 FROM serving.hub_line WHERE tenant_id=%s AND scope_id=%s"
+                            " AND key_version=%s LIMIT 1", (tenant, subject, version)).fetchone() is not None
     return False
 
 
@@ -539,8 +541,15 @@ def _retirement_ready(conn, tenant, row, window):
     if kind == "unit_data":
         if unused is None:
             return False  # only the unit's completed live cleanup retires its data key
-    elif _derived_in_use(conn, tenant, kind, subject, version):
+    elif (_derived_in_use(conn, tenant, kind, subject, version)
+          or _disabled_standby_hold(window, created, destroyed, ())):
         return False
+    if kind != "unit_data" and conn.execute(
+            "SELECT 1 FROM pg_stat_activity a JOIN canonical.key_inventory k ON k.tenant_id=%s"
+            " AND (k.key_id,k.key_version)=(%s,%s) WHERE a.datname=current_database()"
+            " AND a.pid<>pg_backend_pid() AND age(a.backend_xmin)>=age(k.xmin) LIMIT 1",
+            (tenant, key, version)).fetchone():
+        return False  # A live read can still see the old catalog and wrapped version through MVCC.
     if (_staging_holding(conn, tenant, created, destroyed)
             or _archive_copies_holding(conn, tenant, created, destroyed)):
         return False
@@ -566,8 +575,19 @@ def retirement_plan(conn, tenant, after):
         return [], after
     rows = _retirement_batch(conn, tenant, after)
     window = custody_window(conn, tenant) if rows else None
-    ready = [row[:2] for row in rows if (row[2] == "unit_data" and row[5] is not None and row[7] is None)
-             or _retirement_ready(conn, tenant, row, window)]
+    ready = []
+    for row in rows:
+        key, version, kind, subject, _, unused, _, removed = row
+        if removed is None:
+            # Clear unused wrappers before the next backup so that new copies
+            # cannot indefinitely add custody to a retired version.
+            unused_live = unused is not None if kind == "unit_data" else not _derived_in_use(
+                conn, tenant, kind, subject, version)
+            if unused_live:
+                ready.append((key, version))
+                continue
+        if _retirement_ready(conn, tenant, row, window):
+            ready.append((key, version))
     return ready, rows[-1][:2] if len(rows) == RETIRE_BATCH else ("", 0)
 
 
@@ -612,6 +632,11 @@ def destroy_retired(txn, *, after=("", 0), planned=None):
         (ids, versions, tenant)).fetchall()
     window = custody_window(conn, tenant) if candidates else None
     for row in candidates:
+        key, version, kind, subject, _, _, _, removed = row
+        if kind != "unit_data" and removed is None and not _derived_in_use(conn, tenant, kind, subject, version):
+            conn.execute("UPDATE canonical.key_inventory SET wrapped_key=''::bytea, wrapped_removed_position=%s"
+                         " WHERE key_id=%s AND key_version=%s", (txn.position, key, version))
+            row = (*row[:-1], txn.position)
         if not _retirement_ready(conn, tenant, row, window):
             continue
         key, version, _, subject, _, _, wrapper, destroyed = row

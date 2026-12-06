@@ -489,11 +489,13 @@ def tree_digest(src: str) -> str:
 
 
 def run_suite(src: str, modules: tuple[str, ...] = ()) -> tuple[bool, int, list[str], str]:
-    env = {**os.environ, "PYTHONPATH": f"{src}{os.pathsep}{ROOT}", "PYTHONDONTWRITEBYTECODE": "1"}
-    native_fixture = Path(src).parent / "tools" / "egress"
+    overlay = Path(src).parent
+    root = overlay if (overlay / "tests").is_dir() else Path(ROOT)
+    env = {**os.environ, "PYTHONPATH": f"{src}{os.pathsep}{root}{os.pathsep}{ROOT}", "PYTHONDONTWRITEBYTECODE": "1"}
+    native_fixture = overlay / "tools" / "egress"
     if native_fixture.is_dir():
         env["UPMS_MUTANT_EGRESS_TOOLS"] = str(native_fixture)
-    p = subprocess.run([sys.executable, "-m", "tests", *modules], cwd=ROOT, env=env, capture_output=True,
+    p = subprocess.run([sys.executable, "-m", "tests", *modules], cwd=root, env=env, capture_output=True,
                        text=True, timeout=900)
     out = p.stdout + p.stderr
     ran = _RAN.search(out)
@@ -2234,7 +2236,7 @@ def check_anchors(src: str | Path, definitions=None) -> bool:
 # Increment 13b, correction, suppression, redaction and history.
 MUTANTS += [
     ("c13b_fence_unsent", "T02(a), I-2(b), X15: fence the right before acknowledging", "upms/lifecycle.py",
-     [('release.fence(txn, [scope], principal).cutoff', '{}')],
+     [('release.fence(txn, [scope], principal, hub_revisions=[target]).cutoff', '{}')],
      ["test_T02a_I2b_X15_unsent_release_revoked_and_bytes_absent"]),
     ("c13b_wait_for_sending", "T02(b–d), X15: await sending and uncertain rights", "upms/lifecycle.py",
      [('        release.wait_for_senders(self.committer, cutoff)', '        return')],
@@ -2249,7 +2251,7 @@ MUTANTS += [
        'archive_state != "active"')],
      ["test_SUPP1_context_overview_history_expand_lift_and_retry"]),
     ("c13b_explicit_fence", "SUPP-1: explicit recall retains its send right", "upms/lifecycle.py",
-     [('proactive_only=True).cutoff', 'proactive_only=False).cutoff')],
+     [('principal, proactive_only=True,', 'principal, proactive_only=False,')],
      ["test_SUPP1_explicit_committed_release_keeps_its_send_right"]),
     ("c13b_suppression_lift", "SUPP-1: lifting restores proactive visibility", "upms/lifecycle.py",
      [('state["state"] = "active" if active else "lifted"', 'state["state"] = "active"')],
@@ -4511,6 +4513,9 @@ def main(out: str) -> int:
             shutil.copytree(src, os.path.join(work, "src"), ignore=shutil.ignore_patterns("__pycache__"))
             if rel.startswith("../tools/egress/"):
                 shutil.copytree(Path(ROOT) / "tools" / "egress", Path(work) / "tools" / "egress")
+            if rel.startswith("../tests/"):
+                shutil.copytree(Path(ROOT) / "tests", Path(work) / "tests",
+                                ignore=shutil.ignore_patterns("__pycache__", "review_mutants_result_*.md"))
             path = os.path.join(work, "src", rel)
             text = open(path).read()
             for a, b in edits:
@@ -5314,11 +5319,11 @@ MUTANTS += [
      [("OR backend_xid IS NOT NULL", ""), ("relfrozenxid <> own::xid AND", "false AND")],
      ["test_F01_base_custody_stage_statistics_and_idle_writer"]),
     ("c16c5_r1_restore_old_exclusion_proof", "F-01: an old archive cannot reinstate obsolete exclusion proof",
-     "upms/restore.py", [("        if archive_version < migrate.PHYSICAL_CUSTODY_SCHEMA:", "        if False:")],
+     "upms/restore.py", [("        if archive_version < migrate.HUB_CUSTODY_SCHEMA:", "        if False:")],
      ["test_F01_old_archive_does_not_restore_an_incomplete_exclusion_proof"]),
     ("c16c5_r1_fresh_catalogue_inherits_legacy_guard", "F-01: fresh schemas need no legacy-catalogue cleanup",
-     "upms/db/migrate.py", [("              maintenance_on_upgrade_only=True),",
-                             "              maintenance_on_upgrade_only=False),")],
+     "upms/db/migrate.py", [("              maintenance_on_upgrade_only=True),\n    Migration(33,",
+                             "              maintenance_on_upgrade_only=False),\n    Migration(33,")],
      ["test_F01_fresh_schema_has_no_legacy_catalogue_to_rewrite"]),
     ("c16c5_r1_unbounded_retirement", "F-02: inspect one bounded page of pending keys",
      "upms/keys.py", [("RETIRE_BATCH = 64", "RETIRE_BATCH = 65536")],
@@ -5376,9 +5381,9 @@ MUTANTS += [
      [('            assigned.update(owned)', '            if ranges is None:\n                assigned.update(owned)')],
      ['test_F01_split_commit_has_no_delta_after_bounded_append']),
     ('c16c_r1_a_population_per_piece', 'F-01: compute the A population once per scope query', 'upms/similarity.py',
-     [('yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible, surviving)',
-       'yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible, '
-       'eligible_spans(conn, tenant, scope, segment.last))')],
+     [('yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query)',
+       'yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, '
+       'eligible_spans(conn, tenant, scope, segment.last), timing, stop, query)')],
      ['test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads']),
     ('c16c_r1_reembed_indexed_inputs', 'F-02: append consumes only uncovered inputs', 'upms/index_jobs.py',
      [('                        used = serving', '                        used = ()')],
@@ -5524,8 +5529,6 @@ MUTANTS += [
        '"--data-dir"')],
      ['test_HC1c_upmsd_startup_and_on_demand_are_confined_from_exec']),
 ]
-
-
 
 MUTANTS += [
     ("c16c_r1_shadow_rebuild_triggers_served_rebuild", "F-12: building a shadow version leaves served work unchanged",
@@ -5787,7 +5790,7 @@ MUTANTS += [
      [('        key = locator.revision, locator.chunk', '        key = locator.revision, locator.chunk, locator.rendering')],
      ['test_TOPK_1_V30_best_vector_per_chunk_matches_full_scan']),
     ('c16c6a_r2_redaction_quotes', 'T64 L0 skips excerpts for relayed and external material', 'upms/overview.py',
-     [('if detail != "index" and set(classes) <= {"A", "M"}:', 'if detail != "index":')],
+     [('quotes = set(classes) <= {"A", "M"}', 'quotes = True')],
      ['test_T64_V39_l0_quotes_authored_text_and_holds_relayed_text_to_locators']),
 ]
 
@@ -5833,6 +5836,152 @@ MUTANTS += [
      [('owe = outcome.proposals_owed and extra.get("c") is None', 'owe = False')],
      ["test_Q3_4_shrunk_first_window_releases_each_owed_proposal_once"]),
 ]
+
+MUTANTS += [
+    ("c16c7_early_exact_cutover", "ENC-1(d) wait for both target tiers", "upms/index_jobs.py",
+     [('        if not (e1 and e2):\n            return "staged"', '        if not (e1 or e2):\n            return "staged"')],
+     ["test_ENC1_atomic_index_rotation_rebuild_resumes_and_pins_live_search"]),
+    ("c16c7_drop_crash_checkpoint", "ENC-1(d) cutover rollback and worker resume", "upms/index_jobs.py",
+     [('            self.hook("index_rotation.mid_publish")', '            pass')],
+     ["test_ENC1_atomic_index_rotation_rebuild_resumes_and_pins_live_search"]),
+    ("c16c7_reuse_predecessor_key", "ENC-1(d) rebuilt terms use the actual target key", "upms/index_jobs.py",
+     [('return self._lease(_key_row(conn, self.tenant, "scope_index", scope, version),',
+       'return self._lease(_key_row(conn, self.tenant, "scope_index", scope, min(version, 1)),')],
+     ["test_ENC1_atomic_index_rotation_rebuild_resumes_and_pins_live_search"]),
+    ("c16c7_destroy_despite_backup", "ENC-1(k) physical backup holds retired keys", "upms/keys.py",
+     [('        (tenant, created, destroyed, destroyed, sorted(attested))).fetchone() is None',
+       '        (tenant, created, destroyed, destroyed, sorted(attested))).fetchone() is not None')],
+     ["test_ENC1_index_retirement_waits_for_last_backup"]),
+    ("c16c7_hub_not_rotated", "ENC-1(k) hub lines move to the new key", "upms/index_jobs.py",
+     [("        hub_storage.rotate(txn, scope)\n", "")],
+     ["test_ENC1_hub_lines_rekey_before_retirement_and_scope_barrier_drops_keys"]),
+    ("c16c7_unbounded_plaintext", "ENC-1(e) resident decrypted byte budget", "upms/segment_cache.py",
+     [("self.clock, self.limit = clock, limit", "self.clock, self.limit = clock, 2**63")],
+     ["test_ENC1_byte_limit_and_idle_expiry"]),
+    ("c16c7_access_renews_plaintext", "ENC-1(e) hits preserve unwrap time", "upms/segment_cache.py",
+     [("                self._entries.move_to_end(identity)", "                entry.unwrapped_at = self.clock()\n"
+                                                              "                self._entries.move_to_end(identity)")],
+     ["test_ENC1_cache_hit_expiry_late_decryption_and_shutdown"]),
+    ("c16c7_late_plaintext", "ENC-1(e) discard a decryption that finishes after expiry", "upms/similarity.py",
+     [("lease.deadline - crypto.KEY_CACHE_SECONDS, size, tuple(rows)", "jobs.clock(), size, tuple(rows)")],
+     ["test_ENC1_cache_hit_expiry_late_decryption_and_shutdown"]),
+    ("c16c7_skip_plaintext_barrier", "ENC-1(e) invalidate affected A bodies", "upms/release.py",
+     [("            committer.fence_segment_cache(txn.conn, scope, epoch, segments)", "            pass")],
+     ["test_ENC1_selective_barrier_removes_resident_copy_and_derived_key"]),
+    ("c16c7_skip_scope_key_barrier", "ENC-1(i) drop cached index and hub keys at barriers", "upms/release.py",
+     [("            committer.key_cache.drop_subject(scope)\n", "")],
+     ["test_ENC1_hub_lines_rekey_before_retirement_and_scope_barrier_drops_keys"]),
+    ("c16c7_skip_segment_key_barrier", "ENC-1(i) drop cached affected segment keys at barriers", "upms/release.py",
+     [("                committer.key_cache.drop_subject(ref)", "                pass")],
+     ["test_ENC1_selective_barrier_removes_resident_copy_and_derived_key"]),
+    ("c16c7_keep_cache_on_shutdown", "ENC-1(e,i) drop plaintext and keys at process shutdown", "upms/daemon.py",
+     [("        self.index_jobs.segment_cache.close()\n        self.committer.key_cache.close()\n", "")],
+     ["test_ENC1_cache_hit_expiry_late_decryption_and_shutdown"]),
+    ("c16c7_inspection_in_prod", "S-7 production package omits cache introspection", "upms/daemon.py",
+     [('    "index_key_rotate": (("cli",), Connection.op_index_key_rotate),',
+       '    "index_key_rotate": (("cli",), Connection.op_index_key_rotate),\n'
+       '    "op_key_cache_inspect": (("cli",), Connection.op_ping),')],
+     ["test_S7_production_wheel_has_no_cache_introspection"]),
+    ("c16c7_missing_decrypt_timing", "ENC-1(e) the released plan times cold A decryptions", "upms/similarity.py",
+     [('timing["segments_decrypted_on_demand"] += 1', 'timing["segments_decrypted_on_demand"] += 0')],
+     ["test_ENC1_cache_hit_expiry_late_decryption_and_shutdown"]),
+    ("c16c7_key_hits_renew_unwrap", "ENC-1(i) derived keys keep their original KMS deadline", "upms/crypto.py",
+     [('return hit[1].key, hit[1].unwrapped_at', 'return hit[1].key, now')],
+     ["test_ENC1_hub_lines_rekey_before_retirement_and_scope_barrier_drops_keys"]),
+    ("c16c7_no_registry_rekey", "ENC-1(d) the coordination identifier remains keyed and unique", "upms/index_jobs.py",
+     [('        rekey_scope(txn, scope, version, lease)\n', '')],
+     ["test_ENC1_atomic_index_rotation_rebuild_resumes_and_pins_live_search"]),
+    ("c16c7_keep_rolled_back_cache_fence", "ENC-1(e) recover cache service after a rolled-back barrier",
+     "upms/committer.py",
+     [('                        self.segment_cache.reconcile(scope, fences[scope], epoch)', '                        pass')],
+     ["test_ENC1_selective_barrier_removes_resident_copy_and_derived_key"]),
+]
+
+MUTANTS += [
+    ("c16c7_r2_stats_enabled", "F-16C7-01 hub ciphertext excluded from ANALYZE", "upms/db/migrations/0040_hub_custody.sql",
+     [("ALTER COLUMN sealed SET STATISTICS 0", "ALTER COLUMN sealed SET STATISTICS -1")],
+     ["test_F16C7_01_hub_custody_has_no_samples_and_rewrites_heap"]),
+    ("c16c7_r2_old_stats_retained", "F-16C7-01 upgrade discards old statistics", "upms/db/migrations/0040_hub_custody.sql",
+     [(" WHERE s.starelid = 'serving.hub_line'::regclass;", " WHERE false;")],
+     ["test_F16C7_01_upgrade_rewrites_catalogue_with_legacy_hub_samples"]),
+    ("c16c7_r2_skip_hub_rewrite", "F-16C7-01 pre-base heap rewrite", "upms/db/migrations/0040_hub_custody.sql",
+     [("  CLUSTER serving.hub_line USING hub_line_pkey;", "  -- hub heap left untouched")],
+     ["test_F16C7_01_hub_custody_has_no_samples_and_rewrites_heap"]),
+    ("c16c7_r2_skip_hub_certificate", "F-16C7-01 frozen-XID certificate includes hub",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [("'serving.a_body'::regclass, 'serving.hub_line'::regclass));", "'serving.a_body'::regclass));")],
+     ["test_F16C7_01_hub_custody_has_no_samples_and_rewrites_heap"]),
+    ("c16c7_r2_no_source_projection", "F-16C7-02 durable projection is built independently from delivery", "upms/overview.py",
+     [("                committer.internal(lambda txn: _project_events(txn, store, entry))", "                pass")],
+     ["test_F16C7_02_hub_projection_is_built_before_and_independent_of_delivery"]),
+    ("c16c7_r2_retain_delivered_lines", "F-16C7-02 delivery writes no retained page", "upms/overview.py",
+     [("            result.validate = lambda txn: _accounting_check(txn, scopes, epochs)",
+       """            def validate(txn):
+                _accounting_check(txn, scopes, epochs)
+                returned = set(result.hub_lines)
+                for line in lines:
+                    if line.handle in returned:
+                        hub_storage.store_event(txn, line.scope, line.handle, line.fields)
+
+            result.validate = validate""")],
+     ["test_F16C7_02_hub_projection_is_built_before_and_independent_of_delivery"]),
+    ("c16c7_r2_read_depends_on_hub_key", "F-16C7-03 hub-key denial preserves available sources", "upms/hub_storage.py",
+     [("    except (UpmsError, InvalidTag, ValueError):", "    except (InvalidTag, ValueError):")],
+     ["test_F16C7_03_overview_degrades_only_the_unavailable_payload"]),
+    ("c16c7_r2_keep_later_timer", "F-16C7-04 schedule by the earliest resident unwrap", "upms/segment_cache.py",
+     [("            if deadline >= self._expiry_deadline:", "            if self._expiry is not None:")],
+     ["test_F16C7_04_older_unwrap_finishing_later_moves_idle_timer"]),
+    ("c16c7_r2_skip_refresh", "F-16C7-05 refresh uses the fresh unwrap owner", "upms/index_jobs.py",
+     [("        if not due:\n            return 0", "        if due:\n            return 0")],
+     ["test_F16C7_05_refresh_unwraps_anew_without_renewing_recency"]),
+    ("c16c7_r2_refresh_extends_recency", "F-16C7-05 maintenance does not count as access", "upms/segment_cache.py",
+     [("                entry.last_used = previous.last_used", "                entry.last_used = self.clock()")],
+     ["test_F16C7_05_refresh_unwraps_anew_without_renewing_recency"]),
+    ("c16c7_r2_probe_hides_expiry", "F-16C7-06 observers expose expired residence", "../tests/key_cache_build.py",
+     [('    with cache._lock:\n        return [{"segment_id":',
+       '    with cache._lock:\n        cache._prune()\n        return [{"segment_id":'),
+      ("                if lease_ref() is not None]",
+       '                if lease_ref() is not None and worker.clock() < metadata["unwrapped_at"] + KEY_CACHE_SECONDS]')],
+     ["test_F16C7_06_observers_do_not_hide_overdue_residency"]),
+    ("c16c7_r2_keep_retired_wrapper", "F-16C7-07 remove an unused live wrapper while backups remain", "upms/keys.py",
+     [('                         " WHERE key_id=%s AND key_version=%s", (txn.position, key, version))',
+       '                         " WHERE key_id=%s AND key_version=%s AND false", (txn.position, key, version))')],
+     ["test_ENC1_index_retirement_waits_for_last_backup"]),
+    ("c16c7_r2_ignore_mvcc_hold", "F-16C7-07 destruction respects a live old snapshot", "upms/keys.py",
+     [("age(a.backend_xmin)>=age(k.xmin)", "false")],
+     ["test_F16C7_07_old_snapshot_holds_derived_destruction_without_a_backup"]),
+    ("c16c7_r2_keep_done_after_append", "F-16C7-07 an incumbent append resets target progress", "upms/index_jobs.py",
+     [("                    self.reset_rotation_tier(c, seg.scope, tier, {rotation[0]})", "                    pass")],
+     ["test_F16C7_07_incumbent_append_requires_a_new_target_stage"]),
+    ("c16c7_r2_stale_cutover_epoch", "F-16C7-07 cutover waits for both tiers at the live epoch", "upms/index_jobs.py",
+     [("r.e1_done AND r.e1_epoch=e.barrier_epoch AND EXISTS", "r.e1_done AND EXISTS")],
+     ["test_F16C7_07_barrier_between_tiers_rejects_stale_stage"]),
+    ("c16c7_r2_keep_old_stage_body", "F-16C7-07 a new stage cannot reuse pre-barrier bodies", "upms/index_jobs.py",
+     [(" and (not rotation or not s.scan or s.scan[0] == barrier)", "")],
+     ["test_F16C7_07_barrier_between_tiers_rejects_stale_stage"]),
+    ("c16c7_r2_reuse_proof_after_hub_deletion", "F-16C7-01 base retry rechecks hub dead tuples",
+     "upms/replica_backup.py",
+     [(' UNION ALL SELECT 1 FROM upms_meta.hub_custody_exit WHERE tenant_id=%s AND commit_position>%s LIMIT 1',
+       ' UNION ALL SELECT 1 FROM upms_meta.hub_custody_exit WHERE tenant_id=%s AND commit_position>%s AND false LIMIT 1')],
+     ["test_F16C7_01_hub_custody_has_no_samples_and_rewrites_heap"]),
+    ("c16c7_r2_daemon_probe_prunes", "F-16C7-06 daemon observation does not evict expired entries",
+     "../tests/key_cache_build.py",
+     [('    return {"keys": snapshot(instance.committer.key_cache, kinds),',
+       '    instance.committer.key_cache.purge_expired()\n    return {"keys": snapshot(instance.committer.key_cache, kinds),')],
+     ["test_F16C7_06_daemon_observer_reports_uninventoried_and_expired"]),
+]
+
+
+MUTANTS += [
+    ("c16c7_r3_population_read_per_segment", "F-01: share the canonical span population across A segments",
+     "upms/similarity.py",
+     [("        yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query)",
+       """        current = {span.ref for span in lexical.spans(conn, tenant, scope, 1, high, confidence=True)}
+        yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible,
+                                               surviving & current, timing, stop, query)""")],
+     ["test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads"]),
+]
+
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:

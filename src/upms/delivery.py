@@ -87,7 +87,7 @@ class Failpoints:
              "redact.after_stage", "commit.mid_canonical_transaction",
              "replica.mid_disable", "replica.mid_resync", "replica.after_local_append",
              "replica.before_canonical", "replica.before_decision", "replica.after_switch_commit",
-             "index.mid_build", "segment.mid_publish", "processing.after_input_before_outcome", "purge.mid_rewrite", "purge.before_mirror", "restore.mid_load", "restore.after_load", "restore.after_proof",
+             "index.mid_build", "segment.mid_publish", "index_rotation.mid_publish", "processing.after_input_before_outcome", "purge.mid_rewrite", "purge.before_mirror", "restore.mid_load", "restore.after_load", "restore.after_proof",
              "restore.mid_credential_rename", "restore.hold_startup_rename", "restore.after_replay",
              "restore.before_exchange", "restore.after_record", "restore.after_purge", "restore.after_continuity_record", "restore.after_live_archive")
 

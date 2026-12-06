@@ -166,9 +166,9 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
                   " WHERE barrier_position IS NOT NULL AND custody_summary IS NULL")
         if archive_version < migrate.ANALYSIS_GENERATION_SCHEMA:
             c.execute("SELECT upms_meta.backfill_deferred_language(%s)", (m["tenant_id"],))
-        if archive_version < migrate.PHYSICAL_CUSTODY_SCHEMA:
+        if archive_version < migrate.HUB_CUSTODY_SCHEMA:
             # The import follows migration, so an older dump can reintroduce
-            # exclusion proofs that covered only the wrapped-key heap.
+            # exclusion proofs that did not cover the full sealed relation set.
             c.execute("UPDATE canonical.backup_inventory SET key_rewrite_position = NULL"
                       " WHERE tenant_id = %s AND key_rewrite_position IS NOT NULL", (m["tenant_id"],))
     if archive_version < scope_keys.FIRST_SCHEMA:

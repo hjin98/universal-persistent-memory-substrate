@@ -4,8 +4,8 @@ def snapshot(cache, kinds):
     """Return metadata about the requested key versions in a live daemon cache."""
     with cache._lock:
         return [
-            {"kind": kinds[key], "key_id": key[0], "version": key[1], "unwrapped_at": entry.unwrapped_at}
-            for key, (_, entry) in cache._entries.items() if key in kinds
+            {"kind": kinds.get(key, "unknown"), "key_id": key[0], "version": key[1], "unwrapped_at": entry.unwrapped_at}
+            for key, (_, entry) in cache._entries.items()
         ]
 
 
@@ -26,9 +26,29 @@ def observe_worker(worker, identify):
         return value
 
     def snapshot():
-        live = [(lease_ref, metadata) for lease_ref, metadata in leases if lease_ref() is not None]
+        live = [(lease_ref, metadata) for lease_ref, metadata in leases
+                if lease_ref() is not None]
         leases[:] = live
         return [dict(metadata) for _, metadata in live]
 
     worker._lease = lease
     return snapshot
+
+
+def segments(cache):
+    """Metadata from the daemon's live decrypted A-body cache."""
+    with cache._lock:
+        return [{"segment_id": identity, "bytes": entry.size, "unwrapped_at": entry.unwrapped_at}
+                for identity, entry in cache._entries.items()]
+
+
+def daemon_snapshot(instance):
+    """Read both cache owners in the test build against the instance's key inventory."""
+    from upms.reads import read_snapshot
+
+    with read_snapshot(instance.core_conninfo) as conn:
+        kinds = {(identity, version): kind for identity, version, kind in conn.execute(
+            "SELECT key_id,key_version,key_kind FROM canonical.key_inventory WHERE tenant_id=%s",
+            (instance.committer.tenant_id,))}
+    return {"keys": snapshot(instance.committer.key_cache, kinds),
+            "segments": segments(instance.index_jobs.segment_cache)}

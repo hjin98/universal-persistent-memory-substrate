@@ -4,11 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import json
 import struct
+import time
 
 from cryptography.exceptions import InvalidTag
 
 from . import canonical, chunks, crypto, embedding, index, lexical
 from .errors import UpmsError
+from .segment_cache import Copy
 
 _LENGTH = struct.Struct(">I")
 _FORMAT = 1
@@ -148,10 +150,11 @@ def vectors(tenant, segment, parts, lease, clock):
 
 
 def best(query, candidates, k):
-    """Group by original chunk before taking top k. Exact dot products on normalized vectors."""
+    """Group before top k. A serving stream can supply scores checked inside its lease."""
+    if query is not None:
+        candidates = ((locator, float(query @ vector)) for locator, vector in candidates)
     scores = {}
-    for locator, vector in candidates:
-        score = float(query @ vector)
+    for locator, score in candidates:
         key = locator.revision, locator.chunk
         prior = scores.get(key)
         if prior is None or score > prior[0] or (score == prior[0] and
@@ -161,7 +164,7 @@ def best(query, candidates, k):
     return sorted(scores.values(), key=lambda hit: (-hit[0], hit[1].revision, hit[1].chunk))[:k]
 
 
-def published_vectors(conn, jobs, scope, version, eligible, covers=None, catalog=None):
+def published_vectors(conn, jobs, scope, version, eligible, covers=None, catalog=None, timing=None, stop=None, population=None, query=None):
     """Read one snapshot's compatible A bodies, checking all span and rendering inputs.
 
     The caller fixes the authorization and lineage population. Incompatible,
@@ -171,21 +174,58 @@ def published_vectors(conn, jobs, scope, version, eligible, covers=None, catalog
     tenant = jobs.tenant
     segments = index.published(conn, tenant, scope, "A") if catalog is None else catalog
     policy = embedding.policy(conn, tenant, scope)
-    surviving = eligible_spans(conn, tenant, scope, max((s.last for s in segments), default=0)) if policy else set()
+    epoch = jobs._epoch(conn, scope) if policy else 0
+    high = max((s.last for s in segments), default=0)
+    if policy is None:
+        surviving = set()
+    elif population is None:
+        surviving = eligible_spans(conn, tenant, scope, high)
+    else:
+        # The search snapshot already applied SURVIVING and caller eligibility.
+        # Recheck processor tags on those revisions without loading their spans twice.
+        revisions = {span.revision for span in population if span.position <= high}
+        allowed = {ref for ref, in conn.execute(
+            "SELECT revision_id FROM canonical.record WHERE tenant_id=%s AND home_scope=%s"
+            " AND revision_id=ANY(%s) AND restriction_tags <@ %s::text[]",
+            (tenant, scope, list(revisions), sorted(embedding.SATISFIED_TAGS)))}
+        surviving = {span.ref for span in population if span.position <= high and span.revision in allowed}
     for segment in segments:
         if covers is not None and not covers(segment):
             continue
         if segment.version != version.identity:
             yield segment, "version", ()
             continue
-        parts = segment_body(conn, tenant, segment)
-        if parts is None:
-            yield segment, "missing", ()
-            continue
         if policy is None:
             yield segment, "processor_ineligible", ()
             continue
-        yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible, surviving)
+        stamp = body_stamp(conn, tenant, segment)
+        if stamp is None:
+            yield segment, "missing", ()
+            continue
+        yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query)
+
+
+def body_stamp(conn, tenant, segment):
+    # Bind authenticated plaintext to the immutable row version in this snapshot.
+    row = conn.execute(
+        "SELECT xmin::text, ctid::text FROM serving.a_body WHERE tenant_id=%s AND scope_id=%s AND segment_id=%s",
+        (tenant, segment.scope, segment.identity)).fetchone()
+    return (*row, segment.summary_ref, segment.stats_ref) if row is not None else None
+
+
+def decrypt_copy(conn, jobs, segment, stamp, stop=None):
+    parts = segment_body(conn, jobs.tenant, segment)
+    if parts is None:
+        raise UpmsError("payload_unavailable", reason="body_missing")
+    lease = jobs.segment_key(conn, segment, fresh=True)
+    rows = []
+    size = 0
+    for locator, vector in vectors(jobs.tenant, segment, parts, lease, jobs.clock):
+        size += len(vector.base)
+        rows.append((locator, vector))
+        if len(rows) % 256 == 0 and stop is not None and stop():
+            raise UpmsError("payload_unavailable", reason="work_budget")
+    return Copy(segment.scope, stamp, lease.deadline - crypto.KEY_CACHE_SECONDS, size, tuple(rows))
 
 
 def eligible_spans(conn, tenant, scope, high):
@@ -198,22 +238,35 @@ def current_rendering(segment, locator):
     return locator.rendering is None or segment.windowed_renderings
 
 
-def _eligible_vectors(conn, jobs, segment, parts, eligible, surviving):
-    tenant = jobs.tenant
-    # Correction/redaction and rendering dependencies are enforced by the
-    # same canonical eligibility views used when rebuilding lexical segments.
-    lease = jobs.segment_key(conn, segment)
-    for locator, vector in vectors(tenant, segment, parts, lease, jobs.clock):
+def _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query):
+    cache = jobs.segment_cache
+    entry = cache.get(segment.identity, stamp, epoch, segment.scope)
+    if entry is None:
+        start = time.monotonic()
+        try:
+            entry = decrypt_copy(conn, jobs, segment, stamp, stop)
+            cache.put(segment.identity, entry, epoch)
+        finally:
+            if timing is not None:
+                timing["segments_decrypted_on_demand"] += 1
+                timing["segment_decryption_ms"] += (time.monotonic() - start) * 1000
+    for number, (locator, vector) in enumerate(entry.rows, 1):
+        if number % 256 == 0 and stop is not None and stop():
+            raise UpmsError("payload_unavailable", reason="work_budget")
+        if not cache.current(segment.scope, epoch):
+            raise UpmsError("payload_unavailable", reason="key")
+        entry.check(jobs.clock)
         if current_rendering(segment, locator) and locator.survives(surviving) and eligible(locator):
-            lease.use(jobs.clock)
-            yield locator, vector
+            value = vector if query is None else float(query @ vector)
+            entry.check(jobs.clock)
+            yield locator, value
 
 
 def rewrite(jobs, txn, previous, parts):
     conn, tenant = txn.conn, txn.tenant_id
     replacement = replace(previous, identity=jobs.new_segment_key_id(txn, previous.scope))
     old_key = jobs.segment_key(conn, previous)
-    new_key = jobs.segment_key(conn, replacement)
+    new_key = jobs.segment_key(conn, replacement, cache=False)
     builder = Builder(tenant, replacement)
     with lexical.statement_deadline(conn, min(old_key.deadline, new_key.deadline), jobs.clock):
         surviving = eligible_spans(conn, tenant, previous.scope, previous.last)

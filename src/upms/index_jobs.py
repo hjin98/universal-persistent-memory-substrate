@@ -14,6 +14,7 @@ from psycopg.types.json import Jsonb
 from . import analyzer, authz, canonical, crypto, e2, embedding, eq, index, lexical, rendering, similarity
 from .errors import UpmsError
 from .ids import new_id
+from .segment_cache import DEFAULT_BYTES, SegmentCache
 
 APPEND, MERGE, REBUILD = "append", "merge", "rebuild"
 MODES = (APPEND, MERGE, REBUILD)
@@ -87,7 +88,7 @@ def _pending(conn, tenant, scope, tier):
 
 def _key_row(conn, tenant, kind, subject, version=None):
     if version is None:
-        criterion, args = "state = 'live'", ()
+        criterion, args = "state = 'live' AND NOT rotation_target", ()
     else:
         criterion, args = "key_version = %s AND state IN ('live', 'retired')", (version,)
     return conn.execute(
@@ -100,25 +101,43 @@ def ensure_scope_index_key(txn, scope):
     existing = _key_row(txn.conn, txn.tenant_id, "scope_index", scope)
     if existing is not None:
         return existing
+    return _new_scope_key(txn, scope, "scope_index")
+
+
+def _new_scope_key(txn, scope, kind, *, target=False):
     key_id = new_id()
     version = txn.conn.execute(
         "SELECT coalesce(max(key_version), 0) + 1 FROM canonical.key_inventory"
-        " WHERE tenant_id = %s AND key_kind = 'scope_index' AND subject_ref = %s",
-        (txn.tenant_id, scope)).fetchone()[0]
+        " WHERE tenant_id = %s AND key_kind = %s AND subject_ref = %s",
+        (txn.tenant_id, kind, scope)).fetchone()[0]
     wrapper = txn._committer.scope_key_ref(txn.conn, scope)
     try:
         wrapped = txn._committer.kms.wrap(
             wrapper, os.urandom(crypto.KEY_BYTES), crypto.wrap_context(txn.tenant_id, key_id, version, scope))
     except (crypto.KmsUnavailable, crypto.ScopeKeyAbsent):
         raise UpmsError("payload_unavailable", reason="kms") from None
-    txn.insert("key_inventory", {"key_id": key_id, "key_version": version, "key_kind": "scope_index",
+    txn.insert("key_inventory", {"key_id": key_id, "key_version": version, "key_kind": kind,
                                  "subject_ref": scope, "wrapped_key": wrapped, "scope_key_ref": wrapper,
-                                 "copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})
+                                 "copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live",
+                                 "rotation_target": target})
     return key_id, version, wrapped, wrapper
+
+def _rotation(conn, tenant, scope):
+    return conn.execute(
+        """SELECT r.key_version,
+         r.e1_done AND r.e1_epoch=e.barrier_epoch AND EXISTS (SELECT 1 FROM canonical.segment s JOIN serving.e1_body b USING (tenant_id,segment_id)
+          WHERE s.tenant_id=r.tenant_id AND s.scope_id=r.scope_id AND s.tier='E1'
+          AND s.state='building' AND s.index_key_version=r.key_version),
+         r.e2_done AND r.e2_epoch=e.barrier_epoch AND EXISTS (SELECT 1 FROM canonical.segment s JOIN serving.e2_body b USING (tenant_id,segment_id)
+          WHERE s.tenant_id=r.tenant_id AND s.scope_id=r.scope_id AND s.tier='E2'
+          AND s.state='building' AND s.index_key_version=r.key_version)
+         FROM canonical.index_rotation r JOIN canonical.epoch e USING (tenant_id,scope_id)
+         WHERE r.tenant_id=%s AND r.scope_id=%s AND NOT r.published""", (tenant, scope)).fetchone()
+
 
 class IndexJobs:
     def __init__(self, committer, store, *, model_directory=None, hook=None, served=embedding.SERVED,
-                 batch_spans=BATCH_SPANS, body_cap=None):
+                 batch_spans=BATCH_SPANS, body_cap=None, segment_cache_bytes=DEFAULT_BYTES):
         self.committer, self.store, self.tenant = committer, store, committer.tenant_id
         # The embedding version the instance's retrieval configuration serves (D4 §9.7 item 6):
         # scheduling, building and coverage all follow it (F-I11A-01).
@@ -127,24 +146,57 @@ class IndexJobs:
             raise ValueError("invalid index batch limits")
         self.batch_spans, self.body_cap = batch_spans, body_cap
         self.clock = committer.key_cache.clock
+        if committer.segment_cache is None:
+            committer.segment_cache = SegmentCache(self.clock, segment_cache_bytes)
+        self.segment_cache = committer.segment_cache
         self.model_directory = model_directory
         self.hook = hook
 
-    def _lease(self, row, subject) -> lexical.Lease:
+    def _lease(self, row, subject, *, cache=False, fresh=False) -> lexical.Lease:
         if row is None:
             raise UpmsError("payload_unavailable", reason="key")
         identity, version, wrapped, wrapper = row
         try:
-            key, at = self.committer.unwrap_with_time(identity, version, subject, wrapped, wrapper, cache=False)
+            key, at = self.committer.unwrap_with_time(identity, version, subject, wrapped, wrapper, cache=cache, fresh=fresh)
         except (crypto.ScopeKeyAbsent, InvalidTag, ValueError):
             raise UpmsError("payload_unavailable", reason="key") from None
         return lexical.Lease(key, crypto.KeyCache.expires_at(at))
 
-    def index_key(self, conn, scope, version) -> lexical.Lease:
-        return self._lease(_key_row(conn, self.tenant, "scope_index", scope, version), scope)
+    def refresh_segments(self):
+        """Refresh recently used resident A bodies through a fresh KMS authorization."""
+        due = {}
+        for identity, scope, stamp, at in self.segment_cache.due():
+            due.setdefault(scope, {})[identity] = (stamp, at)
+        if not due:
+            return 0
+        refreshed = 0
+        with self._snapshot() as conn:
+            for scope, candidates in due.items():
+                if embedding.policy(conn, self.tenant, scope) is None:
+                    continue
+                epoch = self._epoch(conn, scope)
+                for segment in index.published(conn, self.tenant, scope, "A"):
+                    pending = candidates.get(segment.identity)
+                    if pending is None or segment.version != self.served.identity:
+                        continue
+                    stamp, _ = pending
+                    if similarity.body_stamp(conn, self.tenant, segment) != stamp:
+                        continue
+                    try:
+                        copy = similarity.decrypt_copy(conn, self, segment, stamp)
+                        refreshed += self.segment_cache.put(segment.identity, copy, epoch, replaces=pending)
+                    except UpmsError:
+                        # A denied or late refresh gives no new lease to the resident copy.
+                        continue
+        return refreshed
 
-    def segment_key(self, conn, segment):
-        return self._lease(_key_row(conn, self.tenant, "segment", segment.identity), segment.identity)
+    def index_key(self, conn, scope, version, *, fresh=False) -> lexical.Lease:
+        return self._lease(_key_row(conn, self.tenant, "scope_index", scope, version),
+                           scope, cache=True, fresh=fresh)
+
+    def segment_key(self, conn, segment, *, fresh=False, cache=True):
+        return self._lease(_key_row(conn, self.tenant, "segment", segment.identity),
+                           segment.identity, cache=cache, fresh=fresh)
 
     def new_segment_key_id(self, txn, scope):
         identity = new_id()
@@ -440,10 +492,16 @@ class IndexJobs:
             " AND b.summary IS NOT NULL AND b.statistics IS NOT NULL" + a_key,
             (self.tenant, [s.identity for s in serving])).fetchone()[0] != len(serving)
         incompatible = not serving and (published or tier == "A" and index.published(conn, self.tenant, scope, tier))
-        replacing = requests or building or damaged or incompatible or any(s.key_version != live for s in serving)
-        work = [(APPEND, waiting)] if waiting and not incompatible else []
+        rotation = _rotation(conn, self.tenant, scope) if tier != "A" else None
+        work = [(APPEND, waiting)] if waiting and not incompatible and (not rotation or serving) else []
+        if rotation:
+            live = rotation[0]
+            if rotation[1 if tier == "E1" else 2]:
+                return work
+        replacing = rotation or requests or building or damaged or incompatible or any(s.key_version != live for s in serving)
         if replacing:
-            building = [seg for seg in building if seg.version == program and seg.key_version == live]
+            building = [seg for seg in building if seg.version == program and seg.key_version == live
+                        and (not rotation or not seg.scan or seg.scan[0] == barrier)]
             next_span = self._missing(conn, scope, tier, program, building, barrier,
                                       cut=self._cut(building, published, live))
             if next_span or not self._missing(conn, scope, tier, program, building,
@@ -488,6 +546,76 @@ class IndexJobs:
                 " AND embedding_version = %s", (self.tenant, scope, self.served.identity))}
             pending += sum(s.original_revision is None and (s.ref in missing or s.revision in excluded) for s in spans)
         return pending
+
+    def rotate(self, scope, request_id):
+        """Reserve one target key and durable rebuild intent for both exact tiers."""
+        def start(txn):
+            c = txn.conn
+            self.committer.require_local(c, scope=scope)
+            self.committer.check_open(scope)
+            existing = c.execute(
+                "SELECT key_version, published FROM canonical.index_rotation"
+                " WHERE tenant_id=%s AND scope_id=%s AND request_id=%s",
+                (self.tenant, scope, request_id)).fetchone()
+            if existing is not None:
+                return {"key_version": existing[0], "state": "published" if existing[1] else "pending"}
+            if _rotation(c, self.tenant, scope):
+                raise UpmsError("processing_deferred", reason="index_rotation_pending")
+            ensure_scope_index_key(txn, scope)
+            _, version, _, _ = _new_scope_key(txn, scope, "scope_index", target=True)
+            txn.insert("index_rotation", {"scope_id": scope, "request_id": request_id, "key_version": version})
+            for tier in ("E1", "E2"):
+                self.discard_batch(txn, scope, tier)
+                txn.conn.execute("UPDATE serving.index_retry SET attempts=0,retry_at='-infinity'"
+                                 " WHERE tenant_id=%s AND scope_id=%s AND tier=%s", (self.tenant, scope, tier))
+            return {"key_version": version, "state": "pending"}
+
+        return self.committer.internal(start)
+
+    def _publish_rotation(self, txn, scope, tier, version):
+        from . import hub_storage
+        from .coordination import rekey_scope
+
+        c = txn.conn
+        column = tier.lower()
+        c.execute(
+            f"UPDATE canonical.index_rotation SET {column}_done=true, {column}_epoch=%s"
+            " WHERE tenant_id=%s AND scope_id=%s AND key_version=%s AND NOT published",
+            (self._epoch(c, scope), self.tenant, scope, version))
+        _, e1, e2 = _rotation(c, self.tenant, scope)
+        if not (e1 and e2):
+            return "staged"
+        lease = self.index_key(c, scope, version)
+        rekey_scope(txn, scope, version, lease)
+        hub_storage.rotate(txn, scope)
+        for tier in ("E1", "E2"):
+            previous = index.published(c, self.tenant, scope, tier, details=False)
+            self.discard_pieces(txn, scope, tier, previous)
+            c.execute(
+                "UPDATE canonical.segment SET state='published' WHERE tenant_id=%s AND scope_id=%s"
+                " AND tier=%s AND state='building' AND index_key_version=%s", (self.tenant, scope, tier, version))
+            self._mark_ready(c, scope, tier, version, lease)
+            c.execute(f"UPDATE {table(tier, 'rebuild')} SET completed_at=%s"
+                      " WHERE tenant_id=%s AND scope_id=%s AND completed_at IS NULL",
+                      (txn.committed_at, self.tenant, scope))
+        c.execute("UPDATE canonical.key_inventory SET state='retired', unused_position=%s"
+                  " WHERE tenant_id=%s AND subject_ref=%s AND key_kind='scope_index' AND state='live'"
+                  " AND NOT rotation_target", (txn.position, self.tenant, scope))
+        c.execute("UPDATE canonical.key_inventory SET rotation_target=false"
+                  " WHERE tenant_id=%s AND subject_ref=%s AND key_kind='scope_index' AND key_version=%s",
+                  (self.tenant, scope, version))
+        c.execute("UPDATE canonical.index_rotation SET published=true"
+                  " WHERE tenant_id=%s AND scope_id=%s AND key_version=%s", (self.tenant, scope, version))
+        if self.hook is not None:
+            self.hook("index_rotation.mid_publish")
+        return "published"
+
+    def _mark_ready(self, conn, scope, tier, version, lease):
+        check = index.key_check(lease.use(self.clock), self.tenant, scope, version, tier)
+        conn.execute(f"INSERT INTO {table(tier, 'ready')} (tenant_id, scope_id, key_version, key_check)"
+                     " VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET"
+                     " key_version=excluded.key_version, key_check=excluded.key_check",
+                     (self.tenant, scope, version, check))
 
     def pending_requests(self, conn):
         return sum(conn.execute(f"SELECT count(*) FROM {table(tier, 'rebuild')}"
@@ -550,9 +678,17 @@ class IndexJobs:
                      (self.tenant, ids))
         if tier == "A":
             self.retire_segment_keys(txn, ids)
+        else:
+            self.reset_rotation_tier(conn, scope, tier, {part.key_version for part in pieces})
 
     def discard_batch(self, txn, scope, tier):
         self.discard_pieces(txn, scope, tier, index.segments(txn.conn, self.tenant, scope, tier, "building"))
+
+    def reset_rotation_tier(self, conn, scope, tier, versions):
+        column = {"E1": "e1_done", "E2": "e2_done"}[tier]
+        conn.execute(f"UPDATE canonical.index_rotation SET {column}=false"
+                     " WHERE tenant_id=%s AND scope_id=%s AND NOT published AND key_version=ANY(%s)",
+                     (self.tenant, scope, list(versions)))
 
     def check_purge(self, conn, scope, tier):
         if conn.execute("SELECT 1 FROM canonical.deletion WHERE tenant_id = %s AND state = 'purging'"
@@ -594,9 +730,19 @@ class IndexJobs:
                 self.check_purge(c, scope, tier)
                 barrier = self._epoch(c, scope)
                 published, serving, live = self._catalog(c, scope, tier, program)
-                key = live
+                rotation = _rotation(c, self.tenant, scope) if tier != "A" else None
+                key = rotation[0] if mode == REBUILD and rotation else live
+                if rotation and (mode == MERGE or mode == APPEND and not serving
+                                 or mode == REBUILD and rotation[1 if tier == "E1" else 2]):
+                    raise UpmsError("processing_deferred", reason="index_not_due")
                 building = index.segments(c, self.tenant, scope, tier, "building")
-                used = [s for s in building if s.version == program and s.key_version == key]
+                used = [s for s in building if s.version == program and s.key_version == key
+                        and (not rotation or not s.scan or s.scan[0] == barrier)]
+                if rotation and used:
+                    backed = {identity for identity, in c.execute(
+                        f"SELECT segment_id FROM {table(tier, 'body')} WHERE tenant_id=%s AND segment_id=ANY(%s)",
+                        (self.tenant, [s.identity for s in used]))}
+                    used = [s for s in used if s.identity in backed]
                 carry = ()
                 cut = None
                 requests = _pending(c, self.tenant, scope, tier)
@@ -660,7 +806,8 @@ class IndexJobs:
             current_key = _key_row(c, self.tenant, "scope_index", scope) if tier != "A" else None
             owner, = c.execute("SELECT owner FROM canonical.scope WHERE tenant_id=%s AND scope_id=%s",
                                (self.tenant, scope)).fetchone()
-            if (self._epoch(c, scope) != barrier or self._published_ids(c, scope, tier, program) != catalog
+            current_rotation = _rotation(c, self.tenant, scope) if tier != "A" else None
+            if (current_rotation != rotation or self._epoch(c, scope) != barrier or self._published_ids(c, scope, tier, program) != catalog
                     or (current_key[1] if current_key else 1 if tier == "A" else None) != live or (mode == REBUILD and
                     (_pending(c, self.tenant, scope, tier) != requests or staged != tuple(
                         s.identity for s in index.segments(c, self.tenant, scope, tier, "building"))))):
@@ -769,10 +916,10 @@ class IndexJobs:
                 segment = next((segment for segment in job.carry if segment.identity == prior), None)
                 if segment is None:
                     raise UpmsError("forbidden", reason="index_attempt")
-                lease = self.segment_key(c, segment)
+                lease = self.segment_key(c, segment, fresh=True)
             elif unit is None:
-                lease = (self.segment_key(c, job.segment) if job.segment.tier == "A"
-                         else self.index_key(c, job.segment.scope, job.segment.key_version))
+                lease = (self.segment_key(c, job.segment, fresh=True) if job.segment.tier == "A"
+                         else self.index_key(c, job.segment.scope, job.segment.key_version, fresh=True))
             else:
                 if unit not in job.units:
                     raise UpmsError("forbidden", reason="index_attempt")
@@ -958,12 +1105,15 @@ class IndexJobs:
                 raise UpmsError("revision_conflict", reason="e1_publication")
             if tier != "A":
                 live = _key_row(c, self.tenant, "scope_index", seg.scope)
-                if (not live or seg.key_version != live[1]) and (
+                rotation = _rotation(c, self.tenant, seg.scope)
+                rotating = bool(rotation and seg.key_version == rotation[0] and job.mode == REBUILD)
+                if rotation and job.mode != APPEND and not rotating:
+                    raise UpmsError("revision_conflict", reason="e1_publication")
+                if not rotating and (not live or seg.key_version != live[1]) and (
                         job.mode != APPEND or _ready(c, self.tenant, seg.scope, tier) != (seg.key_version,)):
                     raise UpmsError("revision_conflict", reason="e1_publication")
                 lease = self.index_key(c, seg.scope, seg.key_version)
-                check = index.key_check(lease.use(self.clock), self.tenant, seg.scope, seg.key_version, tier)
-                del lease
+                lease.use(self.clock)
             pending = []
             if job.mode == REBUILD:
                 pending = [p for p in index.segments(c, self.tenant, seg.scope, tier, "building")
@@ -1011,6 +1161,10 @@ class IndexJobs:
                           " AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.span_ranges->w.revision_id) run"
                           " WHERE w.span_no >= (run->>0)::int AND w.span_no < (run->>1)::int)))",
                           (self.tenant, seg.scope, tier, seg.version, seg.rebuild_cut, partial, replacements))
+                if tier != "A" and rotating:
+                    if partial:
+                        return "staged"
+                    return self._publish_rotation(txn, seg.scope, tier, seg.key_version)
                 replaced = job.retiring
                 self.discard_pieces(txn, seg.scope, tier, replaced)
                 c.execute("UPDATE canonical.segment SET state = 'published' WHERE tenant_id = %s AND segment_id = ANY(%s)",
@@ -1023,10 +1177,9 @@ class IndexJobs:
                 c.execute(f"INSERT INTO {ready} (tenant_id, scope_id, embedding_version)"
                           " VALUES (%s,%s,%s) ON CONFLICT DO NOTHING", (self.tenant, seg.scope, seg.version))
             else:
-                c.execute(f"INSERT INTO {ready} (tenant_id, scope_id, key_version, key_check)"
-                          " VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id, scope_id) DO UPDATE SET"
-                          " key_version = excluded.key_version, key_check = excluded.key_check",
-                          (self.tenant, seg.scope, seg.key_version, check))
+                self._mark_ready(c, seg.scope, tier, seg.key_version, lease)
+                if rotation and job.mode == APPEND:
+                    self.reset_rotation_tier(c, seg.scope, tier, {rotation[0]})
             if job.requests:
                 c.execute(f"UPDATE {rebuild} SET completed_at = %s WHERE tenant_id = %s AND scope_id = %s"
                           " AND request_id = ANY(%s)",

@@ -43,6 +43,7 @@ import os
 import socket
 import threading
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -192,6 +193,8 @@ class Committer:
         self.kms = kms
         self.request_key = request_key
         self.key_cache = key_cache or crypto.KeyCache()
+        self.segment_cache = None
+        self._segment_fences = {}
         self.lease_seconds = lease_seconds
         # Only restore itself may commit to an instance whose restore has not completed (I-40).
         self.restoring = restoring
@@ -275,10 +278,35 @@ class Committer:
             self._conn = psycopg.connect(self.conninfo, autocommit=True)
         return self._conn
 
+    @contextmanager
     def _transaction(self, conn, *, local_only=False):
-        if self.replica is None:
-            return conn.transaction()
-        return self.replica.transaction(conn, self.tenant_id, local_only=local_only)
+        transaction = (conn.transaction() if self.replica is None else
+                       self.replica.transaction(conn, self.tenant_id, local_only=local_only))
+        try:
+            with transaction:
+                yield
+        except BaseException:
+            fences = self._segment_fences.get(conn)
+            if fences:
+                # A failed acknowledgement can follow a committed barrier. Bind the
+                # cache floor to the observed canonical epoch before allowing reuse.
+                try:
+                    with psycopg.connect(self.conninfo, autocommit=True, connect_timeout=2) as check:
+                        current = dict(check.execute(
+                            "SELECT scope_id,barrier_epoch FROM canonical.epoch"
+                            " WHERE tenant_id=%s AND scope_id=ANY(%s)", (self.tenant_id, list(fences))))
+                    for scope, epoch in current.items():
+                        self.segment_cache.reconcile(scope, fences[scope], epoch)
+                except psycopg.Error:
+                    pass  # Keep the restrictive floor while no committed state can be observed.
+            raise
+        finally:
+            self._segment_fences.pop(conn, None)
+
+    def fence_segment_cache(self, conn, scope, epoch, segments):
+        if self.segment_cache is not None:
+            self._segment_fences.setdefault(conn, {})[scope] = epoch
+            self.segment_cache.barrier(scope, epoch, segments)
 
     # ------------------------------------------------------------ keys
 
@@ -290,7 +318,7 @@ class Committer:
         return row[0]
 
     def unwrap_with_time(self, key_id: str, version: int, subject_ref: str, wrapped: bytes,
-                         scope_key_ref: str, *, cache: bool = True) -> tuple[bytes, float]:
+                         scope_key_ref: str, *, cache: bool = True, fresh=False) -> tuple[bytes, float]:
         def do() -> bytes:
             try:
                 return self.kms.unwrap(scope_key_ref, wrapped,
@@ -300,7 +328,10 @@ class Committer:
         if not cache:
             key = do()
             return key, self.key_cache.clock()
-        return self.key_cache.get_with_time(key_id, version, subject_ref, do)
+        try:
+            return self.key_cache.get_with_time(key_id, version, subject_ref, do, fresh=fresh)
+        except crypto.KmsUnavailable:
+            raise UpmsError("payload_unavailable", reason="kms") from None
 
     def unwrap(self, key_id: str, version: int, subject_ref: str, wrapped: bytes,
                scope_key_ref: str) -> bytes:

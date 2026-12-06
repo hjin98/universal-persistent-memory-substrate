@@ -362,7 +362,7 @@ class Fence:
     cutoff: dict[str, int]
 
 
-def fence(txn: Txn, scopes: list[str], by: str | None = None, *, proactive_only: bool = False) -> Fence:
+def fence(txn: Txn, scopes: list[str], by: str | None = None, *, proactive_only: bool = False, segments=None, hub_revisions=()) -> Fence:
     """In a barrier's committing transaction: advance the scopes' barrier epochs and fence every
     ``held`` or ``committed`` right over them recorded at an older epoch (§13.2). ``by`` is the
     principal the barrier is attributed to; each fenced right whose release record has
@@ -372,6 +372,20 @@ def fence(txn: Txn, scopes: list[str], by: str | None = None, *, proactive_only:
             txn.advance_epoch(s, evidence=False, barrier=True)
     current = _epochs(txn.conn, txn.tenant_id, scopes)
     cutoff = {s: e + 1 for s, e in current.items()}  # include rights held at the current epoch
+    if hub_revisions:
+        from . import hub_storage
+
+        hub_storage.drop(txn, scopes, list(hub_revisions))
+    committer = txn._committer
+    if not proactive_only:
+        for scope, epoch in cutoff.items():
+            committer.key_cache.drop_subject(scope)
+            affected = (segments if segments is not None else {ref for ref, in txn.conn.execute(
+                "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND scope_id=%s"
+                " AND tier='A' AND state IN ('building','published')", (txn.tenant_id, scope))})
+            for ref in affected:
+                committer.key_cache.drop_subject(ref)
+            committer.fence_segment_cache(txn.conn, scope, epoch, segments)
     fenced = []
     for right, rscopes, recorded, release_id in txn.conn.execute(
             "SELECT right_id, release_scope_set, barrier_epochs_at_check, release_id"

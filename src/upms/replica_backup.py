@@ -217,8 +217,7 @@ class Repository:
         self.replication_dsn = replication_dsn
         self.clock = clock
         self.last_failure = None
-        self._base_retry_at = None
-        self._retry_rewrite = None
+        self._base_retry_at = self._retry_rewrite = None
 
     def tick(self, instance):
         try:
@@ -487,12 +486,14 @@ class Repository:
 
     def _physical_rewrite(self, txn):
         conn, tenant = txn.conn, txn.tenant_id
-        if self._retry_rewrite is not None and not conn.execute(
-                "SELECT 1 FROM canonical.key_inventory WHERE tenant_id = %s"
+        prior = self._retry_rewrite
+        if prior is not None and not conn.execute(
+                "SELECT 1 FROM canonical.key_inventory WHERE tenant_id=%s"
                 " AND (wrapped_removed_position > %s"
-                " OR (wrapped_removed_position IS NULL AND destroyed_position > %s)) LIMIT 1",
-                (tenant, self._retry_rewrite, self._retry_rewrite)).fetchone():
-            return self._retry_rewrite
+                " OR (wrapped_removed_position IS NULL AND destroyed_position > %s))"
+                " UNION ALL SELECT 1 FROM upms_meta.hub_custody_exit WHERE tenant_id=%s AND commit_position>%s LIMIT 1",
+                (tenant, prior, prior, tenant, prior)).fetchone():
+            return prior
         try:
             with conn.transaction():
                 rewritten, = conn.execute("SELECT upms_meta.rewrite_key_inventory()").fetchone()

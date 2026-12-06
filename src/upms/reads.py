@@ -220,15 +220,20 @@ def _eligible(committer: Committer, caller: authz.Caller, revision: object) -> T
         return target(c, caller, committer.tenant_id, revision)
 
 
-def _text(committer: Committer, store: ObjectStore, t: Target) -> bytes:
+def _payload_key(committer: Committer, t: Target):
     if t.key is None:
         raise UpmsError("payload_unavailable", reason="key")
     key_id, version, wrapped, scope_key_ref = t.key
-    unit, digest, _ = parse_payload_ref(t.payload_ref)
+    unit, _, _ = parse_payload_ref(t.payload_ref)
     try:
-        key = committer.unwrap(key_id, version, unit, wrapped, scope_key_ref)
+        return committer.unwrap(key_id, version, unit, wrapped, scope_key_ref)
     except (crypto.ScopeKeyAbsent, InvalidTag, ValueError):
         raise UpmsError("payload_unavailable", reason="key") from None
+
+
+def _text(committer: Committer, store: ObjectStore, t: Target) -> bytes:
+    key = _payload_key(committer, t)
+    unit, digest, _ = parse_payload_ref(t.payload_ref)
     try:
         sealed = store.get(unit, digest)
     except ObjectUnavailable:

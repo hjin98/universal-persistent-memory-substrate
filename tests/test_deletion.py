@@ -546,17 +546,18 @@ class DeletionCase(DeletionFixture):
                             " AND key_kind IN ('unit_data', 'scope_index') AND state = 'live'",
                             (self.tenant, [first, scope]), dsn=self.core_dsn)
         self.assertEqual({row[2] for row in key_rows}, {"unit_data", "scope_index"})
-        # Index jobs use uncached leases. Populate the scope-index cache entry
-        # through the same cached unwrap used by coordination.
+        # Observe the target keys even if other units have also been cached.
         for key_id, version, kind, subject, wrapped, wrapper in key_rows:
             if kind == "scope_index":
                 self.inst.committer.unwrap(key_id, version, subject, bytes(wrapped), wrapper)
         kinds = {(row[0], row[1]): row[2] for row in key_rows}
         cache = self.inst.committer.key_cache
-        self.assertEqual({(item["key_id"], item["version"]) for item in snapshot(cache, kinds)},
-                         kinds.keys())
+        def held():
+            return {(item["key_id"], item["version"]) for item in snapshot(cache, kinds)}
+
+        self.assertTrue(kinds.keys() <= held())
         result = self.drop([first])
-        self.assertEqual(snapshot(cache, kinds), [])
+        self.assertTrue(kinds.keys().isdisjoint(held()))
         self.assertEqual(result["status"], "serving_blocked")
         self.assertEqual(self.envelope(self.expand(revision=rendering))["error"]["error"],
                          "not_found_or_unauthorized")
