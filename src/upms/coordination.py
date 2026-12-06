@@ -152,8 +152,6 @@ class Key:
     system: str | None
     identifier: str
     labels: dict
-    identifier_hmac: bytes | None = None
-    index_key_version: int | None = None
 
     def public(self):
         out = {"key_id": self.key_id, "labels": self.labels}
@@ -167,14 +165,13 @@ class Key:
 
 def load_key(conn, committer, caller, key_id):
     row = conn.execute(
-        "SELECT revision_id, scope, system, sealed, identifier_hmac, index_key_version"
-        " FROM canonical.key_registry_entry"
+        "SELECT revision_id, scope, system, sealed FROM canonical.key_registry_entry"
         " WHERE tenant_id = %s AND key_id = %s", (committer.tenant_id, key_id)).fetchone()
     if row is None or not authz.readable(conn, caller, row[0]):
         return None
-    rev, scope, system, sealed, digest, version = row
+    rev, scope, system, sealed = row
     doc = _open(conn, committer, rev, "registry", sealed)
-    return Key(key_id, rev, scope, system, doc["identifier"], doc["labels"], digest, version)
+    return Key(key_id, rev, scope, system, doc["identifier"], doc["labels"])
 
 
 def _identifier_digest(key, scope, system, identifier):

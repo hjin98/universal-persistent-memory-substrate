@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from itertools import islice
 import unittest
-from unittest.mock import patch
 
 from upms import analyzer, lang
 
@@ -27,11 +26,10 @@ class Fixtures(unittest.TestCase):
         self.assertEqual({item.kind for item in F_MIX}, {"note", "coordination", "checkpoint"})
         for fixture in F_MIX:
             encoded = fixture.text.encode()
-            languages = {part.text: (part.language, 1.0) for part in fixture.parts}
-            with patch.object(lang, "detect", side_effect=lambda text: languages.get(text, ("und", None))):
-                observed = tuple((span.byte_start, span.byte_end, span.language, span.script)
-                                 for span in lang.tag(fixture.text))
-            self.assertEqual(observed, fixture.spans)
+            observed = tuple((span.byte_start, span.byte_end, span.language, span.script)
+                             for span in lang.tag(fixture.text))
+            with self.subTest(kind=fixture.kind):
+                self.assertEqual(observed, fixture.spans)
             for part, (start, end, language, script) in zip(fixture.parts, fixture.spans, strict=True):
                 self.assertTrue(encoded[start:end] == part.text.encode(), "span bytes changed")
                 analyses = analyzer.query_analyses(part.text, language, script)

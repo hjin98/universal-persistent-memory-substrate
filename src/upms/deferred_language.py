@@ -11,7 +11,8 @@ from .ids import new_id
 
 _PENDING = """
 SELECT r.revision_id, r.home_scope, r.owner, r.source_classes, e.payload_ref,
-       q.reviewed_language_binding, q.revision_no, c.revision_no, ep.barrier_epoch
+       q.reviewed_language_binding, q.revision_no, c.revision_no, ep.barrier_epoch,
+       r.restriction_tags
 FROM canonical.record r
 JOIN canonical.event e USING (tenant_id, revision_id)
 JOIN canonical.scope s ON s.tenant_id = r.tenant_id AND s.scope_id = r.home_scope
@@ -34,6 +35,14 @@ WHERE r.tenant_id = %s AND s.containment IS NULL AND c.eligible_processors ? %s
               AND (x.language_retry_at IS NULL OR x.language_retry_at <= statement_timestamp()))
 """
 
+_UNRECORDED = """
+AND (cardinality(r.restriction_tags) = 0 OR NOT EXISTS (
+  SELECT 1 FROM canonical.input_manifest m
+  WHERE m.tenant_id=r.tenant_id AND m.processor_identity=%s
+    AND m.input_coverage->'excluded' @> jsonb_build_array(jsonb_build_object(
+      'revision_id', r.revision_id, 'reason', 'processor_ineligible'))))
+"""
+
 
 @dataclass(frozen=True)
 class Job:
@@ -49,6 +58,14 @@ def _pending(conn, tenant, binding, revision=None):
     if revision is None:
         return conn.execute(eligible + " ORDER BY r.commit_position, r.revision_id LIMIT 1", bindings).fetchone()
     return conn.execute(eligible + " AND r.revision_id=%s", (*bindings, revision)).fetchone()
+
+
+def _candidate(conn, tenant, binding, revision=None):
+    args = (tenant, capture.LANGUAGE_PROCESSOR, Jsonb(binding), capture.LANGUAGE_PROCESSOR)
+    if revision is None:
+        return conn.execute(_PENDING + _UNRECORDED + " ORDER BY r.commit_position, r.revision_id LIMIT 1",
+                            args).fetchone()
+    return conn.execute(_PENDING + _UNRECORDED + " AND r.revision_id=%s", (*args, revision)).fetchone()
 
 
 def _spans(conn, tenant, revision):
@@ -70,7 +87,7 @@ def _record(txn, job, outcome):
     identity = new_id()
     txn.insert("record", {"revision_id": identity, "logical_id": identity, "kind": "processing",
                           "home_scope": scope, "owner": owner, "schema_version": 1,
-                          "source_classes": sorted({"M", *classes})})
+                          "source_classes": sorted({"M", *classes}), "restriction_tags": job.target[-1]})
     txn.insert("processing", {"revision_id": identity, "processing_kind": "language_tags", "invoker": "indexer",
                               "input_manifest_ref": job.manifest, "program_version": lang.DETECTOR,
                               "configuration_ref": capture.LANGUAGE_PROCESSOR, "outcome": outcome,
@@ -103,13 +120,13 @@ def run_once(jobs, processing, hook):
                 (tenant,)).fetchone():
             return False
         binding = lang.binding()
-        target = _pending(conn, tenant, binding)
+        target = _candidate(conn, tenant, binding)
     if target is None:
         return False
     processing.enter("ordinary")
     started = time.monotonic()
     try:
-        revision, scope, _, classes, payload, _, review, policy, _ = target
+        revision, scope, _, classes, payload, _, review, policy, _, tags = target
 
         def begin(txn):
             committer.require_local(txn.conn, scope=scope)
@@ -117,31 +134,29 @@ def run_once(jobs, processing, hook):
             purge.admission(txn.conn, tenant)
             if committer.disk is not None:
                 committer.disk.require()
-            if _pending(txn.conn, tenant, binding, revision) != target:
+            if _candidate(txn.conn, tenant, binding, revision) != target:
                 return None
-            spans = _spans(txn.conn, tenant, revision)
-            excluded = txn.conn.execute(
-                _PENDING + " AND r.home_scope=%s AND cardinality(r.restriction_tags) > 0"
-                " ORDER BY r.commit_position, r.revision_id",
-                (tenant, capture.LANGUAGE_PROCESSOR, Jsonb(binding), scope))
+            # A tagged candidate has its own terminal, input-free manifest. The same
+            # transaction checks for earlier manifests, including those in restored cuts.
+            spans = [] if tags else _spans(txn.conn, tenant, revision)
+            inputs = [] if tags else [{"revision_id": revision, "source_classes": classes, "restriction_tags": []}]
+            coverage = ({"excluded": [{"revision_id": revision, "reason": "processor_ineligible"}]} if tags
+                        else {"spans": [[n, generation] for n, _, _, generation in spans], "excluded": []})
             manifest = new_id()
             txn.insert("input_manifest", {"manifest_id": manifest, "processor_identity": capture.LANGUAGE_PROCESSOR,
                                           "versions": binding, "snapshot_position": txn.position - 1,
                                           "policy_refs": [{"scope_config": scope, "revision_no": policy,
                                                            "review_revision": review}],
-                                          "input_revisions": [{"revision_id": revision, "source_classes": classes,
-                                                               "restriction_tags": []}],
-                                          "input_coverage": {
-                                              "spans": [[n, generation] for n, _, _, generation in spans],
-                                              "excluded": [{"revision_id": row[0], "reason": "processor_ineligible"}
-                                                           for row in excluded]}})
+                                          "input_revisions": inputs, "input_coverage": coverage})
             job = Job(target, spans, manifest, txn.committed_at)
-            _record(txn, job, "uncertain")
+            _record(txn, job, "cancelled" if tags else "uncertain")
             return job
 
         job = committer.internal(begin)
         if job is None:
             return False
+        if tags:
+            return True
         hook("language.after_manifest")
         try:
             with reads.read_snapshot(committer.conninfo) as conn:

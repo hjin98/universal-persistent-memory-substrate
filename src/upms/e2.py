@@ -143,11 +143,6 @@ def lookup(snapshot, atom, jobs, *, catalog=None, stop=None):
     tenant, scope, conn = snapshot.tenant, snapshot.scope, snapshot.conn
     segments, ready = catalog if catalog is not None else _catalog(snapshot)
     result = Lookup()
-    if atom.kind == "key":
-        # The scope registry is the E2 store for coordination keys. Ordinary spans have
-        # no key field, even when their text contains the spelling of a key.
-        result.evaluated.update(s.ref for s in snapshot.spans)
-        return result
     if ready is None or not segments:
         result.unavailable = "e2_unbuilt"
         return result
@@ -300,46 +295,6 @@ def contains_structural(node):
     if isinstance(node, (lexical.And, lexical.Or)):
         return any(contains_structural(p) for p in node.operands)
     return False
-
-
-def structural_kinds(node):
-    if isinstance(node, eq.Structural):
-        return {node.kind}
-    if isinstance(node, lexical.Not):
-        return structural_kinds(node.operand)
-    if isinstance(node, (lexical.And, lexical.Or)):
-        return set().union(*(structural_kinds(p) for p in node.operands))
-    return set()
-
-
-def coordination_key(conn, jobs, key, value):
-    """Exact E2 lookup in a readable registry entry, with canonical collision checking."""
-    from .coordination import _identifier_digest
-
-    identifier = key.identifier if value == key.key_id else value
-    lease = jobs.index_key(conn, key.scope, key.index_key_version)
-    digest = _identifier_digest(lease.use(jobs.clock), key.scope, key.system, identifier)
-    if key.identifier_hmac is None:
-        raise UpmsError("payload_unavailable", reason="index_key")
-    return hmac.compare_digest(digest, key.identifier_hmac) and identifier == key.identifier
-
-
-def coordination_formula(node, lexical_match, key_match):
-    """Evaluate a coordination formula, preserving unknowns and its positive key facts."""
-    if isinstance(node, Literal):
-        if isinstance(node.atom, eq.Structural):
-            if node.atom.kind != "key":
-                return None, ()
-            matched = key_match(node.atom.value)
-            facts = (node.atom.value,) if matched and not node.negated else ()
-        else:
-            matched, facts = lexical_match(node.atom), ()
-        return (None if matched is None else matched != node.negated), facts
-    children = [coordination_formula(child, lexical_match, key_match) for child in node.children]
-    states = [state for state, _ in children]
-    decisive = not node.conjunction
-    state = decisive if decisive in states else None if None in states else node.conjunction
-    return state, tuple(fact for yes, facts in children if yes for fact in facts) if state else ()
 
 
 def compile_plan(predicate, language, script):

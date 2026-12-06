@@ -300,6 +300,8 @@ class Recovery(RestoreCase):
         with patch.object(lang, "tag", wraps=lang.tag) as detect:
             self.assertTrue(deferred_language.run_once(jobs, processing, at_input))
             self.assertEqual(detect.call_count, 1)
+            self.assertTrue(deferred_language.run_once(jobs, processing, at_input))  # tagged exclusion only
+            self.assertEqual(detect.call_count, 1)
 
         def race(point):
             if point == "language.before_publish":

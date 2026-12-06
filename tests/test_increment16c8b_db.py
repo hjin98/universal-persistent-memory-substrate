@@ -10,7 +10,7 @@ from unittest.mock import patch
 from upms import delivery, search
 from upms.ids import new_id
 
-from . import test_backup, test_deletion, test_increment11e_db, test_increment16c5_db
+from . import test_backup, test_deletion, test_increment11e_db, test_increment16c5_db, test_increment16c6a_db
 from . import test_increment16c6b_db, test_restore, test_restore_assembly
 from .test_increment11a_db import word
 from .test_restore_assembly import released
@@ -28,63 +28,26 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
             self.inst.purge.tick()
         self.fail("pending test fixture rewrites did not drain")
 
-    def test_X16_key_atom_uses_the_protected_registry_and_eligibility(self):
-        value = "Kernel-" + word()
-        first = self.create(key={"system": "synthetic registry", "identifier": value},
-                            choice={"new": {"label": "distinct display label", "language": "en"}})
-        revision, key_id = first["revision_id"], first["key_id"]
-        other = self.create(key=value.lower())
-        self.put("The note mentions " + value)
-        query = word()
-        for target in (key_id, value):
-            result, text = self.visible_search(query, routes={"structural": ["key:" + target]},
-                                               consequence_class="explanation")
-            self.assertEqual(result["groups"]["exact"], [revision])
-            item, = [item for item in result["items"] if item["revision_ref"] == revision]
-            self.assertEqual(item["exact_facts"]["route_matches"][0]["structural"], {"kind": "key"})
-            self.assertEqual(item["excerpt"], value)
-            self.assertIn(value, text)
-        selected, _ = self.visible_search(query, routes={"lexical": f"key:{value} AND NOT absentmarker"},
-                                          consequence_class="explanation")
-        self.assertEqual(selected["groups"]["exact"], [revision])
-        self.embargo(key_id)
-        hidden, _ = self.visible_search(query, routes={"structural": ["key:" + value]})
-        self.assertEqual(hidden["groups"]["exact"], [])
-        self.assertNotIn(key_id, json.dumps(hidden))
-        lower, _ = self.visible_search(query, routes={"structural": ["key:" + value.lower()]})
-        self.assertEqual(lower["groups"]["exact"], [other["revision_id"]])
-        self.sql("UPDATE canonical.key_registry_entry SET identifier_hmac=%s WHERE key_id=%s",
-                 (bytes(16), other["key_id"]))
-        corrupted, _ = self.visible_search(query, routes={"structural": ["key:" + value.lower()]})
-        self.assertEqual(corrupted["groups"]["exact"], [])
+    def test_X16_key_atom_withholds_absence_over_coordination_and_unextracted_spans(self):
+        key = self.create()
+        missing = word()
+        self.put("A fixture to publish in the structural tier.")
+        self.build(tier="E2")
+        self.put("A fixture entered after the structural publication.")
+        self.build(tier="E1")
+        self.build(tier="A")
 
-    def test_X16_one_unavailable_registry_counts_once_in_a_boolean_formula(self):
-        from upms import crypto
-
-        created = self.create()
-        # Read through a session whose kind filter projects only coordination records.
-        # Other tests in this tenant may have coordination records, so pin the lower cut.
-        (start,), = self.sql("SELECT committed_at FROM canonical.record WHERE revision_id=%s",
-                             (created["revision_id"],))
-        index_id, version = self.sql("SELECT key_id,key_version FROM canonical.key_inventory"
-                                     " WHERE tenant_id=%s AND subject_ref=%s AND key_kind='scope_index'"
-                                     " AND state='live'", (self.tenant, self.scope))[0]
-        context = crypto.wrap_context(self.tenant, index_id, version, self.scope)
-        native = self.inst.kms.unwrap
-
-        def selective(wrapper, wrapped, associated):
-            if associated == context:
-                raise crypto.KmsUnavailable("unavailable fixture index key")
-            return native(wrapper, wrapped, associated)
-
-        self.inst.committer.key_cache.drop_subject(self.scope)
-        with patch.object(self.inst.kms, "unwrap", side_effect=selective):
-            result, _ = self.visible_search(word(), routes={"lexical": "key:missing OR key:other"},
-                                            filters={"kinds": ["coordination"], "time": {"from": start.isoformat()}})
-        self.assertEqual(result["groups"]["exact"], [])
-        self.assertIsNone(result["absence"])
-        parts = [part for part in result["coverage"]["execution"]["skipped"] if part["part"] == "coordination keys"]
-        self.assertEqual([(part["reason"], part["records"]) for part in parts], [("index_key", 1)])
+        for target in (key["key_id"], missing):
+            for route in ({"structural": ["key:" + target]}, {"lexical": "key:" + target}):
+                with self.subTest(route=tuple(route)):
+                    result, _ = self.visible_search(word(), routes=route,
+                                                    consequence_class="explanation")
+                    self.assertFalse(result["groups"]["exact"])
+                    self.assertIsNone(result["absence"])
+                    skipped = result["coverage"]["execution"]["skipped"]
+                    self.assertTrue(any(p["reason"] == "structural_atom_not_evaluated" for p in skipped))
+                    self.assertTrue(any(p["part"] == "E2 delta" and p["spans"] > 0 for p in skipped),
+                                    "an unextracted span was treated as evaluated")
 
     def test_X31_i_named_key_path_and_issue_are_exact(self):
         key = self.create()
@@ -98,6 +61,46 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
         self.assertEqual({fact["structural"]["kind"] for fact in facts[note] if "structural" in fact}, {"path", "issue"})
         self.assertEqual(self.sql("SELECT compiler_version FROM canonical.plan WHERE plan_id = %s",
                                   (result["plan_ref"],)), [(search.COMPILER_VERSION,)])
+
+    def test_X31_k_unavailable_segment_statistics_leave_total_unknown_not_estimated(self):
+        from upms.errors import UpmsError
+        from upms.index_jobs import APPEND
+
+        needle = word()
+        good = self.put(needle + " successful fixture #14312")
+        self.build()
+        unavailable = self.put(needle + " unavailable fixture")
+        last = self.build(APPEND)
+        self.build(tier="E2")
+        read = self.jobs.read
+
+        def read_with_loss(conn, span):
+            if span.revision == unavailable:
+                raise UpmsError("payload_unavailable", reason="not_published")
+            return read(conn, span)
+
+        def total(result):
+            return result["coverage"]["execution"]["total"]["status"]
+
+        baseline, _ = self.visible_search(needle)
+        self.assertEqual(total(baseline), "exact")
+        with patch.object(search, "CANDIDATE_CAP", 1):
+            capped, _ = self.visible_search(needle)
+        self.assertEqual(total(capped), "lower_bound")
+        self.sql("UPDATE serving.e1_body SET statistics=NULL,postings=%s WHERE segment_id=%s",
+                 (b"", last.identity))
+        with patch.object(self.jobs, "read", side_effect=read_with_loss):
+            partial, _ = self.visible_search(needle)
+        self.assertEqual(total(partial), "unknown")
+        self.assertTrue(partial["groups"]["exact"] == [good])
+        skipped = partial["coverage"]["execution"]["skipped"]
+        self.assertTrue(any(p["part"] == "E1 segment" and p["spans"] == 1 for p in skipped))
+        self.assertTrue(any(p["reason"] == "statistics_unavailable" and p["spans"] == 1 for p in skipped))
+        for args in ({"query_text": good}, {"query_text": "#14312", "routes": {"structural": ["issue:#14312"]}},
+                     {"query_text": "I you"}, {"query_text": needle, "routes": {"lexical": "NOT " + needle}}):
+            with self.subTest(route=tuple(args)):
+                _, result, _ = self.search(**args)
+                self.assertIn(total(result), {"exact", "lower_bound", "unknown"})
 
     def test_T62_translation_refused_without_release_or_processor_input(self):
         revision = self.put("A synthetic source for an unavailable operation.")
@@ -372,12 +375,10 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
         self.assertEqual(completion[1:3], (attempts[retry.identity][0], "completed"))
         self.assertIsNotNone(completion[3])
 
-    def test_X5_correction_hides_renderings_beyond_the_walk_bound(self):
-        from upms import graph
-
-        needle = word()
+    def _x5_fanout(self):
         from .test_session_capture import NONE
 
+        needle = word()
         source = self.own("Replaceable evidence for this bounded fan-out.")
         authored = self.own("Independent authored observation", declarations=[
             {"kind": "referent", "mention": "source", "referent_ref": source}])
@@ -392,6 +393,12 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
         self.build(tier="A")
         before, _ = self.visible_search(needle, consequence_class="decision_basis")
         self.assertTrue(generated <= set(before["groups"]["exact"]))
+        return source, authored, generated, needle
+
+    def test_X5_correction_hides_renderings_beyond_the_walk_bound(self):
+        from upms import graph
+
+        source, authored, generated, needle = self._x5_fanout()
         with patch.object(graph, "NODES", 4):
             evidence = self.inspect("get_evidence", item=source)["evidence"]
             self.assertIn({"kind": "ancestry_coverage", "state": "truncated"}, evidence)
@@ -401,6 +408,28 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
             self.assertFalse({source, *generated} & {item["revision_ref"] for item in after["items"]})
             self.assertNotIn(needle, text)
             self.assertIn("Independent authored observation", self.expand(revision=authored)["content"])
+
+    def test_X5_deletion_hides_renderings_beyond_the_walk_bound_with_stale_indexes(self):
+        from upms import graph
+        from .key_cache_build import segments
+
+        source, authored, generated, needle = self._x5_fanout()
+        catalog = "SELECT segment_id FROM canonical.segment WHERE tenant_id=%s AND state='published' ORDER BY segment_id"
+        pinned = self.sql(catalog, (self.tenant,))
+        self.assertTrue(segments(self.jobs.segment_cache), "no decrypted vector copy was used before deletion")
+        with patch.object(graph, "NODES", 4):
+            evidence = self.inspect("get_evidence", item=source)["evidence"]
+            self.assertIn({"kind": "ancestry_coverage", "state": "truncated"}, evidence)
+            deleted = self.drop([source], self.owner)
+            self.assertEqual(self.status(deleted["deletion_id"])["state"], "serving_blocked")
+            self.assertTrue(self.sql(catalog, (self.tenant,)) == pinned, "the stale index set was rewritten")
+            answer, text = self.visible_search(needle, consequence_class="decision_basis")
+            self.assertFalse({source, *generated} & {item["revision_ref"] for item in answer["items"]})
+            self.assertFalse(needle in text, "the released answer includes the withdrawn rendering")
+            self.assertIn("Independent authored observation", self.expand(revision=authored)["content"])
+            covered = {ref for ref, in self.sql(
+                "SELECT logical_or_revision_id FROM canonical.tombstone WHERE tenant_id=%s", (self.tenant,))}
+            self.assertTrue({source, *generated} <= covered, "the barrier missed a dependent beyond the frontier")
 
     def test_T155_every_live_tier_drops_the_deleted_fixture(self):
         from upms import embedding, index, reads
@@ -454,11 +483,12 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
                              {"error": "position_unsatisfied", "reason": "token"})
         self.put("A post-window fixture.")
         other, _ = self.visible_search(word())
-        self.assertEqual(self.refusal(continuation_token=continuation, plan_ref=other["plan_ref"]),
-                         {"error": "position_unsatisfied", "reason": "token"})
+        for plan in (first["plan_ref"], other["plan_ref"]):
+            with self.subTest(same_plan=plan == first["plan_ref"]):
+                self.assertEqual(self.refusal(continuation_token=continuation, plan_ref=plan),
+                                 {"error": "plan_invalid", "reason": "plan_ref"})
         restart = self.refusal(continuation_token=continuation, min_position=other["snapshot_position"])
         self.assertEqual(restart["reason"], "restart_required")
-        self.assertTrue(restart["reached"].startswith(tokens.COMPACT_PREFIX), "reached token exceeds encoding budget")
         env, next_page, _ = self.search(continuation_token=continuation)
         self.assertIsNone(env["error"])
         self.assertTrue(set(first["groups"]["exact"]).isdisjoint(next_page["groups"]["exact"]))
@@ -469,6 +499,60 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
         reached = tokens.verify(self.inst.server_key, restart["reached"], kind="snapshot",
                                 tenant=self.tenant, principal=self.ids["owner"])
         self.assertEqual(reached.position, before)
+
+    def test_X7_each_reached_refusal_fits_the_reference_token_envelope(self):
+        from upms import index, tokens
+
+        needle = word()
+        for _ in range(3):
+            self.put(needle + " synthetic position fixture")
+        self.build()
+        first, _ = self.visible_search(needle, page_size=1)
+        self.put("A later synthetic position fixture.")
+        later, _ = self.visible_search(needle)
+        claims = {"kind": "snapshot", "tenant": self.tenant, "principal": self.ids["owner"]}
+        floor = tokens.verify(self.inst.server_key, later["snapshot_position"], **claims)
+        ahead = tokens.issue(self.inst.server_key, **claims, scopes=list(floor.scopes),
+                             position=floor.position + 10_000)
+        prior = tokens.verify(self.inst.server_key, first["snapshot_position"], **claims)
+        self.assertEqual(len(prior.scopes), 1)
+        snapshot = index.Snapshot
+
+        def stop_population(*args, **kwargs):
+            return snapshot(*args, **{**kwargs, "stop": lambda: "work_budget"})
+
+        observed = set()
+        cases = (
+            ("continuation", {"continuation_token": first["continuation_token"],
+                              "min_position": later["snapshot_position"]}, prior.position),
+            ("request floor", {"query_text": needle, "min_position": ahead}, None),
+            ("execution floor", {"query_text": needle, "min_position": later["snapshot_position"]}, 0),
+        )
+        for site, args, expected in cases:
+            with self.subTest(site=site):
+                for _ in range(8):
+                    with patch.object(index, "Snapshot", side_effect=(
+                            stop_population if site == "execution floor" else snapshot)) as population:
+                        reply = self.send(self.mcp, "search", **args)
+                    envelope = self.envelope(reply)
+                    self.assertIsNone(reply["result"])
+                    self.assertEqual(envelope["error"]["error"], "position_unsatisfied")
+                    self.assertEqual(bool(population.called), site == "execution floor")
+                    count = self.sizer.count(reply["envelope"])
+                    self.assertEqual(envelope["sizes"]["envelope_ref"], count)
+                    self.assertLessEqual(count, delivery.ENVELOPE_LIMIT)
+                    token = envelope["error"]["reached"]
+                    # Ciphertext token counts vary with the nonce. Reserve one token per ASCII
+                    # byte, keeping the assertion independent of a fortunate wire sample.
+                    prefix, suffix = reply["envelope"].split(token)
+                    reserved = self.sizer.count(prefix) + len(token.encode("ascii")) + self.sizer.count(suffix)
+                    self.assertLessEqual(reserved, delivery.ENVELOPE_LIMIT)
+                    reached = tokens.verify(self.inst.server_key, token, **claims)
+                    self.assertEqual(reached.scopes, prior.scopes)
+                    if expected is not None:
+                        self.assertEqual(reached.position, expected)
+                    observed.add(token)
+        self.assertEqual(len(observed), 24)
 
     def test_Q4_6_hidden_duplicate_reveals_only_equality_and_quota_can_be_retried(self):
         label = "unique duplicate " + word()
@@ -532,6 +616,25 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
         self.assertTrue(any(row["retained_payload_bytes"] >= len("Synthetic tracked status fixture.")
                             for row in status["storage_growth_by_month"]))
         self.assertTrue(self.inst.store.exists(tracked))
+
+    def test_X30_retraction_is_visible_on_the_decision_in_search_and_on_its_basis_in_history(self):
+        needle = word()
+        source = self.own(needle + " synthetic basis to be retracted.")
+        decision = self.create(kind="decision", value=needle + " synthetic decision",
+                               decision=self.decision([source]))["revision_id"]
+        self.build()
+        before, _ = self.visible_search(needle, consequence_class="explanation")
+        self.assertIn(source, before["groups"]["exact"])
+        label = "cites a withdrawn record"
+        self.assertNotIn(label, next(i for i in before["items"] if i["revision_ref"] == decision)["decision"]["labels"])
+        withdrawn = self.applied("correct", source, retraction=True)
+        after, rendered = self.visible_search(needle, consequence_class="explanation")
+        self.assertNotIn(source, after["groups"]["exact"])
+        self.assertIn(label, next(i for i in after["items"] if i["revision_ref"] == decision)["decision"]["labels"])
+        self.assertIn(label, rendered)
+        history = self.revisions(source, detail="excerpt")
+        self.assertTrue(any(control.get("mode") == "retraction" and control["control_id"] == withdrawn["control_id"]
+                            for item in history for control in item["controls"]))
 
 
     def test_X20_recall_reports_estimate_and_unevaluated_work(self):
@@ -641,7 +744,7 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
                 self.assertEqual(env["bounds"]["requested_limit"], 1)
                 self.assertEqual(env["sizes"]["content_ref"], 0)
 
-    def test_ENC_1_h_date_quantity_code_and_key_have_protected_witnesses(self):
+    def test_ENC_1_h_date_quantity_and_code_have_protected_witnesses(self):
         values = {"date": "2031-03-15", "quantity": "123.4 m/s", "code": "Cache.reload"}
         content = "Measured 123.4 m/s on 2031-03-15 with `Cache.reload`."
         revision = self.put(content)
@@ -660,6 +763,56 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
                 self.assertEqual(content.encode()[start:end].decode(), value)
                 self.assertEqual(route["text"], content)
                 self.same_as_reference(snapshot, eq.Structural(kind, value))
+
+    def test_ENC_1_e_partial_and_tight_a_cache_keep_the_same_search(self):
+        from upms import reads, similarity
+        from upms.index_jobs import APPEND
+        from upms.segment_cache import SegmentCache
+        from .key_cache_build import segments
+
+        needle = word()
+        first = self.put(needle + " synthetic vector in the first segment.")
+        self.build()
+        left = self.build(tier="A")
+        second = self.put(needle + " synthetic vector in the second segment.")
+        self.build(APPEND)
+        right = self.build(APPEND, tier="A")
+        published = {left.identity, right.identity}
+
+        def read():
+            answer, _ = self.visible_search(needle, consequence_class="explanation")
+            self.assertTrue({first, second} <= set(answer["groups"]["exact"]))
+            self.assertEqual(answer["coverage"]["execution"]["similarity"]["status"], "evaluated")
+            return answer
+
+        def loads(answer):
+            return answer["plan"].get("timing", {}).get("segments_decrypted_on_demand", 0)
+
+        cache = self.jobs.segment_cache
+        control = read()
+        entries = [row for row in segments(cache) if row["segment_id"] in published]
+        self.assertEqual(len(entries), 2)
+        bound = max(row["bytes"] for row in entries)
+        self.assertEqual(loads(read()), 0)
+        for capacity in (bound, 0):
+            with self.subTest(has_room=bool(capacity)):
+                limited = SegmentCache(self.jobs.clock, capacity)
+                try:
+                    with patch.object(self.jobs, "segment_cache", limited):
+                        if capacity:
+                            with reads.read_snapshot(self.core_dsn) as conn:
+                                _, reason, rows = next(similarity.published_vectors(
+                                    conn, self.jobs, self.scope, self.jobs.served, lambda _: True,
+                                    covers=lambda segment: segment.identity == left.identity))
+                                self.assertIsNone(reason)
+                                self.assertTrue(list(rows))
+                            self.assertEqual(len(segments(limited)), 1)
+                        result = read()
+                    self.assertEqual(result["groups"], control["groups"])
+                    self.assertEqual(loads(result), 1 if capacity else 2)
+                    self.assertLessEqual(sum(row["bytes"] for row in segments(limited)), capacity)
+                finally:
+                    limited.close()
 
     def test_CM_2_repeated_search_resends_after_restart_and_rechecks_current_tags(self):
         from dataclasses import replace
@@ -1030,7 +1183,67 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
 
 
 
+class ScopeKeyCases(test_increment11e_db.RetrievalFixture):
+    second_scope = test_increment16c6a_db.CrossScope.second_scope
+
+    def test_ENC_1_a_same_exact_term_has_different_protected_postings_by_scope(self):
+        import hmac
+
+        from upms import analyzer, capture, index, lang, lexical, reads
+
+        other, peer = self.second_scope()  # Two principals only in the F-MULTI key fixture.
+        needle = word()
+        payload = f"The {needle} fixture is ready."
+        home = self.put(payload)
+        size = len(payload.encode())
+        witness = (0, size, "A", lang.TaggedSpan(0, size, "en", "Latn", 1.0))
+        with patch.object(capture, "spans_for", return_value=[witness]):
+            written = capture.capture_direct(self.inst.committer, self.inst.store, principal=peer, scope=other,
+                                             request_id=new_id(), text=payload.encode(),
+                                             input_modes=[capture.ClassRun(0, size, "A")])
+        self.assertEqual(written.outcome, "committed")
+        away = written.result["revision_id"]
+        home_segment = self.build()
+        away_segment = self.builder().build(other, "rebuild")
+        digests = []
+        with reads.read_snapshot(self.core_dsn) as conn:
+            for scope, segment, revision in ((self.scope, home_segment, home), (other, away_segment, away)):
+                lease = self.jobs.index_key(conn, scope, segment.key_version)
+                key = lease.use(self.jobs.clock)
+                domain = f"{analyzer.VERSION}\0{analyzer.ORIGINAL}\0".encode("ascii")
+                digest = hmac.digest(key, domain + needle.encode(), "sha256")[:16].hex()
+                sealed, = conn.execute("SELECT postings FROM serving.e1_body WHERE segment_id=%s",
+                                       (segment.identity,)).fetchone()
+                postings = index.decode(self.tenant, segment, index.POSTINGS, key, sealed)
+                self.assertTrue(any(row[0] == revision for row in postings[digest]))
+                self.assertNotIn(needle, postings)
+                digests.append(digest)
+                checked = self.jobs.verify_against_reference(index.Snapshot(conn, self.tenant, scope),
+                                                             lexical.Term(needle), "en")
+                self.assertEqual(checked.outcome, "agreement")
+                self.assertTrue(set(checked.execution.matches) == {(revision, 0)})
+        self.assertTrue(digests[0] != digests[1], "two scopes share a keyed posting")
+        answer, _ = self.visible_search(needle)
+        self.assertTrue(set(answer["groups"]["exact"]) == {home, away})
+
+
 class IndexSequenceCases(test_deletion.DeletionFixture):
+    def test_T145_incomplete_protected_index_is_distinct_from_reference_mismatch(self):
+        from upms import lexical
+        from upms.errors import UpmsError
+
+        needle = word()
+        self.put(needle + " synthetic indexed source")
+        self.build()
+        snapshot = self.snap()
+        predicate = lexical.Term(needle)
+        self.assertEqual(self.jobs.verify_against_reference(snapshot, predicate, "en").outcome, "agreement")
+        with patch.object(self.jobs, "index_key", side_effect=UpmsError("payload_unavailable", reason="index_key")):
+            checked = self.jobs.verify_against_reference(snapshot, predicate, "en")
+        self.assertEqual(checked.outcome, "incomplete")
+        self.assertFalse(checked.execution.matches)
+        self.assertEqual(len(checked.expected), 1)
+
     def test_T145_rebuild_exact_match_survives_index_key_renewal(self):
         from weakref import ref
 
@@ -1087,6 +1300,7 @@ class IndexSequenceCases(test_deletion.DeletionFixture):
                     self.assertEqual(len(result.execution.matches), 1)
 
     def test_T145_small_seeded_sequence_compares_deletions_merges_and_renderings_with_reference(self):
+        from collections import Counter
         from random import Random
 
         from upms import analyzer, eq, index, lexical
@@ -1108,6 +1322,8 @@ class IndexSequenceCases(test_deletion.DeletionFixture):
             predicates.append(rng.choice((lexical.Term(left), lexical.Phrase(left + " " + right),
                                           lexical.Or((lexical.Term(left), lexical.Not(lexical.Term(right)))),
                                           eq.Structural("issue", f"#{rng.randrange(1, 15)}"))))
+        disagreements = Counter()
+        examples = []
         for publish in (MERGE, REBUILD):
             self.build(publish)
             self.build(tier="E2")
@@ -1115,11 +1331,26 @@ class IndexSequenceCases(test_deletion.DeletionFixture):
             self.assertNotIn(refs[0], {span.revision for span in snapshot.spans})
             self.assertIn(derived, {span.revision for span in snapshot.spans})
             _, delta = index.coverage(snapshot.spans, snapshot.segments, analyzer.VERSION)
-            self.assertFalse(delta)
             for number, predicate in enumerate(predicates):
-                execution = self.jobs.verify_against_reference(snapshot, predicate, "en")
-                self.assertEqual(execution.outcome, "agreement",
-                                 f"{publish}, plan {number}, {type(predicate).__name__}")
+                check = self.jobs.verify_against_reference(snapshot, predicate, "en")
+                if check.outcome != "agreement":
+                    disagreements[publish, check.outcome] += 1
+                    if len(examples) < 8:
+                        result = check.execution
+                        if hasattr(result, "e2"):
+                            coverage = Counter((part.status, part.reason) for route in result.e2.values()
+                                               for part in route.parts.values())
+                            coverage.update(("unavailable", route.unavailable) for route in result.e2.values()
+                                            if route.unavailable)
+                        else:
+                            routes = (result,) if result.rendering is None else (result, result.rendering)
+                            coverage = Counter((part.status, part.reason) for route in routes
+                                               for part in (*route.segments.values(), route.delta))
+                        examples.append((publish, number, type(predicate).__name__, check.outcome,
+                                         len(check.expected), len(result.matches), dict(coverage)))
+            if delta:
+                disagreements[publish, "unpublished"] += len(delta)
+        self.assertFalse(disagreements, f"Counts: {dict(disagreements)}. Examples: {examples}")
 
 
 class ContextCases(test_increment11e_db.RetrievalFixture):
@@ -2075,6 +2306,116 @@ with worker.IndexClient(cfg.socket, worker.credentials.CredentialPlaces(cfg.owne
 
 
 
+class RestoreIdentityCases(test_restore.RestoreCase):
+    record = test_increment16c6b_db.Recovery.record
+    restored_jobs = test_increment16c6b_db.Recovery.restored_jobs
+    _due = test_increment16c5_db.RestoreParts._due
+    _operations = test_increment16c5_db.RestoreParts._operations
+
+    def test_X30_new_capture_keeps_fresh_revision_and_logical_id_after_deletion_and_restore(self):
+        from upms import authz, reads
+        from upms.errors import UpmsError
+
+        payload = "Synthetic capture with identical bytes across deletion and restore."
+        original = self.record(self.committer, self.store, payload)
+        identity_sql = "SELECT logical_id FROM canonical.record WHERE revision_id=%s"
+        logical, = self.sql(identity_sql, (original,))[0]
+        cut = self.archive_cls()
+        ops = self._operations()
+        args = self._due(ops, {"scope": self.ids["scope"], "logical_id": logical})
+        committed = ops.run(principal=self.owner, request_id=new_id(), operation="deletion_barrier", args=args)
+        self.assertEqual(committed.outcome, "committed")
+        live = self.record(self.committer, self.store, payload)
+        live_logical, = self.sql(identity_sql, (live,))[0]
+        out = self.restore(cut, surviving=self.local_log.raw(), in_place=True)
+        jobs, _ = self.restored_jobs(out)
+        with reads.read_snapshot(out["core"]) as conn:
+            with self.assertRaisesRegex(UpmsError, "not_found_or_unauthorized"):
+                reads.target(conn, authz.Caller(self.owner), self.tenant, original)
+        current = self.record(jobs.committer, jobs.store, payload)
+        current_logical, = self.q(out["core"], identity_sql, (current,))[0]
+        self.assertEqual(len({original, live, current, logical, live_logical, current_logical}), 6)
+        with reads.read_snapshot(out["core"]) as conn:
+            target = reads.target(conn, authz.Caller(self.owner), self.tenant, current)
+            self.assertTrue(reads._text(jobs.committer, jobs.store, target) == payload.encode())
+
+
+class RestoreRestrictionCases(test_restore.RestoreCase):
+    record = test_increment16c6b_db.Recovery.record
+    restored_jobs = test_increment16c6b_db.Recovery.restored_jobs
+    _due = test_increment16c5_db.RestoreParts._due
+    _operations = test_increment16c5_db.RestoreParts._operations
+
+    def test_BK3_proven_archive_replays_four_restrictions_and_never_admits_removed_local_processors(self):
+        import os
+
+        from upms import authz, bootstrap, capture, deferred_language, embedding, lang, reads, sessions
+        from upms.errors import UpmsError
+        from upms.resources import Processing
+
+        scope = self.ids["scope"]
+        ops = self._operations()
+
+        def reconfigure(eligible):
+            revision, = self.sql("SELECT config_revision FROM canonical.scope WHERE scope_id=%s", (scope,))[0]
+            changed = ops.run(principal=self.owner, request_id=new_id(), operation="scope_config", args={
+                "scope_id": scope, "expected_revision": revision, "eligible_processors": eligible,
+                "quota_bytes": 1 << 30, "default_session_grant": bootstrap.DEFAULT_SESSION_GRANT})
+            self.assertEqual(changed.outcome, "committed")
+
+        processors = [capture.LANGUAGE_PROCESSOR, embedding.PROCESSOR]
+        reconfigure(processors)
+        deleted = self.record(self.committer, self.store, "Synthetic old candidate slated for removal.")
+        tagged = self.record(self.committer, self.store, "Synthetic old candidate slated for tagging.")
+        kept = self.record(self.committer, self.store, "Synthetic unchanged record in the recovered scope.")
+        session = sessions.session_open(
+            self.committer, owner=self.owner, transmitter=self.ids["services"]["mcp"], request_id=new_id(),
+            integration_name="fixture", integration_build="1", binding="conservative").result["session_id"]
+        cut = self.archive_cls()
+        logical, = self.sql("SELECT logical_id FROM canonical.record WHERE revision_id=%s", (deleted,))[0]
+        due = self._due(ops, {"scope": scope, "logical_id": logical})
+        for operation, args in (
+                ("deletion_barrier", due),
+                ("session_grant", {"scope_id": scope, "session_id": session, "expected_revision": 0,
+                                   "grant": {**bootstrap.DEFAULT_SESSION_GRANT, "read": False},
+                                   "transmitter": self.ids["services"]["cli"]}),
+                ("restriction_tag", {"target": tagged, "tag": "embargo"})):
+            outcome = ops.run(principal=self.owner, request_id=new_id(), operation=operation, args=args,
+                              transmitter=args.get("transmitter"))
+            self.assertEqual(outcome.outcome, "committed")
+        reconfigure([])
+        out = self.restore(cut, surviving=self.local_log.raw(), in_place=True)
+        self.assertEqual(out["proof"], "proven")
+        jobs, _ = self.restored_jobs(out)
+        jobs.model_directory = os.environ["UPMS_E5_DIR"]
+        self.assertEqual(self.q(out["core"], "SELECT grant_rights->>'read' FROM canonical.session_grant"
+                                " WHERE session_id=%s AND scope_id=%s", (session, scope)), [("false",)])
+        self.assertEqual(self.q(out["core"], "SELECT restriction_tags FROM canonical.record WHERE revision_id=%s",
+                                (tagged,)), [(["embargo"],)])
+        self.assertEqual(self.q(out["core"], "SELECT c.eligible_processors FROM canonical.scope s"
+                                " JOIN canonical.scope_config c ON c.scope_id=s.scope_id"
+                                " AND c.revision_no=s.config_revision WHERE s.scope_id=%s", (scope,)), [([],)])
+        with reads.read_snapshot(out["core"]) as conn:
+            self.assertIsNone(embedding.policy(conn, self.tenant, scope))
+            with self.assertRaisesRegex(UpmsError, "not_found_or_unauthorized"):
+                reads.target(conn, authz.Caller(self.owner), self.tenant, deleted)
+            self.assertIsNotNone(reads.target(conn, authz.Caller(self.owner), self.tenant, kept))
+            with self.assertRaisesRegex(UpmsError, "not_found_or_unauthorized"):
+                reads.target(conn, authz.Caller(self.owner, session), self.tenant, kept)
+        counts = "SELECT count(*) FROM canonical.processing WHERE tenant_id=%s"
+        before = self.q(out["core"], counts, (self.tenant,))
+        with (patch.object(lang, "tag", side_effect=AssertionError("removed language processor received input")),
+              patch.object(embedding.LocalModel, "get", side_effect=AssertionError("removed model was loaded"))):
+            live = self.record(jobs.committer, jobs.store, "A synthetic capture on the recovered instance.")
+            self.assertEqual(jobs.schedule(tier="A"), [])
+            with self.assertRaisesRegex(UpmsError, "processor_ineligible"):
+                jobs.queue(scope, new_id(), "A")
+            self.assertFalse(deferred_language.run_once(jobs, Processing(), lambda _: None))
+        self.assertEqual(self.q(out["core"], counts, (self.tenant,)), before)
+        self.assertEqual(self.q(out["core"], "SELECT language FROM canonical.span WHERE revision_id=%s", (live,)),
+                         [("und",)])
+
+
 class RestoreCases(test_restore.RestoreCase):
     record = test_increment16c6b_db.Recovery.record
     reviewed = test_increment16c6b_db.Recovery.reviewed
@@ -2089,65 +2430,86 @@ class RestoreCases(test_restore.RestoreCase):
 
         out = self.restore(self.archive_cls())
         jobs, ops = self.restored_jobs(out)
-        tagged = self.record(jobs.committer, jobs.store, F_TAG.text)
-        visible = self.record(jobs.committer, jobs.store, F_TAG.note)
-        tag = ops.run(principal=self.owner, request_id=new_id(), operation="restriction_tag",
-                      args={"target": tagged, "tag": F_TAG.tag})
-        self.assertEqual(tag.outcome, "committed")
+        tagged = [self.record(jobs.committer, jobs.store, F_TAG.text) for _ in range(2)]
+        for revision in tagged:
+            tag = ops.run(principal=self.owner, request_id=new_id(), operation="restriction_tag",
+                          args={"target": revision, "tag": F_TAG.tag})
+            self.assertEqual(tag.outcome, "committed")
         lanes = Processing()
+
+        def manifests():
+            return self.q(out["core"], "SELECT m.input_revisions,m.input_coverage,p.outcome"
+                          " FROM canonical.input_manifest m JOIN canonical.processing p"
+                          " ON p.input_manifest_ref=m.manifest_id WHERE p.invoker='indexer'"
+                          " AND p.processing_kind='language_tags' ORDER BY m.commit_position,p.commit_position")
+
         with patch.object(lang, "tag", wraps=lang.tag) as detect:
             self.assertFalse(deferred_language.run_once(jobs, lanes, lambda _: None))
             detect.assert_not_called()
             self.reviewed(out, jobs.committer, ops)
+            for ordinal, revision in enumerate(tagged, 1):
+                self.assertTrue(deferred_language.run_once(jobs, lanes, lambda _: None))
+                rows = manifests()
+                self.assertEqual(len(rows), ordinal)
+                self.assertTrue(rows[-1] == ([], {"excluded": [
+                    {"revision_id": revision, "reason": "processor_ineligible"}]}, "cancelled"),
+                    "a tagged-only attempt must record one exclusion and no input")
+            self.assertFalse(deferred_language.run_once(jobs, lanes, lambda _: None))
+            detect.assert_not_called()
+            visible = self.record(jobs.committer, jobs.store, F_TAG.note)
+            with jobs.committer._connection() as conn:
+                restored_scope = conn.execute("SELECT restore_ref FROM canonical.scope_config"
+                                              " WHERE scope_id=%s AND restore_ref IS NOT NULL"
+                                              " ORDER BY revision_no DESC LIMIT 1", (self.ids["scope"],)).fetchone()[0]
+                conn.execute("UPDATE canonical.span SET language='und',language_confidence=NULL,language_deferred=%s"
+                             " WHERE revision_id=%s", (restored_scope, visible))
+            detect.reset_mock()
             fired = []
 
             def at_manifest(point):
                 if point == "language.after_manifest":
                     detect.assert_not_called()
-                    rows = self.q(out["core"], "SELECT m.input_coverage -> 'excluded'"
-                                  " FROM canonical.input_manifest m JOIN canonical.processing p"
-                                  " ON p.input_manifest_ref=m.manifest_id WHERE p.invoker='indexer'"
-                                  " AND p.outcome='uncertain'")
-                    self.assertIn(([{"revision_id": tagged, "reason": "processor_ineligible"}],), rows)
+                    inputs, coverage, outcome = manifests()[-1]
+                    self.assertTrue([row["revision_id"] for row in inputs] == [visible])
+                    self.assertFalse(coverage.get("excluded"))
+                    self.assertEqual(outcome, "uncertain")
                     fired.append(point)
 
             self.assertTrue(deferred_language.run_once(jobs, lanes, at_manifest))
             self.assertEqual(fired, ["language.after_manifest"])
             self.assertFalse(deferred_language.run_once(jobs, lanes, lambda _: None))
             detect.assert_called_once()
+
         inspected = self.q(out["core"], "SELECT revision_id,analysis_generation,language_deferred IS NOT NULL"
-                           " FROM canonical.span WHERE revision_id = ANY(%s)", ([visible, tagged],))
-        self.assertEqual({revision: (generation, deferred) for revision, generation, deferred in inspected},
-                         {visible: (1, False), tagged: (0, True)})
-        manifests = self.q(out["core"], "SELECT m.input_revisions, m.input_coverage FROM canonical.input_manifest m"
-                           " JOIN canonical.processing p ON p.input_manifest_ref=m.manifest_id"
-                           " WHERE p.invoker='indexer' AND p.processing_kind='language_tags'")
-        self.assertTrue(manifests)
-        self.assertTrue(all(tagged not in json.dumps(inputs) for inputs, _ in manifests))
-        self.assertTrue(any(visible in json.dumps(inputs) for inputs, _ in manifests))
-        self.assertTrue(all(coverage["excluded"] == [{"revision_id": tagged, "reason": "processor_ineligible"}]
-                            for _, coverage in manifests))
+                           " FROM canonical.span WHERE revision_id = ANY(%s)", ([visible, *tagged],))
+        actual = {revision: (generation, deferred) for revision, generation, deferred in inspected}
+        self.assertTrue(actual == {visible: (1, False), **dict.fromkeys(tagged, (0, True))})
+        excluded = [row["revision_id"] for _, coverage, _ in manifests() for row in coverage.get("excluded", [])]
+        self.assertTrue(excluded == tagged, "each excluded revision must appear exactly once")
 
     def test_BK4_second_principal_is_refused_without_disclosing_containment(self):
-        import psycopg
-        from upms import authz, bootstrap, capture, lang, reads, sessions
-        from upms.errors import UpmsError
+        from dataclasses import replace
+        import io
+        import os
+
+        from upms import bootstrap, capture, config, credentials, daemon, mcp, refsize
+        from . import test_daemon, test_skeleton
 
         ref, = self.sql("SELECT revision_id FROM canonical.event WHERE tenant_id=%s ORDER BY commit_position LIMIT 1",
                         (self.tenant,))[0]
         out = self.restore(self.archive_cls())
-        jobs, _ = self.restored_jobs(out)
+        jobs, ops = self.restored_jobs(out)
         committer = jobs.committer
-        peer, other = new_id(), new_id()
+        # F-MULTI's second scope is a fixture. Its distinct owner is an existing service
+        # principal, so the production one-human and one-personal-scope indexes stay intact.
+        peer = self.ids["services"]["cli"]
+        other = "z" * 25 + "y"
+        self.assertLess(self.ids["scope"], other)
         wrapper = committer.kms.create_scope_key()
-        with psycopg.connect(out["admin"], autocommit=True) as admin:
-            admin.execute("DROP INDEX canonical.principal_one_human")
 
-        def f_multi(txn):
-            txn.insert("principal", {"principal_id": peer, "principal_kind": "human", "credential_hmac": bytes(32)})
+        def fixture_scope(txn):
             txn.insert("scope", {"scope_id": other, "scope_type": "personal", "owner": peer,
-                                 "config_revision": 1, "scope_key_ref": wrapper,
-                                 "containment": out["restore_id"]})
+                                 "config_revision": 1, "scope_key_ref": wrapper})
             txn.insert("scope_key_version", {"scope_key_ref": wrapper, "scope_id": other,
                                             "version": 1, "state": "live"})
             txn.insert("permission_revision", {"scope_id": other, "revision_no": 1,
@@ -2158,29 +2520,74 @@ class RestoreCases(test_restore.RestoreCase):
                                         "default_session_grant": bootstrap.DEFAULT_SESSION_GRANT})
             txn.insert("epoch", {"scope_id": other})
 
-        committer.internal(f_multi)
-        with patch.object(lang, "tag", side_effect=AssertionError("processor called during containment")):
-            kept = capture.capture_direct(committer, jobs.store, principal=peer, scope=other,
-                                          request_id=new_id(), text=b"Second scope synthetic capture.")
+        committer.internal(fixture_scope)
+        kept = capture.capture_direct(committer, jobs.store, principal=self.owner, scope=self.ids["scope"],
+                                      request_id=new_id(), text=b"Second scope synthetic capture.")
         self.assertEqual(kept.outcome, "committed")
         peer_ref = kept.result["revision_id"]
-        with reads.read_snapshot(out["core"]) as conn:
-            refusals = []
-            for target in (ref, new_id()):
-                with self.assertRaises(UpmsError) as refused:
-                    reads.target(conn, authz.Caller(peer), self.tenant, target)
-                refusals.append(refused.exception.to_dict())
-            self.assertEqual(refusals, [{"error": "not_found_or_unauthorized"}] * 2)
-            self.assertIsNotNone(reads.target(conn, authz.Caller(peer), self.tenant, peer_ref))
-        peer_session = sessions.session_open(
-            committer, owner=peer, transmitter=self.ids["services"]["mcp"], request_id=new_id(),
-            integration_name="fixture", integration_build="1", binding="conservative")
-        self.assertEqual(peer_session.outcome, "committed")
-        with reads.read_snapshot(out["core"]) as conn:
-            with self.assertRaises(UpmsError) as refused:
-                reads.target(conn, authz.Caller(peer, peer_session.result["session_id"]), self.tenant, peer_ref)
-            self.assertEqual(refused.exception.code, "scope_contained")
 
+        def contain_peer(txn):
+            txn.conn.execute("UPDATE canonical.record SET owner=%s,home_scope=%s WHERE revision_id=%s",
+                             (peer, other, peer_ref))
+            txn.conn.execute("UPDATE canonical.scope SET containment=%s WHERE scope_id=%s",
+                             (out["restore_id"], other))
+
+        committer.internal(contain_peer)
+        tagged = self.record(committer, jobs.store, "Synthetic tagged record in the reviewed scope.")
+        self.assertEqual(ops.run(principal=self.owner, request_id=new_id(), operation="restriction_tag",
+                                 args={"target": tagged, "tag": "embargo"}).outcome, "committed")
+        committer.close()
+
+        cfg = replace(test_daemon.make_config(self.dir("agent"), self.tenant), data_dir=out["data"],
+                      owner_dir=out["places"].owner_dir, service_dir=out["places"].service_dir)
+        sizer = refsize.ReferenceTokens(refsize.default_path(os.environ["UPMS_TOKENIZER_DIR"]))
+        instance = daemon.Instance(cfg, core_conninfo=out["core"], kms=committer.kms, sizer=sizer)
+        self.addCleanup(instance.close)
+        instance.start()
+        test_daemon.use_synchronous_disk_sample(instance)
+        self.assertEqual(config.apply(instance.committer, cfg, owner=self.owner,
+                                      transmitter=peer, request_id=new_id()).outcome, "committed")
+        host = daemon.Daemon(instance)
+        host.recheck_configuration()
+
+        def mcp_session():
+            connection = daemon.Connection(host, daemon.Peer(os.getpid(), os.geteuid(), os.getegid()))
+            connection.hello({"op": "hello", **{
+                f"{role}_credential": credentials.read_credential(out["places"].path(place)).hex()
+                for role, place in (("owner", "owner"), ("transmitter", "mcp"))}})
+            wire = io.BytesIO()
+            server = mcp.Server(test_skeleton.FakeClient(self, connection), wire)
+            init = test_skeleton.McpServer.rpc(self, server, wire, "initialize", {
+                "protocolVersion": "2025-06-18", "clientInfo": {"name": "fixture", "version": "1"}})
+            self.assertIn("result", init)
+            return server, wire
+
+        def expand(session, revision):
+            answer = test_skeleton.McpServer.rpc(self, *session, "tools/call", {
+                "name": "upms_expand", "arguments": {"revision": revision, "detail": "full"}})
+            values = [part["text"] for part in answer["result"]["content"]]
+            return json.loads(values[0]), values[1:]
+
+        old = mcp_session()
+        opaque = {"error": "not_found_or_unauthorized"}
+        for target in (peer_ref, new_id()):
+            envelope, contents = expand(old, target)
+            self.assertEqual((envelope["error"], contents), (opaque, []))
+        envelope, contents = expand(old, ref)
+        self.assertEqual((envelope["error"]["error"], contents), ("scope_contained", []))
+        self.reviewed(out, instance.committer, instance.logged)
+        envelope, contents = expand(old, ref)
+        self.assertEqual((envelope["error"]["error"], contents), ("scope_contained", []))
+        new = mcp_session()
+        self.assertIsNone(expand(new, ref)[0]["error"])
+        for target in (peer_ref, tagged, new_id()):
+            envelope, contents = expand(new, target)
+            self.assertEqual((envelope["error"], contents), (opaque, []))
+        rows = self.q(out["core"], "SELECT scope_id,containment IS NULL FROM canonical.scope"
+                      " WHERE tenant_id=%s ORDER BY scope_id", (self.tenant,))
+        self.assertTrue(rows == [(self.ids["scope"], True), (other, False)])
+        self.assertEqual(self.q(out["core"], "SELECT count(*) FROM canonical.principal"
+                               " WHERE tenant_id=%s AND principal_kind='human'", (self.tenant,)), [(1,)])
 
     def test_Q4_1_restart_resolves_a_still_valid_operation_once(self):
         from upms import recovery_log
@@ -2290,25 +2697,43 @@ class PhysicalCopyCases(test_restore_assembly.ReplicaRecoveryCommands):
     archive_wal = True
 
     def test_X18_WAL_and_archive_copy_do_not_hold_plaintext(self):
+        from pathlib import Path
+
+        from upms import replica_backup
+
         self.enable()
         text = "Synthetic private copy marker c16c8b-32900."
         captured = self.call("capture_direct", request_id=new_id(), text=text)
         self.assertEqual(captured["result"]["outcome"], "committed")
         archive_path, _ = self.make_archive()
         repo = self.physical_repository()
+        # A restore-point label is deliberately clear in PostgreSQL's WAL format.
+        # This tests the copy encryption independently of UPMS's unit encryption.
+        wal_marker = b"synthetic-wal-positive-control-16c8b"
+        name, = self.sql("SELECT pg_walfile_name(pg_create_restore_point(%s))", (wal_marker.decode(),))[0]
+        self.sql("SELECT pg_switch_wal()")
+        replica_backup.spool(Path(self.primary.data) / "pg_wal" / name, name, repo.spool)
+
+        def contains(path, marker):
+            with path.open("rb") as stream:
+                previous = b""
+                for data in iter(lambda: stream.read(1 << 20), b""):
+                    if marker in previous + data:
+                        return True
+                    previous = data[-(len(marker) - 1):]
+            return False
+
+        self.assertTrue(contains(repo.spool / name, wal_marker), "raw WAL lacks the plaintext witness")
         self.finish_physical_cut(repo)
         encrypted = list(repo.root.rglob("*.age"))
         self.assertTrue(encrypted)
         wal = [path for path in encrypted if path.parent == repo.root]
         self.assertTrue(wal)
+        self.assertTrue((repo.root / (name + ".age")).is_file(), "the witnessed segment was not copied")
+        for path in (archive_path, *encrypted):
+            self.assertFalse(contains(path, wal_marker), "retained replica WAL exposes the plaintext witness")
+            self.assertFalse(contains(path, text.encode()), "fixture plaintext in a retained copy")
         for path in wal:
             with path.open("rb") as stream:
                 header = b"age-encryption.org/v1"
                 self.assertEqual(stream.read(len(header)), header)
-        for path in (archive_path, *encrypted):
-            with path.open("rb") as stream:
-                previous = b""
-                marker = text.encode()
-                for data in iter(lambda: stream.read(1 << 20), b""):
-                    self.assertFalse(marker in previous + data, "fixture plaintext in a retained copy")
-                    previous = data[-len(marker):]

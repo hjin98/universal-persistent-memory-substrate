@@ -3979,7 +3979,7 @@ MUTANTS += [
      'upms/search.py', [('            if out.capped or stopped_early else (set(), set(), set())\n', '            if False else (set(), set(), set())\n')],
      ['test_R2_H2_proposals_never_cross_a_window_boundary']),
     ('c11a_r3_structural_coordination_absence', 'N-5: a structural member withholds absence over coordination records',
-     'upms/search.py', [('    if records and any(kinds - {\"key\"} for kinds in structural.values()):\n', '    if False:\n')],
+     'upms/search.py', [('    if records and any(_has_structural(m.predicate) for m in compiled.members):\n', '    if False:\n')],
      ['test_R3_N5_a_structural_member_withholds_absence_over_coordination_records']),
     ('c11a_r3_eligibility_unbounded', 'N-4: fixing eligibility stops at the checkpoint',
      'upms/index.py', [('            if stop is not None and count % 256 == 0 and stop() is not None:\n', '            if False:\n')],
@@ -4003,7 +4003,7 @@ MUTANTS += [
      'upms/search.py', [('            if revisions & uncertain:\n                unconfirmed_withheld += 1', '            if revisions & uncertain:\n                unconfirmed_withheld += 0')],
      ['test_R3_6_a_proposal_whose_exactness_is_unknown_is_withheld_and_named']),
     ('c11a_r4_coordination_unchecked', 'R3-8: coordination matching stops at the checkpoint',
-     'upms/search.py', [('                    if (member.name in key_plans or number % 256 == 0) and budget_only() is not None:\n', '                    if False:\n')],
+     'upms/search.py', [('                    if number % 256 == 0 and budget_only() is not None:\n', '                    if False:\n')],
      ['test_R3_8_coordination_matching_stops_at_the_checkpoint']),
     ('c11a_r5_first_block_discarded', 'R4-1: a stop in the first group keeps what it checked',
      'upms/search.py', [('            frontier, unordered = None, True\n', '            frontier = None\n')],
@@ -5985,18 +5985,6 @@ MUTANTS += [
 
 # Increment 16c-8b: retrieval, context mode, lifecycle and archive residuals.
 MUTANTS += [
-    ("c16c8b_key_atom_ignored", "X16 structural matching reaches the keyed registry", "upms/e2.py",
-     [('    return hmac.compare_digest(digest, key.identifier_hmac) and identifier == key.identifier',
-       '    return False')],
-     ["test_X16_key_atom_uses_the_protected_registry_and_eligibility"]),
-    ("c16c8b_key_digest_not_checked", "X16 a canonical spelling alone cannot stand in for the keyed lookup", "upms/e2.py",
-     [('    return hmac.compare_digest(digest, key.identifier_hmac) and identifier == key.identifier',
-       '    return identifier == key.identifier')],
-     ["test_X16_key_atom_uses_the_protected_registry_and_eligibility"]),
-    ("c16c8b_key_witness_from_value", "X16 and ENC-1(h) the witness comes from the registry field", "upms/search.py",
-     [('            body = record.key.identifier if key_match else record.text.split("\\n")[-1]',
-       '            body = record.text.split("\\n")[-1]')],
-     ["test_X16_key_atom_uses_the_protected_registry_and_eligibility"]),
     ("c16c8b_opaque_keys_not_resolved", "X31(i) an opaque coordination key resolves", "upms/search.py",
      [('        if key is not None and authz.readable(conn, caller, key[0]):',
        '        if False:')],
@@ -6037,7 +6025,8 @@ MUTANTS += [
      [('                     " not an exact match; support unassessed"', '                     " not an exact match"')],
      ["test_T160_every_search_item_line_carries_unassessed_support"]),
     ("c16c8b_tagged_language_job", "F1-man excludes an embargoed deferred input", "upms/deferred_language.py",
-     [('eligible = _PENDING + " AND cardinality(r.restriction_tags) = 0"', 'eligible = _PENDING')],
+     [('        if tags:\n            return True\n        hook("language.after_manifest")',
+       '        hook("language.after_manifest")')],
      ["test_F1_man_BK3_tagged_source_stays_deferred_even_after_review"]),
     ("c16c8b_spent_continuation_status", "CM-1 an envelope-only continuation is budget-limited", "upms/delivery.py",
      [('fields=dict(status="budget_limited", detail=None, class_limit=class_limit,',
@@ -6057,7 +6046,7 @@ MUTANTS += [
     ("c16c8b_e2_witness_bytes_wrong", "ENC-1(h) the displayed exact witness cites protected original bytes", "upms/e2.py",
      [('"byte_range": (lo, hi), "match_range": matched, "text": text, "value": value,',
        '"byte_range": (lo, hi), "match_range": (lo, hi), "text": text, "value": value,')],
-     ["test_ENC_1_h_date_quantity_code_and_key_have_protected_witnesses"]),
+     ["test_ENC_1_h_date_quantity_and_code_have_protected_witnesses"]),
     ("c16c8b_chunk_suffix_omitted", "CH-1 every fixture byte is covered", "upms/chunks.py",
      [('    for number, (start, end) in enumerate(ranges):',
        '    for number, (start, end) in enumerate(ranges):\n        end -= 1')],
@@ -6123,12 +6112,12 @@ MUTANTS += [
        '    if False:\n        rows.append(({"kind": "ancestry_coverage", "state": "truncated"}, ()))')],
      ["test_X5_correction_hides_renderings_beyond_the_walk_bound"]),
     ("c16c8b_cross_plan_continuation", "X7 a continuation cannot be used for another plan", "upms/search.py",
-     [('        if args.get("plan_ref") is not None and args["plan_ref"] != page.get("p"):', '        if False:')],
+     [('    if continuation is not None and "plan_ref" in args:', '    if False:')],
      ["test_X7_continuation_rejects_altered_token_plan_and_snapshot_floor"]),
     ("c16c8b_restart_reached_legacy_encoding", "X7 the reached token fits the size-only refusal envelope",
      "upms/search.py",
      [('scopes=list(token.scopes), position=bound, compact=True', 'scopes=list(token.scopes), position=bound')],
-     ["test_X7_continuation_rejects_altered_token_plan_and_snapshot_floor"]),
+     ["test_X7_each_reached_refusal_fits_the_reference_token_envelope"]),
     ("c16c8b_recall_estimate_removed", "X20 an over-budget recall answer states its estimate", "upms/search.py",
      [('extra["admission"] = {"estimate": estimate, "interval": "unknown",',
        'extra["admission"] = {"estimate": None, "interval": "unknown",')],
@@ -6225,9 +6214,8 @@ MUTANTS += [
 
     ("c16c8b_deferred_exclusion_missing_from_manifest", "F1-man persists tagged exclusions in the admitted job manifest",
      "upms/deferred_language.py",
-     [('                                              "excluded": [{"revision_id": row[0], "reason": "processor_ineligible"}\n'
-       '                                                           for row in excluded]',
-       '                                              "excluded": []')],
+     [('coverage = ({"excluded": [{"revision_id": revision, "reason": "processor_ineligible"}]} if tags',
+       'coverage = ({"excluded": []} if tags')],
      ["test_F1_man_BK3_tagged_source_stays_deferred_even_after_review"]),
     ("c16c8b_similarity_over_fifty", "X16 similarity has a cap of fifty distinct proposals", "upms/search.py",
      [('K = 50', 'K = 54')],
@@ -6247,11 +6235,6 @@ MUTANTS += [
        '                                         args={**selected, **fields, "actor_session": caller.session_id})')],
      ["test_RETRY_1a_changed_output_bound_reuses_the_committed_deletion"]),
 
-    ("c16c8b_double_count_unavailable_key", "X16 one unavailable coordination record contributes one count",
-     "upms/search.py",
-     [('unavailable.setdefault(scope, set()).add(record.revision)',
-       'unavailable.setdefault(scope, []).append(record.revision)')],
-     ["test_X16_one_unavailable_registry_counts_once_in_a_boolean_formula"]),
 
     ("c16c8b_containment_before_visibility", "BK-4 containment cannot disclose another principal's target", "upms/authz.py",
      [('    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:',
@@ -6443,3 +6426,161 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
     sys.exit(main(sys.argv[1]))
+
+
+# Increment 16c-8b round three: independent review repairs.
+MUTANTS += [
+    ("c16c8b_r3_x16_coordination_claims_absence", "F-01: structural coverage excludes coordination records",
+     "upms/search.py",
+     [('    if records and any(_has_structural(m.predicate) for m in compiled.members):', '    if False:')],
+     ["test_X16_key_atom_and_similarity_only_have_no_absence_claim"]),
+    ("c16c8b_r3_x16_key_skips_extraction_delta", "F-02: unextracted spans are not evaluated by key atoms",
+     "upms/e2.py",
+     [('    result = Lookup()\n    if ready is None or not segments:',
+       '    result = Lookup()\n    if atom.kind == "key":\n'
+       '        result.evaluated.update(s.ref for s in snapshot.spans)\n'
+       '        return result\n    if ready is None or not segments:')],
+     ["test_X16_key_atom_withholds_absence_over_coordination_and_unextracted_spans"]),
+    ("c16c8b_r3_x16_key_calls_published_tier_unbuilt", "F-06: report the actual extraction delta",
+     "upms/e2.py",
+     [('    result = Lookup()\n    if ready is None or not segments:',
+       '    result = Lookup()\n    if atom.kind == "key" or ready is None or not segments:')],
+     ["test_X16_key_atom_withholds_absence_over_coordination_and_unextracted_spans"]),
+    ("c16c8b_r3_x7_continuation_floor_legacy", "F-03: continuation floor refusal is within 256 reference tokens",
+     "upms/search.py",
+     [('scopes=list(token.scopes), position=bound, compact=True', 'scopes=list(token.scopes), position=bound')],
+     ["test_X7_each_reached_refusal_fits_the_reference_token_envelope"]),
+    ("c16c8b_r3_x7_request_floor_legacy", "F-03: pre-execution refusal is within 256 reference tokens",
+     "upms/search.py",
+     [('scopes=sorted(scopes), position=reached, compact=True', 'scopes=sorted(scopes), position=reached')],
+     ["test_X7_each_reached_refusal_fits_the_reference_token_envelope"]),
+    ("c16c8b_r3_x7_execution_floor_legacy", "F-03: post-execution refusal is within 256 reference tokens",
+     "upms/search.py",
+     [('scopes=sorted(outcome.scopes), position=reached, compact=True',
+       'scopes=sorted(outcome.scopes), position=reached')],
+     ["test_X7_each_reached_refusal_fits_the_reference_token_envelope"]),
+    ("c16c8b_r3_x7_mixed_continuation_and_plan", "F-07: all mixed reissues return plan_invalid with plan_ref",
+     "upms/search.py",
+     [('    if continuation is not None and "plan_ref" in args:', '    if False:')],
+     ["test_X7_continuation_rejects_altered_token_plan_and_snapshot_floor"]),
+    ("c16c8b_r3_f1_man_no_tagged_only_attempt", "F-04: exclusions are recorded even without an eligible payload",
+     "upms/deferred_language.py",
+     [('        target = _candidate(conn, tenant, binding)', '        target = _pending(conn, tenant, binding)')],
+     ["test_F1_man_BK3_tagged_source_stays_deferred_even_after_review"]),
+    ("c16c8b_r3_f1_man_repeat_exclusion", "F-04: a recorded exclusion never gets a second manifest",
+     "upms/deferred_language.py",
+     [("""    AND m.input_coverage->'excluded' @> jsonb_build_array(jsonb_build_object(
+      'revision_id', r.revision_id, 'reason', 'processor_ineligible'))))""",
+       "    AND false))")],
+     ["test_F1_man_BK3_tagged_source_stays_deferred_even_after_review"]),
+    ("c16c8b_r3_f1_man_oversized_exclusions", "F-04: one manifest records at most one exclusion",
+     "upms/deferred_language.py",
+     [('coverage = ({"excluded": [{"revision_id": revision, "reason": "processor_ineligible"}]} if tags',
+       'coverage = ({"excluded": [{"revision_id": revision, "reason": "processor_ineligible"}] * 2} if tags')],
+     ["test_F1_man_BK3_tagged_source_stays_deferred_even_after_review"]),
+    ("c16c8b_r3_fmix_accept_unconfident_language", "F-05: a low-confidence script run is tagged und",
+     "upms/lang.py",
+     [('    return (code if conf >= THRESHOLD else "und"), conf', '    return code, conf')],
+     ["test_F_MIX_declares_span_language_and_embedded_latin_tokens"]),
+    ("c16c8b_r3_t145_incomplete_as_mismatch", "F-08: distinguish incomplete execution from exact disagreement",
+     "upms/index_jobs.py",
+     [('        if not _complete_lexical(execution):', '        if False:')],
+     ["test_T145_incomplete_protected_index_is_distinct_from_reference_mismatch"]),
+    ("c16c8b_r3_t145_complete_match_omitted", "F-08: the exact oracle detects a lost match with complete coverage",
+     "upms/index.py",
+     [('                out.matches[span.ref] = hit or ((span.start, span.end),)',
+       '                if out.matches:\n'
+       '                    return\n'
+       '                out.matches[span.ref] = hit or ((span.start, span.end),)')],
+     ["test_T145_small_seeded_sequence_compares_deletions_merges_and_renderings_with_reference"]),
+    ("c16c8b_r3_x18_positive_wal_marker_leaks", "F-09: a real retained WAL copy exposes clear bytes when not sealed",
+     "upms/replica_backup.py",
+     [('        pyrage.encrypt_io(file, output, [recipient])',
+       '        if WAL_NAME.fullmatch(source.name):\n            shutil.copyfileobj(file, output)\n'
+       '        else:\n            pyrage.encrypt_io(file, output, [recipient])')],
+     ["test_X18_WAL_and_archive_copy_do_not_hold_plaintext"]),
+    ("c16c8b_r3_bk4_mcp_containment_before_visibility", "F-09: the MCP refusal hides inaccessible target containment",
+     "upms/authz.py",
+     [('    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:',
+       '    candidate = _target(conn, revision_id)\n'
+       '    if candidate and (restore_id := containment(conn, caller, candidate[0])):\n'
+       '        raise UpmsError("scope_contained", restore_id=restore_id)\n'
+       '    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:')],
+     ["test_BK4_second_principal_is_refused_without_disclosing_containment"]),
+    ("c16c8b_r3_x31_unavailable_total_estimated", "X31(k): unavailable statistics never imply an estimated total",
+     "upms/search.py",
+     [('"exact" if outcome.complete and not outcome.carried_unknown else "unknown")',
+       '"exact" if outcome.complete and not outcome.carried_unknown else "estimate")')],
+     ["test_X31_k_unavailable_segment_statistics_leave_total_unknown_not_estimated"]),
+]
+
+
+# Further deterministic audit coverage in increment 16c-8b round three.
+MUTANTS += [
+    ("c16c8b_r3_enc_scope_terms_share_key", "ENC-1(a): HMAC terms depend on a separately generated scope key",
+     "upms/index_jobs.py",
+     [('wrapper, os.urandom(crypto.KEY_BYTES), crypto.wrap_context(txn.tenant_id, key_id, version, scope)',
+       'wrapper, bytes(crypto.KEY_BYTES), crypto.wrap_context(txn.tenant_id, key_id, version, scope)')],
+     ["test_ENC_1_a_same_exact_term_has_different_protected_postings_by_scope"]),
+    ("c16c8b_r3_enc_partial_a_cache_overflow", "ENC-1(e): the serving A cache obeys its resident byte bound",
+     "upms/segment_cache.py",
+     [('                while self._bytes + entry.size > self.limit:', '                while False:')],
+     ["test_ENC_1_e_partial_and_tight_a_cache_keep_the_same_search"]),
+    ("c16c8b_r3_x5_deleted_fanout_stays_searchable", "X5: even the unvisited dependent forms are withheld",
+     "upms/deletion.py",
+     [('            (tenant, sorted(refs))):\n        item = {"ref": ref,',
+       '            (tenant, sorted(seeds))):\n        item = {"ref": ref,')],
+     ["test_X5_deletion_hides_renderings_beyond_the_walk_bound_with_stale_indexes"]),
+]
+
+
+MUTANTS += [
+    ("c16c8b_r3_x30_search_drops_retraction_qualification", "X30: a search decision discloses its retracted basis",
+     "upms/coordination.py",
+     [('            labels.append("cites a withdrawn record")', '            pass')],
+     ["test_X30_retraction_is_visible_on_the_decision_in_search_and_on_its_basis_in_history"]),
+    ("c16c8b_r3_x30_history_omits_retraction_mode", "X30: history identifies the retraction control",
+     "upms/history.py",
+     [('            if mode:\n                row["mode"] = mode',
+       '            if mode and mode != "retraction":\n                row["mode"] = mode')],
+     ["test_X30_retraction_is_visible_on_the_decision_in_search_and_on_its_basis_in_history"]),
+    ("c16c8b_r3_x30_capture_reuses_deleted_logical_id", "X30: identical bytes after loss get new identities",
+     "upms/capture.py",
+     [('        txn.insert("record", {"revision_id": rev, "logical_id": new_id(),',
+       '        old = txn.conn.execute("SELECT logical_or_revision_id FROM canonical.tombstone"\n'
+       '                               " WHERE tenant_id=%s LIMIT 1", (txn.tenant_id,)).fetchone()\n'
+       '        txn.insert("record", {"revision_id": rev, "logical_id": old[0] if old else new_id(),')],
+     ["test_X30_new_capture_keeps_fresh_revision_and_logical_id_after_deletion_and_restore"]),
+]
+
+
+MUTANTS += [
+    ("c16c8b_r3_bk3_drop_replayed_deletion", "BK-3(i): the surviving log replays the deletion barrier",
+     "upms/deletion.py",
+     [('        if self.kind == "deletion_barrier" and (row is None or (row[0] is None and row[1] == "scheduled")):',
+       '        if not txn._committer.restoring and self.kind == "deletion_barrier" and (row is None or '
+       '(row[0] is None and row[1] == "scheduled")):')],
+     ["test_BK3_proven_archive_replays_four_restrictions_and_never_admits_removed_local_processors"]),
+    ("c16c8b_r3_bk3_drop_replayed_grant", "BK-3(i): a post-cut revoke is present after a proven restore",
+     "upms/logged.py",
+     [('        txn._committer.require_local(txn.conn, scope=scope)\n        self._append(txn, state)',
+       '        txn._committer.require_local(txn.conn, scope=scope)')],
+     ["test_BK3_proven_archive_replays_four_restrictions_and_never_admits_removed_local_processors"]),
+    ("c16c8b_r3_bk3_drop_replayed_tag", "BK-3(i): a post-cut tag is present after a proven restore",
+     "upms/scope_controls.py",
+     [('    def apply_decided(self, txn, entry):\n        self._write(txn, entry)',
+       '    def apply_decided(self, txn, entry):\n        pass')],
+     ["test_BK3_proven_archive_replays_four_restrictions_and_never_admits_removed_local_processors"]),
+    ("c16c8b_r3_bk3_drop_replayed_processor_config", "BK-3(i): processor removal survives the archive cut",
+     "upms/scope_controls.py",
+     [('        if current < revision:\n            self._write(txn, entry)',
+       '        if False:\n            self._write(txn, entry)')],
+     ["test_BK3_proven_archive_replays_four_restrictions_and_never_admits_removed_local_processors"]),
+    ("c16c8b_r3_bk3_enqueue_removed_processor", "BK-3: the A queue refuses work for a removed processor",
+     "upms/index_jobs.py",
+     [('            if tier == "A" and (not self.model_directory or embedding.policy(c, self.tenant, scope) is None):\n'
+       '                raise UpmsError("processor_ineligible")',
+       '            if tier == "A" and not self.model_directory:\n'
+       '                raise UpmsError("processor_ineligible")')],
+     ["test_BK3_proven_archive_replays_four_restrictions_and_never_admits_removed_local_processors"]),
+]

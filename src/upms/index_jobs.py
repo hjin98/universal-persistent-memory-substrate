@@ -65,6 +65,13 @@ class Verification:
     expected: dict
 
 
+def _complete_lexical(route):
+    return (route.unavailable is None and not route.unevaluated_spans
+            and route.delta.status == "evaluated"
+            and all(part.status in ("evaluated", "pruned") for part in route.segments.values())
+            and (route.rendering is None or _complete_lexical(route.rendering)))
+
+
 def worker_lock(tenant, scope, tier):
     name = f"upms/{tier.lower()}/worker/{tenant}/{scope}"
     return int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
@@ -306,6 +313,10 @@ class IndexJobs:
                 predicate, language, snapshot.spans, read, edits=edits, script=script, source_of=source_of,
                 fields=lambda s: self._reference_fields(snapshot, s, s.number == first_spans[s.revision]),
             )
+            if (execution.unevaluated_spans or not all(map(_complete_lexical, execution.e1))
+                    or any(route.unavailable is not None or any(part.status != "evaluated"
+                           for part in route.parts.values()) for route in execution.e2.values())):
+                return Verification("incomplete", execution, expected)
             actual = {}
             for ref, facts in execution.matches.items():
                 actual[ref] = set()
@@ -323,6 +334,8 @@ class IndexJobs:
         disagreed = raw_matches.keys() - execution.satisfied
         if self._record_prune_conflict(execution, snapshot, disagreed):
             return Verification("pruning_omission", execution, expected)
+        if not _complete_lexical(execution):
+            return Verification("incomplete", execution, expected)
         return Verification("agreement" if execution.matches == expected else "mismatch", execution, expected)
 
     def _reference_fields(self, snapshot, span, first):

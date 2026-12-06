@@ -38,13 +38,13 @@ class Mixed:
 
 F_MIX = (
     Mixed("note", (ExpectedSpan("请检查 ", "zh", "Hans", ("检查",)),
-                   ExpectedSpan("Kubernetes ", "en", "Latn", ("kubernetes",)),
+                   ExpectedSpan("Kubernetes ", "und", "Latn", ("kubernetes",)),
                    ExpectedSpan("网络。", "zh", "Hans", ("网络",)))),
     Mixed("coordination", (ExpectedSpan("请更新 ", "zh", "Hans", ("请更",)),
-                           ExpectedSpan("Docker ", "en", "Latn", ("docker",)),
+                           ExpectedSpan("Docker ", "und", "Latn", ("docker",)),
                            ExpectedSpan("文档。", "zh", "Hans", ("文档",)))),
     Mixed("checkpoint", (ExpectedSpan("继续验证 ", "zh", "Hans", ("继续",)),
-                         ExpectedSpan("Python ", "en", "Latn", ("python",)),
+                         ExpectedSpan("Python ", "und", "Latn", ("python",)),
                          ExpectedSpan("接口。", "zh", "Hani", ("接口。",)))),
 )
 
