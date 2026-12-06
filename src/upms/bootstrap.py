@@ -66,7 +66,7 @@ def init_tenant(committer: Committer, *, server_key: bytes, owner_credential: by
                                   "state": "live"})
         ins("permission_revision", {"scope_id": scope_id, "revision_no": 1, "entries": Jsonb(
             [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "----"}])})
-        ins("scope_config", {"scope_id": scope_id, "revision_no": 1,
+        ins("scope_config", {"scope_id": scope_id, "revision_no": 1, "applied_by": owner_id,
                              "eligible_processors": Jsonb(
                                  ["upms.lang", embedding.PROCESSOR] if embedding_enabled else ["upms.lang"]),
                              "narrative_language": narrative_language, "quota_bytes": quota_bytes,

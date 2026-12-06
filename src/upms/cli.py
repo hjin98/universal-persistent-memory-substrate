@@ -33,6 +33,7 @@ import base64
 import getpass
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -136,6 +137,73 @@ def _init_directories() -> tuple[str, str, str]:
 
 def _default_config() -> str:
     return os.environ.get("UPMS_CONFIG") or os.path.join(_init_directories()[1], "config.toml")
+
+
+_TERMINAL_MARK = re.compile(rb"(\x1b\[(?:200~|201~|\?2004;[0-4]\$y))")
+_PASTE_START = b"\x1b[200~"
+_PASTE_END = b"\x1b[201~"
+_PASTE_ENABLED = (b"\x1b[?2004;1$y", b"\x1b[?2004;3$y")
+
+
+def _prompt_input(prompt: str) -> tuple[str, list | None]:
+    """Read a terminal line, including embedded newlines in bracketed paste."""
+    limit = capture.MAX_INLINE_BYTES
+    if not (sys.stdin.isatty() and sys.stderr.isatty()
+            and os.ttyname(sys.stdin.fileno()) == os.ttyname(sys.stderr.fileno())):
+        return sys.stdin.read(limit + 1), None
+
+    parts = bytearray()
+    runs = []
+    confirming = True
+    confirmed = pasted = seen_paste = ambiguous = False
+    remaining = limit + 1
+    sys.stderr.write(prompt + "\x1b[?2004h\x1b[?2004$p")
+    sys.stderr.flush()
+    try:
+        while remaining > 0:
+            line = sys.stdin.buffer.readline(remaining)
+            if not line:
+                break
+            remaining -= len(line)
+            for field in _TERMINAL_MARK.split(line):
+                if not field:
+                    continue
+                if field == _PASTE_START:
+                    ambiguous |= pasted
+                    pasted = seen_paste = True
+                    confirming = False
+                elif field == _PASTE_END:
+                    ambiguous |= not pasted
+                    pasted, confirming = False, False
+                elif _TERMINAL_MARK.fullmatch(field):
+                    confirmed = confirming and field in _PASTE_ENABLED
+                    ambiguous |= not confirming
+                    confirming = False
+                else:
+                    confirming = False
+                    if not pasted:
+                        field = field.removesuffix(b"\n")
+                    if not field:
+                        continue
+                    # An end marker could itself be clipboard text.
+                    mode = "R" if seen_paste else "A"
+                    start = len(parts)
+                    parts.extend(field)
+                    if runs and runs[-1][2] == mode:
+                        runs[-1][1] = len(parts)
+                    else:
+                        runs.append([start, len(parts), mode])
+            if not pasted:
+                break
+    finally:
+        sys.stderr.write("\x1b[?2004l")
+        sys.stderr.flush()
+    if remaining == 0:
+        raise UpmsError("capture_rejected", reason="too_large")
+    # An unsupported terminal, incomplete paste or altered control sequence
+    # cannot establish direct input.
+    trusted = confirmed and not (pasted or ambiguous or b"\x1b" in parts)
+    return bytes(parts).decode("utf-8"), runs if trusted and runs else None
 
 
 def _print_released(client, reply, *, as_json=False):
@@ -380,7 +448,8 @@ def _restore_owner(client, args):
             if not _approved("Resolve this entry?"):
                 return 0
             choice = "set_aside" if args.set_aside else "reissue"
-            reply = client.call("restore_resolve", position=position, choice=choice, **fields)
+            reply = client.call("restore_resolve", position=position, choice=choice,
+                                request_id=f"resolve:{position}:{choice}", **fields)
             if "reissue_confirmation" in reply:
                 return _delete(client, reissue=reply["reissue_confirmation"])
         else:
@@ -558,9 +627,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, sort_keys=True))
             elif a.cmd == "save-checkpoint":
                 try:
-                    fields = json.load(sys.stdin)
-                    if not isinstance(fields, dict) or set(fields) & {"request_id", "marks", "input_mode"}:
+                    entered, modes = _prompt_input("Checkpoint JSON: ")
+                    fields = json.loads(entered)
+                    if not isinstance(fields, dict) or set(fields) & {
+                            "request_id", "marks", "input_mode", "typed_at_prompt"}:
                         raise ValueError
+                    if modes and all(mode == "A" for _, _, mode in modes):
+                        fields["typed_at_prompt"] = True
                 except (ValueError, UnicodeError):
                     print("upms: invalid checkpoint input", file=sys.stderr)
                     return 2
@@ -688,14 +761,17 @@ def main(argv: list[str] | None = None) -> int:
                     r = cl.call("capture_direct", request_id=new_id(), file_type=kind,
                                 file_bytes=base64.b64encode(raw).decode("ascii"))
                 else:
-                    text = a.text if a.text is not None else sys.stdin.read(capture.MAX_INLINE_BYTES + 1)
+                    modes = None
                     try:
+                        text = a.text
+                        if text is None:
+                            text, modes = _prompt_input("Memory: ")
                         size = len(text.encode("utf-8"))
-                    except UnicodeEncodeError:
+                    except UnicodeError:
                         raise UpmsError("capture_rejected", reason="invalid_utf8") from None
                     if size > capture.MAX_INLINE_BYTES:
                         raise UpmsError("capture_rejected", reason="too_large")
-                    r = cl.call("capture_direct", request_id=new_id(), text=text, input_modes=None)
+                    r = cl.call("capture_direct", request_id=new_id(), text=text, input_modes=modes)
                 if r["outcome"] != "committed" or "error" in r["result"]:
                     print(f"upms: refused: {r['result'].get('error')}", file=sys.stderr)
                     return 1

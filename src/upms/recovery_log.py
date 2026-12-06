@@ -442,6 +442,7 @@ class RecoveryLog:
         self.key = key
         self.local = local
         self.offsite = offsite
+        self.hook = lambda _: None
         self._lock = threading.Lock()
         self._attempts = {}
         self._uncertain = False
@@ -573,6 +574,7 @@ class RecoveryLog:
                 self._reload()
             entry = frame(self.key, {**body, "position": self._head + 1,
                                      "previous_digest": self._last_digest})
+            self.hook("log.before_local_append")
             try:
                 self.local.append(entry.position, entry.framed)
             except BaseException:
@@ -588,6 +590,7 @@ class RecoveryLog:
             self._head, self._last_digest = entry.position, entry.digest
             if self.offsite is None:
                 self._offsite_head = self._head  # one copy: local durability completes it
+            self.hook("log.after_local_append")
         if flush:
             self.flush_pending()
         return entry
@@ -652,12 +655,15 @@ class RecoveryLog:
                         entry = parse(self.key, framed)
                         if entry is None or entry.position != pos or entry.body["previous_digest"] != previous:
                             raise LogError(reason="invalid_chain")
+                        self.hook("log.before_offsite_send")
                         if append_until is None:
                             self.offsite.append(pos, framed)
                         else:
                             append_until(pos, framed, deadline)
+                        self.hook("log.drop_offsite_ack")
                         previous = entry.digest
                         self._offsite_head = pos
+                        self.hook("log.after_offsite_ack")
 
     def resolved(self) -> dict[int, Entry]:
         """Operation-entry positions mapped to the decision entry that resolves them."""

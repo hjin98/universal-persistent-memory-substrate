@@ -56,7 +56,6 @@ will use it. It is separate from ``apply_live``'s precondition check (F-I2-08).
 from __future__ import annotations
 
 import datetime as _dt
-import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -67,6 +66,7 @@ from psycopg.types.json import Jsonb
 
 from . import authz, crypto, recovery_log as rl
 from .committer import TERMINAL, CommitResult, Committer, Txn
+from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
 
@@ -125,6 +125,7 @@ class LoggedOperations:
         self.handlers = handlers
         self.replica = committer.replica
         self.hook = hook
+        self.log.hook = hook
         self.contained = committer.contained     # shared: capture and release check it too (F-I6-04)
         # Positions of operation entries a restore left unresolved and nothing has decided since
         # (§14.2 (d), §14.4 step 3): no rule decides them.
@@ -501,6 +502,7 @@ class LoggedOperations:
 
     def _authorize_entry(self, txn: Txn, handler: Handler, entry: dict) -> None:
         """Step 3's authorization, from the entry alone: the tenant binding, then the handler's."""
+        migrate.require_current(txn.conn)
         principal = entry["request_binding"]["principal"]
         self.committer.require_local(txn.conn, principal=principal,
                                      scope=entry["replayable_state"].get("scope_id"))
@@ -532,6 +534,7 @@ class LoggedOperations:
         return out
 
     def _decide(self, entry: dict, result: CommitResult, request_id: str | None, *, local_switch=False) -> None:
+        self.hook("commit.before_decision")
         if result.outcome == "dispositioned":
             # The row's receipt names the resolution R that dispositioned the entry (§14.2 (d)).
             r = result.result
@@ -607,9 +610,6 @@ def _never(txn: Txn) -> dict:
 
 # -------------------------------------------------------------------- one kind: permission_revision
 
-_RIGHTS = re.compile(r"^[r-][w-][c-][m-]$")
-
-
 class PermissionRevision:
     """``set_permissions`` (§7.3) as a log-first operation of kind ``permission_revision``.
 
@@ -630,20 +630,10 @@ class PermissionRevision:
         scope, expected, entries = args["scope_id"], args["expected_revision"], args["entries"]
         if not is_id(scope) or not isinstance(expected, int) or isinstance(expected, bool) or expected < 1:
             raise UpmsError("plan_invalid", reason="permission_arguments")
-        if not isinstance(entries, list) or not 1 <= len(entries) <= 2:
-            raise UpmsError("plan_invalid", reason="permission_entries")
-        clean = []
-        for e in entries:
-            if not isinstance(e, dict) or set(e) != {"who", "rights"} \
-                    or e["who"] not in ("owner", "other") or not isinstance(e["rights"], str) \
-                    or not _RIGHTS.fullmatch(e["rights"]):
-                raise UpmsError("plan_invalid", reason="permission_entries")
-            clean.append({"who": e["who"], "rights": e["rights"]})
-        whos = [e["who"] for e in clean]
-        if len(set(whos)) != len(whos) or "owner" not in whos:
+        if not authz.valid_permission_entries(entries):
             raise UpmsError("plan_invalid", reason="permission_entries")
         return {"scope_id": scope, "expected_revision": expected,
-                "entries": sorted(clean, key=lambda e: e["who"])}
+                "entries": sorted(entries, key=lambda e: e["who"])}
 
     def authorize(self, conn: psycopg.Connection, principal: str, state: dict) -> None:
         """The scope's owner, holding the current ``manage`` right on it (§7.3; F-I3-06)."""

@@ -379,7 +379,7 @@ def save_checkpoint(committer: Committer, store: ObjectStore, *, principal: str,
                     hook: Callable[[str], None] | None = None) -> CommitResult:
     agent = session_id is not None
     transmitter = "mcp" if agent else "cli"
-    cls = "M" if agent else "R"
+    cls = "M" if agent else "A" if arguments.get("typed_at_prompt") is True else "R"
     source = Source("save_checkpoint", "task_checkpoint", transmitter, authz.Caller(principal, session_id),
                     ("M", "R", "X") if agent else (cls,), cls, agent)
     return _capture(committer, store, source, request_id=request_id, scope=scope, text=b"",
@@ -548,6 +548,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             allowed = checkpoint.FIELDS | {"declarations", "scope"}
             if source.declarations_required:
                 allowed.add("marks")
+            else:
+                allowed.add("typed_at_prompt")
             if set(checkpoint_args) - allowed:
                 raise UpmsError("plan_invalid", reason="argument")
             if not is_id(checkpoint_args.get("scope", scope)):
@@ -793,6 +795,8 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             release.exposure_edge(txn, rev, source.session_id)     # §13.3
         for no, d in enumerate(declarations or []):
             store_declaration(txn, rev, scope, no, d)
+        if hook is not None:
+            txn.before_commit = lambda: hook("commit.mid_canonical_transaction")
         if not eligible:
             txn.advance_epoch(scope)
             txn.outbox("event_committed", [rev])

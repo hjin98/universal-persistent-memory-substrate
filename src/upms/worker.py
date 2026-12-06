@@ -90,10 +90,11 @@ def _failure_reason(error):
 
 class Worker:
     def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic, watchdog_grace=0.5,
-                 admit_staging=False, model=None):
+                 admit_staging=False, model=None, hook=None):
         self.tenant, self.conninfo, self.store = tenant, conninfo, store
         self.client, self.clock = client, clock
         self.admit_staging = admit_staging
+        self.hook = hook
         self.model = model or embedding.LocalModel(None)
         if not 0 <= watchdog_grace <= 5:
             raise ValueError("invalid watchdog grace")
@@ -171,6 +172,8 @@ class Worker:
         selected = sum(hi - lo for runs in (segment.span_ranges or {}).values() for lo, hi in runs)
         if parts is not None and (not blocked or len(blocked) < selected or result.get("continuation")):
             self._insert_body(conn, segment, parts)
+            if self.hook is not None:
+                self.hook("index.mid_build")
         return result
 
     def _insert_body(self, conn, segment, parts):
@@ -375,7 +378,7 @@ class Worker:
         return json.loads(encoded)
 
 
-def _serve_lane(cfg, lane, stop=None, model=None):
+def _serve_lane(cfg, lane, stop=None, model=None, hook=None):
     store = None
     try:
         places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
@@ -384,7 +387,8 @@ def _serve_lane(cfg, lane, stop=None, model=None):
             success, worked = True, False
             try:
                 with IndexClient(cfg.socket, places) as client:
-                    worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client, admit_staging=True, model=model)
+                    worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client,
+                                    admit_staging=True, model=model, hook=hook)
                     response = client.call("index_schedule", lane=lane)
                     for job in response["work"]:
                         try:
@@ -425,12 +429,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = config.load(args.config)
         model = embedding.LocalModel(cfg.embedding_model_dir)
+        hook = None
+        if armed := os.environ.get("UPMS_TEST_FAILPOINTS"):
+            from .delivery import Failpoints
+
+            hook = Failpoints.parse(armed, log=lambda name: print(f"upms-worker: failpoint {name}",
+                                                                file=sys.stderr, flush=True)).hit
         if args.once:
             # The ordinary lane leaves the oldest entry for the sweep.
-            results = [_serve_lane(cfg, lane, model=model) for lane in ("ordinary", "sweep")]
+            results = [_serve_lane(cfg, lane, model=model, hook=hook) for lane in ("ordinary", "sweep")]
             return int(not all(results))
         stop = Event()
-        runners = [Thread(target=_serve_lane, args=(cfg, lane, stop, model), daemon=True)
+        runners = [Thread(target=_serve_lane, args=(cfg, lane, stop, model, hook), daemon=True)
                    for lane in ("ordinary", "sweep")]
         for runner in runners:
             runner.start()

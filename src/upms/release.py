@@ -355,8 +355,8 @@ def cancel(committer: Committer, right_id: str) -> None:
 
 @dataclass(frozen=True)
 class Fence:
-    """What a barrier's committing transaction fenced, and its cutoff: the barrier epoch each
-    scope reaches with this barrier. Only rights recorded below the cutoff are older (§13.2)."""
+    """The fenced rights and their cutoff in each scope. Proactive suppression uses the
+    position of its commit for the subsequent wait and leaves the barrier epoch unchanged."""
 
     fenced: list[str]
     cutoff: dict[str, int]
@@ -367,10 +367,11 @@ def fence(txn: Txn, scopes: list[str], by: str | None = None, *, proactive_only:
     ``held`` or ``committed`` right over them recorded at an older epoch (§13.2). ``by`` is the
     principal the barrier is attributed to; each fenced right whose release record has
     committed gets a ``release_revocation`` control by it."""
-    for s in scopes:
-        txn.advance_epoch(s, evidence=False, barrier=True)   # applied when the transaction finishes
+    if not proactive_only:
+        for s in scopes:
+            txn.advance_epoch(s, evidence=False, barrier=True)
     current = _epochs(txn.conn, txn.tenant_id, scopes)
-    cutoff = {s: e + 1 for s, e in current.items()}           # the epoch this barrier establishes
+    cutoff = {s: e + 1 for s, e in current.items()}  # include rights held at the current epoch
     fenced = []
     for right, rscopes, recorded, release_id in txn.conn.execute(
             "SELECT right_id, release_scope_set, barrier_epochs_at_check, release_id"
@@ -400,10 +401,12 @@ def _revoke(txn: Txn, release_id: str, by: str) -> None:
 
 def wait_for_senders(committer: Committer, cutoff: dict[str, int],
                      deadline_seconds: float = BARRIER_DEADLINE_SECONDS,
-                     clock=time.monotonic, sleep=time.sleep, *, proactive_only: bool = False) -> None:
+                     clock=time.monotonic, sleep=time.sleep, *, proactive_only: bool = False,
+                     before_position: int | None = None) -> None:
     """After the barrier commits: wait until no right **older than the barrier** (recorded below
     its cutoff epoch) over its scopes is sending or uncertain (§13.2; F-I7-03). Rights taken
-    after the barrier do not hold it up.
+    after the barrier do not hold it up. A proactive suppression does not change the
+    barrier epoch, so its new requests use the canonical position of the suppression.
 
     At the deadline raises ``barrier_deadline_failed``; the barrier's restriction is
     already committed and stays so, and the caller's request stays pending.
@@ -415,8 +418,10 @@ def wait_for_senders(committer: Committer, cutoff: dict[str, int],
                 "SELECT count(*) FROM canonical.release_right WHERE tenant_id = %s"
                 " AND state IN ('sending', 'uncertain') AND release_scope_set ? %s"
                 " AND (NOT %s OR proactive)"
-                " AND (barrier_epochs_at_check ->> %s)::bigint < %s",
-                (committer.tenant_id, scope, proactive_only, scope, epoch)).fetchone()[0]
+                " AND (CASE WHEN %s THEN commit_position < %s"
+                " ELSE (barrier_epochs_at_check ->> %s)::bigint < %s END)",
+                (committer.tenant_id, scope, proactive_only, before_position is not None,
+                 before_position, scope, epoch)).fetchone()[0]
                 for scope, epoch in cutoff.items())
             if busy == 0:
                 return

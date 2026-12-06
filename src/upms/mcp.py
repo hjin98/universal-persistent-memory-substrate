@@ -289,11 +289,12 @@ def _error_text(code: str) -> str:
 
 class Server:
     def __init__(self, client: Client, out: BinaryIO, *, write_timeout: float = WRITE_TIMEOUT_SECONDS,
-                 exit: Callable[[int], None] = os._exit) -> None:
+                 exit: Callable[[int], None] = os._exit, failpoints=None) -> None:
         self.client = client
         self.out = out
         self.write_timeout = write_timeout
         self._exit = exit
+        self.failpoints = failpoints
         self.session_id: str | None = None
         self.configuration = 1
 
@@ -397,7 +398,7 @@ class Server:
             # nothing else is written (§13.1, §13.2; F-I8BR-01).
             self._result(rid, [_error_text(_bare(e.code, ("release_revoked",), "begin_send"))], True)
             return
-        self._result(rid, parts, is_error)
+        self._result(rid, parts, is_error, releasing=True)
         try:
             self._call("end_send", right_id=right)
         except UpmsError as e:
@@ -406,9 +407,10 @@ class Server:
             # and the failure goes to the log only (F-I8BR-01).
             _log(f"end_send_failed code={e.code}")
 
-    def _result(self, rid: object, texts: list[str], is_error: bool) -> None:
+    def _result(self, rid: object, texts: list[str], is_error: bool, *, releasing=False) -> None:
         self._write({"jsonrpc": "2.0", "id": rid,
-                     "result": {"content": [{"type": "text", "text": t} for t in texts], "isError": is_error}})
+                     "result": {"content": [{"type": "text", "text": t} for t in texts], "isError": is_error}},
+                    releasing=releasing)
 
     # -------------------------------------------------- upmsd and stdout
     def _call(self, op: str, /, **args) -> dict:
@@ -422,11 +424,17 @@ class Server:
             self._exit(2)                                  # the control connection is lost (§13.2)
             raise SystemExit(2)
 
-    def _write(self, obj: dict) -> None:
+    def _write(self, obj: dict, *, releasing=False) -> None:
         data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         timer = threading.Timer(self.write_timeout, self._exit, (3,))
         timer.start()
         try:
+            if releasing and self.failpoints is not None and "release.mid_send" in self.failpoints.armed:
+                split = len(data) // 2
+                self.out.write(data[:split])
+                self.out.flush()
+                self.failpoints.hit("release.mid_send")
+                data = data[split:]
             self.out.write(data)
             self.out.flush()
         finally:
@@ -456,7 +464,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"upms-mcp: {e.code}", file=sys.stderr)
         return 2
     try:
-        Server(client, sys.stdout.buffer).serve(sys.stdin.buffer)
+        failpoints = None
+        if armed := os.environ.get("UPMS_TEST_FAILPOINTS"):
+            from .delivery import Failpoints
+
+            failpoints = Failpoints.parse(armed, log=lambda name: _log(f"failpoint {name}"))
+        Server(client, sys.stdout.buffer, failpoints=failpoints).serve(sys.stdin.buffer)
     finally:
         client.close()
     return 0

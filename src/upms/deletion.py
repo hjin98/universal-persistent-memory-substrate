@@ -379,7 +379,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
             require_current(conn)
 
     def build(bound, release_id):
-        issue = not historical
+        issue = not historical and prior_token is None
         with reads.read_snapshot(committer.conninfo) as conn:
             check(conn)
             if historical and prior_token is None:
@@ -400,7 +400,7 @@ def preview_page(delivery, server_key, caller, home, connection_id, process_id, 
                     "ancestry_coverage": "bounded. Unreached derivatives are treated as affected."}
             if document.get("ancestry_truncated"):
                 body["ancestry_coverage"] = "truncated. Unreached derivatives are treated as affected."
-            if final and historical and prior_token is not None:
+            if final and prior_token is not None:
                 body["confirmation_token"] = prior_token
             elif final and issue:
                 extra = {"result": result_id, "release": release_id, "bulk": document["bulk"]}
@@ -747,6 +747,7 @@ def finish(ops, deletion_id, *, timeout=release.BARRIER_DEADLINE_SECONDS):
     if decision.position in ops.log.pending:
         raise UpmsError("recovery_log_unavailable", pending=True, copy="offsite", reason="copy_pending")
     release.wait_for_senders(committer, row["barrier_cutoff"], deadline_seconds=timeout)
+    ops.hook("barrier.before_ack")
     committer.internal(lambda txn: txn.conn.execute(
         "UPDATE canonical.deletion SET state = CASE WHEN missed_target THEN 'purge_failed' ELSE 'serving_blocked' END,"
         " barrier_ack_at = %s WHERE tenant_id = %s AND deletion_id = %s AND barrier_ack_at IS NULL"
