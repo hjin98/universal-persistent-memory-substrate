@@ -25,11 +25,14 @@ from .process import disable_dumps
 from .resources import Processing
 
 
+LEASE_RENEWAL_MARGIN = 15
+
+
 class _LeaseWatchdog:
     """One independent deadline watcher per stage, including blocked store and SQL calls."""
 
-    def __init__(self, clock, grace):
-        self.clock, self.grace = clock, grace
+    def __init__(self, clock):
+        self.clock = clock
         self._condition = Condition()
         self._deadline = None
         self._closed = False
@@ -58,7 +61,7 @@ class _LeaseWatchdog:
                 if self._deadline is None:
                     self._condition.wait()
                     continue
-                remaining = self._deadline + self.grace - self.clock()
+                remaining = self._deadline - self.clock()
                 if remaining <= 0:
                     os._exit(124)
                     return
@@ -89,16 +92,13 @@ def _failure_reason(error):
 
 
 class Worker:
-    def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic, watchdog_grace=0.5,
+    def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic,
                  admit_staging=False, model=None, hook=None):
         self.tenant, self.conninfo, self.store = tenant, conninfo, store
         self.client, self.clock = client, clock
         self.admit_staging = admit_staging
         self.hook = hook
         self.model = model or embedding.LocalModel(None)
-        if not 0 <= watchdog_grace <= 5:
-            raise ValueError("invalid watchdog grace")
-        self.watchdog_grace = watchdog_grace
 
     def _lock_scope(self, conn, scope, tier="E1") -> bool:
         lock = worker_lock(self.tenant, scope, tier)
@@ -162,7 +162,7 @@ class Worker:
             raise
 
     def _stage(self, conn, segment):
-        with _LeaseWatchdog(self.clock, self.watchdog_grace) as watchdog:
+        with _LeaseWatchdog(self.clock) as watchdog:
             if segment.tier == "A":
                 parts, result = self._seal_a(conn, segment, watchdog)
             else:
@@ -198,28 +198,31 @@ class Worker:
             spans = list(group)
             if unit in excluded:
                 continue
+            unit_lease = None
             try:
+                if index_lease.deadline - self.clock() < LEASE_RENEWAL_MARGIN:
+                    index_lease = self._lease()
+                    watchdog.hold(index_lease)
                 unit_lease = self._lease(unit)
                 watchdog.hold(index_lease, unit_lease)
                 text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
                 fields = self._fields(unit, lambda: unit_lease.use(self.clock)) if segment.tier == "E2" else None
             except Exception as error:
                 failed.extend([*span.ref, _failure_reason(error)] for span in spans)
-                continue
-            finally:
+                unit_lease = None
                 watchdog.hold(index_lease)
+                continue
             for span in spans:
                 attempt = type(builder)(segment)
                 try:
-                    if self.clock() >= index_lease.deadline:
+                    if index_lease.deadline - self.clock() < LEASE_RENEWAL_MARGIN:
                         index_lease = self._lease()
                     watchdog.hold(index_lease, unit_lease)
-                    key = index_lease.use(self.clock)
                     if fields is None:
-                        attempt.add(span, lexical.analyze_span(span, text), key)
+                        attempt.add(span, lexical.analyze_span(span, text), index_lease.use(self.clock))
                     else:
                         for kind, value, ref, locator in e2.sources([span], text, fields):
-                            attempt.add(kind, value, ref, locator, key)
+                            attempt.add(kind, value, ref, locator, index_lease.use(self.clock))
                     unit_lease.use(self.clock)
                     index_lease.use(self.clock)
                 except Exception as error:
@@ -233,9 +236,7 @@ class Worker:
                     builder.span_count += 1
             del text, unit_lease
             watchdog.hold(index_lease)
-        if self.clock() >= index_lease.deadline:
-            del index_lease
-            watchdog.hold()
+        if index_lease.deadline - self.clock() < LEASE_RENEWAL_MARGIN:
             index_lease = self._lease()
             watchdog.hold(index_lease)
         parts = builder.seal(self.tenant, index_lease.use(self.clock))
@@ -263,7 +264,9 @@ class Worker:
             for item in plan["carry"]:
                 previous = index.Segment(**item)
                 try:
-                    prior_key, key = self._lease(prior=previous.identity), self._lease()
+                    prior_key = self._lease(prior=previous.identity)
+                    watchdog.hold(prior_key)
+                    key = self._lease()
                     watchdog.hold(prior_key, key)
                     parts = similarity.segment_body(conn, self.tenant, previous)
                     if parts is None:
@@ -282,8 +285,10 @@ class Worker:
             current = None
             unit_refs = [span.ref for span in selected if span.revision == unit]
             broken = {}
+            check = None
             try:
                 key = self._lease()
+                watchdog.hold(key)
                 for locator, text, headings, channel, check in self._embedding_inputs(
                         units[unit], model, version, watchdog, lambda: key):
                     owner = (unit, 0 if locator.rendering is not None else locator.spans[0][0])
@@ -307,7 +312,7 @@ class Worker:
                                         (span.revision == unit and span.number >= owner[1]
                                          and span.ref not in broken)]
                             break
-                        if key.deadline - self.clock() < 15:
+                        if key.deadline - self.clock() < LEASE_RENEWAL_MARGIN:
                             key = self._lease()
                         check()
                         vector = model.passage(text, channel, headings, version)
@@ -326,6 +331,7 @@ class Worker:
                 broken.update((ref, _failure_reason(error)) for ref in unit_refs
                               if current is None or ref[1] >= current[1])
             finally:
+                check = key = None
                 watchdog.hold()
             failed.extend([*ref, reason] for ref, reason in sorted(broken.items()))
             if deferred:
@@ -340,7 +346,7 @@ class Worker:
     def _embedding_inputs(self, span, model, version, watchdog, segment_key):
         unit = span.revision
         unit_lease = self._lease(unit)
-        watchdog.hold(unit_lease)
+        watchdog.hold(unit_lease, segment_key())
         fields = self._fields(unit, lambda: unit_lease.use(self.clock))
         original = fields["revision"]
         source_lease = unit_lease if original == unit else self._lease(original)
@@ -352,7 +358,7 @@ class Worker:
             nonlocal unit_lease, source_lease
             unit_lease.use(self.clock)
             source_lease.use(self.clock)
-            if min(unit_lease.deadline, source_lease.deadline) - self.clock() < 15:
+            if min(unit_lease.deadline, source_lease.deadline) - self.clock() < LEASE_RENEWAL_MARGIN:
                 unit_lease = self._lease(unit)
                 source_lease = unit_lease if original == unit else self._lease(original)
             watchdog.hold(unit_lease, source_lease, segment_key())
@@ -364,7 +370,6 @@ class Worker:
             check()
             yield locator, text, headings, channel, check
         check()
-        watchdog.hold()
 
     def _fields(self, unit, check):
         encoded = bytearray()

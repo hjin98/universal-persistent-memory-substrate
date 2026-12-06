@@ -188,7 +188,7 @@ def load_spans(connection, *_):
     return [span]
 
 with patch.object(lexical, "spans", side_effect=load_spans):
-    worker.Worker("tenant", None, Store(), Client(), watchdog_grace=0.1)._stage(
+    worker.Worker("tenant", None, Store(), Client())._stage(
         conn, index.Segment("segment", "scope", 1, 1, 1, "1"))
 """
         with subprocess.Popen([sys.executable, "-B", "-c", child],
@@ -197,7 +197,7 @@ with patch.object(lexical, "spans", side_effect=load_spans):
                 self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                 entered = proc.stdout.readline()
                 self.assertEqual(entered, b"read entered\n", proc.stderr.read().decode() if not entered else None)
-                # The 0.35 s lease-plus-grace budget has scheduling headroom on this host.
+                # The 0.25 s lease has scheduling headroom within the test timeout.
                 self.assertEqual(proc.wait(timeout=1), 124)
             finally:
                 if proc.poll() is None:
@@ -266,9 +266,10 @@ class Connection:
 
 span = lexical.Span("revision", 0, 1, "revision:digest:run", 0, 1, "en", "Latn")
 with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection())), \
+        patch.object(worker, "LEASE_RENEWAL_MARGIN", 0.75), \
         patch.object(lexical, "spans", return_value=[span]):
     try:
-        CheckedWorker("tenant", None, Store(), Client(), watchdog_grace=0.1).build("scope", "rebuild")
+        CheckedWorker("tenant", None, Store(), Client()).build("scope", "rebuild")
     except UpmsError as exc:
         assert exc.to_dict() == {"error": "payload_unavailable", "reason": "payload_integrity"}
     else:
@@ -280,7 +281,7 @@ with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection
                 self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                 entered = proc.stdout.readline()
                 self.assertEqual(entered, b"cleanup entered\n", proc.stderr.read().decode() if not entered else None)
-                # The simulated lock wait outlasts the unit lease plus its 0.1 s grace.
+                # The simulated lock wait outlasts the unit lease.
                 time.sleep(0.6)
                 self.assertIsNone(proc.poll())
                 _, errors = proc.communicate(b"release\n", timeout=2)

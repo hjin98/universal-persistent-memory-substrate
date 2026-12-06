@@ -548,6 +548,8 @@ class LongCapture(SearchCase):
                                   (revision,)), [(1_000_000,)])
         current = [self.jobs.clock()]
         renewals = []
+        # An expired lease must fail this test without aborting the suite.
+        watchdog_exits = []
         original = self.jobs.lease
         model = self.model_binding.get()
         passage = model.passage
@@ -563,6 +565,7 @@ class LongCapture(SearchCase):
         with (patch.object(self.jobs, "clock", lambda: current[0]),
               patch.object(self.inst.committer.key_cache, "clock", lambda: current[0]),
               patch.object(self.jobs, "lease", lease), patch.object(model, "passage", advance),
+              patch.object(worker.os, "_exit", watchdog_exits.append),
               patch.object(self.jobs, "body_cap", 64 << 10)):
             for _ in range(32):
                 work = self.jobs.schedule(tier="A")
@@ -570,8 +573,8 @@ class LongCapture(SearchCase):
                     break
                 builder = self.builder()
                 builder.clock = self.jobs.clock
-                builder.watchdog_grace = 5
                 builder.run_scheduled(**work[0], lane="ordinary")
+                self.assertEqual(watchdog_exits, [], "r2_reason=long_capture_watchdog_requested_exit")
                 marks = [seg.continuation[-1] for seg in self.descriptors() if seg.continuation]
                 self.assertEqual(len(set(marks)), len(marks))
             self.assertEqual(self.jobs.schedule(tier="A"), [])

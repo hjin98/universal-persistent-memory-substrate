@@ -70,14 +70,14 @@ def _project_events(txn, store, entry):
         refs = [ref for targets, in conn.execute(
             "SELECT target_refs FROM canonical.control WHERE tenant_id=%s AND revision_id=ANY(%s)",
             (tenant, refs)) for ref in targets]
-    for revision, scope, owner, channel, observed, witness, session, classes in conn.execute(
-            "SELECT e.revision_id, r.home_scope, s.owner, e.channel, e.observed_at,"
+    for revision, scope, owner, channel, observed, precision, witness, session, classes in conn.execute(
+            "SELECT e.revision_id, r.home_scope, s.owner, e.channel, e.observed_at,e.observed_precision,"
             " e.witness_principal, e.session_id, r.source_classes FROM canonical.event e"
             " JOIN canonical.record r USING (tenant_id, revision_id)"
             " JOIN canonical.scope s ON (s.tenant_id,s.scope_id)=(r.tenant_id,r.home_scope)"
             " WHERE e.tenant_id=%s AND e.revision_id=ANY(%s) AND r.kind='event'"
             " AND r.archive_state='active' AND e.channel<>'task_checkpoint'"
-            " AND e.observed_at >= %s - interval '7 days'",
+            " AND e.committed_at >= %s - interval '7 days'",
             (tenant, refs, txn.committed_at)):
         caller = authz.Caller(owner, route="proactive")
         if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):
@@ -86,12 +86,12 @@ def _project_events(txn, store, entry):
         if set(classes) <= {"A", "M"}:
             target = reads.target(conn, caller, tenant, revision)
             excerpt = reads._text(txn._committer, store, target)[:240].decode("utf-8", errors="ignore")
-        fields = event_fields(channel, observed, coordination.attribution(witness, session), classes, excerpt)
+        fields = event_fields(channel, observed, precision, coordination.attribution(witness, session), classes, excerpt)
         hub_storage.store_event(txn, scope, revision, fields)
     removed = conn.execute(
         "DELETE FROM serving.hub_line h USING canonical.event e"
         " WHERE (e.tenant_id,e.revision_id)=(h.tenant_id,h.handle) AND h.tenant_id=%s"
-        " AND e.observed_at < %s - interval '7 days'", (tenant, txn.committed_at)).rowcount
+        " AND e.committed_at < %s - interval '7 days'", (tenant, txn.committed_at)).rowcount
     if removed:
         hub_storage.record_exit(txn)
 
@@ -147,8 +147,8 @@ class Line:
         return result
 
 
-def event_fields(channel, observed, author, classes, text=None):
-    fields = {"kind": channel, "time": _utc(observed), "author": author}
+def event_fields(channel, observed, precision, author, classes, text=None):
+    fields = {"kind": channel, "time": _utc(observed), "time_precision": precision, "author": author}
     if text is not None and set(classes) <= {"A", "M"}:
         fields["excerpt"] = text
     return fields
@@ -289,20 +289,20 @@ class Projection:
 
     def events(self, position, detail):
         leases = {}
-        for rev, scope, channel, observed, witness, session, classes, version, sealed in self.conn.execute(
-                "SELECT e.revision_id, r.home_scope, e.channel, e.observed_at, e.witness_principal,"
+        for rev, scope, channel, observed, precision, witness, session, classes, version, sealed in self.conn.execute(
+                "SELECT e.revision_id, r.home_scope, e.channel, e.observed_at, e.observed_precision, e.witness_principal,"
                 " e.session_id, r.source_classes, h.key_version, h.sealed FROM canonical.event e"
                 " JOIN canonical.record r USING (tenant_id, revision_id)"
                 " LEFT JOIN serving.hub_line h ON (h.tenant_id,h.scope_id,h.handle)"
                 " = (r.tenant_id,r.home_scope,r.revision_id) AND %s <> 'index'"
                 " WHERE e.tenant_id = %s AND r.home_scope = ANY(%s)"
                 " AND r.kind = 'event' AND e.channel <> 'task_checkpoint' AND r.archive_state = 'active'"
-                " AND e.commit_position <= %s AND e.observed_at >= %s"
+                " AND e.commit_position <= %s AND e.committed_at >= %s"
                 " ORDER BY e.commit_position DESC, e.revision_id",
                 (detail, self.tenant, self.scopes, position, self.clock - timedelta(days=7))):
             if not self.usable(rev):
                 continue
-            fields = event_fields(channel, observed, coordination.attribution(witness, session), classes)
+            fields = event_fields(channel, observed, precision, coordination.attribution(witness, session), classes)
             if detail != "index":
                 try:
                     quotes = set(classes) <= {"A", "M"}
@@ -312,7 +312,8 @@ class Projection:
                         reads._payload_key(self.committer, target)
                     stored = hub_storage.read_event(self.conn, self.committer, scope, rev, version, sealed, leases)
                     if stored is not None:
-                        fields = stored
+                        if quotes and "excerpt" in stored:
+                            fields["excerpt"] = stored["excerpt"]
                     elif quotes:
                         fields["excerpt"] = reads._text(self.committer, self.store, target)[:240].decode(
                             "utf-8", errors="ignore")

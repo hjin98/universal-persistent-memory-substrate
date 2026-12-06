@@ -485,6 +485,7 @@ class Barrier:
                              "session_id": old["session_id"] if copied else session,
                              "source_message_id": None, "source_revision": None, "content_hmac": None,
                              "observed_at": old["observed_at"] if copied else txn.committed_at,
+                             "observed_precision": old["observed_precision"] if copied else "exact",
                              "declarations_state": old["declarations_state"] if copied else "not_required",
                              "checkpoint_task_key": checkpoint.task_key(self.committer, scope, cp["task_ref"])
                              if cp is not None else None,
