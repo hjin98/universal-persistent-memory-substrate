@@ -362,42 +362,66 @@ class Residue(test_increment11e_db.RetrievalFixture):
     def test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records(self):
         import contextlib
         import io
+        import re
+        import sys
+
+        from upms import analyzer
+
+        from .test_increment16c8d import native_hits, unigram_key
 
         label = "abandoned label " + word()
         query = "searched text " + word()
         captured, observing = self.observed_vectors()
         stderr = io.StringIO()
-        with observing, contextlib.redirect_stderr(stderr):
-            _, offered = self.offer(key=label)
-            self.assertTrue(offered)
-            result, _ = self.visible_search(query, consequence_class="explanation")
-        self.assertEqual(len(captured), 2)          # the label's similarity vector and the query's
-        vectors = set(captured)
-        captured.clear()
-        texts = {label.encode(), query.encode(), label.split()[-1].encode(), query.split()[-1].encode()}
-        logs = stderr.getvalue().encode()
-        self.assertEqual(resident_vectors(vectors), [])
-        # No live serving owner or cache keeps the label or query text (F-A16C8-05).
-        import sys
-
-        import re
-
         roots = {"instance": self.inst, **{name: module for name, module in list(sys.modules.items())
                                             if name == "upms" or name.startswith("upms.")},
                  # The one standard-library cache a pattern built from request text would land in.
                  "re._cache": re._cache, "re._cache2": re._cache2}
-        self.assertEqual(resident_texts(roots, texts), [])
-        # Positive control: the walk reaches the committer and the thread-local analyzer state.
-        from upms import analyzer
 
+        def scan(stage, text, earlier=frozenset()):
+            """The Q4-6 scan after one operation: its own vector, its text and any earlier text."""
+            vectors = set(captured)
+            captured.clear()
+            self.assertEqual(len(vectors), 1, stage)
+            distinctive = text.split()[-1]
+            texts = {text.encode(), distinctive.encode()}
+            keys = [unigram_key(item.decode()) for item in texts | earlier if b" " not in item]
+            self.assertEqual(resident_vectors(vectors), [], stage)
+            # No live serving owner or cache keeps the text (F-A16C8-05) ...
+            self.assertEqual(resident_texts(roots, texts | earlier), [], stage)
+            # ... nor the E5 model's native piece cache, which the Python walk cannot reach
+            # (F-A16C8R-01): its key for the distinctive word is in no writable mapping.
+            hits, scanned = native_hits(keys)
+            self.assertGreater(scanned, 1 << 24, stage)
+            self.assertEqual([standalone for standalone, _ in hits], [0] * len(keys), stage)
+            # Embedded copies, in freed request buffers not yet reused, are the stated
+            # native-allocation limit: reported, not asserted.
+            print(f"Q4-6 {stage}: {len(keys)} cache keys, no standalone copy; embedded"
+                  f" {[embedded for _, embedded in hits]}; {scanned >> 20} MiB scanned", flush=True)
+            logs = stderr.getvalue().encode()
+            self.assertEqual(self.stored_hits(vectors, logs), ([], [], False), stage)
+            self.assertEqual(self.stored_hits(texts | earlier, logs), ([], [], False), stage)
+            return texts
+
+        with observing, contextlib.redirect_stderr(stderr):
+            _, offered = self.offer(key=label)
+            self.assertTrue(offered)
+            label_texts = scan("offer", label)
+            result, _ = self.visible_search(query, consequence_class="explanation")
+            query_texts = scan("search", query, label_texts)
+        # Positive controls: the walk reaches the committer and the thread-local analyzer state,
+        # and the native scan finds a piece that a cache holds.
         self.inst.committer.probe_text = "x " + query.split()[-1]
         analyzer._LOCAL.probe_text = label.split()[-1].encode()
         try:
-            self.assertEqual(len(resident_texts(roots, texts)), 2)
+            self.assertEqual(len(resident_texts(roots, label_texts | query_texts)), 2)
         finally:
             del self.inst.committer.probe_text, analyzer._LOCAL.probe_text
-        self.assertEqual(self.stored_hits(vectors, logs), ([], [], False))
-        self.assertEqual(self.stored_hits(texts, logs), ([], [], False))
+        from tokenizers import Tokenizer
+
+        control, distinctive = Tokenizer.from_file(str(Path(self.jobs.model_directory) / "tokenizer.json")), word()
+        control.encode("control " + distinctive)
+        self.assertGreaterEqual(native_hits([unigram_key(distinctive)])[0][0][0], 1)
         # The query text is in its encrypted plan, and the label at most in its offer's sealed record.
         (fields, sealed), = self.sql("SELECT fields, sealed FROM canonical.plan WHERE plan_id=%s",
                                      (result["plan_ref"],))
@@ -700,6 +724,93 @@ class HostFindingsStayOwnerOnly(test_increment11e_db.RetrievalFixture):
         self.assertTrue(all(mark in status for mark in (marks[0], marks[1], marks[2], marks[3])))
 
 
+# CH-2's frozen exceptions (F-A16C8R-02): every stored window whose bounds, or whose heading chain,
+# differ from F-STRUCT's, adjudicated once on 6 December 2026 by fixture and byte interval. A new
+# disagreement is not admitted by the test; it fails until it is adjudicated here.
+LAYOUT = "v1 bounds differ from F-STRUCT (CH-1, OQ29); the vector is still recomputed from the stored bytes"
+INSIDE = ("v2 bounds differ from F-STRUCT but lie inside one region of the D4 0.79 reference structure;"
+          " the heading chain is derived from the source text over the stored interval")
+CROSSING = ("unqualified: the stored window crosses a region boundary of the D4 0.79 reference structure"
+            " (CH-1, OQ29); its chain is pinned as recorded, not derived")
+HEADING = ("unqualified: the D4 0.79 reference and production's earlier reading recognize different headings"
+           " over this interval (CH-1, OQ29); its chain is pinned as recorded, not derived")
+REFERENCE = "reference"
+CH2_EXCEPTIONS = {
+    ('section_with_fence', 2, 21, 56): (REFERENCE, INSIDE),
+    ('section_with_fence', 2, 56, 72): (('Setup',), CROSSING),
+    ('underlined_heading', 2, 0, 17): ((), CROSSING),
+    ('underlined_heading', 2, 17, 37): (('plan',), HEADING),
+    ('contained_fences', 2, 8, 36): (REFERENCE, INSIDE),
+    ('contained_fences', 2, 36, 87): ((), CROSSING),
+    ('space_before_heading', 2, 0, 3): ((), HEADING),
+    ('space_before_heading', 2, 3, 14): (REFERENCE, INSIDE),
+    ('invalid_definition', 2, 0, 10): ((), HEADING),
+    ('invalid_definition', 2, 10, 22): (('Heading',), HEADING),
+    ('list_after_quote', 2, 0, 16): ((), CROSSING),
+    ('next_item', 2, 0, 12): ((), CROSSING),
+    ('windows', 1, 447, 702): (None, LAYOUT),
+    ('windows', 1, 669, 900): (None, LAYOUT),
+    ('windows', 2, 447, 702): (REFERENCE, INSIDE),
+    ('windows', 2, 669, 900): (REFERENCE, INSIDE),
+    ('windows_after_spaces', 1, 450, 705): (None, LAYOUT),
+    ('windows_after_spaces', 1, 672, 903): (None, LAYOUT),
+    ('windows_after_spaces', 2, 450, 705): (REFERENCE, INSIDE),
+    ('windows_after_spaces', 2, 672, 903): (REFERENCE, INSIDE),
+    ('shortened_window', 1, 746, 865): (None, LAYOUT),
+    ('shortened_window', 2, 746, 865): (REFERENCE, INSIDE),
+    ('chinese_brackets', 2, 0, 786): (REFERENCE, INSIDE),
+    ('chinese_brackets', 2, 786, 1095): (REFERENCE, INSIDE),
+    ('list_before_table', 2, 0, 20): ((), CROSSING),
+    ('list_before_table_fence', 2, 0, 34): ((), CROSSING),
+    ('escaped_pipe_first', 2, 0, 18): (REFERENCE, INSIDE),
+    ('escaped_pipe_first', 2, 18, 36): (('pipe | either',), HEADING),
+    ('escaped_pipe_last', 2, 0, 17): (REFERENCE, INSIDE),
+    ('escaped_pipe_last', 2, 17, 35): (('pipe | either',), HEADING),
+    ('escaped_pipe_outside', 2, 0, 22): (REFERENCE, INSIDE),
+    ('escaped_pipe_outside', 2, 22, 40): (('pipe | either',), HEADING),
+    ('bare_header_english', 2, 0, 15): (REFERENCE, INSIDE),
+    ('bare_header_english', 2, 15, 25): (('Ready',), HEADING),
+    ('bare_header_chinese', 2, 0, 15): (REFERENCE, INSIDE),
+    ('bare_header_chinese', 2, 15, 26): (('就绪',), HEADING),
+    ('bare_header_aligned', 2, 0, 11): (REFERENCE, INSIDE),
+    ('bare_header_aligned', 2, 11, 21): (('Ready',), HEADING),
+    ('definition_before_signature', 2, 0, 26): (REFERENCE, INSIDE),
+    ('definition_before_signature', 2, 26, 47): (('[log]: /build/42',), CROSSING),
+    ('definition_before_signature', 2, 47, 84): (('CI bot',), HEADING),
+    ('definition_as_header_pipes', 2, 0, 16): (REFERENCE, INSIDE),
+    ('definition_as_header_pipes', 2, 16, 26): (('Ready',), HEADING),
+    ('definition_as_header_colon', 2, 0, 13): (REFERENCE, INSIDE),
+    ('definition_as_header_colon', 2, 13, 23): (('Ready',), HEADING),
+    ('definition_taken', 2, 0, 16): (('[r]: /u',), HEADING),
+    ('definition_then_item_text', 2, 0, 20): ((), CROSSING),
+    ('parsers_differ_0', 2, 0, 8): ((), CROSSING),
+    ('parsers_differ_2', 2, 0, 8): (REFERENCE, INSIDE),
+    ('parsers_differ_2', 2, 8, 22): (('--- | ---',), HEADING),
+    ('parsers_differ_5', 2, 0, 18): (REFERENCE, INSIDE),
+    ('parsers_differ_5', 2, 18, 32): (('--- | ---',), HEADING),
+}
+
+
+def reference_chain(text, start, end):
+    """The heading chain of the byte interval [start, end) of ``text`` from the reference structure
+    (D4 0.79 §9.7, `tests/reference_chunker.py`, which imports nothing from `upms`), or None when the
+    interval is not inside one of its regions."""
+    import regex
+
+    from . import reference_chunker as reference
+
+    byte_at = [0]
+    for char in text:
+        byte_at.append(byte_at[-1] + len(char.encode("utf-8")))
+    char_at = {byte: number for number, byte in enumerate(byte_at)}
+    low, high = char_at[start], char_at[end]
+    parsed = reference.structure(text)
+    if not any(left <= low and high <= right for left, right, _ in parsed.regions):
+        return None
+    visible = low + regex.match(r"\p{White_Space}*", text[low:high]).end()
+    return reference.heading_path(visible, high, parsed.headings, len(text))
+
+
 class FStructStorage(test_increment11e_db.RetrievalFixture):
     """CH-2 over every F-STRUCT fixture, in three parts reported separately: the storage format
     (chunk records of both versions hold numbers and identifiers only, no heading text), stored
@@ -748,23 +859,28 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
             return "direct_entry"
 
         def heading_path(fixture, loc):
-            # F-STRUCT's heading path where its version-2 layout agrees with production's. Where
-            # it does not (CH-1's open question, OQ29), the path production gives that window:
-            # the layout is then the open question's, and the header is still built here.
-            if (fixture.name, 2) not in layout_open:
-                chunk, = [c for c in fixture.v2 if (c.byte_start, c.byte_end) == (loc.start, loc.end)]
-                return chunk.heading_path, True
-            chunk, = [c for c in production(fixture.text, 2, fixture.spans)
-                      if (c.byte_start, c.byte_end) == (loc.start, loc.end)]
-            return chunk.heading_path, False
+            # Never from production: F-STRUCT's hand-derived chunk with the stored bytes; else, for a
+            # frozen exception inside one reference region, the reference structure of the source
+            # text over the stored interval; else the frozen exception's recorded chain (unqualified).
+            key = (fixture.name, 2, loc.start, loc.end)
+            if key in CH2_EXCEPTIONS:
+                seen.add(key)
+                chain, reason = CH2_EXCEPTIONS[key]
+                if chain != REFERENCE:
+                    unqualified.append(reason)
+                    return chain, "unqualified"
+                chain = reference_chain(fixture.text, loc.start, loc.end)
+                self.assertIsNotNone(chain, ("not inside one reference region", key))
+                return chain, "reference"
+            chunk = [c for c in fixture.v2 if (c.byte_start, c.byte_end) == (loc.start, loc.end)]
+            self.assertEqual(len(chunk), 1, ("an unadjudicated v2 window", key))
+            return chunk[0].heading_path, "fstruct"
 
         headings = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) >= 4}
         short = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) < 4}
         self.assertGreaterEqual(len(headings), 8)
-        from .test_reference_chunker import fstruct_disagreements, production
-
-        layout_open = {(name, version) for name, version, _ in fstruct_disagreements()}
-        mismatched, checked, shapes, sources = set(), {1: 0, 2: 0}, set(), {True: 0, False: 0}
+        seen, unqualified = set(), []
+        checked, shapes, sources = {1: 0, 2: 0}, set(), {"fstruct": 0, "reference": 0, "unqualified": 0}
         for version in (1, 2):
             with self.subTest(version=version):
                 self.build(tier="A", embedding_version=version)
@@ -793,22 +909,28 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
                         # window layout that differs from F-STRUCT is CH-1's open question (OQ29).
                         chunk = fixture.v1[loc.chunk]
                         if (loc.start, loc.end) != (chunk.byte_start, chunk.byte_end):
-                            mismatched.add((fixture.name, 1))
+                            key = (fixture.name, 1, loc.start, loc.end)
+                            self.assertEqual(CH2_EXCEPTIONS.get(key), (None, LAYOUT), ("an unadjudicated v1 window", key))
+                            seen.add(key)
                         model_input = "query: " + text
                     else:
-                        path, agreed = heading_path(fixture, loc)
-                        sources[agreed] += 1
+                        path, source = heading_path(fixture, loc)
+                        sources[source] += 1
                         shapes.add((len(path), loc.region > 0, len(loc.spans) > 1))
                         model_input = "passage: " + header(path) + "\n" + text
                     self.assertTrue(np.array_equal(vector, independent(model_input)), (fixture.name, version, loc.chunk))
                     checked[version] += 1
-        self.assertLessEqual(mismatched, layout_open)
+        # Every frozen exception was met, so none is stale; the derived ones were the reference's.
+        self.assertEqual(seen, set(CH2_EXCEPTIONS))
+        self.assertEqual(sources["reference"], sum(1 for chain, _ in CH2_EXCEPTIONS.values() if chain == REFERENCE))
         # Every stored window of both versions was recomputed, over more than one F-STRUCT shape.
         self.assertGreaterEqual(checked[1], sum(1 for fixture in fixtures if fixture.v1))
         self.assertGreaterEqual(checked[2], sum(1 for fixture in fixtures if fixture.v2))
         self.assertGreaterEqual(len(shapes), 4, shapes)
-        self.assertGreater(sources[True], 30)
-        print(f"CH-2 vectors checked: v1 {checked[1]} (layout-open v1 fixtures {len(mismatched)}); v2 {checked[2]}"
-              f" ({sources[True]} with F-STRUCT heading paths, {sources[False]} with production's paths in"
-              f" {len({n for n, v in layout_open if v == 2})} layout-open fixtures); v2 shapes"
+        self.assertGreater(sources["fstruct"], 30)
+        print(f"CH-2 vectors checked: v1 {checked[1]} ({sum(1 for k in seen if k[1] == 1)} frozen layout exceptions);"
+              f" v2 {checked[2]}: {sources['fstruct']} with F-STRUCT's heading chain, {sources['reference']} with the"
+              f" chain derived from the reference structure over the stored interval, {sources['unqualified']}"
+              f" unqualified with a pinned recorded chain ({unqualified.count(CROSSING)} crossing a reference region,"
+              f" {unqualified.count(HEADING)} with headings the readings recognize differently); v2 shapes"
               f" (path depth, region>0, spans>1) {sorted(shapes)}", flush=True)

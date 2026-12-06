@@ -6803,3 +6803,22 @@ MUTANTS += [
        '                          label=" > ".join(h.text for h in chunk.headings) or None)')],
      ["test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text"]),
 ]
+
+
+# Increment 16c-8d round three (Astra's second review, F-A16C8R-01 and -02).
+MUTANTS += [
+    ("c16c8d_r3_q46_unigram_cache_kept", "Q4-6 the serving E5 model keeps no native piece cache (F-A16C8R-01)",
+     "upms/embedding.py",
+     [("            self.tokenizer.model._resize_cache(0)\n            self.tokenizer.model._clear_cache()\n", "")],
+     ["test_Q4_6_serving_tokenizer_keeps_no_request_piece_and_encodes_as_the_default_model"]),
+    ("c16c8d_r3_q46_unigram_cache_after_offer", "Q4-6 scanned after the offer, at the real owners (F-A16C8R-01)",
+     "upms/embedding.py",
+     [("            self.tokenizer.model._resize_cache(0)\n", "")],
+     ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]),
+    ("c16c8d_r3_ch2_fence_drops_heading_chain", "CH-2 v2 heading chains derived independently of production (F-A16C8R-02)",
+     "upms/chunks.py",
+     [("                    tuple(h for h in sections if h.start <= start and end <= h.end))",
+       "                    tuple(h for h in sections if h.start <= start and end <= h.end\n"
+       "                          and not regions[bisect_right(region_ends, start)].fence))")],
+     ["test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text"]),
+]
