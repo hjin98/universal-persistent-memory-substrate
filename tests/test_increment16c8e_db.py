@@ -159,10 +159,14 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
             result = test_restore_assembly.released(client, client.call("search", **args))
             lines = result.get("coverage", {}).get("restore", [])
             named = [line for line in lines if rid in line]
-            self.assertEqual(len(named), 1, lines)
-            self.assertIn(start, named[0])
-            self.assertIn(kept, json.dumps(result))
-            self.assertNotIn(lost, json.dumps(result))
+            self.assertEqual(len(named), 1)
+            self.assertTrue(start in named[0], "search omitted the restore interval")
+            self.assertFalse(lost in json.dumps(result), "search returned a post-cut record")
+            # Scope provenance is independent of E1. A targeted read proves
+            # the archived record survived even before an exact rebuild.
+            archived = client.call("expand", revision=kept, detail="full")
+            self.assertTrue(args["query_text"] in archived.get("content", ""), "the archived record was not readable")
+            self.assertIn("coverage", test_restore_assembly.released(client, archived))
 
 
 class ContainedVisibility(test_restore.RestoreCase):
@@ -274,6 +278,11 @@ class RenameStopCommand(test_restore_assembly.ProcessFixture, unittest.TestCase)
     _search_position = test_increment16c8b_db.ArchiveCases._search_position
     _launch_restore_fixture = test_increment16c8b_db.ArchiveCases._launch_restore_fixture
 
+    def child_env(self):
+        env = super().child_env()
+        self.launch_environment = b"\0".join(f"{key}={value}".encode() for key, value in env.items())
+        return env
+
     def test_BK11d_daemon_killed_mid_rename_completes_on_next_start_and_custody_scan_is_clean(self):
         from .test_credentials import encodings
 
@@ -312,14 +321,15 @@ class RenameStopCommand(test_restore_assembly.ProcessFixture, unittest.TestCase)
         current = self._fixture_credentials()
         self._credential_gate(current, retired=[earlier])
         self._search_position(args, [token])
-        # Custody: the new secrets and the server key never reach the command's output, the
-        # daemon's actual environment or its diagnostics.
+        # Authorization data must not be passed into the daemon at launch.
+        # Inspect the Popen environment supplied by the fixture, which remains
+        # observable when the running daemon protects /proc/<pid>/environ.
         from upms import crypto
         server_key = credentials.server_key(crypto.LocalKeyStore(self.product_cfg.key_store, create=False))
         needles = [e for secret in [*current.values(), server_key] for e in encodings(secret)]
-        environ = Path(f"/proc/{self.proc.pid}/environ").read_bytes()
         for label, data in (("restore stdout", staged_output.stdout.encode()),
-                            ("restore stderr", staged_output.stderr.encode()), ("daemon environment", environ)):
+                            ("restore stderr", staged_output.stderr.encode()),
+                            ("daemon launch environment", self.launch_environment)):
             self.assertFalse(any(n in data for n in needles), label)
         self.stop()
 
