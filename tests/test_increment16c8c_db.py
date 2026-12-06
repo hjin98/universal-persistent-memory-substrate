@@ -1266,23 +1266,33 @@ class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
 
 
 class NodeLossEvidence(test_skeleton.SessionCase):
-    """W-28 (evidence 1.79; D4 §24 R-10): on a one-node instance, `upms status` and the evidence record
-    that the study's `evidence` program emits both leave the node-loss row unclaimed. A record bound to the
-    observed protection object carries a generated subject, property and node-loss statement."""
+    """W-28 (evidence 1.79; D4 §24 R-10): on a one-node instance, `upms status` and the protection record that
+    the study's `protection-evidence` program emits both leave the node-loss row unclaimed. The record's whole
+    claim tuple is generated from the observed protection object; caller prose stays in `caller_input`."""
+
+    CLAIM = ("subject", "property", "oracle", "result", "limitations")
+    # The claim tuple generated for the one-node `upms status` protection object and a passing case.
+    ONE_NODE = ("deployment protection, `upms status` would-lose row none",
+                "Without a synchronized data replica, node-loss durability is not claimed (D4 §24 R-10)",
+                "`upms status` protection object: would-lose row none, replica_synchronized false", "pass",
+                ["Node-loss durability is not claimed: `upms status` reports the would-lose row none, with no "
+                 "synchronized data replica."])
 
     def emit(self, root, name, **fields):
-        """Run the record producer as its command line does; (exit code, emitted record or failure)."""
-        packet = {"oracle": "upms status", "result": "pass", "limitations": ["synthetic instance"],
-                  "build_hashes": {}, "profile_revision": "p", "configuration_revision": "c",
+        """Run the protection record producer as its command line does; (exit code, emitted record or failure)."""
+        packet = {"result": "pass", "build_hashes": {}, "profile_revision": "p", "configuration_revision": "c",
                   "fixture_seeds": [], "mutants": {"claim_shown": "killed"}, "executed": True,
                   "failpoint_fired": None, **fields}
         source, run = Path(root) / f"{name}.json", Path(root) / name
         source.write_text(json.dumps(packet))
         with patch("sys.stderr", io.StringIO()):
-            code = study.main(["evidence", str(source), str(run)])
+            code = study.main(["protection-evidence", str(source), str(run)])
         emitted = run / ("result.json" if code == 0 else "failure.json")
         self.assertFalse((run / ("failure.json" if code == 0 else "result.json")).exists())
         return code, json.loads(emitted.read_text())
+
+    def claim(self, record):
+        return tuple(record[field] for field in self.CLAIM)
 
     def one_node_protection(self):
         self.assertIsNone(self.inst.replica)                    # one node: no data replica is bound
@@ -1292,34 +1302,65 @@ class NodeLossEvidence(test_skeleton.SessionCase):
         return protection
 
     def test_W28_one_node_status_and_emitted_record_leave_node_loss_unclaimed(self):
+        from tools.study.records import protection_claim
+
         protection = self.one_node_protection()
         with tempfile.TemporaryDirectory() as root:
             code, record = self.emit(root, "observed", protection=protection)
             self.assertEqual(code, 0)
             self.assertEqual((record["protection_row"], record["node_loss_durability"]),
                              (protection["would_lose"]["row"], "unclaimed"))
-            self.assertEqual((record["subject"], record["property"], record["result"]),
-                             ("deployment protection, `upms status` would-lose row none",
-                              "Without a synchronized data replica, node-loss durability is not claimed "
-                              "(D4 §24 R-10)", "pass"))
-            self.assertEqual(record["node_loss_statement"], "Node-loss durability is not claimed: `upms status` "
-                             "reports the would-lose row none, with no synchronized data replica.")
-            # A failed case keeps its failed result and leaves the claim unclaimed.
-            code, failed = self.emit(root, "failed", protection=protection, result="fail")
-            self.assertEqual((code, failed["result"], failed["node_loss_durability"]), (0, "fail", "unclaimed"))
+            self.assertEqual((record["kind"], self.claim(record)), ("protection", self.ONE_NODE))
+            self.assertEqual(protection_claim(record), ("unclaimed", "none"))
+            # Controls: a failed case keeps its failed result, a case whose mutant survived is a gap; both unclaimed.
+            for name, change, result in (("failed", {"result": "fail"}, "fail"),
+                                         ("gap", {"mutants": {"claim_shown": "survived"}}, "gap")):
+                with self.subTest(control=name):
+                    code, other = self.emit(root, name, protection=protection, **change)
+                    self.assertEqual((code, other["result"], other["node_loss_durability"]), (0, result, "unclaimed"))
+                    self.assertEqual(self.claim(other), (*self.ONE_NODE[:3], result, self.ONE_NODE[4]))
 
     def test_W28_paraphrased_claim_refused_and_truthful_limitation_kept(self):
         """Astra's third-round counterexamples (F-A16C8T-01), through the command line."""
         protection = self.one_node_protection()
         with tempfile.TemporaryDirectory() as root:
-            # 1: an affirmative paraphrase as the property, result pass. Any caller property is refused, by field.
+            # 1: an affirmative paraphrase as the property, result pass. The producer takes no subject or property.
             for field in ("property", "subject"):
                 with self.subTest(field=field):
                     code, failure = self.emit(root, f"paraphrase-{field}", protection=protection, result="pass",
                                               **{field: "Acknowledged commits survive destruction of the primary machine"})
-                    self.assertEqual((code, failure.get("error_type")), (1, "ValueError"), field)
-            # 2: the truthful limitation is recorded as written.
+                    self.assertEqual((code, failure.get("error_type")), (1, "TypeError"), field)
+            # 2: the truthful limitation is kept as written, attributed to its caller; the claim is unchanged.
             limitation = ["Node-loss durability is not claimed"]
             code, record = self.emit(root, "limitation", protection=protection, limitations=limitation)
-            self.assertEqual((code, record.get("limitations"), record.get("node_loss_durability"), record.get("result")),
+            self.assertEqual((code, record.get("caller_input", {}).get("limitations"),
+                              record.get("node_loss_durability"), record.get("result")),
                              (0, limitation, "unclaimed", "pass"))
+            self.assertEqual(self.claim(record), self.ONE_NODE)
+
+    def caller_text_outside_claim(self, root, field, text):
+        """Astra's fourth-round counterexample through `field`: the passing one-node record's claim tuple is the
+        generated one, and the caller's affirmative text appears only in `caller_input`, attributed."""
+        code, record = self.emit(root, field, protection=self.one_node_protection(),
+                                 **{field: [text] if field == "limitations" else text})
+        self.assertEqual((code, record["result"], record["node_loss_durability"]), (0, "pass", "unclaimed"))
+        self.assertEqual(record["caller_input"], {
+            "attribution": "caller-supplied text, not validated and not part of this record's claim",
+            "oracle": text if field == "oracle" else None, "limitations": [text] if field == "limitations" else None})
+        return record
+
+    def test_W28_caller_oracle_claim_stays_outside_the_claim_tuple(self):
+        """F-A16C8Q-01, counterexample 1 (`oracle`), through the command line."""
+        text = "The drill confirmed that every acknowledged commit survives destruction of the primary machine"
+        with tempfile.TemporaryDirectory() as root:
+            record = self.caller_text_outside_claim(root, "oracle", text)
+            self.assertEqual(self.claim(record), self.ONE_NODE)
+            self.assertNotIn(text, json.dumps(self.claim(record)))
+
+    def test_W28_caller_limitation_claim_stays_outside_the_claim_tuple(self):
+        """F-A16C8Q-01, counterexample 2 (`limitations`), through the command line."""
+        text = "Protection covers destruction of the primary machine without losing acknowledged commits"
+        with tempfile.TemporaryDirectory() as root:
+            record = self.caller_text_outside_claim(root, "limitations", text)
+            self.assertEqual(self.claim(record), self.ONE_NODE)
+            self.assertNotIn(text, json.dumps(self.claim(record)))

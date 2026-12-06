@@ -6146,19 +6146,21 @@ MUTANTS += [
 ]
 
 
-# Increment 16c-8c round four (Claude), after Astra's third review: F-A16C8T-01 (W-28's claim surface).
+# Increment 16c-8c round four (Claude), after Astra's third review: F-A16C8T-01 (W-28's claim surface). The first two
+# re-anchored in round five on the separate protection producer.
 MUTANTS += [
     ("c16c8c_r4_caller_property_kept", "F-A16C8T-01, W-28: a protection record keeps a caller's paraphrased claim",
      "../tools/study/records.py",
-     [('            raise ValueError("a protection record\'s subject and property are generated from the observed state")\n'
-       '        subject, property = (',
-       '            pass\n        else: subject, property = (')],
+     [("                        limitations=None):\n", "                        limitations=None, **caller):\n"),
+      ("    node_loss, statement = _node_loss(row, final)\n",
+       '    subject, claimed_property = caller.get("subject", subject), caller.get("property", claimed_property)\n'
+       "    node_loss, statement = _node_loss(row, final)\n")],
      ["test_W28_paraphrased_claim_refused_and_truthful_limitation_kept"]),
     ("c16c8c_r4_truthful_limitation_refused", "F-A16C8T-01, W-28: a truthful node-loss limitation is refused by wording",
      "../tools/study/records.py",
-     [('    final = "gap" if gap else result\n',
-       '    if row is not None and any("node" in text.lower() for text in limitations):\n'
-       '        raise ValueError("node-loss wording")\n    final = "gap" if gap else result\n')],
+     [("    observed = _observed(protection)\n    final",
+       '    if protection is not None and any("node" in text.lower() for text in limitations or []):\n'
+       '        raise ValueError("node-loss wording")\n    observed = _observed(protection)\n    final')],
      ["test_W28_paraphrased_claim_refused_and_truthful_limitation_kept"]),
     ("c16c8c_r4_failed_replica_claimed", "W-28: a failed or gapped case with a replica is recorded as claimed",
      "../tools/study/records.py",
@@ -6166,6 +6168,39 @@ MUTANTS += [
      ["test_W28_failed_or_gapped_case_with_a_replica_leaves_node_loss_unclaimed"]),
 ]
 
+
+
+# Increment 16c-8c round five (Claude), after Astra's fourth review: F-A16C8Q-01 (W-28 records as a distinct kind).
+MUTANTS += [
+    ("c16c8c_r5_caller_oracle_in_claim", "F-A16C8Q-01, W-28: a caller oracle becomes the protection record's oracle",
+     "../tools/study/records.py",
+     [('"oracle": generated_oracle,', '"oracle": oracle or generated_oracle,')],
+     ["test_W28_caller_oracle_claim_stays_outside_the_claim_tuple"]),
+    ("c16c8c_r5_caller_limitations_in_claim",
+     "F-A16C8Q-01, W-28: caller limitations become the protection record's limitations",
+     "../tools/study/records.py",
+     [('"limitations": [_CLAIM_SCOPE if', '"limitations": limitations or [_CLAIM_SCOPE if')],
+     ["test_W28_caller_limitation_claim_stays_outside_the_claim_tuple"]),
+    ("c16c8c_r5_unobserved_passes", "F-A16C8Q-01, W-28: a protection record without an observation keeps a pass",
+     "../tools/study/records.py",
+     [('    if observed is None:\n        final = "gap"\n', '    if observed is None:\n')],
+     ["test_W28_omitted_observation_is_an_unobserved_gap_protection_record"]),
+    ("c16c8c_r5_general_record_qualifies", "F-A16C8Q-01, W-28: a general record is read as unobserved protection evidence",
+     "../tools/study/records.py",
+     [('        raise ValueError("a general record is not protection evidence")',
+       '        return "not_observed", None')],
+     ["test_W28_general_record_is_never_protection_evidence"]),
+    ("c16c8c_r5_general_record_protection_fields", "F-A16C8Q-01, W-28: a general record carries a node-loss claim field",
+     "../tools/study/records.py",
+     [('    return {"kind": "general", "subject": subject,',
+       '    return {"kind": "general", "protection_row": None, "node_loss_durability": "not_observed", '
+       '"subject": subject,')],
+     ["test_W28_general_record_is_never_protection_evidence"]),
+    ("c16c8c_r5_edited_record_accepted", "W-28: a protection record edited after generation is read as evidence",
+     "../tools/study/records.py",
+     [("    if rebuilt != record:\n", "    if False:\n")],
+     ["test_W28_edited_protection_record_is_refused"]),
+]
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
