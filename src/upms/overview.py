@@ -966,6 +966,9 @@ def _retrieval_text(item):
     where = f"record {span[0]} span {span[1]}" if span is not None else f"record {item['revision_ref']}"
     attribution = item["attribution"]
     qualifications = item.get("interpretation") or item.get("label") or "exact match"
+    if item.get("modality") and not item.get("interpretation"):
+        # A coordination hit's kind and status survive this rendering too (D4 §11.1, TE-02).
+        qualifications += "; " + " ".join(filter(None, (item["modality"], item.get("act_state"))))
     if "decision" in item:
         decision = item["decision"]
         qualifications += "; " + "; ".join([decision["status"], *decision["labels"]])

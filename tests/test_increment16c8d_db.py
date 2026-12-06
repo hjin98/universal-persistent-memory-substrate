@@ -267,6 +267,57 @@ def resident_vectors(markers):
     return found
 
 
+def resident_texts(roots, markers):
+    """Paths, from the serving owners ``roots`` (the instance, every ``upms`` module and the stack of
+    every thread other than the test's), to a string or buffer holding one of ``markers`` (text as
+    UTF-8 bytes). Objects of other packages are walked as data, but their modules and module globals
+    are not, so the walk does not reach the test case through ``sys.modules``; the test's own
+    references are therefore outside it without a list of exclusions."""
+    import gc
+    import sys
+    import threading
+    import types
+
+    texts = [marker.decode() for marker in markers]
+    foreign = {id(module.__dict__) for name, module in list(sys.modules.items())
+               if module is not None and name != "upms" and not name.startswith("upms.")}
+    foreign |= {id(module) for name, module in list(sys.modules.items())
+                if module is not None and name != "upms" and not name.startswith("upms.")}
+    main = threading.main_thread().ident
+    stack = [(root, name) for name, root in roots.items()]
+    stack += [(frame, f"thread {ident}") for ident, frame in sys._current_frames().items() if ident != main]
+    seen, found = set(), []
+    while stack:
+        obj, path = stack.pop()
+        if id(obj) in seen or id(obj) in foreign:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, str):
+            if any(text in obj for text in texts):
+                found.append(path)
+            continue
+        if isinstance(obj, (bytes, bytearray, memoryview)):
+            if any(marker in bytes(obj) for marker in markers):
+                found.append(path)
+            continue
+        if isinstance(obj, (int, float, bool, type(None), types.CodeType)):
+            continue
+        if isinstance(obj, types.FrameType):
+            children = [(value, f"{path}.{obj.f_code.co_name}.{key}") for key, value in obj.f_locals.items()]
+            if obj.f_back is not None:
+                children.append((obj.f_back, path))
+        elif isinstance(obj, dict):
+            # A key is named only when it is an attribute-like name holding no marker text.
+            children = [(value, f"{path}[{key}]" if isinstance(key, str) and key.isidentifier()
+                         and not any(text in key for text in texts) else f"{path}[<{type(key).__name__}>]")
+                        for key, value in obj.items()]
+            children += [(key, f"{path}<key>") for key in obj]
+        else:
+            children = [(child, f"{path}.{type(child).__name__}") for child in gc.get_referents(obj)]
+        stack.extend(children)
+    return found
+
+
 class Residue(test_increment11e_db.RetrievalFixture):
     """Request-local material: query and label vectors, their texts and the ordering keys."""
 
@@ -326,6 +377,25 @@ class Residue(test_increment11e_db.RetrievalFixture):
         texts = {label.encode(), query.encode(), label.split()[-1].encode(), query.split()[-1].encode()}
         logs = stderr.getvalue().encode()
         self.assertEqual(resident_vectors(vectors), [])
+        # No live serving owner or cache keeps the label or query text (F-A16C8-05).
+        import sys
+
+        import re
+
+        roots = {"instance": self.inst, **{name: module for name, module in list(sys.modules.items())
+                                            if name == "upms" or name.startswith("upms.")},
+                 # The one standard-library cache a pattern built from request text would land in.
+                 "re._cache": re._cache, "re._cache2": re._cache2}
+        self.assertEqual(resident_texts(roots, texts), [])
+        # Positive control: the walk reaches the committer and the thread-local analyzer state.
+        from upms import analyzer
+
+        self.inst.committer.probe_text = "x " + query.split()[-1]
+        analyzer._LOCAL.probe_text = label.split()[-1].encode()
+        try:
+            self.assertEqual(len(resident_texts(roots, texts)), 2)
+        finally:
+            del self.inst.committer.probe_text, analyzer._LOCAL.probe_text
         self.assertEqual(self.stored_hits(vectors, logs), ([], [], False))
         self.assertEqual(self.stored_hits(texts, logs), ([], [], False))
         # The query text is in its encrypted plan, and the label at most in its offer's sealed record.
@@ -439,6 +509,68 @@ class StatusSurvives(test_increment11e_db.RetrievalFixture):
         item, = [item for item in body["items"] if item["revision_ref"] == commitment]
         self.assertEqual(item["act_state"], "fulfilled")
         self.assertIn(f"[record {commitment} commitment fulfilled", text)
+
+
+class ContextStatus(test_increment11e_db.RetrievalFixture):
+    """TE-02 (F-A16C8-02): get_context's retrieval text keeps a commitment's kind and status at
+    both layers and on every page, and follows a status change."""
+
+    def test_TE_02_get_context_retrieval_text_keeps_kind_and_status_at_both_layers_across_pages(self):
+        from collections import Counter
+
+        from .test_increment11e_repair2_db import ProjectionMatrix
+        from .test_overview import SCAN_CLOCK
+        from .test_session_capture import NONE, fields
+
+        needle = word("subject")
+        filler = " ".join("weekly import checks need a reviewer before the migration window closes".split() * 3)
+        states = {}
+        for number in range(12):
+            ref = self.create(kind="commitment", key=word("key"), value=f"{needle} item {number} {filler}")["revision_id"]
+            if number % 2:
+                self.assertIsNone(self.close_record(ref, "fulfilled")["error"])
+            states[ref] = "fulfilled" if number % 2 else "open"
+        self.build()
+        server, out, conn = self.mcp_server()
+        task = word("task")
+        checkpoint = {**fields(task), "objective": needle, "confirmed_work": [], "decision_refs": [],
+                      "artifact_refs": [], "obligation_refs": [], "blockers": [], "open_questions": [], "next_steps": []}
+        self.assertIsNone(self.checkpoint(checkpoint, conn, declarations=NONE)["error"])
+
+        def walk(detail):
+            seen, later, rows = Counter(), set(), {}
+            for page, (env, body, text) in enumerate(ProjectionMatrix.pages(
+                    self, server, out, "get_context", {"task_ref": task, "detail": detail}), 1):
+                self.assertEqual(env["detail"], detail)
+                for item in body["retrieval"]["items"]:
+                    ref = item["revision_ref"]
+                    if ref not in states:
+                        continue
+                    seen[ref] += 1
+                    later.update([ref] if page > 1 else [])
+                    self.assertEqual((item["modality"], item["act_state"]), ("commitment", states[ref]))
+                    row, = [row for row in text.splitlines() if row.startswith(f"[record {ref};")]
+                    rows[ref] = row
+                    # The message names the missing qualification, not the row's text or identifiers.
+                    self.assertTrue(f"; commitment {states[ref]}; " in row, f"retrieval row lacks 'commitment {states[ref]}'")
+            self.assertEqual(seen, Counter(dict.fromkeys(states, 1)))
+            self.assertTrue(later, "no commitment hit reached a later page")
+            return rows
+
+        with patch.object(overview, "time", SCAN_CLOCK), patch.object(
+                search, "_query_vector", return_value=(None, "embedding_model", 0)), patch.object(
+                self.inst.delivery, "initial_allowance", 200_000):
+            for detail in ("index", "excerpt"):
+                with self.subTest(detail=detail):
+                    walk(detail)
+            # Closing an open commitment changes its retrieval text at both layers.
+            closed = next(ref for ref, state in states.items() if state == "open")
+            self.assertIsNone(self.close_record(closed, "fulfilled")["error"])
+            self.inst.projection.run()
+            states[closed] = "fulfilled"
+            for detail in ("index", "excerpt"):
+                with self.subTest(detail=detail, after="close"):
+                    self.assertNotIn("commitment open", walk(detail)[closed])
 
 
 class ContinuationBinding(test_increment11e_db.RetrievalFixture):
@@ -569,10 +701,12 @@ class HostFindingsStayOwnerOnly(test_increment11e_db.RetrievalFixture):
 
 
 class FStructStorage(test_increment11e_db.RetrievalFixture):
-    """CH-2 over every F-STRUCT fixture: stored version-1 vectors against an independent model run,
-    and chunk records of both versions holding numbers and identifiers only."""
+    """CH-2 over every F-STRUCT fixture, in three parts reported separately: the storage format
+    (chunk records of both versions hold numbers and identifiers only, no heading text), stored
+    version-1 vectors and stored version-2 vectors, each recomputed by an independent model run
+    from the stored window's own bytes (and, under version 2, an independently built header)."""
 
-    def test_CH_2_every_fixture_stores_independent_v1_vectors_and_records_without_heading_text(self):
+    def test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text(self):
         from pathlib import Path
 
         import numpy as np
@@ -601,12 +735,36 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
             pooled = hidden.astype(np.float64).mean(axis=0)
             return (pooled / np.linalg.norm(pooled)).astype(np.float32)
 
-        headings = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) >= 4}
-        self.assertGreaterEqual(len(headings), 8)
-        from .test_reference_chunker import fstruct_disagreements
+        def header(path):
+            # D4 §9.7 item 4: the channel and the heading path, at most 48 tokens, the path
+            # shortened from its root. Built here from F-STRUCT's own heading paths.
+            parts = list(path)
+            while parts:
+                built = "direct_entry | " + " > ".join(parts)
+                if len(tokenizer.encode(built, add_special_tokens=False).ids) <= 48:
+                    return built
+                self.assertGreater(len(parts), 1, "a single over-long heading: outside this fixture set")
+                parts.pop(0)
+            return "direct_entry"
 
-        layout_open = {name for name, version, _ in fstruct_disagreements() if version == 1}
-        mismatched = set()
+        def heading_path(fixture, loc):
+            # F-STRUCT's heading path where its version-2 layout agrees with production's. Where
+            # it does not (CH-1's open question, OQ29), the path production gives that window:
+            # the layout is then the open question's, and the header is still built here.
+            if (fixture.name, 2) not in layout_open:
+                chunk, = [c for c in fixture.v2 if (c.byte_start, c.byte_end) == (loc.start, loc.end)]
+                return chunk.heading_path, True
+            chunk, = [c for c in production(fixture.text, 2, fixture.spans)
+                      if (c.byte_start, c.byte_end) == (loc.start, loc.end)]
+            return chunk.heading_path, False
+
+        headings = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) >= 4}
+        short = {h for fixture in fixtures for chunk in fixture.v2 for h in chunk.heading_path if len(h) < 4}
+        self.assertGreaterEqual(len(headings), 8)
+        from .test_reference_chunker import fstruct_disagreements, production
+
+        layout_open = {(name, version) for name, version, _ in fstruct_disagreements()}
+        mismatched, checked, shapes, sources = set(), {1: 0, 2: 0}, set(), {True: 0, False: 0}
         for version in (1, 2):
             with self.subTest(version=version):
                 self.build(tier="A", embedding_version=version)
@@ -615,7 +773,9 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
                 self.assertEqual({loc.revision for loc, _ in rows}, {r for r, f in revisions.items()
                                                                        if (f.v1 if version == 1 else f.v2)})
                 for loc, vector in rows:
-                    # A chunk record: identifiers, numbers and the representation, nothing else.
+                    # Storage format: no heading text, then only identifiers, numbers and the representation.
+                    dumped = json.dumps(loc.data(), ensure_ascii=False)
+                    self.assertEqual([h for h in headings if h in dumped], [])
                     leaves = list(loc.data())
                     while leaves:
                         value = leaves.pop()
@@ -623,18 +783,32 @@ class FStructStorage(test_increment11e_db.RetrievalFixture):
                             leaves.extend(value)
                             continue
                         self.assertTrue(value is None or type(value) is int or value in ("original", "rendering")
-                                        or (isinstance(value, str) and is_id(value)), repr(value))
-                    dumped = json.dumps(loc.data(), ensure_ascii=False)
-                    self.assertEqual([h for h in headings if h in dumped], [])
+                                        or (isinstance(value, str) and is_id(value)),
+                                        f"record leaf of {type(value).__name__}, {len(str(value))} characters,"
+                                        f" heading text: {value in headings or value in short}")
+                    fixture = revisions[loc.revision]
+                    text = fixture.text.encode()[loc.start:loc.end].decode()
                     if version == 1:
-                        # The stored vector is the model's output for "query: " and the window's
-                        # own bytes. Where the window layout itself differs from F-STRUCT, the
-                        # layout is CH-1's open question (OQ29), not this storage claim.
-                        fixture = revisions[loc.revision]
+                        # The model's output for "query: " and the stored window's own bytes. A
+                        # window layout that differs from F-STRUCT is CH-1's open question (OQ29).
                         chunk = fixture.v1[loc.chunk]
                         if (loc.start, loc.end) != (chunk.byte_start, chunk.byte_end):
-                            mismatched.add(fixture.name)
-                        text = fixture.text.encode()[loc.start:loc.end].decode()
-                        self.assertTrue(np.array_equal(vector, independent("query: " + text)),
-                                        (fixture.name, loc.chunk))
+                            mismatched.add((fixture.name, 1))
+                        model_input = "query: " + text
+                    else:
+                        path, agreed = heading_path(fixture, loc)
+                        sources[agreed] += 1
+                        shapes.add((len(path), loc.region > 0, len(loc.spans) > 1))
+                        model_input = "passage: " + header(path) + "\n" + text
+                    self.assertTrue(np.array_equal(vector, independent(model_input)), (fixture.name, version, loc.chunk))
+                    checked[version] += 1
         self.assertLessEqual(mismatched, layout_open)
+        # Every stored window of both versions was recomputed, over more than one F-STRUCT shape.
+        self.assertGreaterEqual(checked[1], sum(1 for fixture in fixtures if fixture.v1))
+        self.assertGreaterEqual(checked[2], sum(1 for fixture in fixtures if fixture.v2))
+        self.assertGreaterEqual(len(shapes), 4, shapes)
+        self.assertGreater(sources[True], 30)
+        print(f"CH-2 vectors checked: v1 {checked[1]} (layout-open v1 fixtures {len(mismatched)}); v2 {checked[2]}"
+              f" ({sources[True]} with F-STRUCT heading paths, {sources[False]} with production's paths in"
+              f" {len({n for n, v in layout_open if v == 2})} layout-open fixtures); v2 shapes"
+              f" (path depth, region>0, spans>1) {sorted(shapes)}", flush=True)

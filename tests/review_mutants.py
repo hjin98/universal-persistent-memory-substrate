@@ -6766,11 +6766,40 @@ MUTANTS += [
      ["test_HC_1_f_no_agent_facing_tool_result_carries_a_host_finding"]),
 ]
 
+# Increment 16c-8d round two (Claude), after Astra's review of 2d3ed7c. The round-one
+# c16c8d_ch2_heading_in_chunk_record, which failed at locator integrity rather than at the
+# content assertion (F-A16C8-04), is replaced by c16c8d_r2_ch2_heading_in_chunk_record.
 MUTANTS += [
-    ("c16c8d_ch2_heading_in_chunk_record", "CH-2 chunk records hold numbers and identifiers only",
+    ("c16c8d_r2_te02_retrieval_text_drops_status", "TE-02 get_context retrieval text keeps kind and status (F-A16C8-02)",
+     "upms/overview.py",
+     [('    if item.get("modality") and not item.get("interpretation"):\n',
+       '    if False:\n')],
+     ["test_TE_02_get_context_retrieval_text_keeps_kind_and_status_at_both_layers_across_pages"]),
+    ("c16c8d_r2_q46_label_text_kept_by_committer", "Q4-6 no live owner keeps an abandoned label's text (F-A16C8-05)",
+     "upms/coordination.py",
+     [('            source = (embedding.request_vector(model, processing, normalized(key["label"])),)',
+       '            source = (embedding.request_vector(model, processing, normalized(key["label"])),)\n'
+       '            committer.last_offered_label = key["label"]')],
+     ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]),
+    ("c16c8d_r2_q46_stemmer_word_cache", "Q4-6 the analyzer keeps no word cache of query text (F-A16C8-05)",
+     "upms/analyzer.py",
+     [('        _LOCAL.stemmer = Stemmer.Stemmer("english", 0)',
+       '        _LOCAL.stemmer = Stemmer.Stemmer("english")')],
+     ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]),
+    ("c16c8d_r2_ch2_v2_header_for_headingless_window", "CH-2 stored v2 vectors use the stated header (F-A16C8-08)",
+     "upms/embedding.py",
+     [('        parts.pop(0)\n    return channel\n',
+       '        parts.pop(0)\n    return channel + " |"\n')],
+     ["test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text"]),
+    ("c16c8d_r2_ch2_heading_in_chunk_record", "CH-2 a valid chunk record carries no heading text (F-A16C8-04)",
      "upms/similarity.py",
-     [('                          "rendering" if rendering else "original", version.number, rendering)',
-       '                          "rendering" if rendering else "original", version.number,\n'
-       '                          rendering or (" > ".join(chunk.headings) or None))')],
-     ["test_CH_2_every_fixture_stores_independent_v1_vectors_and_records_without_heading_text"]),
+     [('    window: int = 0\n\n    def survives',
+       '    window: int = 0\n    label: str | None = None\n\n    def survives'),
+      ('self.representation, self.version, self.rendering, *([self.window] if self.window else [])]',
+       'self.representation, self.version, self.rendering,\n'
+       '                *([self.window, self.label] if self.label else [self.window] if self.window else [])]'),
+      ('                          "rendering" if rendering else "original", version.number, rendering)',
+       '                          "rendering" if rendering else "original", version.number, rendering,\n'
+       '                          label=" > ".join(h.text for h in chunk.headings) or None)')],
+     ["test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text"]),
 ]
