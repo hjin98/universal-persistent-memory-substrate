@@ -537,7 +537,7 @@ def _block(txn, deletion_id, actor, targets, position, *, scope, at=None):
     segments = [segment for segment, _ in affected_segments]
     for ref in refs:
         cache.drop_subject(ref)
-    cutoff = release.fence(txn, sorted(scopes), actor, segments=set(segments)).cutoff
+    cutoff = release.fence(txn, sorted(scopes), actor, segments=set(segments), hub_revisions=refs).cutoff
     for s in scopes:
         txn.advance_epoch(s)
     txn.outbox("deletion_barrier", [deletion_id, *refs])

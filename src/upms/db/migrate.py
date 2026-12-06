@@ -72,6 +72,7 @@ SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_databa
 """
 PHYSICAL_CUSTODY_SCHEMA = 32
 ANALYSIS_GENERATION_SCHEMA = 36
+HUB_CUSTODY_SCHEMA = 40
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "canonical", "ddl", sql_file="0001_canonical.sql"),
@@ -109,6 +110,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(ANALYSIS_GENERATION_SCHEMA, "analysis_generation", "ddl", sql_file="0036_analysis_generation.sql"),
     Migration(38, "contract_guards", "ddl", sql_file="0038_contract_guards.sql"),
     Migration(39, "index_rotation", "ddl", sql_file="0039_index_rotation.sql"),
+    Migration(HUB_CUSTODY_SCHEMA, "hub_custody", "ddl", sql_file="0040_hub_custody.sql",
+              maintenance_sql="VACUUM (FULL) pg_catalog.pg_statistic", maintenance_guard=_CATALOGUE_REWRITE_READY,
+              maintenance_on_upgrade_only=True),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 

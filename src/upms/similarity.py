@@ -198,17 +198,34 @@ def published_vectors(conn, jobs, scope, version, eligible, covers=None, catalog
         if policy is None:
             yield segment, "processor_ineligible", ()
             continue
-        # An immutable row version binds authenticated plaintext to the DB snapshot.
-        # Probe its presence on a hit without transferring the encrypted body.
-        row = conn.execute(
-            "SELECT xmin::text, ctid::text FROM serving.a_body"
-            " WHERE tenant_id=%s AND scope_id=%s AND segment_id=%s",
-            (tenant, scope, segment.identity)).fetchone()
-        if row is None:
+        stamp = body_stamp(conn, tenant, segment)
+        if stamp is None:
             yield segment, "missing", ()
             continue
-        stamp = (*row, segment.summary_ref, segment.stats_ref)
         yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query)
+
+
+def body_stamp(conn, tenant, segment):
+    # Bind authenticated plaintext to the immutable row version in this snapshot.
+    row = conn.execute(
+        "SELECT xmin::text, ctid::text FROM serving.a_body WHERE tenant_id=%s AND scope_id=%s AND segment_id=%s",
+        (tenant, segment.scope, segment.identity)).fetchone()
+    return (*row, segment.summary_ref, segment.stats_ref) if row is not None else None
+
+
+def decrypt_copy(conn, jobs, segment, stamp, stop=None):
+    parts = segment_body(conn, jobs.tenant, segment)
+    if parts is None:
+        raise UpmsError("payload_unavailable", reason="body_missing")
+    lease = jobs.segment_key(conn, segment, fresh=True)
+    rows = []
+    size = 0
+    for locator, vector in vectors(jobs.tenant, segment, parts, lease, jobs.clock):
+        size += len(vector.base)
+        rows.append((locator, vector))
+        if len(rows) % 256 == 0 and stop is not None and stop():
+            raise UpmsError("payload_unavailable", reason="work_budget")
+    return Copy(segment.scope, stamp, lease.deadline - crypto.KEY_CACHE_SECONDS, size, tuple(rows))
 
 
 def eligible_spans(conn, tenant, scope, high):
@@ -227,18 +244,7 @@ def _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, ti
     if entry is None:
         start = time.monotonic()
         try:
-            parts = segment_body(conn, jobs.tenant, segment)
-            if parts is None:
-                raise UpmsError("payload_unavailable", reason="body_missing")
-            lease = jobs.segment_key(conn, segment, fresh=True)
-            rows = []
-            size = 0
-            for locator, vector in vectors(jobs.tenant, segment, parts, lease, jobs.clock):
-                size += len(vector.base)
-                rows.append((locator, vector))
-                if len(rows) % 256 == 0 and stop is not None and stop():
-                    raise UpmsError("payload_unavailable", reason="work_budget")
-            entry = Copy(segment.scope, stamp, lease.deadline - crypto.KEY_CACHE_SECONDS, size, tuple(rows))
+            entry = decrypt_copy(conn, jobs, segment, stamp, stop)
             cache.put(segment.identity, entry, epoch)
         finally:
             if timing is not None:

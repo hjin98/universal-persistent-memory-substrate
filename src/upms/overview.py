@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 
-from . import authz, backup, canonical, checkpoint, coordination, escalation, outbox, reads, release, rendering, tokens
+from . import authz, backup, canonical, checkpoint, coordination, escalation, hub_storage, outbox, reads, release, rendering, tokens
 from .delivery import CLASS_LIMITS, DATA_NOTICE, Content, NothingFits
 from .errors import UpmsError
 from .ids import is_id
@@ -40,13 +40,60 @@ CHECKPOINT_HEADINGS = ["objective", "confirmed_work", "decision_refs", "open_que
                        "obligation_refs", "blockers", "artifact_refs", "next_steps"]
 
 
-def consumer(committer):
+def consumer(committer, store):
     def project(conn, entry):
+        effect = None
+        # The materialized data belongs to the source, never to a reader or page.
+        # Recheck that source under the committer fence before writing. On replay
+        # the insert is idempotent, even if its watermark commit was interrupted.
+        if entry.event_kind in ("event_committed", "correction_applied", "redaction_applied", "suppression_applied"):
+            try:
+                committer.internal(lambda txn: _project_events(txn, store, entry))
+            except UpmsError as error:
+                if error.code != "payload_unavailable":
+                    raise
+                # Read-time catch-up can still reconstruct authorized source lines.
+                effect = {"projection": "payload_unavailable"}
+
         conn.execute(
             "INSERT INTO serving.hub_change (tenant_id, projection_version, outbox_position, commit_position)"
             " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
             (committer.tenant_id, PROJECTION_VERSION, entry.position, entry.commit_position))
+        return effect
     return outbox.Consumer(committer.conninfo, committer.tenant_id, "projection", project)
+
+
+def _project_events(txn, store, entry):
+    tenant, conn = txn.tenant_id, txn.conn
+    refs = [ref for ref in entry.refs if is_id(ref)]
+    if entry.event_kind == "suppression_applied":
+        refs = [ref for targets, in conn.execute(
+            "SELECT target_refs FROM canonical.control WHERE tenant_id=%s AND revision_id=ANY(%s)",
+            (tenant, refs)) for ref in targets]
+    for revision, scope, owner, channel, observed, witness, session, classes in conn.execute(
+            "SELECT e.revision_id, r.home_scope, s.owner, e.channel, e.observed_at,"
+            " e.witness_principal, e.session_id, r.source_classes FROM canonical.event e"
+            " JOIN canonical.record r USING (tenant_id, revision_id)"
+            " JOIN canonical.scope s ON (s.tenant_id,s.scope_id)=(r.tenant_id,r.home_scope)"
+            " WHERE e.tenant_id=%s AND e.revision_id=ANY(%s) AND r.kind='event'"
+            " AND r.archive_state='active' AND e.channel<>'task_checkpoint'"
+            " AND e.observed_at >= %s - interval '7 days'",
+            (tenant, refs, txn.committed_at)):
+        caller = authz.Caller(owner, route="proactive")
+        if not authz.readable(conn, caller, revision) or rendering.inactive(conn, tenant, [revision]):
+            continue
+        excerpt = None
+        if set(classes) <= {"A", "M"}:
+            target = reads.target(conn, caller, tenant, revision)
+            excerpt = reads._text(txn._committer, store, target)[:240].decode("utf-8", errors="ignore")
+        fields = event_fields(channel, observed, coordination.attribution(witness, session), classes, excerpt)
+        hub_storage.store_event(txn, scope, revision, fields)
+    removed = conn.execute(
+        "DELETE FROM serving.hub_line h USING canonical.event e"
+        " WHERE (e.tenant_id,e.revision_id)=(h.tenant_id,h.handle) AND h.tenant_id=%s"
+        " AND e.observed_at < %s - interval '7 days'", (tenant, txn.committed_at)).rowcount
+    if removed:
+        hub_storage.record_exit(txn)
 
 
 @dataclass(frozen=True)
@@ -241,27 +288,40 @@ class Projection:
             yield replace(line, sources=(Source(identity, ("A",), (), record_backed=False),))
 
     def events(self, position, detail):
-        for rev, scope, channel, observed, witness, session, classes in self.conn.execute(
+        leases = {}
+        for rev, scope, channel, observed, witness, session, classes, version, sealed in self.conn.execute(
                 "SELECT e.revision_id, r.home_scope, e.channel, e.observed_at, e.witness_principal,"
-                " e.session_id, r.source_classes FROM canonical.event e JOIN canonical.record r"
-                " USING (tenant_id, revision_id) WHERE e.tenant_id = %s AND r.home_scope = ANY(%s)"
+                " e.session_id, r.source_classes, h.key_version, h.sealed FROM canonical.event e"
+                " JOIN canonical.record r USING (tenant_id, revision_id)"
+                " LEFT JOIN serving.hub_line h ON (h.tenant_id,h.scope_id,h.handle)"
+                " = (r.tenant_id,r.home_scope,r.revision_id) AND %s <> 'index'"
+                " WHERE e.tenant_id = %s AND r.home_scope = ANY(%s)"
                 " AND r.kind = 'event' AND e.channel <> 'task_checkpoint' AND r.archive_state = 'active'"
                 " AND e.commit_position <= %s AND e.observed_at >= %s"
                 " ORDER BY e.commit_position DESC, e.revision_id",
-                (self.tenant, self.scopes, position, self.clock - timedelta(days=7))):
+                (detail, self.tenant, self.scopes, position, self.clock - timedelta(days=7))):
             if not self.usable(rev):
                 continue
             fields = event_fields(channel, observed, coordination.attribution(witness, session), classes)
-            if detail != "index" and set(classes) <= {"A", "M"}:
-                target = reads.target(self.conn, self.caller, self.tenant, rev)
+            if detail != "index":
                 try:
-                    fields["excerpt"] = reads._text(self.committer, self.store, target)[:240].decode(
-                        "utf-8", errors="ignore")
+                    quotes = set(classes) <= {"A", "M"}
+                    target = reads.target(self.conn, self.caller, self.tenant, rev) if quotes else None
+                    if quotes and sealed is not None:
+                        # A derived excerpt never bypasses its source's unit key.
+                        reads._payload_key(self.committer, target)
+                    stored = hub_storage.read_event(self.conn, self.committer, scope, rev, version, sealed, leases)
+                    if stored is not None:
+                        fields = stored
+                    elif quotes:
+                        fields["excerpt"] = reads._text(self.committer, self.store, target)[:240].decode(
+                            "utf-8", errors="ignore")
                 except UpmsError as error:
                     if error.code != "payload_unavailable":
                         raise
                     fields["availability"] = "payload_unavailable"
             yield self.line("Recent event", scope, fields, [rev])
+
 
     def overlay(self, projected, position, checkpoint_cut):
         changes = {}
@@ -395,7 +455,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                             compact=compact, plan=plan)
 
     def build(bound, release_id):
-        from . import hub_storage, restore_coverage
+        from . import restore_coverage
 
         scan = Scan(None, deadline)
         position, as_of, epochs, known_total = 0, None, None, None
@@ -439,8 +499,6 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                                                 [], identity="backup"))
                 earlier, cp_cut = assemble(state, scopes, position, projected, detail, task_ref,
                                            operation, home_scope, revision, lines)
-                if revision is None:
-                    lines = hub_storage.load(scan, committer, scopes, lines)
                 known_total = len(lines)
                 if revision is not None and not lines:
                     raise UpmsError("not_found_or_unauthorized")
@@ -500,13 +558,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             except NothingFits as nf:
                 raise NothingFits(index_calls or [], nf.counts, minimum=nf.minimum) from None
         if epochs is not None:
-            def validate(txn):
-                _accounting_check(txn, scopes, epochs)
-                returned = set(result.hub_lines)
-                if returned:
-                    hub_storage.save(txn, [line for line in lines if line.handle in returned])
-
-            result.validate = validate
+            result.validate = lambda txn: _accounting_check(txn, scopes, epochs)
         return result
 
     return delivery.read(caller=replace(caller, route="inspection"),

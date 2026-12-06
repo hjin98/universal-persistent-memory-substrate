@@ -192,3 +192,22 @@ class DdlAtomic(DbCase):
             migrate.migrate(self.super_dsn, steps)
         self.assertEqual(self.sql("SELECT to_regclass('public.half')"), [(None,)])
         self.assertEqual(self.sql("SELECT count(*) FROM upms_migration.record WHERE version = %s", (NEXT,)), [(0,)])
+
+
+class HubCustodyUpgrade(DbCase):
+    migrate_on_setup = False
+
+    def test_F16C7_01_upgrade_rewrites_catalogue_with_legacy_hub_samples(self):
+        migrate.migrate(self.super_dsn, tuple(m for m in migrate.MIGRATIONS if m.version < 40))
+        self.sql("INSERT INTO serving.hub_line VALUES "
+                 "('test','scope','line',1,decode('00','hex'),decode('01','hex'))")
+        self.sql("ANALYZE serving.hub_line")
+        query = ("SELECT a.attstattarget, EXISTS (SELECT 1 FROM pg_statistic s"
+                 " WHERE (s.starelid,s.staattnum)=(a.attrelid,a.attnum)) FROM pg_attribute a"
+                 " WHERE a.attrelid='serving.hub_line'::regclass AND a.attname='sealed'")
+        self.assertEqual(self.sql(query), [(-1, True)])
+        old = self.sql("SELECT pg_relation_filenode('pg_statistic')")
+        migrate.migrate(self.super_dsn)
+        self.assertEqual(self.sql(query), [(0, False)])
+        self.assertNotEqual(self.sql("SELECT pg_relation_filenode('pg_statistic')"), old)
+        self.assertEqual(self.sql("SELECT count(*) FROM serving.hub_line"), [(0,)])

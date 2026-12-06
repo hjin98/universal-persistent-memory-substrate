@@ -162,6 +162,34 @@ class IndexJobs:
             raise UpmsError("payload_unavailable", reason="key") from None
         return lexical.Lease(key, crypto.KeyCache.expires_at(at))
 
+    def refresh_segments(self):
+        """Refresh recently used resident A bodies through a fresh KMS authorization."""
+        due = {}
+        for identity, scope, stamp, at in self.segment_cache.due():
+            due.setdefault(scope, {})[identity] = (stamp, at)
+        if not due:
+            return 0
+        refreshed = 0
+        with self._snapshot() as conn:
+            for scope, candidates in due.items():
+                if embedding.policy(conn, self.tenant, scope) is None:
+                    continue
+                epoch = self._epoch(conn, scope)
+                for segment in index.published(conn, self.tenant, scope, "A"):
+                    pending = candidates.get(segment.identity)
+                    if pending is None or segment.version != self.served.identity:
+                        continue
+                    stamp, _ = pending
+                    if similarity.body_stamp(conn, self.tenant, segment) != stamp:
+                        continue
+                    try:
+                        copy = similarity.decrypt_copy(conn, self, segment, stamp)
+                        refreshed += self.segment_cache.put(segment.identity, copy, epoch, replaces=pending)
+                    except UpmsError:
+                        # A denied or late refresh gives no new lease to the resident copy.
+                        continue
+        return refreshed
+
     def index_key(self, conn, scope, version, *, fresh=False) -> lexical.Lease:
         return self._lease(_key_row(conn, self.tenant, "scope_index", scope, version),
                            scope, cache=True, fresh=fresh)
@@ -472,7 +500,8 @@ class IndexJobs:
                 return work
         replacing = rotation or requests or building or damaged or incompatible or any(s.key_version != live for s in serving)
         if replacing:
-            building = [seg for seg in building if seg.version == program and seg.key_version == live]
+            building = [seg for seg in building if seg.version == program and seg.key_version == live
+                        and (not rotation or not seg.scan or seg.scan[0] == barrier)]
             next_span = self._missing(conn, scope, tier, program, building, barrier,
                                       cut=self._cut(building, published, live))
             if next_span or not self._missing(conn, scope, tier, program, building,
@@ -707,7 +736,8 @@ class IndexJobs:
                                  or mode == REBUILD and rotation[1 if tier == "E1" else 2]):
                     raise UpmsError("processing_deferred", reason="index_not_due")
                 building = index.segments(c, self.tenant, scope, tier, "building")
-                used = [s for s in building if s.version == program and s.key_version == key]
+                used = [s for s in building if s.version == program and s.key_version == key
+                        and (not rotation or not s.scan or s.scan[0] == barrier)]
                 if rotation and used:
                     backed = {identity for identity, in c.execute(
                         f"SELECT segment_id FROM {table(tier, 'body')} WHERE tenant_id=%s AND segment_id=ANY(%s)",

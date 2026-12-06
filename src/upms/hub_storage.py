@@ -1,7 +1,5 @@
-"""Encrypted serving copies of delivered hub lines."""
-import hmac
+"""Encrypted, caller-independent recent-event hub projection."""
 import json
-from dataclasses import replace
 
 from cryptography.exceptions import InvalidTag
 
@@ -23,73 +21,56 @@ def _purpose(scope, handle, version):
     return f"hub-line/{scope}/{handle}/{version}"
 
 
-def _digest(committer, fields):
-    return hmac.digest(committer.content_key(), fields, "sha256")
-
-
-def load(conn, committer, scopes, lines):
-    """Reuse a body only after the current projection independently authorizes its contents."""
-    if not lines:
-        return lines
-    stored = {(scope, handle): (version, digest, sealed) for scope, handle, version, digest, sealed in conn.execute(
-        "SELECT scope_id,handle,key_version,body_digest,sealed FROM serving.hub_line"
-        " WHERE tenant_id=%s AND scope_id=ANY(%s) AND handle=ANY(%s)",
-        (committer.tenant_id, scopes, [line.handle for line in lines]))}
-    clock = committer.key_cache.clock
-    leases = {}
-    result = []
-    for line in lines:
-        entry = stored.get((line.scope, line.handle))
-        if entry is None or entry[1] != _digest(committer, canonical.dumps(line.fields)):
-            result.append(line)
-            continue
-        version, _, sealed = entry
-        binding = line.scope, version
-        if binding not in leases:
-            row = _key_row(conn, committer.tenant_id, "scope_hub", line.scope, version)
-            if row is None:
-                raise UpmsError("payload_unavailable", reason="hub_key")
-            leases[binding] = _lease(committer, row, line.scope)
-        try:
-            lease = leases[binding]
-            raw = crypto.open_sealed(lease.use(clock), committer.tenant_id, line.scope,
-                                     _purpose(line.scope, line.handle, version), sealed)
-            lease.use(clock)
-            if not hmac.compare_digest(entry[1], _digest(committer, raw)):
-                raise ValueError("hub body digest")
-            result.append(replace(line, fields=json.loads(raw)))
-        except (InvalidTag, ValueError):
-            raise UpmsError("payload_unavailable", reason="hub_integrity") from None
-    return result
-
-
-def save(txn, lines):
-    """Persist the last delivered page per scope in the release-record transaction."""
+def store_event(txn, scope, revision, fields):
     committer = txn._committer
-    clock = committer.key_cache.clock
-    by_scope = {}
-    for line in lines:
-        by_scope.setdefault(line.scope, {})[line.handle] = canonical.dumps(line.fields)
-    for scope, fields in by_scope.items():
-        row = _key_row(txn.conn, txn.tenant_id, "scope_hub", scope)
-        existing = row is not None
-        if not existing:
-            row = _new_scope_key(txn, scope, "scope_hub")
-        version = row[1]
-        lease = _lease(committer, row, scope, cache=existing)
-        drop(txn, [scope])
-        with txn.conn.cursor() as cursor:
-            cursor.executemany(
-                "INSERT INTO serving.hub_line (tenant_id, scope_id, handle, key_version, body_digest, sealed)"
-                " VALUES (%s,%s,%s,%s,%s,%s)",
-                [(txn.tenant_id, scope, handle, version, _digest(committer, raw),
-                  crypto.seal(lease.use(clock), txn.tenant_id, scope, _purpose(scope, handle, version), raw))
-                 for handle, raw in fields.items()])
+    row = _key_row(txn.conn, txn.tenant_id, "scope_hub", scope)
+    existing = row is not None
+    if not existing:
+        row = _new_scope_key(txn, scope, "scope_hub")
+    version = row[1]
+    lease = _lease(committer, row, scope, cache=existing)
+    sealed = crypto.seal(lease.use(committer.key_cache.clock), txn.tenant_id, scope,
+                         _purpose(scope, revision, version), canonical.dumps(fields))
+    txn.conn.execute(
+        "INSERT INTO serving.hub_line (tenant_id,scope_id,handle,key_version,sealed) VALUES (%s,%s,%s,%s,%s)"
+        " ON CONFLICT (tenant_id,scope_id,handle) DO NOTHING",
+        (txn.tenant_id, scope, revision, version, sealed))
 
 
-def drop(txn, scopes):
-    txn.conn.execute("DELETE FROM serving.hub_line WHERE tenant_id=%s AND scope_id=ANY(%s)",
-                     (txn.tenant_id, scopes))
+def read_event(conn, committer, scope, revision, version, sealed, leases):
+    """Open one projected line, with canonical reconstruction when the projection cannot be read."""
+    if sealed is None:
+        return None
+    try:
+        clock = committer.key_cache.clock
+        binding = scope, version
+        lease = leases.get(binding)
+        if lease is None or clock() >= lease.deadline:
+            row = _key_row(conn, committer.tenant_id, "scope_hub", scope, version)
+            if row is None:
+                return None
+            lease = leases[binding] = _lease(committer, row, scope)
+        raw = crypto.open_sealed(lease.use(clock), committer.tenant_id, scope,
+                                 _purpose(scope, revision, version), sealed)
+        lease.use(clock)
+        return json.loads(raw)
+    except (UpmsError, InvalidTag, ValueError):
+        return None
+
+
+def drop(txn, scopes, revisions):
+    if revisions:
+        removed = txn.conn.execute(
+            "DELETE FROM serving.hub_line WHERE tenant_id=%s AND scope_id=ANY(%s) AND handle=ANY(%s)",
+            (txn.tenant_id, scopes, revisions)).rowcount
+        if removed:
+            record_exit(txn)
+
+
+def record_exit(txn):
+    txn.conn.execute("INSERT INTO upms_meta.hub_custody_exit (tenant_id,commit_position) VALUES (%s,%s)"
+                     " ON CONFLICT (tenant_id) DO UPDATE SET commit_position=excluded.commit_position",
+                     (txn.tenant_id, txn.position))
 
 
 def rotate(txn, scope):
@@ -107,9 +88,10 @@ def rotate(txn, scope):
         return
     replacement = _lease(committer, new, scope, cache=False)
     clock = committer.key_cache.clock
-    for handle, sealed in conn.execute(
+    rows = conn.execute(
             "SELECT handle,sealed FROM serving.hub_line WHERE tenant_id=%s AND scope_id=%s AND key_version=%s",
-            (tenant, scope, previous[1])):
+            (tenant, scope, previous[1])).fetchall()
+    for handle, sealed in rows:
         try:
             raw = crypto.open_sealed(old.use(clock), tenant, scope, _purpose(scope, handle, previous[1]), sealed)
         except (InvalidTag, ValueError):
@@ -118,3 +100,5 @@ def rotate(txn, scope):
         conn.execute("UPDATE serving.hub_line SET key_version=%s,sealed=%s"
                      " WHERE tenant_id=%s AND scope_id=%s AND handle=%s",
                      (new[1], sealed, tenant, scope, handle))
+    if rows:
+        record_exit(txn)

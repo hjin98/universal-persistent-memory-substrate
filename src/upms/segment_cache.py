@@ -8,6 +8,8 @@ from .crypto import KeyCache
 from .errors import UpmsError
 
 DEFAULT_BYTES = 4 << 30
+REFRESH_LEAD_SECONDS = 5
+REFRESH_RECENT_SECONDS = 600
 
 
 @dataclass(repr=False)
@@ -18,6 +20,7 @@ class Copy:
     size: int
     rows: tuple
     valid: bool = True
+    last_used: float | None = None
 
     def check(self, clock):
         if not self.valid or clock() >= KeyCache.expires_at(self.unwrapped_at):
@@ -31,6 +34,7 @@ class SegmentCache:
         self._entries = OrderedDict()
         self._bytes = 0
         self._expiry = None
+        self._expiry_deadline = None
         self._epochs = {}
         self._closed = False
 
@@ -39,25 +43,43 @@ class SegmentCache:
             self._prune()
             entry = self._entries.get(identity)
             if entry is not None and entry.stamp == stamp and epoch >= self._epochs.get(scope, 0):
+                entry.last_used = self.clock()
                 self._entries.move_to_end(identity)
                 return entry
             return None
 
-    def put(self, identity, entry, epoch):
+    def put(self, identity, entry, epoch, *, replaces=None):
         with self._lock:
             self._prune()
             entry.check(self.clock)
             if self._closed or epoch < self._epochs.get(entry.scope, 0):
                 raise UpmsError("payload_unavailable", reason="key")
             if entry.size > self.limit or not self.limit:
-                return
-            self._remove(identity)
-            while self._bytes + entry.size > self.limit:
-                self._remove(next(iter(self._entries)))
+                return False
+            if replaces is not None:
+                previous = self._entries.get(identity)
+                if (previous is None or (previous.stamp, previous.unwrapped_at) != replaces
+                        or previous.size != entry.size):
+                    return False
+                entry.last_used = previous.last_used
+            else:
+                entry.last_used = self.clock()
+                self._remove(identity)
+                while self._bytes + entry.size > self.limit:
+                    self._remove(next(iter(self._entries)))
+                self._bytes += entry.size
             self._entries[identity] = entry
-            self._bytes += entry.size
-            if self._expiry is None:
-                self._schedule()
+            self._schedule(KeyCache.expires_at(entry.unwrapped_at))
+            return True
+
+    def due(self):
+        with self._lock:
+            self._prune()
+            now = self.clock()
+            return [(identity, entry.scope, entry.stamp, entry.unwrapped_at)
+                    for identity, entry in self._entries.items()
+                    if entry.last_used is not None and now - entry.last_used < REFRESH_RECENT_SECONDS
+                    and KeyCache.expires_at(entry.unwrapped_at) - now <= REFRESH_LEAD_SECONDS]
 
     def _remove(self, identity, *, invalidate=False):
         old = self._entries.pop(identity, None)
@@ -72,19 +94,26 @@ class SegmentCache:
             if now >= KeyCache.expires_at(entry.unwrapped_at):
                 self._remove(identity, invalidate=True)
 
-    def _schedule(self):
-        if not self._entries or self.clock is not time.monotonic:
+    def _schedule(self, deadline):
+        if self.clock is not time.monotonic:
             return
-        deadline = min(KeyCache.expires_at(entry.unwrapped_at) for entry in self._entries.values())
-        self._expiry = threading.Timer(max(0, deadline - self.clock()), self._expire)
-        self._expiry.daemon = True
-        self._expiry.start()
+        if self._expiry is not None:
+            if deadline >= self._expiry_deadline:
+                return
+            self._expiry.cancel()
+        timer = threading.Timer(max(0, deadline - self.clock()), lambda: self._expire(timer))
+        self._expiry, self._expiry_deadline = timer, deadline
+        timer.daemon = True
+        timer.start()
 
-    def _expire(self):
+    def _expire(self, timer):
         with self._lock:
-            self._expiry = None
+            if timer is not self._expiry:
+                return
+            self._expiry = self._expiry_deadline = None
             self._prune()
-            self._schedule()
+            if self._entries:
+                self._schedule(min(KeyCache.expires_at(entry.unwrapped_at) for entry in self._entries.values()))
 
     def barrier(self, scope, epoch, segments=None):
         with self._lock:
@@ -106,6 +135,6 @@ class SegmentCache:
             self._closed = True
             if self._expiry is not None:
                 self._expiry.cancel()
-                self._expiry = None
+                self._expiry = self._expiry_deadline = None
             for identity in list(self._entries):
                 self._remove(identity, invalidate=True)

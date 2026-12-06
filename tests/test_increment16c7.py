@@ -68,3 +68,44 @@ class Cache(unittest.TestCase):
         self.assertFalse(any("cache" in op and ("key" in op or "segment" in op) for op in daemon.OPERATIONS))
         for owner in (daemon.Connection, worker.Worker, crypto.KeyCache):
             self.assertNotIn("op_key_cache_inspect", vars(owner))
+
+
+class ReviewTimers(unittest.TestCase):
+    def test_F16C7_04_older_unwrap_finishing_later_moves_idle_timer(self):
+        import time
+
+        now = [2.0]
+        with patch("upms.segment_cache.time.monotonic", lambda: now[0]), \
+                patch("upms.segment_cache.threading.Timer") as timer:
+            cache = SegmentCache(time.monotonic, 100)
+            cache.put("first", Copy("scope", (), 1.0, 1, ()), 0)
+            now[0] = 5.0
+            cache.put("late", Copy("scope", (), 0.0, 1, ()), 0)
+            delay, fire = timer.call_args.args
+            self.assertEqual(delay, 55.0)
+            now[0] = 60.0
+            fire()
+            self.assertEqual(set(cache._entries), {"first"})
+
+    def test_F16C7_06_observers_do_not_hide_overdue_residency(self):
+        from upms.lexical import Lease
+        from .key_cache_build import observe_worker
+
+        now = [0.0]
+        cache = SegmentCache(lambda: now[0], 100)
+        cache.put("segment", Copy("scope", (), 0.0, 1, ()), 0)
+
+        class Worker:
+            clock = staticmethod(lambda: now[0])
+
+            def _lease(self, unit=None, *, prior=None):
+                return Lease(bytes(32), 60.0)
+
+        worker = Worker()
+        inspect = observe_worker(worker, lambda *_: ("segment", "fixture", 1))
+        held = worker._lease()
+        now[0] = 60.0
+        self.assertEqual(len(segments(cache)), 1)
+        self.assertEqual(len(inspect()), 1)
+        del held
+        self.assertEqual(inspect(), [])

@@ -362,7 +362,7 @@ class Fence:
     cutoff: dict[str, int]
 
 
-def fence(txn: Txn, scopes: list[str], by: str | None = None, *, proactive_only: bool = False, segments=None) -> Fence:
+def fence(txn: Txn, scopes: list[str], by: str | None = None, *, proactive_only: bool = False, segments=None, hub_revisions=()) -> Fence:
     """In a barrier's committing transaction: advance the scopes' barrier epochs and fence every
     ``held`` or ``committed`` right over them recorded at an older epoch (§13.2). ``by`` is the
     principal the barrier is attributed to; each fenced right whose release record has
@@ -372,9 +372,10 @@ def fence(txn: Txn, scopes: list[str], by: str | None = None, *, proactive_only:
             txn.advance_epoch(s, evidence=False, barrier=True)
     current = _epochs(txn.conn, txn.tenant_id, scopes)
     cutoff = {s: e + 1 for s, e in current.items()}  # include rights held at the current epoch
-    from . import hub_storage
+    if hub_revisions:
+        from . import hub_storage
 
-    hub_storage.drop(txn, scopes)
+        hub_storage.drop(txn, scopes, list(hub_revisions))
     committer = txn._committer
     if not proactive_only:
         for scope, epoch in cutoff.items():

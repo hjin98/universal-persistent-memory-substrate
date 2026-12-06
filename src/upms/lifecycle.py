@@ -136,7 +136,8 @@ def set_suppression(committer, caller, operation, request_id, args):
         # Suppression changes proactive eligibility, including already assembled output.
         return {"control_id": control, "status": "suppressed" if active else "lifted",
                 "proactive_cutoff_position": txn.position,
-                "barrier_cutoff": release.fence(txn, [state["scope_id"]], caller.principal, proactive_only=True).cutoff}
+                "barrier_cutoff": release.fence(txn, [state["scope_id"]], caller.principal, proactive_only=True,
+                                               hub_revisions=[state["target"]]).cutoff}
 
     with psycopg.connect(committer.conninfo, autocommit=True) as conn:
         scope = committer.result_scope_for(conn, caller.principal, None)
@@ -350,7 +351,7 @@ class Barrier:
                                        (control,)).fetchone()
         else:
             txn._committer.key_cache.drop_subject(target)
-            cutoff = release.fence(txn, [scope], principal).cutoff
+            cutoff = release.fence(txn, [scope], principal, hub_revisions=[target]).cutoff
         return {"status": "applied", "control_id": control, "revision_id": revision or control,
                 "barrier_cutoff": cutoff}
 
@@ -365,7 +366,7 @@ class Barrier:
             _control(txn, state, principal, control, self.kind)
             if self.kind != "redaction":
                 txn._committer.key_cache.drop_subject(state["target"])
-                release.fence(txn, [state["scope_id"]], principal)
+                release.fence(txn, [state["scope_id"]], principal, hub_revisions=[state["target"]])
         if self.kind == "redaction":
             self._restore_deletion(txn, entry)
 

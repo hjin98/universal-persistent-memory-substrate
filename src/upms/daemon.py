@@ -152,7 +152,7 @@ class Instance:
         embedding.serve(cfg.tenant, self.index_jobs.served)
         if cfg.embedding_model_dir is not None:
             self.committer.label_model = embedding.LocalModel(cfg.embedding_model_dir)
-        self.projection = overview.consumer(self.committer)
+        self.projection = overview.consumer(self.committer, self.store)
         self.index_outbox = outbox.index_consumer(self.index_jobs)
         # Reference tokens from the pinned encoding file; without it no agent-facing result can be
         # sized, so none is released (reading I-74).
@@ -1938,6 +1938,7 @@ class Daemon:
         _log("serving", configured=self._configured)
         threading.Thread(target=self._expire_staging, daemon=True).start()
         threading.Thread(target=self._project_hubs, daemon=True).start()
+        threading.Thread(target=self._refresh_segments, daemon=True).start()
         threading.Thread(target=self._detect_deferred_languages, daemon=True).start()
         if hasattr(self.instance.committer, "label_model"):
             threading.Thread(target=self._embed_labels, daemon=True).start()
@@ -1999,6 +2000,13 @@ class Daemon:
                 _log("purge_retry", kind=type(error).__name__)
                 if self._stop.wait(1):
                     return
+
+    def _refresh_segments(self):
+        while not self._stop.wait(1):
+            try:
+                self.instance.index_jobs.refresh_segments()
+            except (UpmsError, psycopg.Error) as error:
+                _log("segment_refresh_retry", kind=type(error).__name__)
 
     def _project_hubs(self) -> None:
         from . import referents

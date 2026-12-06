@@ -113,6 +113,7 @@ class Retirement(_SearchCase):
         self.put(word())
         self.build()
         a = self.build(tier="A")
+        self.inst.projection.run()
         with patch.object(overview, "SCAN_SECONDS", 1):
             self.send(self.mcp, "get_overview", level="L1")
         location = Path(self.root) / "retirement-target"
@@ -139,6 +140,10 @@ class Retirement(_SearchCase):
         self.assertEqual(self.versions(), [(1, "retired"), (2, "live")])
         self.assertEqual(self.sql("SELECT state FROM canonical.key_inventory WHERE subject_ref=%s", (a.identity,)),
                          [("retired",)])
+        self.assertEqual(self.sql(
+            "SELECT key_kind,octet_length(wrapped_key),wrapped_removed_position IS NOT NULL"
+            " FROM canonical.key_inventory WHERE tenant_id=%s AND state='retired' ORDER BY key_kind",
+            (self.tenant,)), [("scope_hub", 0, True), ("scope_index", 0, True), ("segment", 0, True)])
         self.assertEqual([row["state"] for row in self.inst.archives.run()], ["current"])
         self.inst.purge._retire()
         self.assertEqual(self.versions(), [(1, "retired"), (2, "live")])
@@ -273,9 +278,10 @@ class HubKeys(_SearchCase):
         self.put("A second surviving source.")
         self.build()
         self.build(tier="E2")
+        self.inst.projection.run()
 
         def read():
-            reply = self.send(self.mcp, "get_overview", level="L1")
+            reply = self.send(self.mcp, "get_overview", level="L1", detail="excerpt")
             self.assertIsNone(self.envelope(reply)["error"])
             return json.loads(reply["result"])["lines"]
 
@@ -283,7 +289,7 @@ class HubKeys(_SearchCase):
             before = read()
             self.assertTrue(before)
             self.assertEqual(self.hub_versions(), [(1, "live")])
-            initial = self.sql("SELECT handle, body_digest, sealed FROM serving.hub_line ORDER BY handle")
+            initial = self.sql("SELECT handle, sealed FROM serving.hub_line ORDER BY handle")
             self.assertTrue(initial)
             self.assertEqual(read(), before)
             self.ok(self.owner, "index_key_rotate", request_id=new_id())
@@ -293,9 +299,9 @@ class HubKeys(_SearchCase):
             self.build(tier="E2")
             self.assertEqual(self.hub_versions(), [(1, "retired"), (2, "live")])
             self.assertEqual(self.sql("SELECT DISTINCT key_version FROM serving.hub_line"), [(2,)])
-            after = self.sql("SELECT handle,body_digest,sealed FROM serving.hub_line ORDER BY handle")
-            self.assertEqual([r[:2] for r in after], [r[:2] for r in initial])
-            self.assertTrue(all(first[2] != second[2] for first, second in zip(initial, after)))
+            after = self.sql("SELECT handle,sealed FROM serving.hub_line ORDER BY handle")
+            self.assertTrue([r[0] for r in after] == [r[0] for r in initial])
+            self.assertTrue(all(first[1] != second[1] for first, second in zip(initial, after)))
             self.assertEqual(read(), before)
         self.assert_ttl()
         rows = self.sql("SELECT key_id,key_version,key_kind,wrapped_key,scope_key_ref,subject_ref"
@@ -314,7 +320,8 @@ class HubKeys(_SearchCase):
             for encoding in (key, key.hex().encode(), base64.b64encode(key)):
                 self.assertNotIn(encoding, wire)
         self.drop([revision])
-        self.assertEqual(self.sql("SELECT count(*) FROM serving.hub_line"), [(0,)])
+        self.assertEqual(self.sql("SELECT count(*) FROM serving.hub_line"), [(1,)])
+        self.assertFalse(self.sql("SELECT 1 FROM serving.hub_line WHERE handle=%s", (revision,)))
         self.assertFalse(any(r["kind"] in ("scope_index", "scope_hub") for r in key_cache_build.snapshot(cache, kinds)))
 
     def assert_ttl(self):
@@ -346,3 +353,188 @@ class HubKeys(_SearchCase):
         with reads.read_snapshot(self.core_dsn) as conn:
             self.jobs.index_key(conn, self.scope, 2)
             hub_storage._lease(committer, _key_row(conn, self.tenant, "scope_hub", self.scope), self.scope)
+
+
+class HubProjectionReview(_SearchCase):
+    def overview_lines(self, **args):
+        with patch.object(overview, "SCAN_SECONDS", 1):
+            reply = self.send(self.mcp, "get_overview", level="L1", **args)
+        self.assertIsNone(self.envelope(reply)["error"])
+        return json.loads(reply["result"])["lines"]
+
+    def test_F16C7_01_hub_custody_has_no_samples_and_rewrites_heap(self):
+        from upms import replica_backup
+
+        revision = self.put("A synthetic custody fixture.")
+        self.put("One source remains for the overview.")
+        self.inst.projection.run()
+        self.overview_lines(detail="excerpt")
+        self.assertTrue(self.sql("SELECT 1 FROM serving.hub_line LIMIT 1"))
+        repository = replica_backup.Repository(root=Path(self.root), spool_dir=Path(self.root),
+                                               replication_dsn=None)
+        repository._retry_rewrite = self.inst.committer.internal(repository._physical_rewrite)
+        self.assertIsNotNone(repository._retry_rewrite)
+        self.sql("ANALYZE serving.hub_line")
+        self.drop([revision])
+        self.assertFalse(self.sql("SELECT 1 FROM pg_statistic s JOIN pg_attribute a"
+                                  " ON (a.attrelid,a.attnum)=(s.starelid,s.staattnum)"
+                                  " WHERE a.attrelid='serving.hub_line'::regclass AND a.attname='sealed'"))
+        query = "SELECT pg_relation_filenode('serving.hub_line')"
+        before = self.sql(query)
+        position = self.inst.committer.internal(repository._physical_rewrite)
+        self.assertGreater(position, repository._retry_rewrite)
+        self.assertNotEqual(self.sql(query), before)
+        self.assertEqual(self.sql("SELECT count(*) FROM upms_meta.key_inventory_rewrite"
+                                  " WHERE tenant_id=%s AND commit_position=%s", (self.tenant, position)), [(1,)])
+        [(definition,)] = self.sql("SELECT pg_get_functiondef('upms_meta.rewrite_key_inventory()'::regprocedure)")
+        certificate = definition.partition("WHERE relfrozenxid <> own::xid AND oid IN (")[2]
+        self.assertIn("'serving.hub_line'::regclass", certificate)
+
+    def test_F16C7_02_hub_projection_is_built_before_and_independent_of_delivery(self):
+        self.put("The projected line precedes delivery.")
+        self.inst.projection.run()
+        snapshot = "SELECT handle,sealed FROM serving.hub_line ORDER BY handle"
+        before = self.sql(snapshot)
+        self.assertTrue(bool(before))
+        self.assertTrue(self.overview_lines(detail="index"))
+        self.assertTrue(self.overview_lines(detail="excerpt"))
+        self.assertTrue(self.sql(snapshot) == before)
+
+    def test_F16C7_03_overview_degrades_only_the_unavailable_payload(self):
+        pending = self.put("One unavailable source.")
+        kept = self.put("A surviving source.")
+        self.inst.projection.run()
+        self.assertTrue(self.overview_lines(detail="excerpt"))
+        cache = self.inst.committer.key_cache
+        cache.drop_subject(self.scope)
+        cache.drop_subject(pending)
+        with patch.object(self.inst.kms, "unwrap", side_effect=crypto.KmsUnavailable):
+            lines = self.overview_lines(detail="excerpt")
+        by_source = {line["sources"][0]["revision_id"]: line for line in lines
+                     if line.get("kind") == "direct_entry" and line.get("sources")}
+        self.assertEqual(by_source.get(pending, {}).get("availability"), "payload_unavailable")
+        self.assertTrue("excerpt" in by_source.get(kept, {}))
+
+
+    def test_F16C7_06_daemon_observer_reports_uninventoried_and_expired(self):
+        cache = self.inst.committer.key_cache
+        now = [10.0]
+        identity = new_id()
+        with patch.object(cache, "clock", lambda: now[0]):
+            cache.get(identity, 1, self.scope, lambda: bytes(32))
+            now[0] = 70.0
+            observed, = [item for item in key_cache_build.daemon_snapshot(self.inst)["keys"]
+                         if item["key_id"] == identity]
+            self.assertEqual(observed["unwrapped_at"], 10.0)
+            self.assertEqual(observed["kind"], "unknown")
+        cache.drop_subject(self.scope)
+
+
+class RefreshReview(_SearchCase):
+    def test_F16C7_05_refresh_unwraps_anew_without_renewing_recency(self):
+        term = word()
+        self.put(f"{term} synthetic vector.")
+        self.build()
+        segment = self.build(tier="A")
+        jobs = self.jobs
+        cache = jobs.segment_cache
+        now = [100.0]
+
+        def read():
+            env, answer, _ = self.search(query_text=term, consequence_class="explanation")
+            self.assertIsNone(env["error"])
+            return answer["plan"].get("timing")
+
+        with patch.object(jobs, "clock", lambda: now[0]), patch.object(cache, "clock", lambda: now[0]),                 patch.object(self.inst.committer.key_cache, "clock", lambda: now[0]):
+            self.assertTrue(read())
+            before, = key_cache_build.segments(cache)
+            self.assertEqual(before["unwrapped_at"], 100.0)
+            now[0] = 156.0
+            with patch.object(self.inst.kms, "unwrap", side_effect=crypto.KmsUnavailable):
+                self.assertEqual(jobs.refresh_segments(), 0)
+            self.assertTrue(key_cache_build.segments(cache) == [before])
+            self.assertEqual(jobs.refresh_segments(), 1)
+            refreshed, = key_cache_build.segments(cache)
+            self.assertEqual(refreshed["unwrapped_at"], 156.0)
+            self.assertEqual(cache._entries[segment.identity].last_used, 100.0)
+            now[0] = 161.0
+            self.assertIsNone(read())
+            for at in range(212, 761, 56):
+                now[0] = at
+                self.assertEqual(jobs.refresh_segments(), 1)
+            now[0] = 772
+            self.assertEqual(jobs.refresh_segments(), 0)
+
+
+class MVCCReview(_SearchCase):
+    def test_F16C7_07_old_snapshot_holds_derived_destruction_without_a_backup(self):
+        self.put("An incumbent catalog entry.")
+        self.build()
+        with reads.read_snapshot(self.core_dsn) as old:
+            snapshot = index.Snapshot(old, self.tenant, self.scope)
+            self.assertEqual(snapshot.ready[0], 1)
+            self.ok(self.owner, "index_key_rotate", request_id=new_id())
+            self.build()
+            self.build(tier="E2")
+            self.inst.purge._retire()
+            self.assertEqual(self.sql(
+                "SELECT state,octet_length(wrapped_key) FROM canonical.key_inventory WHERE subject_ref=%s"
+                " AND key_kind='scope_index' AND key_version=1", (self.scope,)), [("retired", 0)])
+            self.assertTrue(self.jobs.index_key(old, self.scope, 1).use(self.jobs.clock))
+        self.inst.purge._retire()
+        self.assertEqual(self.sql(
+            "SELECT state FROM canonical.key_inventory WHERE subject_ref=%s AND key_kind='scope_index'"
+            " AND key_version=1", (self.scope,)), [("destroyed",)])
+
+
+class AppendReview(_SearchCase):
+    def test_F16C7_07_incumbent_append_requires_a_new_target_stage(self):
+        self.put("The initial span.")
+        self.build()
+        self.build(tier="E2")
+        request = new_id()
+        self.ok(self.owner, "index_key_rotate", request_id=request)
+        self.build()
+        added = self.put("A span committed after E1 staged.")
+        append = self.build(mode="append")
+        self.assertEqual(append.key_version, 1)
+        self.build(tier="E2")
+        self.assertEqual(self.ok(self.owner, "index_key_rotate", request_id=request)["state"], "pending")
+        self.build()
+        with reads.read_snapshot(self.core_dsn) as conn:
+            snapshot = index.Snapshot(conn, self.tenant, self.scope)
+            _, delta = index.coverage(snapshot.spans, snapshot.segments)
+            self.assertEqual(snapshot.ready[0], 2)
+            self.assertTrue(all(span.revision != added for span in delta))
+
+
+class InterleavedBarrierReview(_SearchCase):
+    def test_F16C7_07_barrier_between_tiers_rejects_stale_stage(self):
+        keep, gone = word(), word()
+        retained = self.put(f"{keep} remains in the scope.")
+        deleted = self.put(f"{gone} is removed from the scope.")
+        self.build()
+        self.build(tier="E2")
+        request = new_id()
+        self.ok(self.owner, "index_key_rotate", request_id=request)
+        self.build()
+        self.drop([deleted])
+        self.build(tier="E2")
+        self.assertEqual(self.ok(self.owner, "index_key_rotate", request_id=request)["state"], "pending")
+        self.build()
+        self.assertEqual(self.ok(self.owner, "index_key_rotate", request_id=request)["state"], "published")
+        with reads.read_snapshot(self.core_dsn) as conn:
+            from upms import analyzer
+
+            segments = index.published(conn, self.tenant, self.scope)
+            key = self.jobs.index_key(conn, self.scope, 2).use(self.jobs.clock)
+            dictionaries = set()
+            for segment in segments:
+                _, summary, _ = index.body(conn, self.tenant, segment)
+                dictionaries.update(index.decode(self.tenant, segment, index.SUMMARY, key, summary))
+            for term, expected in ((keep, True), (gone, False)):
+                keyed = analyzer.keyed_term(key, term, version=analyzer.VERSION, representation=analyzer.ORIGINAL)
+                self.assertEqual(keyed.hex() in dictionaries, expected)
+        envelope, answer, _ = self.search(query_text=keep, consequence_class="explanation")
+        self.assertIsNone(envelope["error"])
+        self.assertTrue(retained in answer["groups"]["exact"])
