@@ -285,24 +285,29 @@ class KeyCache:
         self._entries: dict[tuple[str, int], tuple[str, _Cached]] = {}
         self._invalidations: dict[str, int] = {}
         self._expiry: threading.Timer | None = None
+        self._closed = False
 
     @staticmethod
     def expires_at(unwrapped_at: float) -> float:
         return unwrapped_at + KEY_CACHE_SECONDS
 
     def get_with_time(self, key_id: str, version: int, subject_ref: str,
-                      unwrap: Callable[[], bytes]) -> tuple[bytes, float]:
+                      unwrap: Callable[[], bytes], *, fresh=False) -> tuple[bytes, float]:
         while True:
             with self._lock:
+                if self._closed:
+                    raise KmsUnavailable()
                 now = self.clock()
                 hit = self._entries.get((key_id, version))
-                if hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:
+                if not fresh and hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:
                     return hit[1].key, hit[1].unwrapped_at
                 self._entries.pop((key_id, version), None)
                 seen = self._invalidations.get(subject_ref, 0)
             key = unwrap()  # outside the lock: the KMS may be slow
             at = self.clock()
             with self._lock:
+                if self._closed:
+                    raise KmsUnavailable()
                 if self._invalidations.get(subject_ref, 0) == seen:
                     self._entries[(key_id, version)] = (subject_ref, _Cached(key, at))
                     if self.clock is time.monotonic and self._expiry is None:
@@ -341,3 +346,11 @@ class KeyCache:
     def purge_expired(self) -> None:
         with self._lock:
             self._purge_expired(self.clock())
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+            if self._expiry is not None:
+                self._expiry.cancel()
+                self._expiry = None

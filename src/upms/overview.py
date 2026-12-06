@@ -395,7 +395,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                             compact=compact, plan=plan)
 
     def build(bound, release_id):
-        from . import restore_coverage
+        from . import hub_storage, restore_coverage
 
         scan = Scan(None, deadline)
         position, as_of, epochs, known_total = 0, None, None, None
@@ -439,6 +439,8 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                                                 [], identity="backup"))
                 earlier, cp_cut = assemble(state, scopes, position, projected, detail, task_ref,
                                            operation, home_scope, revision, lines)
+                if revision is None:
+                    lines = hub_storage.load(scan, committer, scopes, lines)
                 known_total = len(lines)
                 if revision is not None and not lines:
                     raise UpmsError("not_found_or_unauthorized")
@@ -498,7 +500,13 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             except NothingFits as nf:
                 raise NothingFits(index_calls or [], nf.counts, minimum=nf.minimum) from None
         if epochs is not None:
-            result.validate = lambda txn: _accounting_check(txn, scopes, epochs)
+            def validate(txn):
+                _accounting_check(txn, scopes, epochs)
+                returned = set(result.hub_lines)
+                if returned:
+                    hub_storage.save(txn, [line for line in lines if line.handle in returned])
+
+            result.validate = validate
         return result
 
     return delivery.read(caller=replace(caller, route="inspection"),

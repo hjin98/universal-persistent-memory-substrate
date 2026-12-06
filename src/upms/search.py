@@ -599,6 +599,8 @@ class Outcome:
     spans: dict = field(default_factory=dict)            # span ref -> lexical.Span, for the population
     internal_tokens: int = 0
     elapsed: float = 0.0
+    segment_timing: dict = field(default_factory=lambda: {"segments_decrypted_on_demand": 0,
+                                                          "segment_decryption_ms": 0.0})
     versions: dict = field(default_factory=dict)
     discovered: list = field(default_factory=list)       # revisions in discovery order
     cursor: tuple | None = None
@@ -1417,7 +1419,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                             and (locator.rendering is None or locator.rendering in renderings))
                 try:
                     for segment, problem, segment_rows in similarity.published_vectors(
-                            conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible, covers=covers, catalog=catalog):
+                            conn, jobs, scope, embedding.VERSIONS[conf.embedding], eligible, covers=covers, catalog=catalog,
+                            timing=out.segment_timing, stop=budget_only, population=snapshot.spans, query=vector):
                         if budget_only() is not None:
                             problems.append({"route": "similarity", "scope": scope, "part": "A segment",
                                              "spans": None, "reason": "work_budget"})
@@ -1430,7 +1433,7 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                         owned = {span.ref for span in assigned.get(segment.identity, ())}
                         if segment.continuation is not None:
                             owned.add(tuple(segment.continuation[:2]))
-                        for locator, vec in segment_rows:
+                        for locator, score in segment_rows:
                             origin = ((locator.rendering, 0) if locator.rendering is not None
                                       else (locator.revision, locator.spans[0][0]))
                             if origin not in owned:
@@ -1445,14 +1448,16 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                                 note("work_budget")
                                 return
                             scopes_of[locator.revision, locator.chunk] = scope
-                            yield locator, vec
+                            yield locator, score
                         # Read to its end without a failure: evaluated, if vacuously (R16-1).
                         reached.add(scope)
                 except UpmsError as error:
+                    if error.fields.get("reason") == "work_budget":
+                        note("work_budget")
                     problems.append({"route": "similarity", "scope": scope, "part": "A segment", "spans": None,
                                      "reason": error.fields.get("reason") or error.code})
 
-        best = similarity.best(vector, rows(), K)
+        best = similarity.best(None, rows(), K)
         reached_any = bool(reached)
         for scope in scopes:
             if scope not in visited:
@@ -2727,7 +2732,10 @@ def _memory_result(plan, request, outcome, snapshot, watermarks, release_id, det
                  "routes": [{"member": m.name, "group": m.group} for m in plan.compiled.members]
                  + [{"member": "similarity", "group": "similarity", "k": K}],
                  "admission": plan.fields.get("admission"), "escalation": plan.fields.get("escalation"),
-                 "answered_before": answered},
+                 "answered_before": answered,
+                 **({"timing": {**outcome.segment_timing,
+                                "segment_decryption_ms": round(outcome.segment_timing["segment_decryption_ms"], 3)}}
+                    if outcome.segment_timing["segments_decrypted_on_demand"] else {})},
         "groups": {"exact": [h.revision for h in exact], "similarity_only": [p.ref for p in props]},
         "items": items,
         "absence": ABSENCE if absent else None,

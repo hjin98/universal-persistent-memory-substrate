@@ -349,6 +349,7 @@ class Barrier:
             cutoff, = txn.conn.execute("SELECT barrier_cutoff FROM canonical.deletion WHERE deletion_id = %s",
                                        (control,)).fetchone()
         else:
+            txn._committer.key_cache.drop_subject(target)
             cutoff = release.fence(txn, [scope], principal).cutoff
         return {"status": "applied", "control_id": control, "revision_id": revision or control,
                 "barrier_cutoff": cutoff}
@@ -363,6 +364,7 @@ class Barrier:
                 _apply_language_tag(txn, state)
             _control(txn, state, principal, control, self.kind)
             if self.kind != "redaction":
+                txn._committer.key_cache.drop_subject(state["target"])
                 release.fence(txn, [state["scope_id"]], principal)
         if self.kind == "redaction":
             self._restore_deletion(txn, entry)

@@ -174,6 +174,24 @@ def load_key(conn, committer, caller, key_id):
     return Key(key_id, rev, scope, system, doc["identifier"], doc["labels"])
 
 
+def _identifier_digest(key, scope, system, identifier):
+    return hmac.digest(key, canonical.dumps(["coordination-key", scope, system, identifier]), "sha256")[:16]
+
+
+def rekey_scope(txn, scope, version, lease):
+    """Rekey canonical registry lookups in the exact-tier cutover transaction."""
+    rows = txn.conn.execute(
+        "SELECT key_id, revision_id, system, sealed FROM canonical.key_registry_entry"
+        " WHERE tenant_id=%s AND scope=%s AND identifier_hmac IS NOT NULL AND index_key_version<>%s",
+        (txn.tenant_id, scope, version)).fetchall()
+    clock = txn._committer.key_cache.clock
+    for identity, revision, system, sealed in rows:
+        doc = _open(txn.conn, txn._committer, revision, "registry", sealed)
+        digest = _identifier_digest(lease.use(clock), scope, system, doc["identifier"])
+        txn.conn.execute("UPDATE canonical.key_registry_entry SET identifier_hmac=%s, index_key_version=%s"
+                         " WHERE tenant_id=%s AND key_id=%s", (digest, version, txn.tenant_id, identity))
+
+
 def _new_key(txn, caller, scope, key, choice, *, classes, tags):
     label = _string(choice.get("label"), "key_choice")
     language = choice.get("language")
@@ -181,8 +199,8 @@ def _new_key(txn, caller, scope, key, choice, *, classes, tags):
         raise _invalid("key_choice")
     system, identifier = key.get("system"), key.get("identifier", label)
     key_id, version, wrapped, wrapper = ensure_scope_index_key(txn, scope)
-    index_key = txn._committer.unwrap(key_id, version, scope, bytes(wrapped), wrapper)
-    digest = hmac.digest(index_key, canonical.dumps(["coordination-key", scope, system, identifier]), "sha256")[:16]
+    index_key, _ = txn._committer.unwrap_with_time(key_id, version, scope, bytes(wrapped), wrapper, cache=False)
+    digest = _identifier_digest(index_key, scope, system, identifier)
     existing = txn.conn.execute(
         "SELECT key_id FROM canonical.key_registry_entry WHERE tenant_id = %s AND scope = %s"
         " AND system IS NOT DISTINCT FROM %s AND identifier_hmac = %s",

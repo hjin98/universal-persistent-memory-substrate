@@ -1,0 +1,70 @@
+"""Offline cache bounds and production-distribution checks."""
+import os
+from pathlib import Path
+from shutil import copy2, copytree
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import upms
+from upms import config, crypto, daemon, worker
+from upms.segment_cache import Copy, SegmentCache
+
+from .key_cache_build import segments
+
+
+class Cache(unittest.TestCase):
+    def test_ENC1_byte_limit_and_idle_expiry(self):
+        now = [0.0]
+        with patch("upms.segment_cache.time.monotonic", lambda: now[0]), \
+                patch("upms.segment_cache.threading.Timer") as timer:
+            import time
+            cache = SegmentCache(time.monotonic, 5)
+            for identity in ("old", "kept"):
+                cache.put(identity, Copy("scope", (), now[0], 3, ()), 0)
+            cache.put("oversized", Copy("scope", (), now[0], 6, ()), 0)
+            self.assertEqual(segments(cache), [{"segment_id": "kept", "bytes": 3, "unwrapped_at": 0.0}])
+            delay, fire = timer.call_args.args
+            self.assertEqual(delay, 60)
+            now[0] = 60
+            fire()
+            self.assertEqual(cache._bytes, 0)
+            self.assertEqual(segments(cache), [])
+
+    def test_ENC1_profile_sets_plaintext_bytes_and_defaults_to_four_gib(self):
+        options = {"tenant": "test", "data_dir": "/data", "socket": "/run/socket", "pg_socket_dir": "/run/pg",
+                   "pg_bin": "/bin", "owner_dir": "/owner", "service_dir": "/service"}
+        self.assertEqual(config.parse(config.render(**options)).segment_cache_bytes, 4 << 30)
+        raw = config.render(**options, segment_cache_bytes=0)
+        self.assertEqual(config.parse(raw).settings()["segment_cache_bytes"], 0)
+
+    def test_S7_production_wheel_has_no_cache_introspection(self):
+        project = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory(prefix="upms-prod-wheel-") as temp:
+            stage = Path(temp)
+            copy2(project / "pyproject.toml", stage)
+            copy2(project / "LICENSE", stage)
+            copytree(Path(upms.__file__).parent, stage / "src" / "upms",
+                     ignore=lambda _directory, names: {"__pycache__"} & set(names))
+            (stage / "tests").mkdir()
+            copy2(project / "tests/key_cache_build.py", stage / "tests/key_cache_build.py")
+            (stage / "tests/__init__.py").touch()
+            subprocess.run([sys.executable, "-c", "import setuptools.build_meta as b; b.build_wheel('dist')"],
+                           cwd=stage, env={**os.environ, "ORT_DISABLE_TELEMETRY": "1"},
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wheel, = (stage / "dist").glob("*.whl")
+            with ZipFile(wheel) as artifact:
+                self.assertIn("upms/daemon.py", artifact.namelist())
+                self.assertIn("upms/worker.py", artifact.namelist())
+                self.assertFalse(any("key_cache_build" in name or name.startswith("tests/")
+                                     for name in artifact.namelist()))
+                for name in ("daemon", "worker", "crypto", "segment_cache"):
+                    source = artifact.read(f"upms/{name}.py").decode()
+                    self.assertNotIn("key_cache_build", source)
+                    self.assertNotIn("op_key_cache_inspect", source)
+        self.assertFalse(any("cache" in op and ("key" in op or "segment" in op) for op in daemon.OPERATIONS))
+        for owner in (daemon.Connection, worker.Worker, crypto.KeyCache):
+            self.assertNotIn("op_key_cache_inspect", vars(owner))

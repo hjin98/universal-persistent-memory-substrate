@@ -108,6 +108,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(33, "release_spans", "ddl", sql_file="0033_release_spans.sql"),
     Migration(ANALYSIS_GENERATION_SCHEMA, "analysis_generation", "ddl", sql_file="0036_analysis_generation.sql"),
     Migration(38, "contract_guards", "ddl", sql_file="0038_contract_guards.sql"),
+    Migration(39, "index_rotation", "ddl", sql_file="0039_index_rotation.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 
