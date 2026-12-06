@@ -263,7 +263,7 @@ def split(tokenizer, raw: bytes, spans, version: Version):
     region_ends = [byte_at[r.end] for r in regions]
     if version.chunker == "span_windows":
         ranges = ((begin + lo, begin + hi) for _, begin, end in spans if begin < end
-                  for lo, hi in _byte_windows(tokenizer, raw[begin:end], version))
+                  for lo, hi in byte_windows(tokenizer, raw[begin:end], version))
     else:
         ranges = ((byte_at[lo], byte_at[hi]) for region in regions
                   for lo, hi in _pack(tokenizer, text, version, region))
@@ -280,7 +280,7 @@ def split(tokenizer, raw: bytes, spans, version: Version):
                     tuple(h for h in sections if h.start <= start and end <= h.end))
 
 
-def _byte_windows(tokenizer, raw, version):
+def byte_windows(tokenizer, raw, version):
     text = raw.decode("utf-8")
     byte_at = [0]
     for char in text:

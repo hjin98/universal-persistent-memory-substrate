@@ -26,6 +26,7 @@ class Locator:
     representation: str
     version: int
     rendering: str | None = None
+    window: int = 0
 
     def survives(self, surviving):
         return (all((self.revision, number) in surviving for number, _, _ in self.spans)
@@ -33,7 +34,7 @@ class Locator:
 
     def data(self):
         return [self.revision, self.chunk, self.start, self.end, self.spans, self.region,
-                self.representation, self.version, self.rendering]
+                self.representation, self.version, self.rendering, *([self.window] if self.window else [])]
 
 
 def render_chunk(raw, start, end, edits):
@@ -54,8 +55,13 @@ def vector_inputs(model, raw, revision, spans, channel, version, *, rendering=No
             if not any(number == rendering_span for number, _, _ in chunk.spans):
                 continue
             text = render_chunk(raw, chunk.start, chunk.end, edits)
-        yield Locator(revision, chunk.number, chunk.start, chunk.end, chunk.spans, chunk.region,
-                      "rendering" if rendering else "original", version.number, rendering), text.decode(), chunk.headings
+        locator = Locator(revision, chunk.number, chunk.start, chunk.end, chunk.spans, chunk.region,
+                          "rendering" if rendering else "original", version.number, rendering)
+        if rendering is not None and model.count(text.decode()) > version.maximum:
+            for window, (start, end) in enumerate(chunks.byte_windows(model, text, version)):
+                yield replace(locator, window=window), text[start:end].decode(), chunk.headings
+        else:
+            yield locator, text.decode(), chunk.headings
 
 
 def sealed_size(locator):
@@ -188,13 +194,17 @@ def eligible_spans(conn, tenant, scope, high):
                             (tenant, scope, 1, high, sorted(embedding.SATISFIED_TAGS))))
 
 
+def current_rendering(segment, locator):
+    return locator.rendering is None or segment.windowed_renderings
+
+
 def _eligible_vectors(conn, jobs, segment, parts, eligible, surviving):
     tenant = jobs.tenant
     # Correction/redaction and rendering dependencies are enforced by the
     # same canonical eligibility views used when rebuilding lexical segments.
     lease = jobs.segment_key(conn, segment)
     for locator, vector in vectors(tenant, segment, parts, lease, jobs.clock):
-        if locator.survives(surviving) and eligible(locator):
+        if current_rendering(segment, locator) and locator.survives(surviving) and eligible(locator):
             lease.use(jobs.clock)
             yield locator, vector
 
@@ -208,7 +218,7 @@ def rewrite(jobs, txn, previous, parts):
     with lexical.statement_deadline(conn, min(old_key.deadline, new_key.deadline), jobs.clock):
         surviving = eligible_spans(conn, tenant, previous.scope, previous.last)
         for locator, vector in vectors(tenant, previous, parts, old_key, jobs.clock):
-            if locator.survives(surviving):
+            if current_rendering(previous, locator) and locator.survives(surviving):
                 builder.add(locator, vector, new_key.use(jobs.clock))
         parts = builder.seal(new_key.use(jobs.clock))
         new_key.use(jobs.clock)
@@ -244,9 +254,7 @@ def queue_rewrite(txn, scope, target):
     txn.conn.execute(
         "INSERT INTO serving.a_rewrite (tenant_id, scope_id, segment_id)"
         " SELECT DISTINCT s.tenant_id, s.scope_id, s.segment_id FROM canonical.segment s"
-        " JOIN canonical.record r ON r.tenant_id = s.tenant_id AND r.home_scope = s.scope_id"
-        " AND r.commit_position BETWEEN s.first_position AND s.covered_watermark"
-        " AND (s.span_ranges IS NULL OR s.span_ranges ? r.revision_id OR s.continuation->>0 = r.revision_id)"
+        f" JOIN canonical.record r ON {index.SEGMENT_REVISION_JOIN}"
         " WHERE s.tenant_id = %s AND s.scope_id = %s AND s.tier = 'A' AND s.state IN ('published','building')"
         " AND (r.revision_id = %s OR EXISTS (SELECT 1 FROM canonical.rendering ren"
         " WHERE ren.tenant_id = r.tenant_id AND ren.revision_id = r.revision_id"

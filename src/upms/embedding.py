@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
 from threading import Event, Lock, Thread
 import time
@@ -41,7 +42,7 @@ class Version:
     query_prefix: str = "query: "
     pooling: str = "p7_masked_mean_l2"
 
-    @property
+    @cached_property
     def identity(self):
         return f"e5-{self.number}-" + hashlib.sha256(canonical.dumps(asdict(self))).hexdigest()
 

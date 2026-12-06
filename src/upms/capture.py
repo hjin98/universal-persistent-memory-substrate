@@ -747,9 +747,12 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         txn.insert("event", event)
         if checkpoint_task is not None:
             checkpoint.record_references(txn, rev, fields)
+        contained, = txn.conn.execute("SELECT containment FROM canonical.scope WHERE scope_id = %s",
+                                       (scope,)).fetchone()
         for no, (a, b, cls, t) in enumerate(payload_spans):
             txn.insert("span", {"revision_id": rev, "span_no": no, "byte_start": a, "byte_end": b,
                                 "source_class": cls, "language": t.language, "script": t.script,
+                                "language_deferred": contained if not eligible else None,
                                 "language_confidence": None if t.confidence is None
                                 else round(t.confidence, 3)})
         if edit is not None:
@@ -793,8 +796,6 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
         if not eligible:
             txn.advance_epoch(scope)
             txn.outbox("event_committed", [rev])
-            contained = txn.conn.execute("SELECT containment FROM canonical.scope WHERE scope_id = %s",
-                                         (scope,)).fetchone()[0]
             # Under containment, language processing is deferred (§14.6, §8.3); otherwise the
             # scope's configuration does not bind the identifier (I-15).
             return {"revision_id": rev, "spans": len(payload_spans), "source_classes": record_classes,

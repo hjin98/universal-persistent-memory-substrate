@@ -53,7 +53,7 @@ def inactive(conn, tenant, revisions):
     retired = conn.execute(
         "SELECT jsonb_array_elements_text(c.target_refs) AS ref FROM canonical.control c"
         " WHERE c.tenant_id = %s AND c.control_kind IN ('correction', 'redaction')"
-        " AND c.state = 'applied' AND c.target_refs ?| %s"
+        " AND c.state = 'applied' AND c.reason_class IS DISTINCT FROM 'language_tag' AND c.target_refs ?| %s"
         " UNION SELECT prior_revision FROM canonical.record WHERE tenant_id = %s AND prior_revision = ANY(%s)"
         " UNION SELECT parent_ref FROM canonical.ancestry_edge WHERE tenant_id = %s"
         " AND edge_kind = 'redaction_of' AND parent_ref = ANY(%s)", (tenant, refs, tenant, refs, tenant, refs))

@@ -184,12 +184,12 @@ def _revisions(conn, committer, store, caller, logical, detail):
             rows.append((item, used, spans))
             continue
         controls = conn.execute(
-            "SELECT revision_id, control_kind, state, reason_class, replacement_ref, committed_at"
+            "SELECT revision_id, control_kind, state, reason_class, replacement_ref, committed_at, language_tag"
             " FROM canonical.control WHERE tenant_id = %s AND target_refs @> jsonb_build_array(%s::text)"
             " ORDER BY commit_position, revision_id", (tenant, rev)).fetchall()
         item["status"] = "redacted" if lifecycle.redacted(conn, tenant, rev) else (
             "suppressed" if lifecycle.suppressed(conn, tenant, rev) else (
-                "corrected" if any(k == "correction" for _, k, *_ in controls) else "active"))
+                "corrected" if any(k == "correction" and mode != "language_tag" for _, k, _, mode, *_ in controls) else "active"))
         if content.availability is not None:
             item["availability"] = content.availability
         if detail == "full":
@@ -204,7 +204,7 @@ def _revisions(conn, committer, store, caller, logical, detail):
             if content.decision is not None:
                 item["decision"] = content.decision
                 used.update(content.support)
-        for control, control_kind, state, mode, replacement, stamp in controls:
+        for control, control_kind, state, mode, replacement, stamp, language_tag in controls:
             if not authz.readable(conn, caller, control):
                 continue
             used.add(control)
@@ -212,6 +212,12 @@ def _revisions(conn, committer, store, caller, logical, detail):
                    "time": stamp.astimezone(timezone.utc).isoformat()}
             if mode:
                 row["mode"] = mode
+            if language_tag is not None:
+                actor, = conn.execute("SELECT owner FROM canonical.record WHERE revision_id=%s", (control,)).fetchone()
+                detected = conn.execute(
+                    "SELECT language_detection FROM canonical.span WHERE tenant_id=%s AND revision_id=%s AND span_no=%s",
+                    (tenant, rev, language_tag["span"])).fetchone()
+                row["language_tag"] = dict(language_tag, source=actor, detected=detected[0] if detected else None)
             if replacement:
                 if replacement in readable:
                     used.add(replacement)

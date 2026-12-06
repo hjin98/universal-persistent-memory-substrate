@@ -82,6 +82,7 @@ from .logged import LoggedOperations, PermissionRevision, Prepared, SessionGrant
 from .objectstore import ObjectStore
 from .bootstrap import DEFAULT_SESSION_GRANT
 from .capture import LANGUAGE_PROCESSOR
+from . import lang
 
 # The processor bindings this slice builds; a review may bind only these (F-R6A-04).
 KNOWN_PROCESSORS = frozenset({LANGUAGE_PROCESSOR, embedding.PROCESSOR})
@@ -163,6 +164,8 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
     with psycopg.connect(admin_conninfo, autocommit=True) as c:
         c.execute("SELECT upms_meta.index_deletion_units(tenant_id, deletion_id) FROM canonical.deletion"
                   " WHERE barrier_position IS NOT NULL AND custody_summary IS NULL")
+        if archive_version < migrate.ANALYSIS_GENERATION_SCHEMA:
+            c.execute("SELECT upms_meta.backfill_deferred_language(%s)", (m["tenant_id"],))
         if archive_version < migrate.PHYSICAL_CUSTODY_SCHEMA:
             # The import follows migration, so an older dump can reintroduce
             # exclusion proofs that covered only the wrapped-key heap.
@@ -1058,7 +1061,7 @@ class RestoreResolution:
             kind, original = old["kind"], old["replayable_state"]
             if kind not in REISSUABLE or (kind == "deletion_cancel" and original.get("reason_class") == "preview_changed"):
                 raise UpmsError("unsupported_in_slice", reason="reissue_kind")
-            if kind == "correction" and original.get("mode") != "retraction":
+            if kind == "correction" and original.get("mode") == "replacement":
                 _correction_replacement(self.ops, conn, original)
             if kind == "redaction":
                 committer = self.ops.committer
@@ -1274,6 +1277,8 @@ def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:
         args = {"target_revision": s["target"], "actor_session": s["actor_session"]}
         if s["mode"] == "retraction":
             args["retraction"] = True
+        elif s["mode"] == "language_tag":
+            args["language_tag"] = {key: s["language_tag"][key] for key in ("span", "tag")}
         else:
             args["replacement"] = _correction_replacement(ops, conn, s)
     elif kind == "deletion_cancel":
@@ -1285,7 +1290,9 @@ def _reissue(ops: LoggedOperations, old: dict, request_id: str) -> CommitResult:
         args = {"scope_id": s["review_scope"], "restore_id": s["restore_id"],
                 "eligible_processors": s["config"]["eligible_processors"],
                 "default_session_grant": s["config"]["default_session_grant"],
-                "entries": s["permission"]["entries"]}
+                "entries": s["permission"]["entries"],
+                **({"language_binding": s["config"]["language_binding"]}
+                   if s["config"].get("language_binding") is not None else {})}
     else:
         raise UpmsError("unsupported_in_slice", reason="reissue_kind")
     result = ops.run(principal=old["request_binding"]["principal"], request_id=request_id,
@@ -1308,7 +1315,7 @@ class RestoreReview:
     def validate(self, args: dict) -> dict:
         """Closed and content-free before anything is logged (F-R6A-04): the grant has exactly the
         default grant's fields, each a Boolean; processors are bindings this slice knows."""
-        if set(args) != {"scope_id", "restore_id", "eligible_processors", "entries", "default_session_grant"} \
+        if set(args) - {"language_binding"} != {"scope_id", "restore_id", "eligible_processors", "entries", "default_session_grant"} \
                 or not is_id(args["scope_id"]) or not is_id(args["restore_id"]) \
                 or not isinstance(args["eligible_processors"], list) \
                 or not all(isinstance(p, str) and p in KNOWN_PROCESSORS for p in args["eligible_processors"]):
@@ -1319,7 +1326,10 @@ class RestoreReview:
             raise UpmsError("plan_invalid", reason="review_session_grant")
         entries = PermissionRevision().validate({"scope_id": args["scope_id"], "expected_revision": 1,
                                                  "entries": args["entries"]})["entries"]
-        return {"review_scope": args["scope_id"], "restore_id": args["restore_id"],
+        binding = args.get("language_binding")
+        if binding is not None and (LANGUAGE_PROCESSOR not in args["eligible_processors"] or binding != lang.binding()):
+            raise UpmsError("plan_invalid", reason="review_language_binding")
+        return {"review_scope": args["scope_id"], "restore_id": args["restore_id"], "language_binding": binding,
                 "eligible_processors": sorted(set(args["eligible_processors"])), "entries": entries,
                 "default_session_grant": {k: g[k] for k in sorted(DEFAULT_SESSION_GRANT)}}
 
@@ -1344,7 +1354,8 @@ class RestoreReview:
         rs = {"review_scope": scope, "restore_id": state["restore_id"],
               "config": {"revision_no": cfg[0] + 1, "eligible_processors": state["eligible_processors"],
                          "narrative_language": cfg[1], "quota_bytes": cfg[2],
-                         "default_session_grant": state["default_session_grant"]},
+                         "default_session_grant": state["default_session_grant"],
+                         "language_binding": state["language_binding"]},
               "permission": {"revision_no": perm + 1, "entries": state["entries"]}}
         return Prepared(replayable_state=rs, allocated_ids=[new_id(), new_id(), new_id()],
                         needed_refs=[scope], preconditions={"config_revision": cfg[0], "permission_revision": perm},
@@ -1368,7 +1379,8 @@ class RestoreReview:
         txn.insert("scope_config", {"scope_id": scope, "revision_no": c["revision_no"],
                                     "eligible_processors": c["eligible_processors"],
                                     "narrative_language": c["narrative_language"], "quota_bytes": c["quota_bytes"],
-                                    "default_session_grant": c["default_session_grant"], "restore_ref": rid})
+                                    "default_session_grant": c["default_session_grant"], "restore_ref": rid,
+                                    "reviewed_language_binding": c.get("language_binding")})
         txn.conn.execute(
             "INSERT INTO canonical.permission_revision (scope_id, revision_no, tenant_id, commit_position,"
             " committed_at, entries, restore_ref) VALUES (%s, %s, %s, %s, %s, %s, %s)",
@@ -1402,14 +1414,15 @@ class RestoreReview:
 
 def review(ops: LoggedOperations, *, auth: creds.Authenticator, owner_credential: bytes, scope_id: str,
            restore_id: str, eligible_processors: list, entries: list, default_session_grant: dict,
-           request_id: str | None = None) -> CommitResult:
+           request_id: str | None = None, language_binding: dict | None = None) -> CommitResult:
     """``upms restore review ⟨scope⟩``, by the owner's re-authenticated direct entry (§14.6)."""
     owner = owner_entry(auth, owner_credential, conninfo=ops.committer.conninfo, kms=ops.committer.kms,
                         tenant_id=ops.committer.tenant_id)
     return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",
                    operation="restore_review",
                    args={"scope_id": scope_id, "restore_id": restore_id, "eligible_processors": eligible_processors,
-                         "entries": entries, "default_session_grant": default_session_grant})
+                         "entries": entries, "default_session_grant": default_session_grant,
+                         **({"language_binding": language_binding} if language_binding is not None else {})})
 
 
 def review_items(conn, scope_id: str) -> dict:
@@ -1426,6 +1439,7 @@ def review_items(conn, scope_id: str) -> dict:
                       (scope_id,)).fetchone()
     return {"eligible_processors": cfg[0], "default_session_grant": cfg[1], "config_revision": cfg[2],
             "permission_entries": perm[0], "permission_revision": perm[1], "restriction_tags": tags,
+            "language_binding": lang.binding(),
             "restore_id": rr[0] if rr else None,
             "warning": WARNING.format(archive_time=rr[1].isoformat()) if rr else None}
 

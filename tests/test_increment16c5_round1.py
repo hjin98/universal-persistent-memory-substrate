@@ -328,7 +328,8 @@ class CatalogueMigration(DbCase):
     migrate_on_setup = False
 
     def test_F01_migration_discards_existing_statistics_in_all_modes(self):
-        migrate.migrate(self.super_dsn, [m for m in migrate.MIGRATIONS if m.version < migrate.PHYSICAL_CUSTODY_SCHEMA])
+        migrate.migrate(self.super_dsn, tuple(m for m in migrate.MIGRATIONS
+                                             if m.version < migrate.PHYSICAL_CUSTODY_SCHEMA))
         self.sql("INSERT INTO upms_meta.tenant(tenant_id) VALUES ('fixture')")
         self.sql(
             """INSERT INTO upms_meta.lifecycle_stage

@@ -8,7 +8,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import authz, canonical, capture, checkpoint, coordination, crypto, reads, release, rendering
+from . import authz, bcp47, canonical, capture, checkpoint, coordination, crypto, lang, reads, release, rendering
 from . import mirror
 from .committer import request_ref
 from .errors import UpmsError
@@ -102,12 +102,13 @@ def _control(txn, state, principal, control, kind):
     txn.insert("control", {"revision_id": control, "control_kind": kind,
                            "target_refs": [target], "state": state.get("state", "applied"),
                            "reason_class": state.get("mode"), "replacement_ref": state.get("replacement"),
-                           "actor_session": state.get("actor_session")})
+                           "actor_session": state.get("actor_session"),
+                           "language_tag": Jsonb(state["language_tag"]) if "language_tag" in state else None})
     if state.get("actor_session") and txn.conn.execute(
             "SELECT 1 FROM canonical.session WHERE tenant_id = %s AND session_id = %s",
             (txn.tenant_id, state["actor_session"])).fetchone() is not None:
         release.exposure_edge(txn, control, state["actor_session"])
-    if kind == "correction":
+    if kind == "correction" and state.get("mode") != "language_tag":
         from .similarity import queue_rewrite
         queue_rewrite(txn, scope, target)
     txn.advance_epoch(scope)
@@ -154,7 +155,7 @@ class Barrier:
     def validate(self, args):
         redaction = self.kind == "redaction"
         field = "event_revision" if redaction else "target_revision"
-        modes = {"remove_spans"} if redaction else {"replacement", "retraction"}
+        modes = {"remove_spans"} if redaction else {"replacement", "retraction", "language_tag"}
         if set(args) - {field, "expected_revision", "actor_session", *modes}:
             raise _invalid("argument")
         return {**args, "target": args.get(field)}
@@ -171,7 +172,23 @@ class Barrier:
         replay = {"target": target, "scope_id": scope, "actor_session": caller.session_id,
                   "mode": "replacement"}
         reserved_bytes = None
-        if self.kind == "redaction":
+        if "language_tag" in state:
+            requested = state["language_tag"]
+            if ("retraction" in state or "replacement" in state or kind != "event"
+                    or not isinstance(requested, dict) or set(requested) != {"span", "tag"}
+                    or type(requested["span"]) is not int or not 0 <= requested["span"] <= 2**31 - 1
+                    or not bcp47.is_well_formed(requested["tag"])):
+                raise _invalid("language_tag")
+            generation = _generation(conn, self.tenant, target, requested["span"])
+            if generation is None:
+                raise _invalid("language_span")
+            replay.update(mode="language_tag", language_tag={**requested, "generation": generation + 1})
+            if requested["tag"].lower() == "zh":
+                script = self._chinese_script(conn, caller, target, requested["span"])
+                if script is not None:
+                    replay["language_tag"]["script"] = script
+            stage = None
+        elif self.kind == "redaction":
             if kind != "event":
                 raise _invalid("redaction_target")
             selected = reads.target(conn, caller, self.tenant, target)
@@ -203,6 +220,25 @@ class Barrier:
             ids.append(replay["replacement"])
             refs.append(replay["replacement"])
         return Prepared(replay, ids, refs, {"current_revision": expected}, scope, stage, reserved_bytes)
+
+    def _chinese_script(self, conn, caller, revision, span):
+        start, end, script = conn.execute(
+            "SELECT byte_start, byte_end, script FROM canonical.span"
+            " WHERE tenant_id=%s AND revision_id=%s AND span_no=%s",
+            (self.tenant, revision, span)).fetchone()
+        if script not in (None, "Zyyy", "Zzzz", "Hani") or self.store is None:
+            return None
+        target = reads.target(conn, caller, self.tenant, revision)
+        try:
+            raw = reads._text(self.committer, self.store, target)
+        except UpmsError as error:
+            if error.code != "payload_unavailable":
+                raise
+            return None
+        except OSError:
+            return None
+        classified = lang.chinese_script(raw[start:end].decode("utf-8"))
+        return classified if classified in ("Hans", "Hant") else None
 
     def _replacement(self, conn, caller, target, kind, value):
         if kind == "event":
@@ -280,6 +316,9 @@ class Barrier:
             _current(conn, self.tenant, target, row[0], entry["preconditions"]["current_revision"])
         except UpmsError:
             return False
+        if state["mode"] == "language_tag":
+            tag = state["language_tag"]
+            return _generation(conn, self.tenant, target, tag["span"]) == tag["generation"] - 1
         return True
 
     def apply_live(self, txn, entry):
@@ -295,6 +334,10 @@ class Barrier:
         if self.kind == "redaction" and self.hook is not None:
             self.hook("commit.mid_canonical_transaction")
         control = entry["allocated_ids"][0]
+        if state["mode"] == "language_tag":
+            if not self.preconditions_hold(txn.conn, entry):
+                raise UpmsError("revision_conflict", reason="analysis_generation")
+            _apply_language_tag(txn, state)
         _control(txn, state, principal, control, self.kind)
         if self.kind == "redaction":
             from . import deletion
@@ -315,6 +358,8 @@ class Barrier:
         if txn.conn.execute("SELECT 1 FROM canonical.control WHERE tenant_id = %s AND revision_id = %s",
                             (txn.tenant_id, control)).fetchone() is None:
             principal = entry["request_binding"]["principal"]
+            if state["mode"] == "language_tag":
+                _apply_language_tag(txn, state)
             _control(txn, state, principal, control, self.kind)
             if self.kind != "redaction":
                 release.fence(txn, [state["scope_id"]], principal)
@@ -491,6 +536,25 @@ class Barrier:
             release.wait_for_senders(self.committer, cutoff)
 
 
+def _generation(conn, tenant, target, span):
+    row = conn.execute(
+        "SELECT analysis_generation FROM canonical.span"
+        " WHERE tenant_id=%s AND revision_id=%s AND span_no=%s", (tenant, target, span)).fetchone()
+    return None if row is None else row[0]
+
+
+def _apply_language_tag(txn, state):
+    tag = state["language_tag"]
+    txn.conn.execute(
+        "UPDATE canonical.span SET language_detection = coalesce(language_detection,"
+        " jsonb_build_object('tag', language, 'script', script, 'confidence', language_confidence::text)),"
+        " language=%s, script=coalesce(%s, script), language_confidence=NULL, language_corrected=true,"
+        " language_deferred=NULL, language_retry_at=NULL,"
+        " analysis_generation=%s WHERE tenant_id=%s AND revision_id=%s AND span_no=%s"
+        " AND analysis_generation < %s",
+        (tag["tag"], tag.get("script"), tag["generation"], txn.tenant_id, state["target"], tag["span"], tag["generation"]))
+
+
 def _row(txn, table, revision):
     with txn.conn.cursor(row_factory=dict_row) as cur:
         row = cur.execute(f"SELECT * FROM canonical.{table} WHERE tenant_id = %s AND revision_id = %s",
@@ -502,8 +566,9 @@ def _row(txn, table, revision):
 
 def _copy_spans(txn, target, revision, offsets):
     number = 0
-    for start, end, cls, language, script, confidence, notation, span in txn.conn.execute(
-            "SELECT byte_start, byte_end, source_class, language, script, language_confidence, notation, span_no"
+    for start, end, cls, language, script, confidence, notation, span, deferred in txn.conn.execute(
+            "SELECT byte_start, byte_end, source_class, language, script, language_confidence, notation, span_no,"
+            " language_deferred"
             " FROM canonical.span WHERE tenant_id = %s AND revision_id = %s ORDER BY span_no",
             (txn.tenant_id, target)):
         for new, new_end, old in offsets:
@@ -512,7 +577,7 @@ def _copy_spans(txn, target, revision, offsets):
                 txn.insert("span", {"revision_id": revision, "span_no": number, "byte_start": new + lo - old,
                                     "byte_end": new + hi - old, "source_class": cls, "language": language,
                                     "script": script, "language_confidence": confidence, "notation": notation,
-                                    "origin_ref": f"{target}:{span}"})
+                                    "origin_ref": f"{target}:{span}", "language_deferred": deferred})
                 number += 1
 
 

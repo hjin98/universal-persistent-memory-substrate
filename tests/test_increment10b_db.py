@@ -591,7 +591,7 @@ class RoundOneA(EmbeddingCase):
                 np.testing.assert_array_equal(before, vectors[first])
                 self.assertIn(second, vectors)
 
-    def test_CH2_C07_overlong_rendering_is_reported_and_other_vectors_publish(self):
+    def test_CH2_C07_overlong_rendering_windows_and_other_vectors_publish(self):
         first = self.capture_text("He fixed it yesterday.")
         second = self.capture_text("An independent original vector.")
         render = self.envelope(self.ok(
@@ -601,12 +601,11 @@ class RoundOneA(EmbeddingCase):
                     "link_ref": first, "basis": "Author context"}]))["result"]["revision_id"]
         seg = self.build(tier="A", embedding_version=2)
         physical = [loc for loc, _ in self.rows(embedding.VERSIONS[2], physical=True)]
-        self.assertNotIn(render, {loc.rendering for loc in physical})
+        self.assertGreater(sum(loc.rendering == render for loc in physical), 1)
         self.assertTrue({first, second} <= {loc.revision for loc in physical})
         coverage, = self.sql("SELECT output_coverage FROM canonical.processing WHERE output_ref = %s",
                              (seg.identity,))[0]
-        self.assertEqual(coverage["unprocessed"],
-                         [{"revision_id": render, "chunk_no": 0, "reason": "embedding_input_too_long"}])
+        self.assertEqual(coverage["unprocessed"], [])
 
     def test_CH2_C08_served_worker_fields_match_manifest_and_processor_hash(self):
         revision = self.capture_text("A version one input.")

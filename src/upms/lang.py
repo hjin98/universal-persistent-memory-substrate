@@ -47,6 +47,7 @@ still round either way (about one span in 10^9).
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import re
 import unicodedata
@@ -56,6 +57,16 @@ from functools import lru_cache
 THRESHOLD = 0.8
 PILOT = ("en", "zh")
 DETECTOR = "lingua-language-detector " + importlib.metadata.version("lingua-language-detector")
+
+
+@lru_cache(maxsize=1)
+def binding():
+    """The local detector binary includes its model data. Hash it without loading the processor."""
+    dist = importlib.metadata.distribution("lingua-language-detector")
+    model = next(path for path in dist.files if path.parts[0] == "lingua" and path.suffix == ".so")
+    with dist.locate_file(model).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {"identity": "upms.lang", "version": DETECTOR, "model_hash": digest, "endpoint": "local"}
 
 
 @dataclass(frozen=True)
