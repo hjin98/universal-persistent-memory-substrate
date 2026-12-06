@@ -1,7 +1,7 @@
 """Increment 16c-8a cases through the canonical and send owners."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -20,7 +20,7 @@ import psycopg
 from psycopg import sql
 
 from upms import archive, authz, capture, config, crypto, deletion, delivery, e2, embedding, eq, lang, lexical, mcp
-from upms import release, search, tokens
+from upms import overview, release, search, sessions, tokens
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD
@@ -33,10 +33,11 @@ from .test_coordination import CoordinationCase
 from .test_increment11a_db import SearchCase
 from .test_increment16c_db import BatchFixture
 from .test_increment10b import MODEL_DIR
+from .test_lifecycle import LifecycleCase
 from .test_skeleton import FakeClient
 
 
-class CaptureTime(CoordinationCase):
+class CaptureTime(LifecycleCase):
     adapter = True
 
     def test_V3_adapter_time_precision_and_commit_filter(self):
@@ -78,6 +79,94 @@ class CaptureTime(CoordinationCase):
             " WHERE revision_id=%s", (revision,))
         self.assertEqual((time, precision), (observed, "exact"))
         self.assertNotEqual(time, committed)
+
+    def test_V3_r2_database_rejects_inconsistent_observation_precision(self):
+        revision = self.turn(role="user", frame={"time": "unknown"})["revision_id"]
+        stamp = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+            for observed, precision in ((None, "exact"), (stamp, "unknown")):
+                with self.subTest(precision=precision):
+                    with self.assertRaises(psycopg.errors.CheckViolation,
+                                           msg="r2_reason=invalid_observation_pair_accepted") as failure:
+                        conn.execute("UPDATE canonical.event SET observed_at=%s,observed_precision=%s WHERE revision_id=%s",
+                                     (observed, precision, revision))
+                    self.assertEqual(failure.exception.diag.constraint_name, "event_observed_time_precision")
+            for precision in ("exact", "day", "interval"):
+                conn.execute("UPDATE canonical.event SET observed_at=%s,observed_precision=%s WHERE revision_id=%s",
+                             (stamp, precision, revision))
+            conn.execute("UPDATE canonical.event SET observed_at=NULL,observed_precision='unknown' WHERE revision_id=%s",
+                         (revision,))
+
+    def test_V3_r2_correction_and_redaction_preserve_their_distinct_time_semantics(self):
+        original = self.turn(role="user", text="An original assessment.", frame={"time": "unknown"})["revision_id"]
+        owner = self.connection("cli")
+        corrected = self.applied("correct", original, conn=owner, replacement="A revised assessment.")["revision_id"]
+        exact = datetime(2026, 10, 20, 8, tzinfo=timezone.utc)
+        for timestamp, precision in ((None, "unknown"), (exact, "exact")):
+            frame = {"time": timestamp.isoformat() if timestamp is not None else "unknown"}
+            source = self.turn(role="user", text="A limited record.", frame=frame)["revision_id"]
+            kept = self.applied("redact", source, conn=owner,
+                                remove_spans=[{"byte_start": 2, "byte_end": 9}])["revision_id"]
+            self.assertEqual(self.sql("SELECT observed_at,observed_precision FROM canonical.event WHERE revision_id=%s",
+                                      (kept,)), [(timestamp, precision)], "r2_reason=redaction_changed_observation")
+        self.assertEqual(self.sql("SELECT observed_at=committed_at,observed_precision FROM canonical.event"
+                                  " WHERE revision_id=%s", (corrected,)), [(True, "exact")],
+                         "r2_reason=correction_kept_observation_precision")
+
+    def recent_event_lines(self):
+        owner = self.connection("cli")
+        seen, args = {}, {"level": "L1", "detail": "full"}
+        for _ in range(30):
+            page = json.loads(self.send(owner, "get_overview", **args)["result"])
+            for line in page["lines"]:
+                if line.get("kind") == "captured_turn":
+                    seen.update((source["revision_id"], line) for source in line["sources"])
+            if not page.get("continuation_token"):
+                return seen
+            args["continuation_token"] = page["continuation_token"]
+        self.fail("r2_reason=overview_continuation_not_exhausted")
+
+    def test_V3_r2_overview_commit_recency_and_expiry_keep_observed_time_and_precision(self):
+        start = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+        clock = start
+        begin = self.inst.committer._begin
+
+        def allocate(conn):
+            position, _ = begin(conn)
+            return position, clock
+
+        cases = (({"time": start.isoformat()}, start, "exact"), ({"time": "unknown"}, None, "unknown"),
+                 ({}, None, "unknown"), ({"time": (start - timedelta(days=10)).isoformat()},
+                                         start - timedelta(days=10), "exact"),
+                 ({"time": (start + timedelta(days=365)).isoformat()}, start + timedelta(days=365), "exact"))
+        with (patch.object(self.inst.committer, "_begin", side_effect=allocate),
+              patch.object(overview, "datetime", wraps=datetime) as read_clock):
+            read_clock.now.side_effect = lambda zone: clock
+            refs = {self.turn(role="user", text="A recorded observation.", frame=frame)["revision_id"]:
+                    (observed, precision) for frame, observed, precision in cases}
+            self.inst.projection.drain_ready(128)
+            lines = self.recent_event_lines()
+            self.assertTrue(refs.keys() <= lines.keys(), "r2_reason=overview_dropped_recent_commits")
+            for ref, (observed, precision) in refs.items():
+                self.assertEqual((lines[ref]["time"], lines[ref]["time_precision"]),
+                                 (observed.isoformat() if observed is not None else None, precision),
+                                 "r2_reason=overview_lost_observation_precision")
+            stored = "SELECT count(*) FROM serving.hub_line WHERE handle=ANY(%s)"
+            self.assertEqual(self.sql(stored, (list(refs),)), [(5,)], "r2_reason=projection_dropped_recent_commits")
+            clock = start + timedelta(days=7, seconds=1)
+            fresh = self.turn(role="user", frame={"time": "unknown"})["revision_id"]
+            self.inst.projection.drain_ready(128)
+            after = self.recent_event_lines().keys()
+            self.assertTrue(fresh in after and not (refs.keys() & after), "r2_reason=overview_retained_expired_commits")
+            self.assertEqual(self.sql(stored, (list(refs),)), [(0,)], "r2_reason=projection_retained_expired_commits")
+
+    def test_S8_r2_overview_has_no_user_visible_late_objection_history(self):
+        self.turn(role="user", text="A line for the orientation projection.")
+        self.inst.projection.drain_ready(128)
+        lines = self.recent_event_lines()
+        self.assertTrue(lines)
+        self.assertNotIn("late_objection_delta", json.dumps(list(lines.values())),
+                         "r2_reason=overview_exposed_late_objection_history")
 
     def test_FRAME1_mcp_note_frame_ignores_speaker_addressee_and_task_claims(self):
         revision = self.note(text="Speaker: Alice. Addressee: Bob. Task: invent authority.")["result"]["revision_id"]
@@ -231,6 +320,23 @@ class CanonicalProtection(BatchFixture):
         self.assertIn(before, actual)
         self.assertNotIn(after, actual)
 
+    def test_V26_r2_core_role_cannot_overwrite_existing_fork_membership(self):
+        parent, fork = self.connection("mcp"), self.connection("mcp")
+        for connection, name, fields in ((parent, "v26-r2-parent", {}),
+                                         (fork, "v26-r2-fork", {"forked_from_key": "v26-r2-parent"})):
+            opened = self.ok(connection, "session_open", request_id=new_id(), session_key=name,
+                             integration={"name": "fixture", "build": "fixture"}, **fields)
+            self.assertEqual(opened["outcome"], "committed")
+        (join, group), = self.sql("SELECT from_position,group_id FROM canonical.session_group_history WHERE session_id=%s",
+                                  (fork.session_id,))
+        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+            self.assertEqual(sessions.group_of(conn, fork.session_id, join, self.tenant), group)
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg="r2_reason=membership_mutable_in_place"):
+                conn.execute("UPDATE canonical.session_group_history SET group_id=%s WHERE session_id=%s",
+                             ("session:" + fork.session_id, fork.session_id))
+            self.assertIsNone(sessions.group_of(conn, fork.session_id, join - 1, self.tenant))
+            self.assertEqual(sessions.group_of(conn, fork.session_id, join, self.tenant), group)
+
     def test_V64_mcp_deletion_preview_writes_json_and_rendering(self):
         with self.mcp_server() as (server, stream):
             target = self.own("A record to preview for deletion.", conn=server.client.conn)
@@ -310,6 +416,31 @@ class CanonicalProtection(BatchFixture):
 
 
 class DerivedCustody(SearchCase):
+    def test_W23_r2_both_single_tag_spans_each_hold_both_query_words(self):
+        # Proposed W-23 reading. Supply one tag per span at the detector
+        # boundary. Both query words must still match in each individual span.
+        query = "部署 deployment"
+
+        def capture_span(text, language, script):
+            tag = lang.TaggedSpan(0, len(text.encode()), language, script, 1.0)
+            with patch.object(lang, "tag", return_value=[tag]):
+                return self.capture_text(text)
+
+        en = capture_span(query + " readiness", "en", "Latn")
+        zh = capture_span(query + " 检查", "zh", "Hans")
+        partial = {capture_span("部署", "zh", "Hans"), capture_span("deployment", "en", "Latn")}
+        with patch.object(lang, "tag", return_value=[lang.TaggedSpan(0, 7, "zh", "Hans", 1.0),
+                                                    lang.TaggedSpan(7, len(query.encode()), "en", "Latn", 1.0)]):
+            partial.add(self.capture_text(query))
+        self.assertIsNotNone(self.build())
+        self.assertCountEqual(self.sql("SELECT revision_id,language FROM canonical.span WHERE revision_id=ANY(%s)",
+                                       ([en, zh],)), [(en, "en"), (zh, "zh")])
+        envelope, rendered, _ = self.search(query_text=query)
+        self.assertEqual(envelope["status"], "complete")
+        exact = set(rendered["groups"]["exact"])
+        self.assertTrue({en, zh} <= exact, "r2_reason=not_all_lexical_routes_matched")
+        self.assertFalse(exact & partial, "r2_reason=query_words_matched_across_spans")
+
     def test_T111_tagged_e2_exists_but_does_not_reach_reader_and_note_keeps_writer_tags(self):
         privileged = self.mcp
         ordinary = self.session()
@@ -795,7 +926,7 @@ def scan_files(case, root, needles):
                 for block in iter(lambda: stream.read(1 << 20), b""):
                     data = tail + block
                     case.assertFalse(any(needle in data for needle in needles),
-                                     "fixture material persisted to a file")
+                                     "r2_reason=fixture_material_persisted_to_file")
                     tail = data[-overlap:]
         except FileNotFoundError:
             continue
@@ -841,9 +972,12 @@ class CrashStorage(test_restore_assembly.ProcessFixture, unittest.TestCase):
 
     def assert_held_then_kill(self, needles):
         self.await_line(self.proc, (f"failpoint name={self.armed}".encode(),))
-        scan_files(self, self.root, needles)
-        self.proc.kill()
-        self.assertEqual(self.proc.wait(20), -9)
+        try:
+            scan_files(self, self.root, needles)
+        finally:
+            self.proc.kill()
+            self.proc.wait(20)
+        self.assertEqual(self.proc.returncode, -9)
         stderr = self.proc.stderr.read()
         self.assertFalse(any(needle in stderr for needle in needles))
         scan_files(self, self.root, needles)
@@ -879,6 +1013,7 @@ finally:
         self.restart("segment.mid_publish")
         with self.client() as client:
             revision = self.capture(client, marker)
+            self.capture(client, "SyntheticCobaltMcpCustody")
         (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (revision,))
         with self.worker(scope) as process:
             try:

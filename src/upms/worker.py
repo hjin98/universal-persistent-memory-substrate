@@ -25,6 +25,9 @@ from .process import disable_dumps
 from .resources import Processing
 
 
+LEASE_RENEWAL_MARGIN = 15
+
+
 class _LeaseWatchdog:
     """One independent deadline watcher per stage, including blocked store and SQL calls."""
 
@@ -197,6 +200,9 @@ class Worker:
                 continue
             unit_lease = None
             try:
+                if index_lease.deadline - self.clock() < LEASE_RENEWAL_MARGIN:
+                    index_lease = self._lease()
+                    watchdog.hold(index_lease)
                 unit_lease = self._lease(unit)
                 watchdog.hold(index_lease, unit_lease)
                 text = lexical.payload(self.store, self.tenant, spans[0].payload_ref, unit_lease, self.clock)
@@ -209,7 +215,7 @@ class Worker:
             for span in spans:
                 attempt = type(builder)(segment)
                 try:
-                    if self.clock() >= index_lease.deadline:
+                    if index_lease.deadline - self.clock() < LEASE_RENEWAL_MARGIN:
                         index_lease = self._lease()
                     watchdog.hold(index_lease, unit_lease)
                     if fields is None:
@@ -230,9 +236,7 @@ class Worker:
                     builder.span_count += 1
             del text, unit_lease
             watchdog.hold(index_lease)
-        if self.clock() >= index_lease.deadline:
-            del index_lease
-            watchdog.hold()
+        if index_lease.deadline - self.clock() < LEASE_RENEWAL_MARGIN:
             index_lease = self._lease()
             watchdog.hold(index_lease)
         parts = builder.seal(self.tenant, index_lease.use(self.clock))
@@ -308,7 +312,7 @@ class Worker:
                                         (span.revision == unit and span.number >= owner[1]
                                          and span.ref not in broken)]
                             break
-                        if key.deadline - self.clock() < 15:
+                        if key.deadline - self.clock() < LEASE_RENEWAL_MARGIN:
                             key = self._lease()
                         check()
                         vector = model.passage(text, channel, headings, version)
@@ -354,7 +358,7 @@ class Worker:
             nonlocal unit_lease, source_lease
             unit_lease.use(self.clock)
             source_lease.use(self.clock)
-            if min(unit_lease.deadline, source_lease.deadline) - self.clock() < 15:
+            if min(unit_lease.deadline, source_lease.deadline) - self.clock() < LEASE_RENEWAL_MARGIN:
                 unit_lease = self._lease(unit)
                 source_lease = unit_lease if original == unit else self._lease(original)
             watchdog.hold(unit_lease, source_lease, segment_key())

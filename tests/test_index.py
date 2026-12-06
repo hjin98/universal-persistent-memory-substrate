@@ -266,6 +266,7 @@ class Connection:
 
 span = lexical.Span("revision", 0, 1, "revision:digest:run", 0, 1, "en", "Latn")
 with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection())), \
+        patch.object(worker, "LEASE_RENEWAL_MARGIN", 0.75), \
         patch.object(lexical, "spans", return_value=[span]):
     try:
         CheckedWorker("tenant", None, Store(), Client()).build("scope", "rebuild")

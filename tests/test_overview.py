@@ -740,10 +740,11 @@ class LineLogic(unittest.TestCase):
     def test_T64_V39_event_locator_versus_eligible_class_quote(self):
         at = datetime(2026, 1, 1, tzinfo=timezone.utc)
         for classes in (["R"], ["M", "R"], ["M", "X"]):
-            fields = overview.event_fields("agent_note", at, "session", classes, "source text")
-            self.assertEqual(fields, {"kind": "agent_note", "time": at.isoformat(), "author": "session"})
+            fields = overview.event_fields("agent_note", at, "exact", "session", classes, "source text")
+            self.assertEqual(fields, {"kind": "agent_note", "time": at.isoformat(), "time_precision": "exact",
+                                      "author": "session"})
         for classes in (["A"], ["M"], ["A", "M"]):
-            self.assertEqual(overview.event_fields("agent_note", at, "session", classes, "source text")["excerpt"],
+            self.assertEqual(overview.event_fields("agent_note", at, "exact", "session", classes, "source text")["excerpt"],
                              "source text")
 
     def test_V13_line_build_unions_all_sources_and_marks_staleness(self):
