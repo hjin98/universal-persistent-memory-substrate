@@ -23,7 +23,7 @@ from dataclasses import dataclass, field, replace
 
 import psycopg
 
-from . import analyzer, authz, capture, checkpoint, coordination, embedding, eq, escalation, index, lexical, rendering, similarity, tokens
+from . import analyzer, authz, capture, checkpoint, coordination, e2, embedding, eq, escalation, index, lexical, rendering, similarity, tokens
 from . import restore_coverage
 from .delivery import DATA_NOTICE, Content, NothingFits, render
 from .errors import UpmsError
@@ -821,7 +821,7 @@ class Coordinated:
     scope: str
     kind: str
     status: str
-    key_id: str
+    key: coordination.Key
     text: str
     position: int
     committed_at: object
@@ -893,7 +893,7 @@ def _coordination_population(conn, committer, caller, scopes, filters, bound, ou
             out.unavailable_records += 1
             continue
         text = "\n".join([*key.labels.values(), key.identifier, value])
-        found.append(Coordinated(revision, scope, kind, status, key_id, text, position, at, list(classes)))
+        found.append(Coordinated(revision, scope, kind, status, key, text, position, at, list(classes)))
     else:
         # The scan's last check, at its end, whatever rows came last: a deadline the readable work
         # passed is reported the same whether or not hidden rows followed it to a 256th-row check,
@@ -1052,9 +1052,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                                        note)
     out.coordination = {r.revision: r for r in records}
     out.population_records = len(records)
-    if records and any(_has_structural(m.predicate) for m in compiled.members):
-        # Structural atoms do not reach coordination records (I-208): their outcome there is
-        # unknown, so no absence is stated over them (N-5).
+    structural = {m.name: e2.structural_kinds(m.predicate) for m in compiled.members}
+    if records and any(kinds - {"key"} for kinds in structural.values()):
+        # Other structural atoms have no coordination representation. Preserve the
+        # unevaluated part even when a formula can establish a positive match.
         out.complete = False
         out.skipped.append({"route": "structural", "scope": None, "part": "coordination records",
                             "spans": None, "reason": "structural_atom_not_evaluated"})
@@ -1088,6 +1089,8 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
     plans, stopped_early, budget_block = {}, False, None
     lexical_plans = {m.name: lexical.compile_plan(m.predicate, "und") for m in compiled.members
                      if m.group == "lexical" and not _has_structural(m.predicate)}
+    key_plans = {m.name: e2.compile_plan(m.predicate, "und", None) for m in compiled.members
+                 if "key" in structural[m.name]}
 
     def remaining(start):
         rest = [item for blk in blocks[start:] for item in blk]
@@ -1158,9 +1161,10 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                     for fact in facts:
                         hit.spans[ref].append({**fact, "route": member.group, "member": member.name})
                     hit.members.setdefault(member.name, 0.0)
-            if member.name in lexical_plans:
+            if member.name in lexical_plans or member.name in key_plans:
+                unavailable = {}
                 for number, record in enumerate(coordinated):
-                    if number % 256 == 0 and budget_only() is not None:
+                    if (member.name in key_plans or number % 256 == 0) and budget_only() is not None:
                         # Checked like the routes' spans (R3-8): the rest of the block is unsearched.
                         out.complete = False
                         note("work_budget")
@@ -1171,13 +1175,31 @@ def execute(conn, committer, jobs, caller, request: Request, compiled: Compiled,
                         if budget_block is None:
                             budget_block = index_of_block
                         break
-                    if _coordination_match(record, lexical_plans[member.name]):
+                    def match_key(value):
+                        try:
+                            return e2.coordination_key(conn, jobs, record.key, value)
+                        except UpmsError:
+                            scope = record.key.scope
+                            unavailable.setdefault(scope, set()).add(record.revision)
+                            return None
+
+                    if member.name in key_plans:
+                        matched, key_facts = e2.coordination_formula(
+                            key_plans[member.name].root, lambda plan: _coordination_match(record, plan), match_key)
+                    else:
+                        matched, key_facts = _coordination_match(record, lexical_plans[member.name]), ()
+                    if matched:
                         hit = found(record.revision, record.scope, (record.position, record.revision, record.revision))
                         hit.spans.setdefault((record.revision, 0), []).append(
-                            {"route": "lexical", "member": member.name, "via": "original",
+                            {"route": member.group, "member": member.name, "via": "original",
                              "representation": "coordination", "revision": record.revision, "span": None,
-                             "match_ranges": (), "assessments": []})
+                             "match_ranges": (), "assessments": [],
+                             **({"kind": "key"} if key_facts else {})})
                         hit.members.setdefault(member.name, 0.0)
+                for scope, revisions in unavailable.items():
+                    out.complete = False
+                    out.skipped.append({"route": member.name, "scope": scope, "part": "coordination keys",
+                                        "spans": None, "records": len(revisions), "reason": "index_key"})
         if budget_block is not None:
             lowest += [keyed(out.spans[ref]) for ref in undecided if ref in out.spans]
             stopped_early = True
@@ -1795,6 +1817,8 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         token = tokens.verify(server_key, continuation, kind="continuation", tenant=tenant,
                               principal=caller.principal, bind=caller.session_id)
         page = token.extra or {}
+        if args.get("plan_ref") is not None and args["plan_ref"] != page.get("p"):
+            raise UpmsError("position_unsatisfied", reason="token")
         mark = page.get("c")
         if (page.get("op") != "search" or not all(type(page.get(k)) is int and page[k] >= 0 for k in ("e", "s", "n"))
                 or not (mark is None or (isinstance(mark, list) and len(mark) == 3 and type(mark[0]) is int
@@ -1815,7 +1839,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
         if floor is not None and floor.position > bound:
             raise UpmsError("position_unsatisfied", reason="restart_required", reached=tokens.issue(
                 server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
-                scopes=list(token.scopes), position=bound))
+                scopes=list(token.scopes), position=bound, compact=True))
         start, answered, expected, unknown = (page["e"], page["s"]), page["n"], page.get("f"), page.get("u", False)
         cursor = tuple(page["c"]) if page.get("c") is not None else None
         first_block, owed, unserved, partial = page.get("b"), "q" in page, "x" in page, "y" in page
@@ -1856,7 +1880,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
                 if floor.position > reached:
                     raise UpmsError("position_unsatisfied", reached=tokens.issue(
                         server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
-                        scopes=sorted(scopes), position=reached))
+                        scopes=sorted(scopes), position=reached, compact=True))
             refined = _refined(conn, tenant, caller, args.get("refines_plan"))
             extra = dict(inherited or {})
             if refined is not None:
@@ -1963,7 +1987,7 @@ def search(delivery, jobs, server_key, *, caller, connection_id, process_id, arg
             if floor is not None and floor.position > reached:
                 raise UpmsError("position_unsatisfied", reached=tokens.issue(
                     server_key, kind="snapshot", tenant=tenant, principal=caller.principal,
-                    scopes=sorted(outcome.scopes), position=reached))
+                    scopes=sorted(outcome.scopes), position=reached, compact=True))
             try:
                 outcome.capture_gaps = _capture_gaps(conn, tenant, caller, outcome, deadline)
             except MetadataBudget:
@@ -2306,7 +2330,9 @@ def _page_texts(conn, jobs, outcome, exact, proposals, sizer):
     for hit in exact:
         record = outcome.coordination.get(hit.revision)
         if record is not None:
-            texts[hit.revision] = _cut(record.text.split("\n")[-1], sizer, EXCERPT_TOKENS)
+            key_match = any(fact.get("kind") == "key" for facts in hit.spans.values() for fact in facts)
+            body = record.key.identifier if key_match else record.text.split("\n")[-1]
+            texts[hit.revision] = _cut(body, sizer, EXCERPT_TOKENS)
             continue
         ref = _selected(hit)
         span = outcome.spans[ref]

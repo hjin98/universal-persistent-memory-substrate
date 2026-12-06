@@ -936,9 +936,9 @@ class AuditSearchWindows(test_increment11e_db.RetrievalFixture):
         self.build(tier="A")
         result, _ = self.visible_search(word(), routes={"lexical": "key:" + key["key_id"]},
                                         consequence_class="explanation")
-        self.assertEqual(result["groups"]["exact"], [])
-        self.assertTrue(any(part["reason"] == "structural_atom_not_evaluated"
-                            for part in result["coverage"]["execution"]["skipped"]))
+        self.assertEqual(result["groups"]["exact"], [key["revision_id"]])
+        self.assertFalse(any(part["reason"] == "structural_atom_not_evaluated"
+                             for part in result["coverage"]["execution"]["skipped"]))
         self.assertIsNone(result["absence"])
         result, _ = self.visible_search("I you", consequence_class="explanation")
         self.assertEqual(result["plan"]["routes"], [{"member": "similarity", "group": "similarity", "k": 50}])

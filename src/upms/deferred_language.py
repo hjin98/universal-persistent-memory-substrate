@@ -24,7 +24,7 @@ JOIN LATERAL (
     ORDER BY revision_no DESC LIMIT 1
 ) q ON true
 WHERE r.tenant_id = %s AND s.containment IS NULL AND c.eligible_processors ? %s
-  AND q.reviewed_language_binding = %s AND cardinality(r.restriction_tags) = 0
+  AND q.reviewed_language_binding = %s
   AND NOT EXISTS (SELECT 1 FROM canonical.inactive_revision i
                   WHERE (i.tenant_id,i.revision_id) = (r.tenant_id,r.revision_id))
   AND NOT EXISTS (SELECT 1 FROM canonical.tombstone t
@@ -44,11 +44,11 @@ class Job:
 
 
 def _pending(conn, tenant, binding, revision=None):
+    eligible = _PENDING + " AND cardinality(r.restriction_tags) = 0"
+    bindings = (tenant, capture.LANGUAGE_PROCESSOR, Jsonb(binding))
     if revision is None:
-        return conn.execute(_PENDING + " ORDER BY r.commit_position, r.revision_id LIMIT 1",
-                            (tenant, capture.LANGUAGE_PROCESSOR, Jsonb(binding))).fetchone()
-    return conn.execute(_PENDING + " AND r.revision_id=%s",
-                        (tenant, capture.LANGUAGE_PROCESSOR, Jsonb(binding), revision)).fetchone()
+        return conn.execute(eligible + " ORDER BY r.commit_position, r.revision_id LIMIT 1", bindings).fetchone()
+    return conn.execute(eligible + " AND r.revision_id=%s", (*bindings, revision)).fetchone()
 
 
 def _spans(conn, tenant, revision):
@@ -120,6 +120,10 @@ def run_once(jobs, processing, hook):
             if _pending(txn.conn, tenant, binding, revision) != target:
                 return None
             spans = _spans(txn.conn, tenant, revision)
+            excluded = txn.conn.execute(
+                _PENDING + " AND r.home_scope=%s AND cardinality(r.restriction_tags) > 0"
+                " ORDER BY r.commit_position, r.revision_id",
+                (tenant, capture.LANGUAGE_PROCESSOR, Jsonb(binding), scope))
             manifest = new_id()
             txn.insert("input_manifest", {"manifest_id": manifest, "processor_identity": capture.LANGUAGE_PROCESSOR,
                                           "versions": binding, "snapshot_position": txn.position - 1,
@@ -127,7 +131,10 @@ def run_once(jobs, processing, hook):
                                                            "review_revision": review}],
                                           "input_revisions": [{"revision_id": revision, "source_classes": classes,
                                                                "restriction_tags": []}],
-                                          "input_coverage": {"spans": [[n, generation] for n, _, _, generation in spans]}})
+                                          "input_coverage": {
+                                              "spans": [[n, generation] for n, _, _, generation in spans],
+                                              "excluded": [{"revision_id": row[0], "reason": "processor_ineligible"}
+                                                           for row in excluded]}})
             job = Job(target, spans, manifest, txn.committed_at)
             _record(txn, job, "uncertain")
             return job
