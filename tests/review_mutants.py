@@ -6022,7 +6022,7 @@ MUTANTS += [
      [("        grow_retrieval(room - hub_size)", "        grow_retrieval(room - room // 4)")],
      ["test_X21_retrieval_reuses_a_small_hub_share_in_the_packer"]),
     ("c16c8c_context_hub_no_reuse", "X21: the hub reuses retrieval's unused share", "upms/overview.py",
-     [("        if hub_size <= hub_quota or hit_start >= len(hits):", "        if hub_size <= hub_quota:")],
+     [("        if hub_size <= hub_quota or hit_end >= len(hits):", "        if hub_size <= hub_quota:")],
      ["test_X21_get_context_splits_its_bound_and_reuses_the_unused_share"]),
     ("c16c8c_reused_hub_line_costs_a_hit", "X21: hub lines reusing retrieval's share yield before a hit",
      "upms/overview.py",
@@ -6079,12 +6079,22 @@ MUTANTS += [
      [("UPDATE canonical.deletion SET state = 'purge_failed', reason_class = %s,\"",
        "UPDATE canonical.deletion SET state = 'purging', reason_class = %s,\"")],
      ["test_T168_injected_rewrite_failure_reports_purge_failed_never_purging"]),
-    ("c16c8c_release_cleanup", "T97: no cleanup job removes old release records", "upms/purge.py",
-     [("    def _retire(self):\n",
-       "    def _retire(self):\n"
-       "        self.committer.internal(lambda txn: txn.conn.execute(\n"
-       "            \"DELETE FROM canonical.release WHERE release_id = (SELECT min(release_id)\"\n"
-       "            \" FROM canonical.release WHERE tenant_id = %s)\", (txn.tenant_id,)))\n")],
+    # Round two (F-A16C8-04): a privileged cleanup job, planted where it could exist without
+    # weakening upms_core's grants (0033 revokes UPDATE and DELETE on releases): a table-owner
+    # function that every maintenance pass's processing record runs, removing releases older than
+    # 90 days by the session's clock. Only the injected clock makes any release that old.
+    ("c16c8c_release_cleanup", "T97: no cleanup job removes old release records",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [(" WHERE s.starelid = 'serving.hub_line'::regclass;\n",
+       " WHERE s.starelid = 'serving.hub_line'::regclass;\n\n"
+       "CREATE FUNCTION canonical.expire_old_releases() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $m$\n"
+       "BEGIN\n"
+       "  DELETE FROM canonical.release r WHERE r.committed_at < now() - interval '90 days'\n"
+       "     AND NOT EXISTS (SELECT 1 FROM canonical.release_right x WHERE x.release_id = r.release_id);\n"
+       "  RETURN NULL;\n"
+       "END $m$;\n"
+       "CREATE TRIGGER expire_old_releases AFTER INSERT ON canonical.processing\n"
+       "  FOR EACH STATEMENT EXECUTE FUNCTION canonical.expire_old_releases();\n")],
      ["test_T97_accelerated_pilot_year_removes_nothing_unrequested_and_reports_growth_by_month"]),
     ("c16c8c_growth_by_capture_day", "T97: storage growth is reported by commit month", "upms/daemon.py",
      [("\"SELECT to_char(r.committed_at AT TIME ZONE 'UTC', 'YYYY-MM'), count(*),\"",
@@ -6098,6 +6108,22 @@ MUTANTS += [
     ("c16c8c_unexplored_hidden", "T159: the final answer lists unexplored parts with sizes", "upms/discover.py",
      [('        if left > 0 or status != "exact":\n', "        if False:\n")],
      ["test_T159_discover_over_the_seeded_environment_prefix_then_narrow_twice"]),
+]
+
+
+
+# Increment 16c-8c round two (Claude), after Astra's review: F-A16C8-01, -03, -04, X24's note.
+MUTANTS += [
+    ("c16c8c_r2_hub_reuse_before_packing", "F-A16C8-01: hub reuse follows the retrieval work left after packing",
+     "upms/overview.py",
+     [("        if hub_size <= hub_quota or hit_end >= len(hits):",
+       "        if hub_size <= hub_quota or hit_start >= len(hits):")],
+     ["test_X21_hub_reuses_what_a_few_hits_leave_after_an_oversized_checkpoint"]),
+    ("c16c8c_r2_selected_tokens_zero", "X24: budget.selected_tokens is the page's memory text, not a constant",
+     "upms/search.py",
+     [('        result["budget"]["selected_tokens"] = _n(memory, sizer.identity)\n',
+       '        result["budget"]["selected_tokens"] = _n(0, sizer.identity)\n')],
+     ["test_X24_every_result_producer_states_every_field_also_after_payload_loss"]),
 ]
 
 

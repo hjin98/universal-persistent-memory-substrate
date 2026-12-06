@@ -869,10 +869,10 @@ def pack(lines, earlier, cp_cut, position, stale, start, expected, detail, level
         grow_hub(hub_quota)
         grow_retrieval(room - hub_size)
         # The hub reuses what retrieval leaves (D4 §10.8: unused share reusable; X21), also after
-        # an oversized checkpoint when no hit is left for this page. Lines taken that way yield
-        # first if the measured page overflows, so reuse never costs retrieval a hit.
+        # an oversized checkpoint once packing has left retrieval no hit to place. Lines taken
+        # that way yield first if the measured page overflows, so reuse never costs a hit.
         quota_end = end
-        if hub_size <= hub_quota or hit_start >= len(hits):
+        if hub_size <= hub_quota or hit_end >= len(hits):
             grow_hub(room - retrieval_size)
 
         fit = None

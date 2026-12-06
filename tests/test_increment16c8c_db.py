@@ -3,7 +3,10 @@ rows, through the real owners. Time is injected; no test sleeps."""
 from __future__ import annotations
 
 import json
+import sys
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Lock
 from unittest.mock import Mock, patch
@@ -375,14 +378,15 @@ def _json_size(sizer, row):
 class ContextShares(test_increment11e_db.RetrievalFixture):
     """X21: the 25%/75% split of get_context's content bound, with the unused share reused."""
 
-    def context(self, server, out, task, detail):
+    def context(self, server, out, task, detail, max_content=None):
+        args = {} if max_content is None else {"max_content": max_content}
         with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)), \
                 patch.object(overview, "time", SCAN_CLOCK):
-            env, body, rendering = self.tool(server, out, "get_context", task_ref=task, detail=detail)
+            env, body, rendering = self.tool(server, out, "get_context", task_ref=task, detail=detail, **args)
         self.assertIsNone(env["error"])
-        self.assertEqual(env["detail"], detail)
-        bound = env["bounds"]["class_limit"]
-        self.assertEqual(bound, 1500)
+        self.assertEqual(env["detail"], detail, {k: env[k] for k in env if k not in ("next_calls",)})
+        self.assertEqual(env["bounds"]["class_limit"], 1500)
+        bound = 1500 if max_content is None else min(1500, max_content)
         # The rendering: the notice, the coverage line, one line per hub line, the retrieval
         # status, one line per hit.
         lines = rendering.split("\n")
@@ -432,6 +436,37 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
                 self.assertGreater(sum(hub), room - max(hub))
                 self.assertGreater(len(hub), 2)
 
+    def test_X21_hub_reuses_what_a_few_hits_leave_after_an_oversized_checkpoint(self):
+        """F-A16C8-01: a mandatory checkpoint over the hub's quarter, then a small nonempty hit set
+        that leaves room. Reuse follows the retrieval work left after packing, so further hub
+        lines come in; the hits are all kept."""
+        server, out, conn = self.mcp_server()
+        needle = word()
+        self.put(f"Synthetic {needle} retrieval source.")      # one hit: a small nonempty set
+        self.build()
+        task = "context-" + word()
+        steps = ["Synthetic next step " + " ".join(word() for _ in range(6))]
+        values = {**fields(task), "objective": needle, "decision_refs": [], "obligation_refs": [],
+                  "artifact_refs": [], "confirmed_work": [], "blockers": [], "open_questions": [],
+                  "next_steps": steps}
+        self.assertIsNone(self.checkpoint(values, conn, declarations=NONE)["error"])
+        for index in range(40):
+            self.put(f"Synthetic hub change {index} {word()} recorded after the checkpoint.")
+        # The index layer projects the checkpoint as its headings; a requested bound of 1,300
+        # makes them exceed the hub's quarter there too (each precondition is asserted below).
+        for layer, maximum in (("excerpt", None), ("index", 1300)):
+            with self.subTest(layer=layer):
+                body, hub, hits, room = self.context(server, out, task, layer, maximum)
+                self.assertEqual(body["lines"][0]["kind"], "task_checkpoint")
+                self.assertGreater(hub[0], room // 4)              # the oversized checkpoint
+                self.assertEqual(len(hits), 1)                      # every hit placed
+                self.assertEqual(body["retrieval"]["omitted"], 0)
+                self.assertLessEqual(sum(hub) + sum(hits), room)
+                self.assertIsNotNone(body["continuation_token"])   # hub lines remain
+                # Further hub lines came in, to within one line of the room the hits left.
+                self.assertGreater(len(hub), 1, (room, hub, hits))
+                self.assertGreater(sum(hub) + sum(hits), room - max(hub[1:]))
+
     def test_X21_retrieval_reuses_a_small_hub_share_in_the_packer(self):
         rows = [overview.Line("line-0", "Hub fixture", "scope", {"value": "small hub"}, ())]
         hit = {"revision_ref": "target", "selected_span": {"span": ["target", 0]},
@@ -460,6 +495,20 @@ VIA = {"original", "extraction", "declaration", "tag", "rendering_insertion"}
 
 
 class SchemaCases(test_increment11e_db.RetrievalFixture):
+    def selected(self, result, *, operation, rendering=None):
+        """X24: budget.selected_tokens is the page's memory text, recounted here from the released
+        page: for search, each excerpt in the JSON (escaped) and in the rendering (D2 §2 C_ref); for
+        expand, the selected rendering (reading I-82). Returns the recount."""
+        if operation == "search":
+            texts = [text for item in result["items"] for text in (item["excerpt"], item.get("original_excerpt"))
+                     if text is not None]
+            expected = sum(self.sizer.count(text) + self.sizer.count(json.dumps(text, ensure_ascii=False))
+                           for text in texts)
+        else:
+            expected = self.sizer.count(rendering)
+        self.assertEqual(result["budget"]["selected_tokens"]["value"], expected, operation)
+        return expected
+
     def valid(self, result, *, operation):
         """X24: every field of the response schema present, null rather than omitted when empty."""
         from .test_skeleton import COVERAGE_R4, EXACT_FACTS, ITEM_FIELDS, MEMORY_RESULT_TOP
@@ -507,9 +556,10 @@ class SchemaCases(test_increment11e_db.RetrievalFixture):
         items = {}
         result, _ = self.visible_search(needle, consequence_class="explanation", page_size=2,
                                         semantic_text=f"Synthetic {needle} schema event.")
-        pages = 0
+        pages = selected = 0
         while True:
             self.valid(result, operation="search")
+            selected += self.selected(result, operation="search")
             items.update({item["revision_ref"]: item for item in result["items"]})
             pages += 1
             if result["continuation_token"] is None:
@@ -517,12 +567,15 @@ class SchemaCases(test_increment11e_db.RetrievalFixture):
             env, result, _ = self.search(continuation_token=result["continuation_token"])
             self.assertIsNone(env["error"])
         self.assertGreater(pages, 1)
+        self.assertGreater(selected, 0)                     # a constant zero cannot pass
         self.assertTrue({plain, lost, mixed, coordination} <= set(items))
         self.assertEqual((items[coordination]["modality"], items[coordination]["act_state"]), ("commitment", "open"))
         for event in (plain, mixed):
             self.assertEqual((items[event]["modality"], items[event]["act_state"]), (None, None))
         for revision in (plain, mixed):
-            self.valid(json.loads(self.send(self.mcp, "expand", revision=revision)["result"]), operation="expand")
+            reply = self.send(self.mcp, "expand", revision=revision)
+            expanded = self.valid(json.loads(reply["result"]), operation="expand")
+            self.assertGreater(self.selected(expanded, operation="expand", rendering=reply["content"]), 0)
         # The spans of one revision are disjoint and cover its payload.
         spans = self.sql("SELECT byte_start, byte_end FROM canonical.span WHERE revision_id = %s ORDER BY span_no",
                          (mixed,))
@@ -534,6 +587,7 @@ class SchemaCases(test_increment11e_db.RetrievalFixture):
         self.assertTrue(self.inst.store.remove(lost))
         result, text = self.visible_search(needle, consequence_class="explanation", page_size=30)
         self.valid(result, operation="search")
+        self.selected(result, operation="search")
         item, = [item for item in result["items"] if item["revision_ref"] == lost]
         self.assertIn(lost, result["groups"]["exact"] + [ref.split(":")[0] for ref in result["groups"]["similarity_only"]])
         self.assertEqual(item["exact_facts"]["source_integrity"], "unavailable")
@@ -858,7 +912,41 @@ class SweepWindows(test_increment11e_db.RetrievalFixture):
         self.assertAlmostEqual(windows[1]["sweep_share"], windows[1]["sweep"] / capacity)
 
 
+# The injected database clock (F-A16C8-03). Every SQL time function a UPMS session calls without a
+# schema (now, clock_timestamp, statement_timestamp, transaction_timestamp) resolves through the
+# database's search_path to these, which add the test's shift to the server's own clock. The
+# owners then read the simulated time as they run; nothing is rewritten after the fact. Functions
+# that pin search_path to pg_catalog keep the real clock (none of them reads the time).
+CLOCK_SQL = """
+CREATE SCHEMA upms_testclock;
+CREATE TABLE upms_testclock.shift (one boolean PRIMARY KEY DEFAULT true CHECK (one), by interval NOT NULL);
+INSERT INTO upms_testclock.shift (by) VALUES (interval '0');
+GRANT USAGE ON SCHEMA upms_testclock TO PUBLIC;
+GRANT SELECT ON upms_testclock.shift TO PUBLIC;
+CREATE FUNCTION upms_testclock.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+  AS $$ SELECT pg_catalog.clock_timestamp() + (SELECT by FROM upms_testclock.shift) $$;
+CREATE FUNCTION upms_testclock.statement_timestamp() RETURNS timestamptz LANGUAGE sql STABLE
+  AS $$ SELECT pg_catalog.statement_timestamp() + (SELECT by FROM upms_testclock.shift) $$;
+CREATE FUNCTION upms_testclock.transaction_timestamp() RETURNS timestamptz LANGUAGE sql STABLE
+  AS $$ SELECT pg_catalog.transaction_timestamp() + (SELECT by FROM upms_testclock.shift) $$;
+CREATE FUNCTION upms_testclock.now() RETURNS timestamptz LANGUAGE sql STABLE
+  AS $$ SELECT pg_catalog.now() + (SELECT by FROM upms_testclock.shift) $$;
+"""
+
+
 class PilotYear(test_increment11e_db.RetrievalFixture):
+    """T97 (H1, TE-12). Time is injected into the owners before they run: the database clock every
+    UPMS session reads (commit times, scheduled deletions, hub windows, leases) and the object
+    store's and archive owner's wall clocks. The year runs month by month at D-128's lifecycle ratios,
+    scaled to EVENTS events a month, optionally with one burst of BURST deletions inside one simulated
+    hour."""
+
+    EVENTS = 200            # 1% deleted = 2, 0.5% corrected or redacted = 1 (D-128 ratios)
+    # Profile 0.60 §3.7's burst is 1,000 deletions in an hour. With it the test passed once in
+    # 987 s, 524 s of them the burst (capture 90 s, 1,000 preview-and-confirm requests 326 s inside
+    # one simulated hour, purge 108 s); that is past this suite's few-minute budget, so it is off
+    # here. Set BURST = 1000 to run it.
+    BURST = 0
     LEDGER = {
         "release": "SELECT release_id FROM canonical.release WHERE tenant_id = %s",
         "processing": "SELECT revision_id FROM canonical.processing WHERE tenant_id = %s",
@@ -866,82 +954,196 @@ class PilotYear(test_increment11e_db.RetrievalFixture):
         "tombstone": "SELECT logical_or_revision_id FROM canonical.tombstone WHERE tenant_id = %s",
     }
 
+    @classmethod
+    def setUpClass(cls):
+        from upms.db import migrate as migrations
+
+        real = migrations.migrate
+
+        def migrate_then_clock(dsn, *args, **kwargs):
+            report = real(dsn, *args, **kwargs)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(CLOCK_SQL)
+                name, = conn.execute("SELECT current_database()").fetchone()
+                conn.execute(f'ALTER DATABASE "{name}" SET search_path = upms_testclock, pg_catalog, "$user", public')
+            return report
+
+        # Before the instance opens its first connection, so every session reads the injected clock.
+        with patch.object(migrations, "migrate", migrate_then_clock):
+            super().setUpClass()
+
+    def at(self, when):
+        """Move the injected clocks to ``when``; from there they run at the real rate."""
+        # Seconds only: an interval with days would follow the session's daylight-saving shifts.
+        self.sql("UPDATE upms_testclock.shift SET by = make_interval(secs => extract(epoch FROM"
+                 " %s::timestamptz - pg_catalog.clock_timestamp()))", (when,))
+        self.origin = (when.timestamp(), time.time())
+        now, = self.sql("SELECT clock_timestamp()")[0]
+        self.assertLess(abs(now.timestamp() - when.timestamp()), 60)     # the shadowing is in force
+
+    def wall(self):
+        base, real = self.origin
+        return base + time.time() - real
+
     def maintained(self, mode, **kwargs):
         """An index job through the real worker; purge keeps priority, so a deferred job runs after it."""
         for _ in range(16):
             try:
-                return self.build(mode, **kwargs)
+                segment = self.build(mode, **kwargs)
+                if segment is not None:
+                    self.built.add(segment.identity)
+                return segment
             except UpmsError as error:
+                if error.fields.get("reason") == "index_not_due":
+                    return None                     # nothing new for this tier
                 if error.fields.get("reason") != "purge_priority":
                     raise
                 self.inst.purge.tick()
         self.fail("purge never released the scope")
 
+    def maintenance(self, month):
+        """Every periodic owner the daemon runs, at the simulated time (daemon._purge_deletions,
+        _project_hubs, _expire_staging, _maintenance), then the month's index work."""
+        from upms import capture, lifecycle
+        from upms.index_jobs import APPEND, MERGE, REBUILD
+
+        for _ in range(4):
+            self.inst.purge.tick()
+        self.inst.index_outbox.drain_ready(128)
+        self.inst.projection.run(limit=128)
+        capture.expire_uncommitted(self.inst.committer, self.inst.store)
+        lifecycle.expire_stages(self.inst.logged)
+        self.inst.archives.tick()
+        for tier in ("E1", "E2", "A"):
+            self.maintained(APPEND, tier=tier)
+        if month == 6:
+            for tier in ("E1", "E2", "A"):
+                self.maintained(REBUILD, tier=tier)               # the year's full re-index
+        if month == 9:
+            self.maintained(REBUILD, tier="A", embedding_version=2)   # the year's embedding change
+        try:
+            self.maintained(MERGE)
+        except UpmsError as error:
+            self.assertEqual(error.code, "processing_deferred", error)
+
     def ledger(self):
         return {kind: set(self.sql(query, (self.tenant,))) for kind, query in self.LEDGER.items()}
 
-    def test_T97_accelerated_pilot_year_removes_nothing_unrequested_and_reports_growth_by_month(self):
-        """D-128's lifecycle mix, scaled to 20 events a month: at least 1% deleted and 0.5% corrected
-        or redacted each month, one full re-index and one embedding rebuild in the year. Each month's
-        commits are moved to that month of a simulated year; every maintenance owner runs monthly."""
-        from datetime import datetime, timezone
-        from upms.index_jobs import APPEND, MERGE, REBUILD
+    def retained(self, seen, expected, month):
+        """No release, processing record, ancestry edge or tombstone is removed without a request:
+        both what the test tracked itself and everything seen before must still be there."""
+        current = self.ledger()
+        for kind in self.LEDGER:
+            self.assertTrue(seen[kind] <= current[kind], ("T97 retention", month, kind, len(seen[kind] - current[kind])))
+        releases = {row[0] for row in current["release"]}
+        outputs = {row[0] for row in self.sql("SELECT output_ref FROM canonical.processing WHERE tenant_id = %s",
+                                                (self.tenant,))}
+        edges = {(child, parent) for child, parent, _ in current["ancestry"]}
+        blocked = {row[0] for row in self.sql("SELECT request_id FROM canonical.tombstone WHERE tenant_id = %s",
+                                                (self.tenant,))}
+        for kind, missing in (("release", expected["release"] - releases),
+                              ("processing", expected["processing"] - outputs),
+                              ("ancestry", expected["ancestry"] - edges),
+                              ("tombstone", expected["tombstone"] - blocked)):
+            self.assertEqual(len(missing), 0, ("T97 retention", month, kind))   # counts only: no identifiers in logs
+        return current
 
+    def test_T97_accelerated_pilot_year_removes_nothing_unrequested_and_reports_growth_by_month(self):
+        """A year at an injected clock: each month's workload and maintenance run at that month's
+        simulated time, so records made in January are eleven months old to every December owner.
+        Partial for T97: EVENTS events a month is a ratio-faithful scaling that no accepted text
+        binds as the pilot workload (an owner question); the burst, when on, is added to month 7."""
+        from upms import backup
+        from upms.index_jobs import APPEND
+
+        self.built = set()
+        expected = {"release": set(), "processing": self.built, "ancestry": set(), "tombstone": set()}
         owner = self.connection("cli")
         seen = self.ledger()
-        expected = {}
-        for month in range(1, 13):
-            start = self.sql("SELECT coalesce(max(commit_position), 0) FROM canonical.record WHERE tenant_id = %s",
-                             (self.tenant,))[0][0]
-            texts = [f"Synthetic pilot month {month} event {k} {word()} issue #{month}{k:02d}." for k in range(20)]
-            events = [self.put(text) for text in texts]
-            self.applied_rendering(events[0])
-            self.own(f"Synthetic month {month} note citing an event.",
-                     declarations=[{"kind": "referent", "mention": "event", "referent_ref": events[1]}])
-            self.expand(revision=events[2], task_ref=f"pilot-{month}")
-            self.visible_search(texts[2].split()[6], task_ref=f"pilot-{month}")
-            if month % 2:
-                self.applied("correct", events[4], conn=self.owner, replacement=f"Synthetic correction {month}.")
-            else:
-                self.applied("redact", events[4], conn=self.owner, remove_spans=[{"byte_start": 0, "byte_end": 9}])
-            identity = self.drop([events[3]], self.owner)["deletion_id"]
-            # Monthly maintenance through the real owners: purge, key retirement, indexing, merges.
-            self.finish_purge(identity)
-            for _ in range(4):
-                self.inst.purge.tick()
-            self.maintained(APPEND)
-            if month in (3, 6, 9, 12):
-                self.maintained(APPEND, tier="E2")
-                self.maintained(APPEND, tier="A")
-            if month == 6:
-                for tier in ("E1", "E2", "A"):
-                    self.maintained(REBUILD, tier=tier)               # the year's full re-index
-            if month == 9:
-                self.maintained(REBUILD, tier="A", embedding_version=2)   # the year's embedding change
-            try:
-                self.maintained(MERGE)
-            except UpmsError as error:
-                self.assertEqual(error.code, "processing_deferred", error)
-            when = datetime(2031, month, 15, tzinfo=timezone.utc)
-            self.sql("UPDATE canonical.record SET committed_at = %s WHERE tenant_id = %s AND commit_position > %s",
-                     (when, self.tenant, start))
-            rows = self.sql("SELECT count(*), coalesce(sum(e.payload_bytes), 0) FROM canonical.record r"
-                            " LEFT JOIN canonical.event e USING (tenant_id, revision_id)"
-                            " WHERE r.tenant_id = %s AND r.commit_position > %s", (self.tenant, start))[0]
-            expected[f"2031-{month:02d}"] = rows
-            # Independently: the month retains at least the payloads of its live captured events.
-            live = sum(len(text.encode()) for k, text in enumerate(texts) if k not in (3, 4))
-            self.assertGreaterEqual(rows[1], live)
-            self.assertGreaterEqual(rows[0], 20)
-            current = self.ledger()
-            for kind in self.LEDGER:
-                self.assertTrue(seen[kind] <= current[kind], (month, kind, seen[kind] - current[kind]))
-            seen = current
+        growth = {}
+        timing = {}
+        store_clock = patch.object(self.inst.store, "clock", self.wall)
+        archive_clock = patch.object(backup, "_now", lambda: datetime.fromtimestamp(self.wall(), timezone.utc))
+        with store_clock, archive_clock:
+            for month in range(1, 13):
+                started = time.monotonic()
+                self.at(datetime(2031, month, 1, tzinfo=timezone.utc))
+                start = self.sql("SELECT coalesce(max(commit_position), 0) FROM canonical.record"
+                                 " WHERE tenant_id = %s", (self.tenant,))[0][0]
+                texts = [f"Synthetic pilot month {month} event {k} {word()}." for k in range(self.EVENTS)]
+                events = [self.put(text) for text in texts]
+                for tier in ("E1", "E2", "A"):   # indexing and embedding keep up within the month (D4 §9.2)
+                    self.maintained(APPEND, tier=tier)
+                rendering = self.applied_rendering(events[0])
+                expected["ancestry"].add((rendering, events[0]))      # its edit links the source
+                self.own(f"Synthetic month {month} note citing an event.",
+                         declarations=[{"kind": "referent", "mention": "event", "referent_ref": events[1]}])
+                reply = self.send(self.mcp, "expand", revision=events[2], task_ref=f"pilot-{month}")
+                expected["release"].add(json.loads(reply["result"])["release_record_ref"])
+                envelope, result, _ = self.search(query_text=texts[2].split()[6].rstrip("."), task_ref=f"pilot-{month}")
+                self.assertIsNotNone(result, (month, envelope["status"], envelope.get("recovery_unavailable"),
+                                              envelope["bounds"], envelope["error"]))
+                expected["release"].add(result["release_record_ref"])
+                self.at(datetime(2031, month, 8, tzinfo=timezone.utc))
+                if month % 2:
+                    self.applied("correct", events[4], conn=self.owner, replacement=f"Synthetic correction {month}.")
+                else:
+                    self.applied("redact", events[4], conn=self.owner, remove_spans=[{"byte_start": 0, "byte_end": 9}])
+                deleted = [3, 5]
+                for day, k in zip((10, 20), deleted):          # 1% of the month's events, spread out
+                    self.at(datetime(2031, month, day, tzinfo=timezone.utc))
+                    identity = self.drop([events[k]], self.owner)["deletion_id"]
+                    expected["tombstone"].add(identity)
+                    self.finish_purge(identity)
+                if month == 7 and self.BURST:
+                    timing["burst"] = self.burst(expected)
+                self.at(datetime(2031, month, 28, tzinfo=timezone.utc))
+                self.maintenance(month)
+                end = self.sql("SELECT coalesce(max(commit_position), 0) FROM canonical.record"
+                               " WHERE tenant_id = %s", (self.tenant,))[0][0]
+                # Expected growth by commit position, not by the time the report groups on.
+                growth[f"2031-{month:02d}"] = self.sql(
+                    "SELECT count(*), coalesce(sum(e.payload_bytes), 0) FROM canonical.record r"
+                    " LEFT JOIN canonical.event e USING (tenant_id, revision_id)"
+                    " WHERE r.tenant_id = %s AND r.commit_position > %s AND r.commit_position <= %s",
+                    (self.tenant, start, end))[0]
+                live = sum(len(text.encode()) for k, text in enumerate(texts) if k not in (4, *deleted))
+                self.assertGreaterEqual(growth[f"2031-{month:02d}"][1], live)
+                seen = self.retained(seen, expected, month)
+                timing[month] = round(time.monotonic() - started, 1)
+            # The year has passed for every owner: one more round of maintenance in the next January.
+            self.at(datetime(2032, 1, 15, tzinfo=timezone.utc))
+            self.maintenance(13)
+            seen = self.retained(seen, expected, 13)
+        print(f"\nT97 seconds by month {timing}", file=sys.stderr)
         self.assertTrue(all(seen.values()))
-        self.assertGreater(len(seen["tombstone"]), 11)
-        growth = {row["month"]: (row["records"], row["retained_payload_bytes"])
-                  for row in self.ok(owner, "status")["storage_growth_by_month"]}
-        self.assertEqual({month: growth.get(month) for month in expected}, expected)
+        self.assertEqual(len(expected["tombstone"]), 24 + self.BURST)
+        reported = {row["month"]: (row["records"], row["retained_payload_bytes"])
+                    for row in self.ok(owner, "status")["storage_growth_by_month"]}
+        self.assertEqual({month: reported.get(month) for month in growth}, growth)
+
+    def burst(self, expected):
+        """BURST deletion requests inside one simulated hour, of events indexed earlier that month;
+        every one reaches purged_live."""
+        started = time.monotonic()
+        self.at(datetime(2031, 7, 14, tzinfo=timezone.utc))
+        targets = [self.put(f"Synthetic burst event {k} {word()}.") for k in range(self.BURST)]
+        from upms.index_jobs import APPEND
+        self.maintained(APPEND)
+        captured = time.monotonic()
+        hour = datetime(2031, 7, 15, 9, tzinfo=timezone.utc)
+        self.at(hour)
+        identities = [self.drop([target], self.owner)["deletion_id"] for target in targets]
+        requested = time.monotonic()
+        first, last = self.sql("SELECT min(committed_at), max(committed_at) FROM canonical.deletion"
+                               " WHERE tenant_id = %s AND deletion_id = ANY(%s)", (self.tenant, identities))[0]
+        self.assertGreaterEqual(first, hour)
+        self.assertLess(last - hour, timedelta(hours=1))
+        for identity in identities:
+            self.finish_purge(identity)
+        expected["tombstone"].update(identities)
+        return {"capture": round(captured - started, 1), "requests": round(requested - captured, 1),
+                "purge": round(time.monotonic() - requested, 1)}
 
 
 class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
