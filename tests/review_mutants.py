@@ -6130,21 +6130,40 @@ MUTANTS += [
 ]
 
 
-# Increment 16c-8c round three (Claude), after Astra's second review: F-A16C8R-05 (W-28's record).
+# Increment 16c-8c round three (Claude), after Astra's second review: F-A16C8R-05 (W-28's record). Re-anchored in
+# round four; round three's prose-refusal mutant is retired with the word-list refusal it mutated (F-A16C8T-01).
 MUTANTS += [
     ("c16c8c_r3_claim_shown", "F-A16C8R-05, W-28: the emitted record claims node-loss durability on one node",
      "../tools/study/records.py",
-     [('    return row, "claimed" if synchronized else "unclaimed"\n', '    return row, "claimed"\n')],
-     ["test_W28_one_node_status_and_emitted_record_leave_node_loss_unclaimed"]),
-    ("c16c8c_r3_prose_claim_emitted", "F-A16C8R-05, W-28: a record's prose describes a one-node run as node-loss durable",
-     "../tools/study/records.py",
-     [('    if node_loss != "claimed" and any(_NODE_LOSS.search(text)',
-       '    if False and any(_NODE_LOSS.search(text)')],
+     [('        return "unclaimed", (f"Node-loss durability is not claimed: `upms status` reports',
+       '        return "claimed", (f"Node-loss durability is not claimed: `upms status` reports')],
      ["test_W28_one_node_status_and_emitted_record_leave_node_loss_unclaimed"]),
     ("c16c8c_r3_inconsistent_protection_accepted", "W-28: a replica row without a synchronized replica is recorded",
      "../tools/study/records.py",
-     [("            or synchronized != (row == \"replica\")):", "            ):")],
+     [(' or type(synchronized) is not bool or synchronized != (row == "replica"):',
+       ' or type(synchronized) is not bool:')],
      ["test_W28_claim_follows_the_protection_state_and_refuses_an_inconsistent_one"]),
+]
+
+
+# Increment 16c-8c round four (Claude), after Astra's third review: F-A16C8T-01 (W-28's claim surface).
+MUTANTS += [
+    ("c16c8c_r4_caller_property_kept", "F-A16C8T-01, W-28: a protection record keeps a caller's paraphrased claim",
+     "../tools/study/records.py",
+     [('            raise ValueError("a protection record\'s subject and property are generated from the observed state")\n'
+       '        subject, property = (',
+       '            pass\n        else: subject, property = (')],
+     ["test_W28_paraphrased_claim_refused_and_truthful_limitation_kept"]),
+    ("c16c8c_r4_truthful_limitation_refused", "F-A16C8T-01, W-28: a truthful node-loss limitation is refused by wording",
+     "../tools/study/records.py",
+     [('    final = "gap" if gap else result\n',
+       '    if row is not None and any("node" in text.lower() for text in limitations):\n'
+       '        raise ValueError("node-loss wording")\n    final = "gap" if gap else result\n')],
+     ["test_W28_paraphrased_claim_refused_and_truthful_limitation_kept"]),
+    ("c16c8c_r4_failed_replica_claimed", "W-28: a failed or gapped case with a replica is recorded as claimed",
+     "../tools/study/records.py",
+     [('    if result != "pass":\n        return "unclaimed"', '    if False:\n        return "unclaimed"')],
+     ["test_W28_failed_or_gapped_case_with_a_replica_leaves_node_loss_unclaimed"]),
 ]
 
 

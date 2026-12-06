@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import random
-import re
 from pathlib import Path
 
 VERSION = "study/4"
@@ -66,38 +65,59 @@ def stratified(rows, fields, *, seed, size=None, fraction=None):
             "items": [rows[index] for index in sorted(selected)]}
 
 
-# Evidence 1.79 W-28, D4 §24 R-10: node-loss durability needs a synchronized data replica. The
-# record states it only from the observed `upms status` protection object; its prose cannot.
-_NODE_LOSS = re.compile(r"node[\W_]*(?:loss|failure|outage)"
-                        r"|los(?:e|s|ing)[\W_]+(?:of[\W_]+)?(?:the[\W_]+)?(?:primary[\W_]+)?node", re.I)
+# Evidence 1.79 W-28, D4 §24 R-10: node-loss durability needs a synchronized data replica. A record bound to an
+# observed `upms status` protection object does not take the claim-bearing subject and property from its caller:
+# it generates them, its node-loss claim and that claim's statement from the observed row and the case's result.
+_ROWS = {"replica", "verified_off_machine", "declared_only", "none"}
+_DURABLE = "No acknowledged commit is lost when the primary node is lost (D4 §24 R-10)"
+_WITHOUT_REPLICA = "Without a synchronized data replica, node-loss durability is not claimed (D4 §24 R-10)"
 
 
-def _node_loss(protection):
-    """(the status's would-lose row, the node-loss claim) of an observed protection object."""
+def _protection_row(protection):
+    """The `would_lose` row of an observed protection object, or None when none was observed."""
     if protection is None:
-        return None, "not_observed"
+        return None
     row, synchronized = protection["would_lose"]["row"], protection["replica_synchronized"]
-    if (row not in {"replica", "verified_off_machine", "declared_only", "none"} or type(synchronized) is not bool
-            or synchronized != (row == "replica")):
+    if row not in _ROWS or type(synchronized) is not bool or synchronized != (row == "replica"):
         raise ValueError("inconsistent protection state")
-    return row, "claimed" if synchronized else "unclaimed"
+    return row
 
 
-def evidence(*, subject, property, oracle, result, limitations, build_hashes,
-             profile_revision, configuration_revision, fixture_seeds, mutants,
-             executed, failpoint_fired, dependency_hashes=None, protection=None):
+def _node_loss(row, result):
+    """(node-loss claim, its generated statement) for an observed row and the case's final result."""
+    if row is None:
+        return "not_observed", "Node-loss durability is not claimed: no `upms status` protection state was observed."
+    if row != "replica":
+        return "unclaimed", (f"Node-loss durability is not claimed: `upms status` reports the would-lose row "
+                             f"{row}, with no synchronized data replica.")
+    if result != "pass":
+        return "unclaimed", (f"Node-loss durability is not claimed: a synchronized data replica is bound, but the "
+                             f"case's result is {result}.")
+    return "claimed", "Node-loss durability is claimed: a synchronized data replica is bound and the case passed."
+
+
+def evidence(*, oracle, result, limitations, build_hashes, profile_revision, configuration_revision,
+             fixture_seeds, mutants, executed, failpoint_fired, subject=None, property=None,
+             dependency_hashes=None, protection=None):
     if result not in {"pass", "fail", "gap"}:
         raise ValueError("invalid evidence result")
-    protection_row, node_loss = _node_loss(protection)
-    if node_loss != "claimed" and any(_NODE_LOSS.search(text) for text in (subject, property, oracle, *limitations)):
-        raise ValueError("node-loss durability is stated only from an observed synchronized replica")
+    row = _protection_row(protection)
+    if row is not None:
+        if subject is not None or property is not None:
+            raise ValueError("a protection record's subject and property are generated from the observed state")
+        subject, property = (f"deployment protection, `upms status` would-lose row {row}",
+                             _DURABLE if row == "replica" else _WITHOUT_REPLICA)
+    elif not (isinstance(subject, str) and subject and isinstance(property, str) and property):
+        raise ValueError("a record without an observed protection state names its subject and property")
     gap = not executed or failpoint_fired is False or not mutants or any(
         status != "killed" for status in mutants.values())
+    final = "gap" if gap else result
+    node_loss, statement = _node_loss(row, final)
     return {"subject": subject, "property": property, "oracle": oracle,
-            "result": "gap" if gap else result, "observed_result": result,
+            "result": final, "observed_result": result,
             "limitations": limitations, "build_hashes": build_hashes,
             "profile_revision": profile_revision, "configuration_revision": configuration_revision,
             "dependency_hashes": dependency_hashes,
             "fixture_seeds": fixture_seeds, "mutants": mutants, "executed": executed,
             "failpoint_fired": failpoint_fired,
-            "protection_row": protection_row, "node_loss_durability": node_loss}
+            "protection_row": row, "node_loss_durability": node_loss, "node_loss_statement": statement}
