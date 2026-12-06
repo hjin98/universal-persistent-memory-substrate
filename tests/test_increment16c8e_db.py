@@ -129,7 +129,9 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
         owner = credentials.read_credential(self.places().path("owner")).hex()
         self.stop()
         data, log = Path(self.product_cfg.data_dir), Path(self.product_cfg.local_log)
-        copied = log.read_bytes()                       # a volume-backup copy, head beyond the archive's
+        preserved = self.root / "volume-log"
+        preserved.write_bytes(log.read_bytes())         # independent volume backup, ahead of the archive
+        copied = preserved.read_bytes()
         shutil.rmtree(data)
         log.parent.mkdir(parents=True)
         log.write_bytes(copied)
@@ -139,6 +141,7 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
         self.assertFalse(Path(self.product_cfg.pg_data).exists(), "a refused restore published an instance")
         self.assertEqual(log.read_bytes(), copied)
         shutil.rmtree(data)                             # the machine without its instance: archive alone
+        self.assertTrue(preserved.read_bytes() == copied, "the volume log was lost with the instance")
         staged = self.result(self.archive_command(source, input_text="yes\n"))
         self.assertEqual(staged["state"], "restore_unproven")
         rid = staged["restore_id"]
@@ -166,7 +169,8 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
             # the archived record survived even before an exact rebuild.
             archived = client.call("expand", revision=kept, detail="full")
             self.assertTrue(args["query_text"] in archived.get("content", ""), "the archived record was not readable")
-            self.assertIn("coverage", test_restore_assembly.released(client, archived))
+            lines = test_restore_assembly.released(client, archived)["coverage"]["restore"]
+            self.assertTrue(any(rid in line and start in line for line in lines), "expand omitted the restore interval")
 
 
 class ContainedVisibility(test_restore.RestoreCase):
@@ -278,10 +282,40 @@ class RenameStopCommand(test_restore_assembly.ProcessFixture, unittest.TestCase)
     _search_position = test_increment16c8b_db.ArchiveCases._search_position
     _launch_restore_fixture = test_increment16c8b_db.ArchiveCases._launch_restore_fixture
 
-    def child_env(self):
-        env = super().child_env()
-        self.launch_environment = b"\0".join(f"{key}={value}".encode() for key, value in env.items())
-        return env
+    def _start_with_environment_probe(self):
+        import subprocess
+        import sys
+
+        child = """
+import os
+import sys
+from upms import credentials, daemon
+from tests.test_credentials import encodings
+
+serve = daemon.Daemon.serve_forever
+def checked(self):
+    places = self.instance.places
+    secrets = [credentials.server_key(self.instance.kms)]
+    for place in places.places():
+        try:
+            secrets.append(credentials.read_credential(places.path(place)))
+        except FileNotFoundError:
+            # The parent independently verifies the completed rename set.
+            pass
+    leaked = any(marker in item for secret in secrets for marker in encodings(secret)
+                 for pair in os.environb.items() for item in pair)
+    marker = 'fixture daemon environment leak' if leaked else 'fixture daemon environment clean'
+    print(marker, file=sys.stderr, flush=True)
+    return serve(self)
+
+daemon.Daemon.serve_forever = checked
+raise SystemExit(daemon.main(['--config', sys.argv[1]]))
+"""
+        self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path)], stderr=subprocess.PIPE,
+                                     env=self.child_env(), bufsize=0, start_new_session=True)
+        line = self.await_line(self.proc, (b"fixture daemon environment",))
+        self.assertEqual(line.strip(), b"fixture daemon environment clean", "daemon runtime environment leaked a key")
+        self.await_line(self.proc, (b"upmsd: restore_waiting",))
 
     def test_BK11d_daemon_killed_mid_rename_completes_on_next_start_and_custody_scan_is_clean(self):
         from .test_credentials import encodings
@@ -310,7 +344,7 @@ class RenameStopCommand(test_restore_assembly.ProcessFixture, unittest.TestCase)
         self.proc.stdin.close()
         self.stop()
         self.assertEqual(credentials.read_credential(places.path("owner")), owner_two)
-        self.start()
+        self._start_with_environment_probe()
         for name in services:
             self.assertFalse(Path(credentials.pending_name(places.path(name), rid)).exists(), name)
         self.assertEqual(credentials.read_credential(places.path("owner")), owner_two,
@@ -321,15 +355,11 @@ class RenameStopCommand(test_restore_assembly.ProcessFixture, unittest.TestCase)
         current = self._fixture_credentials()
         self._credential_gate(current, retired=[earlier])
         self._search_position(args, [token])
-        # Authorization data must not be passed into the daemon at launch.
-        # Inspect the Popen environment supplied by the fixture, which remains
-        # observable when the running daemon protects /proc/<pid>/environ.
         from upms import crypto
         server_key = credentials.server_key(crypto.LocalKeyStore(self.product_cfg.key_store, create=False))
         needles = [e for secret in [*current.values(), server_key] for e in encodings(secret)]
         for label, data in (("restore stdout", staged_output.stdout.encode()),
-                            ("restore stderr", staged_output.stderr.encode()),
-                            ("daemon launch environment", self.launch_environment)):
+                            ("restore stderr", staged_output.stderr.encode())):
             self.assertFalse(any(n in data for n in needles), label)
         self.stop()
 

@@ -6,7 +6,7 @@ import unittest
 from upms import bootstrap, crypto, daemon, recovery_log, restore
 from upms.ids import new_id
 
-from . import test_increment16c8b_db, test_restore_assembly
+from . import test_increment16c8b_db, test_restore, test_restore_assembly
 from .test_restore_assembly import released
 from .test_session_capture import NONE
 
@@ -170,10 +170,50 @@ raise SystemExit(daemon.main(sys.argv[1:]))
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore_assembly.PG_BIN,
                      "requires the real worker and daemon Unix socket")
 class WorkerCustodyProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase):
-    setUp = test_restore_assembly.ArchiveRestoreCommands.setUp
     capture = test_restore_assembly.ArchiveRestoreCommands.capture
 
-    def _probe_worker(self, mode):
+    def setUp(self):
+        if self._testMethodName == "test_ENC_1_i_live_worker_publication_cannot_cross_the_authorization_barrier":
+            EmbeddingRestoreProcesses.setUp(self)
+        else:
+            test_restore_assembly.ArchiveRestoreCommands.setUp(self)
+
+    def _start_with_key_clock(self, state):
+        import subprocess
+        import sys
+
+        child = """
+import sys
+from pathlib import Path
+from time import monotonic
+from upms import crypto, daemon
+
+state = Path(sys.argv[2])
+cache = crypto.KeyCache
+unwrap = crypto.LocalKeyStore.unwrap
+
+def clock():
+    return monotonic() + int(state.read_text().split()[0])
+
+class InjectedCache(cache):
+    def __init__(self):
+        super().__init__(clock=clock)
+
+def guarded(self, *args):
+    if state.read_text().split()[1] == 'deny':
+        raise crypto.KmsUnavailable()
+    return unwrap(self, *args)
+
+crypto.KeyCache = InjectedCache
+crypto.LocalKeyStore.unwrap = guarded
+daemon.Daemon._maintenance = lambda self: None
+raise SystemExit(daemon.main(['--config', sys.argv[1]]))
+"""
+        self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path), str(state)],
+                                     stderr=subprocess.PIPE, env=self.child_env(), bufsize=0, start_new_session=True)
+        self.await_line(self.proc, (b"upmsd: serving",))
+
+    def _probe_worker(self, mode, *, held=False, tier="E1"):
         import subprocess
         import sys
 
@@ -182,10 +222,12 @@ class WorkerCustodyProcesses(test_restore_assembly.ProcessFixture, unittest.Test
         child = """
 import json
 import sys
+from pathlib import Path
 from time import monotonic
 
 import psycopg
 from upms import config, lexical, worker
+from upms.errors import UpmsError
 from tests.key_cache_build import observe_worker
 
 cfg = config.load(sys.argv[1])
@@ -195,9 +237,11 @@ watch = worker._LeaseWatchdog.__enter__
 payload = lexical.payload
 shift = 0
 active = None
+state = Path(sys.argv[3])
+tier = sys.argv[4]
 
 def clock():
-    return monotonic() + shift
+    return monotonic() + shift + (int(state.read_text().split()[0]) if state.exists() else 0)
 
 def enter(self):
     global active
@@ -205,14 +249,71 @@ def enter(self):
     return active
 
 class ProbeWorker(base):
+    def run_scheduled(self, **job):
+        if mode != 'barrier' or job.get('tier', 'E1') == tier:
+            return super().run_scheduled(**job)
+        return None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, clock=clock)
+        if mode == 'barrier':
+            call = self.client.call
+            def observed(operation, **fields):
+                if operation != 'index_publish':
+                    return call(operation, **fields)
+                print('fixture worker publication held', file=sys.stderr, flush=True)
+                sys.stdin.buffer.read(1)
+                try:
+                    self._lease()
+                except UpmsError as error:
+                    print('fixture worker key refused at barrier' if error.fields.get('reason') == 'e1_barrier'
+                          else 'fixture worker key refused for another reason', file=sys.stderr, flush=True)
+                else:
+                    print('fixture worker key admitted across barrier', file=sys.stderr, flush=True)
+                try:
+                    call(operation, **fields)
+                except UpmsError as error:
+                    raise SystemExit(86 if error.fields.get('reason') == 'e1_barrier' else 87)
+                raise SystemExit(0)
+            self.client.call = observed
 
     def _stage(self, conn, segment):
+        if mode == 'barrier':
+            warmed = self._lease()
+            warmed.use(clock)
+            print('fixture worker used first lease', file=sys.stderr, flush=True)
+            sys.stdin.buffer.read(1)
+            warmed.use(clock)
+            print('fixture worker reused valid lease', file=sys.stderr, flush=True)
+            sys.stdin.buffer.read(1)
+            try:
+                warmed.use(clock)
+            except UpmsError:
+                pass
+            else:
+                raise SystemExit(88)
+            old_deadline = warmed.deadline
+            del warmed
+            try:
+                self._lease()
+            except UpmsError as error:
+                print('fixture worker refresh denied' if error.fields.get('reason') == 'kms'
+                      else 'fixture worker refresh refused for another reason', file=sys.stderr, flush=True)
+            else:
+                print('fixture worker refresh admitted through outage', file=sys.stderr, flush=True)
+            sys.stdin.buffer.read(1)
+            with_key = self._lease()
+            if with_key.deadline <= old_deadline + 60:
+                raise SystemExit(89)
+            with_key.use(clock)
+            del with_key
+            print('fixture worker used renewed lease', file=sys.stderr, flush=True)
         original_lease = self._lease
         def identify(unit, prior):
             kind, subject, version = ('scope_index', segment.scope, segment.key_version)
-            if unit is not None:
+            if segment.tier == 'A' and unit is None:
+                kind, subject, version = ('segment', prior or segment.identity, 1)
+            elif unit is not None:
                 kind, subject, version = ('unit_data', unit, 1)
             with psycopg.connect(cfg.core_conninfo(), autocommit=True) as core:
                 (identity,), = core.execute('SELECT key_id FROM canonical.key_inventory'
@@ -243,8 +344,64 @@ worker.Worker = ProbeWorker
 worker._LeaseWatchdog.__enter__ = enter
 raise SystemExit(worker.main(['--config', sys.argv[1], '--once']))
 """
-        return subprocess.run([sys.executable, "-c", child, str(self.path), mode], env=self.child_env(),
-                              capture_output=True, timeout=45)
+        command = [sys.executable, "-c", child, str(self.path), mode, str(self.root / "worker-key-clock"), tier]
+        if held:
+            return subprocess.Popen(command, env=self.child_env(), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        return subprocess.run(command, env=self.child_env(), capture_output=True, timeout=45)
+
+    def test_ENC_1_i_live_worker_publication_cannot_cross_the_authorization_barrier(self):
+        import json
+
+        state = self.root / "worker-key-clock"
+
+        def adjust(value):
+            pending = state.with_suffix(".next")
+            pending.write_text(value)
+            pending.replace(state)
+
+        adjust("0 allow")
+        self.stop()
+        self._start_with_key_clock(state)
+        with self.client() as client:
+            self.capture(client)
+        (scope,), = self.sql_target("SELECT scope_id FROM canonical.scope")
+        for index, tier in enumerate(("E1", "E2", "A")):
+            with self.subTest(tier=tier):
+                start = index * 61
+                child = self._probe_worker("barrier", held=True, tier=tier)
+                with child:
+                    try:
+                        self.await_line(child, (b"fixture worker used first lease",))
+                        adjust(f"{start + 30} allow")
+                        child.stdin.write(b"r")
+                        self.await_line(child, (b"fixture worker reused valid lease",))
+                        adjust(f"{start + 61} deny")
+                        child.stdin.write(b"r")
+                        line = self.await_line(child, (b"fixture worker refresh",))
+                        self.assertEqual(line.strip(), b"fixture worker refresh denied", "KMS denial was not reported on refresh")
+                        adjust(f"{start + 61} allow")
+                        child.stdin.write(b"r")
+                        self.await_line(child, (b"fixture worker used renewed lease",))
+                        self.await_line(child, (b"fixture worker publication held",))
+                        with self.client() as client:
+                            changed = client.call("set_permissions", request_id=new_id(), scope_id=scope,
+                                                  expected_revision=index + 1,
+                                                  entries=[{"who": "owner", "rights": "rwcm"},
+                                                           {"who": "other", "rights": ("r---" if index % 2 == 0 else "----")}])
+                            self.assertEqual(changed["outcome"], "committed")
+                        child.stdin.write(b"r")
+                        output, diagnostics = child.communicate(timeout=20)
+                        self.assertEqual(child.returncode, 86, "the staged worker was not refused at the new barrier epoch")
+                        self.assertTrue(b"fixture worker key refused at barrier" in diagnostics,
+                                        "the worker could still unwrap under its old barrier epoch")
+                        after = [row["after"] for row in map(json.loads, output.splitlines()) if "after" in row]
+                        self.assertTrue(after and all(not cache for cache in after), "a worker lease survived its stage")
+                        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.segment WHERE state='published'"),
+                                         [(0,)])
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
 
     def test_ENC_1_i_worker_exits_on_an_expired_live_lease_before_publishing(self):
         with self.client() as client:
@@ -268,21 +425,23 @@ raise SystemExit(worker.main(['--config', sys.argv[1], '--once']))
         inventory = self.sql_target("SELECT key_kind,key_id,key_version,subject_ref,wrapped_key,scope_key_ref"
                                     " FROM canonical.key_inventory WHERE key_kind IN ('scope_index','unit_data')")
         self.assertEqual({item["kind"] for row in active for item in row["during"]}, {"scope_index", "unit_data"})
+        kms = crypto.LocalKeyStore(self.product_cfg.key_store, create=False)
+        for _, identity, version, subject, wrapped, wrapper in inventory:
+            key = kms.unwrap(wrapper, bytes(wrapped), crypto.wrap_context(self.product_cfg.tenant, identity, version, subject))
+            self.assertFalse(any(marker in probed.stdout for marker in encodings(key)), "worker introspection leaked a key")
         known = {(kind, identity, version) for kind, identity, version, *_ in inventory}
         for row in active:
             for item in row["during"]:
                 self.assertEqual(set(item), {"kind", "key_id", "version", "unwrapped_at"})
                 self.assertTrue((item["kind"], item["key_id"], item["version"]) in known)
                 self.assertLess(row["now"] - item["unwrapped_at"], crypto.KEY_CACHE_SECONDS)
-        kms = crypto.LocalKeyStore(self.product_cfg.key_store, create=False)
-        for _, identity, version, subject, wrapped, wrapper in inventory:
-            key = kms.unwrap(wrapper, bytes(wrapped), crypto.wrap_context(self.product_cfg.tenant, identity, version, subject))
-            self.assertFalse(any(marker in probed.stdout for marker in encodings(key)), "worker introspection leaked a key")
         ended = [row["after"] for row in rows if "after" in row]
         self.assertTrue(ended and all(not cache for cache in ended), "a worker lease survived its stage")
 
 
 class ReplicaArchiveKeys(test_restore_assembly.ReplicaRecoveryCommands):
+    archive_wal = True
+
     def test_ENC_1_g_replica_and_verified_archive_preserve_wrapped_inventory_keys(self):
         import os
         from pathlib import Path
@@ -299,6 +458,7 @@ class ReplicaArchiveKeys(test_restore_assembly.ReplicaRecoveryCommands):
         if not model:
             self.skipTest("requires the pinned local embedding model")
         self.enable()
+        (first_wal,), = self.sql("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
         scope = self.ids["scope"]
         changed = self.call("set_scope_config", request_id=new_id(), scope_id=scope, expected_revision=1,
                             eligible_processors=["upms.lang", embedding.PROCESSOR], quota_bytes=1 << 30,
@@ -315,15 +475,21 @@ class ReplicaArchiveKeys(test_restore_assembly.ReplicaRecoveryCommands):
             build = worker.Worker(self.tenant, self.worker_dsn, self.inst.store, wire, model=embedding.LocalModel(model))
             for tier in ("E1", "E2", "A"):
                 self.assertIsNotNone(build.build(scope, REBUILD, tier=tier), "a custody input tier did not publish")
+            rotate = self.call("index_key_rotate", request_id=new_id(), scope=scope)
+            self.assertEqual(rotate.get("result", {}).get("state"), "pending")
+            for tier in ("E1", "E2"):
+                self.assertIsNotNone(build.build(scope, REBUILD, tier=tier), "an index-key version did not publish")
         finally:
             wire.connection.closed()
         self.inst.projection.run()
         self.send("get_overview", conn=self.mcp_session(), level="L1", detail="excerpt")
         self.wait_standby()
         columns = ["key_kind", "key_id", "key_version", "subject_ref", "wrapped_key", "scope_key_ref"]
-        query = "SELECT " + ",".join(columns) + " FROM canonical.key_inventory WHERE state='live' ORDER BY key_id,key_version"
+        query = ("SELECT " + ",".join(columns) + " FROM canonical.key_inventory WHERE octet_length(wrapped_key)>0"
+                 " ORDER BY key_id,key_version")
         primary = self.sql(query)
         self.assertEqual({row[0] for row in primary}, {"unit_data", "scope_index", "scope_hub", "segment"})
+        self.assertEqual({version for kind, _, version, *_ in primary if kind == "scope_index"}, {1, 2})
         self.assertTrue(primary == self.sql(query, dsn=self.secondary_dsn), "the standby inventory differs from the primary")
 
         source, kit_file = self.make_archive()
@@ -333,11 +499,11 @@ class ReplicaArchiveKeys(test_restore_assembly.ReplicaRecoveryCommands):
         # Compare the dump to exactly the inventory at its signed cut.
         primary = self.sql(query.replace(" ORDER BY", " AND commit_position <= %s ORDER BY"),
                            (contents.manifest["cut"],))
-        dump = archive._copy_column(self.cfg.pg_bin, contents.part("db/canonical.dump"), "key_inventory", columns + ["state"])
+        dump = archive._copy_column(self.cfg.pg_bin, contents.part("db/canonical.dump"), "key_inventory", columns)
         archived = {(kind, identity, int(version), subject, bytes.fromhex(wrapped.split("x", 1)[1]), wrapper)
-                    for kind, identity, version, subject, wrapped, wrapper, state in dump if state == "live"}
+                    for kind, identity, version, subject, wrapped, wrapper in dump if wrapped != "\\\\x"}
         self.assertTrue(archived == {(*row[:4], bytes(row[4]), row[5]) for row in primary},
-                        "the logical archive lacks a live wrapped key from its cut")
+                        "the logical archive lacks a wrapped key from its cut")
         exported = contents.keys()["scope_keys"]
         for _, identity, version, subject, wrapped, wrapper in archived:
             context = crypto.wrap_context(self.tenant, identity, version, subject)
@@ -348,6 +514,56 @@ class ReplicaArchiveKeys(test_restore_assembly.ReplicaRecoveryCommands):
             archive_scope_key = bytes.fromhex(exported[wrapper])
             self.assertTrue(AESGCM(archive_scope_key).decrypt(wrapped[1:13], wrapped[13:], context) == expected,
                             "the archive scope key cannot unwrap its inventory copy")
+        self._scan_physical_key_copies(first_wal)
+
+    def _scan_physical_key_copies(self, first_wal):
+        import gzip
+        import io
+        import json
+        import tarfile
+        from pathlib import Path
+
+        import pyrage
+        from pyrage import x25519
+        from upms import replica_backup
+
+        repository = self.physical_repository()
+        (last_wal,), = self.sql("SELECT pg_walfile_name(pg_current_wal_insert_lsn())")
+        self.sql("SELECT pg_switch_wal()")
+        for path in (Path(self.primary.data) / "pg_wal").iterdir():
+            if len(path.name) == 24 and first_wal <= path.name <= last_wal and path.is_file():
+                replica_backup.spool(path, path.name, repository.spool)
+        at_cut = {bytes(key) for key, in self.sql("SELECT wrapped_key FROM canonical.key_inventory"
+                                                  " WHERE octet_length(wrapped_key)>0")}
+        self.finish_physical_cut(repository)
+        recipient = x25519.Identity.from_str(self.inst.kms.get_secret(replica_backup.SECRET).decode("ascii"))
+        versions = {bytes(key) for key, in self.sql("SELECT wrapped_key FROM canonical.key_inventory"
+                                                    " WHERE octet_length(wrapped_key)>0")}
+        inventory = {location for location, in self.sql("SELECT location FROM canonical.backup_inventory"
+                                                        " WHERE target='secondary' AND may_exist")}
+        (base,) = repository.root.glob("*/base.age")
+        self.assertTrue(base.relative_to(repository.root).as_posix() in inventory)
+        key_copy = base.with_name("keys.age")
+        self.assertTrue(key_copy.relative_to(repository.root).as_posix() in inventory)
+        key_table = json.loads(pyrage.decrypt(key_copy.read_bytes(), [recipient]))["inventory"]
+        wrappers = {bytes.fromhex(row["wrapped_key"].removeprefix("\\x")) for row in key_table}
+        self.assertTrue(at_cut <= wrappers, "physical key sidecar omitted a wrapped version present before the cut")
+        raw = pyrage.decrypt(base.read_bytes(), [recipient])
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as outer:
+            base_hits = set()
+            for item in outer:
+                if item.name.endswith(".tar.gz"):
+                    pages = gzip.decompress(outer.extractfile(item).read())
+                    base_hits.update(key for key in versions if key in pages)
+        self.assertTrue(at_cut <= base_hits, "physical base is missing a wrapped key that existed before its cut")
+        wal_hits = set()
+        for path in repository.root.glob("*.age"):
+            records = pyrage.decrypt(path.read_bytes(), [recipient])
+            hits = {key for key in versions if key in records}
+            if hits:
+                self.assertTrue(path.name in inventory, "a WAL copy containing wrapped keys was not inventoried")
+                wal_hits.update(hits)
+        self.assertTrue(wal_hits, "protected WAL contains none of the wrapped inventory keys")
 
 
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore_assembly.PG_BIN,
@@ -442,6 +658,7 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         needle = "derivedrenderingfixture"
         with self.client() as client:
             original = self.capture(client, left + removed + right)
+            companion = self.capture(client, "Synthetic retained pre-redaction control.")
         with self.client("mcp") as client:
             client.call("session_open", request_id=new_id(), integration={"name": "fixture", "build": "1"})
             saved = released(client, client.call("add_rendering", request_id=new_id(), of_revision=original, of_span=0,
@@ -463,13 +680,26 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         old = self.authorization()["credential"]
         staged = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\n"))
         self.stop()
-        self.start()
+        self._start_through_purge()
 
         self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.tombstone"
                                          " WHERE logical_or_revision_id=ANY(%s)", ([original, derived],)), [(2,)])
         (missing,), = self.sql_target("SELECT missing_references FROM canonical.restore_record WHERE restore_id=%s",
                                       (staged["restore_id"],))
         self.assertTrue(any(item["ref"] == replacement for item in missing), "the old cut did not report the missing replacement")
+        self._index(companion)
+        ranges = self.sql_target("SELECT s.span_ranges FROM canonical.segment s JOIN serving.a_body b USING (segment_id)"
+                                 " WHERE s.tier='A' AND s.state='published'")
+        self.assertTrue({ref for spans, in ranges for ref in spans} == {companion},
+                        "pre-redaction archive rebuilt A with a purged source")
+        with self.client() as client:
+            for ref in (original, derived):
+                answer = released(client, client.call("expand", revision=ref, detail="full"))
+                self.assertEqual(answer.get("error"), "not_found_or_unauthorized")
+            for query in (removed, needle):
+                answer = released(client, client.call("search", query_text=query, consequence_class="explanation"))
+                self.assertFalse({original, derived} & set(answer["groups"]["exact"] + answer["groups"]["similarity_only"]),
+                                 "pre-redaction archive served purged text")
         # Log replay carries restrictions, not the replacement's bytes.
         # Use the retained later cut to witness A rebuilding the saved replacement.
         old = self.authorization()["credential"]
@@ -479,7 +709,7 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         self._index(replacement)
         rows = self.sql_target("SELECT s.span_ranges FROM canonical.segment s JOIN serving.a_body b USING (segment_id)"
                                " WHERE s.tier='A' AND s.state='published'")
-        self.assertTrue({ref for spans, in rows for ref in spans} == {replacement},
+        self.assertTrue({ref for spans, in rows for ref in spans} == {replacement, companion},
                         "A rebuilt a redacted source or its old derived form")
         with self.client() as client:
             for ref in (original, derived):
@@ -501,17 +731,24 @@ class OldestArchiveProcesses(test_restore_assembly.ProcessFixture, unittest.Test
     archive_command = test_restore_assembly.ArchiveRestoreCommands.archive_command
     preview = test_restore_assembly.ArchiveRestoreCommands.preview
     _launch_restore_fixture = test_increment16c8b_db.ArchiveCases._launch_restore_fixture
+    _start_through_purge = EmbeddingRestoreProcesses._start_through_purge
 
     def test_Q4_2_separate_copy_restores_old_key_and_purges_before_serving(self):
         import shutil
+        import signal
         from contextlib import closing
         from pathlib import Path
 
-        from upms import config
+        from upms import archive, config
         from upms.objectstore import ObjectStore
         from upms.reads import parse_payload_ref
 
         with self.client() as client:
+            config_state = client.call("backup_status")["configuration"]
+            client.call("backup_config_set", **self.authorization(), request_id=new_id(),
+                        expected_revision=config_state["revision_no"],
+                        targets=[{"target_id": self.tid, "class": "local", "policy": "dated", "keep_latest": 9,
+                                  "locator": {"path": str(self.target)}}])
             target = self.capture(client, "Synthetic cut key fixture.")
             self.capture(client, "Unrelated retained fixture.")
             source = self.backup(client)
@@ -523,8 +760,26 @@ class OldestArchiveProcesses(test_restore_assembly.ProcessFixture, unittest.Test
             token = self.preview(client, target)
             receipt = released(client, client.call("delete_confirm", request_id=new_id(), confirmation_token=token))
             self.assertEqual(receipt["status"], "serving_blocked")
-            newer = self.backup(client)
-            self.assertTrue(newer != source and source.is_file())
+        self.proc.send_signal(signal.SIGINT)  # Start the purge without creating a shutdown archive of the old key.
+        self.assertEqual(self.proc.wait(20), 0)
+        self.stop()
+        self._start_through_purge()
+        state, = self.sql_target("SELECT state FROM canonical.deletion WHERE deletion_id=%s", (receipt["deletion_id"],))
+        self.assertIn(state[0], {"purged_live", "managed_complete", "complete"})
+        self.assertEqual(self.sql_target("SELECT octet_length(wrapped_key) FROM canonical.key_inventory"
+                                         " WHERE key_kind='unit_data' AND subject_ref=%s", (target,)), [(0,)],
+                         "the live unit key survived purge")
+        kit = archive.Kit.parse(self.kit_file.read_text())
+        with self.client() as client:
+            for index in range(3):
+                newer = self.backup(client)
+                self.assertTrue(newer != source and source.is_file())
+                check = archive.validate(str(newer), kit, str(self.root / f"later-{index}"), pg_bin=self.product_cfg.pg_bin)
+                columns = ["key_id", "wrapped_key"]
+                dumped = archive._copy_column(self.product_cfg.pg_bin, check.part("db/canonical.dump"),
+                                              "key_inventory", columns)
+                self.assertFalse(any(key == original[0][0] and wrapped != "\\\\x" for key, wrapped in dumped),
+                                 "a post-purge archive contains the deleted unit key")
         proof = self.authorization()["credential"]
         self.stop()
         cfg = self.product_cfg
@@ -579,8 +834,9 @@ class OldestArchiveProcesses(test_restore_assembly.ProcessFixture, unittest.Test
 class ArchiveStallProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase):
     setUp = test_restore_assembly.ArchiveRestoreCommands.setUp
     capture = test_restore_assembly.ArchiveRestoreCommands.capture
+    backup = test_restore_assembly.ArchiveRestoreCommands.backup
 
-    def _start_remote_stall(self):
+    def _start_remote_stall(self, mode="manual"):
         import shutil
         import subprocess
         import sys
@@ -597,6 +853,8 @@ class ArchiveStallProcesses(test_restore_assembly.ProcessFixture, unittest.TestC
         archive._write_file(str(private), b"[fixture]\ntype = local\n# " + marker + b"\n")
         target = new_id()
         with self.client() as client:
+            if mode == "shutdown":
+                self.assertTrue(self.backup(client).is_file(), "the local archive scan has no archive")
             status = client.call("backup_status")
             settings = {"target_id": target, "class": "remote", "policy": "dated",
                         "locator": {"remote": "fixture", "path": str(remote), "backend": "local"}}
@@ -608,32 +866,59 @@ class ArchiveStallProcesses(test_restore_assembly.ProcessFixture, unittest.TestC
         self.proc.wait(30)
         self.stop()
         child = """
+import os
+import signal
 import sys
+from threading import get_ident
+from time import monotonic
 from upms import archive_ops, backup_worker, daemon
 
 put = backup_worker.Remote.put
-native = archive_ops.monotonic
-advanced = 0
+shutdown = archive_ops.ArchiveOperations.orderly_shutdown
 started = False
+waiter = None
+deadline_reads = 0
+offset = 0
+
+def clock():
+    global deadline_reads, offset
+    if get_ident() == waiter:
+        deadline_reads += 1
+        if deadline_reads == 2:
+            # Advance the clock read used to compute the real Event.wait's
+            # timeout. The stopped transfer itself is never released.
+            if sys.stdin.buffer.read(1) == b'!':
+                offset = 120
+    return monotonic() + offset
+
+def observed_shutdown(self):
+    global waiter
+    if sys.argv[2] == 'shutdown':
+        waiter = get_ident()
+        return shutdown(self)
+    return shutdown(self, timeout=8)
 
 def blocked(self, source, name):
-    global advanced, started
+    global started
     if not started:
         started = True
-        print('fixture remote upload held', file=sys.stderr, flush=True)
-        while (step := sys.stdin.buffer.read(1)) == b't':
-            advanced += 1
-        if step == b'!':
-            advanced = 121
-        print('fixture elapsed=' + str(advanced), file=sys.stderr, flush=True)
+        process = self.transfer.process
+        if sys.argv[2] == 'shutdown':
+            os.kill(process.pid, signal.SIGSTOP)
+            print('fixture worker held ' + str(process.pid), file=sys.stderr, flush=True)
+        else:
+            print('fixture remote upload held', file=sys.stderr, flush=True)
+            while sys.stdin.buffer.read(1) == b't':
+                pass
     return put(self, source, name)
 
 backup_worker.Remote.put = blocked
-archive_ops.monotonic = lambda: native() + advanced
+archive_ops.monotonic = clock
+archive_ops.ArchiveOperations.orderly_shutdown = observed_shutdown
 daemon.Daemon._maintenance = lambda self: None
 raise SystemExit(daemon.main(['--config', sys.argv[1]]))
 """
-        self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path)], stdin=subprocess.PIPE,
+        self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path), mode], stdin=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0, env=self.child_env(), start_new_session=True)
         self.addCleanup(self.proc.stdin.close)
         self.await_line(self.proc, (b"upmsd: serving",))
@@ -643,20 +928,46 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         import getpass
         import os
         import signal
-        import subprocess
         from pathlib import Path
 
-        target, remote, marker = self._start_remote_stall()
+        target, remote, marker = self._start_remote_stall("shutdown")
         self.proc.send_signal(signal.SIGTERM)
-        self.await_line(self.proc, (b"fixture remote upload held",))
+        line = self.await_line(self.proc, (b"fixture worker held ",))
+        worker_pid = int(line.rsplit(maxsplit=1)[-1])
+        def worker_stat():
+            try:
+                return Path(f"/proc/{worker_pid}/stat").read_bytes().rsplit(b")", 1)[-1].split()
+            except FileNotFoundError:
+                return None
+
+        started = worker_stat()[19]
+
+        def worker_alive():
+            state = worker_stat()
+            return state is not None and state[19] == started and state[0] != b"Z"
+
+        def clean_worker():
+            if worker_alive():
+                try:
+                    os.killpg(worker_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        self.addCleanup(clean_worker)
+        self.assertTrue(worker_alive(), "fixture backup worker was not stopped in a live process")
         with self.client() as client:
             for _ in range(3):
                 self.capture(client, "Synthetic live capture during archive shutdown.")
         self.proc.stdin.write(b"!")
-        self.proc.stdin.close()
-        self.assertEqual(self.proc.wait(30), 0, "archive timeout did not finish shutdown")
+        import subprocess
+
+        try:
+            code = self.proc.wait(12)
+        except subprocess.TimeoutExpired:
+            self.fail("bounded transfer wait did not finish shutdown")
+        self.assertEqual(code, 0, "archive timeout did not finish shutdown")
+        self.assertFalse(worker_alive(), "shutdown did not abort the stalled backup worker")
         diagnostics = self.proc.stderr.read()
-        self.assertTrue(b"fixture elapsed=121" in diagnostics)
         self.stop()
         self.start()
         row = self.sql_target("SELECT state, attempt, failure FROM canonical.backup_inventory"
@@ -669,11 +980,13 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         self.assertEqual(export.returncode, 0, "the live cluster export failed")
         for sample in (export.stdout, export.stderr, diagnostics, Path(cfg.local_log).read_bytes()):
             self.assertFalse(marker in sample, "remote configuration leaked into an export or log")
-        for path in remote.iterdir():
-            self.assertFalse(marker in path.name.encode() or marker in path.read_bytes(),
-                             "remote configuration leaked into a target copy")
+        for folder in (remote, Path(cfg.data_dir), self.target):
+            for path in folder.rglob("*"):
+                self.assertFalse(marker in path.name.encode(), "remote configuration leaked into a name")
+                if path.is_file() and not path.is_symlink():
+                    self.assertFalse(marker in path.read_bytes(), "remote configuration leaked into a scanned file")
 
-    def test_BK2_ten_minute_injected_remote_stall_keeps_600_acknowledged_captures(self):
+    def test_BK2_held_upload_keeps_600_acknowledged_captures(self):
         from concurrent.futures import ThreadPoolExecutor
         from time import monotonic
 
@@ -708,10 +1021,29 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
                 self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.backup_inventory"
                                                  " WHERE target=%s AND state='current'", (target,)), [(0,)])
                 self.proc.stdin.write(b"r")
-                self.await_line(self.proc, (b"fixture elapsed=600",))
                 self.assertEqual([item["state"] for item in upload.result(timeout=30)], ["current"])
             finally:
                 self.proc.stdin.close()
+
+    def test_BK2_transfer_owner_applies_its_subprocess_timeout_to_copyto(self):
+        import subprocess
+        from unittest.mock import patch
+
+        from upms import archive, backup
+        from upms.errors import UpmsError
+
+        private = self.root / "rclone.conf"
+        archive._write_file(str(private), b"[fixture]\ntype = local\n")
+        remote = backup.RcloneTarget(new_id(), {"remote": "fixture", "path": str(self.root), "backend": "local"},
+                                     str(private))
+
+        def expire(argv, *, timeout, **fields):
+            self.assertEqual(timeout, 3600, "copyto did not receive the bounded subprocess timeout")
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with patch.object(backup.subprocess, "run", side_effect=expire), self.assertRaises(UpmsError) as error:
+            remote._rc("copyto", "fixture-source", "fixture-destination")
+        self.assertEqual(error.exception.fields.get("reason"), "target_unavailable")
 
 
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore_assembly.PG_BIN,
@@ -860,3 +1192,207 @@ class BehindLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
                 self.capture(client)
             self.assertEqual(closed.exception.code, "restore_unproven")
         self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.restore_record"), [(0,)])
+
+
+@unittest.skipUnless(test_restore_assembly.UNIX and test_restore_assembly.PG_BIN,
+                     "requires daemon and PostgreSQL Unix sockets")
+class PeerUidProcesses(test_restore_assembly.ProcessFixture, unittest.TestCase):
+    setUp = test_restore_assembly.ArchiveRestoreCommands.setUp
+
+    def test_X31_d_second_kernel_uid_is_refused_before_authentication(self):
+        import io
+        import os
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        from upms.client import Client
+        from upms.protocol import write_frame
+
+        setpriv = shutil.which("setpriv")
+        peer_python = shutil.which("python3", path="/usr/bin:/bin")
+        uid = int(os.environ.get("UPMS_TEST_SECOND_UID", "65534"))
+        if setpriv is None or peer_python is None or uid == os.geteuid():
+            self.skipTest("X31(d) requires setpriv, system Python and a distinct mapped kernel UID")
+        run_as = [setpriv, "--reuid", str(uid), "--regid", str(uid), "--clear-groups", "--"]
+        identity = subprocess.run([*run_as, "/usr/bin/id", "-u"], capture_output=True, timeout=5)
+        if identity.returncode or identity.stdout.strip() != str(uid).encode():
+            self.skipTest("X31(d) second kernel UID cannot run in this host namespace")
+        socket = Path(self.product_cfg.socket)
+        for path in (self.root, socket.parent):
+            path.chmod(0o711)
+        socket.chmod(0o666)
+        client = Client.from_places(str(socket), self.places(), "cli")
+        with client:
+            self.assertIn("configuration", client.call("backup_status"))
+        hello = io.BytesIO()
+        write_frame(hello, client.greeting())
+        child = """
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    sock.settimeout(5)
+    sock.connect(sys.argv[1])
+    try:
+        sock.sendall(sys.stdin.buffer.read())
+        answer = sock.recv(1)
+    except (BrokenPipeError, ConnectionResetError):
+        answer = b''
+    raise SystemExit(0 if answer == b'' else 1)
+"""
+        refused = subprocess.run([*run_as, peer_python, "-I", "-c", child, str(socket)], input=hello.getvalue(),
+                                 capture_output=True, timeout=8)
+        self.assertEqual(refused.returncode, 0, "second kernel UID reached the authentication protocol")
+        self.await_line(self.proc, (b"upmsd: refused_peer",))
+
+
+class EnvelopeArchive(test_restore.RestoreCase):
+    def _seed_envelope(self, scope, limit, began):
+        import os
+        from time import monotonic
+
+        from .fretrieval import f_env
+
+        wrapper = self.sql("SELECT scope_key_ref FROM canonical.scope WHERE scope_id=%s", (scope,))[0][0]
+        run = new_id()
+        identities = set()
+        total = 0
+        batch = []
+
+        def persist(txn):
+            tenant, pos, at = txn.tenant_id, txn.position, txn.committed_at
+            with txn.conn.cursor().copy(
+                    "COPY canonical.record (revision_id, logical_id, tenant_id, commit_position, committed_at,"
+                    " kind, home_scope, owner, schema_version, source_classes) FROM STDIN") as rows:
+                for unit, *_ in batch:
+                    rows.write_row((unit, unit, tenant, pos, at, "event", scope, self.owner, 1, ["R"]))
+            with txn.conn.cursor().copy(
+                    "COPY canonical.event (revision_id, tenant_id, commit_position, committed_at, channel,"
+                    " witness_principal, source_namespace, observed_at, observed_precision, payload_ref,"
+                    " payload_bytes, declarations_state) FROM STDIN") as rows:
+                for unit, ref, size, _, _ in batch:
+                    rows.write_row((unit, tenant, pos, at, "direct_entry", self.owner, "fixture", at, "exact",
+                                    ref, size, "not_required"))
+            with txn.conn.cursor().copy(
+                    "COPY canonical.span (revision_id, span_no, tenant_id, commit_position, committed_at,"
+                    " byte_start, byte_end, source_class, language) FROM STDIN") as rows:
+                for unit, _, size, _, _ in batch:
+                    rows.write_row((unit, 0, tenant, pos, at, 0, size, "R", "und"))
+            with txn.conn.cursor().copy(
+                    "COPY canonical.key_inventory (key_id, key_version, tenant_id, commit_position, committed_at,"
+                    " key_kind, subject_ref, wrapped_key, scope_key_ref, state) FROM STDIN") as rows:
+                for unit, _, _, identity, wrapped in batch:
+                    rows.write_row((identity, 1, tenant, pos, at, "unit_data", unit, wrapped, wrapper, "live"))
+            txn.advance_epoch(scope, evidence=True)
+
+        # Populate only the synthetic cut. The post-cut writes and the entire
+        # archive/restore trajectory below still use their production owners.
+        for _, payload in f_env(limit=limit):
+            unit, identity = new_id(), new_id()
+            key = os.urandom(crypto.KEY_BYTES)
+            staged = self.store.stage(run, unit, crypto.seal(key, self.tenant, unit, "payload", payload))
+            self.store.publish(staged)
+            wrapped = self.kms.wrap(wrapper, key, crypto.wrap_context(self.tenant, identity, 1, unit))
+            batch.append((unit, f"{unit}:{staged.digest}:{run}", len(payload), identity, wrapped))
+            identities.add(unit)
+            total += len(payload)
+            if len(batch) == 2000 or len(identities) == limit:
+                self.committer.internal(persist)
+                batch.clear()
+            if len(identities) % 10000 == 0:
+                print(f"BK-1 seeded {len(identities)} events in {monotonic() - began:.3f} s", flush=True)
+        return identities, total
+
+    def test_BK1_F_ENV_F_TAG_archive_at_the_cut_and_replay(self):
+        import os
+        import shutil
+        from time import monotonic
+
+        from upms import capture, sessions
+        from upms.scope_controls import RestrictionTag
+
+        from .fretrieval import F_ENV_BYTES, F_ENV_COUNT, F_TAG
+        from .test_increment16c6c_db import RoundTwoArchive
+
+        limit = int(os.environ.get("UPMS_BK1_F_ENV_LIMIT", "24"))
+        self.assertTrue(0 < limit <= F_ENV_COUNT)
+        scope = self.ids["scope"]
+
+        def put(payload):
+            captured = capture.capture_direct(self.committer, self.store, principal=self.owner,
+                                              request_id=new_id(), scope=scope, text=payload)
+            self.assertEqual(captured.outcome, "committed", "F-ENV capture did not commit")
+            return captured.result["revision_id"]
+
+        began = monotonic()
+        payloads, total = self._seed_envelope(scope, limit, began)
+        self.assertEqual(len(payloads), limit)
+        if limit == F_ENV_COUNT:
+            self.assertEqual(total, F_ENV_BYTES)
+        tagged = put(F_TAG.text.encode())
+        session = sessions.session_open(self.committer, owner=self.owner, transmitter=self.ids["services"]["mcp"],
+                                        request_id=new_id(), integration_name="fixture", integration_build="1",
+                                        binding="conservative").result["session_id"]
+        authored = capture.save_note(self.committer, self.store, principal=self.owner, session_id=session,
+                                     request_id=new_id(), scope=scope, text=F_TAG.note.encode(), marks=None,
+                                     declarations=[{"kind": "referent", "mention": "input", "referent_ref": tagged}])
+        self.assertEqual(authored.outcome, "committed", "F-TAG authored note did not commit")
+        self.ops.handlers["restriction_tag"] = RestrictionTag()
+        tagged_ids = {tagged, authored.result["revision_id"]}
+        for revision in tagged_ids:
+            tagged_result = self.ops.run(principal=self.owner, request_id=new_id(), operation="restriction_tag",
+                                         args={"target": revision, "tag": F_TAG.tag})
+            self.assertEqual(tagged_result.outcome, "committed", "F-TAG restriction did not commit")
+        unpack = self.validated
+        verified = {}
+
+        def validate(path):
+            if path not in verified:
+                cut = unpack(path)
+                self.assertTrue(payloads | tagged_ids <= set(cut.manifest["payload_units"]),
+                                "the signed archive omitted F-ENV or F-TAG payloads")
+                self.assertFalse(any(part.startswith("serving/") for part in cut.manifest["parts"]))
+                verified[path] = cut
+            return verified[path]
+
+        self.validated = validate
+        replay = self.restore
+        allocate = self.fresh
+        staging = {}
+
+        def fresh():
+            admin, core, data = allocate()
+            staging["core"] = core
+            return admin, core, data
+
+        self.fresh = fresh
+
+        def check_cut(core):
+            self.assertEqual(self.q(core, "SELECT count(*), sum(payload_bytes) FROM canonical.event"
+                                    " WHERE revision_id=ANY(%s)", (sorted(payloads),)), [(limit, total)],
+                             "restored F-ENV count or payload bytes differ from the cut")
+            self.assertEqual(self.q(core, "SELECT count(*) FROM canonical.record WHERE revision_id=ANY(%s)"
+                                    " AND restriction_tags @> ARRAY[%s]", (sorted(tagged_ids), F_TAG.tag)), [(2,)],
+                             "the restored source or authored note lost its tag")
+
+        def checkpoint(point):
+            if point == "restore.after_load":
+                check_cut(staging["core"])
+
+        def restore_and_check(path, **kwargs):
+            # The reuse above checks the intact source and signed cut before
+            # simulating loss. The restore reads the sealed target again.
+            first_read = verified.pop(path)
+            shutil.rmtree(first_read.root)
+            self.store.close()
+            shutil.rmtree(self.store.root)
+            shutil.rmtree(self.keydir)
+            out = replay(path, hook=checkpoint, **kwargs)
+            check_cut(out["core"])
+            return out
+
+        self.restore = restore_and_check
+        RoundTwoArchive.test_BK1_V2_post_snapshot_mutations_and_rotation_restore_under_pinned_keys(self)
+        print(f"BK-1 archive and restore: {limit} F-ENV events, {total} payload bytes, {monotonic() - began:.3f} s",
+              flush=True)
