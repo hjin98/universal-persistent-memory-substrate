@@ -11,6 +11,19 @@ from .fretrieval import F_ENV_BYTES, F_ENV_COUNT, F_ENV_SEED, F_MIX, f_env
 
 
 class Fixtures(unittest.TestCase):
+    def test_round_two_archive_cases_skip_without_unix_sockets(self):
+        from importlib.util import find_spec, module_from_spec, spec_from_file_location
+        from unittest.mock import patch
+
+        from . import test_restore_assembly
+
+        source = find_spec("tests.test_increment16c8b_db").origin
+        spec = spec_from_file_location("tests._s8b_no_unix", source)
+        module = module_from_spec(spec)
+        with patch.object(test_restore_assembly, "UNIX", False):
+            spec.loader.exec_module(module)
+        self.assertTrue(getattr(module.ArchiveCases, "__unittest_skip__", False))
+
     def test_F_ENV_is_seeded_and_has_the_bound_shape(self):
         first = list(f_env(limit=5))
         self.assertEqual(first, list(islice(f_env(), 5)))

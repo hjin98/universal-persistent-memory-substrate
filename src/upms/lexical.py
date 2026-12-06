@@ -194,10 +194,14 @@ class Lease:
     key: bytes
     deadline: float
 
-    def use(self, clock: Callable[[], float]) -> bytes:
+    def use(self, clock: Callable[[], float], *, reason: str = "key") -> bytes:
         if len(self.key) != crypto.KEY_BYTES or clock() >= self.deadline:
-            raise UpmsError("payload_unavailable", reason="key")
+            raise UpmsError("payload_unavailable", reason=reason)
         return self.key
+
+
+def statement_milliseconds(deadline: float, clock: Callable[[], float]) -> int:
+    return int((deadline - clock()) * 1000)
 
 
 @contextmanager
@@ -207,7 +211,7 @@ def statement_deadline(conn, deadline: float, clock: Callable[[], float]):
         # A disposable savepoint (or transaction on an autocommit connection) also
         # recovers the connection after PostgreSQL cancels a statement.
         with conn.transaction(force_rollback=True):
-            remaining_ms = int((deadline - clock()) * 1000)
+            remaining_ms = statement_milliseconds(deadline, clock)
             if remaining_ms < 1:
                 raise UpmsError("payload_unavailable", reason="key_deadline")
             conn.execute(

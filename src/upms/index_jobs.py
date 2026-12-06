@@ -198,8 +198,13 @@ class IndexJobs:
         return refreshed
 
     def index_key(self, conn, scope, version, *, fresh=False) -> lexical.Lease:
-        return self._lease(_key_row(conn, self.tenant, "scope_index", scope, version),
-                           scope, cache=True, fresh=fresh)
+        row = _key_row(conn, self.tenant, "scope_index", scope, version)
+        lease = self._lease(row, scope, cache=True, fresh=fresh)
+        if not fresh and lexical.statement_milliseconds(lease.deadline, self.clock) < 1:
+            # A cached key with less than a whole millisecond cannot protect SQL.
+            del lease
+            return self._lease(row, scope, cache=True, fresh=True)
+        return lease
 
     def segment_key(self, conn, segment, *, fresh=False, cache=True):
         return self._lease(_key_row(conn, self.tenant, "segment", segment.identity),

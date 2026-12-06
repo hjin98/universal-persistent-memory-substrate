@@ -519,7 +519,8 @@ class Snapshot:
                 return work(False), None
             except UpmsError as exc:
                 reason = exc.fields.get("reason")
-                expired = reason == "key" and active_lease is not None and clock() >= active_lease.deadline
+                expired = (reason in ("key", "index_key") and active_lease is not None
+                           and clock() >= active_lease.deadline)
                 if reason not in ("key_deadline", "key_statement_timeout") and not expired:
                     raise
             # Leave the failed stack and drop its lease before requesting fresh authorization.
@@ -632,7 +633,7 @@ class Snapshot:
                 terms = {t: analyzer.keyed_term(key, t, version=plan.version,
                                                representation=plan.representation).hex() for t in _tokens(plan.root)}
                 keyed = _keyed(plan.root, terms)
-                lease.use(clock)
+                lease.use(clock, reason="index_key")
             except InvalidTag:
                 if segment.key_version != self.ready[0]:
                     return Part("unevaluated", len(rows), "segment_key_or_integrity")
@@ -650,19 +651,20 @@ class Snapshot:
             try:
                 with lexical.statement_deadline(self.conn, deadline, clock):
                     postings, = self.conn.execute("SELECT postings" + where, binding).fetchone()
-                documents = _posting_entries(decode(self.tenant, segment, POSTINGS, lease.use(clock), postings),
+                documents = _posting_entries(decode(self.tenant, segment, POSTINGS,
+                                                     lease.use(clock, reason="index_key"), postings),
                                              terms.values())
-                lease.use(clock)
+                lease.use(clock, reason="index_key")
             except (InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
                 return rows, "postings_integrity"
             candidates = []
             for s in rows:
-                lease.use(clock)
+                lease.use(clock, reason="index_key")
                 if _possible(keyed, lambda paths: bool(_occurrences(paths, documents.get(s.ref, {})))):
                     candidates.append(s)
                 elif s.ref not in out.unevaluated_spans:
                     out.evaluated.add(s.ref)
-            lease.use(clock)
+            lease.use(clock, reason="index_key")
             return candidates, None
 
         def evaluate_segment(segment, rows):

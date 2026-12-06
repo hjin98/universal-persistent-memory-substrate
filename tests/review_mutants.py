@@ -6584,3 +6584,106 @@ MUTANTS += [
        '                raise UpmsError("processor_ineligible")')],
      ["test_BK3_proven_archive_replays_four_restrictions_and_never_admits_removed_local_processors"]),
 ]
+
+
+# Increment 16c-8b round four: round-two review repairs.
+MUTANTS += [
+    ("c16c8b_r4_index_checkout_keeps_unusable_key", "F-R2-01 refresh a checkout too short to start protected SQL",
+     "upms/index_jobs.py",
+     [('        if not fresh and lexical.statement_milliseconds(lease.deadline, self.clock) < 1:',
+       '        if False:')],
+     ["test_T145_e2_issue_agrees_with_a_nearly_expired_index_lease"]),
+    ("c16c8b_r4_e2_reuses_short_retained_lease", "F-R2-01 refresh a retained scope key before the next segment",
+     "upms/e2.py",
+     [('if fresh or current is None or lexical.statement_milliseconds(current.deadline, jobs.clock) < 1:',
+       'if fresh or current is None or jobs.clock() >= current.deadline:')],
+     ["test_T145_e2_issue_agrees_with_a_nearly_expired_index_lease"]),
+    ("c16c8b_r4_e2_no_retry_at_statement_gate", "F-R2-01 retry once if a lease expires during SQL admission",
+     "upms/e2.py",
+     [('            if exc.fields.get("reason") not in ("key_deadline", "key_statement_timeout"):\n'
+       '                raise\n        current = None',
+       '            raise\n        current = None')],
+     ["test_T145_e2_issue_agrees_with_a_nearly_expired_index_lease"]),
+    ("c16c8b_r4_e1_retry_ignores_work_bound", "F-R2-02 enforce the checkpoint before E1 retry",
+     "upms/index.py",
+     [('            halt = stop(out.matches) if stop is not None else None\n'
+       '            if halt is not None:\n                return None, halt\n            return work(True), None',
+       '            return work(True), None')],
+     ["test_T145_expired_e1_read_checks_work_bound_and_preserves_key_reason"]),
+    ("c16c8b_r4_e2_retry_ignores_work_bound", "F-R2-02 enforce the checkpoint before E2 retry",
+     "upms/e2.py",
+     [('        return (None, halt) if halt is not None else (protected_body(segment, fresh=True), None)',
+       '        return protected_body(segment, fresh=True), None')],
+     ["test_T145_e2_issue_agrees_with_a_nearly_expired_index_lease"]),
+    ("c16c8b_r4_e1_raw_key_reason", "F-R2-02 keep the post-decode segment coverage reason",
+     "upms/lexical.py",
+     [('            raise UpmsError("payload_unavailable", reason=reason)\n        return self.key',
+       '            raise UpmsError("payload_unavailable", reason="key")\n        return self.key')],
+     ["test_T145_expired_e1_read_checks_work_bound_and_preserves_key_reason"]),
+    ("c16c8b_r4_x27_daemon_drops_e1_work", "F-R2-03 the worker scheduling protocol delivers unfinished E1 work",
+     "upms/daemon.py",
+     [('            selected = jobs.lane(jobs.work(conn=c), lane, held=held)',
+       '            selected = [job for job in jobs.lane(jobs.work(conn=c), lane, held=held)\n'
+       '                        if job.get("tier", "E1") != "E1"]')],
+     ["test_X27_actual_span_and_age_limits_keep_append_schedulable"]),
+    ("c16c8b_r4_bk5_provider_listing_loses_real_copy", "F-R2-04 reconcile retains a listed archive absent from the cut",
+     "upms/reconcile.py",
+     [('                        untracked = sorted(n for n in set(listed) - known',
+       '                        untracked = sorted(n for n in set(listed) & known')],
+     ["test_BK5_lost_inventory_lists_a_real_newer_provider_copy_and_keeps_unknown_versions"]),
+    ("c16c8b_r4_bk10_recovers_conflicting_resolution", "F-R2-05 a changed target or choice cannot replay the receipt",
+     "upms/logged.py",
+     [('        replay = self.committer.commit_bound(\n            binding=binding, operation=operation, result_scope="",',
+       '        if operation == "restore_resolution":\n'
+       '            binding = {**binding, "request_digest": bytes(row[0]).hex()}\n'
+       '        replay = self.committer.commit_bound(\n            binding=binding, operation=operation, result_scope="",')],
+     ["test_BK10_resolution_recovery_keeps_other_entry_and_nested_resolution_unresolved"]),
+    ("c16c8b_r4_archive_cases_without_socket_guard", "F-R2-06 ArchiveCases skips on a non-Unix host",
+     "../tests/test_increment16c8b_db.py",
+     [('@unittest.skipUnless(test_restore_assembly.UNIX and test_restore_assembly.PG_BIN,\n'
+       '                     "requires real daemon and PostgreSQL Unix sockets")\nclass ArchiveCases',
+       'class ArchiveCases')],
+     ["test_round_two_archive_cases_skip_without_unix_sockets"]),
+]
+
+MUTANTS += [
+    ("c16c8b_r4_bk11_search_ignores_old_epoch", "BK-11 the same search refuses a token from the lost instance",
+     "upms/search.py",
+     [('    if minimum is not None:\n        floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)',
+       '    if minimum is not None:\n        try:\n            floor = tokens.verify(server_key, minimum, kind="snapshot", tenant=tenant, principal=caller.principal)\n'
+       '        except UpmsError:\n            pass')],
+     ["test_BK11_archive_only_interrupted_then_repeated_restore_rotates_search_epochs"]),
+    ("c16c8b_r4_bk11_c3_keeps_one_principal", "BK-11 C3 records all principals after an interrupted restore",
+     "upms/credentials.py",
+     [('return {"at": _now().isoformat(), "principals": sorted(by_place.values())}',
+       'return {"at": _now().isoformat(), "principals": [by_place[OWNER]]}')],
+     ["test_BK11_archive_only_interrupted_then_repeated_restore_rotates_search_epochs"]),
+    ("c16c8b_r4_bk11_daemon_listens_before_renames", "BK-11d the socket stays closed during credential replacement",
+     "upms/daemon.py",
+     [('            inst.start()\n            inst.committer.disk.refresh()\n            inst.committer.disk.require_startup()\n'
+       '            d = Daemon(inst)\n            d.bind()',
+       '            d = Daemon(inst)\n            d.bind()\n            inst.start()\n'
+       '            inst.committer.disk.refresh()\n            inst.committer.disk.require_startup()')],
+     ["test_BK11d_real_daemon_refuses_connections_until_pending_renames_complete"]),
+    ("c16c8b_r4_bk11_scratch_writes_live_pending", "BK-11g scratch never writes to the live credential directory",
+     "upms/restore_command.py",
+     [('credentials=credentials.CredentialPlaces(stage.owner_dir, stage.service_dir),',
+       'credentials=credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir) if args.test else '
+       'credentials.CredentialPlaces(stage.owner_dir, stage.service_dir),')],
+     ["test_BK11g_scratch_restore_preserves_every_live_credential_during_load_and_after_rerun"]),
+    ("c16c8b_r4_bk11_proven_restore_ends_session", "BK-11b proven replay keeps the session live",
+     "upms/restore.py",
+     [('        unproven = s["proof"] == "unproven_acknowledged"', '        unproven = True')],
+     ["test_BK11b_proven_in_place_replay_keeps_session_and_rotates_the_same_search"]),
+    ("c16c8b_r4_bk11_server_key_in_encrypted_archive", "BK-11 even the encrypted keys part excludes the daemon key",
+     "upms/archive.py",
+     [('"archive_signing_key": signing_private.hex()}, sort_keys=True).encode()',
+       '"archive_signing_key": signing_private.hex(), "test_leak": '
+       'kms.get_secret("upms/server_key").hex()}, sort_keys=True).encode()')],
+     ["test_BK11_rotated_secrets_stay_out_of_live_storage_and_the_decrypted_archive"]),
+    ("c16c8b_r4_bk11_held_entry_reported_closed", "BK-11a the canonical cut must report its undecided entry",
+     "upms/archive.py",
+     [('    closure = {"closure": "undecided", "positions": undecided} if undecided else {"closure": "closed"}',
+       '    closure = {"closure": "closed"}')],
+     ["test_BK11a_cut_keeps_an_undecided_permission_until_owner_dispositions_and_reviews"]),
+]
