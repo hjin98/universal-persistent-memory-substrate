@@ -7287,6 +7287,64 @@ MUTANTS += [
 ]
 
 
+# Increment 16c-8e (Claude): backup rows. One mutant per claim, with its intended test.
+MUTANTS += [
+    ("c16c8e_gap_not_named", "BK-3: coverage and history reads name the unproven interval",
+     "upms/restore_coverage.py",
+     [('" WHERE tenant_id = %s AND gap_interval IS NOT NULL AND NOT isempty(gap_interval)"',
+       '" WHERE tenant_id = %s AND gap_interval IS NOT NULL AND NOT isempty(gap_interval) AND false"')],
+     ["test_BK3_unproven_interval_is_named_by_coverage_and_history_and_sessions_end"]),
+    ("c16c8e_contained_before_visibility", "BK-4: scope_contained only after the ordinary visibility check",
+     "upms/authz.py",
+     [('    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:\n'
+       '        raise UpmsError("not_found_or_unauthorized")\n    scope = _target(conn, revision_id)[0]\n',
+       '    early = _target(conn, revision_id)\n'
+       '    early = containment(conn, caller, early[0]) if early is not None else None\n'
+       '    if early is not None:\n        raise UpmsError("scope_contained", restore_id=early)\n'
+       '    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:\n'
+       '        raise UpmsError("not_found_or_unauthorized")\n    scope = _target(conn, revision_id)[0]\n')],
+     ["test_BK4_tagged_and_grant_disabled_targets_are_refused_like_an_absent_identity"]),
+    ("c16c8e_review_resolves_unresolved", "BK-4: review leaves a restore_unresolved scope contained (D-150)",
+     "upms/restore.py",
+     [('    return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",\n',
+       '    ops.contained.pop(scope_id, None)\n'
+       '    return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",\n')],
+     ["test_BK4_review_leaves_a_restore_unresolved_scope_contained"]),
+    ("c16c8e_lagging_local_log_proves", "BK-3 (v): an in-place log behind the replica head does not prove",
+     "upms/restore.py",
+     [("    if local.proven and len(local.frames) >= max(head, marker_head):\n",
+       "    if local.proven:\n")],
+     ["test_BK3_v_in_place_log_behind_the_replica_head_stays_unproven_through_begin"]),
+    # Socket-gated: the integrator runs this one outside the sandbox.
+    ("c16c8e_log_only_dir_taken_as_machine_loss", "BK-3 (viii): a copied log in the data directory is not a live instance",
+     "upms/restore_command.py",
+     [("            replacing = Path(cfg.data_dir).exists()\n",
+       "            replacing = Path(cfg.data_dir).exists() and Path(cfg.pg_data).exists()\n")],
+     ["test_BK3_log_only_data_directory_refuses_unsafe_cutover"]),
+    # Socket-gated: the integrator runs this one outside the sandbox.
+    ("c16c8e_resumed_renames_skip_services", "BK-11 (d): a start-up after a mid-rename stop completes the services",
+     "upms/credentials.py",
+     [("        if p == OWNER:\n            after_owner()\n",
+       "        if p == OWNER:\n            after_owner()\n            if not done:\n                break\n")],
+     ["test_BK11d_daemon_killed_mid_rename_completes_on_next_start_and_custody_scan_is_clean"]),
+    ("c16c8e_first_failure_unwarned", "BK-6: a first upload failing verification warns before any success",
+     "upms/backup.py",
+     [("        if any_failed_last:\n", "        if any_failed_last and off is not None:\n")],
+     ["test_BK6_first_failed_verification_then_verified_then_stale_off_machine_copy"]),
+    ("c16c8e_stale_bound_loosened", "BK-6: the newest off-machine copy is stale past twice its period",
+     "upms/backup.py",
+     [('        elif now - off["_at"] > 2 * off["_period"]:\n', '        elif now - off["_at"] > 4 * off["_period"]:\n')],
+     ["test_BK6_first_failed_verification_then_verified_then_stale_off_machine_copy"]),
+    ("c16c8e_full_allocation_ignored", "BK-2: an allocation filled to its reserve refuses the archive",
+     # Both admission paths (the run's estimate, the staging account) read the writer's allocation;
+     # the mutant drops it at that one binding.
+     "upms/backup.py",
+     [("        self.admission = archive.Admission(data_dir, allocation_bytes)\n",
+       "        self.admission = archive.Admission(data_dir, None)\n")],
+     ["test_BK2_allocation_filled_to_the_reserve_refuses_the_archive_and_changes_nothing"]),
+]
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
@@ -7586,4 +7644,198 @@ MUTANTS += [
      [('    key = secrets.token_bytes(SECRET_BYTES)\n    kms.put_secret(SERVER_KEY_SECRET, key)\n    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    with admin_conn.transaction():',
        '    key = bytes([53]) * SECRET_BYTES\n    kms.put_secret(SERVER_KEY_SECRET, key)\n    issued = {p: secrets.token_bytes(SECRET_BYTES) for p in places.places()}\n    with admin_conn.transaction():')],
      ["test_BK11a_cut_keeps_an_undecided_permission_until_owner_dispositions_and_reviews"]),
+]
+
+# Increment 16c-8f socket-bound branches.
+MUTANTS += [
+    ("c16c8f_q41_barrier_skips_current_grant", "Q4-1(c) start-up rechecks current authorization",
+     "upms/deletion.py",
+     [('        fresh = _fresh(txn.conn, self.committer, caller, state)\n        if fresh is None or fresh["digest"] != state["digest"]:',
+       '        fresh = state if self.kind == "deletion_barrier" else _fresh(txn.conn, self.committer, caller, state)\n'
+       '        if fresh is None or fresh["digest"] != state["digest"]:')],
+     ["test_Q4_1_c_startup_voids_a_pending_barrier_after_its_session_grant_is_withdrawn"]),
+    ("c16c8f_q41_skip_pending_barrier", "Q4-1(c) start-up commits an authorized pending entry",
+     "upms/logged.py",
+     [('            r = self._resolve(b, request_id=None)\n            out.append((b["position"], r.outcome))',
+       '            if b["kind"] == "deletion_barrier":\n                continue\n'
+       '            r = self._resolve(b, request_id=None)\n            out.append((b["position"], r.outcome))')],
+     ["test_Q4_1_c_startup_commits_a_still_authorized_pending_barrier_once"]),
+    ("c16c8f_q41_multipart_barrier_one_target", "Q4-1 one barrier must cover the whole multipart target set",
+     "upms/deletion.py",
+     [('        (txn.tenant_id, at or txn.committed_at, deletion_id, txn.position, txn.committed_at, Jsonb(targets)))',
+       '        (txn.tenant_id, at or txn.committed_at, deletion_id, txn.position, txn.committed_at, Jsonb(targets[:1])))')],
+     ["test_Q4_1_multipart_daemon_restart_ignores_orphan_and_decides_one_whole_barrier"]),
+    ("c16c8f_enc1_missing_archive_inventory", "ENC-1(g) the archive carries the complete wrapped key inventory",
+     "upms/archive.py",
+     [('_pg_dump(pg_bin, conninfo, snapshot, out, ["-n", "canonical"], timeout=timeout)',
+       '_pg_dump(pg_bin, conninfo, snapshot, out, ["-n", "canonical", "-T", "canonical.key_inventory"], timeout=timeout)')],
+     ["test_ENC_1_g_replica_and_verified_archive_preserve_wrapped_inventory_keys"]),
+    ("c16c8f_enc1_worker_keeps_expired_lease", "ENC-1(i) a holder exits at the key deadline",
+     "upms/worker.py",
+     [('                    os._exit(124)\n                    return', '                    return')],
+     ["test_ENC_1_i_worker_exits_on_an_expired_live_lease_before_publishing"]),
+    ("c16c8f_enc1_worker_probe_exposes_key", "ENC-1(l) worker introspection exposes metadata only",
+     "../tests/key_cache_build.py",
+     [('return [dict(metadata) for _, metadata in live]',
+       'return [{**metadata, "unwrapped": lease_ref().key.hex()} for lease_ref, metadata in live]')],
+     ["test_ENC_1_l_worker_introspection_holds_metadata_only_and_is_empty_after_stage"]),
+    ("c16c8f_x31_hide_unbuilt_a", "X31(v) a restored A tier reports its unbuilt state before the first build",
+     "upms/search.py", [('"reason": "a_unbuilt"})', '"reason": "work_budget"})')],
+     ["test_X31_v_model_bound_restore_reports_unbuilt_similarity_until_indexed"]),
+    ("c16c8f_t04_replay_misses_rendering", "T04 replay purges the old rendering with its original",
+     "upms/lifecycle.py",
+     [('        deletion.redaction_barrier(txn, entry, targets)\n\n    def after_commit',
+       '        deletion.redaction_barrier(txn, entry, [t for t in targets if t["kind"] != "rendering"])\n\n    def after_commit')],
+     ["test_T04_pre_redaction_archive_discards_derived_rendering_before_A_rebuild"]),
+    ("c16c8f_q42_skip_restore_object_purge", "Q4-2 an old archived object is removed before serving",
+     "upms/restore.py",
+     [('        return sum(1 for ref in refs if store.remove(parse_payload_ref(ref)[0]))', '        return 0')],
+     ["test_Q4_2_separate_copy_restores_old_key_and_purges_before_serving"]),
+    ("c16c8f_bk7_shutdown_budget_240", "BK-7 the archive shutdown deadline is 120 seconds",
+     "upms/archive_ops.py", [('SHUTDOWN_SECONDS = 120', 'SHUTDOWN_SECONDS = 240')],
+     ["test_BK7_sigterm_bounds_remote_transfer_and_keeps_capture_open"]),
+    ("c16c8f_bk2_archive_blocks_captures", "BK-2 the archive writer does not deny concurrent captures",
+     "upms/daemon.py",
+     [('    def op_capture_direct(self, args: dict) -> dict:\n        inst = self.daemon.instance',
+       '    def op_capture_direct(self, args: dict) -> dict:\n        inst = self.daemon.instance\n'
+       '        if inst.archives.busy.locked():\n            raise UpmsError("capture_rejected")')],
+     ["test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance"]),
+    ("c16c8f_bk11_c1_keeps_worker_hash", "BK-11 C1 replaces the indexer hash before replay in each load route",
+     "upms/credentials.py",
+     [('        for p, pid in by_place.items():\n            admin_conn.execute',
+       '        for p, pid in by_place.items():\n            if p == "indexer":\n                continue\n            admin_conn.execute')],
+     ["test_BK11_C1_real_archive_load_rotates_hashes_before_replay_in_live_and_fresh_paths"]),
+    ("c16c8f_bk3_accepts_lagging_in_place_log", "BK-3(v) an in-place local log must reach the replica head",
+     "upms/restore.py",
+     [('    if local.proven and len(local.frames) >= max(head, marker_head):', '    if local.proven:')],
+     ["test_BK3_v_restore_command_keeps_a_surviving_writer_log_behind_the_replica_unproven"]),
+]
+
+# Increment 16c-8f review repairs.
+MUTANTS += [
+    ("c16c8f_r2_bk7_wait_unbounded", "F-01 the shutdown wait is bounded",
+     "upms/archive_ops.py",
+     [('        finished.wait(max(0, deadline - monotonic()))', '        finished.wait()')],
+     ["test_BK7_sigterm_bounds_remote_transfer_and_keeps_capture_open"]),
+    ("c16c8f_r2_bk7_skip_transfer_abort", "F-01 the still-blocked transfer is terminated",
+     "upms/archive_ops.py",
+     [('            if transfer is not None:\n                transfer.abort()\n            self._record_timeout(active_writer)',
+       '            self._record_timeout(active_writer)')],
+     ["test_BK7_sigterm_bounds_remote_transfer_and_keeps_capture_open"]),
+    ("c16c8f_r2_bk2_no_copy_deadline", "F-02 rclone copyto receives its timeout",
+     "upms/backup.py",
+     [('text=True, timeout=self.timeout, env={"PATH": os.environ.get("PATH", ""), "ORT_DISABLE_TELEMETRY": "1"},',
+       'text=True, timeout=None, env={"PATH": os.environ.get("PATH", ""), "ORT_DISABLE_TELEMETRY": "1"},')],
+     ["test_BK2_transfer_owner_applies_its_subprocess_timeout_to_copyto"]),
+    ("c16c8f_r2_bk11_key_in_running_environment", "F-03 fresh credential material stays out of the daemon environment",
+     "upms/credentials.py",
+     [('                             trace=self.trace)\n        self._ready.set()',
+       '                             trace=self.trace)\n            os.environ["UPMS_FIXTURE_KEY"] = server_key(self._kms).hex()\n'
+       '        self._ready.set()')],
+     ["test_BK11d_daemon_killed_mid_rename_completes_on_next_start_and_custody_scan_is_clean"]),
+    ("c16c8f_r2_bk3_expand_unnamed_gap", "F-04 targeted reads name the acknowledged restore interval",
+     "upms/reads.py",
+     [('                result["coverage"]["restore"] = restore_lines', '                result["coverage"]["restore"] = ["unnamed gap"]')],
+     ["test_BK3_archive_only_command_reports_gap_after_acknowledgment"]),
+    ("c16c8f_r2_t04_a_catalogues_purged_ranges", "F-05 a worker rebuild on the old cut excludes purged inputs",
+     "upms/index_jobs.py",
+     [('                                     "building" if job.mode == REBUILD else "published")\n            coverage',
+       '                                     "building" if job.mode == REBUILD else "published")\n'
+       '                if tier == "A":\n'
+       '                    c.execute("UPDATE canonical.segment SET span_ranges = span_ranges || coalesce("\n'
+       '                              "(SELECT jsonb_object_agg(logical_or_revision_id, \'[[0,1]]\'::jsonb)"\n'
+       '                              " FROM canonical.tombstone), \'{}\'::jsonb) WHERE segment_id=%s", (output.identity,))\n'
+       '            coverage')],
+     ["test_T04_pre_redaction_archive_discards_derived_rendering_before_A_rebuild"]),
+    ("c16c8f_r2_q42_live_wrapper_retained", "F-07 the live purge removes the unit's wrapped key",
+     "upms/purge.py",
+     [('        " wrapped_key = \'\'::bytea, wrapped_removed_position = %s"', '        " wrapped_removed_position = %s"')],
+     ["test_Q4_2_separate_copy_restores_old_key_and_purges_before_serving"]),
+    ("c16c8f_r2_enc1_value_contains_key", "F-08 the worker byte scan independently rejects a leaked key",
+     "../tests/key_cache_build.py",
+     [('return [dict(metadata) for _, metadata in live]',
+       'return [{**metadata, "key_id": lease_ref().key.hex()} for lease_ref, metadata in live]')],
+     ["test_ENC_1_l_worker_introspection_holds_metadata_only_and_is_empty_after_stage"]),
+    ("c16c8f_r2_x31_accept_other_uid", "F-09 the real peer UID is checked before authentication",
+     "upms/daemon.py",
+     [('            if peer.uid != self.owner_uid:', '            if False:')],
+     ["test_X31_d_second_kernel_uid_is_refused_before_authentication"]),
+    ("c16c8f_r2_bk7_private_config_in_data", "F-10 neither the data directory nor target copies hold transfer secrets",
+     "upms/archive_ops.py",
+     [('        with backup_worker.start(location, cfg.tenant, lock_fd) as session:',
+       '        import shutil\n        shutil.copyfile(location, os.path.join(cfg.data_dir, "fixture-config-copy"))\n'
+       '        with backup_worker.start(location, cfg.tenant, lock_fd) as session:')],
+     ["test_BK7_sigterm_bounds_remote_transfer_and_keeps_capture_open"]),
+    ("c16c8f_r2_enc1_worker_publishes_across_barrier", "ENC-1 a staged worker must recheck the barrier at publication",
+     "upms/index_jobs.py",
+     [('            self._check_barrier(c, job)\n            self.check_purge(c, seg.scope, tier)',
+       '            self.check_purge(c, seg.scope, tier)')],
+     ["test_ENC_1_i_live_worker_publication_cannot_cross_the_authorization_barrier"]),
+    ("c16c8f_r2_enc1_refresh_uses_stale_cache", "ENC-1 a worker's refresh cannot bypass the KMS with a stale lease",
+     "upms/crypto.py",
+     [('                if not fresh and hit and now - hit[1].unwrapped_at < KEY_CACHE_SECONDS:',
+       '                if hit:')],
+     ["test_ENC_1_i_live_worker_publication_cannot_cross_the_authorization_barrier"]),
+    ("c16c8f_r2_bk1_archive_load_drops_tags", "BK-1 the archive load preserves F-TAG restrictions",
+     "upms/restore.py",
+     [('    if archive_version < scope_keys.FIRST_SCHEMA:',
+       '    with psycopg.connect(admin_conninfo, autocommit=True) as c:\n'
+       '        c.execute("UPDATE canonical.record SET restriction_tags=\'{}\'")\n'
+       '    if archive_version < scope_keys.FIRST_SCHEMA:')],
+     ["test_BK1_F_ENV_F_TAG_archive_at_the_cut_and_replay"]),
+    ("c16c8f_r2_enc1_physical_key_sidecar_omits_versions", "ENC-1 the physical key sidecar preserves wrapped versions",
+     "upms/replica_backup.py",
+     [("SELECT array_agg(DISTINCT scope_key_ref), coalesce(jsonb_agg(to_jsonb(k)), '[]')",
+       "SELECT array_agg(DISTINCT scope_key_ref), '[]'::jsonb")],
+     ["test_ENC_1_g_replica_and_verified_archive_preserve_wrapped_inventory_keys"]),
+]
+
+# Increment 16c-8f round three: backup consumer and provenance witnesses.
+MUTANTS += [
+    ("c16c8f_r3_bk3_copy_proves_latestness", "BK-3(viii) library: an ahead copied local log cannot prove the head",
+     "upms/restore.py",
+     [('return Proof(in_place, "surviving_in_place" if in_place else "surviving_copy",',
+       'return Proof(True, "surviving_in_place" if in_place else "surviving_copy",')],
+     ["test_BK3_viii_library_retains_ahead_copied_log_without_proving_latestness"]),
+    ("c16c8f_r3_bk4_review_clears_every_scope", "BK-4 F-MULTI: review opens only its selected scope",
+     "upms/restore.py",
+     [('                         " WHERE scope_id = %s AND containment = %s", (c["revision_no"], scope, rid))',
+       '                         " WHERE containment = %s", (c["revision_no"], rid))')],
+     ["test_BK4_f_multi_review_opens_only_the_reviewed_personal_scope"]),
+    ("c16c8f_r3_bk6_status_drops_warnings", "BK-6 status carries the writer's protection warning",
+     "upms/daemon.py",
+     [('            result["protection"] = inst.protection(conn)\n',
+       '            result["protection"] = inst.protection(conn)\n'
+       '            result["protection"]["warnings"] = []\n')],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+    ("c16c8f_r3_bk6_l0_drops_warning", "BK-6 L0 includes the single protection warning",
+     "upms/overview.py",
+     [('                    if warning:\n                        lines.append(state.line("Backup",',
+       '                    if False:\n                        lines.append(state.line("Backup",')],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+    ("c16c8f_r3_bk6_warning_bypasses_l0_budget", "BK-6 L0 warning bytes obey the actual delivered content budget",
+     "upms/daemon.py",
+     [('    def op_get_overview(self, args: dict) -> dict:\n        return self._view(args, "get_overview")',
+       '    def op_get_overview(self, args: dict) -> dict:\n'
+       '        reply = self._view(args, "get_overview")\n'
+       '        if "Backup:" in reply.get("content", ""):\n'
+       '            reply["content"] += " archive" * 1500\n'
+       '        return reply')],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+    ("c16c8f_r3_bk6_warning_blocks_expand", "BK-6 an otherwise readable revision stays readable under a backup warning",
+     "upms/daemon.py",
+     [('            reads.check_args(args)\n            revision = args.get("revision")',
+       '            with reads.read_snapshot(inst.core_conninfo) as conn:\n'
+       '                if inst.protection(conn)["warnings"]:\n'
+       '                    raise UpmsError("not_found_or_unauthorized")\n'
+       '            reads.check_args(args)\n            revision = args.get("revision")')],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+    ("c16c8f_r3_bk2_maintenance_uses_wrong_period", "BK-2 maintenance continues during each virtual 15-second interval",
+     "upms/daemon.py",
+     [('            self._stop.wait(15)\n\n    def _replica_backups', '            self._stop.wait(30)\n\n    def _replica_backups')],
+     ["test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance"]),
+    ("c16c8f_r3_bk2_maintenance_skips_archive_tick", "BK-2 archive maintenance performs an actual tick while the transfer is held",
+     "upms/daemon.py",
+     [('                    self.instance.archives.tick()\n', '                    pass\n')],
+     ["test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance"]),
 ]
