@@ -64,10 +64,7 @@ SCOPE_NOTE = "results cover only records you may read"
 ARGUMENTS = {"revision", "span", "chunk", "neighbors", "detail", "max_content", "task_ref", "continuation"}
 DIRECT_PAGE_CHARS = 256 << 10  # leave room for UTF-8, JSON escaping and bounded send ownership
 # MemoryResult dimensions this increment does not evaluate for expand: stated, never guessed (I-82).
-NOT_EVALUATED = ["index", "embedding", "structure", "screening", "traversal", "impact", "objections",
-                 "projections"]
-# D1 F-7a's statement. Objection homes are not evaluated here, so it is always shown (I-82).
-OBJECTION_STATEMENT = "objections you cannot read may apply"
+NOT_EVALUATED = ["index", "embedding", "structure", "screening", "traversal", "impact", "projections"]
 CAPTURE_ROUTES = ["upms_tools", "direct_entry"]      # the MCP-only profile's capture routes
 TOKEN_UNIT = "reference_tokens"
 
@@ -325,7 +322,7 @@ def memory_result(*, t: Target, revision: str, snapshot: str, release_id: str, d
             "answer_support": {"assessed": 0, "unassessed": 1},
             "archive_included": t.archive_state != "active",
             "impact_pending": {"status": "not_evaluated"},
-            "objection_coverage": {"statement": OBJECTION_STATEMENT, "basis": "objection homes not evaluated"},
+            "objection_coverage": None,
             "scope_note": SCOPE_NOTE,
         },
         "authorized_conflict_or_pending_correction_refs": [],
@@ -556,7 +553,8 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         page_chars = len(body) if caller.session_id else min(len(body), DIRECT_PAGE_CHARS)
         whole = parts(page_chars, False) if page_chars == len(body) else None
         if whole is not None and size(whole) <= bound:
-            return Content(whole[1], [revision], "complete", detail, counts, result=whole[0])
+            return Content(whole[1], [revision], "complete", detail, counts, result=whole[0],
+                           spans=[] if structured else [(revision, a, hi)])
         # The longest prefix that fits. The parts returned are the very ones whose size was
         # checked: a fresh token's characters, and so its count, differ from another's.
         lo_n, hi_n, best = 0, min(page_chars, len(body) - int(structured and a == 0)), None
@@ -590,7 +588,7 @@ def expand(delivery: Delivery, store: ObjectStore, server_key: bytes, *, caller:
         return Content(rendering, [revision], "cut", detail, {**counts, "returned_bytes": end - a},
                        [{"tool": "upms_expand", "args": {"continuation": cont, **task_args},
                          "estimated_content_ref": rest}],
-                       result=result)
+                       result=result, spans=[] if structured else [(revision, a, end)])
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation="expand",
                          class_limit=class_limit,

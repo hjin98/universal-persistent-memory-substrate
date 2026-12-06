@@ -83,7 +83,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 logical, = conn.execute("SELECT logical_id FROM canonical.record WHERE tenant_id = %s"
                                         " AND revision_id = %s", (tenant, identity)).fetchone()
                 rows = _evidence(conn, committer, caller, identity, visible)
-        digest = hashlib.sha256(canonical.dumps([row for row, _ in rows])).hexdigest()
+        digest = hashlib.sha256(canonical.dumps([row for row, *_ in rows])).hexdigest()
         if fingerprint is not None and fingerprint != digest:
             raise UpmsError("position_unsatisfied", reason="history_changed")
         name = "revisions" if history else "evidence"
@@ -93,7 +93,7 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
 
         def page(end, first=start, projected=None):
             projected = rows if projected is None else projected
-            selected = [row for row, _ in projected[first:end]]
+            selected = [row for row, *_ in projected[first:end]]
             body = {name: selected, "snapshot": snapshot, "release_record_ref": release_id}
             body["logical_id"] = identity if history else logical
             next_calls = []
@@ -116,11 +116,11 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
             # smaller layer at that same row, and bind any new continuation to that layer.
             with reads.read_snapshot(committer.conninfo) as conn:
                 index_rows = _revisions(conn, committer, store, caller, identity, "index")
-            if [row["revision_id"] for row, _ in index_rows] != [row["revision_id"] for row, _ in rows]:
+            if [row["revision_id"] for row, *_ in index_rows] != [row["revision_id"] for row, *_ in rows]:
                 raise UpmsError("position_unsatisfied", reason="history_changed")
             served_detail = "index"
             served_selection = [operation, identity, served_detail, args.get("task_ref")]
-            digest = hashlib.sha256(canonical.dumps([row for row, _ in index_rows])).hexdigest()
+            digest = hashlib.sha256(canonical.dumps([row for row, *_ in index_rows])).hexdigest()
             rows = index_rows
             fitted = reads.fit_page(delivery.sizer, bound, start, len(rows), page)
         if fitted is None:
@@ -140,10 +140,12 @@ def get(delivery, store, server_key, *, caller, connection_id, process_id, args,
                 retry["detail"] = "index"
             raise NothingFits([{"tool": "upms_" + operation, "args": retry}], minimum=need, later_minimum=row)
         end, (result, text, next_calls) = fitted
-        refs = support | {ref for _, used in rows[start:end] for ref in used}
+        refs = support | {ref for _, used, *_ in rows[start:end] for ref in used}
+        spans = ([span for _, _, shown in rows[start:end] for span in shown] if history else
+                 [(identity, *row["bytes"]) for row, _ in rows[start:end] if row["kind"] == "span"])
         return Content(text, sorted(refs), "cut" if next_calls else "complete", served_detail,
                        {"returned": end - start, "remaining": len(rows) - end}, next_calls,
-                       result=result, validate=lambda txn: overview._accounting_check(txn, scopes, epochs))
+                       result=result, spans=spans, validate=lambda txn: overview._accounting_check(txn, scopes, epochs))
 
     return delivery.read(caller=caller, connection_id=connection_id, process_id=process_id, operation=operation,
                          class_limit=class_limit, max_content=args.get("max_content"),
@@ -156,16 +158,31 @@ def _revisions(conn, committer, store, caller, logical, detail):
         "SELECT revision_id, kind, committed_at FROM canonical.record WHERE tenant_id = %s AND logical_id = %s"
         " ORDER BY commit_position, revision_id", (tenant, logical)).fetchall()
     readable = {rev for rev, _, _ in revisions if authz.readable(conn, caller, rev)}
-    if not readable:
+    deleted = {rev for rev, _, _ in revisions if rev not in readable and authz.deleted_link(conn, caller, rev)}
+    if not readable and not deleted:
         raise UpmsError("not_found_or_unauthorized")
     rows = []
     for rev, kind, at in revisions:
-        if rev not in readable:
+        if rev not in readable and rev not in deleted:
             continue
-        used = {rev}
+        used = {rev} if rev in readable else set()
+        spans = []
         item = {"revision_id": rev, "kind": kind, "committed_at": at.astimezone(timezone.utc).isoformat(),
                 "controls": []}
-        content = _body(conn, committer, store, caller, rev, kind) if detail != "index" else Body()
+        content = _body(conn, committer, store, caller, rev, kind) if detail != "index" and rev in readable else Body()
+        deletions = [{"state": state, "time": when.astimezone(timezone.utc).isoformat()}
+                     for request, state, when in conn.execute(
+                         "SELECT d.request_ref, d.state, d.committed_at FROM canonical.deletion d"
+                         " JOIN canonical.control c ON (c.tenant_id, c.revision_id) = (d.tenant_id, d.request_ref)"
+                         " WHERE d.tenant_id = %s AND c.target_refs @> jsonb_build_array(%s::text)"
+                         " ORDER BY d.commit_position, d.deletion_id", (tenant, rev))
+                     if authz.readable(conn, caller, request) or rev in deleted]
+        if deletions:
+            item["deletions"] = deletions
+        if rev in deleted:
+            item["status"] = "deleted"
+            rows.append((item, used, spans))
+            continue
         controls = conn.execute(
             "SELECT revision_id, control_kind, state, reason_class, replacement_ref, committed_at"
             " FROM canonical.control WHERE tenant_id = %s AND target_refs @> jsonb_build_array(%s::text)"
@@ -180,6 +197,8 @@ def _revisions(conn, committer, store, caller, logical, detail):
                 item["body"] = NOT_SERVED
             if content.text is not None:
                 item["text"] = content.text
+                if content.byte_addressable:
+                    spans.append((rev, 0, len(content.text.encode("utf-8"))))
             if content.refs is not None:
                 item["refs"] = content.refs
             if content.decision is not None:
@@ -200,13 +219,16 @@ def _revisions(conn, committer, store, caller, logical, detail):
                     if detail == "excerpt":
                         new = _body(conn, committer, store, caller, replacement, kind)
                         row["changes"] = _comparison(content, new, used)
+                        spans.extend(_changed_spans(content, new, rev, replacement, row["changes"]))
                 else:
                     label = restore_coverage.missing_reference(conn, tenant, replacement, "replacement")
                     row["replacement"] = label or PRIVATE
             elif mode == "retraction" and detail == "excerpt" and (content.text is not None or content.availability):
-                row["changes"] = _comparison(content, Body(text=""), used)
+                empty = Body(text="")
+                row["changes"] = _comparison(content, empty, used)
+                spans.extend(_changed_spans(content, empty, rev, None, row["changes"]))
             item["controls"].append(row)
-        rows.append((item, used))
+        rows.append((item, used, spans))
     return rows
 
 
@@ -217,6 +239,17 @@ class Body:
     decision: dict | None = None
     support: tuple[str, ...] = ()
     refs: str | None = None
+    byte_addressable: bool = False
+
+
+def _changed_spans(old, new, revision, replacement, changes):
+    offset = changes.get("offset", 0)
+    result = []
+    for name, body, ref in (("old", old, revision), ("new", new, replacement)):
+        if body.byte_addressable and changes[name]:
+            start = len(body.text[:offset].encode("utf-8"))
+            result.append((ref, start, start + len(changes[name].encode("utf-8"))))
+    return result
 
 
 def _comparison(old, new, used):
@@ -263,7 +296,7 @@ def _body(conn, committer, store, caller, rev, kind):
                 for work in document["confirmed_work"]:
                     work.pop("evidence_refs", None)
                 return Body(text=render(document), refs=NOT_SERVED)
-            return Body(text=raw.decode("utf-8"))
+            return Body(text=raw.decode("utf-8"), byte_addressable=True)
         if kind == "coordination":
             sealed, status, decision_kind, decider, authority, interval, basis = conn.execute(
                 "SELECT sealed, decision_status, decision_kind, decider, authority_basis_ref,"

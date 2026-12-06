@@ -246,7 +246,7 @@ class Expand(SessionCase):
         self.assertEqual(cov["answer_support"], {"assessed": 0, "unassessed": 1})
         self.assertEqual(cov["execution"]["total"]["status"], "exact")
         self.assertEqual(cov["scope_note"], "results cover only records you may read")
-        self.assertEqual(cov["objection_coverage"]["statement"], "objections you cannot read may apply")
+        self.assertIsNone(cov["objection_coverage"])
         self.assertEqual(cov["impact_pending"], {"status": "not_evaluated"})
         self.assertEqual(result["budget"]["requested_tokens"]["value"], 20000)
         self.assertEqual(result["budget"]["selected_tokens"]["value"], SIZER.count(out["content"]))

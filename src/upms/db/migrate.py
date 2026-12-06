@@ -104,6 +104,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(PHYSICAL_CUSTODY_SCHEMA, "physical_custody", "ddl", sql_file="0032_physical_custody.sql",
               maintenance_sql="VACUUM (FULL) pg_catalog.pg_statistic", maintenance_guard=_CATALOGUE_REWRITE_READY,
               maintenance_on_upgrade_only=True),
+    Migration(33, "release_spans", "ddl", sql_file="0033_release_spans.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 

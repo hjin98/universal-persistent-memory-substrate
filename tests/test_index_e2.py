@@ -168,7 +168,7 @@ class Offline(unittest.TestCase):
                 if sql.startswith("SELECT postings"):
                     return Result((p1,))
                 if sql.startswith("SELECT b.postings"):
-                    return Result((p2, d2, n2, []))
+                    return Result((p2, d2, n2))
                 raise AssertionError(sql)
 
         class Store:
@@ -479,9 +479,9 @@ class StructuralStorage(Integration):
         snap = self.snap()
         outcomes = [
             (And((Structural("issue", "#123"), Phrase("do not merge"))), source, "extraction", "#123"),
-            (Structural("declared", "typed exact phrase"), note, "original", "typed exact phrase"),
-            (Structural("referent", source), note, "original", source),
-            (Structural("tag", "embargo"), source, "original", "embargo"),
+            (Structural("declared", "typed exact phrase"), note, "declaration", "typed exact phrase"),
+            (Structural("referent", source), note, "declaration", source),
+            (Structural("tag", "embargo"), source, "tag", "embargo"),
         ]
         for predicate, revision, via, value in outcomes:
             with self.subTest(predicate=predicate):

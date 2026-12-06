@@ -328,7 +328,7 @@ class CatalogueMigration(DbCase):
     migrate_on_setup = False
 
     def test_F01_migration_discards_existing_statistics_in_all_modes(self):
-        migrate.migrate(self.super_dsn, migrate.MIGRATIONS[:-1])
+        migrate.migrate(self.super_dsn, [m for m in migrate.MIGRATIONS if m.version < migrate.PHYSICAL_CUSTODY_SCHEMA])
         self.sql("INSERT INTO upms_meta.tenant(tenant_id) VALUES ('fixture')")
         self.sql(
             """INSERT INTO upms_meta.lifecycle_stage
@@ -346,7 +346,7 @@ class CatalogueMigration(DbCase):
             with self.assertRaises(UpmsError) as blocked:
                 migrate.migrate(self.super_dsn)
             self.assertEqual(blocked.exception.fields.get("reason"), "migration_snapshot_active")
-        self.assertEqual(migrate.migrate(self.super_dsn).resumed, [migrate.CODE_VERSION])
+        self.assertEqual(migrate.migrate(self.super_dsn).resumed, [migrate.PHYSICAL_CUSTODY_SCHEMA])
         (after,), = self.sql("SELECT pg_relation_filenode('pg_statistic')")
         self.assertNotEqual(before, after)
         self.sql("ANALYZE upms_meta.lifecycle_stage")

@@ -882,7 +882,7 @@ class Relationships:
 
 
 def projection_rows(conn, committer, scopes, position, when, eligible, revision=None, *, check, inspect=None,
-                    deleted=None):
+                    deleted=None, same_key_only=False):
     """Attributed record, conflict and duplicate-key fields with their supporting revisions."""
     records = []
     for row in conn.execute(
@@ -895,8 +895,10 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
             " ORDER BY commit_position DESC LIMIT 1) a ON true"
             " WHERE c.tenant_id = %s AND c.scope = ANY(%s) AND c.commit_position <= %s"
             " AND (a.revision_id IS NULL OR c.revision_id = %s)"
+            " AND (NOT %s OR (c.key_ref, c.coord_kind) = (SELECT key_ref, coord_kind"
+            " FROM canonical.coordination WHERE tenant_id = c.tenant_id AND revision_id = %s))"
             " ORDER BY c.commit_position DESC, c.revision_id",
-            (position, committer.tenant_id, scopes, position, revision)):
+            (position, committer.tenant_id, scopes, position, revision, same_key_only, revision)):
         check()
         rev, key_id, kind, due, principal, session, sealed, *decision = row
         d_kind, d_status, decider, authority, interval, basis, scope, status, action, receipt = decision
@@ -965,7 +967,9 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         records.append(ProjectedRecord(rev, content, sources, rev if key_deleted else key_id,
                                        rev if key_deleted else key_rev, key, scope, value))
 
-    relations = _relationships(records, check, revision, label_vectors=_label_vectors(conn, committer))
+    relations = _relationships(records, check, revision,
+                               label_vectors=None if same_key_only else _label_vectors(conn, committer),
+                               same_key_only=same_key_only)
 
     for act, target, status, owner, session in conn.execute(
             "SELECT a.revision_id, a.target_ref, a.requested_status, r.owner, a.session_id"
@@ -996,7 +1000,7 @@ def projection_rows(conn, committer, scopes, position, when, eligible, revision=
         yield row.revision, row.content, row.sources, row.scope
 
 
-def _relationships(records, check, revision=None, *, label_vectors=None):
+def _relationships(records, check, revision=None, *, label_vectors=None, same_key_only=False):
     open_rows, relations = [], {}
     target = None
     for row in records:
@@ -1029,7 +1033,7 @@ def _relationships(records, check, revision=None, *, label_vectors=None):
                 second_rel.conflict(first.revision, first.content["author"], "same_key",
                                     (first.revision, first.key_revision), unknown=unknown)
         key, other_key = first.key, second.key
-        if not same and key is not None and other_key is not None:
+        if not same_key_only and not same and key is not None and other_key is not None:
             if key.system is None and other_key.system is None and (
                     any(similar(a, b, check=check, label_score=None)
                         for a in key.labels.values() for b in other_key.labels.values())
