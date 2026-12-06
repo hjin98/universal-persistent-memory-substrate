@@ -25,7 +25,6 @@ CREATE TABLE canonical.index_rotation (
 );
 CREATE UNIQUE INDEX index_rotation_pending ON canonical.index_rotation (tenant_id, scope_id) WHERE NOT published;
 GRANT SELECT, INSERT, UPDATE ON canonical.index_rotation TO upms_core;
-GRANT SELECT ON canonical.index_rotation TO upms_backup;
 
 CREATE TABLE serving.hub_line (
   tenant_id text NOT NULL,

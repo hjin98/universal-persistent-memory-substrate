@@ -5381,9 +5381,9 @@ MUTANTS += [
      [('            assigned.update(owned)', '            if ranges is None:\n                assigned.update(owned)')],
      ['test_F01_split_commit_has_no_delta_after_bounded_append']),
     ('c16c_r1_a_population_per_piece', 'F-01: compute the A population once per scope query', 'upms/similarity.py',
-     [('yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible, surviving)',
-       'yield segment, None, _eligible_vectors(conn, jobs, segment, parts, eligible, '
-       'eligible_spans(conn, tenant, scope, segment.last))')],
+     [('yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query)',
+       'yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, '
+       'eligible_spans(conn, tenant, scope, segment.last), timing, stop, query)')],
      ['test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads']),
     ('c16c_r1_reembed_indexed_inputs', 'F-02: append consumes only uncovered inputs', 'upms/index_jobs.py',
      [('                        used = serving', '                        used = ()')],
@@ -5529,8 +5529,6 @@ MUTANTS += [
        '"--data-dir"')],
      ['test_HC1c_upmsd_startup_and_on_demand_are_confined_from_exec']),
 ]
-
-
 
 MUTANTS += [
     ("c16c_r1_shadow_rebuild_triggers_served_rebuild", "F-12: building a shadow version leaves served work unchanged",
@@ -5971,6 +5969,17 @@ MUTANTS += [
      [('    return {"keys": snapshot(instance.committer.key_cache, kinds),',
        '    instance.committer.key_cache.purge_expired()\n    return {"keys": snapshot(instance.committer.key_cache, kinds),')],
      ["test_F16C7_06_daemon_observer_reports_uninventoried_and_expired"]),
+]
+
+
+MUTANTS += [
+    ("c16c7_r3_population_read_per_segment", "F-01: share the canonical span population across A segments",
+     "upms/similarity.py",
+     [("        yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible, surviving, timing, stop, query)",
+       """        current = {span.ref for span in lexical.spans(conn, tenant, scope, 1, high, confidence=True)}
+        yield segment, None, _eligible_vectors(conn, jobs, segment, stamp, epoch, eligible,
+                                               surviving & current, timing, stop, query)""")],
+     ["test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads"]),
 ]
 
 

@@ -650,15 +650,27 @@ class Scale(SearchCase):
         with patch.object(self.jobs, "read", wraps=self.jobs.read) as read:
             result = self.evaluate(snap.compile(lexical.Term("needle"), "en"), snap)
             self.assertEqual((result.delta.spans, read.call_count), (1, 2))
-        with (patch.object(similarity, "eligible_spans", wraps=similarity.eligible_spans) as population,
+        # Search shares the snapshot's canonical span read with similarity. Observe the SQL
+        # so a second read through the old similarity-only path also counts.
+        population_reads = 0
+        execute = psycopg.Connection.execute
+
+        def count_population_reads(conn, statement, *args, **kwargs):
+            nonlocal population_reads
+            if isinstance(statement, str) and lexical.SURVIVING in statement:
+                population_reads += 1
+            return execute(conn, statement, *args, **kwargs)
+
+        with (patch.object(psycopg.Connection, "execute", count_population_reads),
               patch.object(model, "query", wraps=model.query) as query,
               patch.object(authz, "readable", wraps=authz.readable) as check_read,
               patch.object(model, "passage", return_value=vector) as inference):
             _, result, _ = self.search(query_text="needle")
             self.assertIsNotNone(result)
+            self.assertEqual(result["coverage"]["execution"]["similarity"]["status"], "evaluated")
             self.assertEqual(query.call_count, 1)
             self.assertEqual(inference.call_count, 0)
-            self.assertEqual(population.call_count, 1)
+            self.assertEqual(population_reads, 1, "canonical span population reads during search")
             self.assertLess(check_read.call_count, 100)
             self.finish_purge(self.drop([arrival], self.owner)["deletion_id"])
             self.assertEqual(self.jobs.schedule(tier="A"), [])
