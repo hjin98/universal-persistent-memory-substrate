@@ -2604,6 +2604,8 @@ def _content(delivery, server_key, caller, plan, request, outcome, ordered, prop
         memory = sum(sizer.count(text) + sizer.count(json.dumps(text, ensure_ascii=False))
                      for item in items for text in (item["excerpt"], item.get("original_excerpt"))
                      if text is not None)
+        # Core §10.3's selected tokens: this page's memory text, D2 §2's C_ref (X24).
+        result["budget"]["selected_tokens"] = _n(memory, sizer.identity)
         return render(result), text, cont, events, len(exact), len(props), memory
 
     # The structure limit of this window's own scopes (SC-D186R-A).

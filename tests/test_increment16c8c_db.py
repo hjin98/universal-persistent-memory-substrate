@@ -1,0 +1,1059 @@
+"""Increment 16c-8c: accounting (T17, CM-1, X21, X24) and workload (X25, T155, T168, X6, T97, T159)
+rows, through the real owners. Time is injected; no test sleeps."""
+from __future__ import annotations
+
+import json
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
+from unittest.mock import Mock, patch
+
+import psycopg
+
+from upms import archive, authz, delivery, overview, search
+from upms.errors import UpmsError
+from upms.ids import new_id
+
+from . import test_increment11e_db
+from .test_increment11a_db import word
+from .test_overview import SCAN_CLOCK
+from .test_session_capture import NONE, fields
+
+# Independent statements of the bounds, written from the texts rather than from the code.
+# D2 §7.3 per-response limits as D4 §10.6/§10.10 bind them (decision basis 8,000).
+SEARCH_CLASS = {"orientation": 1500, "recall": 4000, "explanation": 8000, "decision_basis": 8000}
+# D4 §10.10 structure limits (initial defaults), one scope.
+STRUCTURE = {"orientation": 2500, "recall": 6000, "explanation": 12000, "decision_basis": 12000}
+# D4 §10.7 (discover: orientation), §11.1 (L0 1,500; L1 3,000), §10.10 (key offer and preview: recall).
+# expand, get_evidence, get_history and deletion_status have no class in D4 0.77; read as recall.
+RECALL = 4000
+ENVELOPE = 256
+ALLOWANCE = 50_000              # D4 §10.6 initial task allowance
+# D4 §10.8's layer table: (layers served, default).
+LAYERS = {"search": (("index",), "index"), "discover": (("index",), "index"),
+          "expand": (("excerpt", "full"), "excerpt"), "get_evidence": (("full",), "full"),
+          "get_context": (("index", "excerpt"), "excerpt"), "get_overview": (("index", "excerpt"), "excerpt"),
+          "get_history": (("index", "excerpt", "full"), "index"),
+          "explain_access": (("index", "full"), "index")}
+ORDER = ("index", "excerpt", "full")
+
+
+def served_layer(operation, requested):
+    """D4 §10.8: the requested layer where served, else the largest smaller one, else the smallest."""
+    layers, default = LAYERS[operation]
+    if requested is None:
+        return default
+    if requested in layers:
+        return requested
+    smaller = [layer for layer in layers if ORDER.index(layer) < ORDER.index(requested)]
+    return max(smaller, key=ORDER.index) if smaller else min(layers, key=ORDER.index)
+
+
+class Tap:
+    """An MCP transport tap with an independent oracle: it re-tokenizes every released text with the
+    pinned tokenizer and keeps its own account of the task's allowance."""
+
+    def __init__(self, case, server, out, conn, task, stamp):
+        self.case, self.server, self.out, self.conn = case, server, out, conn
+        self.task, self.stamp = task, stamp
+        self.cap = ALLOWANCE
+        self.spent = 0            # content and structure released to the task, by the oracle's count
+        self.envelopes = 0
+        self.caller = authz.Caller(case.ids["owner"], conn.session_id)
+        self.key = case.inst.delivery.allowance(self.caller, task).task_key
+        self.lock = Lock()
+
+    def remaining(self):
+        return max(0, self.cap - self.spent)
+
+    def leave(self, amount):
+        """Set the task's grant so that ``amount`` remains, by the oracle's own count. A session write
+        here would add an exposed descendant and change every recorded preview, so none is made."""
+        self.cap = self.spent + amount
+        self.case.sql("UPDATE canonical.task_allowance SET content_ref_tokens = %s"
+                      " WHERE tenant_id = %s AND session_id = %s AND task_key = %s",
+                      (self.cap, self.case.tenant, self.conn.session_id, self.key))
+
+    def call(self, operation, args, *, known, consequence=None, server=None, concurrent=False):
+        case = self.case
+        before = self.remaining()
+        server, out = server or (self.server, self.out)
+        reply = case.rpc(server, out, "tools/call",
+                         {"name": "upms_" + operation, "arguments": {"task_ref": self.task, **args}})
+        wire, *parts = [block["text"] for block in reply["result"]["content"]]
+        env = json.loads(wire)
+        case.assertNotIn(self.stamp, wire)
+        e_ref = case.sizer.count(wire)
+        case.assertLessEqual(e_ref, ENVELOPE)
+        case.assertEqual(env["sizes"]["envelope_ref"], e_ref)
+        memory = structure = 0
+        data = None
+        if parts:
+            payload, rendering = parts
+            data = json.loads(payload)
+            whole = case.sizer.count(payload) + case.sizer.count(rendering)
+            memory = whole
+            if operation == "search":
+                memory = sum(case.sizer.count(text) + case.sizer.count(json.dumps(text, ensure_ascii=False))
+                             for item in data["items"]
+                             for text in (item["excerpt"], item.get("original_excerpt")) if text is not None)
+                structure = whole - memory
+        maximum = args.get("max_content")
+        if concurrent:
+            # Under concurrency the remaining allowance a call saw depends on the order of commits;
+            # it is never more than what was left when the calls started.
+            case.assertLessEqual(env["bounds"]["task_remaining"], before)
+            before = env["bounds"]["task_remaining"]
+        bounds = {"class_limit": known, "requested_limit": maximum, "task_remaining": before}
+        if operation == "search" and env["error"] is None:
+            bounds["structure_limit"] = STRUCTURE[consequence]
+            case.assertEqual(env["sizes"]["structure_ref"], structure)
+            case.assertLessEqual(structure, STRUCTURE[consequence])
+        if env["error"] is None:
+            case.assertEqual(env["bounds"], bounds, operation)
+        case.assertEqual(env["sizes"]["content_ref"], memory, operation)
+        case.assertLessEqual(memory, known)
+        if maximum is not None:
+            case.assertLessEqual(memory, maximum)
+        case.assertLessEqual(memory + structure, before)
+        allowance = min(x for x in (known, maximum, before) if x is not None)
+        if allowance <= 0 and known > 0:
+            # CM-1: at a zero allowance the response is the envelope alone.
+            case.assertEqual((env["status"], parts, env["content_parts"]), ("budget_limited", [], []), operation)
+            case.assertIn("counts", env)
+            case.assertIn("next_calls", env)
+        if parts and operation in LAYERS:
+            case.assertEqual(env["detail"], served_layer(operation, args.get("detail")), (operation, args))
+        if not parts and env["status"] == "budget_limited":
+            case.assertIsNone(env["detail"])
+        if operation in delivery.READ_OPERATIONS:
+            case.assertEqual(env["scope_note"], "results cover only records you may read")
+        stored = case.sql("SELECT coalesce(c_ref, 0) + g_ref, e_ref, task_key FROM canonical.release"
+                          " WHERE release_id = %s", (env["release_record_ref"],))
+        case.assertEqual(stored, [(memory + structure, e_ref, self.key)], operation)
+        with self.lock:
+            self.spent += memory + structure
+            self.envelopes += e_ref
+            case.assertLessEqual(self.spent, self.cap)
+        return env, data
+
+    def accounted(self):
+        """CM-1: the release accounting equals the sum of every content part and envelope."""
+        return self.case.sql("SELECT coalesce(sum(coalesce(c_ref, 0) + g_ref), 0), coalesce(sum(e_ref), 0)"
+                             " FROM canonical.release WHERE session_id = %s AND task_key = %s",
+                             (self.conn.session_id, self.key))[0]
+
+
+class AccountingCases(test_increment11e_db.RetrievalFixture):
+    def tap(self, task=None):
+        server, out, conn = self.mcp_server()
+        return Tap(self, server, out, conn, task or "accounting-" + word(), word())
+
+    def test_T17_CM1_every_result_producer_under_each_bound_and_allowance(self):
+        tap = self.tap()
+        stamp = tap.stamp
+        conn = tap.conn
+        revision = self.own(f"{stamp} synthetic accounting body. " * 30, conn)
+        for index in range(4):
+            self.own(f"{stamp} synthetic sibling {index}.", conn)
+        status_target = self.own("Synthetic deletion status target.", conn)
+        self.build()
+        deletion = self.drop([status_target], conn)["deletion_id"]
+        tag = "accounting-fixture"
+        tagged = iter(self.own(f"Synthetic tagged preview input {index}.", conn) for index in range(64))
+        prior = {}
+
+        def preview_args():
+            prior["request"] = new_id()
+            return {"targets": [revision], "request_id": prior["request"]}
+
+        def fresh_preview():
+            first = next(tagged)
+            self.sql("UPDATE canonical.record SET restriction_tags = ARRAY[%s] WHERE revision_id = %s", (tag, first))
+            env, body = tap.call("delete_preview", {"targets": {"plan": {"tag": tag}}, "request_id": new_id()},
+                                 known=RECALL)
+            if body is None or "confirmation_token" not in body:
+                return None
+            self.sql("UPDATE canonical.record SET restriction_tags = ARRAY[%s] WHERE revision_id = %s",
+                     (tag, next(tagged)))
+            return {"confirmation_token": body["confirmation_token"], "request_id": new_id()}
+
+        producers = [("search", lambda cls=cls: {"query_text": stamp, "consequence_class": cls, "page_size": 2},
+                      SEARCH_CLASS[cls], cls) for cls in SEARCH_CLASS]
+        producers += [
+            ("discover", lambda: {}, 1500, None),
+            ("get_context", lambda: {}, 1500, None),
+            ("get_overview", lambda: {}, 1500, None),
+            ("get_overview", lambda: {"level": "L1"}, 3000, None),
+            ("expand", lambda: {"revision": revision}, RECALL, None),
+            ("get_evidence", lambda: {"item": revision}, RECALL, None),
+            ("get_history", lambda: {"logical_id": self.logical(revision)}, RECALL, None),
+            ("explain_access", lambda: {"target": revision}, 0, None),
+            ("record_coordination", lambda: {"kind": "commitment", "key": "offer " + word(), "value": stamp,
+                                             "declarations": NONE, "request_id": new_id()}, RECALL, None),
+            ("delete_preview", preview_args, RECALL, None),
+            ("delete_preview", lambda: {"targets": [revision], "request_id": prior["request"]}, RECALL, None),
+            ("delete_confirm", fresh_preview, RECALL, None),
+            ("deletion_status", lambda: {"deletion_id": deletion}, RECALL, None),
+        ]
+        short = self.own(f"{stamp} short.", conn)
+        producers.append(("expand", lambda: {"revision": short}, RECALL, None))
+        details = (None, "index", "excerpt", "full")
+        released = {}
+        pages = {}
+        with patch.dict(authz.TAG_SEMANTICS, {tag: lambda caller: True}), \
+                patch.object(overview, "time", test_increment11e_db.SCAN_CLOCK):
+            # D4 §10.8: every read at every requested layer serves the mapped layer.
+            for operation, make, known, cls in producers:
+                if operation in LAYERS and operation != "explain_access":
+                    for requested in details:
+                        with self.subTest(layer=requested, operation=operation):
+                            tap.leave(ALLOWANCE)
+                            args = make()
+                            if requested is not None:
+                                args["detail"] = requested
+                            env, data = tap.call(operation, args, known=known, consequence=cls)
+                            self.assertEqual(env["content_parts"], ["memory_result", "rendering"])
+                            if data and data.get("continuation_token") and operation in ("search", "get_context"):
+                                pages[operation] = data["continuation_token"], cls, known
+            for state, left in (("ample", ALLOWANCE), ("nearly", 1200), ("spent", 0)):
+                for number, (operation, make, known, cls) in enumerate(producers):
+                    for turn, maximum in enumerate((None, 200, 1)):
+                        with self.subTest(state=state, operation=operation, number=number, maximum=maximum):
+                            tap.leave(left)
+                            args = make()
+                            if args is None:
+                                continue
+                            if operation in LAYERS:
+                                args["detail"] = details[(number + turn) % 4]
+                            if maximum is not None:
+                                args["max_content"] = maximum
+                            before = self.sql("SELECT count(*) FROM canonical.deletion")
+                            env, data = tap.call(operation, args, known=known, consequence=cls)
+                            if data is not None:
+                                released[state] = released.get(state, 0) + 1
+                            if operation == "delete_confirm":
+                                # A changed target set never confirms, also when its fresh preview does not fit.
+                                self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion"), before)
+                                self.assertNotEqual(env["status"], "refused")
+            # CM-1: a continuation, a refetch and a retry at a zero allowance are the envelope alone,
+            # taken with nothing changed in between, so that no earlier refusal decides them.
+            tap.leave(ALLOWANCE)
+            self.assertEqual(set(pages), {"search", "get_context"})
+            follow = []
+            for operation, (_, cls, known) in pages.items():
+                args = {"query_text": stamp, "consequence_class": cls, "page_size": 1} if cls else {}
+                _, data = tap.call(operation, args, known=known, consequence=cls)
+                follow.append((operation, {"continuation_token": data["continuation_token"]}, known, cls))
+            retry = new_id()
+            tap.call("delete_preview", {"targets": [short], "request_id": retry}, known=RECALL)
+            follow += [("expand", {"revision": short}, RECALL, None),
+                       ("delete_preview", {"targets": [short], "request_id": retry}, RECALL, None)]
+            tap.leave(0)
+            for operation, args, known, cls in follow:
+                with self.subTest(zero=operation):
+                    env, _ = tap.call(operation, args, known=known, consequence=cls)
+                    self.assertIsNone(env["error"])
+        # A nearly spent allowance released some results and refused others.
+        self.assertGreater(released.get("nearly", 0), 0)
+        self.assertLess(released.get("nearly", 0), released["ample"])
+        self.assertNotIn("spent", released)
+        self.assertEqual(tap.accounted(), (tap.spent, tap.envelopes))
+
+    def test_T17_concurrent_calls_of_one_task_never_overspend_its_allowance(self):
+        tap = self.tap()
+        stamp = tap.stamp
+        revision = self.own(f"{stamp} synthetic concurrent body. " * 6, tap.conn)
+        for index in range(6):
+            self.own(f"{stamp} concurrent sibling {index}.", tap.conn)
+        self.build()
+        lanes = [self.mcp_server() for _ in range(4)]
+        for _, _, peer in lanes:
+            peer.session_id = tap.conn.session_id        # four transports drawing on one session's task
+        calls = [("search", {"query_text": stamp, "consequence_class": "recall", "page_size": 2}, 4000, "recall"),
+                 ("expand", {"revision": revision}, RECALL, None),
+                 ("get_evidence", {"item": revision}, RECALL, None),
+                 ("discover", {}, 1500, None)]
+        sizes = {}
+        for operation, args, known, cls in calls:
+            tap.leave(ALLOWANCE)
+            env, _ = tap.call(operation, args, known=known, consequence=cls)
+            sizes[operation] = env["sizes"]["content_ref"] + env["sizes"].get("structure_ref", 0)
+            self.assertGreater(sizes[operation], 0)
+        total = sum(sizes.values())
+        for left in (total + 200, total // 2, max(sizes.values()) - 1):
+            with self.subTest(left=left):
+                tap.leave(left)
+                spent = tap.spent
+                barrier = Barrier(len(calls))
+
+                def run(lane, call):
+                    operation, args, known, cls = call
+                    barrier.wait(timeout=10)
+                    return tap.call(operation, args, known=known, consequence=cls, server=lane[:2], concurrent=True)
+
+                with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+                    futures = [pool.submit(run, lane, call) for lane, call in zip(lanes, calls)]
+                    results = [future.result(timeout=60)[0] for future in futures]
+                released = tap.spent - spent
+                self.assertLessEqual(released, left)
+                limited = [env for env in results if env["status"] == "budget_limited"]
+                if left > total:
+                    self.assertEqual(limited, [])
+                else:
+                    self.assertTrue(limited)
+                    self.assertTrue(all(env["content_parts"] == [] for env in limited))
+        with patch.object(overview, "time", test_increment11e_db.SCAN_CLOCK):
+            self.assertEqual(tap.accounted(), (tap.spent, tap.envelopes))
+
+    def test_T17_capture_flood_and_disk_reserve_refuse_before_acknowledgement(self):
+        tap = self.tap()
+        scope = self.ids["scope"]
+        bodies = [f"{tap.stamp} flood {index:02d} synthetic body." for index in range(12)]
+        size = len(bodies[0].encode())
+        used, = self.sql("SELECT sum(payload_bytes) FROM (SELECT e.payload_bytes FROM canonical.event e"
+                         " JOIN canonical.record r USING (revision_id) WHERE r.home_scope = %s"
+                         " UNION ALL SELECT payload_bytes FROM canonical.coordination WHERE scope = %s"
+                         " UNION ALL SELECT payload_bytes FROM canonical.key_registry_entry WHERE scope = %s) used",
+                         (scope, scope, scope))[0]
+        admitted = 3
+        self.sql("UPDATE canonical.scope_config SET quota_bytes = %s WHERE scope_id = %s",
+                 (used + admitted * size, scope))
+        lanes = [self.mcp_server() for _ in bodies]
+        for _, _, peer in lanes:
+            peer.session_id = tap.conn.session_id
+        barrier = Barrier(len(bodies))
+
+        def note(lane, body):
+            barrier.wait(timeout=10)
+            return tap.call("save_note", {"text": body, "marks": [], "declarations": NONE, "request_id": new_id()},
+                            known=0, server=lane[:2], concurrent=True)
+
+        with ThreadPoolExecutor(max_workers=len(bodies)) as pool:
+            replies = [future.result(timeout=60)[0]
+                       for future in [pool.submit(note, lane, body) for lane, body in zip(lanes, bodies)]]
+        acknowledged = [env["result"]["revision_id"] for env in replies if env["error"] is None]
+        refused = [env for env in replies if env["error"] is not None]
+        self.assertEqual(len(acknowledged), admitted)
+        self.assertEqual({env["error"]["error"] for env in refused}, {"quota_exceeded"})
+        # Refused before acknowledgement: nothing of a refused capture was stored.
+        stored = self.sql("SELECT revision_id FROM canonical.event e JOIN canonical.record r USING (revision_id)"
+                          " WHERE r.home_scope = %s AND e.payload_bytes = %s AND r.revision_id = ANY(%s)",
+                          (scope, size, acknowledged))
+        self.assertEqual(len(stored), admitted)
+        total, = self.sql("SELECT sum(e.payload_bytes) FROM canonical.event e JOIN canonical.record r"
+                          " USING (revision_id) WHERE r.home_scope = %s", (scope,))[0]
+        self.assertLessEqual(total - used, admitted * size)
+        self.sql("UPDATE canonical.scope_config SET quota_bytes = %s WHERE scope_id = %s", (1 << 40, scope))
+
+        # Disk at the reserve: capture is refused before acknowledgement; reads, barriers and purge go on.
+        victim = acknowledged[0]
+        events = self.sql("SELECT count(*) FROM canonical.event")
+        with patch.object(archive.os, "statvfs", return_value=Mock(f_bavail=0, f_frsize=1)):
+            env, _ = tap.call("save_note", {"text": tap.stamp + " at the reserve", "marks": [],
+                                            "declarations": NONE, "request_id": new_id()}, known=0)
+            self.assertEqual(env["error"]["error"], "disk_reserve")
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.event"), events)
+            env, data = tap.call("expand", {"revision": acknowledged[1]}, known=RECALL)
+            self.assertIsNotNone(data)
+            env, body = tap.call("delete_preview", {"targets": [victim], "request_id": new_id()}, known=RECALL)
+            env, _ = tap.call("delete_confirm", {"confirmation_token": body["confirmation_token"],
+                                                 "request_id": new_id()}, known=0)
+            self.assertIsNone(env["error"])
+            identity = env["result"]["deletion_id"]
+            self.finish_purge(identity)
+            self.assertEqual(self.ok(self.owner, "status")["disk"]["state"], "disk_reserve")
+        env, _ = tap.call("expand", {"revision": victim}, known=RECALL)
+        self.assertEqual(env["error"], {"error": "not_found_or_unauthorized"})
+        self.assertEqual(tap.accounted(), (tap.spent, tap.envelopes))
+
+
+def _json_size(sizer, row):
+    return sizer.count(json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+
+
+class ContextShares(test_increment11e_db.RetrievalFixture):
+    """X21: the 25%/75% split of get_context's content bound, with the unused share reused."""
+
+    def context(self, server, out, task, detail):
+        with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)), \
+                patch.object(overview, "time", SCAN_CLOCK):
+            env, body, rendering = self.tool(server, out, "get_context", task_ref=task, detail=detail)
+        self.assertIsNone(env["error"])
+        self.assertEqual(env["detail"], detail)
+        bound = env["bounds"]["class_limit"]
+        self.assertEqual(bound, 1500)
+        # The rendering: the notice, the coverage line, one line per hub line, the retrieval
+        # status, one line per hit.
+        lines = rendering.split("\n")
+        cut = next(i for i, line in enumerate(lines) if line.startswith("Retrieval:"))
+        hub_text, hit_text = lines[2:cut], lines[cut + 1:]
+        self.assertEqual((len(hub_text), len(hit_text)), (len(body["lines"]), len(body["retrieval"]["items"])))
+        hub = [_json_size(self.sizer, line) + self.sizer.count(text) for line, text in zip(body["lines"], hub_text)]
+        hits = [_json_size(self.sizer, item) + self.sizer.count(text)
+                for item, text in zip(body["retrieval"]["items"], hit_text)]
+        # What the two components share: the bound less the response's fixed part, by this count.
+        room = bound - (env["sizes"]["content_ref"] - sum(hub) - sum(hits))
+        return body, hub, hits, room
+
+    def task(self, conn, objective):
+        task = "context-" + word()
+        values = {**fields(task), "objective": objective, "decision_refs": [], "obligation_refs": [],
+                  "artifact_refs": [], "confirmed_work": [], "blockers": [], "open_questions": [], "next_steps": []}
+        self.assertIsNone(self.checkpoint(values, conn, declarations=NONE)["error"])
+        return task
+
+    def test_X21_get_context_splits_its_bound_and_reuses_the_unused_share(self):
+        server, out, conn = self.mcp_server()
+        needle = word()
+        for index in range(24):
+            self.put(f"Synthetic {needle} retrieval source number {index} with a few more words.")
+        self.build()
+        busy = self.task(conn, needle)
+        idle = self.task(conn, word())
+        for index in range(40):
+            self.put(f"Synthetic hub change {index} {word()} recorded after both checkpoints.")
+        for layer in ("index", "excerpt"):
+            with self.subTest(case="large hub, many hits", layer=layer):
+                body, hub, hits, room = self.context(server, out, busy, layer)
+                self.assertEqual(body["lines"][0]["kind"], "task_checkpoint")
+                self.assertGreater(body["retrieval"]["omitted"], 0)
+                self.assertIsNotNone(body["continuation_token"])
+                self.assertLessEqual(sum(hub) + sum(hits), room)
+                # Retrieval has its 75% to within one hit; the hub, beyond an indivisible checkpoint,
+                # only its 25% or what retrieval could not use.
+                self.assertGreater(sum(hits), room * 3 // 4 - max(hits))
+                self.assertTrue(sum(hub) <= max(room // 4, hub[0]) or sum(hub) + sum(hits) + min(hits) > room)
+            with self.subTest(case="large hub, no hits", layer=layer):
+                body, hub, hits, room = self.context(server, out, idle, layer)
+                self.assertEqual(hits, [])
+                self.assertIsNotNone(body["continuation_token"])
+                # The hub reuses retrieval's whole unused share, to within one line.
+                self.assertGreater(sum(hub), room - max(hub))
+                self.assertGreater(len(hub), 2)
+
+    def test_X21_retrieval_reuses_a_small_hub_share_in_the_packer(self):
+        rows = [overview.Line("line-0", "Hub fixture", "scope", {"value": "small hub"}, ())]
+        hit = {"revision_ref": "target", "selected_span": {"span": ["target", 0]},
+               "source_classes": ["A"], "attribution": {"channel": "direct_entry", "witness": "owner"},
+               "excerpt": "short", "exact_facts": {"eligible_at": 1}}
+        result = overview.pack(
+            rows, None, None, 1, False, 0, None, "excerpt", "L0", "get_context", "selection",
+            lambda kind, *_: kind, "release", 1500, self.sizer,
+            retrieval=([(hit, hit, []) for _ in range(80)], {"status": "complete"}, None), retrieval_position=1)
+        answer = json.loads(result.result)
+        self.assertEqual(len(answer["lines"]), 1)
+        self.assertGreater(answer["retrieval"]["omitted"], 0)
+        texts = result.text.split("\n")
+        cut = next(i for i, line in enumerate(texts) if line.startswith("Retrieval:"))
+        hub = _json_size(self.sizer, answer["lines"][0]) + self.sizer.count(texts[2])
+        hits = sum(_json_size(self.sizer, item) for item in answer["retrieval"]["items"]) + sum(
+            self.sizer.count(text) for text in texts[cut + 1:])
+        room = 1500 - (self.sizer.count(result.text) + self.sizer.count(result.result) - hub - hits)
+        self.assertLess(hub, room // 4)
+        self.assertGreater(hits, room * 3 // 4)
+
+
+# Core 6.34 §10.3's budget fields; the other lists are test_skeleton's, written from core §10.3 and R4.
+CORE_BUDGET = ("requested_tokens", "selected_tokens", "omissions")
+VIA = {"original", "extraction", "declaration", "tag", "rendering_insertion"}
+
+
+class SchemaCases(test_increment11e_db.RetrievalFixture):
+    def valid(self, result, *, operation):
+        """X24: every field of the response schema present, null rather than omitted when empty."""
+        from .test_skeleton import COVERAGE_R4, EXACT_FACTS, ITEM_FIELDS, MEMORY_RESULT_TOP
+
+        self.assertEqual([k for k in MEMORY_RESULT_TOP if k not in result], [], operation)
+        self.assertEqual([k for k in CORE_BUDGET if k not in result["budget"]], [], operation)
+        for name, members in COVERAGE_R4.items():
+            self.assertIn(name, result["coverage"], operation)
+            self.assertEqual([m for m in members if m not in result["coverage"][name]], [], (operation, name))
+        self.assertEqual(sorted(result["groups"]), ["exact", "similarity_only"])
+        self.assertEqual(result["coverage"]["answer_support"],
+                         {"assessed": 0, "unassessed": len(result["groups"]["exact"])})
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.release WHERE release_id = %s",
+                                  (result["release_record_ref"],)), [(1,)])
+        if operation == "search":
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.plan WHERE plan_id = %s",
+                                      (result["plan_ref"],)), [(1,)])
+        for item in result["items"]:
+            self.assertEqual([k for k in ITEM_FIELDS if k not in item], [], operation)
+            self.assertEqual([k for k in EXACT_FACTS if k not in item["exact_facts"]], [], operation)
+            # A similarity proposal matched no exact route, so it has no ``via`` (null, not omitted).
+            self.assertIn(item["via"], VIA if "proposal_ref" not in item else {None}, item)
+            self.assertEqual(item["assessments"], [])
+            self.assertTrue(item["exact_facts"]["eligible_at"])
+            self.assertIn(item["exact_facts"]["source_integrity"], ("verified", "unavailable"))
+            for match in item["exact_facts"]["route_matches"]:
+                self.assertTrue(match["representation"])
+                # An identifier read involves no analyzer: its versions are null, not omitted.
+                if match["route"] == "identifier":
+                    self.assertIn("versions", match)
+                else:
+                    self.assertTrue(match["versions"]["analyzer"])
+            for key, value in item.items():
+                self.assertNotEqual(value, "", (operation, key))
+        return result
+
+    def test_X24_every_result_producer_states_every_field_also_after_payload_loss(self):
+        needle = word()
+        plain = self.put(f"Synthetic {needle} schema event.")
+        lost = self.put(f"Synthetic {needle} payload to lose.")
+        mixed = self.own(f"Synthetic {needle} mixed text. 这是一个混合语言的句子。 More English words follow here.")
+        coordination = self.create(value=f"{needle} commitment value")["revision_id"]
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)
+        items = {}
+        result, _ = self.visible_search(needle, consequence_class="explanation", page_size=2,
+                                        semantic_text=f"Synthetic {needle} schema event.")
+        pages = 0
+        while True:
+            self.valid(result, operation="search")
+            items.update({item["revision_ref"]: item for item in result["items"]})
+            pages += 1
+            if result["continuation_token"] is None:
+                break
+            env, result, _ = self.search(continuation_token=result["continuation_token"])
+            self.assertIsNone(env["error"])
+        self.assertGreater(pages, 1)
+        self.assertTrue({plain, lost, mixed, coordination} <= set(items))
+        self.assertEqual((items[coordination]["modality"], items[coordination]["act_state"]), ("commitment", "open"))
+        for event in (plain, mixed):
+            self.assertEqual((items[event]["modality"], items[event]["act_state"]), (None, None))
+        for revision in (plain, mixed):
+            self.valid(json.loads(self.send(self.mcp, "expand", revision=revision)["result"]), operation="expand")
+        # The spans of one revision are disjoint and cover its payload.
+        spans = self.sql("SELECT byte_start, byte_end FROM canonical.span WHERE revision_id = %s ORDER BY span_no",
+                         (mixed,))
+        size, = self.sql("SELECT payload_bytes FROM canonical.event WHERE revision_id = %s", (mixed,))[0]
+        self.assertGreater(len(spans), 1)
+        self.assertEqual([start for start, _ in spans], [0] + [end for _, end in spans[:-1]])
+        self.assertEqual(spans[-1][1], size)
+        # C-2's payload loss: the committed object removed by hand, no mirror copy.
+        self.assertTrue(self.inst.store.remove(lost))
+        result, text = self.visible_search(needle, consequence_class="explanation", page_size=30)
+        self.valid(result, operation="search")
+        item, = [item for item in result["items"] if item["revision_ref"] == lost]
+        self.assertIn(lost, result["groups"]["exact"] + [ref.split(":")[0] for ref in result["groups"]["similarity_only"]])
+        self.assertEqual(item["exact_facts"]["source_integrity"], "unavailable")
+        self.assertIsNone(item["excerpt"])
+        self.assertIn("(source unavailable)", text)
+
+
+class QueueCases(test_increment11e_db.RetrievalFixture):
+    def test_X25_capture_before_indexing_before_embedding_and_saturation_is_deferred(self):
+        from upms.errors import UpmsError
+        from .test_index import LocalIndexer
+
+        # The oldest waiting span is embedded already, so the age sweep takes an exact tier
+        # and the ordinary lane holds both kinds of work.
+        self.put("Synthetic oldest queued span.")
+        self.build(tier="A")
+        for index in range(3):
+            self.put(f"Synthetic queued span {index} for every tier.")
+        indexer = LocalIndexer(self)
+        owner = self.connection("cli")
+        processing = self.d.processing
+        work = indexer.call("index_schedule", lane="ordinary")["work"]
+        tiers = [job.get("tier", "E1") for job in work]
+        # Indexing (E1, E2) before embedding (A): a first-in-first-out queue would interleave them.
+        self.assertIn("A", tiers)
+        self.assertTrue({"E1", "E2"} & set(tiers))
+        self.assertEqual(tiers, sorted(tiers, key=lambda tier: tier == "A"))
+        self.assertGreater(tiers.index("A"), max(i for i, tier in enumerate(tiers) if tier != "A"))
+        sweep = indexer.call("index_schedule", lane="sweep")["work"]
+        self.assertEqual(len(sweep), 1)
+        self.assertNotEqual(sweep[0].get("tier"), "A")
+        with processing.capture():
+            # Capture before indexing: the ordinary lane defers while a capture is in flight,
+            # and the capture itself never waits on a worker.
+            with self.assertRaises(UpmsError) as deferred:
+                indexer.call("index_begin", scope=self.scope, mode=work[0]["mode"],
+                             tier=work[0].get("tier", "E1"), lane="ordinary", scheduled=True)
+            self.assertEqual(deferred.exception.fields.get("reason"), "capture_priority")
+            status = self.ok(owner, "status")
+            self.assertEqual(status["processing"]["capture_in_flight"], 1)
+            self.assertTrue(status["processing"]["deferred"])
+            self.put("Synthetic capture admitted while indexing defers.")
+        job = indexer.call("index_begin", scope=self.scope, mode=work[0]["mode"],
+                           tier=work[0].get("tier", "E1"), lane="ordinary", scheduled=True)
+        try:
+            self.assertTrue(job)
+            self.put("Synthetic capture admitted while an index job runs.")
+            # Saturation: the lane is busy, so new work is refused as deferred, and reported.
+            self.assertRaises(UpmsError, processing.enter, "ordinary")
+            try:
+                processing.enter("ordinary")
+            except UpmsError as error:
+                self.assertEqual((error.code, error.fields.get("reason")), ("processing_deferred", "worker_saturated"))
+            self.assertEqual(self.ok(owner, "status")["processing"]["index_in_flight"], 1)
+        finally:
+            indexer.call("index_abort")
+        events = self.sql("SELECT count(*) FROM canonical.event")
+        self.assertGreaterEqual(events[0][0], 5)
+
+
+DONE = ("purged_live", "managed_complete", "complete")
+TARGET = 24 * 3600
+
+
+class PurgeWorkload(test_increment11e_db.RetrievalFixture):
+    """T155, T168: purge under sustained ingestion with an accelerated clock. The controller's clock
+    is the database's; a simulated interval is applied by moving every live barrier back by it, and
+    the time a purge step takes is measured, never simulated."""
+
+    def live_members(self):
+        """Every revision with a posting or a vector in a published segment of each tier."""
+        from upms import index, reads, similarity
+
+        members = {}
+        with reads.read_snapshot(self.core_dsn) as conn:
+            for tier in ("E1", "E2"):
+                found = set()
+                for seg in index.published(conn, self.tenant, self.scope, tier):
+                    lease = self.jobs.index_key(conn, seg.scope, seg.key_version)
+                    packed, = conn.execute(f"SELECT postings FROM serving.{tier.lower()}_body WHERE segment_id = %s",
+                                           (seg.identity,)).fetchone()
+                    postings = index.decode(self.tenant, seg, index.POSTINGS, lease.use(self.jobs.clock), packed)
+                    found |= {entry[0] for values in postings.values() for entry in values}
+                members[tier] = found
+            members["A"] = {loc.revision for seg in index.published(conn, self.tenant, self.scope, "A")
+                            if seg.version == self.jobs.served.identity
+                            for loc, _ in similarity.vectors(self.tenant, seg,
+                                                             similarity.segment_body(conn, self.tenant, seg),
+                                                             self.jobs.segment_key(conn, seg), self.jobs.clock)}
+        return members
+
+    def advance(self, seconds):
+        self.sql("UPDATE canonical.deletion SET barrier_at = barrier_at - make_interval(secs => %s)"
+                 " WHERE tenant_id = %s AND barrier_at IS NOT NULL AND state = ANY(%s)",
+                 (seconds, self.tenant, ["requested", "serving_blocked", "purging", "purge_failed"]))
+
+    def tick(self):
+        from time import perf_counter
+
+        started = perf_counter()
+        self.inst.purge.tick()
+        return perf_counter() - started
+
+    def test_T155_term_leaves_every_live_tier_under_one_event_per_second(self):
+        from upms.index_jobs import APPEND
+
+        term = word()
+        # Issue numbers and paths are structural atoms, so E2 holds the term's records too.
+        target = self.put(f"Synthetic {term} deletion target, issue #48151 in src/{term}.py.")
+        keep = self.put(f"Synthetic {term} survivor, issue #62342 in src/{term}.py.")
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)
+        self.put(f"Synthetic {term} second segment.")
+        for tier in ("E1", "E2", "A"):
+            self.build(APPEND, tier=tier)
+        before = self.live_members()
+        self.assertTrue(all({target, keep} <= found for found in before.values()), before)
+        owner = self.connection("cli")
+        identity = self.drop([target], self.owner)["deletion_id"]
+        simulated, trajectory = 0.0, []
+        for second in range(900):
+            self.put(f"Synthetic sustained capture {second}.")      # one event per simulated second
+            if second % 60 == 59:
+                self.build(APPEND)                                   # indexing keeps pace; no merge runs
+            elapsed = max(1.0, self.tick())                          # the step's own time is measured
+            simulated += elapsed
+            self.advance(elapsed)
+            state = self.state_of(identity)
+            trajectory.append((state, self.ok(owner, "status")["purge_debt"]))
+            if state in DONE:
+                break
+        self.assertIn(trajectory[-1][0], DONE)
+        self.assertLess(simulated, TARGET)
+        # Purge debt is reported throughout: positive while work remains, zero once done.
+        self.assertGreater(trajectory[0][1]["bytes"], 0)
+        self.assertTrue(all(debt["bytes"] > 0 for state, debt in trajectory if state not in DONE))
+        self.assertEqual(trajectory[-1][1], {"bytes": 0, "segments": 0, "mirror_objects": 0})
+        after = self.live_members()
+        for tier, found in after.items():
+            self.assertNotIn(target, found, tier)
+            self.assertIn(keep, found, tier)
+        self.assertGreater(self.sql("SELECT count(*) FROM canonical.segment WHERE tenant_id = %s AND state ="
+                                    " 'published' AND tier = 'E1'", (self.tenant,))[0][0], 1)
+
+    def test_T168_many_deletions_during_ingestion_and_a_rebuild_each_reach_purged_live(self):
+        from upms.index_jobs import APPEND, REBUILD
+
+        targets, keep = [], []
+        for batch in range(4):
+            targets += [self.put(f"Synthetic workload target {batch}.{k} {word()} issue #{batch}{k}1.")
+                        for k in range(2)]
+            keep.append(self.put(f"Synthetic workload survivor {batch} {word()} issue #{batch}99."))
+            for tier in ("E1", "E2", "A"):
+                self.build(APPEND if batch else REBUILD, tier=tier)
+        segments = self.sql("SELECT count(*) FROM canonical.segment WHERE tenant_id = %s AND state = 'published'"
+                            " AND tier = 'E1'", (self.tenant,))[0][0]
+        self.assertGreater(segments, 1)
+        self.jobs.batch_spans = 2
+        request = new_id()
+        self.jobs.queue(self.scope, request)                         # a rebuild in progress throughout
+        identities = {}
+        for target in targets:                                       # a burst, one deletion per target
+            identities[target] = self.drop([target], self.owner)["deletion_id"]
+        simulated, reached = 0.0, {}
+        for minute in range(600):
+            self.put(f"Synthetic ingestion during purge {minute}.")
+            if self.jobs.request_status(self.scope, request) != "published":
+                try:
+                    self.builder().run_scheduled(self.scope, REBUILD, tier="E1", lane="ordinary")
+                except UpmsError as error:                             # purge has priority over the rebuild
+                    self.assertEqual(error.fields.get("reason"), "purge_priority", error)
+            elapsed = max(60.0, self.tick())
+            simulated += elapsed
+            self.advance(elapsed)
+            for target, identity in identities.items():
+                if target not in reached and self.state_of(identity) in DONE:
+                    reached[target] = simulated
+            if len(reached) == len(targets):
+                break
+        self.assertEqual(set(reached), set(targets))
+        self.assertTrue(all(when < TARGET for when in reached.values()), reached)
+        self.assertEqual(self.sql("SELECT count(*) FROM canonical.deletion WHERE tenant_id = %s"
+                                  " AND missed_target", (self.tenant,)), [(0,)])
+        found = self.live_members()
+        for tier, members in found.items():
+            self.assertFalse(members & set(targets), tier)
+            self.assertTrue(set(keep) <= members, tier)
+
+    def test_T168_overload_throttles_ingestion_first_then_reports_purge_failed_and_holds_barriers(self):
+        from upms import purge
+
+        target = self.put(f"Synthetic overloaded target {word()} issue #7781.")
+        self.put("Synthetic kept record.")
+        for tier in ("E1", "E2", "A"):
+            self.build(tier=tier)
+        owner = self.connection("cli")
+        identity = self.drop([target], self.owner)["deletion_id"]
+        throttled = failed = None
+        simulated = 0.0
+        # Overload: the rewrite makes no progress, so the target cannot be met.
+        with patch.object(purge, "_step", lambda *args: None):
+            for hour in range(30):
+                reply = self.call(owner, "capture_direct", request_id=new_id(), text=f"Synthetic hour {hour}.")
+                if reply["result"].get("result", {}).get("error") == "capture_rejected" and throttled is None:
+                    self.assertEqual(reply["result"]["result"]["reason"], "purge_backpressure")
+                    throttled = simulated
+                self.tick()
+                if self.state_of(identity) == "purge_failed" and failed is None:
+                    failed = simulated
+                simulated += 3600
+                self.advance(3600)
+        self.assertIsNotNone(throttled)
+        self.assertIsNotNone(failed)
+        # Ingestion is throttled first, within the last hour before the target; the miss is reported.
+        self.assertLess(throttled, failed)
+        self.assertGreaterEqual(throttled, TARGET - 2 * 3600)
+        self.assertGreater(failed, TARGET - 3600)
+        status = self.status(identity)
+        self.assertEqual(status["state"], "purge_failed")
+        self.assertTrue(self.sql("SELECT missed_target FROM canonical.deletion WHERE deletion_id = %s",
+                                 (identity,))[0][0])
+        # Barriers hold: the deleted content is never served.
+        self.assertEqual(self.envelope(self.expand(revision=target))["error"]["error"], "not_found_or_unauthorized")
+        # Capture resumes once the target is missed and reported; the purge then completes.
+        self.assertIsNone(self.call(owner, "capture_direct", request_id=new_id(),
+                                    text="Synthetic after the miss.")["result"].get("result", {}).get("error"))
+        self.finish_purge(identity)
+        self.assertNotIn(target, set().union(*self.live_members().values()))
+
+    def test_T168_injected_rewrite_failure_reports_purge_failed_never_purging(self):
+        from upms import purge
+
+        target = self.put(f"Synthetic failing rewrite target {word()}.")
+        self.put("Synthetic kept record.")
+        self.build()
+        identity = self.drop([target], self.owner)["deletion_id"]
+
+        def broken(*args):
+            raise OSError("injected rewrite failure")
+
+        with patch.object(purge, "_step", broken):
+            for _ in range(4):
+                self.tick()
+        self.assertEqual(self.state_of(identity), "purge_failed")
+        self.assertEqual(self.status(identity)["state"], "purge_failed")
+        self.assertEqual(self.envelope(self.expand(revision=target))["error"]["error"], "not_found_or_unauthorized")
+        self.finish_purge(identity)
+
+
+class SweepWindows(test_increment11e_db.RetrievalFixture):
+    def test_X6_age_sweep_keeps_a_fifth_of_each_window_under_capture_indexing_and_purge(self):
+        from upms import purge, resources
+        from .test_index import LocalIndexer
+
+        now = [0.0]
+        processing = resources.Processing(clock=lambda: now[0])
+        for index in range(6):
+            self.put(f"Synthetic aged unprocessed span {index}.")
+        victim = self.put("Synthetic record to delete during the run.")
+        self.build()
+        for index in range(6):
+            self.put(f"Synthetic later unprocessed span {index}.")
+
+        def start(conn, lane):
+            work = conn.call("index_schedule", lane=lane)["work"]
+            if not work:
+                return None
+            try:
+                return conn.call("index_begin", **work[0], lane=lane, scheduled=True)
+            except UpmsError as error:
+                return error.fields.get("reason")
+
+        with patch.object(self.d, "processing", processing):
+            ordinary, sweeper = LocalIndexer(self), LocalIndexer(self)
+            windows, refused = [], []
+            for window in range(3):
+                for minute in range(10):
+                    purging = window == 1 and minute in (3, 4)
+                    if window == 1 and minute == 3:
+                        # A barrier commits while the age sweep runs; purge then holds the scope.
+                        self.assertNotIn(start(sweeper, "sweep"), (None, "capture_priority"))
+                        identity = self.drop([victim], self.owner)["deletion_id"]
+                        sweeper.call("index_abort")
+                        for _ in range(4):
+                            self.inst.purge.tick()
+                            if self.state_of(identity) == "purging":
+                                break
+                        self.assertEqual(self.state_of(identity), "purging")
+                    with processing.capture():                      # capture in flight for 20 s
+                        swept = start(sweeper, "sweep")
+                        busy = start(ordinary, "ordinary")
+                        if not purging:
+                            self.assertIsInstance(swept, dict)          # capture never defers the sweep
+                            self.assertEqual(busy, "capture_priority")  # but defers ordinary indexing
+                        now[0] += 20
+                    busy = start(ordinary, "ordinary")                  # then ordinary indexing runs
+                    if purging:
+                        refused.append((swept, busy))
+                    else:
+                        self.assertIsInstance(busy, dict)
+                    now[0] += 40
+                    for conn, job in ((sweeper, swept), (ordinary, busy)):
+                        if isinstance(job, dict):
+                            conn.call("index_abort")
+                    if window == 1 and minute == 4:
+                        self.finish_purge(identity)
+                        with psycopg.connect(self.core_dsn, autocommit=True) as conn:
+                            processing.purge_scopes(purge.held_scopes(conn, self.tenant))
+                windows.append(processing.window(end=now[0]))
+        self.assertEqual([w["end"] - w["start"] for w in windows], [600, 600, 600])
+        for number, window in enumerate(windows):
+            with self.subTest(window=number):
+                self.assertGreater(window["ordinary"], 0)
+                self.assertGreater(window["deferred"], 0)
+                self.assertGreaterEqual(window["sweep_share"], 0.2)
+        # Purge kept priority: both lanes were refused while it held the scope, and that time is
+        # left out of the capacity the share is counted against.
+        self.assertTrue(refused)
+        self.assertTrue(all(reason == "purge_priority" for pair in refused for reason in pair), refused)
+        self.assertGreater(windows[1]["purge_refused"], 0)
+        capacity = sum(windows[1][phase] for phase in resources.Processing.PHASES) - windows[1]["purge_refused"]
+        self.assertAlmostEqual(windows[1]["sweep_share"], windows[1]["sweep"] / capacity)
+
+
+class PilotYear(test_increment11e_db.RetrievalFixture):
+    LEDGER = {
+        "release": "SELECT release_id FROM canonical.release WHERE tenant_id = %s",
+        "processing": "SELECT revision_id FROM canonical.processing WHERE tenant_id = %s",
+        "ancestry": "SELECT child_revision, parent_ref, edge_kind FROM canonical.ancestry_edge WHERE tenant_id = %s",
+        "tombstone": "SELECT logical_or_revision_id FROM canonical.tombstone WHERE tenant_id = %s",
+    }
+
+    def maintained(self, mode, **kwargs):
+        """An index job through the real worker; purge keeps priority, so a deferred job runs after it."""
+        for _ in range(16):
+            try:
+                return self.build(mode, **kwargs)
+            except UpmsError as error:
+                if error.fields.get("reason") != "purge_priority":
+                    raise
+                self.inst.purge.tick()
+        self.fail("purge never released the scope")
+
+    def ledger(self):
+        return {kind: set(self.sql(query, (self.tenant,))) for kind, query in self.LEDGER.items()}
+
+    def test_T97_accelerated_pilot_year_removes_nothing_unrequested_and_reports_growth_by_month(self):
+        """D-128's lifecycle mix, scaled to 20 events a month: at least 1% deleted and 0.5% corrected
+        or redacted each month, one full re-index and one embedding rebuild in the year. Each month's
+        commits are moved to that month of a simulated year; every maintenance owner runs monthly."""
+        from datetime import datetime, timezone
+        from upms.index_jobs import APPEND, MERGE, REBUILD
+
+        owner = self.connection("cli")
+        seen = self.ledger()
+        expected = {}
+        for month in range(1, 13):
+            start = self.sql("SELECT coalesce(max(commit_position), 0) FROM canonical.record WHERE tenant_id = %s",
+                             (self.tenant,))[0][0]
+            texts = [f"Synthetic pilot month {month} event {k} {word()} issue #{month}{k:02d}." for k in range(20)]
+            events = [self.put(text) for text in texts]
+            self.applied_rendering(events[0])
+            self.own(f"Synthetic month {month} note citing an event.",
+                     declarations=[{"kind": "referent", "mention": "event", "referent_ref": events[1]}])
+            self.expand(revision=events[2], task_ref=f"pilot-{month}")
+            self.visible_search(texts[2].split()[6], task_ref=f"pilot-{month}")
+            if month % 2:
+                self.applied("correct", events[4], conn=self.owner, replacement=f"Synthetic correction {month}.")
+            else:
+                self.applied("redact", events[4], conn=self.owner, remove_spans=[{"byte_start": 0, "byte_end": 9}])
+            identity = self.drop([events[3]], self.owner)["deletion_id"]
+            # Monthly maintenance through the real owners: purge, key retirement, indexing, merges.
+            self.finish_purge(identity)
+            for _ in range(4):
+                self.inst.purge.tick()
+            self.maintained(APPEND)
+            if month in (3, 6, 9, 12):
+                self.maintained(APPEND, tier="E2")
+                self.maintained(APPEND, tier="A")
+            if month == 6:
+                for tier in ("E1", "E2", "A"):
+                    self.maintained(REBUILD, tier=tier)               # the year's full re-index
+            if month == 9:
+                self.maintained(REBUILD, tier="A", embedding_version=2)   # the year's embedding change
+            try:
+                self.maintained(MERGE)
+            except UpmsError as error:
+                self.assertEqual(error.code, "processing_deferred", error)
+            when = datetime(2031, month, 15, tzinfo=timezone.utc)
+            self.sql("UPDATE canonical.record SET committed_at = %s WHERE tenant_id = %s AND commit_position > %s",
+                     (when, self.tenant, start))
+            rows = self.sql("SELECT count(*), coalesce(sum(e.payload_bytes), 0) FROM canonical.record r"
+                            " LEFT JOIN canonical.event e USING (tenant_id, revision_id)"
+                            " WHERE r.tenant_id = %s AND r.commit_position > %s", (self.tenant, start))[0]
+            expected[f"2031-{month:02d}"] = rows
+            # Independently: the month retains at least the payloads of its live captured events.
+            live = sum(len(text.encode()) for k, text in enumerate(texts) if k not in (3, 4))
+            self.assertGreaterEqual(rows[1], live)
+            self.assertGreaterEqual(rows[0], 20)
+            current = self.ledger()
+            for kind in self.LEDGER:
+                self.assertTrue(seen[kind] <= current[kind], (month, kind, seen[kind] - current[kind]))
+            seen = current
+        self.assertTrue(all(seen.values()))
+        self.assertGreater(len(seen["tombstone"]), 11)
+        growth = {row["month"]: (row["records"], row["retained_payload_bytes"])
+                  for row in self.ok(owner, "status")["storage_growth_by_month"]}
+        self.assertEqual({month: growth.get(month) for month in expected}, expected)
+
+
+class DiscoverEnvironment(test_increment11e_db.RetrievalFixture):
+    PREFIX = 240
+
+    def capture(self, payload):
+        from upms import capture
+
+        out = capture.capture_direct(self.inst.committer, self.inst.store, principal=self.ids["owner"],
+                                     scope=self.scope, request_id=new_id(), text=payload)
+        self.assertEqual(out.outcome, "committed")
+        return out.result["revision_id"]
+
+    def catch_up(self):
+        """Run the indexer until no tier has work due (BATCH_SPANS spans per job)."""
+        from upms.index_jobs import APPEND
+
+        due = {"E1", "E2", "A"}
+        for _ in range(60):
+            if not due:
+                return
+            for tier in sorted(due):
+                try:
+                    self.build(APPEND, tier=tier)
+                except UpmsError as error:
+                    reason = error.fields.get("reason")
+                    self.assertIn(reason, ("purge_priority", "index_not_due"), error)
+                    if reason == "index_not_due":
+                        due.discard(tier)
+                    else:
+                        self.inst.purge.tick()            # an embargo's vector cleanup goes first
+        self.fail(f"the indexer did not catch up: {due}")
+
+    def discover(self, **args):
+        out = self.send(self.mcp, "discover", **args)
+        env = self.envelope(out)
+        self.assertIsNone(env["error"], env)
+        return env, json.loads(out["result"]), out["content"]
+
+    def test_T159_discover_over_the_seeded_environment_prefix_then_narrow_twice(self):
+        """T159 over F-ENV's first records (the seeded generator, its 512-byte part), each placed in
+        one of six months; every seventh is embargoed, so it must not be counted."""
+        from datetime import datetime, timezone
+        from .fenv8c import f_env
+
+        oracle, topics = {}, {}
+        for ordinal, payload in f_env(limit=self.PREFIX):
+            revision = self.capture(payload)
+            month = 1 + ordinal % 6
+            for table in ("record", "span"):
+                self.sql(f"UPDATE canonical.{table} SET committed_at = %s WHERE revision_id = %s",
+                         (datetime(2030, month, 10, tzinfo=timezone.utc), revision))
+            if ordinal % 7 == 6:
+                self.embargo(revision)
+                continue
+            key = f"2030-{month:02d}"
+            oracle[key] = oracle.get(key, 0) + 1
+            topic = payload.split(b"\n", 1)[0].decode().split()[-1]
+            topics.setdefault(topic, {}).setdefault(key, 0)
+            topics[topic][key] += 1
+        self.build()
+        window = {"time": {"from": "2030-01-01T00:00:00+00:00", "to": "2030-12-31T00:00:00+00:00"}}
+        self.window = window
+        env, found, text = self.discover(filters=window)
+        cells = list(found["counts"])
+        page = found
+        while page["continuation_token"]:
+            _, page, _ = self.discover(continuation_token=page["continuation_token"])
+            cells.extend(page["counts"])
+        self.assertEqual({cell["month"]: cell["count"]["value"] for cell in cells if cell["kind"] == "event"}, oracle)
+        for cell in cells:
+            self.assertEqual((cell["scope"], cell["count"]["unit"], cell["count"]["status"]),
+                             (self.scope, "record", "exact"))
+        self.assertTrue(found["snapshot"])
+        self.assertEqual(found["unknown_structure"]["unit"], "span")
+        self.assertGreater(found["unknown_structure"]["value"], 0)    # the mixed spans
+        self.assertEqual(found["proposals"], [])
+        self.assertEqual(found["similarity"], {"status": "not_evaluated", "reason": "no_query_text", "k": 0})
+        self.assertEqual(found["hub_orientation"], {"served_by": "upms_get_overview"})
+        self.assertIn("upms_get_overview", text)
+        # Narrow twice: a topic, then its first quarter.
+        self.catch_up()
+        env, first, _ = self.search(query_text="alpha", filters=window, refines_plan=found["plan_ref"])
+        self.assertIsNone(env["error"])
+        self.assertEqual(first["coverage"]["execution"]["refines_plan"], found["plan_ref"])
+        quarter = {"time": {"from": "2030-01-01T00:00:00+00:00", "to": "2030-03-31T00:00:00+00:00"}}
+        _, second, _ = self.search(query_text="alpha", filters=quarter, refines_plan=first["plan_ref"])
+        execution = second["coverage"]["execution"]
+        self.assertEqual(execution["refines_plan"], first["plan_ref"])
+        unexplored = execution["unexplored"]
+        # The final answer lists the parts left unexplored, with their sizes, against the root plan.
+        self.assertEqual(unexplored["root_plan"], found["plan_ref"])
+        later = {month: count for month, count in oracle.items() if month > "2030-03"}
+        self.assertEqual({cell["month"]: cell["size"]["value"] for cell in unexplored["cells"]}, later)
+        self.assertTrue(all(cell["size"]["unit"] == "record" for cell in unexplored["cells"]))
+        self.assertEqual(sum(part["size"]["value"] for part in unexplored["by_scope_kind"]), sum(later.values()))
+
+    @unittest.expectedFailure
+    def test_T159_a_search_within_the_permitted_indexing_delta_is_answerable(self):
+        """Possible SERIOUS CHALLENGE SC-16C8C-01 (D4 owner): §10.5 names every unprocessed span in
+        the structure part, §10.10 bounds that part (12,000 at the largest class), and §9.2 allows
+        an indexing delta of up to 10,000 spans. With a delta of a few hundred spans, no class holds
+        a one-item answer, so search answers recovery_unavailable{page_over_limits}. Expected to fail
+        until the owner decides; nothing is patched around it."""
+        from .fenv8c import f_env
+
+        for _, payload in f_env(limit=self.PREFIX):
+            self.capture(payload)
+        self.build()                                    # one job: BATCH_SPANS spans, the rest in the delta
+        pending = self.ok(self.connection("cli"), "status")["coverage"]["unindexed_spans"]["E1"]
+        self.assertLess(pending, 10_000)
+        self.assertGreater(pending, 0)
+        env, result, _ = self.search(query_text="alpha", consequence_class="decision_basis", page_size=1)
+        self.assertIsNone(env.get("recovery_unavailable"), env)
+        self.assertIsNotNone(result)
