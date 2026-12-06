@@ -1031,6 +1031,61 @@ class RetrievalCases(test_increment11e_db.RetrievalFixture):
 
 
 class IndexSequenceCases(test_deletion.DeletionFixture):
+    def test_T145_rebuild_exact_match_survives_index_key_renewal(self):
+        from weakref import ref
+
+        from upms import crypto, index, lexical
+        from upms.index_jobs import REBUILD
+
+        needle = "renewalfixture"
+        revision = self.put(needle)
+        self.build()
+        self.build(REBUILD)
+        snapshot = self.snap({(revision, 0)})
+        now = 1.0
+        end_of_lease = now + crypto.KEY_CACHE_SECONDS - 0.0005
+
+        def clock():
+            return now
+
+        decode = index.decode
+
+        def near_expiry_after_postings(tenant, segment, kind, key, sealed):
+            nonlocal now
+            result = decode(tenant, segment, kind, key, sealed)
+            if kind == index.POSTINGS:
+                now = end_of_lease
+            return result
+
+        for phase in ("segment selection", "canonical confirmation"):
+            with self.subTest(phase=phase):
+                now = 1.0
+                cache = crypto.KeyCache(clock)
+                self.addCleanup(cache.close)
+                hook = near_expiry_after_postings if phase == "canonical confirmation" else decode
+                with (patch.object(self.inst.committer, "key_cache", cache),
+                      patch.object(self.jobs, "clock", clock), patch.object(index, "decode", hook)):
+                    self.jobs.index_key(snapshot.conn, self.scope, snapshot.ready[0])
+                    if phase == "segment selection":
+                        now = end_of_lease
+                    native = self.jobs.index_key
+                    leases = []
+
+                    def inspect_renewal(conn, scope, version, *, fresh=False):
+                        if fresh:
+                            self.assertEqual(len(leases), 1)
+                            self.assertIsNone(leases[0](), "the failed read still holds its old lease")
+                        lease = native(conn, scope, version, fresh=fresh)
+                        if not fresh:
+                            leases.append(ref(lease))
+                        return lease
+
+                    with patch.object(self.jobs, "index_key", side_effect=inspect_renewal):
+                        result = self.jobs.verify_against_reference(snapshot, lexical.Term(needle), "en")
+                    self.assertEqual(result.outcome, "agreement")
+                    self.assertEqual(len(result.execution.evaluated), 1)
+                    self.assertEqual(len(result.execution.matches), 1)
+
     def test_T145_small_seeded_sequence_compares_deletions_merges_and_renderings_with_reference(self):
         from random import Random
 
@@ -1138,6 +1193,674 @@ class BulkCases(test_deletion.DeletionFixture):
 
 @unittest.skipUnless(test_restore_assembly.UNIX and test_restore_assembly.PG_BIN,
                      "requires real daemon and PostgreSQL Unix sockets")
+class CopyCustodyCases(test_deletion.DeletionFixture):
+    def test_BK5_managed_copy_exits_compose_for_one_deletion(self):
+        from datetime import timedelta
+        from pathlib import Path
+        import shutil
+        from tempfile import mkdtemp
+
+        from upms import archive, archive_ops, backup, backup_worker, deletion, reconcile
+        from upms.errors import UpmsError
+        from .test_archive_ops import ArchiveDeletion
+
+        if not shutil.which("rclone"):
+            self.skipTest("requires the local rclone backend")
+        single = ArchiveDeletion.local(self)
+        remote = []
+        for policy, retention in (("single", {"seconds": 86400}), ("dated", "unknown"), ("single", "unknown")):
+            remote.append({"target_id": new_id(), "class": "remote", "policy": policy,
+                           **({"keep_latest": 1} if policy == "dated" else {}), "retention": retention,
+                           "locator": {"remote": "fixture", "path": mkdtemp(dir=self.root), "backend": "local"}})
+        known, unknown, unreachable = remote
+        conf_dir = Path(self.cfg.owner_dir, "backup")
+        conf_dir.mkdir(exist_ok=True, mode=0o700)
+        conf = conf_dir / "rclone.conf"
+        archive._write_file(str(conf), b"[fixture]\ntype = local\n")
+        self.addCleanup(conf.unlink)
+        kit = backup.offer_kit(self.kms, self.tenant)
+        kit.activate(self.inst.logged, owner=self.ids["owner"], typed_code=kit.code, targets=[single, *remote])
+        self.addCleanup(ArchiveDeletion.clear_backup_targets, self,
+                        recovery_public_key=kit.kit.recovery_recipient, signing_public_key=kit.kit.signing_public_key)
+        revision = self.put("Synthetic mixed archive custody fixture.")
+        self.put("Synthetic retained scope member.")
+        direct = self.connection("cli")
+        originals = {row["target_id"]: row for row in self.ok(direct, "backup_run")["outcomes"]}
+        self.assertEqual(sorted(row["state"] for row in originals.values()), ["current"] * 4)
+        local, finite, indefinite, disconnected = (originals[target["target_id"]] for target in [single, *remote])
+        hand_copy = Path(self.root, "s8b-hand-copy")
+        hidden_version = Path(self.root, "s8b-hidden-provider-version")
+        shutil.copyfile(Path(single["locator"]["path"], local["name"]), hand_copy)
+        shutil.copyfile(Path(known["locator"]["path"], finite["name"]), hidden_version)
+
+        identity = self.drop([revision], direct)["deletion_id"]
+        self.finish_purge(identity, states=("purged_live",))
+        native_delete = backup_worker.Remote.delete
+
+        def lose_archive_connection(target, name):
+            if target.target_id == unreachable["target_id"] and name == disconnected["name"]:
+                raise UpmsError("archive_failed", reason="target_unavailable")
+            return native_delete(target, name)
+
+        rotation = backup._now() + timedelta(minutes=2)
+        with (patch.object(backup, "_now", return_value=rotation),
+              patch.object(archive_ops, "daily_slot", return_value=rotation - timedelta(days=1)),
+              patch.object(backup_worker.Remote, "delete", lose_archive_connection)):
+            with self.assertRaises(UpmsError) as interrupted:
+                self.inst.archives.tick()
+            self.assertEqual(interrupted.exception.fields.get("reason"), "target_unavailable")
+            self.ok(direct, "backup_run", target=unknown["target_id"])
+
+        def copies():
+            status = self.status(identity, direct)
+            by_id = {row["copy"]: row for row in status["backups"]}
+            return status, [by_id.get(original["backup_id"], {}) for original in (local, finite, indefinite, disconnected)]
+
+        status, rows = copies()
+        self.assertEqual(status["state"], "purged_live")
+        self.assertEqual([(row.get("state"), row.get("may_exist")) for row in rows],
+                         [("replaced", False), ("provider_held", True), ("provider_held", True), ("unreachable", True)])
+        due = rotation + timedelta(days=1)
+        self.assertEqual(rows[1]["rotation_due"], reconcile.utc(due))
+        self.assertIsNone(rows[2]["rotation_due"])
+        writer = self.inst.archives.writer()
+        with patch.object(backup, "_now", return_value=due - timedelta(microseconds=1)):
+            reconcile.expire_due(writer)
+        self.assertEqual(copies()[1][1]["state"], "provider_held")
+        with patch.object(backup, "_now", return_value=due):
+            reconcile.expire_due(writer)
+        status, rows = copies()
+        self.assertEqual(status["state"], "purged_live")
+        self.assertEqual([(row["state"], row["may_exist"]) for row in rows[1:]],
+                         [("expired_by_provider_policy", False), ("provider_held", True), ("unreachable", True)])
+        self.assertEqual(rows[1]["exit_notice"], reconcile.POLICY_NOTICE)
+        self.assertTrue(hidden_version.is_file())
+
+        for old in (indefinite, disconnected):
+            ack = self.send(direct, "deletion_attest", deletion_id=identity, request_id=new_id(),
+                            kind="attest_copy", copy=old["backup_id"], **ArchiveDeletion.owner_entry(self))
+            self.assertIsNone(self.envelope(ack)["error"])
+            self.inst.purge.tick()
+            expected = "purged_live" if old is indefinite else "managed_complete"
+            self.assertEqual(self.status(identity, direct)["state"], expected)
+        self.inst.purge.tick()
+        self.assertEqual(self.state_of(identity), "managed_complete")
+        self.assertEqual(copies()[0]["outside_notice"], deletion.OUTSIDE)
+        self.assertTrue(hand_copy.is_file())
+        hand_copy.unlink()
+        self.send(direct, "deletion_attest", deletion_id=identity, request_id=new_id(), kind="attest_no_outside_copies")
+        self.finish_purge(identity, states=("complete",))
+        self.assertIsNone(self.status(identity, direct)["outside_notice"])
+
+
+class VoidReplayCases(test_restore.RestoreCase):
+    def source_ops(self):
+        from upms import restore
+        from upms.logged import LoggedOperations
+
+        return LoggedOperations(self.committer, self.log, restore.handlers(
+            self.tenant, committer=self.committer, store=self.store))
+
+    def interrupted_request(self, ops, operation, args, request_id):
+        with patch.object(ops.committer, "commit_bound", side_effect=test_backup.Crash("before_canonical")):
+            with self.assertRaises(test_backup.Crash):
+                ops.run(principal=self.owner, request_id=request_id, operation=operation, args=args)
+        return ops.log.head
+
+    def plan_schedule(self):
+        from upms import authz, deletion, refsize, release
+        scope = self.ids["scope"]
+        caller = authz.Caller(self.owner)
+        draft = deletion.preview(self.committer, caller, scope, new_id(), {"targets": {"plan": {"scope": scope}}})
+        page = deletion.preview_page(delivery.Delivery(self.committer, refsize.StandInTokens()), b"F" * 32,
+                                     caller, scope, new_id(), "fixture", {}, "delete_preview",
+                                     draft.result_id, draft.result["preview"])
+        release.begin_send(self.committer, page.right_id)
+        release.end_send(self.committer, page.right_id)
+        return ({"preview_id": draft.result_id, "scope_id": scope, "actor_session": None},
+                draft.result["preview"]["targets"][0])
+
+    def test_BK10_plan_selected_void_closes_the_archive_prefix_and_does_not_replay(self):
+        from pathlib import Path
+
+        from upms import archive, capture
+
+        scope = self.ids["scope"]
+        ops = self.source_ops()
+        request = new_id()
+        args, victim = self.plan_schedule()
+        pending = self.interrupted_request(ops, "deletion_schedule", args, request)
+        at_wait = []
+
+        def finish_after_observing_head(_):
+            self.assertEqual(self.log.head, pending)
+            self.assertEqual(at_wait, [])
+            added = capture.capture_direct(self.committer, self.store, principal=self.owner, scope=scope,
+                                           request_id=new_id(), text=b"Synthetic post-cut plan member.")
+            self.assertEqual(added.outcome, "committed")
+            at_wait.append(added.result["revision_id"])
+            self.assertEqual(ops.resolve_unresolved(), [(pending, "void")])
+
+        prefix = archive.decision_closed_prefix
+        with patch.object(archive, "decision_closed_prefix", side_effect=lambda log, **options:
+                          prefix(log, **options, sleep=finish_after_observing_head)):
+            output, = self.writer(ops=ops).run()
+        self.assertEqual(output.state, "current")
+        self.assertEqual(len(at_wait), 1)
+        self.assertEqual(self.log.resolved()[pending].position, pending + 1)
+        path = str(Path(self.target["locator"]["path"], output.name))
+        manifest = self.validated(path).manifest
+        self.assertEqual(manifest["log"]["last"], pending + 1)
+        self.assertEqual(manifest["closure"], {"closure": "closed"})
+        out = self.restore(path)
+        self.assertEqual(self.q(out["core"], "SELECT count(*) FROM canonical.deletion"), [(0,)])
+        self.assertEqual(self.q(out["core"], "SELECT count(*) FROM canonical.event WHERE revision_id=%s",
+                                (victim,)), [(1,)])
+        self.assertEqual(self.q(out["core"], "SELECT count(*) FROM canonical.event WHERE revision_id=%s",
+                                (at_wait[0],)), [(0,)])
+        self.assertEqual(self.q(out["core"], "SELECT outcome FROM canonical.idempotency WHERE log_position=%s",
+                                (pending,)), [("void",)])
+
+    def test_BK10_reissued_redaction_resumes_its_own_pending_entry_and_quiet_archive_closes(self):
+        from pathlib import Path
+
+        from upms import archive, backup, restore
+        from upms.logged import LoggedOperations
+        from upms.objectstore import ObjectStore
+
+        source = self.archive_cls()
+        cut_head = self.log.head
+
+        def reset_fixture_log():
+            self.log.local.replace_from(cut_head + 1, [])
+            self.log._reload()
+
+        self.addCleanup(reset_fixture_log)
+        (victim,), = self.sql("SELECT revision_id FROM canonical.event ORDER BY commit_position LIMIT 1")
+        args = {"event_revision": victim, "remove_spans": [{"byte_start": 0, "byte_end": 1}]}
+        old_request = new_id()
+        pending = self.interrupted_request(self.source_ops(), "redaction", args, old_request)
+        out = self.restore(source, surviving=self.log.local.raw(), in_place=True)
+        store = ObjectStore(restore.Places(out["data"]).objects)
+        self.addCleanup(store.close)
+
+        def open_redaction_owner():
+            committer, kms, log, _ = self.opened(out)
+            ops = LoggedOperations(committer, log, restore.handlers(self.tenant, committer=committer, store=store))
+            return committer, kms, log, ops
+
+        committer, kms, log, ops = open_redaction_owner()
+        request = new_id()
+        owner_args = {**self.entry(out), "position": pending, "choice": "reissue", "request_id": request}
+        with patch.object(ops.handlers["redaction"], "hook", test_backup.crash_at("commit.mid_canonical_transaction")):
+            with self.assertRaises(test_backup.Crash):
+                restore.resolve(ops, **owner_args)
+        child = log.head
+        self.assertEqual(log.entry(child).body["kind"], "redaction")
+        self.assertNotIn(child, log.resolved())
+        self.assertEqual(log.resolved()[pending].body["kind"], "disposition")
+        self.assertEqual(self.q(out["core"], "SELECT count(*) FROM canonical.tombstone"), [(0,)])
+        committer.close()
+
+        committer, kms, log, ops = open_redaction_owner()
+        revised = restore.resolve(ops, **owner_args)["reissue"]
+        self.assertEqual(revised.outcome, "committed")
+        self.assertEqual(log.resolved()[child].body["kind"], "commit")
+        head = log.head
+        repeated = restore.resolve(ops, **owner_args)["reissue"]
+        self.assertTrue(repeated.replayed)
+        self.assertTrue(repeated.result_id == revised.result_id, "reissue allocated another result")
+        self.assertEqual(log.head, head)
+        old = ops.run(principal=self.owner, request_id=old_request, operation="redaction", args=args)
+        self.assertEqual((old.outcome, old.result["error"]), ("dispositioned", "unresolved_historical"))
+        surviving = log.local.raw()
+        before_disposition = self.restore(source, surviving=surviving, in_place=True)
+        self.assertEqual(self.q(before_disposition["core"], "SELECT outcome FROM canonical.idempotency"
+                                " WHERE log_position=%s", (pending,)), [("dispositioned",)])
+
+        staging = Path(out["data"], "quiet-stage")
+        staging.mkdir(mode=0o700)
+        writer = backup.Writer(ops=ops, store=store, kms=kms, log_key=test_backup.LOG_KEY, instance=self.instance,
+                               data_dir=out["data"], staging_root=str(staging),
+                               pg_bin=test_backup.PG_BIN, recovery_principal=self.recovery)
+        prefix = archive.decision_closed_prefix
+
+        def quiet_prefix(log, **options):
+            ticks = iter((0.0, 601.0))
+            return prefix(log, **{**options, "clock": lambda: next(ticks)})
+
+        with patch.object(archive, "decision_closed_prefix", side_effect=quiet_prefix):
+            copy, = writer.run()
+        self.assertEqual(copy.state, "current")
+        path = str(Path(self.target["locator"]["path"], copy.name))
+        self.assertEqual(self.validated(path).manifest["closure"], {"closure": "closed"})
+        after_disposition = self.restore(path)
+        self.assertEqual(after_disposition["unresolved_entries"], [])
+        self.assertEqual(self.q(after_disposition["core"], "SELECT outcome FROM canonical.idempotency"
+                                " WHERE log_position=%s", (pending,)), [("dispositioned",)])
+
+    def test_BK10_resolution_recovery_keeps_other_entry_and_nested_resolution_unresolved(self):
+        from upms import capture, restore
+        from upms.errors import UpmsError
+
+        source = self.archive_cls()
+        ops = self.source_ops()
+        cut_head = self.log.head
+
+        def reset_fixture_log():
+            self.log.local.replace_from(cut_head + 1, [])
+            self.log._reload()
+
+        self.addCleanup(reset_fixture_log)
+        scope = self.ids["scope"]
+        (current,), = self.sql("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id=%s", (scope,))
+        first = self.interrupted_request(ops, "permission_revision", test_restore.perm_args(scope, current, "r---"), new_id())
+        added = capture.capture_direct(self.committer, self.store, principal=self.owner, scope=scope,
+                                       request_id=new_id(), text=b"Synthetic member absent at the archival cut.")
+        self.assertEqual(added.outcome, "committed")
+        plan, _ = self.plan_schedule()
+        second = self.interrupted_request(ops, "deletion_schedule", plan, new_id())
+        surviving = self.log.local.raw()
+        for crash in ("before resolution decision", "before old disposition", "inside unresolved resolution"):
+            with self.subTest(crash=crash):
+                out = self.restore(source, surviving=surviving, in_place=True)
+                committer, _, log, owner = self.opened(out)
+                self.assertEqual(out["unresolved_entries"], [first, second])
+                self.assertEqual(self.q(out["core"], "SELECT max(revision_no) FROM canonical.permission_revision"
+                                        " WHERE scope_id=%s", (scope,)), [(current,)])
+                absent = added.result["revision_id"]
+                self.assertTrue(absent in log.entry(second).body["replayable_state"]["targets"], "plan input missing from log")
+                self.assertEqual(self.q(out["core"], "SELECT count(*) FROM canonical.event WHERE revision_id=%s",
+                                        (absent,)), [(0,)])
+                expected = [(first, "restore_unresolved"), (second, "restore_unresolved")]
+                head = log.head
+                self.assertEqual(owner.resolve_unresolved(), expected)
+                self.assertEqual(log.head, head)
+                request = new_id()
+                details = {"position": first, "choice": "set_aside", "request_id": request}
+                entry = self.entry(out)
+                if crash == "inside unresolved resolution":
+                    with patch.object(committer, "commit_bound", side_effect=test_backup.Crash("before_canonical")):
+                        with self.assertRaises(test_backup.Crash):
+                            restore.resolve(owner, **entry, **details)
+                else:
+                    if crash == "before resolution decision":
+                        stopping = patch.object(owner, "_decide", side_effect=test_backup.Crash("before_decision"))
+                    else:
+                        handler = owner.handlers["restore_resolution"]
+                        stopping = patch.object(handler, "after_commit", side_effect=test_backup.Crash("before_disposition"))
+                    with stopping, self.assertRaises(test_backup.Crash):
+                        restore.resolve(owner, **entry, **details)
+                resolution = next(e.position for e in reversed(log.entries()) if e.body["kind"] == "restore_resolution")
+                self.assertNotIn(first, log.resolved())
+                staged_log = log.local.raw()
+                committer.close()
+                if crash == "inside unresolved resolution":
+                    nested = self.restore(source, surviving=staged_log, in_place=True)
+                    _, _, nested_log, nested_ops = self.opened(nested)
+                    self.assertEqual(nested["unresolved_entries"], [first, second, resolution])
+                    head = nested_log.head
+                    self.assertEqual(nested_ops.resolve_unresolved(), expected + [(resolution, "restore_unresolved")])
+                    self.assertEqual(nested_log.head, head)
+                    self.assertTrue(all(i not in nested_log.resolved() for i in (first, second, resolution)))
+                    self.assertEqual(self.q(nested["core"], "SELECT unresolved_entries FROM canonical.restore_record"
+                                            " ORDER BY commit_position DESC LIMIT 1"), [([first, second, resolution],)])
+                    continue
+
+                _, _, restarted_log, restarted = self.opened(out)
+                restarted.resolve_unresolved()
+                self.assertEqual(restarted_log.resolved()[resolution].body["kind"], "commit")
+                self.assertEqual(restarted_log.resolved()[first].body["kind"], "disposition")
+                self.assertEqual(restarted.unresolved, {second})
+                replayed = self.restore(source, surviving=restarted_log.local.raw(), in_place=True)
+                _, _, replayed_log, replayed_ops = self.opened(replayed)
+                retry = restore.resolve(replayed_ops, **self.entry(replayed), **details)
+                self.assertTrue(retry["resolution"].replayed)
+                self.assertEqual(retry["resolution"].outcome, "committed")
+                outcomes = self.q(replayed["core"], "SELECT log_position, outcome, result_ref FROM canonical.idempotency"
+                                  " WHERE log_position=ANY(%s) ORDER BY log_position", ([first, resolution],))
+                self.assertEqual([(p, outcome) for p, outcome, _ in outcomes],
+                                 [(first, "dispositioned"), (resolution, "committed")])
+                self.assertTrue(outcomes[0][2] != outcomes[1][2], "historical and resolution results were aliased")
+                for change in ({"position": second}, {"choice": "reissue"}):
+                    with self.assertRaises(UpmsError) as refused:
+                        restore.resolve(replayed_ops, **self.entry(replayed), **{**details, **change})
+                    self.assertEqual(refused.exception.code, "idempotency_conflict")
+                self.assertNotIn(second, replayed_log.resolved())
+                self.assertEqual(replayed_ops.unresolved, {second})
+
+
+class PromotionAuthorityCases(test_restore_assembly.ReplicaRecoveryCommands):
+    session_binding = "per_session"
+
+    def test_T13_promotion_preserves_scope_narrowing_and_distinct_resumed_grants(self):
+        from upms import bootstrap
+
+        self.enable()
+        scope = self.ids["scope"]
+        revision = self.capture()["result"]["result"]["revision_id"]
+        permission = {"scope_id": scope, "expected_revision": 1,
+                      "entries": [{"who": "owner", "rights": "rwcm"}, {"who": "other", "rights": "r---"}]}
+        self.assertEqual(self.call("set_permissions", request_id=new_id(), **permission)["result"]["outcome"],
+                         "committed")
+        integration = {"name": "fixture", "build": "1"}
+        sessions = {}
+        for name in ("narrowed", "default"):
+            opened = self.call("session_open", conn=self.connection("mcp"), request_id=new_id(),
+                               session_key=name, integration=integration)
+            sessions[name] = opened["result"]["result"]["session_id"]
+        self.make_archive()
+        permission["expected_revision"] = 2
+        permission["entries"][1]["rights"] = "----"
+        self.assertEqual(self.call("set_permissions", request_id=new_id(), **permission)["result"]["outcome"],
+                         "committed")
+        narrower = {**bootstrap.DEFAULT_SESSION_GRANT, "read": False}
+        self.assertEqual(self.call("set_session_grant", request_id=new_id(), session_id=sessions["narrowed"],
+                                   expected_revision=0, grant=narrower)["result"]["outcome"], "committed")
+        configuration = self.narrow(1, 1 << 28)
+        configuration["default_session_grant"] = bootstrap.DEFAULT_SESSION_GRANT
+        self.assertEqual(self.call("set_scope_config", **configuration)["result"]["outcome"], "committed")
+        self.wait_standby()
+        self.secondary.halt()
+        self.lose_primary(lose_local=True)
+        self.result(self.front("restore", "--fault-class", "node_loss", "--from", self.secondary.data,
+                               "--kms", self.second_kms._path, "--mirror", self.mirror.root,
+                               "--replica-log", self.service.endpoint))
+        self.start()
+        with self.client() as client:
+            rid = client.call("status")["restore_unproven"]["restore_id"]
+            self.assertEqual(self.attest(client, rid, "yes")["proof"], "proven")
+            self.disable_restored_replica(client)
+        self.assertEqual(self.sql_target("SELECT entries FROM canonical.permission_revision WHERE scope_id=%s"
+                                         " AND revision_no=3", (scope,)), [(permission["entries"][::-1],)])
+        self.assertEqual(self.sql_target("SELECT eligible_processors,quota_bytes FROM canonical.scope_config"
+                                         " WHERE scope_id=%s AND revision_no=2", (scope,)), [([], 1 << 28)])
+        for name, session in sessions.items():
+            with self.client("mcp") as client:
+                reply = client.call("session_open", request_id=new_id(), integration=integration, session_key=name)
+                self.assertTrue(reply["result"]["resumed"] and reply["result"]["session_id"] == session,
+                                "a different session was opened after promotion")
+                answer = released(client, client.call("expand", revision=revision))
+                if name == "narrowed":
+                    self.assertEqual(answer.get("error"), "not_found_or_unauthorized")
+                else:
+                    self.assertTrue(answer["items"][0]["revision_ref"] == revision, "default session lost read access")
+
+
+class CorruptionCustodyCases(test_restore_assembly.ReplicaRecoveryCommands):
+    archive_wal = True
+
+    def test_T13_corruption_cut_replays_deletion_and_reports_live_purge_with_copy_custody(self):
+        from threading import Thread
+
+        from upms import daemon, refsize
+        from upms.client import Client
+
+        self.enable()
+        victim = self.capture()["result"]["result"]["revision_id"]
+        self.make_archive()
+        preview = self.deletion_preview(victim)
+        repository = self.physical_repository()
+        entered, proceed = Event(), Event()
+
+        def before_canonical(point):
+            if point == "replica.before_canonical":
+                entered.set()
+                if not proceed.wait(30):
+                    raise TimeoutError("deletion cut fixture")
+
+        self.inst.replica.hook = before_canonical
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.confirm_preview, preview)
+            try:
+                self.assertTrue(entered.wait(15))
+                self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE logical_or_revision_id=%s",
+                                          (victim,)), [(0,)])
+                self.finish_physical_cut(repository)
+                cut, = [path for path in repository.root.iterdir() if path.is_dir()]
+            finally:
+                proceed.set()
+            identity = pending.result(timeout=35)
+        self.lose_primary(lose_local=False)
+        report = self.result(self.front("restore", "--fault-class", "corruption", "--from", str(repository.root),
+                                        "--physical-id", cut.name, "--kms", self.second_kms._path,
+                                        "--replica-log", self.service.endpoint))
+        self.assertFalse(report["credentials_replaced"])
+        if not daemon.pg_running(self.product_cfg):
+            daemon.pg_start(self.product_cfg)
+        instance = daemon.Instance(self.product_cfg, sizer=refsize.StandInTokens())
+        server = daemon.Daemon(instance)
+        instance.start()
+        self.addCleanup(instance.close)
+        server.bind()
+        thread = Thread(target=server.serve_forever, daemon=True)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        with patch.object(server, "start_workers", server.recheck_configuration):
+            thread.start()
+            with Client.from_places(self.product_cfg.socket, self.places(), "cli") as client:
+                self.disable_restored_replica(client)
+                for _ in range(24):
+                    before = self.sql_target("SELECT state FROM canonical.deletion WHERE deletion_id=%s", (identity,))
+                    if before == [("purged_live",)]:
+                        break
+                    instance.purge.tick()
+                else:
+                    self.fail("replayed deletion did not reach live purge")
+                page = released(client, client.call("deletion_status", deletion_id=identity))
+                self.assertEqual((page["state"], page["recorded_state"]), ("purged_live", "purged_live"))
+                self.assertTrue(page["copies_may_exist"])
+                self.assertEqual(released(client, client.call("expand", revision=victim))["error"],
+                                 "not_found_or_unauthorized")
+
+
+class RebuildServingCases(test_increment11e_db.RetrievalFixture):
+    def test_X27_cli_rebuild_keeps_public_reads_on_the_old_set_until_each_tier_swaps(self):
+        from types import SimpleNamespace
+
+        from upms import cli, index
+        from upms.index_jobs import REBUILD
+
+        first = self.put("Rebuild lexical fixture names issue #35179.")
+        self.put("Separate fixture for complete rebuild coverage.")
+        self.build()
+        self.build(tier="E2")
+        self.build(tier="A")
+        self.jobs.batch_spans = 1
+        requests = {
+            "E1": {"query_text": "lexical"},
+            "E2": {"query_text": "external fixture", "routes": {"structural": ["issue:#35179"]}},
+            "A": {"query_text": "quackzard", "semantic_text": "How do I resolve an operational issue?"},
+        }
+        for tier, request in requests.items():
+            with self.subTest(tier=tier):
+                def catalog():
+                    snapshot = self.snap()
+                    return tuple(segment.identity for segment in index.published(snapshot.conn, self.tenant,
+                                                                                  self.scope, tier))
+
+                def search_result():
+                    fields = {**request, "consequence_class": "explanation", "task_ref": new_id()}
+                    envelope, result, _ = self.search(**fields)
+                    self.assertIsNone(envelope["error"])
+                    return result
+
+                group = "similarity_only" if tier == "A" else "exact"
+                before = search_result()["groups"][group]
+                if tier == "A":
+                    self.assertTrue(before)
+                else:
+                    self.assertTrue(first in before, "exact route did not find its seeded match")
+                incumbent = catalog()
+                self.assertTrue(incumbent)
+                checkpoints = 0
+
+                def while_building(_):
+                    nonlocal checkpoints
+                    self.assertTrue(catalog() == incumbent, "a staged rebuild changed the serving catalog")
+                    result = search_result()
+                    if tier == "A":
+                        similarity = result["coverage"]["execution"]["similarity"]
+                        self.assertEqual(similarity["reason"], "worker_saturated")
+                    else:
+                        self.assertTrue(result["groups"][group] == before, "exact results changed during the rebuild")
+                    checkpoints += 1
+
+                def execute_next_batch(_):
+                    self.assertLess(checkpoints, 8)
+                    worker = self.builder()
+                    try:
+                        worker.build(self.scope, REBUILD, tier=tier, lane="ordinary", scheduled=True,
+                                     before_publish=while_building)
+                    finally:
+                        worker.client.connection.closed()
+                    if checkpoints == 1:
+                        self.assertTrue(catalog() == incumbent, "an incomplete new set displaced the old set")
+                        self.assertTrue(search_result()["groups"][group] == before, "serving changed after a staged batch")
+
+                with patch.object(cli, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=execute_next_batch)):
+                    output, _ = self.direct_cli(["rebuild", "--tier", tier], operation="rebuild")
+                self.assertEqual(output.strip(), f"{tier} rebuild published")
+                self.assertGreater(checkpoints, 1)
+                self.assertTrue(set(catalog()).isdisjoint(incumbent), "old segment survived the completed swap")
+                self.assertTrue(search_result()["groups"][group] == before, "completed rebuild changed public results")
+
+
+class CadenceCases(test_deletion.DeletionFixture):
+    def test_X27_actual_span_and_age_limits_keep_append_schedulable(self):
+        from datetime import timedelta
+
+        from upms import index, lexical
+        from upms.index_jobs import APPEND
+
+        incumbent = self.put("Serving incumbent.")
+        self.build()
+        self.put("q " * 10_000, [("q ", "en", "Latn")] * 10_000)
+
+        def lag(age):
+            snap = self.snap()
+            oldest = min(span.committed_at for span in snap.spans if span.revision != incumbent)
+            return snap.evaluate(lexical.compile_plan(lexical.Term("cadence"), "en"),
+                                 index_key=self.jobs.index_key, read=self.jobs.read, clock=self.jobs.clock,
+                                 now=lambda: oldest + timedelta(seconds=age), stop=lambda _: "work_budget")
+
+        # The age bounds are injected relative to the oldest eligible delta member.
+        at_limits = lag(60)
+        self.assertEqual((at_limits.delta.spans, at_limits.delta_age_seconds, at_limits.cadence_target_missed),
+                         (10_000, 60.0, False))
+        self.put("One extra span.")
+        at_size = lag(60)
+        self.assertEqual((at_size.delta.spans, at_size.cadence_target_missed), (10_001, True))
+        self.assertIn({"scope": self.scope, "mode": APPEND}, self.jobs.schedule())
+        self.jobs.batch_spans = 10_001
+        self.assertIsNotNone(self.builder().run_scheduled(self.scope, APPEND, tier="E1", lane="ordinary"))
+        snap = self.snap()
+        self.assertFalse(index.coverage(snap.spans, snap.segments)[1])
+
+        aged = self.put("Aging delta fixture.")
+        snap = self.snap({(aged, 0)})
+        cut = snap.spans[0].committed_at
+        execution = snap.evaluate(lexical.compile_plan(lexical.Term("aging"), "en"),
+                                  index_key=self.jobs.index_key, read=self.jobs.read, clock=self.jobs.clock,
+                                  now=lambda: cut + timedelta(seconds=61))
+        self.assertEqual((execution.delta.spans, execution.delta_age_seconds, execution.cadence_target_missed),
+                         (1, 61.0, True))
+        self.assertTrue((aged, 0) in execution.matches, "over-age delta lost its exact match")
+        self.assertIn({"scope": self.scope, "mode": APPEND}, self.jobs.schedule())
+        self.assertIsNotNone(self.builder().run_scheduled(self.scope, APPEND, tier="E1", lane="ordinary"))
+        snap = self.snap()
+        self.assertFalse(index.coverage(snap.spans, snap.segments)[1])
+
+
+class ChunkStorageCases(test_increment11e_db.RetrievalFixture):
+    def test_CH2_stored_vectors_match_independent_onnx_for_the_F_STRUCT_subsection(self):
+        from pathlib import Path
+
+        import numpy as np
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        from upms import embedding
+        from .fstruct import FIXTURES
+
+        fixture = next(item for item in FIXTURES if item.name == "subsection")
+        raw = fixture.text.encode()
+        revision = self.put(fixture.text, [(raw[lo:hi].decode(), "en", "Latn") for lo, hi in fixture.spans])
+        model_dir = Path(self.jobs.model_directory)
+        tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        model = ort.InferenceSession(str(model_dir / "model.onnx"), options, providers=["CPUExecutionProvider"])
+
+        for version in (1, 2):
+            with self.subTest(version=version):
+                segment = self.build(tier="A", embedding_version=version)
+                rows = {loc.chunk: (loc, vec) for loc, vec in self.rows(embedding.VERSIONS[version], physical=True)
+                        if loc.revision == revision}
+                expected_chunks = fixture.v1 if version == 1 else fixture.v2
+                self.assertEqual(sorted(rows), list(range(len(expected_chunks))))
+                for number, chunk in enumerate(expected_chunks):
+                    loc, vector = rows[number]
+                    self.assertEqual((loc.start, loc.end), (chunk.byte_start, chunk.byte_end))
+                    self.assertEqual(tuple(number for number, _, _ in loc.spans), chunk.spans)
+                    self.assertEqual((loc.version, loc.representation, loc.rendering), (version, "original", None))
+                    self.assertEqual(loc.window, 0)
+                    self.assertIs(type(loc.region), int)
+                    if chunk.region is not None:
+                        self.assertEqual(loc.region, chunk.region)
+                    source = raw[chunk.byte_start:chunk.byte_end].decode()
+                    if version == 1:
+                        model_input = "query: " + source
+                    else:
+                        model_input = "passage: direct_entry | " + " > ".join(chunk.heading_path) + "\n" + source
+                    token_ids = np.array([tokenizer.encode(model_input).ids], dtype=np.int64)
+                    hidden = model.run(None, {"input_ids": token_ids, "attention_mask": np.ones_like(token_ids),
+                                              "token_type_ids": np.zeros_like(token_ids)})[0][0]
+                    pooled = hidden.astype(np.float64).mean(axis=0)
+                    expected = (pooled / np.linalg.norm(pooled)).astype(np.float32)
+                    self.assertTrue(np.array_equal(vector, expected), "persisted vector differs from independent ONNX")
+                record, = self.sql("SELECT m.input_revisions FROM canonical.input_manifest m JOIN canonical.processing p"
+                                   " ON p.input_manifest_ref=m.manifest_id WHERE p.revision_id=%s", (segment.identity,))
+                listed, = [item for item in record[0] if item["revision_id"] == revision]
+                self.assertEqual(listed["fields"], ["payload"] if version == 1 else ["payload", "channel", "heading_path"])
+
+    def test_CH2_original_and_rendered_postings_equal_the_independent_analyzer(self):
+        from upms import analyzer, index, index_reference
+
+        original = self.put("# Recovery\nRecovery remains available.\n")
+        rendered = self.applied_rendering(original)
+        segment = self.build()
+        snap = self.snap()
+        key = self.jobs.index_key(snap.conn, self.scope, segment.key_version).use(self.jobs.clock)
+        record = next(item for item in snap.segments if item.identity == segment.identity)
+        postings, _, _ = index.body(snap.conn, self.tenant, record)
+        decoded = index.decode(self.tenant, record, index.POSTINGS, key, postings)
+        actual = {ref: entries for ref, entries in index._posting_entries(decoded, decoded).items()
+                  if ref[0] in {original, rendered}}
+        expected = {}
+        for span in snap.spans:
+            if span.revision not in (original, rendered):
+                continue
+            groups = expected.setdefault(span.ref, {})
+            payload = self.jobs.read(snap.conn, span)
+            for term, stream, pos, end_pos, lo, hi in index_reference._canonical_tokens(span, payload):
+                digest = analyzer.keyed_term(key, term, representation=span.representation).hex()
+                groups.setdefault(stream, {}).setdefault(pos, []).append((digest, end_pos - pos,
+                                                                          span.start + lo, span.start + hi))
+        for by_stream in (*actual.values(), *expected.values()):
+            for positions in by_stream.values():
+                for occurrences in positions.values():
+                    occurrences.sort()
+        self.assertTrue(actual == expected, "E1 posting terms, positions or offsets differ from independent analysis")
+        body_term = analyzer.keyed_term(key, "recovery").hex()
+        positions = {pos for pos, values in actual[(original, 0)]["word"].items()
+                     if any(term == body_term for term, *_ in values)}
+        self.assertEqual(positions, {0, 1})
+        for representation in (analyzer.ORIGINAL, analyzer.RENDERING):
+            self.assertNotIn(analyzer.keyed_term(key, "direct_entry", representation=representation).hex(), decoded)
+
+
 class ArchiveCases(test_restore_assembly.ProcessFixture, unittest.TestCase):
     setUp = test_restore_assembly.ArchiveRestoreCommands.setUp
     capture = test_restore_assembly.ArchiveRestoreCommands.capture

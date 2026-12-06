@@ -501,16 +501,34 @@ class Snapshot:
                                  if analyzer.rule(s.language, s.script) not in applicable}
         active_lease = None
 
-        def verify_key():
+        def verify_key(fresh=False):
             nonlocal active_lease
-            if active_lease is None or clock() >= active_lease.deadline:
+            if fresh or active_lease is None or clock() >= active_lease.deadline:
                 active_lease = None
                 version, check = self.ready
-                lease = index_key(self.conn, self.scope, version)
+                lease = (index_key(self.conn, self.scope, version, fresh=True) if fresh
+                         else index_key(self.conn, self.scope, version))
                 if not hmac.compare_digest(key_check(lease.use(clock), self.tenant, self.scope, version), check):
                     raise UpmsError("payload_unavailable", reason="index_key")
                 active_lease = lease
             return active_lease
+
+        def with_key_renewal(work):
+            nonlocal active_lease
+            try:
+                return work(False), None
+            except UpmsError as exc:
+                reason = exc.fields.get("reason")
+                expired = reason == "key" and active_lease is not None and clock() >= active_lease.deadline
+                if reason not in ("key_deadline", "key_statement_timeout") and not expired:
+                    raise
+            # Leave the failed stack and drop its lease before requesting fresh authorization.
+            # A cached key with less than a millisecond left cannot protect a new SQL statement.
+            active_lease = None
+            halt = stop(out.matches) if stop is not None else None
+            if halt is not None:
+                return None, halt
+            return work(True), None
 
         try:
             verify_key()
@@ -521,9 +539,9 @@ class Snapshot:
         # decrypted postings are retained between evaluations.
         checked = {}
 
-        def confirm(span, rule):
+        def confirm(span, rule, fresh):
             if span.ref not in checked:
-                lease = verify_key()
+                lease = verify_key(fresh)
                 with lexical.statement_deadline(self.conn, lease.deadline, clock):
                     payload = read(self.conn, span)
                 answer = _span_exact(plan.root, _canonical_entries(lexical.analyze_span(span, payload), span.start),
@@ -580,28 +598,28 @@ class Snapshot:
                 if rule not in evaluable:
                     continue
                 try:
-                    confirm(span, rule)
+                    _, halt = with_key_renewal(lambda fresh: confirm(span, rule, fresh))
+                    if halt is not None:
+                        return Part("unevaluated", len(rows), halt)
                 except (UpmsError, UnicodeError):
                     failed = True
             return Part("unevaluated" if failed else "evaluated", len(rows),
                         "canonical_or_key_unavailable" if failed else reason)
 
-        def select_candidates(segment, rows):
+        def select_candidates(segment, rows, fresh):
             nonlocal prune
             where = " FROM serving.e1_body WHERE tenant_id = %s AND scope_id = %s AND segment_id = %s"
             binding = (self.tenant, segment.scope, segment.identity)
-            try:
-                current = verify_key()
-                lease = current
-                if segment.key_version != self.ready[0]:
-                    with lexical.statement_deadline(self.conn, current.deadline, clock):
-                        lease = index_key(self.conn, self.scope, segment.key_version)
-                deadline = min(current.deadline, lease.deadline)
-                with lexical.statement_deadline(self.conn, deadline, clock):
-                    stored = self.conn.execute("SELECT summary, statistics" + where, binding).fetchone()
-                key = lease.use(clock)
-            except UpmsError as exc:
-                return Part("unevaluated", len(rows), exc.fields.get("reason", "index_key"))
+            current = verify_key(fresh)
+            lease = current
+            if segment.key_version != self.ready[0]:
+                with lexical.statement_deadline(self.conn, current.deadline, clock):
+                    lease = (index_key(self.conn, self.scope, segment.key_version, fresh=True) if fresh
+                             else index_key(self.conn, self.scope, segment.key_version))
+            deadline = min(current.deadline, lease.deadline)
+            with lexical.statement_deadline(self.conn, deadline, clock):
+                stored = self.conn.execute("SELECT summary, statistics" + where, binding).fetchone()
+            key = lease.use(clock)
             if stored is None:
                 return rows, "body_missing"
             summary, stats = stored
@@ -621,8 +639,6 @@ class Snapshot:
                 return rows, "segment_integrity"
             except (TypeError, ValueError, UnicodeError):
                 return rows, "segment_integrity"
-            except UpmsError:
-                return Part("unevaluated", len(rows), "index_key")
             if not _possible(keyed, lambda paths: any(
                     all(options & dictionary for options in path.positions) for path in paths)):
                 if pruned_matches((segment,), spans, out.satisfied):
@@ -639,19 +655,14 @@ class Snapshot:
                 lease.use(clock)
             except (InvalidTag, AttributeError, TypeError, ValueError, UnicodeError):
                 return rows, "postings_integrity"
-            except UpmsError:
-                return Part("unevaluated", len(rows), "index_key")
             candidates = []
-            try:
-                for s in rows:
-                    lease.use(clock)
-                    if _possible(keyed, lambda paths: bool(_occurrences(paths, documents.get(s.ref, {})))):
-                        candidates.append(s)
-                    elif s.ref not in out.unevaluated_spans:
-                        out.evaluated.add(s.ref)
+            for s in rows:
                 lease.use(clock)
-            except UpmsError:
-                return Part("unevaluated", len(rows), "index_key")
+                if _possible(keyed, lambda paths: bool(_occurrences(paths, documents.get(s.ref, {})))):
+                    candidates.append(s)
+                elif s.ref not in out.unevaluated_spans:
+                    out.evaluated.add(s.ref)
+            lease.use(clock)
             return candidates, None
 
         def evaluate_segment(segment, rows):
@@ -662,7 +673,12 @@ class Snapshot:
                 return scan(rows, "analyzer_version")
             if not prune:
                 return scan(rows, "pruning_disabled")
-            selection = select_candidates(segment, rows)
+            try:
+                selection, halt = with_key_renewal(lambda fresh: select_candidates(segment, rows, fresh))
+            except UpmsError as exc:
+                return Part("unevaluated", len(rows), exc.fields.get("reason", "index_key"))
+            if halt is not None:
+                return Part("unevaluated", len(rows), halt)
             if isinstance(selection, Part):
                 return selection
             candidates, reason = selection
