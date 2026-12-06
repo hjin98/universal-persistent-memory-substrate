@@ -6422,6 +6422,64 @@ MUTANTS += [
 ]
 
 
+# Increment 16c-8e (Claude): backup rows. One mutant per claim, with its intended test.
+MUTANTS += [
+    ("c16c8e_gap_not_named", "BK-3: coverage and history reads name the unproven interval",
+     "upms/restore_coverage.py",
+     [('" WHERE tenant_id = %s AND gap_interval IS NOT NULL AND NOT isempty(gap_interval)"',
+       '" WHERE tenant_id = %s AND gap_interval IS NOT NULL AND NOT isempty(gap_interval) AND false"')],
+     ["test_BK3_unproven_interval_is_named_by_coverage_and_history_and_sessions_end"]),
+    ("c16c8e_contained_before_visibility", "BK-4: scope_contained only after the ordinary visibility check",
+     "upms/authz.py",
+     [('    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:\n'
+       '        raise UpmsError("not_found_or_unauthorized")\n    scope = _target(conn, revision_id)[0]\n',
+       '    early = _target(conn, revision_id)\n'
+       '    early = containment(conn, caller, early[0]) if early is not None else None\n'
+       '    if early is not None:\n        raise UpmsError("scope_contained", restore_id=early)\n'
+       '    rights = rights_on(conn, caller, revision_id)\n    if "r" not in rights:\n'
+       '        raise UpmsError("not_found_or_unauthorized")\n    scope = _target(conn, revision_id)[0]\n')],
+     ["test_BK4_tagged_and_grant_disabled_targets_are_refused_like_an_absent_identity"]),
+    ("c16c8e_review_resolves_unresolved", "BK-4: review leaves a restore_unresolved scope contained (D-150)",
+     "upms/restore.py",
+     [('    return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",\n',
+       '    ops.contained.pop(scope_id, None)\n'
+       '    return ops.run(principal=owner, request_id=request_id or f"review:{restore_id}:{scope_id}",\n')],
+     ["test_BK4_review_leaves_a_restore_unresolved_scope_contained"]),
+    ("c16c8e_lagging_local_log_proves", "BK-3 (v): an in-place log behind the replica head does not prove",
+     "upms/restore.py",
+     [("    if local.proven and len(local.frames) >= max(head, marker_head):\n",
+       "    if local.proven:\n")],
+     ["test_BK3_v_in_place_log_behind_the_replica_head_stays_unproven_through_begin"]),
+    # Socket-gated: the integrator runs this one outside the sandbox.
+    ("c16c8e_log_only_dir_taken_as_machine_loss", "BK-3 (viii): a copied log in the data directory is not a live instance",
+     "upms/restore_command.py",
+     [("            replacing = Path(cfg.data_dir).exists()\n",
+       "            replacing = Path(cfg.data_dir).exists() and Path(cfg.pg_data).exists()\n")],
+     ["test_BK3_viii_copied_log_never_proves_through_the_command_and_search_names_the_interval"]),
+    # Socket-gated: the integrator runs this one outside the sandbox.
+    ("c16c8e_resumed_renames_skip_services", "BK-11 (d): a start-up after a mid-rename stop completes the services",
+     "upms/credentials.py",
+     [("        if p == OWNER:\n            after_owner()\n",
+       "        if p == OWNER:\n            after_owner()\n            if not done:\n                break\n")],
+     ["test_BK11d_daemon_killed_mid_rename_completes_on_next_start_and_custody_scan_is_clean"]),
+    ("c16c8e_first_failure_unwarned", "BK-6: a first upload failing verification warns before any success",
+     "upms/backup.py",
+     [("        if any_failed_last:\n", "        if any_failed_last and off is not None:\n")],
+     ["test_BK6_first_failed_verification_then_verified_then_stale_off_machine_copy"]),
+    ("c16c8e_stale_bound_loosened", "BK-6: the newest off-machine copy is stale past twice its period",
+     "upms/backup.py",
+     [('        elif now - off["_at"] > 2 * off["_period"]:\n', '        elif now - off["_at"] > 4 * off["_period"]:\n')],
+     ["test_BK6_first_failed_verification_then_verified_then_stale_off_machine_copy"]),
+    ("c16c8e_full_allocation_ignored", "BK-2: an allocation filled to its reserve refuses the archive",
+     # Both admission paths (the run's estimate, the staging account) read the writer's allocation;
+     # the mutant drops it at that one binding.
+     "upms/backup.py",
+     [("        self.admission = archive.Admission(data_dir, allocation_bytes)\n",
+       "        self.admission = archive.Admission(data_dir, None)\n")],
+     ["test_BK2_allocation_filled_to_the_reserve_refuses_the_archive_and_changes_nothing"]),
+]
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)
