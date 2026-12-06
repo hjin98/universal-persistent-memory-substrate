@@ -5,6 +5,7 @@ import psycopg
 
 from upms.db import migrate
 from upms.errors import UpmsError
+from upms.ids import new_id
 
 from .base import DbCase
 
@@ -211,3 +212,41 @@ class HubCustodyUpgrade(DbCase):
         self.assertEqual(self.sql(query), [(0, False)])
         self.assertNotEqual(self.sql("SELECT pg_relation_filenode('pg_statistic')"), old)
         self.assertEqual(self.sql("SELECT count(*) FROM serving.hub_line"), [(0,)])
+
+
+class ObservedTimeUpgrade(DbCase):
+    migrate_on_setup = False
+
+    def test_R2_03_0043_refuses_inconsistent_observation_and_keeps_version_41(self):
+        migrate.migrate(self.super_dsn, tuple(m for m in migrate.MIGRATIONS if m.version <= 41))
+        tenant, owner, scope, revision = (new_id() for _ in range(4))
+        stamp = "2026-12-01T00:00:00Z"
+        self.sql("INSERT INTO upms_meta.tenant (tenant_id, last_position) VALUES (%s, 1)", (tenant,))
+        self.sql("INSERT INTO canonical.principal (principal_id, tenant_id, commit_position, committed_at,"
+                 " principal_kind, credential_hmac) VALUES (%s, %s, 1, %s, 'human', '\\x00')", (owner, tenant, stamp))
+        self.sql("INSERT INTO canonical.scope (scope_id, tenant_id, commit_position, committed_at, scope_type,"
+                 " owner, config_revision, scope_key_ref) VALUES (%s, %s, 1, %s, 'personal', %s, 1, 'fixture')",
+                 (scope, tenant, stamp, owner))
+        self.sql("INSERT INTO canonical.record (revision_id, logical_id, tenant_id, commit_position, committed_at,"
+                 " kind, home_scope, owner, schema_version, source_classes)"
+                 " VALUES (%s, %s, %s, 1, %s, 'event', %s, %s, 1, ARRAY['A'])",
+                 (revision, revision, tenant, stamp, scope, owner))
+        self.sql("INSERT INTO canonical.event (revision_id, tenant_id, commit_position, committed_at, channel,"
+                 " witness_principal, source_namespace, observed_at, observed_precision, payload_ref,"
+                 " payload_bytes, declarations_state) VALUES (%s, %s, 1, %s, 'direct_entry', %s, 'fixture',"
+                 " %s, 'unknown', 'fixture', 0, 'not_required')", (revision, tenant, stamp, owner, stamp))
+        query = "SELECT to_jsonb(e) FROM canonical.event e WHERE revision_id = %s"
+        original = self.sql(query, (revision,))
+        self.assertEqual(len(original), 1)
+        with self.assertRaises(UpmsError) as refused:
+            migrate.migrate(self.super_dsn)
+        self.assertEqual(refused.exception.to_dict(), {
+            "error": "schema_unsupported", "reason": "observed_precision", "migration_version": 43,
+            "constraint": "event_observed_time_precision",
+        })
+        with psycopg.connect(self.super_dsn) as conn:
+            self.assertEqual(migrate.current_version(conn), 41)
+        self.assertEqual(self.sql(query, (revision,)), original)
+        self.assertEqual(self.sql("SELECT version FROM upms_migration.record WHERE version = 43"), [])
+        self.assertEqual(self.sql("SELECT conname FROM pg_constraint WHERE conrelid = 'canonical.event'::regclass"
+                                  " AND conname = 'event_observed_time_precision'"), [])

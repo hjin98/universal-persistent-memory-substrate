@@ -204,7 +204,14 @@ def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ..
                 maintain = m.maintenance_sql is not None and (bool(recorded) or not m.maintenance_on_upgrade_only)
                 if state is None:
                     with conn.transaction():
-                        conn.execute(m.definition().decode("utf-8"))
+                        try:
+                            conn.execute(m.definition().decode("utf-8"))
+                        except psycopg.errors.CheckViolation as error:
+                            constraint = error.diag.constraint_name
+                            if m.version != 43 or constraint != "event_observed_time_precision":
+                                raise
+                            raise UpmsError("schema_unsupported", reason="observed_precision",
+                                            migration_version=m.version, constraint=constraint) from None
                         if hook is not None:
                             hook("migration.mid_batch")
                         conn.execute(

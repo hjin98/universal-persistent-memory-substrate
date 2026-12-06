@@ -5565,7 +5565,7 @@ MUTANTS += [
        'scope_id=%s AND tier=%s",')],
      ['test_R2_01_failed_rebuild_preserves_incumbent_and_reports_failed']),
     ('c16c_r2_no_unit_key_renewal', 'R2-02: unit and source leases renew between passages', 'upms/worker.py',
-     [('if min(unit_lease.deadline, source_lease.deadline) - self.clock() < 15:', 'if False:')],
+     [('if min(unit_lease.deadline, source_lease.deadline) - self.clock() < LEASE_RENEWAL_MARGIN:', 'if False:')],
      ['test_R2_02_megabyte_capture_renews_keys_and_continues']),
     ('c16c_r2_ignore_continuation', 'R2-02: resume at the first unwritten passage', 'upms/worker.py',
      [('resume = segment.scan or {}', 'resume = {}')],

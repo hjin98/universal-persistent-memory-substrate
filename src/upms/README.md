@@ -1030,7 +1030,7 @@ The independent review confirmed the D4 0.69 §9.3 and annex 6.28 R6.3 conflict 
 
 ### S-9 recorded write tap
 
-The local acceptance evidence uses `.dev/wip/s8a/write_tap.py` from the 16c-8a worktree, SHA-256 `0a021f8a9741728a9ae2e8f53f0d03378942181f36e7e3e5735de7d3b70589`. Run it from that worktree with the pinned `.dev/env/bin/python` and `ORT_DISABLE_TELEMETRY=1`. The script traces four local workloads through the daemon, worker, CLI, MCP, and PostgreSQL, including forced process exits. A separate run preserves the process tree and marker scan without adding multiple PostgreSQL starts, real crash recovery, and a full `strace` buffer scan to the ordinary suite. The script retains digests and counters. Its coverage is the declared markers and write-family buffers in those workloads. The round-one and round-two records are `write-tap-final.log` and `r2-write-tap.log` in the same directory.
+The local acceptance evidence uses [`tests/write_tap.py`](../../tests/write_tap.py), SHA-256 `684072af74e1779425576da2fb85b53ed4f613e305291cd788ffb1c8ed4c8420`. Run it with the pinned test interpreter and the suite's `UPMS_PG_BIN`, `UPMS_E5_DIR`, and `UPMS_TOKENIZER_DIR` settings. The script traces four local workloads through the daemon, worker, CLI, MCP, and PostgreSQL, including forced process exits. Run the tool separately from the ordinary suite because it starts multiple PostgreSQL instances, exercises crash recovery, and scans `strace` buffers. The tool retains digests and counters for the declared markers and write-family buffers.
 
 ## Not yet implemented
 
