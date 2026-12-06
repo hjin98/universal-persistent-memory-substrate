@@ -113,6 +113,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(HUB_CUSTODY_SCHEMA, "hub_custody", "ddl", sql_file="0040_hub_custody.sql",
               maintenance_sql="VACUUM (FULL) pg_catalog.pg_statistic", maintenance_guard=_CATALOGUE_REWRITE_READY,
               maintenance_on_upgrade_only=True),
+    Migration(41, "unknown_observed_time", "ddl", sql_file="0041_unknown_observed_time.sql"),
 )
 CODE_VERSION = MIGRATIONS[-1].version
 

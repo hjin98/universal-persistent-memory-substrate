@@ -125,6 +125,9 @@ class ObjectStore:
                 os.mkdir(d, 0o700)
             except FileExistsError:
                 pass
+            info = os.stat(d, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise PermissionError("object-store directory must be owned by the service user")
             os.chmod(d, 0o700)
         # The store's own directory entries are durable before it accepts anything (F-I5-03):
         # the root's entry in its parent, and the staging and objects entries in the root. This

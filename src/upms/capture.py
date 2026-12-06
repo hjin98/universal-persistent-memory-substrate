@@ -65,7 +65,7 @@ import hmac
 import json
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable
 
 import psycopg
@@ -471,6 +471,11 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
              time_zone: str | None, source_revision: str | None = None, edit: rendering.Edit | None = None,
              checkpoint_args: dict | None = None, frame: dict | None = None,
              hook: Callable[[str], None] | None = None, file_type: str | None = None) -> CommitResult:
+    if frame is None:
+        observed_at = datetime.now(timezone.utc)
+    else:
+        observed = frame.get("time", "unknown")
+        observed_at = None if observed == "unknown" else datetime.fromisoformat(observed)
     caller = source.caller
     principal = caller.principal
     logical = {"scope": scope, "payload_sha256": hashlib.sha256(text).hexdigest(),
@@ -739,8 +744,9 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             "revision_id": rev, "channel": source.channel, "witness_principal": principal,
             "transmitter_identity": source.transmitter, "source_namespace": source_namespace,
             "source_message_id": source_message_id, "source_revision": source_revision,
-            "observed_at": txn.committed_at,
-            "observed_precision": "exact", "payload_ref": payload_ref, "payload_bytes": len(payload),
+            "observed_at": observed_at,
+            "observed_precision": "unknown" if observed_at is None else "exact",
+            "payload_ref": payload_ref, "payload_bytes": len(payload),
             "content_hmac": equality, "session_id": source.session_id,
             "declarations_state": ("present" if declarations else
                                    "missing" if source.turn_role == "agent" else "not_required")}
@@ -773,17 +779,14 @@ def _capture(committer: Committer, store: ObjectStore, source: Source, *, reques
             speaker = principal
         elif source.turn_role == "tool":
             speaker = "unknown"
-        frame_time = txn.committed_at
         if frame is not None:
-            observed = frame.get("time", "unknown")
-            frame_time = None if observed == "unknown" else datetime.fromisoformat(observed)
             time_zone_value = frame.get("time_zone")
-            time_zone_value = None if time_zone_value == "unknown" or frame_time is None else time_zone_value
+            time_zone_value = None if time_zone_value == "unknown" or observed_at is None else time_zone_value
         else:
             time_zone_value = time_zone
         txn.insert("context_frame", {
             "revision_id": rev, "session_id": source.session_id, "session_unknown": False,
-            "frame_time": frame_time, "time_zone": time_zone_value, "frame_scope": scope,
+            "frame_time": observed_at, "time_zone": time_zone_value, "frame_scope": scope,
             "preceding_turn_refs": Jsonb(metadata.get("preceding_turn_refs", "unknown")),
             "sealed": txn.seal(rev, scope, "context_frame", {
                 "speaker": metadata.get("speaker", speaker), "addressees": metadata.get("addressees", "unknown"),

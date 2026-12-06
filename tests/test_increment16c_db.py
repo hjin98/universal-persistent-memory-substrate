@@ -570,7 +570,6 @@ class LongCapture(SearchCase):
                     break
                 builder = self.builder()
                 builder.clock = self.jobs.clock
-                builder.watchdog_grace = 5
                 builder.run_scheduled(**work[0], lane="ordinary")
                 marks = [seg.continuation[-1] for seg in self.descriptors() if seg.continuation]
                 self.assertEqual(len(set(marks)), len(marks))
