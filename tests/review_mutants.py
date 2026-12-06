@@ -6687,3 +6687,90 @@ MUTANTS += [
        '    closure = {"closure": "closed"}')],
      ["test_BK11a_cut_keeps_an_undecided_permission_until_owner_dispositions_and_reviews"]),
 ]
+
+# Increment 16c-8d (Claude): custody, recovery and host-check rows. One mutant per claim.
+MUTANTS += [
+    ("c16c8d_enc1f_mcp_dumps_on", "ENC-1(f) upms-mcp is undumpable before its first key or content",
+     "upms/mcp.py",
+     [('    try:\n        disable_dumps()\n    except (OSError, RuntimeError, ValueError, AttributeError):\n'
+       '        print("upms-mcp: crash_dump_protection_unavailable", file=sys.stderr)',
+       '    try:\n        pass\n    except (OSError, RuntimeError, ValueError, AttributeError):\n'
+       '        print("upms-mcp: crash_dump_protection_unavailable", file=sys.stderr)')],
+     ["test_ENC_1_f_every_entry_point_is_undumpable_before_its_first_key_or_content"]),
+    ("c16c8d_enc1j_segment_key_in_inventory_metadata", "ENC-1(j) no unwrapped key of any kind in any table",
+     "upms/index_jobs.py",
+     [('            wrapped = self.committer.kms.wrap(\n                wrapper, os.urandom(crypto.KEY_BYTES),',
+       '            secret = os.urandom(crypto.KEY_BYTES)\n            wrapped = self.committer.kms.wrap(\n                wrapper, secret,'),
+      ('"copies": [{"wrapper": "kms", "identity": wrapper}], "state": "live"})\n        return identity',
+       '"copies": [{"wrapper": "kms", "identity": wrapper, "check": secret.hex()}], "state": "live"})\n        return identity')],
+     ["test_ENC_1_g_every_stored_and_cached_key_is_inventoried_and_every_entry_unwraps"]),
+    ("c16c8d_enc1e_copy_outlives_unwrap", "ENC-1(e) no decrypted copy is used at or after its unwrap's deadline",
+     "upms/segment_cache.py",
+     [('            if now >= KeyCache.expires_at(entry.unwrapped_at):',
+       '            if now >= KeyCache.expires_at(entry.unwrapped_at) + 30:')],
+     ["test_ENC_1_e_stalled_refresh_after_revocation_never_outlives_its_unwrap"]),
+]
+
+MUTANTS += [
+    ("c16c8d_q35_query_vector_kept_by_committer", "Q3-5 no query vector outlives its request",
+     "upms/search.py",
+     [('        return embedding.request_vector(binding, processing, text, version, remaining=left), None, count',
+       '        vector = embedding.request_vector(binding, processing, text, version, remaining=left)\n'
+       '        committer.__dict__.setdefault("recent_query_vectors", []).append(vector.copy())\n'
+       '        return vector, None, count')],
+     ["test_Q3_5_no_copy_of_the_query_vector_outlives_its_request"]),
+    ("c16c8d_q46_label_vector_cached", "Q4-6 B16 no label vector is retained after an abandoned offer",
+     "upms/coordination.py",
+     [('            source = (embedding.request_vector(model, processing, normalized(key["label"])),)',
+       '            source = (embedding.request_vector(model, processing, normalized(key["label"])),)\n'
+       '            committer.__dict__.setdefault("label_vectors", {})[key["label"]] = source[0].tolist()')],
+     ["test_Q4_6_B16_abandoned_label_and_query_text_have_no_copy_outside_their_sealed_records"]),
+    ("c16c8d_ord1_lexical_key_shown", "ORD-1 no ordering key is stored or shown",
+     "upms/search.py",
+     [('    item = {"revision_ref": hit.revision, **_common(',
+       '    item = {"revision_ref": hit.revision, "rank": max(hit.members.values(), default=0.0), **_common(')],
+     ["test_ORD_1_no_ordering_key_is_stored_or_shown"]),
+]
+
+MUTANTS += [
+    ("c16c8d_te02_line_text_drops_status", "TE-02 a coordination line's text keeps its kind and status",
+     "upms/overview.py",
+     [('        related = {"kind": line.get("kind"), "status": line["status"], **related}',
+       '        related = {**related}')],
+     ["test_TE_02_kind_status_and_interpretation_survive_json_and_text_of_every_surface"]),
+    ("c16c8d_x7_token_authentication_unchecked", "X7 every byte of a continuation is authenticated",
+     "upms/tokens.py",
+     [('        body = AESGCM(_key(server_key)).decrypt(blob[:12], blob[12:], aad)',
+       '        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes\n'
+       '        body = Cipher(algorithms.AES(_key(server_key)), modes.CTR(blob[:12] + b"\\x00\\x00\\x00\\x02"))'
+       '.decryptor().update(blob[12:-16])')],
+     ["test_X7_every_byte_of_a_continuation_is_authenticated_and_bound_to_its_session"]),
+]
+
+MUTANTS += [
+    ("c16c8d_x3_restart_completes_old_attempt", "X3 the interrupted attempt stays uncertain after the retry",
+     "upms/index_jobs.py",
+     [('            self._record(txn, job, identity, "uncertain")\n            return job',
+       '            txn.conn.execute("UPDATE canonical.processing SET outcome = \'completed\', completed_at = now()"\n'
+       '                             " WHERE tenant_id = %s AND outcome = \'uncertain\' AND processing_kind = \'embedding\'",\n'
+       '                             (self.tenant,))\n'
+       '            self._record(txn, job, identity, "uncertain")\n            return job')],
+     ["test_X3_restart_and_retry_preserve_the_uncertain_attempt_and_publish_the_new_manifest"]),
+]
+
+MUTANTS += [
+    ("c16c8d_hc1f_agent_greeting_carries_findings", "HC-1(f) no agent-facing reply carries a host finding",
+     "upms/daemon.py",
+     [('                if conn.transmitter_name == "cli" and self.host_checks.has_notices():',
+       '                if conn.transmitter_name in ("cli", "mcp") and self.host_checks.has_notices():')],
+     ["test_HC_1_f_no_agent_facing_tool_result_carries_a_host_finding"]),
+]
+
+MUTANTS += [
+    ("c16c8d_ch2_heading_in_chunk_record", "CH-2 chunk records hold numbers and identifiers only",
+     "upms/similarity.py",
+     [('                          "rendering" if rendering else "original", version.number, rendering)',
+       '                          "rendering" if rendering else "original", version.number,\n'
+       '                          rendering or (" > ".join(chunk.headings) or None))')],
+     ["test_CH_2_every_fixture_stores_independent_v1_vectors_and_records_without_heading_text"]),
+]
