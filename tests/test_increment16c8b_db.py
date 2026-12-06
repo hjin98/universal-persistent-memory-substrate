@@ -2308,7 +2308,7 @@ class ArchiveCases(test_restore_assembly.ProcessFixture, unittest.TestCase):
             self.assertIn("groups", same)
         return token
 
-    def _launch_restore_fixture(self, point, *args, manual_archive=False):
+    def _launch_restore_fixture(self, points, *args, manual_archive=False):
         import subprocess
         import sys
 
@@ -2332,9 +2332,10 @@ if sys.argv[1] == 'manual':
 raise SystemExit(daemon.main(sys.argv[2:]))
 """
         mode = "manual" if manual_archive else "scheduled"
+        armed = ",".join(point + "=hold" for point in points.split(",")) if points else ""
         return subprocess.Popen([sys.executable, "-c", child, mode, "--config", str(self.path), *args],
                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                env={**self.child_env(), "UPMS_TEST_FAILPOINTS": point + "=hold" if point else ""},
+                                env={**self.child_env(), "UPMS_TEST_FAILPOINTS": armed},
                                 bufsize=0, start_new_session=True)
 
     def _start_manual_archive_fixture(self):
@@ -2423,7 +2424,7 @@ raise SystemExit(daemon.main(sys.argv[2:]))
     def test_BK11b_proven_in_place_replay_keeps_session_and_rotates_the_same_search(self):
         from pathlib import Path
 
-        from upms import config
+        from upms import bootstrap, config
         from upms.client import Client
         from upms.errors import UpmsError
 
@@ -2441,15 +2442,59 @@ raise SystemExit(daemon.main(sys.argv[2:]))
         with self.client("mcp") as client:
             original = client.call("session_open", request_id=new_id(), **session)["result"]
         with self.client() as client:
-            self.capture(client, args["query_text"])
+            revision = self.capture(client, args["query_text"])
+            (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (revision,))
+            grant = bootstrap.DEFAULT_SESSION_GRANT
+            grant_args = {"session_id": original["session_id"]}
+            self.assertEqual(client.call("set_session_grant", request_id=new_id(), expected_revision=0,
+                                         grant=grant, **grant_args)["outcome"], "committed")
             source = self.backup(client)
+        principal_query = ("SELECT to_jsonb(p) - 'credential_hmac', credential_hmac"
+                           " FROM canonical.principal p ORDER BY principal_id")
+        policy_queries = [
+            "SELECT to_jsonb(p) - 'restore_ref' FROM canonical.permission_revision p ORDER BY 1",
+            "SELECT to_jsonb(c) - 'restore_ref' FROM canonical.scope_config c ORDER BY 1",
+            "SELECT to_jsonb(g) FROM canonical.session_grant g ORDER BY 1",
+        ]
+        source_principals = self.sql_target(principal_query)
+        source_policy = [self.sql_target(query) for query in policy_queries]
+        self.assertTrue(all(source_policy), "the archive cut must exercise each policy table")
+        (previous,), = self.sql_target("SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id=%s", (scope,))
+        narrower = {**grant, "read": False}
+        entries = [{"who": "other", "rights": "r---"}, {"who": "owner", "rights": "rwcm"}]
+        with self.client() as client:
+            self.assertEqual(client.call("set_permissions", request_id=new_id(), scope_id=scope,
+                                         expected_revision=previous, entries=entries)["outcome"], "committed")
+            self.assertEqual(client.call("set_session_grant", request_id=new_id(), expected_revision=1,
+                                         grant=narrower, **grant_args)["outcome"], "committed")
         earlier = self._fixture_credentials()
         token = self._search_position(args)
         self.stop()
         staged = self.result(self.archive_command(source, "--reason", "fixture",
                                                   input_text="yes\n" + earlier["owner"].hex() + "\n"))
         self.assertEqual(staged["state"], "replaying")
-        self.start()
+        self.proc = self._launch_restore_fixture("restore.before_log_apply,restore.after_replay")
+        try:
+            self.await_line(self.proc, (b"name=restore.before_log_apply",))
+            loaded = self.sql_target(principal_query)
+            self.assertTrue([p for p, _ in loaded] == [p for p, _ in source_principals],
+                            "C1 changed a principal field other than its credential hash")
+            self.assertTrue(all(new != old for (_, new), (_, old) in zip(loaded, source_principals, strict=True)),
+                            "C1 retained an archived credential hash")
+            self.assertTrue([self.sql_target(query) for query in policy_queries] == source_policy,
+                            "C1 changed a permission, configuration, or grant row")
+            self.proc.stdin.write(b"r")
+            self.await_line(self.proc, (b"name=restore.after_replay",))
+            self.assertEqual(self.sql_target("SELECT revision_no,entries FROM canonical.permission_revision"
+                                             " WHERE scope_id=%s ORDER BY revision_no DESC LIMIT 1", (scope,)),
+                             [(previous + 1, entries)])
+            self.assertEqual(self.sql_target("SELECT revision_no,grant_rights FROM canonical.session_grant WHERE session_id=%s"
+                                             " ORDER BY revision_no DESC LIMIT 1", (original["session_id"],)),
+                             [(2, narrower)])
+            self.assertTrue(self.sql_target(principal_query) == loaded, "C2 changed the loaded principals")
+        finally:
+            self.proc.stdin.close()
+        self.await_line(self.proc, (b"upmsd: serving",))
         rid = staged["restore_id"]
         self._credential_record(rid)
         self.assertEqual(self.sql_target("SELECT proof FROM canonical.restore_record WHERE restore_id=%s", (rid,)),
@@ -2474,6 +2519,8 @@ raise SystemExit(daemon.main(sys.argv[2:]))
 
         with self.client() as client:
             revision = self.capture(client)
+        query = {"query_text": "synthetic", "consequence_class": "explanation"}
+        token = self._search_position(query)
         (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (revision,))
         (previous, entries), = self.sql_target("SELECT revision_no, entries FROM canonical.permission_revision"
                                                " WHERE scope_id=%s ORDER BY revision_no DESC LIMIT 1", (scope,))
@@ -2540,6 +2587,20 @@ raise SystemExit(daemon.main(sys.argv[2:]))
         for table in ("scope_config", "permission_revision"):
             self.assertEqual(self.sql_target(f"SELECT count(*) FROM canonical.{table} WHERE scope_id=%s AND restore_ref=%s",
                                              (scope, rid)), [(1,)])
+        reviewed_token = self._search_position(query, [token])
+        reviewed_credentials = self._fixture_credentials()
+        with self.client() as client:
+            reviewed_archive = self.backup(client)
+        self.stop()
+        shutil.rmtree(cfg.data_dir)
+        second = self.result(self.archive_command(reviewed_archive, input_text="yes\n"))
+        self._start_manual_archive_fixture()
+        with self.client() as client:
+            self.assertEqual(client.call("restore_acknowledge", restore_id=second["restore_id"], confirmed=True,
+                                         **self.authorization())["proof"], "unproven_acknowledged")
+        self._credential_record(second["restore_id"])
+        self._credential_gate(self._fixture_credentials(), retired=[reviewed_credentials])
+        self._search_position(query, [token, reviewed_token])
 
     def test_BK11d_real_daemon_refuses_connections_until_pending_renames_complete(self):
         import shutil
@@ -3049,7 +3110,8 @@ class RestoreCases(test_restore.RestoreCase):
     _operations = test_increment16c5_db.RestoreParts._operations
 
     def test_F1_man_BK3_tagged_source_stays_deferred_even_after_review(self):
-        from upms import deferred_language, lang
+        from upms import authz, deferred_language, lang, reads
+        from upms.errors import UpmsError
         from upms.resources import Processing
         from .fretrieval import F_TAG
 
@@ -3063,9 +3125,11 @@ class RestoreCases(test_restore.RestoreCase):
         lanes = Processing()
 
         def manifests():
-            return self.q(out["core"], "SELECT m.input_revisions,m.input_coverage,p.outcome"
+            return self.q(out["core"], "SELECT m.input_revisions,m.input_coverage,p.outcome,"
+                          " r.restriction_tags,p.revision_id"
                           " FROM canonical.input_manifest m JOIN canonical.processing p"
-                          " ON p.input_manifest_ref=m.manifest_id WHERE p.invoker='indexer'"
+                          " ON p.input_manifest_ref=m.manifest_id JOIN canonical.record r USING (revision_id)"
+                          " WHERE p.invoker='indexer'"
                           " AND p.processing_kind='language_tags' ORDER BY m.commit_position,p.commit_position")
 
         with patch.object(lang, "tag", wraps=lang.tag) as detect:
@@ -3076,9 +3140,15 @@ class RestoreCases(test_restore.RestoreCase):
                 self.assertTrue(deferred_language.run_once(jobs, lanes, lambda _: None))
                 rows = manifests()
                 self.assertEqual(len(rows), ordinal)
-                self.assertTrue(rows[-1] == ([], {"excluded": [
+                self.assertTrue(rows[-1][:3] == ([], {"excluded": [
                     {"revision_id": revision, "reason": "processor_ineligible"}]}, "cancelled"),
                     "a tagged-only attempt must record one exclusion and no input")
+                _, _, _, tags, attempt = rows[-1]
+                self.assertEqual(tags, [F_TAG.tag])
+                with reads.read_snapshot(out["core"]) as conn:
+                    with self.assertRaises(UpmsError) as denied:
+                        authz.require(conn, authz.Caller(self.owner), attempt, "r")
+                    self.assertEqual(denied.exception.code, "not_found_or_unauthorized")
             self.assertFalse(deferred_language.run_once(jobs, lanes, lambda _: None))
             detect.assert_not_called()
             visible = self.record(jobs.committer, jobs.store, F_TAG.note)
@@ -3094,10 +3164,13 @@ class RestoreCases(test_restore.RestoreCase):
             def at_manifest(point):
                 if point == "language.after_manifest":
                     detect.assert_not_called()
-                    inputs, coverage, outcome = manifests()[-1]
+                    inputs, coverage, outcome, tags, attempt = manifests()[-1]
                     self.assertTrue([row["revision_id"] for row in inputs] == [visible])
                     self.assertFalse(coverage.get("excluded"))
                     self.assertEqual(outcome, "uncertain")
+                    self.assertEqual(tags, [])
+                    with reads.read_snapshot(out["core"]) as conn:
+                        authz.require(conn, authz.Caller(self.owner), attempt, "r")
                     fired.append(point)
 
             self.assertTrue(deferred_language.run_once(jobs, lanes, at_manifest))
@@ -3109,8 +3182,32 @@ class RestoreCases(test_restore.RestoreCase):
                            " FROM canonical.span WHERE revision_id = ANY(%s)", ([visible, *tagged],))
         actual = {revision: (generation, deferred) for revision, generation, deferred in inspected}
         self.assertTrue(actual == {visible: (1, False), **dict.fromkeys(tagged, (0, True))})
-        excluded = [row["revision_id"] for _, coverage, _ in manifests() for row in coverage.get("excluded", [])]
+        excluded = [row["revision_id"] for _, coverage, *_ in manifests() for row in coverage.get("excluded", [])]
         self.assertTrue(excluded == tagged, "each excluded revision must appear exactly once")
+
+    def test_F_R3_03_deferred_manifest_exclusion_has_an_indexed_lookup(self):
+        from upms import capture, deferred_language
+
+        with self.committer._connection().transaction():
+            conn = self.committer._connection()
+            conn.execute("SET LOCAL enable_seqscan=off")
+            plan = conn.execute(
+                "EXPLAIN (COSTS OFF) SELECT r.revision_id FROM canonical.record r WHERE r.tenant_id=%s"
+                + deferred_language._UNRECORDED, (self.tenant, capture.LANGUAGE_PROCESSOR)).fetchall()
+        self.assertTrue(any("Bitmap Index Scan on input_manifest_excluded_gin" in line for line, in plan),
+                        "the correlated exclusion lookup has no usable GIN index")
+
+    def test_F_R3_02_second_human_is_rejected_by_the_unchanged_tenant_constraint(self):
+        import psycopg
+
+        conn = self.committer._connection()
+        with self.assertRaises(psycopg.errors.UniqueViolation) as denied, conn.transaction():
+            conn.execute("INSERT INTO canonical.principal"
+                         " (principal_id,tenant_id,commit_position,committed_at,principal_kind,credential_hmac)"
+                         " SELECT %s,tenant_id,commit_position,committed_at,principal_kind,credential_hmac"
+                         " FROM canonical.principal WHERE principal_id=%s", (new_id(), self.owner))
+            self.fail("the same-tenant second human was accepted")
+        self.assertEqual(denied.exception.diag.constraint_name, "principal_one_human")
 
     def test_BK4_second_principal_is_refused_without_disclosing_containment(self):
         from dataclasses import replace

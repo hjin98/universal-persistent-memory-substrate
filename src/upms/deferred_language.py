@@ -39,6 +39,7 @@ _UNRECORDED = """
 AND (cardinality(r.restriction_tags) = 0 OR NOT EXISTS (
   SELECT 1 FROM canonical.input_manifest m
   WHERE m.tenant_id=r.tenant_id AND m.processor_identity=%s
+    AND m.input_coverage ? 'excluded'
     AND m.input_coverage->'excluded' @> jsonb_build_array(jsonb_build_object(
       'revision_id', r.revision_id, 'reason', 'processor_ineligible'))))
 """
