@@ -598,7 +598,7 @@ class EmbeddingRestoreProcesses(test_restore_assembly.ProcessFixture, unittest.T
             self.assertEqual(built.returncode, 0, "the indexing worker refused a build")
         self.fail("the real worker did not publish A for the eligible fixture")
 
-    def _start_through_purge(self):
+    def _start_through_purge(self, check_replay=None):
         import subprocess
         import sys
 
@@ -607,7 +607,18 @@ class EmbeddingRestoreProcesses(test_restore_assembly.ProcessFixture, unittest.T
         child = """
 import sys
 import psycopg
-from upms import daemon
+from upms import daemon, delivery
+
+if len(sys.argv) > 2:
+    hit = delivery.Failpoints.hit
+
+    def checkpoint(self, name):
+        hit(self, name)
+        if name == 'restore.after_replay':
+            print('fixture replay completed', file=sys.stderr, flush=True)
+            sys.stdin.buffer.read(1)
+
+    delivery.Failpoints.hit = checkpoint
 
 def finish(self):
     inst = self.instance
@@ -623,8 +634,17 @@ def finish(self):
 daemon.Daemon._purge_deletions = finish
 raise SystemExit(daemon.main(['--config', sys.argv[1]]))
 """
-        self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path)], stderr=subprocess.PIPE,
-                                     env=self.child_env(), bufsize=0, start_new_session=True)
+        args = [sys.executable, "-c", child, str(self.path)]
+        if check_replay is not None:
+            args.append("check-replay")
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE if check_replay is not None else None,
+                                     stderr=subprocess.PIPE, env=self.child_env(), bufsize=0, start_new_session=True)
+        if check_replay is not None:
+            try:
+                self.await_line(self.proc, (b"fixture replay completed",))
+                check_replay()
+            finally:
+                self.proc.stdin.close()
         self.await_line(self.proc, (b"fixture purge completed",))
 
     def test_X31_v_model_bound_restore_reports_unbuilt_similarity_until_indexed(self):
@@ -680,10 +700,13 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
         old = self.authorization()["credential"]
         staged = self.result(self.archive_command(source, "--reason", "fixture", input_text="yes\n" + old + "\n"))
         self.stop()
-        self._start_through_purge()
 
-        self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.tombstone"
-                                         " WHERE logical_or_revision_id=ANY(%s)", ([original, derived],)), [(2,)])
+        def replayed_barriers():
+            self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.tombstone"
+                                             " WHERE logical_or_revision_id=ANY(%s)", ([original, derived],)), [(2,)],
+                             "replay did not tombstone both the original and derived rendering")
+
+        self._start_through_purge(check_replay=replayed_barriers)
         (missing,), = self.sql_target("SELECT missing_references FROM canonical.restore_record WHERE restore_id=%s",
                                       (staged["restore_id"],))
         self.assertTrue(any(item["ref"] == replacement for item in missing), "the old cut did not report the missing replacement")
@@ -869,9 +892,10 @@ class ArchiveStallProcesses(test_restore_assembly.ProcessFixture, unittest.TestC
 import os
 import signal
 import sys
-from threading import get_ident
+from datetime import timedelta
+from threading import Condition, Thread, get_ident
 from time import monotonic
-from upms import archive_ops, backup_worker, daemon
+from upms import archive_ops, backup, backup_worker, daemon
 
 put = backup_worker.Remote.put
 shutdown = archive_ops.ArchiveOperations.orderly_shutdown
@@ -879,6 +903,67 @@ started = False
 waiter = None
 deadline_reads = 0
 offset = 0
+virtual = 0
+gate = Condition()
+parked = None
+maintenance_periods = -1
+ticked = 0
+worker = None
+eof = False
+epoch = backup._now()
+maintenance = daemon.Daemon._maintenance
+tick = archive_ops.ArchiveOperations.tick
+
+def drive():
+    global virtual, eof
+    while (step := sys.stdin.buffer.read(1)) == b't':
+        with gate:
+            virtual += 1
+            gate.notify_all()
+            gate.wait_for(lambda: parked is None or parked > virtual)
+            print(f'fixture clock {virtual} maintenance {ticked}', file=sys.stderr, flush=True)
+    with gate:
+        eof = True
+        gate.notify_all()
+        if worker is not None:
+            try:
+                os.kill(worker.pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+
+def timed_maintenance(self):
+    # The real daemon chooses the maintenance period and executes its loop.
+    # Replace only this thread's wait on the real stop event with a deadline
+    # over the same virtual clock that backup protection reads.
+    native_wait = self._stop.wait
+    maintainer = get_ident()
+
+    def virtual_wait(timeout=None):
+        global parked, maintenance_periods
+        if get_ident() != maintainer:
+            return native_wait(timeout)
+        with gate:
+            maintenance_periods += 1
+            parked = virtual + timeout
+            if maintenance_periods == 0:
+                print('fixture maintenance ready', file=sys.stderr, flush=True)
+            gate.notify_all()
+            gate.wait_for(lambda: virtual >= parked or eof or self._stop.is_set())
+            if eof:
+                # Once the driver finishes, retain the ordinary stop/timer contract.
+                parked = None
+                gate.notify_all()
+                self._stop.wait = native_wait
+        return self._stop.is_set() if not eof else native_wait(timeout)
+
+    self._stop.wait = virtual_wait
+    maintenance(self)
+
+def observed_tick(self):
+    global ticked
+    tick(self)
+    if virtual:
+        ticked += 1
 
 def clock():
     global deadline_reads, offset
@@ -889,7 +974,7 @@ def clock():
             # timeout. The stopped transfer itself is never released.
             if sys.stdin.buffer.read(1) == b'!':
                 offset = 120
-    return monotonic() + offset
+    return monotonic() + offset + virtual
 
 def observed_shutdown(self):
     global waiter
@@ -899,7 +984,7 @@ def observed_shutdown(self):
     return shutdown(self, timeout=8)
 
 def blocked(self, source, name):
-    global started
+    global started, worker
     if not started:
         started = True
         process = self.transfer.process
@@ -907,21 +992,31 @@ def blocked(self, source, name):
             os.kill(process.pid, signal.SIGSTOP)
             print('fixture worker held ' + str(process.pid), file=sys.stderr, flush=True)
         else:
-            print('fixture remote upload held', file=sys.stderr, flush=True)
-            while sys.stdin.buffer.read(1) == b't':
-                pass
+            with gate:
+                if not eof:
+                    worker = process
+                    os.kill(worker.pid, signal.SIGSTOP)
+                    print('fixture remote upload held', file=sys.stderr, flush=True)
     return put(self, source, name)
 
 backup_worker.Remote.put = blocked
 archive_ops.monotonic = clock
 archive_ops.ArchiveOperations.orderly_shutdown = observed_shutdown
-daemon.Daemon._maintenance = lambda self: None
+if sys.argv[2] == 'manual':
+    backup._now = lambda: epoch + timedelta(seconds=virtual)
+    daemon.Daemon._maintenance = timed_maintenance
+    archive_ops.ArchiveOperations.tick = observed_tick
+    Thread(target=drive, daemon=True).start()
+else:
+    daemon.Daemon._maintenance = lambda self: None
 raise SystemExit(daemon.main(['--config', sys.argv[1]]))
 """
         self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path), mode], stdin=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0, env=self.child_env(), start_new_session=True)
         self.addCleanup(self.proc.stdin.close)
         self.await_line(self.proc, (b"upmsd: serving",))
+        if mode == "manual":
+            self.await_line(self.proc, (b"fixture maintenance ready",))
         return target, remote, marker
 
     def test_BK7_sigterm_bounds_remote_transfer_and_keeps_capture_open(self):
@@ -986,7 +1081,7 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
                 if path.is_file() and not path.is_symlink():
                     self.assertFalse(marker in path.read_bytes(), "remote configuration leaked into a scanned file")
 
-    def test_BK2_held_upload_keeps_600_acknowledged_captures(self):
+    def test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance(self):
         from concurrent.futures import ThreadPoolExecutor
         from time import monotonic
 
@@ -1007,7 +1102,11 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
                 self.await_line(self.proc, (b"fixture remote upload held",))
                 times = []
                 with self.client() as client:
-                    for _ in range(600):
+                    for second in range(1, 601):
+                        self.proc.stdin.write(b"t")
+                        clock = self.await_line(self.proc, (b"fixture clock ",)).strip()
+                        self.assertEqual(clock, f"fixture clock {second} maintenance {second // 15}".encode(),
+                                         "daemon maintenance did not run on its required virtual cadence")
                         started = monotonic()
                         try:
                             self.capture(client, "Synthetic capture during a remote stall.")
@@ -1015,7 +1114,6 @@ raise SystemExit(daemon.main(['--config', sys.argv[1]]))
                             self.fail(f"capture refused during the held transfer ({error.code})")
                         times.append(monotonic() - started)
                         self.assertFalse(upload.done(), "the archive stopped being held during captures")
-                        self.proc.stdin.write(b"t")
                 self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.event"), [(600,)])
                 self.assertLessEqual(max(times), 2.0, "capture exceeded the local acknowledgement target")
                 self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.backup_inventory"

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from upms import authz, backup, credentials, delivery, history, reads, refsize, restore, sessions
+from upms import authz, backup, credentials, delivery, history, reads, refsize, restore, restore_coverage, sessions
 from upms.capture import capture_direct
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -105,6 +105,49 @@ class UnprovenCoverage(test_restore.RestoreCase):
         self.assertTrue(basis["eligible"])
         self.assertGreater(basis["position"], len(rl_frames(behind)))
 
+    def test_BK3_viii_library_retains_ahead_copied_log_without_proving_latestness(self):
+        from upms.scope_controls import RestrictionTag
+
+        kept = self.record(self.committer, self.store, "Synthetic pre-cut provenance witness.")
+        path = self.archive_cls()
+        cut_head = len(rl_frames(self.local_log.raw()))
+        self.ops.handlers["restriction_tag"] = RestrictionTag()
+        changed = self.ops.run(principal=self.owner, request_id=new_id(), operation="restriction_tag",
+                               args={"target": kept, "tag": "embargo"})
+        self.assertEqual(changed.outcome, "committed")
+        copied = self.local_log.raw()
+        head = len(rl_frames(copied))
+        self.assertGreater(head, cut_head)
+        stage = self.restore(path, surviving=copied, in_place=False, acknowledge=False)
+        self.assertEqual(stage["state"], "restore_unproven", "the ahead copied log proved latestness")
+        self.assertEqual(self.q(stage["core"], "SELECT log_source,log_head FROM upms_meta.restore_state"),
+                         [("surviving_copy", head)])
+        self.assertEqual(self.q(stage["core"], "SELECT restriction_tags FROM canonical.record WHERE revision_id=%s",
+                                (kept,)), [([],)], "copied restrictions applied before acknowledgment")
+        warnings = []
+        rid = stage["restore_id"]
+
+        def confirm(line):
+            warnings.append(line)
+            return True
+
+        out = restore.acknowledge_unproven(rid, core_conninfo=stage["core"], data_dir=stage["data"],
+                                           confirm_warning=confirm, **self.entry(stage))
+        self.assertEqual(out["proof"], "unproven_acknowledged")
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(self.q(stage["core"], "SELECT restriction_tags FROM canonical.record WHERE revision_id=%s",
+                                (kept,)), [(["embargo"],)], "acknowledgment did not apply the copied restriction")
+        (applied, gap), = self.q(stage["core"], "SELECT log_position_applied, gap_interval"
+                                 " FROM canonical.restore_record WHERE restore_id=%s", (rid,))
+        self.assertEqual(applied, head)
+        self.assertIsNotNone(gap)
+        with reads.read_snapshot(stage["core"]) as conn:
+            lines = restore_coverage.gap_lines(conn, self.tenant)
+        lower = gap.lower.astimezone(timezone.utc).isoformat()
+        upper = gap.upper.astimezone(timezone.utc).isoformat()
+        self.assertTrue(any(rid in line and lower in line and upper in line for line in lines),
+                        "coverage did not report the acknowledged copy's gap")
+
 
 def rl_frames(raw):
     from upms import recovery_log
@@ -113,25 +156,21 @@ def rl_frames(raw):
 
 @unittest.skipUnless(UNIX and PG_BIN, "requires real daemon and PostgreSQL Unix sockets")
 class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
-    """BK-3 (viii) through ``upms restore``: the command takes a local log as the live writer's log
-    only with the live instance in place; a log copied into the local-log path never proves."""
+    """Separate cutover safety and archive-only command coverage from copied-log replay."""
     setUp = test_restore_assembly.ArchiveRestoreCommands.setUp
     capture = test_restore_assembly.ArchiveRestoreCommands.capture
     backup = test_restore_assembly.ArchiveRestoreCommands.backup
     archive_command = test_restore_assembly.ArchiveRestoreCommands.archive_command
 
-    def test_BK3_viii_copied_log_never_proves_through_the_command_and_search_names_the_interval(self):
-        args = {"query_text": "copiedlogfixture", "consequence_class": "explanation"}
+    def test_BK3_log_only_data_directory_refuses_unsafe_cutover(self):
         with self.client() as client:
-            kept = self.capture(client, args["query_text"])
+            self.capture(client)
             source = self.backup(client)
-            lost = self.capture(client, "copiedlogfixture committed after the cut")
+            self.capture(client)
         owner = credentials.read_credential(self.places().path("owner")).hex()
         self.stop()
         data, log = Path(self.product_cfg.data_dir), Path(self.product_cfg.local_log)
-        preserved = self.root / "volume-log"
-        preserved.write_bytes(log.read_bytes())         # independent volume backup, ahead of the archive
-        copied = preserved.read_bytes()
+        copied = log.read_bytes()
         shutil.rmtree(data)
         log.parent.mkdir(parents=True)
         log.write_bytes(copied)
@@ -139,9 +178,16 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("restore_incomplete step=cutover reason=live_instance_unreadable", refused.stderr)
         self.assertFalse(Path(self.product_cfg.pg_data).exists(), "a refused restore published an instance")
-        self.assertEqual(log.read_bytes(), copied)
-        shutil.rmtree(data)                             # the machine without its instance: archive alone
-        self.assertTrue(preserved.read_bytes() == copied, "the volume log was lost with the instance")
+        self.assertTrue(log.read_bytes() == copied, "refused cutover changed the copied log")
+
+    def test_BK3_archive_only_command_reports_gap_after_acknowledgment(self):
+        args = {"query_text": "archivedgapfixture", "consequence_class": "explanation"}
+        with self.client() as client:
+            kept = self.capture(client, args["query_text"])
+            source = self.backup(client)
+            lost = self.capture(client)
+        self.stop()
+        shutil.rmtree(self.product_cfg.data_dir)
         staged = self.result(self.archive_command(source, input_text="yes\n"))
         self.assertEqual(staged["state"], "restore_unproven")
         rid = staged["restore_id"]
@@ -156,7 +202,7 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
                                           " WHERE restore_id = %s", (rid,))
         self.assertEqual(proof, "unproven_acknowledged")
         self.assertEqual(self.sql_target("SELECT count(*) FROM canonical.record WHERE revision_id = %s", (lost,)),
-                         [(0,)], "the copied log's later commit was applied")
+                         [(0,)], "the archive-only restore applied a later commit")
         start = lower.astimezone(timezone.utc).isoformat()
         with self.client() as client:
             result = test_restore_assembly.released(client, client.call("search", **args))
@@ -220,11 +266,79 @@ class ContainedVisibility(test_restore.RestoreCase):
             (disabled, readable, opaque), (disabled, tagged, opaque), (disabled, new_id(), opaque),
             (None, readable, ("served", {})),                 # the owner's direct entry
         ]
-        for session, target, expected in cases:
-            with self.subTest(session=session and session[-4:], target=target[-4:]):
+        for index, (session, target, expected) in enumerate(cases):
+            with self.subTest(case=index):
                 self.assertEqual(self.expand(reader, authz.Caller(self.owner, session), target), expected)
         self.assertEqual(self.q(out["core"], "SELECT containment FROM canonical.scope WHERE scope_id = %s",
                                 (self.ids["scope"],)), [(rid,)])
+
+    def test_BK4_f_multi_review_opens_only_the_reviewed_personal_scope(self):
+        primary = self.ids["scope"]
+        kept = self.record(self.committer, self.store, "Synthetic primary-scope source.")
+        staged = self.restore(self.archive_cls(), acknowledge=False)
+        self.assertEqual(staged["state"], "restore_unproven")
+        rid = staged["restore_id"]
+        # F-MULTI permits two humans only in this dedicated restored database.
+        # Preserve the product's deterministic tenant-owner ordering in the fixture.
+        secondary, human = "z" * 26, new_id()
+        self.assertLess(primary, secondary)
+        import psycopg
+
+        with psycopg.connect(staged["admin"], autocommit=True) as admin:
+            admin.execute("DROP INDEX canonical.principal_one_human")
+        fixture, _, _, _ = restore.instance(staged["core"], staged["data"], self.tenant, restoring=True)
+        self.addCleanup(fixture.close)
+        key = fixture.kms.create_scope_key()
+
+        def provision(txn):
+            txn.insert("principal", {"principal_id": human, "principal_kind": "human", "credential_hmac": bytes(32)})
+            txn.insert("scope", {"scope_id": secondary, "scope_type": "personal", "owner": human,
+                                 "config_revision": 1, "scope_key_ref": key})
+            txn.insert("scope_key_version", {"scope_key_ref": key, "scope_id": secondary,
+                                             "version": 1, "state": "live"})
+            txn.insert("permission_revision", {"scope_id": secondary, "revision_no": 1,
+                                               "entries": [{"who": "owner", "rights": "rwcm"},
+                                                           {"who": "other", "rights": "----"}]})
+            txn.insert("scope_config", {"scope_id": secondary, "revision_no": 1, "eligible_processors": [],
+                                         "narrative_language": "en", "quota_bytes": 1 << 30,
+                                         "default_session_grant": sessions_grant()})
+            txn.insert("epoch", {"scope_id": secondary})
+
+        fixture.internal(provision)
+        fixture.close()
+        result = restore.acknowledge_unproven(rid, core_conninfo=staged["core"], data_dir=staged["data"],
+                                              confirm_warning=lambda _line: True, **self.entry(staged))
+        self.assertEqual(result["proof"], "unproven_acknowledged")
+        jobs, ops = self.restored_jobs(staged)
+        reader = self.restored_reader(staged, jobs.committer, jobs.store)
+        other = capture_direct(jobs.committer, jobs.store, principal=human, scope=secondary, request_id=new_id(),
+                               text=b"Synthetic second-scope source.")
+        self.assertEqual(other.outcome, "committed")
+
+        def session(owner):
+            return sessions.session_open(jobs.committer, owner=owner, transmitter=self.ids["services"]["mcp"],
+                                         request_id=new_id(), integration_name="fixture", integration_build="1",
+                                         binding="conservative").result["session_id"]
+
+        containment = "SELECT containment FROM canonical.scope ORDER BY scope_id"
+        self.assertTrue(self.q(staged["core"], containment) == [(rid,), (rid,)],
+                        "acknowledgment did not contain both personal scopes")
+        other_ref = other.result["revision_id"]
+        stranger = authz.Caller(human, session(human))
+        contained = ("scope_contained", {"restore_id": rid})
+        self.assertTrue(self.expand(reader, stranger, kept) == ("not_found_or_unauthorized", {}),
+                        "the other human learned the primary scope was contained")
+        self.assertTrue(self.expand(reader, stranger, other_ref) == contained, "the second scope was not contained")
+        items = restore.review_items(ops.committer._connection(), primary)
+        reviewed = restore.review(ops, **self.entry(staged), scope_id=primary, restore_id=rid,
+                                  eligible_processors=items["eligible_processors"], entries=items["permission_entries"],
+                                  default_session_grant=items["default_session_grant"])
+        self.assertEqual(reviewed.outcome, "committed")
+        self.assertTrue(self.q(staged["core"], containment) == [(None,), (rid,)],
+                        "review cleared containment outside the selected scope")
+        self.assertEqual(self.expand(reader, authz.Caller(self.owner, session(self.owner)), kept), ("served", {}))
+        self.assertTrue(self.expand(reader, stranger, other_ref) == contained,
+                        "the unreviewed scope served after the other scope's review")
 
 
 def sessions_grant():
@@ -451,3 +565,140 @@ class FullAllocation(test_backup.BackupCase):
         self.assertEqual(os.listdir(self.staging), [])
         self.assertEqual(dict(self.state_of(t["target_id"])), {first.name: "current"})
         self.assertEqual(sorted(os.listdir(t["locator"]["path"])), [first.name])
+
+
+@unittest.skipUnless(UNIX and PG_BIN and shutil.which("rclone"), "requires daemon, PostgreSQL and offline rclone")
+class RemoteProtectionConsumers(test_restore_assembly.ProcessFixture, unittest.TestCase):
+    setUp = test_restore_assembly.ArchiveRestoreCommands.setUp
+    capture = test_restore_assembly.ArchiveRestoreCommands.capture
+
+    def _start_remote_consumer_fixture(self, remote):
+        import subprocess
+        import sys
+
+        child = """
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from upms import backup, backup_worker, daemon, overview
+from tests.test_backup import off_machine_stand_in
+
+root = Path(sys.argv[2])
+clock = root / 'protection-now'
+first = True
+native_put = backup_worker.Remote.put
+
+def corrupt_first(self, src, name):
+    global first
+    native_put(self, src, name)
+    if first:
+        first = False
+        with (Path(sys.argv[3]) / name).open('r+b') as archive:
+            original = archive.read(1)
+            archive.seek(0)
+            archive.write(bytes([original[0] ^ 1]))
+
+class FixtureDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        if clock.is_file():
+            value = datetime.fromisoformat(clock.read_text())
+            return value.astimezone(tz) if tz is not None else value.astimezone().replace(tzinfo=None)
+        return datetime.now(tz)
+
+backup._now = lambda: FixtureDateTime.now(timezone.utc)
+overview.datetime = FixtureDateTime
+backup_worker.Remote.put = corrupt_first
+daemon.Daemon._maintenance = lambda self: None
+with off_machine_stand_in():
+    raise SystemExit(daemon.main(['--config', sys.argv[1]]))
+"""
+        env = self.child_env()
+        env.pop("UPMS_TEST_SIZER", None)
+        self.proc = subprocess.Popen([sys.executable, "-c", child, str(self.path), str(self.root), str(remote)],
+                                     stderr=subprocess.PIPE, env=env, bufsize=0, start_new_session=True)
+        self.await_line(self.proc, (b"upmsd: serving",))
+
+    def test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0(self):
+        from upms import archive
+
+        tokenizer = refsize.default_path(os.environ.get("UPMS_TOKENIZER_DIR", "/nonexistent"))
+        if not os.path.isfile(tokenizer):
+            self.skipTest("requires the pinned reference tokenizer for L0 accounting")
+        sizer = refsize.ReferenceTokens(tokenizer)
+        installed = Path(refsize.default_path(self.product_cfg.data_dir))
+        installed.parent.mkdir(exist_ok=True)
+        shutil.copyfile(tokenizer, installed)
+        remote = self.root / "offline-provider"
+        remote.mkdir()
+        private = Path(self.product_cfg.owner_dir) / "backup" / "rclone.conf"
+        archive._write_file(str(private), b"[fixture]\ntype = local\n")
+        target = new_id()
+        # End without a shutdown archive before binding the controlled target.
+        self.proc.kill()
+        self.proc.wait(30)
+        self.stop()
+        self._start_remote_consumer_fixture(remote)
+
+        def set_clock(at):
+            path = self.root / "protection-now"
+            pending = path.with_suffix(".new")
+            pending.write_text(at.isoformat())
+            pending.replace(path)
+
+        def witnesses(client, known, warnings, line):
+            status = self.result(self.front("status"))["protection"]
+            self.assertEqual(status["warnings"], warnings, "upms status dropped or misclassified a backup warning")
+            self.assertEqual(status["l0_line"], line)
+            budget = 1200
+            fields = {"level": "L0", "detail": "index", "max_content": budget}
+            actual = []
+            for _ in range(32):
+                reply = client.call("get_overview", **fields)
+                envelope = json.loads(reply["envelope"])
+                self.assertIsNone(envelope["error"], "the backup warning blocked L0")
+                body = test_restore_assembly.released(client, reply)
+                size = sizer.count(reply["result"] or "") + sizer.count(reply["content"] or "")
+                self.assertLessEqual(size, budget, "the warning page exceeded its L0 budget")
+                self.assertEqual(size, envelope["sizes"]["content_ref"])
+                self.assertTrue(isinstance(body, dict) and "lines" in body, "L0 content did not fit its budget")
+                for item in body["lines"]:
+                    if item.get("kind") == "backup_warning":
+                        actual.append(item["status"])
+                        self.assertTrue(item["status"] in reply["content"], "warning missing from rendered L0")
+                if body["continuation_token"] is None:
+                    break
+                fields["continuation_token"] = body["continuation_token"]
+            else:
+                self.fail("L0 paging failed to finish")
+            self.assertEqual(actual, [line] if line else [], "L0 did not carry exactly the expected warning line")
+            expanded = client.call("expand", revision=known, detail="full")
+            self.assertTrue("Synthetic known backup witness." in (expanded["content"] or ""), "warning blocked a read")
+            test_restore_assembly.released(client, expanded)
+            return status
+
+        with self.client() as client:
+            revision = client.call("backup_status")["configuration"]["revision_no"]
+            target_config = {"target_id": target, "class": "remote", "policy": "dated",
+                             "locator": {"remote": "fixture", "path": str(remote), "backend": "local"}}
+            client.call("backup_config_set", **self.authorization(), request_id=new_id(),
+                        expected_revision=revision, targets=[target_config])
+            known = self.capture(client, "Synthetic known backup witness.")
+            [first] = client.call("backup_run", target=target)["outcomes"]
+            self.assertEqual((first["state"], first["failure"]), ("failed", "verification_failed"))
+            failed = witnesses(client, known, ["no_verified_off_machine_copy", "last_attempt_failed"],
+                               "Backup: no verified off-machine copy; last archive attempt failed; see upms backup status")
+            self.assertIsNone(failed["newest_verified_off_machine"])
+            self.assertTrue(failed["targets"][0]["configured"])
+            self.assertFalse(failed["targets"][0]["effective"])
+            [good] = client.call("backup_run", target=target)["outcomes"]
+            self.assertEqual(good["state"], "current")
+            healthy = witnesses(client, known, [], None)
+            cut = datetime.fromisoformat(healthy["newest_verified_off_machine"]["cut_at"])
+            boundary = cut + timedelta(hours=2 * healthy["targets"][0]["period_hours"])
+            set_clock(boundary)
+            witnesses(client, known, [], None)
+            set_clock(boundary + timedelta(seconds=1))
+            stale = witnesses(client, known, ["newest_off_machine_copy_too_old"],
+                              "Backup: newest off-machine copy is old; see upms backup status")
+            self.assertTrue(stale["targets"][0]["verified_off_machine"] and stale["targets"][0]["effective"])

@@ -6455,7 +6455,7 @@ MUTANTS += [
      "upms/restore_command.py",
      [("            replacing = Path(cfg.data_dir).exists()\n",
        "            replacing = Path(cfg.data_dir).exists() and Path(cfg.pg_data).exists()\n")],
-     ["test_BK3_viii_copied_log_never_proves_through_the_command_and_search_names_the_interval"]),
+     ["test_BK3_log_only_data_directory_refuses_unsafe_cutover"]),
     # Socket-gated: the integrator runs this one outside the sandbox.
     ("c16c8e_resumed_renames_skip_services", "BK-11 (d): a start-up after a mid-rename stop completes the services",
      "upms/credentials.py",
@@ -6834,7 +6834,7 @@ MUTANTS += [
      [('    def op_capture_direct(self, args: dict) -> dict:\n        inst = self.daemon.instance',
        '    def op_capture_direct(self, args: dict) -> dict:\n        inst = self.daemon.instance\n'
        '        if inst.archives.busy.locked():\n            raise UpmsError("capture_rejected")')],
-     ["test_BK2_held_upload_keeps_600_acknowledged_captures"]),
+     ["test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance"]),
     ("c16c8f_bk11_c1_keeps_worker_hash", "BK-11 C1 replaces the indexer hash before replay in each load route",
      "upms/credentials.py",
      [('        for p, pid in by_place.items():\n            admin_conn.execute',
@@ -6871,7 +6871,7 @@ MUTANTS += [
     ("c16c8f_r2_bk3_expand_unnamed_gap", "F-04 targeted reads name the acknowledged restore interval",
      "upms/reads.py",
      [('                result["coverage"]["restore"] = restore_lines', '                result["coverage"]["restore"] = ["unnamed gap"]')],
-     ["test_BK3_viii_copied_log_never_proves_through_the_command_and_search_names_the_interval"]),
+     ["test_BK3_archive_only_command_reports_gap_after_acknowledgment"]),
     ("c16c8f_r2_t04_a_catalogues_purged_ranges", "F-05 a worker rebuild on the old cut excludes purged inputs",
      "upms/index_jobs.py",
      [('                                     "building" if job.mode == REBUILD else "published")\n            coverage',
@@ -6923,4 +6923,54 @@ MUTANTS += [
      [("SELECT array_agg(DISTINCT scope_key_ref), coalesce(jsonb_agg(to_jsonb(k)), '[]')",
        "SELECT array_agg(DISTINCT scope_key_ref), '[]'::jsonb")],
      ["test_ENC_1_g_replica_and_verified_archive_preserve_wrapped_inventory_keys"]),
+]
+
+# Increment 16c-8f round three: backup consumer and provenance witnesses.
+MUTANTS += [
+    ("c16c8f_r3_bk3_copy_proves_latestness", "BK-3(viii) library: an ahead copied local log cannot prove the head",
+     "upms/restore.py",
+     [('return Proof(in_place, "surviving_in_place" if in_place else "surviving_copy",',
+       'return Proof(True, "surviving_in_place" if in_place else "surviving_copy",')],
+     ["test_BK3_viii_library_retains_ahead_copied_log_without_proving_latestness"]),
+    ("c16c8f_r3_bk4_review_clears_every_scope", "BK-4 F-MULTI: review opens only its selected scope",
+     "upms/restore.py",
+     [('                         " WHERE scope_id = %s AND containment = %s", (c["revision_no"], scope, rid))',
+       '                         " WHERE containment = %s", (c["revision_no"], rid))')],
+     ["test_BK4_f_multi_review_opens_only_the_reviewed_personal_scope"]),
+    ("c16c8f_r3_bk6_status_drops_warnings", "BK-6 status carries the writer's protection warning",
+     "upms/daemon.py",
+     [('            result["protection"] = inst.protection(conn)\n',
+       '            result["protection"] = inst.protection(conn)\n'
+       '            result["protection"]["warnings"] = []\n')],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+    ("c16c8f_r3_bk6_l0_drops_warning", "BK-6 L0 includes the single protection warning",
+     "upms/overview.py",
+     [('                    if warning:\n                        lines.append(state.line("Backup",',
+       '                    if False:\n                        lines.append(state.line("Backup",')],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+    ("c16c8f_r3_bk6_warning_bypasses_l0_budget", "BK-6 L0 warning bytes obey the actual delivered content budget",
+     "upms/daemon.py",
+     [('    def op_get_overview(self, args: dict) -> dict:\n        return self._view(args, "get_overview")',
+       '    def op_get_overview(self, args: dict) -> dict:\n'
+       '        reply = self._view(args, "get_overview")\n'
+       '        if "Backup:" in reply.get("content", ""):\n'
+       '            reply["content"] += " archive" * 1500\n'
+       '        return reply')],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+    ("c16c8f_r3_bk6_warning_blocks_expand", "BK-6 an otherwise readable revision stays readable under a backup warning",
+     "upms/daemon.py",
+     [('            reads.check_args(args)\n            revision = args.get("revision")',
+       '            with reads.read_snapshot(inst.core_conninfo) as conn:\n'
+       '                if inst.protection(conn)["warnings"]:\n'
+       '                    raise UpmsError("not_found_or_unauthorized")\n'
+       '            reads.check_args(args)\n            revision = args.get("revision")')],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+    ("c16c8f_r3_bk2_maintenance_uses_wrong_period", "BK-2 maintenance continues during each virtual 15-second interval",
+     "upms/daemon.py",
+     [('            self._stop.wait(15)\n\n    def _replica_backups', '            self._stop.wait(30)\n\n    def _replica_backups')],
+     ["test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance"]),
+    ("c16c8f_r3_bk2_maintenance_skips_archive_tick", "BK-2 archive maintenance performs an actual tick while the transfer is held",
+     "upms/daemon.py",
+     [('                    self.instance.archives.tick()\n', '                    pass\n')],
+     ["test_BK2_ten_minute_upload_stall_with_one_capture_per_second_and_maintenance"]),
 ]
