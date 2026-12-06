@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from . import analysis, diagnostics, isolation, kstar, plant, qualification, reports
-from .records import VERSION, digest, evidence, read, write
+from .records import VERSION, digest, evidence, protection_evidence, read, write
 
 
 def _kstar(*, parts, budget, span_text, tokenizer_path, internal_floors, structure_floors, returned_context_floors,
@@ -50,7 +50,7 @@ OPERATIONS = {
     "retrieval-sample": reports.retrieval_sample, "retrieval-report": reports.retrieval_report,
     "coordination-sample": reports.coordination_sample, "coordination-report": reports.coordination_report,
     "context-report": reports.context_report,
-    "evidence": evidence,
+    "evidence": evidence, "protection-evidence": protection_evidence,
 }
 
 

@@ -7345,6 +7345,222 @@ MUTANTS += [
 ]
 
 
+# Increment 16c-8c (Claude): accounting and workload rows. One mutant per claim, each with its
+# intended test in tests/test_increment16c8c_db.py.
+_T17 = "test_T17_CM1_every_result_producer_under_each_bound_and_allowance"
+MUTANTS += [
+    ("c16c8c_bound_without_allowance", "T17: per-call bounding without the task allowance", "upms/delivery.py",
+     [("            bound = min(x for x in (class_limit, max_content, remaining) if x is not None)",
+       "            bound = min(x for x in (class_limit, max_content) if x is not None)")],
+     [_T17]),
+    ("c16c8c_commit_skips_allowance", "T17: a non-atomic draw-down lets concurrent calls overspend",
+     "upms/release.py",
+     [("        if sizes.c_ref + sizes.g_ref > left:\n            raise Overdrawn(left)",
+       "        if False:\n            raise Overdrawn(left)")],
+     ["test_T17_concurrent_calls_of_one_task_never_overspend_its_allowance"]),
+    ("c16c8c_envelope_charged", "CM-1: the envelope is not charged to the allowance", "upms/release.py",
+     [('    spent = conn.execute("SELECT coalesce(sum(coalesce(c_ref, 0) + g_ref), 0) FROM canonical.release"',
+       '    spent = conn.execute("SELECT coalesce(sum(coalesce(c_ref, 0) + g_ref + e_ref), 0) FROM canonical.release"')],
+     [_T17]),
+    ("c16c8c_zero_not_budget_limited", "CM-1: at a zero allowance the envelope says budget_limited",
+     "upms/delivery.py",
+     [('fields=dict(status="budget_limited", detail=None,', 'fields=dict(status="complete", detail=None,')],
+     [_T17]),
+    ("c16c8c_requested_limit_dropped", "CM-1: bounds state the requested limit", "upms/delivery.py",
+     [('"requested_limit": max_content, "task_remaining"', '"requested_limit": None, "task_remaining"')],
+     [_T17]),
+    ("c16c8c_layer_default_always", "CM-1: the served layer follows D4 10.8's mapping", "upms/reads.py",
+     [("    if requested in served:\n        return requested\n    smaller",
+       "    if requested in served:\n        return default\n    smaller")],
+     [_T17]),
+    ("c16c8c_quota_ignored", "T17: a capture flood is refused before acknowledgement", "upms/capture.py",
+     [("    if used + adding > quota:", "    if False:")],
+     ["test_T17_capture_flood_and_disk_reserve_refuse_before_acknowledgement"]),
+    ("c16c8c_context_fixed_half", "X21: a fixed 50/50 split", "upms/overview.py",
+     [("        hub_quota = room // 4", "        hub_quota = room // 2")],
+     ["test_X21_get_context_splits_its_bound_and_reuses_the_unused_share",
+      "test_X21_retrieval_reuses_a_small_hub_share_in_the_packer"]),
+    ("c16c8c_context_retrieval_capped", "X21: retrieval reuses the hub's unused share", "upms/overview.py",
+     [("        grow_retrieval(room - hub_size)", "        grow_retrieval(room - room // 4)")],
+     ["test_X21_retrieval_reuses_a_small_hub_share_in_the_packer"]),
+    ("c16c8c_context_hub_no_reuse", "X21: the hub reuses retrieval's unused share", "upms/overview.py",
+     [("        if hub_size <= hub_quota or hit_end >= len(hits):", "        if hub_size <= hub_quota:")],
+     ["test_X21_get_context_splits_its_bound_and_reuses_the_unused_share"]),
+    ("c16c8c_reused_hub_line_costs_a_hit", "X21: hub lines reusing retrieval's share yield before a hit",
+     "upms/overview.py",
+     [("            if end > max(quota_end, checkpoint_end) and hit_end > hit_start:\n                end -= 1\n                continue\n",
+       "")],
+     ["test_X21_get_context_splits_its_bound_and_reuses_the_unused_share"]),
+    ("c16c8c_selected_tokens_omitted", "X24: every MemoryResult field present on search", "upms/search.py",
+     [('        result["budget"]["selected_tokens"] = _n(memory, sizer.identity)\n', "")],
+     ["test_X24_every_result_producer_states_every_field_also_after_payload_loss"]),
+    ("c16c8c_integrity_always_verified", "X24: source_integrity unavailable after payload loss",
+     "upms/search.py",
+     [('        row, source_integrity="verified" if text is not None else "unavailable", snapshot=snapshot,\n'
+       '        route_matches=matches, selected_span=selected,',
+       '        row, source_integrity="verified", snapshot=snapshot,\n'
+       '        route_matches=matches, selected_span=selected,'),
+      ('        row, source_integrity="verified" if text is not None else "unavailable", snapshot=snapshot,\n'
+       '        route_matches=[{"route": "similarity"',
+       '        row, source_integrity="verified", snapshot=snapshot,\n'
+       '        route_matches=[{"route": "similarity"')],
+     ["test_X24_every_result_producer_states_every_field_also_after_payload_loss"]),
+    ("c16c8c_embedding_before_indexing", "X25: indexing before embedding, not first in first out",
+     "upms/index_jobs.py",
+     [('key=lambda job: (job["scope"] in held, job.get("tier") == "A", not job["requested"],',
+       'key=lambda job: (job["scope"] in held, not job["requested"],')],
+     ["test_X25_capture_before_indexing_before_embedding_and_saturation_is_deferred"]),
+    ("c16c8c_capture_defers_sweep", "X6: capture never starves the age sweep", "upms/resources.py",
+     [('            if lane == "ordinary" and self.captures:', '            if self.captures:')],
+     ["test_X6_age_sweep_keeps_a_fifth_of_each_window_under_capture_indexing_and_purge"]),
+    ("c16c8c_purge_time_in_capacity", "X6: purge-held time is left out of the capacity", "upms/resources.py",
+     [('            capacity = sum(totals.values()) - totals["purge_refused"]',
+       '            capacity = sum(totals.values())')],
+     ["test_X6_age_sweep_keeps_a_fifth_of_each_window_under_capture_indexing_and_purge"]),
+    ("c16c8c_index_ignores_purge", "X6: barriers and purge keep priority over both lanes", "upms/index_jobs.py",
+     [('            raise UpmsError("revision_conflict", reason="purge_priority")', "            pass")],
+     ["test_X6_age_sweep_keeps_a_fifth_of_each_window_under_capture_indexing_and_purge"]),
+    ("c16c8c_rewrite_skipped", "T155: the term leaves every live segment", "upms/purge.py",
+     [('        _rewrite(txn, jobs, segment)\n        hook("purge.mid_rewrite")\n        conn.execute("UPDATE canonical.deletion SET rewrite_segments',
+       '        hook("purge.mid_rewrite")\n        conn.execute("UPDATE canonical.deletion SET rewrite_segments')],
+     ["test_T155_term_leaves_every_live_tier_under_one_event_per_second",
+      "test_T168_many_deletions_during_ingestion_and_a_rebuild_each_reach_purged_live"]),
+    ("c16c8c_debt_hidden_while_purging", "T155: purge debt reported throughout", "upms/purge.py",
+     [("        (tenant, list(LIVE_STATES), tenant, tenant, tenant, tenant, tenant)).fetchone()",
+       '        (tenant, ["requested"], tenant, tenant, tenant, tenant, tenant)).fetchone()')],
+     ["test_T155_term_leaves_every_live_tier_under_one_event_per_second"]),
+    ("c16c8c_no_purge_backpressure", "T168: ingestion is throttled first", "upms/purge.py",
+     [("def admission(conn, tenant):\n    if conn.execute(", "def admission(conn, tenant):\n    if False and conn.execute(")],
+     ["test_T168_overload_throttles_ingestion_first_then_reports_purge_failed_and_holds_barriers"]),
+    ("c16c8c_missed_reported_as_purging", "T168: missed targets report purge_failed", "upms/purge.py",
+     [("UPDATE canonical.deletion SET missed_target = true, state = 'purge_failed'\"",
+       "UPDATE canonical.deletion SET missed_target = true\"")],
+     ["test_T168_overload_throttles_ingestion_first_then_reports_purge_failed_and_holds_barriers"]),
+    ("c16c8c_rewrite_failure_as_purging", "T168: an injected rewrite failure reports purge_failed",
+     "upms/purge.py",
+     [("UPDATE canonical.deletion SET state = 'purge_failed', reason_class = %s,\"",
+       "UPDATE canonical.deletion SET state = 'purging', reason_class = %s,\"")],
+     ["test_T168_injected_rewrite_failure_reports_purge_failed_never_purging"]),
+    # Round two (F-A16C8-04): a privileged cleanup job, planted where it could exist without
+    # weakening upms_core's grants (0033 revokes UPDATE and DELETE on releases): a table-owner
+    # function that every maintenance pass's processing record runs, removing releases older than
+    # 90 days by the session's clock. Only the injected clock makes any release that old.
+    ("c16c8c_release_cleanup", "T97: no cleanup job removes old release records",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [(" WHERE s.starelid = 'serving.hub_line'::regclass;\n",
+       " WHERE s.starelid = 'serving.hub_line'::regclass;\n\n"
+       "CREATE FUNCTION canonical.expire_old_releases() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $m$\n"
+       "BEGIN\n"
+       "  DELETE FROM canonical.release r WHERE r.committed_at < now() - interval '90 days'\n"
+       "     AND NOT EXISTS (SELECT 1 FROM canonical.release_right x WHERE x.release_id = r.release_id);\n"
+       "  RETURN NULL;\n"
+       "END $m$;\n"
+       "CREATE TRIGGER expire_old_releases AFTER INSERT ON canonical.processing\n"
+       "  FOR EACH STATEMENT EXECUTE FUNCTION canonical.expire_old_releases();\n")],
+     ["test_T97_accelerated_pilot_year_removes_nothing_unrequested_and_reports_growth_by_month"]),
+    ("c16c8c_growth_by_capture_day", "T97: storage growth is reported by commit month", "upms/daemon.py",
+     [("\"SELECT to_char(r.committed_at AT TIME ZONE 'UTC', 'YYYY-MM'), count(*),\"",
+       "\"SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'), count(*),\"")],
+     ["test_T97_accelerated_pilot_year_removes_nothing_unrequested_and_reports_growth_by_month"]),
+    ("c16c8c_counts_over_all_records", "T159: counts over eligible records only, on F-ENV",
+     "upms/discover.py",
+     [("        snapshot = index.Snapshot(conn, tenant, scope, caller=caller, stop=stop)\n",
+       "        snapshot = index.Snapshot(conn, tenant, scope, caller=None, stop=stop)\n")],
+     ["test_T159_discover_over_the_seeded_environment_prefix_then_narrow_twice"]),
+    ("c16c8c_unexplored_hidden", "T159: the final answer lists unexplored parts with sizes", "upms/discover.py",
+     [('        if left > 0 or status != "exact":\n', "        if False:\n")],
+     ["test_T159_discover_over_the_seeded_environment_prefix_then_narrow_twice"]),
+]
+
+
+
+# Increment 16c-8c round two (Claude), after Astra's review: F-A16C8-01, -03, -04, X24's note.
+MUTANTS += [
+    ("c16c8c_r2_hub_reuse_before_packing", "F-A16C8-01: hub reuse follows the retrieval work left after packing",
+     "upms/overview.py",
+     [("        if hub_size <= hub_quota or hit_end >= len(hits):",
+       "        if hub_size <= hub_quota or hit_start >= len(hits):")],
+     ["test_X21_hub_reuses_what_a_few_hits_leave_after_an_oversized_checkpoint"]),
+    ("c16c8c_r2_selected_tokens_zero", "X24: budget.selected_tokens is the page's memory text, not a constant",
+     "upms/search.py",
+     [('        result["budget"]["selected_tokens"] = _n(memory, sizer.identity)\n',
+       '        result["budget"]["selected_tokens"] = _n(0, sizer.identity)\n')],
+     ["test_X24_every_result_producer_states_every_field_also_after_payload_loss"]),
+]
+
+
+# Increment 16c-8c round three (Claude), after Astra's second review: F-A16C8R-05 (W-28's record). Re-anchored in
+# round four; round three's prose-refusal mutant is retired with the word-list refusal it mutated (F-A16C8T-01).
+MUTANTS += [
+    ("c16c8c_r3_claim_shown", "F-A16C8R-05, W-28: the emitted record claims node-loss durability on one node",
+     "../tools/study/records.py",
+     [('        return "unclaimed", (f"Node-loss durability is not claimed: `upms status` reports',
+       '        return "claimed", (f"Node-loss durability is not claimed: `upms status` reports')],
+     ["test_W28_one_node_status_and_emitted_record_leave_node_loss_unclaimed"]),
+    ("c16c8c_r3_inconsistent_protection_accepted", "W-28: a replica row without a synchronized replica is recorded",
+     "../tools/study/records.py",
+     [(' or type(synchronized) is not bool or synchronized != (row == "replica"):',
+       ' or type(synchronized) is not bool:')],
+     ["test_W28_claim_follows_the_protection_state_and_refuses_an_inconsistent_one"]),
+]
+
+
+# Increment 16c-8c round four (Claude), after Astra's third review: F-A16C8T-01 (W-28's claim surface). The first two
+# re-anchored in round five on the separate protection producer.
+MUTANTS += [
+    ("c16c8c_r4_caller_property_kept", "F-A16C8T-01, W-28: a protection record keeps a caller's paraphrased claim",
+     "../tools/study/records.py",
+     [("                        limitations=None):\n", "                        limitations=None, **caller):\n"),
+      ("    node_loss, statement = _node_loss(row, final)\n",
+       '    subject, claimed_property = caller.get("subject", subject), caller.get("property", claimed_property)\n'
+       "    node_loss, statement = _node_loss(row, final)\n")],
+     ["test_W28_paraphrased_claim_refused_and_truthful_limitation_kept"]),
+    ("c16c8c_r4_truthful_limitation_refused", "F-A16C8T-01, W-28: a truthful node-loss limitation is refused by wording",
+     "../tools/study/records.py",
+     [("    observed = _observed(protection)\n    final",
+       '    if protection is not None and any("node" in text.lower() for text in limitations or []):\n'
+       '        raise ValueError("node-loss wording")\n    observed = _observed(protection)\n    final')],
+     ["test_W28_paraphrased_claim_refused_and_truthful_limitation_kept"]),
+    ("c16c8c_r4_failed_replica_claimed", "W-28: a failed or gapped case with a replica is recorded as claimed",
+     "../tools/study/records.py",
+     [('    if result != "pass":\n        return "unclaimed"', '    if False:\n        return "unclaimed"')],
+     ["test_W28_failed_or_gapped_case_with_a_replica_leaves_node_loss_unclaimed"]),
+]
+
+
+
+# Increment 16c-8c round five (Claude), after Astra's fourth review: F-A16C8Q-01 (W-28 records as a distinct kind).
+MUTANTS += [
+    ("c16c8c_r5_caller_oracle_in_claim", "F-A16C8Q-01, W-28: a caller oracle becomes the protection record's oracle",
+     "../tools/study/records.py",
+     [('"oracle": generated_oracle,', '"oracle": oracle or generated_oracle,')],
+     ["test_W28_caller_oracle_claim_stays_outside_the_claim_tuple"]),
+    ("c16c8c_r5_caller_limitations_in_claim",
+     "F-A16C8Q-01, W-28: caller limitations become the protection record's limitations",
+     "../tools/study/records.py",
+     [('"limitations": [_CLAIM_SCOPE if', '"limitations": limitations or [_CLAIM_SCOPE if')],
+     ["test_W28_caller_limitation_claim_stays_outside_the_claim_tuple"]),
+    ("c16c8c_r5_unobserved_passes", "F-A16C8Q-01, W-28: a protection record without an observation keeps a pass",
+     "../tools/study/records.py",
+     [('    if observed is None:\n        final = "gap"\n', '    if observed is None:\n')],
+     ["test_W28_omitted_observation_is_an_unobserved_gap_protection_record"]),
+    ("c16c8c_r5_general_record_qualifies", "F-A16C8Q-01, W-28: a general record is read as unobserved protection evidence",
+     "../tools/study/records.py",
+     [('        raise ValueError("a general record is not protection evidence")',
+       '        return "not_observed", None')],
+     ["test_W28_general_record_is_never_protection_evidence"]),
+    ("c16c8c_r5_general_record_protection_fields", "F-A16C8Q-01, W-28: a general record carries a node-loss claim field",
+     "../tools/study/records.py",
+     [('    return {"kind": "general", "subject": subject,',
+       '    return {"kind": "general", "protection_row": None, "node_loss_durability": "not_observed", '
+       '"subject": subject,')],
+     ["test_W28_general_record_is_never_protection_evidence"]),
+    ("c16c8c_r5_edited_record_accepted", "W-28: a protection record edited after generation is read as evidence",
+     "../tools/study/records.py",
+     [("    if rebuilt != record:\n", "    if False:\n")],
+     ["test_W28_edited_protection_record_is_refused"]),
+]
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-anchors"]:
         sys.exit(0 if check_anchors(Path(ROOT) / "src") else 2)

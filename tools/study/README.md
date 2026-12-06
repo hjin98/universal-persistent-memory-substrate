@@ -27,6 +27,7 @@ Run with the pinned offline Python, `PYTHONPATH=src:.`, and `ORT_DISABLE_TELEMET
 | Evidence §§6.2, 6.5 and D2 §§7.2, 10.6 | `calibration` in `analysis.py`, `calibration-rates`, `check-freeze` and `lineage-init/enroll/assess` in `qualification.py` |
 | Evidence §§6.7–6.9 | `declaration-sample/report`, `retrieval-sample/report` and `coordination-sample/report` in `reports.py` |
 | D2 §10.7 and Evidence §7 | `context-report` in `reports.py` and `evidence` in `records.py` |
+| Evidence §7, W-28 (D4 §24 R-10) | Two record kinds, marked by `kind`. `evidence` writes a general record: the caller's `(subject, property, oracle, result, limitations)` and no protection field; it takes no protection object and never qualifies as W-28 evidence. `protection-evidence` writes a protection record from the observed `upms status` `protection` object: it takes no `subject` or `property`, and generates the whole claim tuple, `protection_row`, `node_loss_durability` (`claimed` only with a synchronized replica and a passing case, else `unclaimed`) and `node_loss_statement` from the observed `would_lose` row and the case's final result. Without the object it is an explicit unobserved gap (`not_observed`). A caller's `oracle` and `limitations` are kept as written under `caller_input`, attributed and unvalidated, outside the claim tuple. `records.protection_claim` is W-28's reader: it rebuilds the record from its inputs, refuses an edited record and refuses a general one |
 
 ### Generation and custody
 
