@@ -390,14 +390,18 @@ class Residue(test_increment11e_db.RetrievalFixture):
             # No live serving owner or cache keeps the text (F-A16C8-05) ...
             self.assertEqual(resident_texts(roots, texts | earlier), [], stage)
             # ... nor the E5 model's native piece cache, which the Python walk cannot reach
-            # (F-A16C8R-01): its key for the distinctive word is in no writable mapping.
-            hits, scanned = native_hits(keys)
-            self.assertGreater(scanned, 1 << 24, stage)
+            # (F-A16C8R-01): no writable mapping holds a standalone copy of its key for the
+            # distinctive word. The scan raises if any read failed or fell short.
+            scan = native_hits(keys)
+            hits = scan.counts
+            self.assertTrue(scan.complete, stage)
+            self.assertGreater(scan.scanned, 1 << 24, stage)
             self.assertEqual([standalone for standalone, _ in hits], [0] * len(keys), stage)
-            # Embedded copies, in freed request buffers not yet reused, are the stated
-            # native-allocation limit: reported, not asserted.
-            print(f"Q4-6 {stage}: {len(keys)} cache keys, no standalone copy; embedded"
-                  f" {[embedded for _, embedded in hits]}; {scanned >> 20} MiB scanned", flush=True)
+            # Embedded copies, in allocations whose ownership and liveness the scan does not
+            # resolve, are the open native-allocation limit: reported, not asserted.
+            print(f"Q4-6 {stage}: {len(keys)} cache keys, no standalone copy; embedded (ownership and liveness"
+                  f" unresolved) {[embedded for _, embedded in hits]}; expected {scan.expected >> 20} MiB,"
+                  f" scanned {scan.scanned >> 20} MiB, failed or short reads {len(scan.failures)}", flush=True)
             logs = stderr.getvalue().encode()
             self.assertEqual(self.stored_hits(vectors, logs), ([], [], False), stage)
             self.assertEqual(self.stored_hits(texts | earlier, logs), ([], [], False), stage)
@@ -421,7 +425,7 @@ class Residue(test_increment11e_db.RetrievalFixture):
 
         control, distinctive = Tokenizer.from_file(str(Path(self.jobs.model_directory) / "tokenizer.json")), word()
         control.encode("control " + distinctive)
-        self.assertGreaterEqual(native_hits([unigram_key(distinctive)])[0][0][0], 1)
+        self.assertGreaterEqual(native_hits([unigram_key(distinctive)]).counts[0][0], 1)
         # The query text is in its encrypted plan, and the label at most in its offer's sealed record.
         (fields, sealed), = self.sql("SELECT fields, sealed FROM canonical.plan WHERE plan_id=%s",
                                      (result["plan_ref"],))

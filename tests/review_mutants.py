@@ -6822,3 +6822,33 @@ MUTANTS += [
        "                          and not regions[bisect_right(region_ends, start)].fence))")],
      ["test_CH_2_every_fixture_stores_independent_v1_and_v2_vectors_and_records_without_heading_text"]),
 ]
+
+
+# Increment 16c-8d round four (Astra's third review, F-A16C8T-02 and the cache-hook construction path).
+MUTANTS += [
+    ("c16c8d_r4_scan_boundary_byte_not_carried", "Q4-6 the native scan classifies a copy at a block boundary"
+     " by its true preceding byte (F-A16C8T-02)",
+     "../tests/test_increment16c8d.py",
+     [("data[numpy.maximum(found - 1, 0)], before)", "data[numpy.maximum(found - 1, 0)], 0 if at == low else 1)")],
+     ["test_Q4_6_a_copy_at_an_internal_block_boundary_is_classified_by_its_preceding_byte",
+      "test_Q4_6_a_standalone_key_at_an_internal_boundary_of_the_whole_process_scan"]),
+    ("c16c8d_r4_scan_incomplete_reported_complete", "Q4-6 an incomplete native scan is never a negative"
+     " (F-A16C8T-02)",
+     "../tests/test_increment16c8d.py",
+     [("        return not self.failures and self.scanned == self.expected\n", "        return True\n")],
+     ["test_Q4_6_a_failed_or_short_read_makes_the_scan_incomplete_not_negative"]),
+    ("c16c8d_r4_scan_short_read_ignored", "Q4-6 the native scan records a short read (F-A16C8T-02)",
+     "../tests/test_increment16c8d.py",
+     [('failure = None if len(data) == size else "short read"', "failure = None")],
+     ["test_Q4_6_a_failed_or_short_read_makes_the_scan_incomplete_not_negative"]),
+    ("c16c8d_r4_q46_cache_hooks_fail_open", "Q4-6 the E5 model is not built when its cache hooks are missing"
+     " or fail (F-A16C8T-02 run 3)",
+     "upms/embedding.py",
+     [("            self.tokenizer.model._resize_cache(0)\n            self.tokenizer.model._clear_cache()\n",
+       "            for hook, args in ((\"_resize_cache\", (0,)), (\"_clear_cache\", ())):\n"
+       "                try:\n"
+       "                    getattr(self.tokenizer.model, hook)(*args)\n"
+       "                except Exception:\n"
+       "                    pass\n")],
+     ["test_Q4_6_model_construction_fails_closed_and_publishes_nothing_without_working_cache_hooks"]),
+]

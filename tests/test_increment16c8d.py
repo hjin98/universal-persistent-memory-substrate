@@ -1,10 +1,12 @@
 """Increment 16c-8d cases that need no database: process protections of every entry point."""
 from __future__ import annotations
 
+import errno
 import os
 import resource
 import subprocess
 import sys
+import typing
 import unittest
 
 # The child replaces ``config.load``, the first read of the instance's configuration, keys and
@@ -71,51 +73,188 @@ def unigram_key(word):
     return [*METASPACE, *word.encode()]
 
 
-def native_hits(keys, block=64 << 20):
-    """Copies of each byte sequence of ``keys`` in this process's writable mappings (the native
-    heaps included), read through /proc/self/mem. Candidates are narrowed byte by byte, so the scan
-    makes no copy of a sequence itself. A copy is *standalone* when the byte before it is zero (or
-    it begins its mapping): a buffer holding just the sequence, as a cache key is, begins after the
-    allocator's size word, whose high byte is zero. A copy preceded by other text is *embedded*: a
-    longer buffer, live or freed and not yet overwritten, around it. Returns ([(standalone,
-    embedded)] per key, bytes scanned)."""
-    import numpy
+class NativeScan(typing.NamedTuple):
+    counts: list    # (standalone, embedded) per key
+    expected: int   # bytes in the ranges listed when the scan began
+    scanned: int    # bytes of those at which every possible start of every key was checked
+    failures: list  # (address, bytes requested, bytes read, error) of every failed or short read
 
-    counts, scanned = [[0, 0] for _ in keys], 0
-    longest = max(map(len, keys))
+    @property
+    def complete(self):
+        return not self.failures and self.scanned == self.expected
+
+    def coverage(self):
+        return (f"expected {self.expected} bytes, scanned {self.scanned};"
+                f" {len(self.failures)} failed or short reads {self.failures[:8]}")
+
+
+def writable_regions():
+    """The process's writable mappings (the native heaps included), as (low, high)."""
     with open("/proc/self/maps") as maps:
         regions = []
         for line in maps:
             fields = line.split()
             if fields[1].startswith("rw") and not (len(fields) > 5 and fields[5] in ("[vvar]", "[vsyscall]")):
-                low, high = (int(x, 16) for x in fields[0].split("-"))
-                regions.append((low, high))
-    with open("/proc/self/mem", "rb", buffering=0) as memory:
+                regions.append(tuple(int(x, 16) for x in fields[0].split("-")))
+    return regions
+
+
+def native_hits(keys, block=64 << 20, regions=None, memory=None, strict=True):
+    """Copies of each byte sequence of ``keys`` in ``regions`` (default: every writable mapping),
+    read through /proc/self/mem (``memory`` replaces it in the controls). Candidates are narrowed
+    byte by byte, so the scan never builds a sequence as one buffer of its own; the blocks it reads
+    are copies of memory, released before the next. A copy is *standalone* when the byte before it
+    is zero, or it begins its range: a buffer holding just the sequence, as a cache key is, begins
+    after the allocator's size word, whose high byte is zero. The byte before a copy at a block's
+    start is the previous block's last byte. Any other copy is *embedded* in longer text, its
+    allocation's ownership and liveness unresolved. Every failed or short read is recorded; unless
+    ``strict`` is false an incomplete scan raises instead of returning a negative."""
+    import numpy
+
+    regions = writable_regions() if regions is None else regions
+    counts, scanned, failures = [[0, 0] for _ in keys], 0, []
+    longest = max(map(len, keys))
+    expected = sum(high - low for low, high in regions)
+    source = memory or open("/proc/self/mem", "rb", buffering=0)
+    try:
         for low, high in regions:
-            at = low
+            at, before = low, 0
             while at < high:
-                size = min(block + longest, high - at)
+                owned, size = min(block, high - at), min(block + longest, high - at)
                 try:
-                    memory.seek(at)
-                    data = numpy.frombuffer(memory.read(size), dtype=numpy.uint8)
-                except (OSError, ValueError, OverflowError):
-                    break
-                scanned += len(data)
+                    source.seek(at)
+                    data = numpy.frombuffer(source.read(size), dtype=numpy.uint8)
+                    failure = None if len(data) == size else "short read"
+                except (OSError, ValueError, OverflowError) as error:
+                    data, failure = numpy.zeros(0, numpy.uint8), type(error).__name__
+                if failure:
+                    failures.append((hex(at), size, len(data), failure))
+                    scanned += min(owned, max(len(data) - longest + 1, 0))
+                else:
+                    scanned += owned
                 for number, codes in enumerate(keys):
-                    # A sequence counts at its start, and a start in the overlap belongs to the next block.
-                    limit = min(len(data) - len(codes) + 1, block if at + size < high else len(data))
+                    # A copy counts at its start, in the one block that owns that start.
+                    limit = min(len(data) - len(codes) + 1, owned)
                     found = numpy.flatnonzero(data[:max(limit, 0)] == codes[0])
                     for offset, code in enumerate(codes[1:], 1):
                         found = found[data[found + offset] == code]
                         if not len(found):
                             break
-                    standalone = int(numpy.count_nonzero((found == 0) & (at == low))) + int(
-                        numpy.count_nonzero(data[found[found > 0] - 1] == 0))
+                    preceding = numpy.where(found > 0, data[numpy.maximum(found - 1, 0)], before)
+                    standalone = int(numpy.count_nonzero(preceding == 0))
                     counts[number][0] += standalone
                     counts[number][1] += len(found) - standalone
+                # Carried to the next block; an unread byte counts as zero, so its copy as standalone.
+                before = int(data[owned - 1]) if len(data) >= owned else 0
                 del data
                 at += block
-    return [tuple(count) for count in counts], scanned
+    finally:
+        if memory is None:
+            source.close()
+    scan = NativeScan([tuple(count) for count in counts], expected, scanned, failures)
+    if strict and not scan.complete:
+        raise AssertionError("incomplete native scan: " + scan.coverage())
+    return scan
+
+
+def fresh_key():
+    import secrets
+
+    return unigram_key("w" + secrets.token_hex(6))
+
+
+class Planted:
+    """A shared anonymous mapping, its own entry in /proc/self/maps, with keys written into it
+    byte by byte (so no other buffer of this process holds them)."""
+
+    def __init__(self, size):
+        import mmap
+
+        import numpy
+
+        self.map = mmap.mmap(-1, size)
+        self.bytes = numpy.frombuffer(self.map, dtype=numpy.uint8)
+        self.low, self.high = self.bytes.ctypes.data, self.bytes.ctypes.data + size
+
+    def plant(self, offset, codes, before=None):
+        if before is not None:
+            self.bytes[offset - 1] = before
+        for index, code in enumerate(codes):
+            self.bytes[offset + index] = code
+
+    def close(self):
+        del self.bytes
+        self.map.close()
+
+
+class SimulatedReads:
+    """/proc/self/mem with a read failure at one block and a short read at another."""
+
+    def __init__(self, failing, short):
+        self.memory, self.failing, self.short = open("/proc/self/mem", "rb", buffering=0), failing, short
+
+    def seek(self, at):
+        self.at = at
+        return self.memory.seek(at)
+
+    def read(self, size):
+        if self.at == self.failing:
+            raise OSError(errno.EIO, "simulated read failure")
+        data = self.memory.read(size)
+        return data[:size // 2] if self.at == self.short else data
+
+    def close(self):
+        self.memory.close()
+
+
+class NativeScanControls(unittest.TestCase):
+    """F-A16C8T-02: the scan classifies a copy at a block boundary by its true preceding byte and
+    never reports a negative over memory it did not read."""
+
+    def setUp(self):
+        self.block = 1 << 12
+        self.planted = Planted(4 * self.block)
+        self.addCleanup(self.planted.close)
+        self.keys = [fresh_key() for _ in range(4)]
+        at, block = self.planted.low, self.block
+        self.planted.plant(block, self.keys[0], before=0)                # at an internal boundary
+        self.planted.plant(2 * block, self.keys[1], before=ord("x"))     # at a boundary, after text
+        self.planted.plant(3 * block - 3, self.keys[2], before=0)        # across a boundary
+        self.planted.plant(0, self.keys[3])                              # at the start of its range
+        self.region = [(at, at + 4 * block)]
+
+    def test_Q4_6_a_copy_at_an_internal_block_boundary_is_classified_by_its_preceding_byte(self):
+        scan = native_hits(self.keys, block=self.block, regions=self.region)
+        self.assertEqual(scan.counts, [(1, 0), (0, 1), (1, 0), (1, 0)])
+        self.assertEqual((scan.expected, scan.scanned, scan.failures), (4 * self.block, 4 * self.block, []))
+
+    def test_Q4_6_a_standalone_key_at_an_internal_boundary_of_the_whole_process_scan(self):
+        block = 64 << 20  # the default block, over every writable mapping
+        planted = Planted(block + (1 << 16))
+        self.addCleanup(planted.close)
+        key = fresh_key()
+        planted.plant(block, key, before=0)
+        self.assertIn((planted.low, planted.high), writable_regions())
+        scan = native_hits([key], block=block)
+        self.assertEqual(scan.counts, [(1, 0)])
+        self.assertTrue(scan.complete)
+        self.assertEqual(scan.scanned, scan.expected)
+
+    def test_Q4_6_a_failed_or_short_read_makes_the_scan_incomplete_not_negative(self):
+        low, block = self.planted.low, self.block
+        reads = SimulatedReads(low + block, low + 2 * block)
+        self.addCleanup(reads.close)
+        failing, short = reads.failing, reads.short
+        with self.assertRaises(AssertionError) as raised:
+            native_hits(self.keys, block=block, regions=self.region, memory=reads)
+        self.assertIn("incomplete native scan", str(raised.exception))
+        scan = native_hits(self.keys, block=block, regions=self.region, memory=reads, strict=False)
+        size = block + len(self.keys[0])
+        self.assertEqual(scan.failures, [(hex(failing), size, 0, "OSError"),
+                                         (hex(short), size, size // 2, "short read")])
+        self.assertFalse(scan.complete)
+        self.assertLess(scan.scanned, scan.expected)
+        self.assertEqual(scan.counts[0], (0, 0))  # the key in the unread block: a negative would be false
 
 
 MODEL_DIR = os.environ.get("UPMS_E5_DIR")
@@ -174,21 +313,78 @@ class TokenizerCache(unittest.TestCase):
             with self.subTest(call=name):
                 word = fresh()
                 call(word)
-                ((standalone, embedded),), scanned = native_hits([unigram_key(word)])
-                self.assertGreater(scanned, 1 << 20)
+                scan = native_hits([unigram_key(word)])
+                ((standalone, embedded),) = scan.counts
+                self.assertGreater(scan.scanned, 1 << 20)
                 self.assertEqual(standalone, 0)
                 residue[name] = embedded
         # Positive control: the same scan finds the piece the default model has cached.
         word = fresh()
         default.encode("label " + word, add_special_tokens=False)
-        ((standalone, _),), _ = native_hits([unigram_key(word)])
+        ((standalone, _),) = native_hits([unigram_key(word)]).counts
         self.assertGreaterEqual(standalone, 1)
-        # Freed request buffers the allocator has not yet reused are the native-allocation limit,
-        # reported, not asserted (Q4-6 limits).
+        # Embedded copies, in allocations whose ownership and liveness this scan does not resolve,
+        # are the open native-allocation limit: reported, not asserted (Q4-6 limits).
         print(f"Q4-6 tokenizer: {compared} encodings ({len(corpus)} texts, two passes, with and without special"
               f" tokens) equal to the default-cache model in ids, offsets and mask", flush=True)
-        print(f"Q4-6 native: no standalone cache key after {sorted(residue)}; embedded residue copies {residue};"
+        print(f"Q4-6 native: no standalone cache key after {sorted(residue)}; embedded copies (ownership and liveness unresolved) {residue};"
               f" default-cache control standalone {standalone}", flush=True)
+
+    def test_Q4_6_model_construction_fails_closed_and_publishes_nothing_without_working_cache_hooks(self):
+        import types
+        from unittest import mock
+
+        import tokenizers
+
+        from upms import embedding
+        from upms.errors import UpmsError
+
+        real, calls = tokenizers.Tokenizer, []
+
+        def hook(name, raises):
+            def call(*args):
+                calls.append((name, *args))
+                if raises:
+                    raise RuntimeError(f"{MODEL_DIR}/tokenizer.json: simulated native failure")
+            return call
+
+        def factory(hooks):
+            class Tokenizer:
+                @staticmethod
+                def from_str(text):
+                    inner = real.from_str(text)
+                    return types.SimpleNamespace(no_truncation=inner.no_truncation, no_padding=inner.no_padding,
+                                                 model=types.SimpleNamespace(**hooks))
+            return Tokenizer
+
+        resize, clear = ("_resize_cache", 0), ("_clear_cache",)
+        cases = {"resize missing": ({"_clear_cache": hook("_clear_cache", False)}, []),
+                 "clear missing": ({"_resize_cache": hook("_resize_cache", False)}, [resize]),
+                 "resize raises": ({"_resize_cache": hook("_resize_cache", True),
+                                    "_clear_cache": hook("_clear_cache", False)}, [resize]),
+                 "clear raises": ({"_resize_cache": hook("_resize_cache", False),
+                                   "_clear_cache": hook("_clear_cache", True)}, [resize, clear])}
+        for case, (hooks, called) in cases.items():
+            with self.subTest(case=case), mock.patch.object(tokenizers, "Tokenizer", factory(hooks)):
+                calls.clear()
+                local = embedding.LocalModel(MODEL_DIR)
+                for _ in range(2):  # a failed construction is not published, so each get retries it
+                    with self.assertRaises(UpmsError) as raised:
+                        local.get()
+                    self.assertEqual((raised.exception.code, raised.exception.fields),
+                                     ("payload_unavailable", {"reason": "embedding_model"}))
+                    self.assertIsNone(raised.exception.__cause__)
+                    self.assertNotIn(MODEL_DIR, str(raised.exception.to_dict()))
+                    self.assertIsNone(local.model)
+                self.assertEqual(calls, called * 2)
+        # Control: the same substitute with both hooks working constructs and publishes the model.
+        hooks = {"_resize_cache": hook("_resize_cache", False), "_clear_cache": hook("_clear_cache", False)}
+        with mock.patch.object(tokenizers, "Tokenizer", factory(hooks)):
+            calls.clear()
+            local = embedding.LocalModel(MODEL_DIR)
+            self.assertIs(local.get(), local.model)
+            self.assertIsNotNone(local.model)
+            self.assertEqual(calls, [resize, clear])
 
 
 if __name__ == "__main__":
