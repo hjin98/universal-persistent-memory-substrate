@@ -219,6 +219,45 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
             self.assertTrue(any(rid in line and start in line for line in lines), "expand omitted the restore interval")
 
 
+    def test_BK4_contained_capture_after_bk3_acknowledgment_is_served_by_search(self):
+        """Evidence 1.79 BK-4 witness 6 on BK-3's trajectory: archive A alone, no surviving log, the
+        owner acknowledges the unproven restore; the owner's direct entry then captures in the contained
+        scope, tagging is deferred (the spans stay und), and E0 (the canonical tables, D4 §9.2) serves
+        the capture to the owner's direct entry. No index worker runs in this fixture, so search names
+        E1 unbuilt and the restore interval and states no absence (T156)."""
+        with self.client() as client:
+            self.capture(client, "Synthetic record before the archive.")
+            source = self.backup(client)
+        self.stop()
+        shutil.rmtree(self.product_cfg.data_dir)
+        staged = self.result(self.archive_command(source, input_text="yes\n"))
+        self.assertEqual(staged["state"], "restore_unproven")
+        rid = staged["restore_id"]
+        self.start()
+        needle = "containedcapturefixture"
+        with self.client() as client:
+            opened = client.call("restore_acknowledge", restore_id=rid, confirmed=True, **self.authorization())
+            self.assertEqual(opened["proof"], "unproven_acknowledged")
+            reply = client.call("capture_direct", request_id=new_id(), text=f"Plain English text {needle} after restore.")
+            self.assertEqual(reply["result"]["language_tags"], "deferred_contained", reply)
+            revision = reply["result"]["revision_id"]
+            self.assertEqual(self.sql_target("SELECT DISTINCT language FROM canonical.span WHERE revision_id = %s",
+                                             (revision,)), [("und",)])
+            self.assertTrue(self.sql_target("SELECT containment = %s FROM canonical.scope s JOIN canonical.record r"
+                                            " ON r.home_scope = s.scope_id WHERE r.revision_id = %s",
+                                            (rid, revision))[0][0], "the capture's scope is not contained")
+            served = client.call("expand", revision=revision, detail="full")
+            self.assertIn(f"Plain English text {needle} after restore.", served.get("content", ""), served)
+            self.assertIn("[execution: exact;", served["content"])
+            result = test_restore_assembly.released(client, client.call(
+                "search", query_text=needle, consequence_class="explanation"))
+            execution = result["coverage"]["execution"]
+            self.assertIn(("E1", "e1_unbuilt"), {(s["part"], s["reason"]) for s in execution["skipped"]}, execution)
+            self.assertEqual(execution["total"]["status"], "unknown", execution)
+            self.assertIsNone(result["absence"], result)
+            self.assertTrue(any(rid in line for line in result["coverage"]["restore"]), result)
+
+
 class ContainedVisibility(test_restore.RestoreCase):
     """BK-4: while a scope is contained, an agent session's unreadable target (a restriction tag, or a
     post-restore grant without ``read``) and an absent identity are refused alike; only a readable

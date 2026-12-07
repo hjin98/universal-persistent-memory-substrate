@@ -337,8 +337,13 @@ class RestoreLogic(unittest.TestCase):
         replica = Core(None, None, None)
         replica.active = replica.startup_replay = replica.startup_pending = True
         server = daemon.Daemon(SimpleNamespace(restored=True, restore_pending=None, replica=replica,
-                                              cfg=SimpleNamespace(data_dir="/fixture")))
+                                              core_conninfo="fixture", cfg=SimpleNamespace(data_dir="/fixture")))
         server._configured = True
+        # A logic test without a database: the per-operation registry recheck (F-S16CM2-06, covered by
+        # test_X10_admitted_reads_refused_while_the_registry_is_incompatible) is stubbed and must run.
+        self.enterContext(patch.object(daemon.psycopg, "connect", return_value=nullcontext()))
+        registry = self.enterContext(patch.object(daemon.migrate, "require_current"))
+        self.addCleanup(lambda: self.assertTrue(registry.called))
         conn = daemon.Connection(server, None, transmitter_name="cli")
         frame = {"id": 1, "op": "delete_confirm"}
         self.assertEqual(conn.handle(frame), {"id": 1, "error": "recovery_log_unavailable", "pending": True,

@@ -889,11 +889,25 @@ class WorkOwners(BatchFixture):
                 self.assertEqual(self.sql("SELECT barrier_epoch FROM canonical.epoch WHERE scope_id = %s",
                                           (self.scope,)), epochs)
                 self.assertEqual(self.sql(history_sql, (history_ids,)), history)
-                for hidden in (restricted, target):
-                    self.assertEqual(self.envelope(self.expand(revision=hidden))["error"],
-                                     {"error": "not_found_or_unauthorized"})
-                self.assertIn("synthetic corrected migration history",
-                              self.expand(revision=corrected, detail="full")["content"])
+                # D4 §5.4 (F-S16CM2-06): this code does not know the fixture step, so the admitted
+                # connection's reads are refused whether the step is interrupted or complete.
+                reply = self.call(self.mcp, "expand", revision=corrected, detail="full")
+                self.assertEqual({k: v for k, v in reply.items() if k != "id"},
+                                 {"error": "schema_unsupported", "schema_version": step,
+                                  "code_version": migrate.CODE_VERSION})
+                # A build that knows the step serves only once the step completed.
+                with patch.object(migrate.require_current, "__defaults__", (migrations,)):
+                    if not completed:
+                        reply = self.call(self.mcp, "expand", revision=corrected, detail="full")
+                        self.assertEqual({k: v for k, v in reply.items() if k != "id"},
+                                         {"error": "schema_unsupported", "schema_version": migrate.CODE_VERSION,
+                                          "code_version": step, "reason": "migration_pending"})
+                        continue
+                    for hidden in (restricted, target):
+                        self.assertEqual(self.envelope(self.expand(revision=hidden))["error"],
+                                         {"error": "not_found_or_unauthorized"})
+                    self.assertIn("synthetic corrected migration history",
+                                  self.expand(revision=corrected, detail="full")["content"])
             self.assertEqual(self.sql("SELECT * FROM upms_meta.fixture_resume"), [(1,)])
         finally:
             self.sql("DROP TABLE IF EXISTS upms_meta.fixture_resume")
