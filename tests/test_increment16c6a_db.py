@@ -1384,7 +1384,11 @@ class AuditEventClasses(test_increment11e_db.RetrievalFixture):
             self.assertEqual(event["source_classes"], [cls])
             self.assertEqual("excerpt" in event, quoted)
             self.assertTrue(event["author"])
-            self.assertTrue(event["time"])
+            # 16c-8a: an event line carries its observed time with its precision; a turn whose adapter
+            # gave no time (frame={}) has precision "unknown" and no time rather than an invented one.
+            self.assertEqual(event["time"] is None, event["time_precision"] == "unknown")
+            if rev in (relayed, external):
+                self.assertEqual(event["time_precision"], "unknown")
 
 
 class AuditBudget(test_increment11e_db.RetrievalFixture):
