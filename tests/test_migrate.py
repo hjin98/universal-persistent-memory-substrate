@@ -143,6 +143,52 @@ class Pending(DbCase):
         self.assertEqual(e.exception.fields.get("reason"), "migration_pending")
 
 
+class RegistryGap(DbCase):
+    migrate_on_setup = False
+
+    def test_F_S16CM_01_a_later_step_without_earlier_ones_is_refused_until_migrated(self):
+        # 16c-8b's registry ended ... 40, 44; 16c-8a's 41 and 43 joined it only at the merge.
+        parent = tuple(m for m in migrate.MIGRATIONS if m.version not in (41, 43))
+        self.assertEqual(migrate.migrate(self.super_dsn, parent).version, migrate.CODE_VERSION)
+        with psycopg.connect(self.super_dsn) as c, self.assertRaises(UpmsError) as e:
+            migrate.require_current(c)
+        self.assertEqual(e.exception.to_dict(), {
+            "error": "schema_unsupported", "schema_version": 40,
+            "code_version": migrate.CODE_VERSION, "reason": "migration_pending"})
+        self.assertEqual(self.sql("SELECT is_nullable FROM information_schema.columns WHERE table_schema"
+                                  " = 'canonical' AND table_name = 'event' AND column_name = 'observed_at'"),
+                         [("NO",)])
+        report = migrate.migrate(self.super_dsn)
+        self.assertEqual((report.applied, report.version), ([41, 43], migrate.CODE_VERSION))
+        with psycopg.connect(self.super_dsn) as c:
+            migrate.require_current(c)
+        # The upgraded schema takes an event whose observed time is unknown, and only consistently.
+        tenant, owner, scope = (new_id() for _ in range(3))
+        stamp = "2026-12-01T00:00:00Z"
+        self.sql("INSERT INTO upms_meta.tenant (tenant_id, last_position) VALUES (%s, 1)", (tenant,))
+        self.sql("INSERT INTO canonical.principal (principal_id, tenant_id, commit_position, committed_at,"
+                 " principal_kind, credential_hmac) VALUES (%s, %s, 1, %s, 'human', '\\x00')", (owner, tenant, stamp))
+        self.sql("INSERT INTO canonical.scope (scope_id, tenant_id, commit_position, committed_at, scope_type,"
+                 " owner, config_revision, scope_key_ref) VALUES (%s, %s, 1, %s, 'personal', %s, 1, 'fixture')",
+                 (scope, tenant, stamp, owner))
+        for observed, precision in ((None, "unknown"), (stamp, "unknown")):
+            revision = new_id()
+            self.sql("INSERT INTO canonical.record (revision_id, logical_id, tenant_id, commit_position,"
+                     " committed_at, kind, home_scope, owner, schema_version, source_classes)"
+                     " VALUES (%s, %s, %s, 1, %s, 'event', %s, %s, 1, ARRAY['A'])",
+                     (revision, revision, tenant, stamp, scope, owner))
+            insert = ("INSERT INTO canonical.event (revision_id, tenant_id, commit_position, committed_at, channel,"
+                      " witness_principal, source_namespace, observed_at, observed_precision, payload_ref,"
+                      " payload_bytes, declarations_state) VALUES (%s, %s, 1, %s, 'direct_entry', %s, 'fixture',"
+                      " %s, %s, 'fixture', 0, 'not_required')")
+            values = (revision, tenant, stamp, owner, observed, precision)
+            if observed is None:
+                self.sql(insert, values)
+            else:
+                with self.assertRaises(psycopg.errors.CheckViolation):
+                    self.sql(insert, values)
+
+
 class _Interrupt(Exception):
     pass
 

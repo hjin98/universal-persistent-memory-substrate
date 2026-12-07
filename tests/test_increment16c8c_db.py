@@ -442,57 +442,90 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
 
     def test_X21_reused_hub_lines_yield_before_any_hit_when_the_measured_page_overflows(self):
         """The merged tip's line sizes left the measured page within the row estimates, so the
-        overflow path went unexercised. Here both hits fit and the hub reuses retrieval's unused
+        overflow path went unexercised. Here the hits fit and the hub reuses retrieval's unused
         share. Every page measured after the response's fixed part then counts a surplus 32 tokens
         larger than the room the page without it left (the fixed part varies by a few tokens between
         requests; a hub line is far larger), so a packed page exceeds the bound and dropping a
         reused hub line is enough to fit. Those lines leave first (D4 §10.8; X21): the page keeps
-        both hits, unshortened."""
+        every hit, unshortened. Two cases: two short hits (a packer that drops a hit differs) and
+        one hit longer than the shortest excerpt (a packer that shortens it differs; F-S16CM-05)."""
+        import math
         from upms import reads
+        from upms.search import EXCERPT_TOKENS
 
         server, out, conn = self.mcp_server()
-        needle = word()
+        pair, single, tail = word(), word(), word()
         for index in range(2):
-            self.put(f"Synthetic {needle} retrieval source number {index} with a few more words.")
+            self.put(f"Synthetic {pair} retrieval source number {index} with a few more words.")
+        self.put(f"Synthetic {single} retrieval source, " + " ".join(
+            f"with clause {i} about the fixture" for i in range(5)) + f" and a closing {tail}.")
         self.build()
-        task = self.task(conn, needle)
+        tasks = {"two short hits": (self.task(conn, pair), 2), "one long hit": (self.task(conn, single), 1)}
         for index in range(40):
-            self.put(f"Synthetic hub change {index} {word()} recorded after the checkpoint.")
+            self.put(f"Synthetic hub change {index} {word()} recorded after the checkpoints.")
         native, measured, surplus = reads.page_size, [], [0]
 
         def inflated(sizer, parts):
             # The first measurement in a request is the fixed part; later ones carry the surplus.
             size = native(sizer, parts) + (surplus[0] if measured else 0)
-            measured.append(size)
+            measured.append((size, parts))
             return size
 
-        for layer in ("index", "excerpt"):
-            with self.subTest(layer=layer):
-                surplus[0] = 0
-                measured.clear()
-                with patch.object(reads, "page_size", inflated):
-                    plain, plain_hub, plain_hits, plain_room = self.context(server, out, task, layer)
-                # The response's fixed part comes first; the last measurement is the page it sent.
-                self.assertLessEqual(measured[-1], 1500)
-                quarter = max(plain_room // 4, plain_hub[0])
-                # Two small hits fit well inside retrieval's three quarters, so a page without the
-                # surplus that loses one has let the hub's reuse cost it (the claim itself).
-                self.assertEqual((len(plain_hits), plain["retrieval"]["omitted"]), (2, 0),
-                                 "x21_reason=reused_hub_line_cost_a_hit")
-                # Precondition: the hub reuses retrieval's unused share.
-                self.assertGreater(sum(plain_hub), quarter, (plain_hub, plain_hits, plain_room))
-                surplus[0] = 1500 - measured[-1] + 32
-                measured.clear()
-                with patch.object(reads, "page_size", inflated):
-                    body, hub, hits, room = self.context(server, out, task, layer)
-                # Precondition: a packed page exceeded the bound.
-                self.assertGreater(max(measured[1:]), 1500)
-                self.assertEqual(body["lines"][0]["kind"], "task_checkpoint")
-                self.assertEqual(hits, plain_hits, "x21_reason=reused_hub_line_cost_a_hit")
-                self.assertEqual([item.get("excerpt") for item in body["retrieval"]["items"]],
-                                 [item.get("excerpt") for item in plain["retrieval"]["items"]],
-                                 "x21_reason=reused_hub_line_cost_a_hit")
-                self.assertLess(len(hub), len(plain_hub))
+        def split(parts):
+            # A rendering: the notice, the coverage line, the hub lines, the retrieval status, the hits.
+            lines = parts[1].split("\n")
+            cut = next(i for i, line in enumerate(lines) if line.startswith("Retrieval:"))
+            return lines[2:cut], lines[cut + 1:]
+
+        for case, (task, count) in tasks.items():
+            for layer in ("index", "excerpt"):
+                with self.subTest(case=case, layer=layer):
+                    surplus[0] = 0
+                    measured.clear()
+                    with patch.object(reads, "page_size", inflated):
+                        plain, plain_hub, plain_hits, plain_room = self.context(server, out, task, layer)
+                    sizes = [size for size, _parts in measured[1:]]
+                    self.assertTrue(all(math.isfinite(size) for size in sizes) and sizes[-1] <= 1500, sizes)
+                    # Without the surplus every hit fits, and is sent as first packed (the claim
+                    # itself, should the page have overflowed natively).
+                    self.assertEqual((len(plain_hits), plain["retrieval"]["omitted"]), (count, 0),
+                                     "x21_reason=reused_hub_line_cost_a_hit")
+                    self.assertEqual(split(measured[-1][1])[1], split(measured[1][1])[1],
+                                     "x21_reason=reused_hub_line_cost_a_hit")
+                    # Precondition: the hub reuses retrieval's unused share.
+                    quarter = max(plain_room // 4, plain_hub[0])
+                    self.assertGreater(sum(plain_hub), quarter, (plain_hub, plain_hits, plain_room))
+                    if layer == "excerpt" and count == 1:
+                        # Precondition: the long hit is sent whole, longer than the shortest excerpt.
+                        long, = [item["excerpt"] for item in plain["retrieval"]["items"]]
+                        self.assertIn(tail, long)
+                        self.assertGreater(self.sizer.count(long), EXCERPT_TOKENS)
+                    surplus[0] = 1500 - measured[-1][0] + 32
+                    measured.clear()
+                    with patch.object(reads, "page_size", inflated):
+                        body, hub, hits, room = self.context(server, out, task, layer)
+                    sizes = [size for size, _parts in measured[1:]]
+                    # Preconditions, within this one request: every packed candidate was measured
+                    # (none failed to render), the first overflowed and only the last, sent, fit.
+                    self.assertTrue(all(math.isfinite(size) for size in sizes), sizes)
+                    self.assertTrue(sizes[0] > 1500 and all(size > 1500 for size in sizes[:-1])
+                                    and sizes[-1] <= 1500, sizes)
+                    first_hub, first_hits = split(measured[1][1])
+                    sent_hub, sent_hits = split(measured[-1][1])
+                    self.assertEqual(len(first_hits), count)
+                    # Only reused hub lines left: the hits unchanged, the hub a shorter prefix.
+                    self.assertEqual(sent_hits, first_hits, "x21_reason=reused_hub_line_cost_a_hit")
+                    self.assertLess(len(sent_hub), len(first_hub))
+                    self.assertEqual(sent_hub, first_hub[:len(sent_hub)])
+                    # The response is the page sent: the checkpoint first, the hits of the page
+                    # without the surplus (identities and excerpts), none omitted, and a way on.
+                    self.assertEqual(body["lines"][0]["kind"], "task_checkpoint")
+                    self.assertEqual(hits, plain_hits, "x21_reason=reused_hub_line_cost_a_hit")
+                    self.assertEqual(body["retrieval"]["items"], plain["retrieval"]["items"],
+                                     "x21_reason=reused_hub_line_cost_a_hit")
+                    self.assertEqual(body["retrieval"]["omitted"], 0)
+                    self.assertEqual(len(hub), len(sent_hub))
+                    self.assertIsNotNone(body["continuation_token"])
 
     def test_X21_hub_reuses_what_a_few_hits_leave_after_an_oversized_checkpoint(self):
         """F-A16C8-01: a mandatory checkpoint over the hub's quarter, then a small nonempty hit set

@@ -175,11 +175,19 @@ def current_version(conn: psycopg.Connection,
 
 def require_current(conn: psycopg.Connection,
                     migrations: tuple[Migration, ...] = MIGRATIONS) -> None:
-    """Refuse to serve unless the database is exactly at this code's version (upmsd start)."""
-    version = current_version(conn, migrations)
-    if version != migrations[-1].version:
-        raise UpmsError("schema_unsupported", schema_version=version,
-                        code_version=migrations[-1].version, reason="migration_pending")
+    """Refuse to serve unless the database is exactly at this code's version (upmsd start).
+
+    Every registered step must be applied, not only the last: a database that recorded a later
+    step without an earlier one (a branch registry lacking a step another branch added) is not at
+    this version. Its reported version is the last step before the first one missing."""
+    recorded = _recorded(conn)
+    _check_known(recorded, migrations)
+    version = 0
+    for m in migrations:
+        if recorded.get(m.version, (None, None, None))[1] != "applied":
+            raise UpmsError("schema_unsupported", schema_version=version,
+                            code_version=migrations[-1].version, reason="migration_pending")
+        version = m.version
 
 
 def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS, *, hook=None) -> Report:

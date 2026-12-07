@@ -1386,9 +1386,17 @@ class AuditEventClasses(test_increment11e_db.RetrievalFixture):
             self.assertTrue(event["author"])
             # 16c-8a: an event line carries its observed time with its precision; a turn whose adapter
             # gave no time (frame={}) has precision "unknown" and no time rather than an invented one.
+            # The line states the canonical observation (F-S16CM-02): known for the direct entries,
+            # unknown for the frame-less turns.
+            observed, precision = self.sql("SELECT observed_at, observed_precision FROM canonical.event"
+                                           " WHERE revision_id = %s", (rev,))[0]
+            self.assertEqual((event["time"], event["time_precision"]), (overview._utc(observed), precision))
             self.assertEqual(event["time"] is None, event["time_precision"] == "unknown")
             if rev in (relayed, external):
                 self.assertEqual(event["time_precision"], "unknown")
+            else:
+                self.assertIsNotNone(event["time"])
+                self.assertNotEqual(event["time_precision"], "unknown")
 
 
 class AuditBudget(test_increment11e_db.RetrievalFixture):

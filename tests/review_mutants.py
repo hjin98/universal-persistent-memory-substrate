@@ -8235,3 +8235,14 @@ MUTANTS += [
        "limit = min(len(data) - len(codes) + 1, block if at + size < high else len(data))")],
      ["test_Q4_6_a_key_in_a_mapping_tail_shorter_than_the_lookahead_is_counted_once"]),
 ]
+
+
+# The merged 16c tip, after Sol's review (F-S16CM-01: a registry gap admitted by the greatest applied version).
+MUTANTS += [
+    ("c16cm_require_current_ignores_gap", "F-S16CM-01 a database with a later step but not an earlier one is"
+     " admitted",
+     "upms/db/migrate.py",
+     [('        if recorded.get(m.version, (None, None, None))[1] != "applied":',
+       '        if m is migrations[-1] and recorded.get(m.version, (None, None, None))[1] != "applied":')],
+     ["test_F_S16CM_01_a_later_step_without_earlier_ones_is_refused_until_migrated"]),
+]

@@ -675,6 +675,14 @@ with off_machine_stand_in():
             expanded = client.call("expand", revision=known, detail="full")
             self.assertTrue("Synthetic known backup witness." in (expanded["content"] or ""), "warning blocked a read")
             test_restore_assembly.released(client, expanded)
+            # A capture under the same status is acknowledged and readable, and leaves the warnings
+            # as they were (BK-6; F-S16CM-06).
+            text = f"Synthetic capture under backup status {new_id()}."
+            written = client.call("expand", revision=self.capture(client, text), detail="full")
+            self.assertTrue(text in (written["content"] or ""), "the backup status blocked a capture")
+            test_restore_assembly.released(client, written)
+            self.assertEqual(self.result(self.front("status"))["protection"]["warnings"], warnings,
+                             "a capture changed the backup warnings")
             return status
 
         with self.client() as client:
