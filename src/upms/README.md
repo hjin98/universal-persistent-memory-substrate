@@ -1030,7 +1030,7 @@ The independent review confirmed the D4 0.69 §9.3 and annex 6.28 R6.3 conflict 
 
 ### S-9 recorded write tap
 
-The local acceptance evidence uses [`tests/write_tap.py`](../../tests/write_tap.py), SHA-256 `684072af74e1779425576da2fb85b53ed4f613e305291cd788ffb1c8ed4c8420`. Run it with the pinned test interpreter and the suite's `UPMS_PG_BIN`, `UPMS_E5_DIR`, and `UPMS_TOKENIZER_DIR` settings. The script traces four local workloads through the daemon, worker, CLI, MCP, and PostgreSQL, including forced process exits. Run the tool separately from the ordinary suite because it starts multiple PostgreSQL instances, exercises crash recovery, and scans `strace` buffers. The tool retains digests and counters for the declared markers and write-family buffers.
+The local acceptance evidence uses [`tests/write_tap.py`](../../tests/write_tap.py), SHA-256 `4d0a7e95b880c0151d91a2fd49de5b9aeebd5225e837c2ea9f47c558762e7bd5`. Run it with the pinned test interpreter and the suite's `UPMS_PG_BIN`, `UPMS_E5_DIR`, and `UPMS_TOKENIZER_DIR` settings. The script traces four local workloads through the daemon, worker, CLI, MCP, and PostgreSQL, including forced process exits. Run the tool separately from the ordinary suite because it starts multiple PostgreSQL instances, exercises crash recovery, and scans `strace` buffers. The tool retains digests and counters for the declared markers and write-family buffers. A syscall entry that `strace` cannot decode counts as unresolved and fails the run, unless the same process is next reported killed by SIGKILL; the kernel never runs a call whose task is killed at its entry stop. Those entries are counted separately as `killed_at_entry`.
 
 ## Not yet implemented
 

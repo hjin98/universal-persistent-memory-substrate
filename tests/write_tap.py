@@ -52,14 +52,15 @@ fixtures = sys.argv[1:] or [
     "tests.test_increment16c6c_db.WorkOwners.test_S5_S9_mixed_workload_storage_and_interrupted_rewrite",
     "tests.test_increment16c6c_db.RoundThreeMergeProcess",
 ]
-cmd = ["strace", "-f", "-qq", "-v", "-s", "16777216", "-xx", "-yy",
+# -q, not -qq: keep the "+++ killed by SIGKILL +++" lines that close an undecoded entry (below).
+cmd = ["strace", "-f", "-q", "-v", "-s", "16777216", "-xx", "-yy",
        "-e", "trace=write,writev,pwrite64,pwritev,pwritev2", "-o", f"/dev/fd/{write_fd}",
        "nice", "-n", "19", sys.executable, "-m", "tests", *fixtures]
 tracee = subprocess.Popen(cmd, env=env, pass_fds=(write_fd,), stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL)
 os.close(write_fd)
 pending, tails, pids = {}, {}, set()
-calls = byte_count = truncated = leaks = pg_writes = 0
+calls = byte_count = truncated = leaks = pg_writes = killed_at_entry = 0
 file_write = re.compile(r"^(write|writev|pwrite64|pwritev|pwritev2)\(\d+<([^>]+)>, (.*)\)\s+= (\d+)$")
 buffers = re.compile(r'"((?:\\x[0-9a-f]{2})*)"')
 with os.fdopen(read_fd, "r", encoding="ascii", errors="replace") as trace:
@@ -68,6 +69,16 @@ with os.fdopen(read_fd, "r", encoding="ascii", errors="replace") as trace:
         if match is None:
             continue
         pid, call = match.groups()
+        if call.startswith("+++ killed by SIGKILL") and pending.get(pid) == "????(":
+            # strace could not read the syscall number at an entry stop because the task was
+            # being killed. A task killed at syscall entry never runs the call: Linux's
+            # ptrace_report_syscall_entry returns fatal_signal_pending(), and syscall_trace_enter
+            # then aborts the call ("That must prevent normal entry so no system call is made",
+            # include/linux/ptrace.h). No byte of it reached a file. Any other undecoded or
+            # unfinished entry stays unresolved below.
+            del pending[pid]
+            killed_at_entry += 1
+            continue
         if call.endswith("<unfinished ...>"):
             pending[pid] = call.removesuffix("<unfinished ...>").rstrip()
             continue
@@ -130,5 +141,5 @@ for pid, call in pending.items():
 print(f"fixture_status={status} writes={calls} bytes={byte_count} writer_processes={len(pids)}"
       f" pg_fixture_writes={pg_writes} incomplete_buffers={truncated} marker_hits={leaks}"
       f" interrupted_file_inputs_scanned={scanned_interruptions} nonfile_interruptions={nonfile_interruptions}"
-      f" unresolved_interruptions={unresolved_interruptions}")
+      f" killed_at_entry={killed_at_entry} unresolved_interruptions={unresolved_interruptions}")
 sys.exit(int(status != 0 or leaks != 0 or truncated != 0 or not pg_writes or bool(unresolved_interruptions)))

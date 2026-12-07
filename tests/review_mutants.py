@@ -8246,3 +8246,81 @@ MUTANTS += [
        '        if m is migrations[-1] and recorded.get(m.version, (None, None, None))[1] != "applied":')],
      ["test_F_S16CM_01_a_later_step_without_earlier_ones_is_refused_until_migrated"]),
 ]
+
+
+# The merged 16c tip, widened run (F-S16CM-04): twins of mutants that survived because a later change
+# made their site dead or duplicated. Migration 0040 (16c-7) redefines upms_meta.rewrite_key_inventory,
+# so 0032's copy never runs; these mutate the live definition with 0032's edits.
+MUTANTS += [
+    ("c16cm_0040_physical_rewrite_omitted", "Q4-2 physical base pages exclude removed wrapped forms (live 0040"
+     " definition)",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [("  CLUSTER canonical.key_inventory USING key_inventory_pkey;\n", "")],
+     ["test_Q4_2_encrypted_bases_before_and_after_key_exit"]),
+    ("c16cm_0040_keep_staged_bytes", "F-01: rewrite the lifecycle stage heap and TOAST (live 0040 definition)",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [("  CLUSTER upms_meta.lifecycle_stage USING lifecycle_stage_pkey;\n", "")],
+     ["test_F01_base_custody_stage_statistics_and_idle_writer"]),
+    ("c16cm_0040_ignore_idle_xid", "F-01: an idle writer prevents the rewrite proof (live 0040 definition)",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [("OR backend_xid IS NOT NULL", ""), ("relfrozenxid <> own::xid AND", "false AND")],
+     ["test_F01_base_custody_stage_statistics_and_idle_writer"]),
+    ("c16cm_0040_horizon_of_one_database", "F-16C5R1-02: the rewrite needs the cluster's horizon (live 0040"
+     " definition)",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [("relfrozenxid <> own::xid AND", "false AND")],
+     ["test_F16C5R1_02_rewrite_refuses_cluster_writer_and_stale_snapshot"]),
+    ("c16cm_0040_standby_feedback_ignored", "F-16C5R2-01: a standby's feedback holds every database's horizon"
+     " (live 0040 definition)",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [("relfrozenxid <> own::xid AND", "relfrozenxid IS NULL AND")],
+     ["test_F16C5R2_01_rewrite_refuses_standby_feedback_without_a_slot"]),
+    ("c16cm_0040_later_removal_ignored", "F-16C5R2-01: a removal after the caller's transaction began is kept"
+     " (live 0040 definition)",
+     "upms/db/migrations/0040_hub_custody.sql",
+     [("pg_snapshot_xmax(pg_current_snapshot()) > own", "false")],
+     ["test_F16C5R2_01_rewrite_refuses_a_transaction_older_than_the_removal"]),
+    # A later change put a second copy of these guards earlier on the same path; the original mutant
+    # removes only the later copy, which then acts only in a race the tests do not stage. Removing both
+    # shows the claim itself is tested.
+    ("c16cm_reserve_keeps_staged_bodies_both", "F-08: disk refusal reclaims private staged bodies (planning and"
+     " bind refusals)",
+     "upms/index_jobs.py",
+     [('        except UpmsError as error:\n            if error.code == "disk_reserve":\n'
+       '                self.committer.internal(lambda txn: self.discard_batch(txn, scope, tier))\n'
+       '            raise\n\n        def bind(txn):',
+       '        except UpmsError:\n            raise\n\n        def bind(txn):'),
+      ('            return self.committer.internal(bind)\n        except UpmsError as error:\n'
+       '            if error.code == "disk_reserve":\n'
+       '                self.committer.internal(lambda txn: self.discard_batch(txn, scope, tier))\n            raise',
+       '            return self.committer.internal(bind)\n        except UpmsError:\n            raise')],
+     ["test_F08_disk_refusal_discards_building_bodies"]),
+    ("c16cm_a_ignores_containment_both", "X27: contained scopes cannot build A (planning and bind checks)",
+     "upms/index_jobs.py",
+     [("                self.committer.check_open(scope)\n                self.check_purge(c, scope, tier)",
+       "                self.check_purge(c, scope, tier)"),
+      ("            self.committer.check_open(scope)\n            self.check_purge(c, scope, tier)",
+       "            self.check_purge(c, scope, tier)")],
+     ["test_X27_A_mixed_set_brute_force_atomic_rebuild_and_purge"]),
+    ("c16cm_min_position_ignored_both", "POS-1: a position beyond the reached one is refused, never answered as"
+     " current (before and after execution)",
+     "upms/search.py",
+     [("                if floor.position > reached:\n", "                if False:\n"),
+      ("            if floor is not None and floor.position > reached:\n", "            if False:\n")],
+     ["test_POS_1_min_position_beyond_the_reached_position_is_refused"]),
+]
+
+_DEAD_0032 = ("Dead at the merged tip: migration 0040 (16c-7) replaces upms_meta.rewrite_key_inventory after"
+              " 0032 runs, and nothing calls it in between, so 0032's copy never executes. Killed on the 16c-5"
+              " tree; the live definition is mutated by `{}`.")
+EQUIVALENT += [
+    ("c16c5_physical_rewrite_omitted", "Q4-2", _DEAD_0032.format("c16cm_0040_physical_rewrite_omitted")),
+    ("c16c5_r1_keep_staged_bytes", "F-01", _DEAD_0032.format("c16cm_0040_keep_staged_bytes")),
+    ("c16c5_r1_ignore_idle_xid", "F-01", _DEAD_0032.format("c16cm_0040_ignore_idle_xid")),
+    ("c16c5_r2_horizon_of_one_database", "F-16C5R1-02", _DEAD_0032.format("c16cm_0040_horizon_of_one_database")),
+    ("c16c5_r2_standby_feedback_ignored", "F-16C5R2-01", _DEAD_0032.format("c16cm_0040_standby_feedback_ignored")),
+    ("c16c5_r2_later_removal_ignored", "F-16C5R2-01", _DEAD_0032.format("c16cm_0040_later_removal_ignored")),
+    ("c16c6a_mutable_release", "X23", "Redundant at the merged tip: migration 0038 (16c-6c) revokes UPDATE,"
+     " DELETE and TRUNCATE on canonical.release from upms_core again, so dropping 0033's revoke changes"
+     " nothing. The live guard is mutated by `c16c6c_release_mutable` (killed)."),
+]
