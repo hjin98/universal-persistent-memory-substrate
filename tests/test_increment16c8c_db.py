@@ -443,10 +443,11 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
     def test_X21_reused_hub_lines_yield_before_any_hit_when_the_measured_page_overflows(self):
         """The merged tip's line sizes left the measured page within the row estimates, so the
         overflow path went unexercised. Here both hits fit and the hub reuses retrieval's unused
-        share. Every page measured after the response's fixed part then counts a surplus equal to
-        what the hub reused, so the first measured page exceeds the bound and dropping the reused
-        lines is enough to fit. Those lines leave first (D4 §10.8; X21): the page keeps both hits,
-        unshortened."""
+        share. Every page measured after the response's fixed part then counts a surplus 32 tokens
+        larger than the room the page without it left (the fixed part varies by a few tokens between
+        requests; a hub line is far larger), so a packed page exceeds the bound and dropping a
+        reused hub line is enough to fit. Those lines leave first (D4 §10.8; X21): the page keeps
+        both hits, unshortened."""
         from upms import reads
 
         server, out, conn = self.mcp_server()
@@ -467,7 +468,12 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
 
         for layer in ("index", "excerpt"):
             with self.subTest(layer=layer):
-                plain, plain_hub, plain_hits, plain_room = self.context(server, out, task, layer)
+                surplus[0] = 0
+                measured.clear()
+                with patch.object(reads, "page_size", inflated):
+                    plain, plain_hub, plain_hits, plain_room = self.context(server, out, task, layer)
+                # The response's fixed part comes first; the last measurement is the page it sent.
+                self.assertLessEqual(measured[-1], 1500)
                 quarter = max(plain_room // 4, plain_hub[0])
                 # Two small hits fit well inside retrieval's three quarters, so a page without the
                 # surplus that loses one has let the hub's reuse cost it (the claim itself).
@@ -475,12 +481,12 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
                                  "x21_reason=reused_hub_line_cost_a_hit")
                 # Precondition: the hub reuses retrieval's unused share.
                 self.assertGreater(sum(plain_hub), quarter, (plain_hub, plain_hits, plain_room))
-                surplus[0] = sum(plain_hub) - quarter
+                surplus[0] = 1500 - measured[-1] + 32
                 measured.clear()
                 with patch.object(reads, "page_size", inflated):
                     body, hub, hits, room = self.context(server, out, task, layer)
-                # Precondition: the surplus made a measured page exceed the bound.
-                self.assertGreater(max(measured), 1500)
+                # Precondition: a packed page exceeded the bound.
+                self.assertGreater(max(measured[1:]), 1500)
                 self.assertEqual(body["lines"][0]["kind"], "task_checkpoint")
                 self.assertEqual(hits, plain_hits, "x21_reason=reused_hub_line_cost_a_hit")
                 self.assertEqual([item.get("excerpt") for item in body["retrieval"]["items"]],
