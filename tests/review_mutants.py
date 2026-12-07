@@ -8324,3 +8324,25 @@ EQUIVALENT += [
      " DELETE and TRUNCATE on canonical.release from upms_core again, so dropping 0033's revoke changes"
      " nothing. The live guard is mutated by `c16c6c_release_mutable` (killed)."),
 ]
+
+# Corrected twins of two widened-run kills that were crashes of the mutant's own edit (attribution
+# in tests/review_mutants_result_increment_16c_merged_wide.md): the original reads a field the
+# deletion row lacks, and the other passes an untyped SQL parameter.
+MUTANTS += [
+    ("c16cm_key_exits_under_pin_fixed", "Q4-2 archive pins hold live material until purge can run (the"
+     " deletion's units lose their wrapped key while the archive is pinned)",
+     "upms/purge.py",
+     [("    if archive.pinned(conn, tenant):\n        return\n    # No cleanup",
+       "    if archive.pinned(conn, tenant):\n"
+       "        conn.execute(\"UPDATE canonical.key_inventory SET wrapped_key = ''::bytea WHERE tenant_id = %s\"\n"
+       "                     \" AND key_kind = 'unit_data' AND subject_ref IN (SELECT revision_id FROM\"\n"
+       "                     \" canonical.deletion_unit WHERE tenant_id = %s AND deletion_id = %s)\",\n"
+       "                     (tenant, tenant, identity))\n"
+       "        return\n    # No cleanup")],
+     ["test_Q4_2_stalls_keep_wrapped_key_and_later_archives_rotate"]),
+    ("c16cm_v15_ignores_embedding_binding_fixed", "V-15 unbound embedder gets no input (typed parameter)",
+     "upms/embedding.py",
+     [('" AND c.eligible_processors ? %s", (tenant, scope, PROCESSOR)).fetchone()',
+       '" AND %s::text IS NOT NULL", (tenant, scope, PROCESSOR)).fetchone()')],
+     ["test_V15_each_unbound_processor_has_zero_input_while_the_other_runs"]),
+]
