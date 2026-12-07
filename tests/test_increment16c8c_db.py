@@ -440,6 +440,54 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
                 self.assertGreater(sum(hub), room - max(hub))
                 self.assertGreater(len(hub), 2)
 
+    def test_X21_reused_hub_lines_yield_before_any_hit_when_the_measured_page_overflows(self):
+        """The merged tip's line sizes left the measured page within the row estimates, so the
+        overflow path went unexercised. Here both hits fit and the hub reuses retrieval's unused
+        share. Every page measured after the response's fixed part then counts a surplus equal to
+        what the hub reused, so the first measured page exceeds the bound and dropping the reused
+        lines is enough to fit. Those lines leave first (D4 §10.8; X21): the page keeps both hits,
+        unshortened."""
+        from upms import reads
+
+        server, out, conn = self.mcp_server()
+        needle = word()
+        for index in range(2):
+            self.put(f"Synthetic {needle} retrieval source number {index} with a few more words.")
+        self.build()
+        task = self.task(conn, needle)
+        for index in range(40):
+            self.put(f"Synthetic hub change {index} {word()} recorded after the checkpoint.")
+        native, measured, surplus = reads.page_size, [], [0]
+
+        def inflated(sizer, parts):
+            # The first measurement in a request is the fixed part; later ones carry the surplus.
+            size = native(sizer, parts) + (surplus[0] if measured else 0)
+            measured.append(size)
+            return size
+
+        for layer in ("index", "excerpt"):
+            with self.subTest(layer=layer):
+                plain, plain_hub, plain_hits, plain_room = self.context(server, out, task, layer)
+                quarter = max(plain_room // 4, plain_hub[0])
+                # Two small hits fit well inside retrieval's three quarters, so a page without the
+                # surplus that loses one has let the hub's reuse cost it (the claim itself).
+                self.assertEqual((len(plain_hits), plain["retrieval"]["omitted"]), (2, 0),
+                                 "x21_reason=reused_hub_line_cost_a_hit")
+                # Precondition: the hub reuses retrieval's unused share.
+                self.assertGreater(sum(plain_hub), quarter, (plain_hub, plain_hits, plain_room))
+                surplus[0] = sum(plain_hub) - quarter
+                measured.clear()
+                with patch.object(reads, "page_size", inflated):
+                    body, hub, hits, room = self.context(server, out, task, layer)
+                # Precondition: the surplus made a measured page exceed the bound.
+                self.assertGreater(max(measured), 1500)
+                self.assertEqual(body["lines"][0]["kind"], "task_checkpoint")
+                self.assertEqual(hits, plain_hits, "x21_reason=reused_hub_line_cost_a_hit")
+                self.assertEqual([item.get("excerpt") for item in body["retrieval"]["items"]],
+                                 [item.get("excerpt") for item in plain["retrieval"]["items"]],
+                                 "x21_reason=reused_hub_line_cost_a_hit")
+                self.assertLess(len(hub), len(plain_hub))
+
     def test_X21_hub_reuses_what_a_few_hits_leave_after_an_oversized_checkpoint(self):
         """F-A16C8-01: a mandatory checkpoint over the hub's quarter, then a small nonempty hit set
         that leaves room. Reuse follows the retrieval work left after packing, so further hub

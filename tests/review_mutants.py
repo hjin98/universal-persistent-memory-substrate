@@ -7392,7 +7392,9 @@ MUTANTS += [
      "upms/overview.py",
      [("            if end > max(quota_end, checkpoint_end) and hit_end > hit_start:\n                end -= 1\n                continue\n",
        "")],
-     ["test_X21_get_context_splits_its_bound_and_reuses_the_unused_share"]),
+     ["test_X21_get_context_splits_its_bound_and_reuses_the_unused_share",
+      # Merged-tip repair: the line sizes 16c-8a and 16c-8d added left the first test short of overflow.
+      "test_X21_reused_hub_lines_yield_before_any_hit_when_the_measured_page_overflows"]),
     ("c16c8c_selected_tokens_omitted", "X24: every MemoryResult field present on search", "upms/search.py",
      [('        result["budget"]["selected_tokens"] = _n(memory, sizer.identity)\n', "")],
      ["test_X24_every_result_producer_states_every_field_also_after_payload_loss"]),
