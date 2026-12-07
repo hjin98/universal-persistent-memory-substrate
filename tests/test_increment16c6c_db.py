@@ -1150,6 +1150,45 @@ class RoundTwoAuthority(BatchFixture):
                 self.assertEqual(retry["error"]["error"], code)
                 self.assertEqual(source.head, head)
 
+    def test_X10_admitted_reads_refused_while_the_registry_is_incompatible(self):
+        """F-S16CM2-06: a connection admitted before the registry changes is served no further reads
+        while the registry differs from this code's (D4 §5.4), and is served again once it matches."""
+        valid = self.direct("Synthetic admitted read witness.")
+        reads_ = {"expand": {"revision": valid, "detail": "full"},
+                  "get_history": {"logical_id": self.logical(valid)},
+                  "get_overview": {"level": "L0", "detail": "index"}}
+        for op, args in reads_.items():
+            self.assertNotIn("error", self.call(self.mcp, op, **args), op)
+        unknown = migrate.MIGRATIONS[-1].version + 1
+        last = migrate.MIGRATIONS[-1].version
+        changes = {
+            "unknown_step": ("INSERT INTO upms_migration.record(version,name,digest,state)"
+                             " VALUES(%s,'fixture','fixture','applied')", (unknown,),
+                             "DELETE FROM upms_migration.record WHERE version=%s", (unknown,),
+                             {"error": "schema_unsupported", "schema_version": unknown,
+                              "code_version": last}),
+            "changed_definition": ("UPDATE upms_migration.record SET digest='fixture' WHERE version=%s", (last,),
+                                   "UPDATE upms_migration.record SET digest=%s WHERE version=%s",
+                                   (migrate.MIGRATIONS[-1].digest(), last),
+                                   {"error": "schema_unsupported", "schema_version": last,
+                                    "reason": "migration_definition_changed"}),
+            "pending_step": ("UPDATE upms_migration.record SET state='running' WHERE version=%s", (last,),
+                             "UPDATE upms_migration.record SET state='applied' WHERE version=%s", (last,),
+                             {"error": "schema_unsupported", "schema_version": migrate.MIGRATIONS[-2].version,
+                              "code_version": last, "reason": "migration_pending"}),
+        }
+        for name, (change, change_args, undo, undo_args, refusal) in changes.items():
+            with self.subTest(change=name):
+                self.sql(change, change_args)
+                try:
+                    for op, args in reads_.items():
+                        reply = self.call(self.mcp, op, **args)
+                        self.assertEqual({k: v for k, v in reply.items() if k != "id"}, refusal, op)
+                finally:
+                    self.sql(undo, undo_args)
+                for op, args in reads_.items():
+                    self.assertNotIn("error", self.call(self.mcp, op, **args), op)
+
     def test_X28_concurrent_commit_positions_and_stale_close_revision_visibility(self):
         target = self.create()
         revision = target["revision_id"]

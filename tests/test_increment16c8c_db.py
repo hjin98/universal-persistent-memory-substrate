@@ -527,6 +527,77 @@ class ContextShares(test_increment11e_db.RetrievalFixture):
                     self.assertEqual(len(hub), len(sent_hub))
                     self.assertIsNotNone(body["continuation_token"])
 
+    def test_X21_native_overflow_drops_reused_hub_lines_and_the_continuation_resumes_them(self):
+        """Sol's second merged-tip review, run list 2: the pinned tokenizer, no injected size. A row's
+        estimate leaves out its separators in the page, so a packed page can measure over the bound
+        when the hub has reused retrieval's unused share. The sweep finds such a request; within it
+        only reused hub lines leave, the hits stay as first packed, and the sent hub is a prefix of
+        the first packed one. The continuation then starts with the first line that left."""
+        from upms import reads
+
+        # The sweep below makes up to 900 get_context calls on one task; the task's returned-content
+        # allowance (a fixture value, reset by setUp) must not end it before an overflow is found.
+        self.inst.delivery.initial_allowance = 10 ** 9
+        server, out, conn = self.mcp_server()
+        needle = word()
+        for index in range(2):
+            self.put(f"Synthetic {needle} retrieval source number {index} with a few more words.")
+        self.build()
+        task = self.task(conn, needle)
+        for index in range(60):
+            self.put(f"Synthetic hub change {index} {word()} recorded after the checkpoint.")
+        native, measured = reads.page_size, []
+
+        def recorded(sizer, parts):
+            size = native(sizer, parts)
+            measured.append((size, parts))
+            return size
+
+        def split(parts):
+            lines = parts[1].split("\n")
+            cut = next(i for i, line in enumerate(lines) if line.startswith("Retrieval:"))
+            return lines[2:cut], lines[cut + 1:]
+
+        found, tried = None, []
+        for bound in range(1500, 600, -1):
+            measured.clear()
+            with patch.object(reads, "page_size", recorded):
+                body, hub, hits, room = self.context(server, out, task, "index", bound)
+            sizes = [size for size, _parts in measured[1:]]
+            tried.append((bound, sizes[:3]))
+            if sizes and sizes[0] > bound:
+                found = bound, body, hub, hits, room, list(measured)
+                break
+        self.assertIsNotNone(found, ("x21_reason=no_native_overflow", tried[-3:]))
+        bound, body, hub, hits, room, measured = found
+        sizes = [size for size, _parts in measured[1:]]
+        self.assertTrue(all(size > bound for size in sizes[:-1]) and sizes[-1] <= bound, sizes)
+        first_hub, first_hits = split(measured[1][1])
+        sent_hub, sent_hits = split(measured[-1][1])
+        self.assertGreater(len(first_hits), 0)
+        # Precondition, in this request: the first packed hub used more than its quarter.
+        first_lines = json.loads(measured[1][1][0])["lines"]
+        first_sizes = [_json_size(self.sizer, line) + self.sizer.count(text)
+                       for line, text in zip(first_lines, first_hub)]
+        self.assertGreater(sum(first_sizes), max(room // 4, first_sizes[0]), (first_sizes, room))
+        # Only reused hub lines left: the hits as first packed, the hub a shorter prefix.
+        self.assertEqual(sent_hits, first_hits, "x21_reason=reused_hub_line_cost_a_hit")
+        self.assertLess(len(sent_hub), len(first_hub))
+        self.assertEqual(sent_hub, first_hub[:len(sent_hub)])
+        self.assertEqual(len(hub), len(sent_hub))
+        self.assertEqual(body["retrieval"]["omitted"], 0)
+        # The continuation resumes the hub at the first line that left.
+        token = body["continuation_token"]
+        self.assertIsNotNone(token)
+        with patch.object(search, "_query_vector", return_value=(None, "embedding_model", 0)), \
+                patch.object(overview, "time", SCAN_CLOCK):
+            env, after, rendering = self.tool(server, out, "get_context", task_ref=task, detail="index",
+                                              max_content=bound, continuation_token=token)
+        self.assertIsNone(env["error"])
+        # The rendering: the notice, the coverage line, then this page's hub lines.
+        lines = rendering.split("\n")
+        self.assertEqual(lines[2], first_hub[len(sent_hub)])
+
     def test_X21_hub_reuses_what_a_few_hits_leave_after_an_oversized_checkpoint(self):
         """F-A16C8-01: a mandatory checkpoint over the hub's quarter, then a small nonempty hit set
         that leaves room. Reuse follows the retrieval work left after packing, so further hub

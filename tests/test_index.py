@@ -203,8 +203,7 @@ with patch.object(lexical, "spans", side_effect=load_spans):
                 if proc.poll() is None:
                     proc.kill()
 
-    def test_S1_failed_worker_releases_leases_before_blocked_cleanup(self):
-        child = """
+    _S1_CHILD = """
 import sys
 import time
 import weakref
@@ -275,6 +274,8 @@ with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection
     else:
         raise AssertionError("typed refusal lost")
 """
+
+    def _s1_child(self, child):
         with subprocess.Popen([sys.executable, "-B", "-c", child], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
@@ -289,6 +290,21 @@ with patch.object(worker.psycopg, "connect", return_value=nullcontext(Connection
             finally:
                 if proc.poll() is None:
                     proc.kill()
+
+    def test_S1_failed_worker_releases_leases_before_blocked_cleanup(self):
+        self._s1_child(self._S1_CHILD)
+
+    def test_S1_an_exception_escaping_seal_releases_its_frames_before_blocked_cleanup(self):
+        """W6 (c9_exception_keeps_worker_leases): since per-unit failures are caught inside _seal, the
+        child above no longer unwinds a lease-holding frame. Here Builder.seal raises after the
+        unit failed, so the exception leaves _seal with its index lease on the traceback; the
+        watchdog must release those frames before the blocked cleanup runs."""
+        child = self._S1_CHILD.replace("from upms import lexical, worker", "from upms import index, lexical, worker")
+        old = 'patch.object(lexical, "spans", return_value=[span]):'
+        self.assertEqual(child.count(old), 1)
+        child = child.replace(old, 'patch.object(lexical, "spans", return_value=[span]), patch.object(index.Builder, '
+                              '"seal", side_effect=UpmsError("payload_unavailable", reason="payload_integrity")):')
+        self._s1_child(child)
 
     def test_T60_disjunction_matches_a_representable_branch(self):
         raw = "서울에서 만나요".encode()
@@ -693,6 +709,11 @@ class Exactness(ServingCase):
         self.inst.committer.internal(delete)
         merged = self.build(MERGE)
         self.assertEqual([s.identity for s in self.snap().segments], [merged.identity])
+        # The merge indexes every surviving span of both pieces itself; none is left to the delta scan.
+        snap = self.snap()
+        assigned, unassigned = index.coverage(snap.spans, snap.segments, analyzer.VERSION)
+        self.assertEqual(unassigned, [])
+        self.assertEqual({s.ref for s in assigned[merged.identity]}, {(a, 0), (b, 0)})
         self.assertEqual(self.sql("SELECT state FROM canonical.segment WHERE segment_id = ANY(%s)",
                                   ([first.identity, second.identity],)), [("retired",), ("retired",)])
         for text, expected in (("alpha", {(a, 0)}), ("bravo", {(b, 0)}), ("obsolete", set())):

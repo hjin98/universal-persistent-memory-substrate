@@ -392,7 +392,13 @@ class QuotaBarrier(LifecycleCase):
             with self.subTest(kind=kind):
                 request_id = new_id()
                 args = {"request_id": request_id, "replacement": replacement}
-                refusal = self.mutate("correct", target, **args)["error"]
+                # Step 1 refuses before any staging transaction (the stage re-check is defence in depth).
+                staged = []
+                original = lifecycle.Barrier.stage
+                with mock.patch.object(lifecycle.Barrier, "stage", autospec=True,
+                                       side_effect=lambda *a, **k: staged.append(1) or original(*a, **k)):
+                    refusal = self.mutate("correct", target, **args)["error"]
+                self.assertEqual(staged, [])
                 self.assertEqual(refusal, {"error": "quota_exceeded"})
                 self.assertEqual(self.mutate("correct", target, **args)["error"], refusal)
                 self.assertEqual(self.mutate("correct", target, request_id=request_id, retraction=True)["error"],

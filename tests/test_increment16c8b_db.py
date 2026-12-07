@@ -1521,6 +1521,56 @@ class BulkCases(test_deletion.DeletionFixture):
                                       " WHERE request_id=%s", (identity,)), [(1000, 1)])
 
 
+    def test_BULK_1_thousand_real_payloads_stay_served_through_retry_and_restart_until_due(self):
+        """Evidence 1.79 BULK-1's first deletion with 1,000 captured events (real payloads, sealed
+        and stored by capture): confirmed by plan selection, retried and restarted before it is
+        due, it stays scheduled and every target stays readable with its text; at execute_at one
+        barrier covers all 1,000. The plan selects by a fixture tag added to the captured rows."""
+        from upms import authz, capture
+
+        scope, owner = self.ids["scope"], self.ids["owner"]
+        texts = {}
+        for number in range(1000):
+            text = f"Bulk synthetic payload {number} {new_id()}."
+            receipt = capture.capture_direct(self.inst.committer, self.inst.store, principal=owner,
+                                             request_id=new_id(), scope=scope, text=text.encode())
+            self.assertEqual(receipt.outcome, "committed")
+            texts[receipt.result["revision_id"]] = text
+        refs = sorted(texts)
+        self.sql("UPDATE canonical.record SET restriction_tags = restriction_tags || ARRAY['bulk_payload']"
+                 " WHERE revision_id = ANY(%s)", (refs,))
+
+        def served(conn):
+            missing = []
+            for ref in refs:
+                out = self.expand(conn, revision=ref, detail="full")
+                if texts[ref] not in (out.get("content") or ""):
+                    missing.append(ref)
+            return missing
+
+        with patch.dict(authz.TAG_SEMANTICS, {"bulk_payload": lambda _: True}):
+            conn = self.connection("cli")
+            token, items, _ = self.preview({"scope": scope, "tag": "bulk_payload"}, conn)
+            self.assertEqual({item["revision_id"] for item in items if item["effect"] == "target"}, set(refs))
+            request = new_id()
+            result = self.envelope(self.confirm(token, conn, request))["result"]
+            identity = result["deletion_id"]
+            self.assertEqual(result["status"], "scheduled")
+            again = self.envelope(self.confirm(token, self.connection("cli"), request))["result"]
+            self.assertEqual((again["deletion_id"], again["execute_at"]), (identity, result["execute_at"]))
+            self.restart()
+            self.inst.purge.tick()
+            self.inst.purge._execute(identity)
+            self.assertEqual(self.state_of(identity), "scheduled")
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.tombstone WHERE request_id=%s",
+                                      (identity,)), [(0,)])
+            self.assertEqual(served(self.connection("cli")), [], "a scheduled bulk target was not served")
+            self.sql("UPDATE canonical.deletion SET execute_at=clock_timestamp()-interval '1 minute'"
+                     " WHERE deletion_id=%s", (identity,))
+            self.inst.purge._execute(identity)
+            self.assertEqual(self.sql("SELECT count(*), count(DISTINCT commit_position) FROM canonical.tombstone"
+                                      " WHERE request_id=%s", (identity,)), [(1000, 1)])
+
     def test_BULK_1_explicit_whole_readable_scope_of_five_waits(self):
         targets = [self.direct(f"Whole-scope synthetic fixture {index}.") for index in range(5)]
         receipt = self.drop(targets, self.connection("cli"))

@@ -473,6 +473,12 @@ class Connection:
             pending = self.daemon.instance.restore_pending
             if op == "hostcheck":
                 return {"id": rid, "result": fn(self, args)}
+            if op != "ping":
+                # An admitted connection is served only while the registry stays this code's
+                # (D4 §5.4: an unknown version is never read; F-S16CM2-06). A write rechecks
+                # again inside its commit transaction (logged.py).
+                with psycopg.connect(inst.core_conninfo, autocommit=True) as registry:
+                    migrate.require_current(registry)
             if pending is not None and op not in ("status", "restore_acknowledge", "restore_attest_continuity"):
                 with reads.read_snapshot(self.daemon.instance.core_conninfo) as conn:
                     status = restore_status(conn, self.daemon.instance.cfg.tenant)

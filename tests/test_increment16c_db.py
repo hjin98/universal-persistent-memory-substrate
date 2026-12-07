@@ -626,6 +626,54 @@ class Reserve(BatchFixture):
         self.assertEqual([seg.identity for seg in self.catalog()], [incumbent.identity])
         self.assertEqual(self.sql("SELECT segment_id FROM serving.e1_body"), [(incumbent.identity,)])
 
+    def _first_seen_at_bind(self, change):
+        """Plan a rebuild with staged pieces, then make ``change`` after planning's checks passed;
+        bind sees it first (F-S16CM2-04: each late guard alone)."""
+        for _ in range(4):
+            self.put("Bind fixture.")
+        self.build()
+        self.jobs.batch_spans = 1
+        self.jobs.queue(self.scope, new_id())
+        staged = self.run_due(REBUILD)
+        self.assertEqual([s.identity for s in self.catalog(state="building")], [staged.identity])
+        planned, seen = self.jobs.check_purge, []
+
+        def after_planning(conn, scope, tier):
+            planned(conn, scope, tier)
+            if not seen:
+                seen.append(scope)
+                change(scope)
+
+        processing = "SELECT count(*) FROM canonical.processing"
+        before, published = self.sql(processing), [seg.identity for seg in self.catalog()]
+        with patch.object(self.jobs, "check_purge", after_planning):
+            with self.assertRaises(UpmsError) as refused:
+                self.run_due(REBUILD)
+        self.assertEqual(seen, [self.scope])
+        self.assertEqual(self.sql(processing), before, "a job began after its refusal")
+        self.assertEqual([seg.identity for seg in self.catalog()], published)
+        return refused.exception, staged
+
+    def test_F08_disk_refusal_first_seen_at_bind_discards_building_bodies(self):
+        disk = self.inst.committer.disk
+        real, reserve = disk._status, []
+
+        def status(*args, **kwargs):
+            return {"state": "disk_reserve", "headroom_bytes": 0} if reserve else real(*args, **kwargs)
+
+        with patch.object(disk, "_status", side_effect=status):
+            error, _ = self._first_seen_at_bind(lambda scope: reserve.append(scope))
+        self.assertEqual(error.code, "disk_reserve")
+        self.assertFalse(self.catalog(state="building"))
+
+    def test_X27_containment_first_seen_at_bind_issues_no_work(self):
+        contained = self.inst.committer.contained
+        self.addCleanup(contained.pop, self.scope, None)
+        # Restore replay contains a scope while the daemon runs (restore.replay, LoggedOperations.recontain).
+        error, staged = self._first_seen_at_bind(lambda scope: contained.setdefault(scope, 1))
+        self.assertEqual((error.code, error.fields), ("restore_unresolved", {"scope": self.scope}))
+        self.assertEqual([s.identity for s in self.catalog(state="building")], [staged.identity])
+
 
 class Scale(SearchCase):
     def test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads(self):

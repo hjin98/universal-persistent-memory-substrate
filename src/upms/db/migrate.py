@@ -23,6 +23,7 @@ operator); ``upmsd`` itself only checks the version at start.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 from dataclasses import dataclass, field
 from importlib import resources
@@ -55,11 +56,18 @@ class Migration:
         return (self.batch_identity or "").encode("utf-8")
 
     def digest(self) -> str:
-        definition = self.definition()
-        if self.maintenance_sql is not None:
-            maintenance = (self.maintenance_sql, self.maintenance_guard or "", str(self.maintenance_on_upgrade_only))
-            definition += ("\0" + "\0".join(maintenance)).encode("utf-8")
-        return hashlib.sha256(definition).hexdigest()
+        return _digest(self)
+
+
+@functools.cache
+def _digest(m: Migration) -> str:
+    """A step's registry digest; its definition is fixed for the life of the process, and every
+    request rechecks the registry (daemon.Connection.handle)."""
+    definition = m.definition()
+    if m.maintenance_sql is not None:
+        maintenance = (m.maintenance_sql, m.maintenance_guard or "", str(m.maintenance_on_upgrade_only))
+        definition += ("\0" + "\0".join(maintenance)).encode("utf-8")
+    return hashlib.sha256(definition).hexdigest()
 
 
 _CATALOGUE_REWRITE_READY = """

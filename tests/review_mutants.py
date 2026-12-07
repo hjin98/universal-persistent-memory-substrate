@@ -8346,3 +8346,229 @@ MUTANTS += [
        '" AND %s::text IS NOT NULL", (tenant, scope, PROCESSOR)).fetchone()')],
      ["test_V15_each_unbound_processor_has_zero_input_while_the_other_runs"]),
 ]
+
+# Closure evidence after the second merged-tip review (F-S16CM2-03 to -05). X24 and CM-2 are planted
+# past the internal consumer and with delivery intact; each late guard is staged alone against a test
+# that reaches only it; BK-6 blocks capture only after a verified success then a failed attempt.
+MUTANTS += [
+    ("c16cm2_x24_wire_omits_integrity", "X24 every exact item states source_integrity on the wire (omitted"
+     " after the last internal use)",
+     "upms/search.py",
+     [('        "items": items,\n        "absence": ABSENCE if absent else None,',
+       '        "items": [{**item, "exact_facts": {key: value for key, value in item["exact_facts"].items()\n'
+       '                                           if key != "source_integrity"}} for item in items],\n'
+       '        "absence": ABSENCE if absent else None,')],
+     ["test_X24_search_uses_the_memory_result_shape_and_resolvable_records"]),
+    ("c16cm2_cm2_stale_eligibility", "CM-2 a repeated search rechecks current tags (eligibility reused from"
+     " the caller's first search of the same spans)",
+     "upms/index.py",
+     [("            readable.update(authz.readable_revisions(conn, caller, fresh))",
+       "            readable.update(globals().setdefault(\"_STALE\", {}).setdefault(\n"
+       "                (repr(caller), frozenset(fresh)), authz.readable_revisions(conn, caller, fresh)))")],
+     ["test_CM_2_repeated_search_resends_after_restart_and_rechecks_current_tags"]),
+    ("c16cm2_reserve_bind_only", "F-08 a disk refusal first seen at bind reclaims staged bodies (bind handler"
+     " only)",
+     "upms/index_jobs.py",
+     [('            return self.committer.internal(bind)\n        except UpmsError as error:\n'
+       '            if error.code == "disk_reserve":\n'
+       '                self.committer.internal(lambda txn: self.discard_batch(txn, scope, tier))\n            raise',
+       '            return self.committer.internal(bind)\n        except UpmsError:\n            raise')],
+     ["test_F08_disk_refusal_first_seen_at_bind_discards_building_bodies"]),
+    ("c16cm2_containment_bind_only", "X27 containment first seen at bind issues no work (bind check only)",
+     "upms/index_jobs.py",
+     [("            self.committer.check_open(scope)\n            self.check_purge(c, scope, tier)",
+       "            self.check_purge(c, scope, tier)")],
+     ["test_X27_containment_first_seen_at_bind_issues_no_work"]),
+    ("c16cm2_min_position_early_only", "POS-1 a floor beyond the head is refused before execution, with the"
+     " head as reached (pre-execution check only)",
+     "upms/search.py",
+     [("                if floor.position > reached:\n", "                if False:\n")],
+     ["test_X7_each_reached_refusal_fits_the_reference_token_envelope"]),
+    ("c16cm2_min_position_late_only", "POS-1 a floor at or below the head that a budget-limited execution"
+     " does not reach is refused (post-execution check only)",
+     "upms/search.py",
+     [("            if floor is not None and floor.position > reached:\n", "            if False:\n")],
+     ["test_POS_1_committed_delta_position_must_actually_be_reached",
+      "test_X7_each_reached_refusal_fits_the_reference_token_envelope"]),
+    ("c16cm2_bk6_capture_blocked_after_post_success_failure", "BK-6 capture is acknowledged under every"
+     " warned state (blocked only after a verified success and a failed attempt)",
+     "upms/daemon.py",
+     [("    def op_capture_direct(self, args: dict) -> dict:\n        inst = self.daemon.instance\n",
+       "    def op_capture_direct(self, args: dict) -> dict:\n        inst = self.daemon.instance\n"
+       "        with reads.read_snapshot(inst.core_conninfo) as fixture:\n"
+       "            if backup.protection(fixture, inst.cfg.tenant)[\"warnings\"] == [\"last_attempt_failed\"]:\n"
+       "                raise UpmsError(\"disk_reserve\")\n")],
+     ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
+]
+
+# The S-9 write tap's own parser and inventory (F-S16CM2-01, -02): each rule the unit tests state.
+_TAP = "../tests/write_tap.py"
+MUTANTS += [
+    ("tap_unknown_return_not_scanned", "S-9 a decoded file write with an unknown return is scanned", _TAP,
+     [('        if value == "?":\n            self.c["unknown_returns"] += 1\n',
+       '        if value == "?":\n            self.c["unknown_returns"] += 1\n            return\n')],
+     ["test_unknown_return_is_scanned_not_skipped", "test_resumed_unknown_return_after_interleaving_is_scanned"]),
+    ("tap_error_return_not_scanned", "S-9 a failed write's buffer is still scanned", _TAP,
+     [('            self.c["error_returns"] += 1\n', '            self.c["error_returns"] += 1\n            return\n')],
+     ["test_error_return_is_still_scanned"]),
+    ("tap_any_exit_is_killed_at_entry", "S-9 only a bare entry ended by SIGKILL is killed at entry", _TAP,
+     [('self.c["killed_at_entry" if life == "killed by SIGKILL" else "unresolved_interruptions"] += 1',
+       'self.c["killed_at_entry"] += 1')],
+     ["test_bare_entry_then_normal_exit_is_unresolved", "test_unfamiliar_kill_spelling_fails",
+      "test_bare_entry_at_end_of_trace_is_unresolved"]),
+    ("tap_pending_survives_task_exit", "S-9 a task's pending call ends with the task", _TAP,
+     [("            else:\n                self._resolve(pid, life[1])\n",
+       "            else:\n                pass\n")],
+     ["test_a_reused_pid_cannot_credit_an_earlier_tasks_entry", "test_bare_entry_then_sigkill_is_killed_at_entry",
+      "test_unfinished_file_write_at_a_kill_is_scanned"]),
+    ("tap_unmatched_resume_accepted", "S-9 a resume without its pending call fails", _TAP,
+     [('                self._odd("unmatched_resumes", "unmatched resume", line)\n                return\n',
+       '                return\n')],
+     ["test_unmatched_resume_fails"]),
+    ("tap_unknown_line_ignored", "S-9 any unrecognised line fails the tap", _TAP,
+     [('            self._odd("unrecognized_lines", "call", line)\n', '')],
+     ["test_any_other_line_fails"]),
+    ("tap_truncation_accepted", "S-9 a truncated buffer is incomplete", _TAP,
+     [('        return data, m[2] is None and len(data) == int(m[3])', '        return data, True')],
+     ["test_truncated_string_is_incomplete"]),
+    ("tap_abbreviated_iovec_accepted", "S-9 an elided iovec array is incomplete", _TAP,
+     [('    abbreviated = re.search(r", \\.\\.\\.\\]", args) is not None', '    abbreviated = False')],
+     ["test_writev_marker_across_iovecs_and_abbreviated_array"]),
+    ("tap_split_marker_missed", "S-9 a marker split across one task's writes to a file is found", _TAP,
+     [('        self.tails[key] = joined[-self.overlap:] if self.overlap else b""',
+       '        self.tails[key] = b""')],
+     ["test_marker_split_across_two_writes_of_one_task"]),
+    ("tap_device_writes_unparsed", "S-9 a device node's decorated descriptor is a write the tap parses", _TAP,
+     [('(?:<(?:char|block) \\d+:\\d+>)?>', '>')],
+     ["test_device_node_decoration_is_a_file_write"]),
+    ("tap_stale_marker_unchecked", "S-9 every marker-shaped literal in a fixture is declared", _TAP,
+     [('                     for value in sorted(literals) if MARKER_SHAPE.match(value) and value not in declared]',
+       '                     for value in sorted(literals) if False]')],
+     ["test_an_undeclared_marker_literal_is_reported"]),
+    ("tap_missing_marker_unchecked", "S-9 every declared marker occurs in its fixture", _TAP,
+     [('for value in declared if value not in text]', 'for value in declared if False]')],
+     ["test_a_declared_marker_absent_from_its_fixture_is_reported"]),
+    ("tap_lower_case_not_scanned", "S-9 markers are also scanned in lower case", _TAP,
+     [('    out = {v.encode() for v in values} | {v.lower().encode() for v in values}',
+       '    out = {v.encode() for v in values}')],
+     ["test_every_marker_also_scanned_in_lower_case"]),
+]
+
+# Closure replants (F-S16CM2 attribution gaps): each tuple violates the claim its intended test states, keeping
+# every earlier step intact (designs in .dev/wip/i16c/closure/mut/replants_proposal.md; BK-5 twins are single-file
+# data-layer forms because the runner applies one tuple's edits to one file).
+MUTANTS += [
+    ('c16cm2_exposure_unsent_ignored',
+     'T63/X26: a committed release whose send has not begun still exposes the session to what it released',
+     'upms/capture.py',
+     [('"  FROM canonical.release l WHERE l.tenant_id = %s AND l.release_id = ANY(%s))",',
+    '"  FROM canonical.release l WHERE l.tenant_id = %s AND l.release_id = ANY(%s)"\n'
+    '        "  AND NOT EXISTS (SELECT 1 FROM canonical.release_right rr WHERE rr.release_id = l.release_id"\n'
+    '        "   AND rr.state = \'committed\'))",')],
+     ['test_T63_X26_unsent_committed_release_taints_later_write_only']),
+    ('c16cm2_s5_label_copy_in_registry_row',
+     'S-5: the registry label is stored only sealed (a plaintext copy beside the sealed value)',
+     'upms/coordination.py',
+     [('"payload_bytes": payload_bytes, "sealed": txn.seal(key_id, scope, "registry", doc)})',
+    '"payload_bytes": payload_bytes, "sealed": txn.seal(key_id, scope, "registry", doc),\n'
+    '        "curated_by": label})')],
+     ['test_S5_S9_mixed_workload_storage_and_interrupted_rewrite']),
+    ("c16cm2_fallback_query_analysis_is_zh",
+     "T60 und queries carry a fallback (trigram) analysis, so Korean fallback spans can be matched",
+     "upms/analyzer.py",
+     [('        return tuple(analyze(text, tag) for tag in ("en", "zh-Hans", "und"))',
+       '        return tuple(analyze(text, tag) for tag in ("en", "zh-Hans", "zh-Hans"))')],
+     ["test_T60_serves_korean_fallback_and_und_union"]),
+    ('c16cm2_continuation_overlaps_last_item', 'T165/PG-1: a continuation pages on from where the last page ended (no overlap)',
+     'upms/search.py', [('        next_e, next_s = e0 + len(exact), s0 + len(props)\n',
+                         '        next_e, next_s = e0 + (len(exact) - 1 if len(exact) > 1 else len(exact)), s0 + len(props)\n')],
+     ['test_T165_pages_continue_and_totals_hold']),
+    ('c16cm2_rebuild_in_sweep_unguarded', 'F-04: requested rebuild work cannot take the sweep lane (lane choice and begin refusal both removed)', 'upms/index_jobs.py',
+     [('            return [oldest] if oldest is not None else []',
+       '            return next(([job] for job in work if job["requested"]), [oldest] if oldest is '
+       'not None else [])'),
+      ('if sweep and mode == REBUILD and (serving or not published and tier != "A"):',
+       'if False:')],
+     ['test_F04_and_F09_real_sweep_favors_uncovered_and_counts_window']),
+    ("c16cm2_bk5_early_exit_unguarded", "BK-5 a finite provider copy stays until its stated deadline",
+     "upms/backup.py",
+     [('if due is None or due > _now() or s["may_exist"] or s.get("exit_basis") != s["state"]:',
+       'if due is None or s["may_exist"] or s.get("exit_basis") != s["state"]:'),
+      ('"attempt": r[13], "off_machine": r[14], "rotation_due": r[15], "exit_basis": r[16]} for r in rows]',
+       '"attempt": r[13], "off_machine": r[14],\n'
+       '                 "rotation_due": None if r[15] is None else r[15] - _dt.timedelta(days=2),\n'
+       '                 "exit_basis": r[16]} for r in rows]')],
+     ["test_BK5_managed_copy_exits_compose_for_one_deletion"]),
+    ("c16cm2_bk5_unknown_exit_unguarded", "BK-5 an unknown-retention copy stays until attested",
+     "upms/backup.py",
+     [('if due is None or due > _now() or s["may_exist"] or s.get("exit_basis") != s["state"]:',
+       'if s["may_exist"] or s.get("exit_basis") != s["state"]:'),
+      ('"attempt": r[13], "off_machine": r[14], "rotation_due": r[15], "exit_basis": r[16]} for r in rows]',
+       '"attempt": r[13], "off_machine": r[14],\n'
+       '                 "rotation_due": r[15] if r[15] is not None else _dt.datetime.min.replace(tzinfo=_dt.timezone.utc),\n'
+       '                 "exit_basis": r[16]} for r in rows]')],
+     ["test_BK5_managed_copy_exits_compose_for_one_deletion"]),
+    ("c16cm2_x21_native_hub_yield", "X21: hub lines reusing retrieval's share yield before a hit (native sizes, no injected size)",
+     "upms/overview.py",
+     [("            if end > max(quota_end, checkpoint_end) and hit_end > hit_start:\n                end -= 1\n                continue\n",
+       "")],
+     ["test_X21_native_overflow_drops_reused_hub_lines_and_the_continuation_resumes_them"]),
+]
+
+# W6 closure replants (F-S16CM2-04): older labels whose anchors went stale or were re-anchored into a weaker,
+# equivalent form; each new label restates the original claim at the current code (designs and reasons in
+# .dev/wip/i16c/closure/mut/w6_dispositions.md). The old tuples stay as recorded.
+MUTANTS += [
+    ("c16cm2_w6_snapshot_refreshes_catalog", "T144: refreshing the catalog from a fresh connection would mix snapshots",
+     "upms/index.py",
+     [("        assigned, delta = coverage(spans, self.segments, plan.version, include_incompatible=True)\n",
+       "        with psycopg.connect(self.conn.info.dsn) as fresh:\n"
+       "            self.segments = published(fresh, self.tenant, self.scope)\n"
+       "        assigned, delta = coverage(spans, self.segments, plan.version, include_incompatible=True)\n")],
+     ["test_T144_evaluation_keeps_the_pinned_catalog_after_rebuild"]),
+    ("c16cm2_w6_reuse_other_version", "T146: changed-version metadata takes the explicit analyzer fallback (both guards)",
+     "upms/index.py", [('            if segment.version != plan.version:\n                return scan(rows, "analyzer_version")\n', '            if False:\n                return scan(rows, "analyzer_version")\n'), ('            if segment.version != plan.version:\n                out.segments', '            if False:\n                out.segments')],
+     ["test_T146_wrong_version_is_scanned_under_current_analyzer"]),
+    ("c16cm2_w6_authenticated_old_version_prunes", "T146: valid incompatible ciphertext cannot prune (both guards)",
+     "upms/index.py", [('            if segment.version != plan.version:\n                return scan(rows, "analyzer_version")\n', '            if False:\n                return scan(rows, "analyzer_version")\n'), ('            if segment.version != plan.version:\n                out.segments', '            if False:\n                out.segments')],
+     ["test_T146_authenticated_incompatible_segment_cannot_prune"]),
+    ("c16cm2_w6_checkpoint_unobserved_A", "I-72: direct checkpoints without an observed typed input are R",
+     "upms/capture.py",
+     [('    cls = "M" if agent else "A" if arguments.get("typed_at_prompt") is True else "R"\n',
+       '    cls = "M" if agent else "A"\n')],
+     ["test_checkpoint_direct_R_and_no_exposure", "test_CLI_set_and_explain_grant_and_save_checkpoint"]),
+    ("c16cm2_w6_eligibility_unbounded", "N-4: fixing eligibility stops at the checkpoint (per-batch stop)",
+     "upms/index.py",
+     [("        for start in range(0, len(spans), 2048):\n            if stop is not None and (reason := stop()) is not None:\n",
+       "        for start in range(0, len(spans), 2048):\n            if False:\n")],
+     ["test_R3_N4_fixing_eligibility_stops_at_the_checkpoint"]),
+    ("c16cm2_w6_e2_via_original", "SC-I10AC-01: declared and referent atoms keep the declaration route value",
+     "upms/e2.py",
+     [('{"tag": "tag", "declared": "declaration", "referent": "declaration"}.get(atom.kind, "extraction")',
+       '{"tag": "tag", "declared": "original", "referent": "original"}.get(atom.kind, "extraction")')],
+     ["test_T142_exact_E2_provenance_values_and_reference"]),
+    ("c16cm2_w6_reached_before_read", "R16-1: a scope is reached once a vector is read, not when its rows are opened",
+     "upms/search.py",
+     [("                        for locator, score in segment_rows:\n",
+       "                        reached.add(scope)\n                        for locator, score in segment_rows:\n")],
+     ["test_R16_1_a_segment_that_fails_while_read_leaves_later_windows_unevaluated"]),
+    ("c16cm2_w6_position_uses_commit_head", "POS-1: committed data still has to be scanned (reached, not the head)",
+     "upms/search.py",
+     [("            reached = outcome.position if outcome.reached is None else outcome.reached\n",
+       "            reached = outcome.position\n")],
+     ["test_POS_1_committed_delta_position_must_actually_be_reached"]),
+    ("c16cm2_w6_auth_per_span", "Search: authorize each revision once in the read snapshot (per-span scalar checks)",
+     "upms/index.py",
+     [("            fresh = {s.revision for s in batch} - checked\n", "            fresh = [s.revision for s in batch]\n"),
+      ("            readable.update(authz.readable_revisions(conn, caller, fresh))\n",
+       "            readable.update(ref for ref in fresh if authz.readable(conn, caller, ref))\n")],
+     ["test_F01_F02_two_thousand_spans_have_bounded_query_and_arrival_reads"]),
+    ("c16cm2_w6_merge_last_only", "T145: a merge indexes both adjacent pieces (re-run against the coverage assertion)",
+     "upms/index_jobs.py", [('assigned, _ = index.coverage(spans, carry)', 'assigned, _ = index.coverage(spans, carry[-1:])')], ["test_T145_merge_uses_all_surviving_inputs"]),
+    ("c16cm2_w6_exception_keeps_worker_leases", "S-1: unwound key-bearing frames are released before blocked cleanup",
+     "upms/worker.py", [('        if error is not None:\n            _release_failure_frames(error)\n', '')],
+     ["test_S1_an_exception_escaping_seal_releases_its_frames_before_blocked_cleanup"]),
+    ("c16cm2_w6_barrier_quota", "N-1: a replacement at quota is refused at step 1, before staging",
+     "upms/lifecycle.py", [('            capture._quota(conn, scope, payload_bytes)\n', '')],
+     ["test_C01_replacement_refused_unlogged_but_restrictions_apply_at_quota"]),
+]

@@ -591,8 +591,10 @@ native_put = backup_worker.Remote.put
 def corrupt_first(self, src, name):
     global first
     native_put(self, src, name)
-    if first:
+    again = root / 'corrupt-next'
+    if first or again.is_file():
         first = False
+        again.unlink(missing_ok=True)
         with (Path(sys.argv[3]) / name).open('r+b') as archive:
             original = archive.read(1)
             archive.seek(0)
@@ -699,6 +701,18 @@ with off_machine_stand_in():
             self.assertIsNone(failed["newest_verified_off_machine"])
             self.assertTrue(failed["targets"][0]["configured"])
             self.assertFalse(failed["targets"][0]["effective"])
+            [good] = client.call("backup_run", target=target)["outcomes"]
+            self.assertEqual(good["state"], "current")
+            healthy = witnesses(client, known, [], None)
+            # A failure after a verified success (F-S16CM2-05): only the attempt warning shows, the
+            # verified copy stays newest and effective, and reads and captures still work.
+            (self.root / "corrupt-next").touch()
+            [after] = client.call("backup_run", target=target)["outcomes"]
+            self.assertEqual((after["state"], after["failure"]), ("failed", "verification_failed"))
+            later = witnesses(client, known, ["last_attempt_failed"],
+                              "Backup: last archive attempt failed; see upms backup status")
+            self.assertEqual(later["newest_verified_off_machine"], healthy["newest_verified_off_machine"])
+            self.assertTrue(later["targets"][0]["effective"] and later["targets"][0]["verified_off_machine"])
             [good] = client.call("backup_run", target=target)["outcomes"]
             self.assertEqual(good["state"], "current")
             healthy = witnesses(client, known, [], None)

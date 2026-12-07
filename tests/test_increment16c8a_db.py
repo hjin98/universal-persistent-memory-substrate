@@ -813,6 +813,28 @@ class DeliveryAndCoverage(SearchCase):
         print(f"T148/T167 development residual: elapsed_ns clean={clean_ns} hidden_complete={hidden_ns}"
               f" injected_cut={cut_ns}; simulated_clock_delta_s={now[0]}; budget_s={search.WORK_BUDGET};"
               " status=complete,complete,budget_limited", flush=True)
+        # Evidence 1.79 T148/T167 case B: the status difference is recorded as the measured
+        # timing-and-resource residual. A run that names a record directory keeps it there.
+        where = os.environ.get("UPMS_RESIDUAL_RECORDS")
+        if where:
+            record = {
+                "case": "T148/T167", "spec": "evidence 1.79 case A and case B", "written_at":
+                datetime.now(timezone.utc).isoformat(), "worlds": [
+                    {"world": "clean", "hidden_matching_records": 0, "status": clean["status"],
+                     "elapsed_ns": clean_ns, "coverage": before["coverage"]},
+                    {"world": "hidden, same resource outcome", "hidden_matching_records": 1,
+                     "status": ordinary["status"], "elapsed_ns": hidden_ns, "coverage": after["coverage"]},
+                    {"world": "hidden, resource-outcome boundary (injected clock)", "hidden_matching_records": 1,
+                     "status": limited["status"], "elapsed_ns": cut_ns,
+                     "events": report["coverage"]["execution"]["events"]}],
+                "residual": {"status_difference": [clean["status"], limited["status"]],
+                             "simulated_clock_delta_s": now[0], "work_budget_s": search.WORK_BUDGET,
+                             "elapsed_ns_difference_hidden_minus_clean": hidden_ns - clean_ns,
+                             "note": "development machine timing; no constant-time claim (C-7.2-2)"},
+                "scope_note": [clean["scope_note"], ordinary["scope_note"], limited["scope_note"]]}
+            path = Path(where) / f"T148_T167_residual_{new_id()}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record, indent=1, sort_keys=True, default=str) + "\n")
 
 
 class StorageBoundaries(SearchCase):

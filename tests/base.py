@@ -49,6 +49,12 @@ class DbCase(unittest.TestCase):
         cls.super_dsn = c.conninfo(cls.dbname)
         cls.core_dsn = c.conninfo(cls.dbname, "upms_core")
         cls.worker_dsn = c.conninfo(cls.dbname, "upms_worker")
+        cls.prepare_schema()
+
+    @classmethod
+    def prepare_schema(cls) -> None:
+        """Bring the new database to the schema the class serves on; an upgrade test starts it
+        from an older registry instead."""
         if cls.migrate_on_setup:
             migrate.migrate(cls.super_dsn)
 
