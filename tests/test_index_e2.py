@@ -627,6 +627,7 @@ class StructuralReadiness(Integration):
         # Recreate incomplete legacy provenance and verify that migration refuses it atomically.
         self.sql("UPDATE canonical.record SET source_classes = ARRAY['M'] WHERE revision_id = %s", (revision,))
         self.sql("DELETE FROM upms_migration.record WHERE version = 10")
+        self.inst.release_serving()        # the server stops for the upgrade (F-S16CM3-01)
         with self.assertRaisesRegex(psycopg.errors.CheckViolation, "Rebuild the database and re-add the renderings"):
             migrate.migrate(self.super_dsn)
         self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (revision,)),
@@ -636,6 +637,7 @@ class StructuralReadiness(Integration):
         # Restore the valid fixture and exercise readiness invalidation independently of the guard.
         self.sql("UPDATE canonical.record SET source_classes = ARRAY['M','R'] WHERE revision_id = %s", (revision,))
         self.assertEqual(migrate.migrate(self.super_dsn).applied, [10])
+        self.inst.hold_serving()
         state = self.ok(cli_conn, "status")
         self.assertEqual((state["e1"], state["e2"]), ({self.scope: "published"}, {self.scope: "unavailable"}))
         self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (revision,)),

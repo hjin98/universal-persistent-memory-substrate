@@ -219,7 +219,7 @@ class CopiedLogCommand(test_restore_assembly.ProcessFixture, unittest.TestCase):
             self.assertTrue(any(rid in line and start in line for line in lines), "expand omitted the restore interval")
 
 
-    def test_BK4_contained_capture_after_bk3_acknowledgment_is_served_by_search(self):
+    def test_BK4_contained_capture_after_bk3_acknowledgment_is_served_by_expand_and_search_states_no_absence(self):
         """Evidence 1.79 BK-4 witness 6 on BK-3's trajectory: archive A alone, no surviving log, the
         owner acknowledges the unproven restore; the owner's direct entry then captures in the contained
         scope, tagging is deferred (the spans stay und), and E0 (the canonical tables, D4 §9.2) serves

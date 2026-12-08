@@ -25,6 +25,7 @@ from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.index_jobs import APPEND, REBUILD
 
+from . import write_tap
 from . import test_increment16c6c_db as prior
 from . import test_daemon, test_restore, test_restore_assembly
 from .base import cluster
@@ -912,6 +913,7 @@ class StorageBoundaries(SearchCase):
         stderr = io.StringIO()
         with redirect_stderr(stderr), patch.object(model, "passage", return_value=vector):
             revision = self.capture_text(f"部署 {marker} deployment `ZirconKernel`.")
+            write_tap.register(revision)        # its diagnostics oracle below; under the S-9 tap too
             self.build()
             self.build(tier="A")
             self.inst.projection.drain_ready(128)

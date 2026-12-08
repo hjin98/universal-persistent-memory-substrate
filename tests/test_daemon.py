@@ -75,6 +75,7 @@ class DaemonCase(DbCase):
         cls.kms.put_secret(LOG_KEY_SECRET, os.urandom(32))
         cls.inst = daemon.Instance(cls.cfg, core_conninfo=cls.core_dsn, kms=cls.kms, sizer=cls.sizer)
         use_synchronous_disk_sample(cls.inst)
+        cls.inst.hold_serving()              # what Instance.start does first (F-S16CM3-01)
         cls.inst.committer.acquire()
         cls.ids = credentials.provision(cls.inst.committer, cls.kms, cls.inst.places, quota_bytes=1 << 30)
         cls.inst.authenticator.start(cls.inst.places)

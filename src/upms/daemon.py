@@ -168,6 +168,11 @@ class Instance:
                                            allowance=cfg.task_content_ref, engine_ms=cfg.task_engine_ms)
                          if sizer is not None else None)
         self.payload_repairs: dict[str, str] = {}
+        # The serving session (migrate.serve): the migration lock held shared while this instance
+        # serves (F-S16CM3-01). Every request, hello and canonical commit checks it first.
+        self._serving: psycopg.Connection | None = None
+        self._serving_mutex = threading.Lock()
+        self.committer.serving_check = self.require_serving
         self._recover_payloads = True
         self.restore_pending = None
         self.restored = False
@@ -177,11 +182,51 @@ class Instance:
         """The token key (§5.1), provisioned before this instance starts."""
         return self._server_key if self._server_key is not None else credentials.server_key(self.kms)
 
+    def require_serving(self) -> None:
+        """D4 §5.4 at the serving boundary: the serving session still holds the migration lock and
+        its registry is this code's. A lost session is never reacquired: ``fenced`` from then on."""
+        with self._serving_mutex:
+            conn = self._serving
+            if conn is None or conn.closed:
+                raise UpmsError("fenced")
+            try:
+                migrate.require_current(conn)
+            except psycopg.Error:
+                conn.close()
+                raise UpmsError("fenced") from None
+
     def start(self) -> None:
         if hasattr(self.committer, "label_model"):
             self.committer.label_model.get()
+        # A start that left a restore pending keeps its serving session; the restore's opening
+        # starts again under the same session (its registry checked once more by ``require_serving``).
+        held = self._serving is not None and not self._serving.closed
+        if held:
+            self.require_serving()
+        else:
+            self.hold_serving()
+        try:
+            self._start()
+        except BaseException:
+            if not held:
+                self.release_serving()
+            raise
+
+    def hold_serving(self) -> None:
+        """§5.4: no migration runs while this instance serves; the registry is checked under the lock."""
+        with self._serving_mutex:
+            if self._serving is not None and not self._serving.closed:
+                raise UpmsError("fenced")             # one serving session per instance
+            self._serving = migrate.serve(self.core_conninfo)
+
+    def release_serving(self) -> None:
+        """End the serving session (the instance stops serving; a migration may then run)."""
+        with self._serving_mutex:
+            if self._serving is not None:
+                self._serving.close()
+
+    def _start(self) -> None:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
-            migrate.require_current(c)                   # §5.4: upmsd only checks the version
             pending = c.execute("SELECT restore_id, state FROM upms_meta.restore_state WHERE tenant_id = %s"
                                 " AND state <> 'open' ORDER BY started_at DESC LIMIT 1",
                                 (self.cfg.tenant,)).fetchone()
@@ -332,6 +377,7 @@ class Instance:
         self.index_jobs.segment_cache.close()
         self.committer.key_cache.close()
         self.committer.close()
+        self.release_serving()
 
 
 # ------------------------------------------------------------------ peers
@@ -413,6 +459,7 @@ class Connection:
     def hello(self, frame: dict) -> dict:
         """Authenticate both credentials, or ``unauthenticated`` and nothing else."""
         inst = self.daemon.instance
+        inst.require_serving()          # before any credential or canonical read (F-S16CM3-01)
         if frame.get("op") == "indexer_hello":
             return self._indexer_hello(frame)
         try:
@@ -471,14 +518,13 @@ class Connection:
                     raise UpmsError("forbidden", reason="reauthentication_required")
                 raise UpmsError("forbidden", reason="transmitter")
             pending = self.daemon.instance.restore_pending
+            if op != "ping":
+                # An admitted connection is served only while the serving session holds the
+                # migration lock and the registry stays this code's (D4 §5.4: an unknown version is
+                # never read; F-S16CM2-06, F-S16CM3-01). ``ping`` reads only in-process state.
+                inst.require_serving()
             if op == "hostcheck":
                 return {"id": rid, "result": fn(self, args)}
-            if op != "ping":
-                # An admitted connection is served only while the registry stays this code's
-                # (D4 §5.4: an unknown version is never read; F-S16CM2-06). A write rechecks
-                # again inside its commit transaction (logged.py).
-                with psycopg.connect(inst.core_conninfo, autocommit=True) as registry:
-                    migrate.require_current(registry)
             if pending is not None and op not in ("status", "restore_acknowledge", "restore_attest_continuity"):
                 with reads.read_snapshot(self.daemon.instance.core_conninfo) as conn:
                     status = restore_status(conn, self.daemon.instance.cfg.tenant)

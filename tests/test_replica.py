@@ -211,11 +211,13 @@ class ReplicaFixture(ReplicaDbCase):
                                     sizer=refsize.StandInTokens(), replica=core, failpoints=failures)
         use_synchronous_disk_sample(self.inst)
         if provision:
+            self.inst.hold_serving()          # provisioning commits as the serving instance would
             self.inst.committer.acquire()
             self.ids = credentials.provision(self.inst.committer, self.kms, self.inst.places, quota_bytes=1 << 30)
             config.apply(self.inst.committer, self.cfg, owner=self.ids["owner"],
                          transmitter=self.ids["services"]["cli"], request_id=new_id())
             self.inst.committer.close()
+            self.inst.release_serving()
             self.secrets = {name: credentials.read_credential(self.inst.places.path(name)).hex()
                             for name in ("owner", "mcp", "cli")}
         self.inst.start()

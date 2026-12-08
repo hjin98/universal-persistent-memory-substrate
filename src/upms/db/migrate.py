@@ -19,7 +19,16 @@ trusted. Two kinds exist:
   or history row is dropped and no erased byte is restored (T16 part a).
 
 Migrations run as the cluster's bootstrap superuser (``upms init`` or the
-operator); ``upmsd`` itself only checks the version at start.
+operator), never while ``upmsd`` serves the database (F-S16CM3-01). The two are
+excluded by one advisory lock: a migration holds it exclusively for its whole
+run, and a serving ``upmsd`` holds it shared on a dedicated session from before
+its admission check until it stops (``serve``). A migration refuses while a
+server holds it; a server refuses to start while a migration holds it. While
+that session lives no supported migration can commit, so every snapshot,
+release and background write of the server reads this code's schema. The
+server proves the session alive, and the registry current on it, before every
+request, hello and canonical commit; a lost session is never reacquired, so a
+server that lost it refuses every later request and commit with ``fenced``.
 """
 from __future__ import annotations
 
@@ -198,6 +207,32 @@ def require_current(conn: psycopg.Connection,
         version = m.version
 
 
+def _lock_holders(conn: psycopg.Connection, mode: str) -> int:
+    """Sessions of this database holding the migration lock in ``mode``."""
+    return conn.execute(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND mode = %s"
+        " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+        " AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = %s",
+        (mode, _LOCK_KEY)).fetchone()[0]
+
+
+def serve(conninfo: str) -> psycopg.Connection:
+    """A serving session: the migration lock held shared, then the registry checked under it.
+
+    The caller keeps the returned connection open for as long as it serves and closes it to stop.
+    A migration in progress refuses the start (``migration_running``); an incompatible registry
+    refuses it as ``require_current`` does."""
+    conn = psycopg.connect(conninfo, autocommit=True)
+    try:
+        if not conn.execute("SELECT pg_try_advisory_lock_shared(%s)", (_LOCK_KEY,)).fetchone()[0]:
+            raise UpmsError("schema_unsupported", reason="migration_running")
+        require_current(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS, *, hook=None) -> Report:
     """Apply every pending migration in order; resume an interrupted batched one."""
     with psycopg.connect(conninfo, autocommit=True) as conn:
@@ -207,7 +242,12 @@ def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS, *, ho
 def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ...] = MIGRATIONS, *, hook=None) -> Report:
     """Apply migrations on the caller's writable, autocommit admin connection."""
     report = Report()
-    conn.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))
+    if not conn.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,)).fetchone()[0]:
+        # A serving upmsd holds the lock shared: migrating under it is not supported. Another
+        # migration holds it exclusively: wait for it, as before.
+        if _lock_holders(conn, "ShareLock"):
+            raise UpmsError("unsupported_in_slice", reason="migration_while_serving")
+        conn.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))
     try:
         with conn.transaction():
             conn.execute(_BOOTSTRAP)

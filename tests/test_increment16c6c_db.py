@@ -876,10 +876,19 @@ class WorkOwners(BatchFixture):
             hits += 1
             if hits == 2:
                 armed.hit(point)
-        with self.assertRaises(delivery._Injected):
+        # F-S16CM3-01: no migration runs while this instance serves; the registry is left untouched.
+        with self.assertRaises(UpmsError) as refused:
             migrate.migrate(self.super_dsn, migrations, hook=interrupt)
-        self.assertEqual(armed.fired, ["migration.mid_batch"])
+        self.assertEqual(refused.exception.to_dict(),
+                         {"error": "unsupported_in_slice", "reason": "migration_while_serving"})
+        self.assertEqual((hits, self.sql("SELECT count(*) FROM upms_migration.record WHERE version = %s",
+                                         (step,))), (0, [(0,)]))
+        # The server stops serving (its serving session ends); the upgrade is interrupted mid-batch.
+        self.inst.release_serving()
         try:
+            with self.assertRaises(delivery._Injected):
+                migrate.migrate(self.super_dsn, migrations, hook=interrupt)
+            self.assertEqual(armed.fired, ["migration.mid_batch"])
             self.assertEqual(self.sql("SELECT * FROM upms_meta.fixture_resume"), [])
             for completed in (False, True):
                 if completed:
@@ -889,20 +898,24 @@ class WorkOwners(BatchFixture):
                 self.assertEqual(self.sql("SELECT barrier_epoch FROM canonical.epoch WHERE scope_id = %s",
                                           (self.scope,)), epochs)
                 self.assertEqual(self.sql(history_sql, (history_ids,)), history)
-                # D4 §5.4 (F-S16CM2-06): this code does not know the fixture step, so the admitted
-                # connection's reads are refused whether the step is interrupted or complete.
+                # A stopped server serves nothing; this code refuses to start on the unknown step.
                 reply = self.call(self.mcp, "expand", revision=corrected, detail="full")
-                self.assertEqual({k: v for k, v in reply.items() if k != "id"},
+                self.assertEqual({k: v for k, v in reply.items() if k != "id"}, {"error": "fenced"})
+                with self.assertRaises(UpmsError) as start:
+                    self.inst.hold_serving()
+                self.assertEqual(start.exception.to_dict(),
                                  {"error": "schema_unsupported", "schema_version": step,
                                   "code_version": migrate.CODE_VERSION})
-                # A build that knows the step serves only once the step completed.
+                # A build that knows the step starts only once the step completed.
                 with patch.object(migrate.require_current, "__defaults__", (migrations,)):
                     if not completed:
-                        reply = self.call(self.mcp, "expand", revision=corrected, detail="full")
-                        self.assertEqual({k: v for k, v in reply.items() if k != "id"},
+                        with self.assertRaises(UpmsError) as start:
+                            self.inst.hold_serving()
+                        self.assertEqual(start.exception.to_dict(),
                                          {"error": "schema_unsupported", "schema_version": migrate.CODE_VERSION,
                                           "code_version": step, "reason": "migration_pending"})
                         continue
+                    self.inst.hold_serving()
                     for hidden in (restricted, target):
                         self.assertEqual(self.envelope(self.expand(revision=hidden))["error"],
                                          {"error": "not_found_or_unauthorized"})
@@ -912,6 +925,8 @@ class WorkOwners(BatchFixture):
         finally:
             self.sql("DROP TABLE IF EXISTS upms_meta.fixture_resume")
             self.sql("DELETE FROM upms_migration.record WHERE version = %s", (step,))
+            if self.inst._serving is None or self.inst._serving.closed:
+                self.inst.hold_serving()
 
 
 class SegmentPublication(EmbeddingCase):

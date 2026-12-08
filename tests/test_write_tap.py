@@ -192,6 +192,100 @@ class Parser(unittest.TestCase):
                                  check=True, cwd=root).stdout.strip()
             self.assertEqual(out, expected)
 
+    def test_vector_with_an_unread_member_is_incomplete(self):
+        # F-S16CM3-03: strace prints an unreadable member as its address; the call returned only the
+        # first member's count, and the decoded prefix must not pass as the whole submission.
+        line = (f'9 writev({fd()}, [{{iov_base="{hx(MARK)}", iov_len={len(MARK)}}}, '
+                f'{{iov_base=0x10, iov_len=64}}], 2) = {len(MARK)}')
+        c, failed = scan(line)
+        self.assertEqual((c["incomplete_buffers"], c["marker_hits"]), (1, 1))
+        self.assertTrue(failed)
+
+    def test_vector_member_count_must_equal_iovcnt(self):
+        line = f'9 writev({fd()}, [{{iov_base="{hx(b"ab")}", iov_len=2}}], 2) = 2'
+        c, failed = scan(line)
+        self.assertEqual(c["incomplete_buffers"], 1)
+        self.assertTrue(failed)
+        c, failed = scan(f'9 pwritev2({fd()}, [{{iov_base="{hx(b"ab")}", iov_len=2}}], 1, 0, 0) = 2')
+        self.assertEqual((c["incomplete_buffers"], failed), (0, False))
+
+    def test_empty_vector_members_are_complete(self):
+        for empty in ('{iov_base="", iov_len=0}', "{iov_base=0x7ffd1000, iov_len=0}", "{iov_base=NULL, iov_len=0}"):
+            with self.subTest(member=empty):
+                line = f'9 writev({fd()}, [{{iov_base="{hx(b"ab")}", iov_len=2}}, {empty}], 2) = 2'
+                c, failed = scan(line)
+                self.assertEqual((c["incomplete_buffers"], c["unrecognized_lines"], failed), (0, 0, False))
+        c, failed = scan(f'9 writev({fd()}, [], 0) = 0')
+        self.assertEqual((c["incomplete_buffers"], failed), (0, False))
+
+    def test_partly_read_vector_array_is_incomplete(self):
+        for array in (f'[{{iov_base="{hx(b"a")}", iov_len=1}}, ... /* 0x7ffd1010 */]', "0x7ffd1000"):
+            with self.subTest(array=array):
+                c, failed = scan(f'9 writev({fd()}, {array}, 3) = 1')
+                self.assertEqual(c["incomplete_buffers"], 1)
+                self.assertTrue(failed)
+
+    def test_an_unknown_decoration_fails_completed_and_interrupted_alike(self):
+        c, failed = scan(f'9 write(3<weird:[1]>, "{hx(b"x")}", 1) = 1')
+        self.assertEqual((c["unrecognized_lines"], c["nonfile_writes"]), (1, 0))
+        self.assertTrue(failed)
+        c, failed = scan(f'9 write(3<weird:[1]>, "{hx(b"x")}", 1 <unfinished ...>', "9 +++ killed by SIGKILL +++")
+        self.assertEqual((c["unresolved_interruptions"], c["nonfile_interruptions"]), (1, 0))
+        self.assertTrue(failed)
+        c, failed = scan(f'9 write(3<pipe:[7]>, "{hx(b"x")}", 1) = 1')
+        self.assertEqual((c["nonfile_writes"], failed), (1, False))
+
+    def test_a_death_by_a_core_generating_signal_fails(self):
+        # F-S16CM3-04: the tap site leaves traced processes dumpable, so a dump would run the host's
+        # core handler outside the trace; any such death fails the run.
+        for life in ("killed by SIGSEGV", "killed by SIGABRT (core dumped)", "killed by SIGQUIT"):
+            with self.subTest(life=life):
+                c, failed = scan(write(9, b"x", ret=1), f"9 +++ {life} +++")
+                self.assertEqual(c["core_signal_deaths"], 1)
+                self.assertTrue(failed)
+        c, failed = scan(write(9, b"x", ret=1), "9 +++ killed by SIGKILL +++", "10 +++ killed by SIGTERM +++")
+        self.assertEqual((c["core_signal_deaths"], failed), (0, False))
+        self.assertEqual(c["ends_by_command"], {"? killed SIGKILL": 1, "? killed SIGTERM": 1})
+
+    def test_a_command_outside_the_role_inventory_fails(self):
+        c, failed = scan(f'9<{hx(b"curl")}> write({fd()}, "{hx(b"x")}", 1) = 1')
+        self.assertEqual((c["unknown_roles"], c["commands"]), (1, ["curl"]))
+        self.assertTrue(failed)
+        c, failed = scan(f'9<{hx(b"python3.12")}> write({fd()}, "{hx(b"x")}", 1) = 1',
+                         f'10<{hx(b"pg_ctl")}> write({fd()}, "{hx(b"x")}", 1) = 1')
+        self.assertEqual((c["unknown_roles"], failed), (0, False))
+
+    def test_a_registered_identifier_in_diagnostics_fails_even_when_registered_later(self):
+        # F-S16CM3-05: a generated identifier reaches a UPMS process's standard error before the
+        # fixture registers it; diagnostics are held until the end, so it is still found.
+        ident = b"r7wq2generatedrevisionid"
+        py = hx(b"python3")
+        c, failed = scan(f'9<{py}> write(2<pipe:[5]>, "{hx(b"upmsd: event id=" + ident)}", 40) = 40',
+                         f'10<{py}> write({fd("/dev/null")}, "{hx(write_tap.REGISTER + ident)}", '
+                         f'{len(write_tap.REGISTER + ident)}) = {len(write_tap.REGISTER + ident)}')
+        self.assertEqual((c["registrations"], c["registered_identifiers"], c["diagnostic_hits"],
+                          c["marker_hits"]), (1, 1, 1, 0))
+        self.assertTrue(failed)
+        c, failed = scan(f'9<{py}> write(2<pipe:[5]>, "{hx(b"upmsd: event")}", 12) = 12',
+                         f'9<{hx(b"postgres")}> write(2<pipe:[6]>, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}')
+        self.assertEqual((c["diagnostic_writes"], c["diagnostic_hits"], failed), (1, 0, False))
+
+    def test_rejected_line_samples_carry_no_buffer_bytes(self):
+        s = write_tap.Scan((MARK,))
+        s.feed(f'9<{hx(b"python3")}> write(3<weird:[1]>, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}')
+        s.finish()
+        self.assertEqual(s.samples, [("decoration", f"command=python3 kind=write length={len(s.line)}")])
+
+    def test_register_writes_only_under_the_tap(self):
+        with mock.patch.object(write_tap.os, "write") as wrote, mock.patch.dict(write_tap.os.environ,
+                                                                                 {"UPMS_WRITE_TAP": ""}):
+            write_tap.register("x")
+        self.assertFalse(wrote.called)
+        with mock.patch.object(write_tap.os, "write") as wrote, mock.patch.dict(write_tap.os.environ,
+                                                                                 {"UPMS_WRITE_TAP": "1"}):
+            write_tap.register("a", "b")
+        self.assertEqual(wrote.call_args.args[1], write_tap.REGISTER + b"a\0b")
+
     def test_any_other_line_fails(self):
         c, failed = scan("9 read(3</x>, \"\", 1) = 0")
         self.assertEqual(c["unrecognized_lines"], 1)
@@ -218,6 +312,22 @@ class Inventory(unittest.TestCase):
         with mock.patch.dict(write_tap.FIXTURES, {merge: ("SyntheticMolybdenumMergeProbe", "SyntheticGoneMarker")}):
             problems = write_tap.check_inventory()
         self.assertTrue(any("SyntheticGoneMarker" in p and "absent" in p for p in problems))
+
+    def test_a_backquoted_identifier_must_be_declared(self):
+        vector = ("tests.test_increment16c8a_db.StorageBoundaries."
+                  "test_S9_vector_and_hub_material_absent_from_relations_wal_files_and_logs")
+        declared = tuple(v for v in write_tap.FIXTURES[vector] if v != "ZirconKernel")
+        with mock.patch.dict(write_tap.FIXTURES, {vector: declared}):
+            problems = write_tap.check_inventory()
+        self.assertTrue(any("'ZirconKernel'" in p and "backquoted" in p for p in problems), problems)
+
+    def test_an_embedded_marker_shaped_token_must_be_declared(self):
+        import ast
+        node = ast.parse('def f():\n    x = f"text {y} SyntheticEmbeddedProbe text"\n').body[0]
+        with (mock.patch.dict(write_tap.FIXTURES, {"tests.x.F": ()}, clear=True),
+              mock.patch.object(write_tap, "fixture_node", return_value=node)):
+            problems = write_tap.check_inventory()
+        self.assertEqual(problems, ["tests.x.F: marker-shaped literal 'SyntheticEmbeddedProbe' not declared"])
 
     def test_every_marker_also_scanned_in_lower_case(self):
         markers = write_tap.all_markers()

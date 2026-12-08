@@ -203,6 +203,9 @@ class Committer:
         self.holder = f"{socket.gethostname()}:{os.getpid()}:{new_id()}"
         self.generation: int | None = None
         self._lock_conn: psycopg.Connection | None = None
+        # Set by a serving instance (daemon.Instance.require_serving): every canonical transaction
+        # first proves the migration lock is still held (F-S16CM3-01).
+        self.serving_check: Callable[[], None] | None = None
         self._conn: psycopg.Connection | None = None
         self._commit_lock = threading.RLock()
         self.replica = None
@@ -371,6 +374,8 @@ class Committer:
 
     def _begin(self, conn: psycopg.Connection) -> tuple[int, object]:
         """Fence check, lease renewal and position allocation; must run first in the transaction."""
+        if self.serving_check is not None:
+            self.serving_check()
         row = conn.execute(
             "SELECT generation FROM upms_meta.committer WHERE tenant_id = %s FOR UPDATE",
             (self.tenant_id,)).fetchone()

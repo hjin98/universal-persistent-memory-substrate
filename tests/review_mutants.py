@@ -8366,6 +8366,22 @@ MUTANTS += [
        "            readable.update(globals().setdefault(\"_STALE\", {}).setdefault(\n"
        "                (repr(caller), frozenset(fresh)), authz.readable_revisions(conn, caller, fresh)))")],
      ["test_CM_2_repeated_search_resends_after_restart_and_rechecks_current_tags"]),
+    # F-S16CM3-06: the CM-2 edit above stops at the release fence (release_unavailable in the response
+    # wrapper). This twin keeps the same stale eligibility and also lets the stale result through
+    # release.commit's final eligibility check (an index-module edit that replaces the release
+    # module's authz with one whose readable() accepts), so the test's own content oracle must see it.
+    ("c16cm3_cm2_stale_past_fence", "CM-2 a stale repeated-search result that passes the release fence is"
+     " caught by the content oracle",
+     "upms/index.py",
+     [("            readable.update(authz.readable_revisions(conn, caller, fresh))",
+       "            readable.update(globals().setdefault(\"_STALE\", {}).setdefault(\n"
+       "                (repr(caller), frozenset(fresh)), authz.readable_revisions(conn, caller, fresh)))\n"
+       "            import types as _types\n"
+       "            from . import release as _release\n"
+       "            _release.authz = _types.SimpleNamespace(**{**{_k: getattr(authz, _k) for _k in dir(authz)\n"
+       "                                                          if not _k.startswith('__')},\n"
+       "                                                       'readable': lambda *_a, **_k: True})")],
+     ["test_CM_2_repeated_search_resends_after_restart_and_rechecks_current_tags"]),
     ("c16cm2_reserve_bind_only", "F-08 a disk refusal first seen at bind reclaims staged bodies (bind handler"
      " only)",
      "upms/index_jobs.py",
@@ -8401,6 +8417,50 @@ MUTANTS += [
      ["test_BK6_remote_failure_and_staleness_reach_cli_status_and_budgeted_l0"]),
 ]
 
+# Sol's closure review, F-S16CM3-01: migration and serving exclude each other through one lock.
+MUTANTS += [
+    ("c16cm3_serving_session_takes_no_lock", "F-S16CM3-01 a serving instance holds the migration lock shared",
+     "upms/db/migrate.py",
+     [('        if not conn.execute("SELECT pg_try_advisory_lock_shared(%s)", (_LOCK_KEY,)).fetchone()[0]:',
+       '        if not conn.execute("SELECT true").fetchone()[0]:')],
+     ["test_a_serving_instance_refuses_the_migrator_and_keeps_the_registry",
+      "test_a_request_paused_after_admission_before_its_snapshot_blocks_the_migrator",
+      "test_a_request_paused_at_its_release_commit_blocks_the_migrator"]),
+    ("c16cm3_start_ignores_running_migration", "F-S16CM3-01 a start refuses while a migration runs",
+     "upms/db/migrate.py",
+     [('        if not conn.execute("SELECT pg_try_advisory_lock_shared(%s)", (_LOCK_KEY,)).fetchone()[0]:\n'
+       '            raise UpmsError("schema_unsupported", reason="migration_running")',
+       '        if not conn.execute("SELECT pg_try_advisory_lock_shared(%s)", (_LOCK_KEY,)).fetchone()[0]:\n'
+       '            pass')],
+     ["test_a_migration_in_progress_refuses_a_start"]),
+    ("c16cm3_hostcheck_before_serving_check", "F-S16CM3-01 hostcheck is checked before its canonical read",
+     "upms/daemon.py",
+     [('            if op != "ping":\n'
+       '                # An admitted connection is served only while the serving session holds the',
+       '            if op not in ("ping", "hostcheck"):\n'
+       '                # An admitted connection is served only while the serving session holds the')],
+     ["test_hostcheck_and_hello_read_nothing_canonical_under_an_incompatible_registry"]),
+    ("c16cm3_hello_unchecked", "F-S16CM3-01 hello is checked before any credential or canonical read",
+     "upms/daemon.py",
+     [('        inst.require_serving()          # before any credential or canonical read (F-S16CM3-01)\n', '')],
+     ["test_hostcheck_and_hello_read_nothing_canonical_under_an_incompatible_registry"]),
+    ("c16cm3_lost_session_reconnects", "F-S16CM3-01 a lost serving session is never reacquired",
+     "upms/daemon.py",
+     [('            except psycopg.Error:\n                conn.close()\n                raise UpmsError("fenced") from None',
+       '            except psycopg.Error:\n                conn.close()\n'
+       '                self._serving = migrate.serve(self.core_conninfo)')],
+     ["test_a_lost_serving_session_fences_requests_and_commits_and_is_never_reacquired"]),
+    ("c16cm3_commit_fence_unchecked", "F-S16CM3-01 a canonical commit first proves the serving session",
+     "upms/committer.py",
+     [('        if self.serving_check is not None:\n            self.serving_check()\n', '')],
+     ["test_a_lost_serving_session_fences_requests_and_commits_and_is_never_reacquired"]),
+    ("c16cm3_request_check_dropped", "F-S16CM2-06/F-S16CM3-01 every non-ping request checks the registry",
+     "upms/daemon.py",
+     [('                inst.require_serving()\n            if op == "hostcheck":', '                pass\n            if op == "hostcheck":')],
+     ["test_X10_admitted_reads_refused_while_the_registry_is_incompatible",
+      "test_hostcheck_and_hello_read_nothing_canonical_under_an_incompatible_registry"]),
+]
+
 # The S-9 write tap's own parser and inventory (F-S16CM2-01, -02): each rule the unit tests state.
 _TAP = "../tests/write_tap.py"
 MUTANTS += [
@@ -8432,8 +8492,11 @@ MUTANTS += [
      [('        return data, m[2] is None and len(data) == int(m[3])', '        return data, True')],
      ["test_truncated_string_is_incomplete"]),
     ("tap_abbreviated_iovec_accepted", "S-9 an elided iovec array is incomplete", _TAP,
-     [('    abbreviated = re.search(r", \\.\\.\\.\\]", args) is not None', '    abbreviated = False')],
-     ["test_writev_marker_across_iovecs_and_abbreviated_array"]),
+     [('                pos += 1\n                break\n            return data, False\n',
+       '                pos += 1\n                break\n            break\n'),
+      ('    return data, complete and tail is not None and int(tail[1]) == count',
+       '    return data, complete')],
+     ["test_writev_marker_across_iovecs_and_abbreviated_array", "test_partly_read_vector_array_is_incomplete"]),
     ("tap_split_marker_missed", "S-9 a marker split across one task's writes to a file is found", _TAP,
      [('        self.tails[key] = joined[-self.overlap:] if self.overlap else b""',
        '        self.tails[key] = b""')],
@@ -8442,12 +8505,47 @@ MUTANTS += [
      [('(?:<(?:char|block) \\d+:\\d+>)?>', '>')],
      ["test_device_node_decoration_is_a_file_write"]),
     ("tap_stale_marker_unchecked", "S-9 every marker-shaped literal in a fixture is declared", _TAP,
-     [('                     for value in sorted(literals) if MARKER_SHAPE.match(value) and value not in declared]',
-       '                     for value in sorted(literals) if False]')],
+     [('                     for value in sorted(tokens) if MARKER_SHAPE.match(value) and value not in declared]',
+       '                     for value in sorted(tokens) if False]')],
      ["test_an_undeclared_marker_literal_is_reported"]),
     ("tap_missing_marker_unchecked", "S-9 every declared marker occurs in its fixture", _TAP,
      [('for value in declared if value not in text]', 'for value in declared if False]')],
      ["test_a_declared_marker_absent_from_its_fixture_is_reported"]),
+    # Sol's closure review (F-S16CM3-03 to -05): the vector grammar, one destination rule, core-signal
+    # deaths, the role inventory, held diagnostics with run-time registration, and the inventory's tokens.
+    ("c16cm3_tap_iovcnt_unchecked", "S-9 a vector's member count equals iovcnt", _TAP,
+     [('    return data, complete and tail is not None and int(tail[1]) == count', '    return data, complete')],
+     ["test_vector_member_count_must_equal_iovcnt"]),
+    ("c16cm3_tap_unread_member_accepted", "S-9 an unread vector member with a length is incomplete", _TAP,
+     [('                complete &= length == 0', '                complete &= True')],
+     ["test_vector_with_an_unread_member_is_incomplete"]),
+    ("c16cm3_tap_unknown_decoration_nonfile", "S-9 an unknown decoration fails, completed or interrupted", _TAP,
+     [('        return "nonfile"\n    return "unknown"', '        return "nonfile"\n    return "nonfile"')],
+     ["test_an_unknown_decoration_fails_completed_and_interrupted_alike"]),
+    ("c16cm3_tap_core_signal_ignored", "S-9 a death by a core-generating signal fails", _TAP,
+     [('if end[0] == "killed" and (end[2] in CORE_SIGNALS or "core dumped" in life[1]):',
+       'if False:')],
+     ["test_a_death_by_a_core_generating_signal_fails"]),
+    ("c16cm3_tap_unknown_role_accepted", "S-9 a command outside the role inventory fails", _TAP,
+     [('            if not ROLES.match(self.comm):', '            if False:')],
+     ["test_a_command_outside_the_role_inventory_fails"]),
+    ("c16cm3_tap_diagnostics_unscanned", "S-9 held diagnostics are scanned at the end", _TAP,
+     [('        self.c["diagnostic_hits"] = sum(', '        self.c["diagnostic_hits"] = 0 * sum(')],
+     ["test_a_registered_identifier_in_diagnostics_fails_even_when_registered_later"]),
+    ("c16cm3_tap_registration_ignored", "S-9 a registration adds its identifiers", _TAP,
+     [('            self.registered.update(', '            set().update(')],
+     ["test_a_registered_identifier_in_diagnostics_fails_even_when_registered_later"]),
+    ("c16cm3_tap_backquoted_unchecked", "S-9 a backquoted identifier in a fixture is declared", _TAP,
+     [('                     for value in sorted(quoted) if value not in declared]',
+       '                     for value in sorted(quoted) if False]')],
+     ["test_a_backquoted_identifier_must_be_declared"]),
+    ("c16cm3_tap_embedded_token_unchecked", "S-9 a marker-shaped token inside a literal is declared", _TAP,
+     [('        tokens = set(literals) | {t for v in literals for t in re.findall(r"[\\w-]+", v)}',
+       '        tokens = set(literals)')],
+     ["test_an_embedded_marker_shaped_token_must_be_declared"]),
+    ("c16cm3_tap_samples_keep_buffers", "S-9 a rejected line's sample keeps no buffer", _TAP,
+     [('            self.samples.append((reason, summary(line)))', '            self.samples.append((reason, line[:400]))')],
+     ["test_rejected_line_samples_carry_no_buffer_bytes"]),
     ("tap_lower_case_not_scanned", "S-9 markers are also scanned in lower case", _TAP,
      [('    out = {v.encode() for v in values} | {v.lower().encode() for v in values}',
        '    out = {v.encode() for v in values}')],

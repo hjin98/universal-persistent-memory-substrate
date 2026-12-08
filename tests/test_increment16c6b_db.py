@@ -528,6 +528,7 @@ class RenderingWindows(SearchCase):
                     self.assertTrue(cursor == [rendered, 0, 1] and not stored[1])
                     self.assertTrue(any(loc.rendering == rendered for loc, _ in self.rows(version, physical=True)))
                     # Put the fixture's real partial body in the predecessor catalogue, including its three-field cursor.
+                    self.inst.release_serving()   # the server stops for the upgrade (F-S16CM3-01)
                     with psycopg.connect(self.super_dsn, autocommit=True) as conn:
                         with conn.transaction():
                             conn.execute("UPDATE canonical.segment SET continuation=%s WHERE segment_id=%s",
@@ -543,6 +544,7 @@ class RenderingWindows(SearchCase):
                             conn.execute("DELETE FROM upms_migration.record WHERE version=%s",
                                          (migrate.ANALYSIS_GENERATION_SCHEMA,))
                         self.assertEqual(migrate.migrate_connection(conn).applied, [migrate.ANALYSIS_GENERATION_SCHEMA])
+                    self.inst.hold_serving()
                     self.assertFalse(any(loc.rendering == rendered for loc, _ in self.rows(version)))
                     if operation == "correct":
                         self.build(APPEND, tier="A", embedding_version=2)
