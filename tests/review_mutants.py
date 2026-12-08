@@ -8450,6 +8450,13 @@ MUTANTS += [
        '            except psycopg.Error:\n                conn.close()\n'
        '                self._serving = migrate.serve(self.core_conninfo)')],
      ["test_a_lost_serving_session_fences_requests_and_commits_and_is_never_reacquired"]),
+    ("c16cm3_commit_checks_registry", "F-S16CM3-01 a commit proves the serving session only; a lost registry"
+     " after a durable append stays a typed void receipt (I-3)",
+     "upms/daemon.py",
+     [("        self.committer.serving_check = lambda: self.require_serving(registry=False)",
+       "        self.committer.serving_check = lambda: self.require_serving()")],
+     ["test_X10_schema_grant_and_target_rechecked_after_durable_append",
+      "test_X10_restore_replays_three_typed_void_receipts_without_applying_corrections"]),
     ("c16cm3_commit_fence_unchecked", "F-S16CM3-01 a canonical commit first proves the serving session",
      "upms/committer.py",
      [('        if self.serving_check is not None:\n            self.serving_check()\n', '')],

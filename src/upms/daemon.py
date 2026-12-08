@@ -172,7 +172,10 @@ class Instance:
         # serves (F-S16CM3-01). Every request, hello and canonical commit checks it first.
         self._serving: psycopg.Connection | None = None
         self._serving_mutex = threading.Lock()
-        self.committer.serving_check = self.require_serving
+        # A commit proves only that the serving session, and so the migration lock, is still held:
+        # the registry is checked when a request is admitted and, for a logged entry, again in its
+        # authorization phase, where a lost registry is a typed void receipt (I-3), not a fence.
+        self.committer.serving_check = lambda: self.require_serving(registry=False)
         self._recover_payloads = True
         self.restore_pending = None
         self.restored = False
@@ -182,15 +185,19 @@ class Instance:
         """The token key (§5.1), provisioned before this instance starts."""
         return self._server_key if self._server_key is not None else credentials.server_key(self.kms)
 
-    def require_serving(self) -> None:
-        """D4 §5.4 at the serving boundary: the serving session still holds the migration lock and
-        its registry is this code's. A lost session is never reacquired: ``fenced`` from then on."""
+    def require_serving(self, *, registry: bool = True) -> None:
+        """D4 §5.4 at the serving boundary: the serving session still holds the migration lock and,
+        unless ``registry`` is false, its registry is this code's. A lost session is never
+        reacquired: ``fenced`` from then on."""
         with self._serving_mutex:
             conn = self._serving
             if conn is None or conn.closed:
                 raise UpmsError("fenced")
             try:
-                migrate.require_current(conn)
+                if registry:
+                    migrate.require_current(conn)
+                else:
+                    conn.execute("SELECT 1")
             except psycopg.Error:
                 conn.close()
                 raise UpmsError("fenced") from None
