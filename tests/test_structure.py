@@ -43,16 +43,18 @@ class Roles(DbCase):
         self.assertTrue(self.sql("SELECT has_table_privilege('upms_core', %s, 'INSERT')",
                                  ("canonical.session_group_history",))[0][0])
 
-    def test_migration_record_readable_only_by_core(self):
-        # upmsd checks the schema version at start (§5.4; F-I1-03); no service role changes it.
-        self.assertTrue(self.sql("SELECT has_table_privilege('upms_core', 'upms_migration.record',"
-                                 " 'SELECT')")[0][0])
-        for priv in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
-            self.assertFalse(self.sql("SELECT has_table_privilege('upms_core', 'upms_migration.record',"
-                                      " %s)", (priv,))[0][0])
-        for role in ("upms_worker", "upms_backup"):
-            self.assertFalse(self.sql("SELECT has_schema_privilege(%s, 'upms_migration', 'USAGE')",
+    def test_migration_record_read_only_for_core_and_worker(self):
+        # upmsd and every worker check the schema version under their migration guard (§5.4; F-I1-03;
+        # the migration and serving contract, proposal 0.1, M3); no service role changes it.
+        for role in ("upms_core", "upms_worker"):
+            self.assertTrue(self.sql("SELECT has_table_privilege(%s, 'upms_migration.record', 'SELECT')",
+                                     (role,))[0][0])
+            for priv in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+                self.assertFalse(self.sql("SELECT has_table_privilege(%s, 'upms_migration.record', %s)",
+                                          (role, priv))[0][0])
+            self.assertFalse(self.sql("SELECT has_schema_privilege(%s, 'upms_migration', 'CREATE')",
                                       (role,))[0][0])
+        self.assertFalse(self.sql("SELECT has_schema_privilege('upms_backup', 'upms_migration', 'USAGE')")[0][0])
 
     def test_backup_role_reads_no_table(self):
         for t in self.canonical_tables():

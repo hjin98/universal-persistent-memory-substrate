@@ -12,12 +12,13 @@ import sys
 import time
 import traceback
 from itertools import groupby
-from threading import Condition, Event, Thread
+from threading import Condition, Event, Lock, Thread
 
 import psycopg
 
 from . import config, credentials, e2, embedding, index, lexical, similarity
 from .client import IndexClient
+from .db import migrate
 from .errors import UpmsError
 from .index_jobs import APPEND, MERGE, RETRY_REASONS, table, worker_lock
 from .objectstore import ObjectStore
@@ -26,6 +27,40 @@ from .resources import Processing
 
 
 LEASE_RENEWAL_MARGIN = 15
+FENCED_EXIT = 4     # the guard was lost (M4); as upmsd's
+
+
+class Fenced(Exception):
+    """This worker's migration guard was lost: stop every lane and exit (M4)."""
+
+
+class Guard:
+    """The worker's migration guard (M3, M4): the migration lock held shared on a dedicated
+    session, taken before any other database session, with the registry checked under it.
+
+    ``check`` runs before every scheduling pass and every job. A lost session is never taken again:
+    ``Fenced`` from then on, and the process exits with ``FENCED_EXIT``, ending its sessions."""
+
+    def __init__(self, conninfo):
+        self._conninfo = conninfo
+        self._conn = migrate.serve(conninfo)
+        self._lock = Lock()
+        self.lost = False
+
+    def check(self):
+        with self._lock:
+            if self.lost:
+                raise Fenced()
+            try:
+                self._conn.execute("SELECT 1")
+            except psycopg.Error:
+                self.lost = True
+                self._conn.close()
+                raise Fenced() from None
+
+    def close(self):
+        with self._lock:
+            self._conn.close()
 
 
 class _LeaseWatchdog:
@@ -383,7 +418,7 @@ class Worker:
         return json.loads(encoded)
 
 
-def _serve_lane(cfg, lane, stop=None, model=None, hook=None):
+def _serve_lane(cfg, lane, stop=None, model=None, hook=None, guard=None):
     store = None
     try:
         places = credentials.CredentialPlaces(cfg.owner_dir, cfg.service_dir)
@@ -391,11 +426,15 @@ def _serve_lane(cfg, lane, stop=None, model=None, hook=None):
         while True:
             success, worked = True, False
             try:
+                if guard is not None:
+                    guard.check()
                 with IndexClient(cfg.socket, places) as client:
                     worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client,
                                     admit_staging=True, model=model, hook=hook)
                     response = client.call("index_schedule", lane=lane)
                     for job in response["work"]:
+                        if guard is not None:
+                            guard.check()
                         try:
                             worked |= worker.run_scheduled(**job, lane=lane) is not None
                         except UpmsError as error:
@@ -440,20 +479,32 @@ def main(argv: list[str] | None = None) -> int:
 
             hook = Failpoints.parse(armed, log=lambda name: print(f"upms-worker: failpoint {name}",
                                                                 file=sys.stderr, flush=True)).hit
-        if args.once:
-            # The ordinary lane leaves the oldest entry for the sweep.
-            results = [_serve_lane(cfg, lane, model=model, hook=hook) for lane in ("ordinary", "sweep")]
-            return int(not all(results))
-        stop = Event()
-        runners = [Thread(target=_serve_lane, args=(cfg, lane, stop, model, hook), daemon=True)
-                   for lane in ("ordinary", "sweep")]
-        for runner in runners:
-            runner.start()
         try:
-            stop.wait()
-            return 1
+            guard = Guard(cfg.worker_conninfo())       # before any other database session (M3)
+        except UpmsError as error:
+            print(f"upms-worker: startup_refused code={error.code} reason={error.fields.get('reason')}",
+                  file=sys.stderr, flush=True)
+            return 3
+        try:
+            if args.once:
+                # The ordinary lane leaves the oldest entry for the sweep.
+                results = [_serve_lane(cfg, lane, model=model, hook=hook, guard=guard)
+                           for lane in ("ordinary", "sweep")]
+                return FENCED_EXIT if guard.lost else int(not all(results))
+            stop = Event()
+            runners = [Thread(target=_serve_lane, args=(cfg, lane, stop, model, hook, guard), daemon=True)
+                       for lane in ("ordinary", "sweep")]
+            for runner in runners:
+                runner.start()
+            try:
+                stop.wait()
+                return FENCED_EXIT if guard.lost else 1
+            finally:
+                stop.set()
         finally:
-            stop.set()
+            if guard.lost:
+                print("upms-worker: fenced", file=sys.stderr, flush=True)
+            guard.close()
     except KeyboardInterrupt:
         return 0
     except Exception as exc:

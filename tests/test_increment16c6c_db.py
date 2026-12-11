@@ -880,10 +880,12 @@ class WorkOwners(BatchFixture):
         with self.assertRaises(UpmsError) as refused:
             migrate.migrate(self.super_dsn, migrations, hook=interrupt)
         self.assertEqual(refused.exception.to_dict(),
-                         {"error": "unsupported_in_slice", "reason": "migration_while_serving"})
+                         {"error": "unsupported_in_slice", "reason": "instance_serving"})
         self.assertEqual((hits, self.sql("SELECT count(*) FROM upms_migration.record WHERE version = %s",
                                          (step,))), (0, [(0,)]))
-        # The server stops serving (its serving session ends); the upgrade is interrupted mid-batch.
+        # The server stops (its committer and serving sessions end, M1); the upgrade is interrupted
+        # mid-batch.
+        self.inst.committer.close()
         self.inst.release_serving()
         try:
             with self.assertRaises(delivery._Injected):
@@ -916,6 +918,7 @@ class WorkOwners(BatchFixture):
                                           "code_version": step, "reason": "migration_pending"})
                         continue
                     self.inst.hold_serving()
+                    self.inst.committer.acquire()
                     for hidden in (restricted, target):
                         self.assertEqual(self.envelope(self.expand(revision=hidden))["error"],
                                          {"error": "not_found_or_unauthorized"})
@@ -927,6 +930,8 @@ class WorkOwners(BatchFixture):
             self.sql("DELETE FROM upms_migration.record WHERE version = %s", (step,))
             if self.inst._serving is None or self.inst._serving.closed:
                 self.inst.hold_serving()
+            if self.inst.committer._lock_conn is None:
+                self.inst.committer.acquire()
 
 
 class SegmentPublication(EmbeddingCase):

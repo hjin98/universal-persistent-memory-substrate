@@ -21,11 +21,26 @@ Only counters are printed; no traced byte is stored. The scan fails closed:
   anonymous-inode prefix is not, and anything else fails the run;
 - a death by a core-generating signal fails the run: the tap site leaves traced processes dumpable, and
   a dump would run the host's core handler outside the trace (F-S16CM3-04);
+- the arguments after a buffer are bound to the call (``write``: count; ``pwrite64``: count, offset;
+  ``writev``: iovcnt; ``pwritev``: iovcnt, offset; ``pwritev2``: iovcnt, offset, flags), and a vector
+  printed as ``NULL`` or ``[]`` is complete only with ``iovcnt`` 0 (F-S16CM4-04);
 - writes to standard output and error by UPMS's own processes are diagnostics: held in memory until
   the trace ends, never stored, and scanned then for every marker and for every identifier a fixture
-  generated at run time and registered through ``register`` (F-S16CM3-05).
+  generated at run time and registered through ``register`` (F-S16CM3-05); a diagnostic whose buffer
+  is not wholly decoded fails the run (F-S16CM4-06);
+- a registration is only the exact message ``register`` writes, by a Python process, to the null
+  device, with its full length returned; any other write starting with its prefix fails the run and
+  is scanned like every write. Each fixture must make exactly its declared number of registrations
+  (``REGISTRATIONS``). Registered identifiers are sought in every non-database file write: writes
+  made before the fixture's registrations are complete are held and scanned when they are (F-S16CM4-05);
+- every marker and identifier is also sought in its lower-case forms;
+- the plaintext the observer holds (diagnostics, and file writes awaiting registration) is capped at
+  ``RETAIN_CAP`` bytes, beyond which the run fails, and is kept in byte arrays zeroed on release;
+- a line without a ``-Y`` command name fails the run.
 
-Samples of rejected lines record their reason, command, call name and length, never their buffers.
+Samples of rejected lines, the per-command counters and the tracer's own messages are reported in fixed
+categories only (a role from ``ROLE_NAMES``, ``python``, ``unlisted`` or ``missing``; a call or line kind;
+a length), never buffers, decoded command names or tracer text.
 
 The marker inventory is bound to the traced fixtures: each fixture's declared markers must occur in
 its own source, and every marker-shaped token in that source's string literals, and every
@@ -73,16 +88,41 @@ EXTRA_MARKERS = ("Synthetic speaker Zircon Apricot", "Synthetic addressee Copper
                  "A synthetic content marker for the retired frame.")
 QUALIFY_MARKER = "SyntheticTapQualificationMarker"
 QUALIFY_IDENT = "TapQualifyKernel"
-# A traced write of exactly this prefix and NUL-separated identifiers registers them (``register``).
+# Registered runtime identifiers each fixture must emit, exactly (``register``); a traced fixture not
+# named here must emit none (F-S16CM4-05).
+REGISTRATIONS = {
+    "tests.test_increment16c8a_db.StorageBoundaries."
+    "test_S9_vector_and_hub_material_absent_from_relations_wal_files_and_logs": 1,
+}
+# A registration is exactly one ``write`` by a Python role to the null device (``/dev/null``, char 1:3)
+# whose whole buffer is this prefix followed by NUL-separated identifiers of this grammar, and whose
+# result is the buffer's full length. Any other write that starts with the prefix is malformed and
+# fails the run; it is also scanned like every other write.
 REGISTER = b"UPMS-WRITE-TAP-REGISTER\0"
+IDENT_MAX = 128
+_IDENT = rb"[0-9A-Za-z_-]{8,%d}" % IDENT_MAX
+_REGISTRATION = re.compile(re.escape(REGISTER) + _IDENT + rb"(?:\0" + _IDENT + rb")*")
+NULL_DEVICE = ("/dev/null", "char 1:3")
+# Plaintext the observer may hold at once (diagnostics until the end, file writes until the fixture's
+# registrations are complete); more fails the run as ``retention_overflow`` (F-S16CM4-06).
+RETAIN_CAP = 64 << 20
 # Signals whose default action dumps core (signal(7)).
 CORE_SIGNALS = ("SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGIOT", "SIGQUIT", "SIGSEGV", "SIGSYS", "SIGTRAP",
                 "SIGXCPU", "SIGXFSZ")
-# Every command a traced fixture is expected to run (strace -Y); any other fails the run.
+# Every command a traced fixture is expected to run (strace -Y); any other fails the run, as does a
+# line without a command. Reports name only these fixed roles (``python`` for any Python
+# interpreter, ``unlisted`` and ``missing`` otherwise), never a decoded command name.
 # ``locale``: initdb runs ``locale -a`` to list the host's locales (one pipe write per cluster; tap8
 # failed closed on it before it was declared).
-ROLES = re.compile(r"^(?:python3?(?:\.\d+)?|postgres|pg_ctl|initdb|pg_dump|pg_restore|pg_basebackup|"
-                   r"pg_controldata|pg_resetwal|pg_isready|locale|nice|sh|dash|bash|strace|upms|upmsd)$")
+ROLE_NAMES = frozenset(("postgres", "pg_ctl", "initdb", "pg_dump", "pg_restore", "pg_basebackup", "pg_controldata",
+                        "pg_resetwal", "pg_isready", "locale", "nice", "sh", "dash", "bash", "strace", "upms",
+                        "upmsd"))
+_PYTHON = re.compile(r"python3?(?:\.\d+)?")
+# The database server and its tools: the database is where a fixture's generated identifiers (record
+# handles stored as text keys) legitimately persist, so registered identifiers are not sought in these
+# roles' file writes. Declared markers are sought in every write.
+DATABASE_ROLES = frozenset(("postgres", "initdb", "pg_ctl", "pg_dump", "pg_restore", "pg_basebackup",
+                            "pg_controldata", "pg_resetwal", "pg_isready"))
 # The repository's marker spellings: a whitespace-free literal of one of these shapes in a traced
 # fixture's source must be in that fixture's inventory.
 MARKER_SHAPE = re.compile(r"^(?:Synthetic[A-Z][A-Za-z]+|S6C[A-Z]\w+|\w*Fixture\w*_s6c|\w+_47|"
@@ -94,23 +134,59 @@ WRITES = ("write", "writev", "pwrite64", "pwritev", "pwritev2")
 # -Y names each task's command after its pid, hex-escaped: 7<\x73\x68> write(...).
 _LINE = re.compile(r"^(\d+)(?:<((?:\\x[0-9a-f]{2})*)>)?\s+(.*)$")
 # -yy decorates a device node with its numbers: 1</dev/null<char 1:3>> (strace 5.16).
-_CALL = re.compile(r"^(write|writev|pwrite64|pwritev|pwritev2)\((\d+)<([^<>]*)(?:<(?:char|block) \d+:\d+>)?>, (.*)$")
+_CALL = re.compile(r"^(?P<kind>write|writev|pwrite64|pwritev|pwritev2)\((?P<fd>\d+)<(?P<path>[^<>]*)"
+                   r"(?:<(?P<device>(?:char|block) \d+:\d+)>)?>, (?P<args>.*)$")
 _RETURN = re.compile(r"^(.*)\)\s+= (.*)$")
 _RESUMED = re.compile(r"^<\.\.\. (\S+) resumed>(.*)$")
 _LIFECYCLE = re.compile(r"^\+\+\+ (exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?|"
                         r"superseded by execve in pid \d+) \+\+\+$")
-_FLAT = re.compile(r'^"((?:\\x[0-9a-f]{2})*)"(\.\.\.)?, (\d+)(?:,|$)')
+# The arguments after the buffer, bound to the call (strace 5.16 src/io.c: SYS_FUNC(write), pwrite,
+# writev and do_pwritev; counts are PRINT_VAL_U "%llu", offsets "%lld", pwritev2's flags printflags
+# over rwf_flags with "RWF_???" for unknown bits). Anything else, a missing argument or a suffix,
+# leaves the buffer incomplete (F-S16CM4-04).
+_FLAG = r"(?:0|RWF_[A-Z]+(?:\|RWF_[A-Z]+)*(?:\|0x[0-9a-f]+)?|0x[0-9a-f]+ /\* RWF_\?\?\? \*/)"
+_SUFFIX = {"write": re.compile(r", (\d+)$"), "pwrite64": re.compile(r", (\d+), -?\d+$"),
+           "writev": re.compile(r", (\d+)$"), "pwritev": re.compile(r", (\d+), -?\d+$"),
+           "pwritev2": re.compile(r", (\d+), -?\d+, " + _FLAG + "$")}
+_FLAT = re.compile(r'^"((?:\\x[0-9a-f]{2})*)"(\.\.\.)?')
 _IOV = re.compile(r'\{iov_base=(?:"((?:\\x[0-9a-f]{2})*)"(\.\.\.)?|(0x[0-9a-f]+|NULL)), iov_len=(\d+)\}')
-_IOVCNT = re.compile(r", (\d+)(?:, |$)")
 _NONFILE = ("pipe:", "socket:", "UNIX:", "TCP:", "UDP:", "TCPv6:", "UDPv6:", "NETLINK:", "anon_inode:")
 
 
 def _hex(text):
-    return bytes.fromhex(text.replace("\\x", ""))
+    return bytearray.fromhex(text.replace("\\x", ""))
+
+
+def role(comm):
+    """The fixed role reported for a ``-Y`` command name (``None`` when the line carries none)."""
+    if comm is None:
+        return "missing"
+    if _PYTHON.fullmatch(comm):
+        return "python"
+    return comm if comm in ROLE_NAMES else "unlisted"
+
+
+def forms(values):
+    """Each needle with its lower-case forms: ASCII-lowered bytes and, for UTF-8 text, the text lowered."""
+    out = set()
+    for value in values:
+        value = bytes(value)
+        out |= {value, value.lower()}
+        try:
+            out.add(value.decode().lower().encode())
+        except UnicodeDecodeError:
+            pass
+    return tuple(sorted(out))
+
+
+def _zero(buffers):
+    for buffer in buffers:
+        buffer[:] = bytes(len(buffer))
+        del buffer[:]
 
 
 def _path(text):
-    return os.fsdecode(_hex(text)) if text.startswith("\\x") else text
+    return os.fsdecode(bytes(_hex(text))) if text.startswith("\\x") else text
 
 
 def submitted(kind, args):
@@ -118,22 +194,29 @@ def submitted(kind, args):
     if kind in ("write", "pwrite64"):
         m = _FLAT.match(args)
         if m is None:
-            return b"", False
+            return bytearray(), False
         data = _hex(m[1])
-        return data, m[2] is None and len(data) == int(m[3])
-    return _vector(args)
+        tail = _SUFFIX[kind].fullmatch(args, m.end())
+        return data, m[2] is None and tail is not None and len(data) == int(tail[1])
+    return _vector(kind, args)
 
 
-def _vector(args):
-    """A writev-family array, parsed whole: ``[{iov_base=..., iov_len=N}, ...], iovcnt[, ...]``.
+def _vector(kind, args):
+    """A writev-family array, parsed whole: ``[{iov_base=..., iov_len=N}, ...]`` and the call's own
+    suffix (``iovcnt`` for writev, ``iovcnt, offset`` for pwritev, ``iovcnt, offset, flags`` for
+    pwritev2).
 
     Anything outside that grammar (an array printed as an address, an elided or partly read array
     with its address comment) is incomplete, as is a member printed as an address with a nonzero
-    length or a member count other than ``iovcnt``."""
-    data, complete, count, pos = b"", True, 0, 1
-    if not args.startswith("["):
+    length or a member count other than ``iovcnt``. strace prints a null array pointer as ``NULL``
+    and a zero-length array at a valid address as ``[]`` (src/util.c ``print_array_ex``); both submit
+    nothing when ``iovcnt`` is 0 and are then complete."""
+    data, complete, count, pos = bytearray(), True, 0, 1
+    if args.startswith("NULL"):
+        pos = 4
+    elif not args.startswith("["):
         return data, False
-    if args.startswith("[]"):
+    elif args.startswith("[]"):
         pos = 2
     else:
         while True:
@@ -156,7 +239,7 @@ def _vector(args):
                 pos += 1
                 break
             return data, False
-    tail = _IOVCNT.match(args, pos)
+    tail = _SUFFIX[kind].fullmatch(args, pos)
     return data, complete and tail is not None and int(tail[1]) == count
 
 
@@ -172,41 +255,75 @@ def destination(path):
 def register(*identifiers):
     """Under the tap, name identifiers a fixture generated at run time; outside it, nothing.
 
-    The registration is itself a traced write (to the null device), so it reaches the tap in the
-    trace; diagnostics written before it are still scanned, since they are held until the end."""
-    if os.environ.get("UPMS_WRITE_TAP") != "1" or not identifiers:
+    Each identifier must match the registration grammar (8 to 128 ASCII letters, digits, ``_`` or
+    ``-``), under the tap or not, so a fixture cannot register a value the tap would not recognise.
+    The registration is one traced ``write`` of the exact message to the null device, checked for its
+    full length; the tap accepts it only in that form. File writes made before it are held (bounded by
+    ``RETAIN_CAP``) and scanned for the identifiers once the fixture's registrations are complete;
+    diagnostics are held until the trace ends."""
+    values = [str(i).encode() for i in identifiers]
+    if not all(re.fullmatch(_IDENT, value) for value in values):
+        raise ValueError("a write-tap identifier must match the registration grammar")
+    if os.environ.get("UPMS_WRITE_TAP") != "1" or not values:
         return
+    message = REGISTER + b"\0".join(values)
     fd = os.open(os.devnull, os.O_WRONLY)
     try:
-        os.write(fd, REGISTER + b"\0".join(str(i).encode() for i in identifiers))
+        if os.write(fd, message) != len(message):
+            raise OSError("short write-tap registration")
     finally:
         os.close(fd)
 
 
 class Scan:
-    """Feed strace lines; read ``counters`` after ``finish``."""
+    """Feed strace lines; read ``counters`` after ``finish``.
 
-    def __init__(self, markers):
-        self.markers = tuple(markers)
-        self.overlap = max(map(len, self.markers)) - 1
+    ``registrations`` is the number of registrations the traced fixture must make (``REGISTRATIONS``);
+    ``None`` (unit and qualification controls) holds every file write until ``finish``."""
+
+    def __init__(self, markers, registrations=None):
+        self.markers = forms(markers)
+        self.expected = registrations
+        self.identifiers = ()
+        self.overlap = max(max(map(len, self.markers)), IDENT_MAX) - 1
         self.pending, self.tails, self.pids = {}, {}, set()
         self.samples = []      # (reason, summary) for the first failures of each kind, for the run log
-        self.comm = None
+        self.comm = self.role = None
+        self.seen = set()
         self.by_command, self.by_path = collections.Counter(), collections.Counter()
         self.ends_by_command, self.commands = collections.Counter(), set()
-        self.registered, self.diagnostics = set(), collections.defaultdict(bytearray)
+        self.registered = set()
+        # Plaintext held by the observer, zeroed when released: Python diagnostics until the end and
+        # file writes until the registrations are complete, together at most RETAIN_CAP bytes.
+        self.diagnostics, self.retained, self.held = collections.defaultdict(bytearray), \
+            collections.defaultdict(bytearray), 0
         self.c = dict.fromkeys((
             "lines", "writes", "bytes", "pg_fixture_writes", "nonfile_writes", "incomplete_buffers",
-            "marker_hits", "unknown_returns", "error_returns", "interrupted_file_inputs_scanned",
-            "nonfile_interruptions", "killed_at_entry", "unresolved_interruptions", "unmatched_resumes",
-            "unrecognized_lines", "lifecycle_lines", "signal_lines", "core_signal_deaths", "unknown_roles",
-            "diagnostic_writes", "diagnostic_bytes", "diagnostic_hits", "registrations",
-            "registered_identifiers"), 0)
+            "marker_hits", "identifier_hits", "unknown_returns", "error_returns",
+            "interrupted_file_inputs_scanned", "nonfile_interruptions", "killed_at_entry",
+            "unresolved_interruptions", "unmatched_resumes", "unrecognized_lines", "lifecycle_lines",
+            "signal_lines", "core_signal_deaths", "unknown_roles", "missing_commands", "diagnostic_writes",
+            "diagnostic_bytes", "incomplete_diagnostics", "diagnostic_hits", "registrations",
+            "malformed_registrations", "registration_mismatch", "registered_identifiers",
+            "retained_bytes_peak", "retention_overflow"), 0)
+
+    @property
+    def retaining(self):
+        return self.expected is None or self.c["registrations"] < self.expected
 
     def _odd(self, counter, reason, line):
         self.c[counter] += 1
         if sum(r == reason for r, _l in self.samples) < 5:
             self.samples.append((reason, summary(line)))
+
+    def _hold(self, buffer, data):
+        if self.held + len(data) > RETAIN_CAP:
+            if not self.c["retention_overflow"]:
+                self._odd("retention_overflow", "retention cap", self.line)
+            return
+        buffer += data
+        self.held += len(data)
+        self.c["retained_bytes_peak"] = max(self.c["retained_bytes_peak"], self.held)
 
     def feed(self, line):
         line = line.rstrip("\n")
@@ -219,10 +336,14 @@ class Scan:
             self._odd("unrecognized_lines", "no pid", line)
             return
         pid, comm, text = m.groups()
-        self.comm = os.fsdecode(_hex(comm)) if comm else "?"
-        if comm and self.comm not in self.commands:
-            self.commands.add(self.comm)
-            if not ROLES.match(self.comm):
+        self.comm = os.fsdecode(bytes(_hex(comm))) if comm else None
+        self.role = role(self.comm)
+        if self.role == "missing":
+            self._odd("missing_commands", "no command", line)
+        elif self.comm not in self.seen:
+            self.seen.add(self.comm)
+            self.commands.add(self.role)
+            if self.role == "unlisted":
                 self._odd("unknown_roles", "role", line)
         if text.startswith("--- ") and text.endswith(" ---"):
             self.c["signal_lines"] += 1
@@ -236,11 +357,11 @@ class Scan:
             else:
                 self._resolve(pid, life[1])
                 end = life[1].split(" ")
-                self.ends_by_command[f"{self.comm} {end[0]}{' ' + end[2] if end[0] == 'killed' else ''}"] += 1
+                self.ends_by_command[f"{self.role} {end[0]}{' ' + end[2] if end[0] == 'killed' else ''}"] += 1
                 if end[0] == "killed" and (end[2] in CORE_SIGNALS or "core dumped" in life[1]):
                     self._odd("core_signal_deaths", "core signal", line)
             for key in [k for k in self.tails if k[0] == pid]:
-                del self.tails[key]
+                _zero((self.tails.pop(key),))
             return
         if text.endswith("<unfinished ...>"):
             if pid in self.pending:
@@ -258,22 +379,39 @@ class Scan:
         if call is None:
             self._odd("unrecognized_lines", "call", line)
             return
-        done = _RETURN.match(call[4])
+        done = _RETURN.match(call["args"])
         if done is None:
             self._odd("unrecognized_lines", "return", line)
             return
-        self._write(pid, call[1], int(call[2]), _path(call[3]), done[1], done[2].strip())
+        self._write(pid, call["kind"], int(call["fd"]), _path(call["path"]), call["device"], done[1],
+                    done[2].strip())
 
     def _diagnostic(self, pid, fd, kind, args):
-        """Standard output and error of UPMS's own processes, held until the trace ends."""
-        if fd not in (1, 2) or not self.comm.startswith("python"):
+        """Standard output and error of UPMS's own processes, held until the trace ends; one whose
+        buffer is not wholly decoded fails the run (F-S16CM4-06)."""
+        if fd not in (1, 2) or self.role != "python":
             return
-        data, _complete = submitted(kind, args)
+        data, complete = submitted(kind, args)
         self.c["diagnostic_writes"] += 1
         self.c["diagnostic_bytes"] += len(data)
-        self.diagnostics[(pid, fd)] += data
+        if not complete:
+            self._odd("incomplete_diagnostics", "incomplete diagnostic", self.line)
+        self._hold(self.diagnostics[(pid, fd)], data)
+        _zero((data,))
 
-    def _write(self, pid, kind, fd, path, args, result):
+    def _register(self, kind, path, device, data, complete, result):
+        """True when the write is exactly the emitter's registration (``register``)."""
+        if not (kind == "write" and (path, device) == NULL_DEVICE and self.role == "python" and complete
+                and result == str(len(data)) and _REGISTRATION.fullmatch(data)):
+            return False
+        self.c["registrations"] += 1
+        self.registered.update(bytes(i) for i in data[len(REGISTER):].split(b"\0"))
+        self.identifiers = forms(self.registered)
+        if not self.retaining:
+            self._release()
+        return True
+
+    def _write(self, pid, kind, fd, path, device, args, result):
         where = destination(path)
         if where == "unknown":
             self._odd("unrecognized_lines", "decoration", self.line)
@@ -283,36 +421,56 @@ class Scan:
             self.c["nonfile_writes"] += 1
             return
         data, complete = submitted(kind, args)
-        if data.startswith(REGISTER) and complete:
-            self.c["registrations"] += 1
-            self.registered.update(i for i in data[len(REGISTER):].split(b"\0") if i)
-            return
-        if not complete:
-            self._odd("incomplete_buffers", "incomplete", self.line)
-        value = result.split(" ", 1)[0]     # "12", "12 (DELAYED)", "-1 EPIPE (...)", "?", "? ERESTARTSYS ..."
-        if value == "?":
-            self.c["unknown_returns"] += 1
-        elif value.startswith("-") and value[1:].isdigit():
-            self.c["error_returns"] += 1
-        elif not value.isdigit() or int(value) > len(data):
-            self._odd("unrecognized_lines", "return value", self.line)
-        self._account(pid, path, data)
+        try:
+            if data.startswith(REGISTER):
+                if self._register(kind, path, device, data, complete, result):
+                    return
+                self._odd("malformed_registrations", "registration", self.line)
+            if not complete:
+                self._odd("incomplete_buffers", "incomplete", self.line)
+            value = result.split(" ", 1)[0]     # "12", "12 (DELAYED)", "-1 EPIPE (...)", "?", "? ERESTARTSYS ..."
+            if value == "?":
+                self.c["unknown_returns"] += 1
+            elif value.startswith("-") and value[1:].isdigit():
+                self.c["error_returns"] += 1
+            elif not value.isdigit() or int(value) > len(data):
+                self._odd("unrecognized_lines", "return value", self.line)
+            self._account(pid, path, data)
+        finally:
+            _zero((data,))
 
     def _account(self, pid, path, data):
         key = (pid, path)
-        joined = self.tails.get(key, b"") + data
+        tail = self.tails.pop(key, bytearray())
+        joined = tail + data
         self.c["writes"] += 1
         self.c["bytes"] += len(data)
         # PostgreSQL writes of the fixture, wherever its cluster lives (/tmp/upmspg*, or a process
         # fixture's own temporary directory).
-        self.c["pg_fixture_writes"] += self.comm == "postgres" and not path.startswith("/dev/")
-        self.by_command[self.comm] += 1
+        self.c["pg_fixture_writes"] += self.role == "postgres" and not path.startswith("/dev/")
+        self.by_command[self.role] += 1
         self.by_path["postgres cluster" if path.startswith("/tmp/upmspg") else "device" if path.startswith("/dev/")
                      else "other temporary" if path.startswith(("/tmp/", tempfile.gettempdir() + "/"))
                      else "repository" if path.startswith(str(ROOT) + "/") else "elsewhere"] += 1
         self.pids.add(pid)
         self.c["marker_hits"] += any(marker in joined for marker in self.markers)
-        self.tails[key] = joined[-self.overlap:] if self.overlap else b""
+        # Registered identifiers: a write made before the fixture's registrations are complete is held
+        # and scanned when they are (``_release``); a later one is scanned now (F-S16CM4-05).
+        if self.role not in DATABASE_ROLES:
+            if self.retaining:
+                self._hold(self.retained[key], data)
+            else:
+                self.c["identifier_hits"] += any(ident in joined for ident in self.identifiers)
+        self.tails[key] = joined[-self.overlap:]
+        _zero((tail, joined))
+
+    def _release(self):
+        """Scan the held file writes for every registered identifier, then zero and drop them."""
+        for stream in self.retained.values():
+            self.c["identifier_hits"] += any(ident in stream for ident in self.identifiers)
+            self.held -= len(stream)
+        _zero(self.retained.values())
+        self.retained.clear()
 
     def _resolve(self, pid, life):
         call = self.pending.pop(pid, None)
@@ -325,30 +483,41 @@ class Scan:
         if parsed is None:
             self.c["unresolved_interruptions"] += 1
             return
-        path = _path(parsed[3])
+        path = _path(parsed["path"])
         where = destination(path)
         if where == "unknown":
             self.c["unresolved_interruptions"] += 1
             return
-        self._diagnostic(pid, int(parsed[2]), parsed[1], parsed[4])
+        self._diagnostic(pid, int(parsed["fd"]), parsed["kind"], parsed["args"])
         if where == "nonfile":
             self.c["nonfile_interruptions"] += 1
             return
-        data, complete = submitted(parsed[1], parsed[4])
-        if not complete:
-            self.c["unresolved_interruptions"] += 1
-            return
-        self.c["interrupted_file_inputs_scanned"] += 1
-        self._account(pid, path, data)
+        data, complete = submitted(parsed["kind"], parsed["args"])
+        try:
+            if data.startswith(REGISTER):      # an interrupted registration is never one
+                self._odd("malformed_registrations", "registration", self.line)
+            if not complete:
+                self.c["unresolved_interruptions"] += 1
+                return
+            self.c["interrupted_file_inputs_scanned"] += 1
+            self._account(pid, path, data)
+        finally:
+            _zero((data,))
 
     def finish(self):
         for pid in list(self.pending):
             self._resolve(pid, None)
-        needles = (*self.markers, *self.registered)
+        self._release()
+        if self.expected is not None and self.c["registrations"] != self.expected:
+            self.c["registration_mismatch"] = 1
+        needles = (*self.markers, *self.identifiers)
         self.c["registered_identifiers"] = len(self.registered)
-        self.c["diagnostic_hits"] = sum(any(n in bytes(stream) for n in needles)
-                                        for stream in self.diagnostics.values())
+        self.c["diagnostic_hits"] = sum(any(n in stream for n in needles) for stream in self.diagnostics.values())
+        _zero(self.diagnostics.values())
+        _zero(self.tails.values())
         self.diagnostics.clear()
+        self.tails.clear()
+        self.held = 0
         self.c["writer_processes"] = len(self.pids)
         self.c["writes_by_command"] = dict(sorted(self.by_command.items()))
         self.c["writes_by_path_class"] = dict(sorted(self.by_path.items()))
@@ -358,19 +527,33 @@ class Scan:
 
     def failed(self):
         c = self.c
-        return bool(c["marker_hits"] or c["incomplete_buffers"] or c["unresolved_interruptions"]
-                    or c["unmatched_resumes"] or c["unrecognized_lines"] or c["core_signal_deaths"]
-                    or c["unknown_roles"] or c["diagnostic_hits"] or c.get("tracer_failures"))
+        return bool(c["marker_hits"] or c["identifier_hits"] or c["incomplete_buffers"]
+                    or c["unresolved_interruptions"] or c["unmatched_resumes"] or c["unrecognized_lines"]
+                    or c["core_signal_deaths"] or c["unknown_roles"] or c["missing_commands"]
+                    or c["diagnostic_hits"] or c["incomplete_diagnostics"] or c["malformed_registrations"]
+                    or c["registration_mismatch"] or c["retention_overflow"] or c.get("tracer_failures"))
 
 
 def summary(line):
-    """A rejected line without its buffers: command, call or line kind, and length."""
+    """A rejected line reduced to fixed categories: its command's role, its call or line kind (one
+    of the traced calls, ``resumed``, ``lifecycle``, ``signal``, ``entry`` or ``other``) and its length;
+    never a buffer or a decoded command name (F-S16CM4-06)."""
     m = _LINE.match(line.strip())
     if m is None:
         return f"unparsed length={len(line)}"
-    comm = os.fsdecode(_hex(m[2])) if m[2] else "?"
-    head = re.match(r"(<\.\.\. \w+ resumed>|\+\+\+ \w+|--- \w+|\w+)", m[3])
-    return f"command={comm} kind={head[1] if head else '?'} length={len(line)}"
+    text = m[3]
+    if text.startswith("<... "):
+        kind = "resumed"
+    elif text.startswith("+++ "):
+        kind = "lifecycle"
+    elif text.startswith("--- "):
+        kind = "signal"
+    elif text.startswith("????("):
+        kind = "entry"
+    else:
+        head = re.match(r"(\w+)\(", text)
+        kind = head[1] if head and head[1] in WRITES else "other"
+    return f"command={role(os.fsdecode(bytes(_hex(m[2]))) if m[2] else None)} kind={kind} length={len(line)}"
 
 
 def fixture_node(test_id):
@@ -419,10 +602,10 @@ def identities():
             f" core_pattern_handler={core!r} yama_ptrace_scope={scope}")
 
 
-def trace(argv, env, markers, on_start=None):
+def trace(argv, env, markers, on_start=None, registrations=None):
     read_fd, write_fd = os.pipe()
     # The tracer's own messages (and the traced program's standard error, which it shares) are read
-    # from a pipe and kept only as sanitized classes; no line is stored.
+    # from a pipe and kept only as fixed categories; no line or fragment of one is stored.
     import threading
     tracee = subprocess.Popen([*STRACE, "-o", f"/dev/fd/{write_fd}", *argv], env=env, pass_fds=(write_fd,),
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -436,7 +619,7 @@ def trace(argv, env, markers, on_start=None):
     reader.start()
     if on_start is not None:
         on_start(tracee)
-    scan = Scan(markers)
+    scan = Scan(markers, registrations)
     with os.fdopen(read_fd, "r", encoding="ascii", errors="replace") as lines:
         for line in lines:
             scan.feed(line)
@@ -444,18 +627,28 @@ def trace(argv, env, markers, on_start=None):
     reader.join(30)
     counts = scan.finish()
     counts["tracer_messages"] = dict(sorted(kinds.items()))
-    # A traced program's own standard error also lands here when strace runs it; only strace's own
-    # attach and permission failures fail the run.
-    scan.c["tracer_failures"] = sum(v for k, v in kinds.items() if k.startswith("strace failure"))
+    # A traced program's own standard error also lands here when strace runs it; strace's attach and
+    # permission failures and any strace message the tap does not know fail the run.
+    scan.c["tracer_failures"] = sum(v for k, v in kinds.items() if k in TRACER_FAILURES)
     return status, counts, scan
 
 
+# strace 5.16 src/strace.c, dispatch_event: seen when a kill races an injected delay (qualification).
+_DELAYED_WAIT = re.compile(r"strace: dispatch_event: pid \d+ has delayed wait data set already")
+TRACER_FAILURES = ("strace failure", "strace unrecognized")
+
+
 def _tracer_kind(message):
+    """A fixed category for a line of the tracer's standard error, never any of its text (F-S16CM4-06):
+    a line that does not start ``strace: `` is the traced program's own; a known notice is counted;
+    an attach or permission failure, or any other strace message, fails the run."""
+    if not message.startswith("strace: "):
+        return "program stderr line"
+    if _DELAYED_WAIT.fullmatch(message):
+        return "strace notice: delayed wait data"
     if re.match(r"strace: .*(?:Operation not permitted|ptrace|attach|Cannot|Could not)", message):
-        return "strace failure: " + re.sub(r"\d+|'[^']*'|\"[^\"]*\"", "#", message)[:120]
-    if message.startswith("strace: "):
-        return "strace notice: " + re.sub(r"\d+|'[^']*'|\"[^\"]*\"", "#", message)[:120]
-    return "program stderr line"
+        return "strace failure"
+    return "strace unrecognized"
 
 
 _CHILD = """
@@ -614,7 +807,8 @@ def main(argv):
     # trace scans for every fixture's markers.
     failed = bool(problems)
     for fixture in argv or list(FIXTURES):
-        status, c, scan = trace(["nice", "-n", "19", sys.executable, "-m", "tests", fixture], env, all_markers())
+        status, c, scan = trace(["nice", "-n", "19", sys.executable, "-m", "tests", fixture], env, all_markers(),
+                                registrations=REGISTRATIONS.get(fixture, 0))
         print(f"fixture={fixture} fixture_status={status} " + " ".join(f"{k}={v}" for k, v in c.items()),
               flush=True)
         for reason, line in scan.samples:

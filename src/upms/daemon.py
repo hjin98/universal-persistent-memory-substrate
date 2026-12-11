@@ -96,6 +96,10 @@ TRANSMITTERS = ("cli", "mcp")
 MAX_TEXT_FIELD = 256          # integration names, builds, session keys
 
 
+# The exit status of a daemon whose serving session was lost (M4); distinct from 2 (invalid
+# configuration) and 3 (start refused). A supervisor restarts it; the restart passes M3 again.
+FENCED_EXIT = 4
+
 def _log(event: str, **fields: object) -> None:
     """A content-free line on standard error."""
     parts = " ".join(f"{k}={v}" for k, v in fields.items())
@@ -172,6 +176,9 @@ class Instance:
         # serves (F-S16CM3-01). Every request, hello and canonical commit checks it first.
         self._serving: psycopg.Connection | None = None
         self._serving_mutex = threading.Lock()
+        # Set once the serving session is found lost (M4): the instance never takes the lock again,
+        # a restore's reopening included, and a serving daemon exits (``Daemon._watch_serving``).
+        self.fenced = threading.Event()
         # A commit proves only that the serving session, and so the migration lock, is still held:
         # the registry is checked when a request is admitted and, for a logged entry, again in its
         # authorization phase, where a lost registry is a typed void receipt (I-3), not a fence.
@@ -199,6 +206,7 @@ class Instance:
                 else:
                     conn.execute("SELECT 1")
             except psycopg.Error:
+                self.fenced.set()
                 conn.close()
                 raise UpmsError("fenced") from None
 
@@ -222,6 +230,8 @@ class Instance:
     def hold_serving(self) -> None:
         """§5.4: no migration runs while this instance serves; the registry is checked under the lock."""
         with self._serving_mutex:
+            if self.fenced.is_set():
+                raise UpmsError("fenced")             # a lost session is never reacquired (M4)
             if self._serving is not None and not self._serving.closed:
                 raise UpmsError("fenced")             # one serving session per instance
             self._serving = migrate.serve(self.core_conninfo)
@@ -1906,6 +1916,7 @@ class Daemon:
         self._listener: socket.socket | None = None
         self._stop = threading.Event()
         self._terminating = threading.Event()
+        self.exit_status = 0
         self.host_checks = hostcheck.HostChecks(instance.cfg.data_dir, _log)
         self.processing = resources.Processing()
         self._window_lock = threading.Lock()
@@ -1972,6 +1983,7 @@ class Daemon:
     def serve_forever(self) -> None:
         assert self._listener is not None
         self.host_checks.start()
+        threading.Thread(target=self._watch_serving, daemon=True).start()
         threading.Thread(target=self._monitor_disk, daemon=True).start()
         threading.Thread(target=self._monitor_processing, daemon=True).start()
         if self.instance.restore_pending is None:
@@ -1986,6 +1998,29 @@ class Daemon:
                     break
                 raise
             threading.Thread(target=self._serve_socket, args=(sock,), daemon=True).start()
+
+    WATCH_SECONDS = 1.0
+
+    def _watch_serving(self):
+        """M4: a lost serving session stops the daemon, with exit status ``FENCED_EXIT``.
+
+        Requests and commits find the loss themselves; this notices it without one, within
+        ``WATCH_SECONDS``. The process then exits, which ends every database session it holds, so
+        a migration refused by those sessions (``service_sessions``) can run once it has gone."""
+        while not self._stop.wait(self.WATCH_SECONDS):
+            if self.instance.fenced.is_set():
+                break
+            try:
+                self.instance.require_serving(registry=False)
+            except UpmsError:
+                if self._stop.is_set() or not self.instance.fenced.is_set():
+                    return                       # stopping: the session was released, not lost
+                break
+        else:
+            return
+        _log("fenced")
+        self.exit_status = FENCED_EXIT
+        self.shutdown()
 
     def restore_opened(self, result):
         if result["state"] == "open":
@@ -2454,12 +2489,12 @@ def _run_instance(cfg, args):
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGINT, stop)
             d.serve_forever()
+            return d.exit_status
         finally:
             inst.close()
     finally:
         if started_pg:
             pg_stop(cfg)
-    return 0
 
 
 if __name__ == "__main__":

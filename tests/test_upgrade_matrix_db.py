@@ -156,6 +156,6 @@ class ObservedTimeRepairDb(DbCase):
     def test_refusal_then_repaired_upgrade_admits(self):
         self.assertEqual(self.refusal, {"error": "schema_unsupported", "reason": "observed_precision",
                                         "migration_version": 43, "constraint": "event_observed_time_precision"})
-        self.assertEqual(self.report.applied, [43, 44])
+        self.assertEqual(self.report.applied, [43, 44, 45])
         with psycopg.connect(self.super_dsn) as c:
             migrate.require_current(c)

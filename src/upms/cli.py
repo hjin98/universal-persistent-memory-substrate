@@ -25,6 +25,14 @@ and key-store work runs in the core process (§3.1, §3.2; F-I8A-03).
    0600) and commits the file as configuration revision 1, attributed to the owner through
    ``cli``; then exits.
 6. Stop the cluster. ``upmsd --config <file>`` starts it again.
+
+**``upms upgrade``** (§5.4; the migration and serving contract, proposal 0.1, M1, M2, M6): with
+``upmsd``, every ``upms-worker`` and ``upms-backup`` stopped, take the instance's runtime lock, start
+the cluster if it is not running, apply the pending schema migrations as the bootstrap superuser,
+print the report, and stop the cluster again if this command started it. Every refusal is
+immediate and writes nothing: a running ``upmsd`` on this host (``instance_serving``), a serving
+process or another migration holding the migration lock, or service-role sessions still connected.
+An interrupted upgrade is resumed or rolled back by running the command again.
 """
 from __future__ import annotations
 
@@ -106,6 +114,25 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
     finally:
         pg_stop(cfg)
     return path
+
+
+def upgrade(cfg: config.Config) -> migrate.Report:
+    """``upms upgrade``: migrate this instance's database offline (M6); see the module text."""
+    from contextlib import ExitStack
+
+    from .daemon import pg_running, pg_start, pg_stop, runtime_lock
+
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(runtime_lock(cfg))       # no upmsd serves, or starts, meanwhile
+        except UpmsError as error:
+            if error.fields.get("reason") != "instance_running":
+                raise
+            raise UpmsError("unsupported_in_slice", reason="instance_serving") from None
+        if not pg_running(cfg):
+            pg_start(cfg)
+            stack.callback(pg_stop, cfg)
+        return migrate.migrate(cfg.super_conninfo(getpass.getuser()))
 
 
 def _bootstrap(path: str, quota_bytes: int) -> None:
@@ -490,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--runtime-dir")
     p.add_argument("--pg-bin", default=os.path.dirname(sys.executable))
     p.add_argument("--embedding-model-dir")
+    sub.add_parser("upgrade", help="apply pending schema migrations with the instance stopped")
     p = sub.add_parser("add")
     p.add_argument("text", nargs="?")
     p.add_argument("--file")
@@ -600,6 +628,18 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, config.ConfigError) as e:
         print(f"upms: invalid configuration: {e}", file=sys.stderr)
         return 2
+    if a.cmd == "upgrade":
+        try:
+            report = upgrade(cfg)
+        except UpmsError as error:
+            print(f"upms: upgrade refused: {json.dumps(error.to_dict(), sort_keys=True)}", file=sys.stderr)
+            return 3
+        except (OSError, RuntimeError, subprocess.SubprocessError, psycopg.Error) as error:
+            print(f"upms: upgrade failed: {type(error).__name__}", file=sys.stderr)
+            return 1
+        print(json.dumps({"applied": report.applied, "resumed": report.resumed, "version": report.version},
+                         sort_keys=True))
+        return 0
     try:
         if a.cmd == "restore" and a.action in (None, "test"):
             return _restore_job(config_path, a)

@@ -8432,7 +8432,7 @@ MUTANTS += [
        '            raise UpmsError("schema_unsupported", reason="migration_running")',
        '        if not conn.execute("SELECT pg_try_advisory_lock_shared(%s)", (_LOCK_KEY,)).fetchone()[0]:\n'
        '            pass')],
-     ["test_a_migration_in_progress_refuses_a_start"]),
+     ["test_a_held_lock_on_a_compatible_registry_refuses_a_start"]),
     ("c16cm3_hostcheck_before_serving_check", "F-S16CM3-01 hostcheck is checked before its canonical read",
      "upms/daemon.py",
      [('            if op != "ping":\n'
@@ -8446,7 +8446,8 @@ MUTANTS += [
      ["test_hostcheck_and_hello_read_nothing_canonical_under_an_incompatible_registry"]),
     ("c16cm3_lost_session_reconnects", "F-S16CM3-01 a lost serving session is never reacquired",
      "upms/daemon.py",
-     [('            except psycopg.Error:\n                conn.close()\n                raise UpmsError("fenced") from None',
+     [('            except psycopg.Error:\n                self.fenced.set()\n                conn.close()\n'
+       '                raise UpmsError("fenced") from None',
        '            except psycopg.Error:\n                conn.close()\n'
        '                self._serving = migrate.serve(self.core_conninfo)')],
      ["test_a_lost_serving_session_fences_requests_and_commits_and_is_never_reacquired"]),
@@ -8466,6 +8467,68 @@ MUTANTS += [
      [('                inst.require_serving()\n            if op == "hostcheck":', '                pass\n            if op == "hostcheck":')],
      ["test_X10_admitted_reads_refused_while_the_registry_is_incompatible",
       "test_hostcheck_and_hello_read_nothing_canonical_under_an_incompatible_registry"]),
+]
+
+# The migration and serving contract (proposal 0.1, M1 to M4; F-S16CM4-01 to -03): each rule the
+# serving-exclusion and process tests state.
+MUTANTS += [
+    ("c16cm4_migrator_waits", "M2/F-S16CM4-02 a migrator that loses the try-lock refuses at once",
+     "upms/db/migrate.py",
+     [('        reason = "instance_serving" if _lock_holders(conn, "ShareLock") else "migration_running"\n'
+       '        raise UpmsError("unsupported_in_slice", reason=reason)',
+       '        if _lock_holders(conn, "ShareLock"):\n'
+       '            raise UpmsError("unsupported_in_slice", reason="instance_serving")\n'
+       '        conn.execute("SELECT pg_advisory_lock(%s)", (_LOCK_KEY,))')],
+     ["test_a_second_migrator_and_the_three_party_handoff_are_refused_at_once"]),
+    ("c16cm4_database_left_open", "M1 a migration closes the database to the service roles",
+     "upms/db/migrate.py",
+     [('    db = psycopg.sql.Identifier(conn.info.dbname)\n    if grant:',
+       '    db = psycopg.sql.Identifier(conn.info.dbname)\n    if not grant:\n        return\n    if grant:')],
+     ["test_a_migration_in_progress_refuses_a_start_and_a_worker"]),
+    ("c16cm4_sessions_unchecked", "M1 a migration refuses while a service-role session is connected",
+     "upms/db/migrate.py",
+     [('        if _service_sessions(conn):\n', '        if False:\n')],
+     ["test_a_lone_or_lock_less_service_session_refuses_the_migrator",
+      "test_a_transaction_past_its_fence_check_keeps_the_migrator_out_after_the_guard_is_lost",
+      "test_a_lost_serving_session_fences_requests_and_commits_and_is_never_reacquired"]),
+    ("c16cm4_refusal_leaves_closed", "M1 a refused migration opens the database to the service roles again",
+     "upms/db/migrate.py",
+     [('    except BaseException:\n        try:\n            _connect_grant(conn, True)\n        finally:\n',
+       '    except BaseException:\n        try:\n            pass\n        finally:\n')],
+     ["test_a_lone_or_lock_less_service_session_refuses_the_migrator"]),
+    ("c16cm4_closed_database_untyped", "M3 a start against a closed database is a typed refusal",
+     "upms/db/migrate.py",
+     [('        if "permission denied for database" not in str(error):\n            raise\n',
+       '        raise\n')],
+     ["test_a_migration_in_progress_refuses_a_start_and_a_worker"]),
+    ("c16cm4_fence_not_sticky", "M4 a fenced instance never takes the lock again, a restore's reopening included",
+     "upms/daemon.py",
+     [('            if self.fenced.is_set():\n                raise UpmsError("fenced")             # a lost session',
+       '            if False:\n                raise UpmsError("fenced")             # a lost session')],
+     ["test_a_lost_serving_session_fences_requests_and_commits_and_is_never_reacquired"]),
+    ("c16cm4_watchdog_never_stops", "M4 a daemon whose guard is lost stops without a request",
+     "upms/daemon.py",
+     [('        _log("fenced")\n        self.exit_status = FENCED_EXIT\n        self.shutdown()\n',
+       '        _log("fenced")\n')],
+     ["test_the_daemon_watchdog_stops_a_fenced_daemon_with_its_exit_status",
+      "test_upgrade_refused_while_serving_fenced_exit_then_upgrade_and_reopen"]),
+    ("c16cm4_fenced_exit_zero", "M4 a fenced daemon exits with its distinct status",
+     "upms/daemon.py",
+     [('            d.serve_forever()\n            return d.exit_status\n', '            d.serve_forever()\n            return 0\n')],
+     ["test_upgrade_refused_while_serving_fenced_exit_then_upgrade_and_reopen"]),
+    ("c16cm4_worker_guard_reconnects", "M4 a worker's lost guard is never taken again",
+     "upms/worker.py",
+     [('            except psycopg.Error:\n                self.lost = True\n                self._conn.close()\n'
+       '                raise Fenced() from None',
+       '            except psycopg.Error:\n                self._conn.close()\n'
+       '                self._conn = migrate.serve(self._conninfo)')],
+     ["test_a_worker_guard_excludes_the_migrator_and_fences_when_lost"]),
+    ("c16cm4_worker_registry_unchecked", "M3 a worker serves only on this code's registry",
+     "upms/db/migrate.py",
+     [('            raise UpmsError("schema_unsupported", reason="migration_running")\n        require_current(conn)\n',
+       '            raise UpmsError("schema_unsupported", reason="migration_running")\n'
+       '        if "upms_worker" not in conninfo:\n            require_current(conn)\n')],
+     ["test_a_worker_guard_excludes_the_migrator_and_fences_when_lost"]),
 ]
 
 # The S-9 write tap's own parser and inventory (F-S16CM2-01, -02): each rule the unit tests state.
@@ -8676,4 +8739,72 @@ MUTANTS += [
     ("c16cm2_w6_barrier_quota", "N-1: a replacement at quota is refused at step 1, before staging",
      "upms/lifecycle.py", [('            capture._quota(conn, scope, payload_bytes)\n', '')],
      ["test_C01_replacement_refused_unlogged_but_restrictions_apply_at_quota"]),
+]
+
+# The write tap rewritten for F-S16CM4-04 to -06: the earlier tap rules re-anchored to the new code
+# (same rule, same intended tests).
+_REANCHOR = {
+    "tap_unknown_return_not_scanned": [
+        ('            if value == "?":\n                self.c["unknown_returns"] += 1\n'
+         '            elif value.startswith("-")',
+         '            if value == "?":\n                self.c["unknown_returns"] += 1\n                return\n'
+         '            elif value.startswith("-")')],
+    "tap_truncation_accepted": [
+        ("        return data, m[2] is None and tail is not None and len(data) == int(tail[1])",
+         "        return data, True")],
+    "tap_split_marker_missed": [
+        ("        self.tails[key] = joined[-self.overlap:]\n", "        self.tails[key] = b\"\"\n")],
+    "tap_device_writes_unparsed": [
+        ('(?:<(?P<device>(?:char|block) \\d+:\\d+)>)?>', '>')],
+    "c16cm3_tap_unknown_role_accepted": [
+        ('            if self.role == "unlisted":\n                self._odd("unknown_roles"',
+         '            if False:\n                self._odd("unknown_roles"')],
+    "c16cm3_tap_registration_ignored": [
+        ("        self.registered.update(bytes(i) for i in data[len(REGISTER):].split(b\"\\0\"))",
+         "        set().update(bytes(i) for i in data[len(REGISTER):].split(b\"\\0\"))")],
+}
+MUTANTS[:] = [(m[0], m[1], m[2], _REANCHOR[m[0]], m[4]) if m[0] in _REANCHOR else m for m in MUTANTS]
+
+# The write tap's rules added for F-S16CM4-04 to -06, each against the unit control that states it.
+MUTANTS += [
+    ("c16cm4_tap_suffix_unbound", "S-9 a flat write's argument suffix is bound to its call", _TAP,
+     [("tail = _SUFFIX[kind].fullmatch(args, m.end())", 'tail = re.compile(r", (\\d+)").match(args, m.end())')],
+     ["test_flat_writes_take_exactly_their_own_suffix"]),
+    ("c16cm4_tap_null_array_rejected", "S-9 a NULL array with iovcnt 0 submits nothing and is complete", _TAP,
+     [('    if args.startswith("NULL"):', '    if False:')],
+     ["test_null_and_empty_arrays_submit_nothing_only_with_iovcnt_zero"]),
+    ("c16cm4_tap_registration_inexact", "S-9 a registration counts only in its exact form", _TAP,
+     [('if not (kind == "write" and (path, device) == NULL_DEVICE and self.role == "python" and complete',
+       'if not (True')],
+     ["test_a_registration_must_be_exact"]),
+    ("c16cm4_tap_registered_prefix_exempt", "S-9 a registration-prefixed file write is still scanned and fails", _TAP,
+     [('                if self._register(kind, path, device, data, complete, result):\n                    return\n'
+       '                self._odd("malformed_registrations", "registration", self.line)',
+       '                self._register(kind, path, device, data, complete, result)\n                return')],
+     ["test_a_registration_prefix_in_a_regular_file_is_scanned_and_fails"]),
+    ("c16cm4_tap_identifiers_not_in_files", "S-9 registered identifiers are sought in file writes", _TAP,
+     [('self.c["identifier_hits"] += any(ident in joined for ident in self.identifiers)',
+       'self.c["identifier_hits"] += 0')],
+     ["test_an_identifier_in_a_file_after_registration_is_caught"]),
+    ("c16cm4_tap_held_writes_dropped", "S-9 a file write before registration is held and scanned", _TAP,
+     [("                self._hold(self.retained[key], data)", "                pass")],
+     ["test_an_identifier_in_a_file_before_registration_is_caught"]),
+    ("c16cm4_tap_incomplete_diagnostic_ok", "S-9 an incomplete Python diagnostic fails the run", _TAP,
+     [('self._odd("incomplete_diagnostics", "incomplete diagnostic", self.line)', 'pass')],
+     ["test_an_incomplete_python_diagnostic_fails"]),
+    ("c16cm4_tap_missing_command_ok", "S-9 a line without a command name fails the run", _TAP,
+     [('self._odd("missing_commands", "no command", line)', 'pass')],
+     ["test_a_line_without_a_command_name_fails"]),
+    ("c16cm4_tap_tracer_unknown_ok", "S-9 an unrecognized tracer message fails the run", _TAP,
+     [('TRACER_FAILURES = ("strace failure", "strace unrecognized")', 'TRACER_FAILURES = ("strace failure",)')],
+     ["test_tracer_messages_are_fixed_categories_and_unknown_ones_fail"]),
+    ("c16cm4_tap_retention_uncapped", "S-9 held plaintext over the cap fails the run", _TAP,
+     [('self._odd("retention_overflow", "retention cap", self.line)', 'pass')],
+     ["test_held_plaintext_is_capped_and_zeroed"]),
+    ("c16cm4_tap_registration_count_unchecked", "S-9 each fixture makes exactly its declared registrations", _TAP,
+     [('self.c["registration_mismatch"] = 1', 'pass')],
+     ["test_each_fixture_makes_exactly_its_declared_registrations"]),
+    ("c16cm4_tap_command_names_in_reports", "S-9 reports name fixed role categories, never a decoded command", _TAP,
+     [('return comm if comm in ROLE_NAMES else "unlisted"', 'return comm')],
+     ["test_reports_name_fixed_categories_only"]),
 ]

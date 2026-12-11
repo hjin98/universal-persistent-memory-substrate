@@ -1,15 +1,23 @@
 """The S-9 write tap's parser (tests/write_tap.py) on strace 5.16 lines, F-S16CM2-01 and -02.
 
-Each case is a line sequence in the format the tap's flags produce (``-f -q -v -xx -yy``), including
+Each case is a line sequence in the format the tap's flags produce (``-f -q -v -Y -xx -yy``), including
 the forms a kill leaves: ``= ?`` for a decoded write whose return was not observed, ``(DELAYED)`` on an
-injected exit delay, a bare ``????(`` entry stop, and lifecycle lines for task boundaries.
+injected exit delay, a bare ``????(`` entry stop, and lifecycle lines for task boundaries. ``scan``
+gives a line without a ``-Y`` command name the command ``python3``; the tap itself rejects such a line.
+
+The ``pwritev`` and ``pwritev2`` lines follow strace 5.16's src/io.c ``do_pwritev`` (iovcnt with
+PRINT_VAL_U, the offset with ``print_lld_from_low_high_val``, pwritev2's flags with ``printflags`` over
+``rwf_flags``) and src/util.c ``print_array_ex`` (``NULL`` for a null array, ``[]`` for an empty one),
+read from the v5.16 tag's sources; they are constructed from that source, not captured from a live run.
 """
+import re
 import unittest
 from unittest import mock
 
 from tests import write_tap
 
 MARK = b"SyntheticTapUnitMarker"
+IDENT = b"r7wq2generatedrevisionid"
 
 
 def hx(data):
@@ -20,15 +28,29 @@ def fd(path="/tmp/upmspg1/base/1"):
     return f"3<{hx(path.encode())}>"
 
 
+def null_fd():
+    return f"{fd('/dev/null')[:-1]}<char 1:3>>"
+
+
+def py(pid):
+    return f"{pid}<{hx(b'python3')}>"
+
+
+def registration(pid=10, ident=IDENT, path=None, comm=b"python3", ret=None):
+    data = write_tap.REGISTER + ident
+    where = null_fd() if path is None else path
+    return f'{pid}<{hx(comm)}> write({where}, "{hx(data)}", {len(data)}) = {len(data) if ret is None else ret}'
+
+
 def write(pid, data, ret=None, path="/tmp/upmspg1/base/1", size=None):
     head = f'{pid} write({fd(path)}, "{hx(data)}", {len(data) if size is None else size}'
     return head + (" <unfinished ...>" if ret is None else f") = {ret}")
 
 
-def scan(*lines):
-    s = write_tap.Scan((MARK,))
+def scan(*lines, registrations=None):
+    s = write_tap.Scan((MARK,), registrations)
     for line in lines:
-        s.feed(line)
+        s.feed(re.sub(r"^(\d+) ", lambda m: py(m[1]) + " ", line))
     return s.finish(), s.failed()
 
 
@@ -165,7 +187,7 @@ class Parser(unittest.TestCase):
                          f'10<{py}> write({fd("/tmp/other/x")}, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}',
                          f'10<{py}> +++ exited with 0 +++')
         self.assertEqual((c["writes"], c["marker_hits"], c["unrecognized_lines"], c["lifecycle_lines"]), (2, 1, 0, 1))
-        self.assertEqual(c["writes_by_command"], {"postgres": 1, "python3": 1})
+        self.assertEqual(c["writes_by_command"], {"postgres": 1, "python": 1})
         self.assertEqual(c["writes_by_path_class"], {"postgres cluster": 1, "other temporary": 1})
         self.assertTrue(failed)
 
@@ -245,11 +267,11 @@ class Parser(unittest.TestCase):
                 self.assertTrue(failed)
         c, failed = scan(write(9, b"x", ret=1), "9 +++ killed by SIGKILL +++", "10 +++ killed by SIGTERM +++")
         self.assertEqual((c["core_signal_deaths"], failed), (0, False))
-        self.assertEqual(c["ends_by_command"], {"? killed SIGKILL": 1, "? killed SIGTERM": 1})
+        self.assertEqual(c["ends_by_command"], {"python killed SIGKILL": 1, "python killed SIGTERM": 1})
 
     def test_a_command_outside_the_role_inventory_fails(self):
         c, failed = scan(f'9<{hx(b"curl")}> write({fd()}, "{hx(b"x")}", 1) = 1')
-        self.assertEqual((c["unknown_roles"], c["commands"]), (1, ["curl"]))
+        self.assertEqual((c["unknown_roles"], c["commands"]), (1, ["unlisted"]))
         self.assertTrue(failed)
         c, failed = scan(f'9<{hx(b"python3.12")}> write({fd()}, "{hx(b"x")}", 1) = 1',
                          f'10<{hx(b"pg_ctl")}> write({fd()}, "{hx(b"x")}", 1) = 1')
@@ -258,15 +280,12 @@ class Parser(unittest.TestCase):
     def test_a_registered_identifier_in_diagnostics_fails_even_when_registered_later(self):
         # F-S16CM3-05: a generated identifier reaches a UPMS process's standard error before the
         # fixture registers it; diagnostics are held until the end, so it is still found.
-        ident = b"r7wq2generatedrevisionid"
-        py = hx(b"python3")
-        c, failed = scan(f'9<{py}> write(2<pipe:[5]>, "{hx(b"upmsd: event id=" + ident)}", 40) = 40',
-                         f'10<{py}> write({fd("/dev/null")}, "{hx(write_tap.REGISTER + ident)}", '
-                         f'{len(write_tap.REGISTER + ident)}) = {len(write_tap.REGISTER + ident)}')
+        c, failed = scan(f'{py(9)} write(2<pipe:[5]>, "{hx(b"upmsd: event id=" + IDENT)}", 40) = 40',
+                         registration())
         self.assertEqual((c["registrations"], c["registered_identifiers"], c["diagnostic_hits"],
-                          c["marker_hits"]), (1, 1, 1, 0))
+                          c["marker_hits"], c["malformed_registrations"]), (1, 1, 1, 0, 0))
         self.assertTrue(failed)
-        c, failed = scan(f'9<{py}> write(2<pipe:[5]>, "{hx(b"upmsd: event")}", 12) = 12',
+        c, failed = scan(f'{py(9)} write(2<pipe:[5]>, "{hx(b"upmsd: event")}", 12) = 12',
                          f'9<{hx(b"postgres")}> write(2<pipe:[6]>, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}')
         self.assertEqual((c["diagnostic_writes"], c["diagnostic_hits"], failed), (1, 0, False))
 
@@ -274,17 +293,27 @@ class Parser(unittest.TestCase):
         s = write_tap.Scan((MARK,))
         s.feed(f'9<{hx(b"python3")}> write(3<weird:[1]>, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}')
         s.finish()
-        self.assertEqual(s.samples, [("decoration", f"command=python3 kind=write length={len(s.line)}")])
+        self.assertEqual(s.samples, [("decoration", f"command=python kind=write length={len(s.line)}")])
 
     def test_register_writes_only_under_the_tap(self):
         with mock.patch.object(write_tap.os, "write") as wrote, mock.patch.dict(write_tap.os.environ,
                                                                                  {"UPMS_WRITE_TAP": ""}):
-            write_tap.register("x")
+            write_tap.register("revision01")
         self.assertFalse(wrote.called)
-        with mock.patch.object(write_tap.os, "write") as wrote, mock.patch.dict(write_tap.os.environ,
-                                                                                 {"UPMS_WRITE_TAP": "1"}):
-            write_tap.register("a", "b")
-        self.assertEqual(wrote.call_args.args[1], write_tap.REGISTER + b"a\0b")
+        message = write_tap.REGISTER + b"revision01\0revision-02"
+        with mock.patch.object(write_tap.os, "write", return_value=len(message)) as wrote, \
+                mock.patch.dict(write_tap.os.environ, {"UPMS_WRITE_TAP": "1"}):
+            write_tap.register("revision01", "revision-02")
+        self.assertEqual(wrote.call_args.args[1], message)
+        # The emitted message is exactly what the scanner accepts as a registration.
+        c, failed = scan(f'{py(10)} write({null_fd()}, "{hx(message)}", {len(message)}) = {len(message)}')
+        self.assertEqual((c["registrations"], c["registered_identifiers"], failed), (1, 2, False))
+        for bad in ("short", "has space in it", "x" * 129, "colon:separated"):
+            with self.subTest(identifier=bad), self.assertRaises(ValueError):
+                write_tap.register(bad)
+        with mock.patch.object(write_tap.os, "write", return_value=3), \
+                mock.patch.dict(write_tap.os.environ, {"UPMS_WRITE_TAP": "1"}), self.assertRaises(OSError):
+            write_tap.register("revision01")
 
     def test_any_other_line_fails(self):
         c, failed = scan("9 read(3</x>, \"\", 1) = 0")
@@ -295,6 +324,242 @@ class Parser(unittest.TestCase):
         c, failed = scan("9 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=10} ---")
         self.assertEqual((c["signal_lines"], c["unrecognized_lines"]), (1, 0))
         self.assertFalse(failed)
+
+
+class VectorArguments(unittest.TestCase):
+    """F-S16CM4-04: the arguments after a buffer are bound to the call's own name."""
+
+    member = f'[{{iov_base="{hx(b"ab")}", iov_len=2}}]'
+
+    def complete(self, kind, rest, ret=2):
+        c, failed = scan(f'9 {kind}({fd()}, {rest}) = {ret}')
+        self.assertEqual(c["unrecognized_lines"], 0)
+        return c["incomplete_buffers"] == 0 and not failed
+
+    def test_each_call_takes_exactly_its_own_suffix(self):
+        accepted = {
+            "writev": (f"{self.member}, 1",),
+            "pwritev": (f"{self.member}, 1, 4096", f"{self.member}, 1, -1"),
+            "pwritev2": (f"{self.member}, 1, 0, 0", f"{self.member}, 1, -1, RWF_HIPRI|RWF_DSYNC",
+                         f"{self.member}, 1, 8192, RWF_NOWAIT|0x40", f"{self.member}, 1, 0, 0x40 /* RWF_??? */"),
+        }
+        rejected = {
+            "writev": (self.member, f"{self.member}, 1, 0", f"{self.member}, 1, junk", f"{self.member}, 1,",
+                       f"{self.member}, x"),
+            "pwritev": (f"{self.member}, 1", f"{self.member}, 1, 0, 0", f"{self.member}, 1, junk"),
+            "pwritev2": (f"{self.member}, 1, 0", f"{self.member}, 1, 0, 0, 7", f"{self.member}, 1, 0, junk",
+                         f"{self.member}, 1, 0, RWF_HIPRI junk"),
+        }
+        for kind, forms in accepted.items():
+            for rest in forms:
+                with self.subTest(kind=kind, rest=rest):
+                    self.assertTrue(self.complete(kind, rest))
+        for kind, forms in rejected.items():
+            for rest in forms:
+                with self.subTest(kind=kind, rest=rest):
+                    self.assertFalse(self.complete(kind, rest))
+
+    def test_flat_writes_take_exactly_their_own_suffix(self):
+        data = f'"{hx(b"ab")}"'
+        self.assertTrue(self.complete("write", f"{data}, 2"))
+        self.assertTrue(self.complete("pwrite64", f"{data}, 2, 0"))
+        self.assertTrue(self.complete("pwrite64", f"{data}, 2, -1"))
+        for kind, rest in (("write", f"{data}, 2, 0"), ("write", f"{data}, 2junk"), ("pwrite64", f"{data}, 2"),
+                           ("pwrite64", f"{data}, 2, 0, 0"), ("write", f"{data}, 3")):
+            with self.subTest(kind=kind, rest=rest):
+                self.assertFalse(self.complete(kind, rest))
+
+    def test_null_and_empty_arrays_submit_nothing_only_with_iovcnt_zero(self):
+        for kind, suffix in (("writev", ""), ("pwritev", ", 0"), ("pwritev2", ", 0, 0")):
+            for array in ("NULL", "[]"):
+                with self.subTest(kind=kind, array=array):
+                    self.assertTrue(self.complete(kind, f"{array}, 0{suffix}", ret=0))
+                    self.assertFalse(self.complete(kind, f"{array}, 2{suffix}", ret="-1 EFAULT (Bad address)"))
+        self.assertFalse(self.complete("writev", "NULLX, 0", ret=0))
+
+    def test_an_unfinished_vector_is_bound_the_same_way(self):
+        c, failed = scan(f'9 pwritev2({fd()}, {self.member}, 1, 0 <unfinished ...>', "9 +++ killed by SIGKILL +++")
+        self.assertEqual((c["unresolved_interruptions"], failed), (1, True))
+        c, failed = scan(f'9 pwritev2({fd()}, {self.member}, 1, 0, 0 <unfinished ...>', "9 +++ killed by SIGKILL +++")
+        self.assertEqual((c["interrupted_file_inputs_scanned"], failed), (1, False))
+
+
+class Registration(unittest.TestCase):
+    """F-S16CM4-05: only the emitter's exact null-device write registers, every file write is scanned,
+    and registered identifiers are sought in file writes made before and after registration."""
+
+    def test_a_registration_prefix_in_a_regular_file_is_scanned_and_fails(self):
+        data = write_tap.REGISTER + MARK
+        c, failed = scan(write(9, data, ret=len(data), path="/tmp/fixture/notes.txt"))
+        self.assertEqual((c["registrations"], c["malformed_registrations"], c["marker_hits"], c["writes"]),
+                         (0, 1, 1, 1))
+        self.assertTrue(failed)
+
+    def test_a_registration_must_be_exact(self):
+        message = write_tap.REGISTER + IDENT
+        cases = {
+            "regular file": registration(path=fd("/tmp/fixture/register")),
+            "other device": registration(path=f"{fd('/dev/zero')[:-1]}<char 1:5>>"),
+            "undecorated null path": registration(path=fd("/dev/null")),
+            "database writer": registration(comm=b"postgres"),
+            "unlisted writer": registration(comm=b"curl"),
+            "short result": registration(ret=len(message) - 1),
+            "error result": registration(ret="-1 EBADF (Bad file descriptor)"),
+            "unknown result": registration(ret="?"),
+            "identifier too short": registration(ident=b"abc"),
+            "trailing separator": registration(ident=IDENT + b"\0"),
+            "foreign byte": registration(ident=IDENT + b"\n"),
+            "vector": (f'{py(10)} writev({null_fd()}, [{{iov_base="{hx(message)}", iov_len={len(message)}}}], 1)'
+                       f' = {len(message)}'),
+            "interrupted": (f'{py(10)} write({null_fd()}, "{hx(message)}", {len(message)} <unfinished ...>'),
+        }
+        for name, line in cases.items():
+            with self.subTest(case=name):
+                c, failed = scan(line)
+                self.assertEqual((c["registrations"], c["registered_identifiers"], c["malformed_registrations"]),
+                                 (0, 0, 1))
+                self.assertTrue(failed)
+
+    def test_an_identifier_in_a_file_before_registration_is_caught(self):
+        for expected in (None, 1):
+            with self.subTest(registrations=expected):
+                c, failed = scan(write(9, b"id " + IDENT, ret=len(IDENT) + 3, path="/tmp/fixture/tmpfile"),
+                                 registration(), registrations=expected)
+                self.assertEqual((c["identifier_hits"], c["marker_hits"], c["registrations"]), (1, 0, 1))
+                self.assertTrue(failed)
+
+    def test_an_identifier_in_a_file_after_registration_is_caught(self):
+        for expected in (None, 1):
+            with self.subTest(registrations=expected):
+                c, failed = scan(registration(), write(9, IDENT, ret=len(IDENT), path="/tmp/fixture/tmpfile"),
+                                 registrations=expected)
+                self.assertEqual((c["identifier_hits"], c["registrations"]), (1, 1))
+                self.assertTrue(failed)
+
+    def test_an_identifier_split_across_held_writes_is_caught(self):
+        half = len(IDENT) // 2
+        c, failed = scan(write(9, IDENT[:half], ret=half, path="/tmp/f"),
+                         write(9, IDENT[half:], ret=len(IDENT) - half, path="/tmp/f"), registration())
+        self.assertEqual(c["identifier_hits"], 1)
+        self.assertTrue(failed)
+
+    def test_identifiers_and_markers_are_sought_in_lower_case(self):
+        upper = IDENT.upper()
+        c, failed = scan(registration(ident=upper), write(9, IDENT, ret=len(IDENT), path="/tmp/f"))
+        self.assertEqual(c["identifier_hits"], 1)
+        self.assertTrue(failed)
+        c, failed = scan(write(9, MARK.lower(), ret=len(MARK), path="/tmp/f"))
+        self.assertEqual(c["marker_hits"], 1)
+        self.assertTrue(failed)
+        c, failed = scan(registration(ident=upper), f'{py(9)} write(2<pipe:[5]>, "{hx(IDENT)}", {len(IDENT)}) = '
+                                                    f'{len(IDENT)}')
+        self.assertEqual(c["diagnostic_hits"], 1)
+
+    def test_the_database_keeps_identifiers_but_not_markers(self):
+        # A record handle is stored as a text key, so the database's own writes may hold it.
+        pg = f"9<{hx(b'postgres')}>"
+        c, failed = scan(registration(), f'{pg} write({fd()}, "{hx(IDENT)}", {len(IDENT)}) = {len(IDENT)}')
+        self.assertEqual((c["identifier_hits"], failed), (0, False))
+        c, failed = scan(registration(), f'{pg} write({fd()}, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}')
+        self.assertEqual((c["marker_hits"], failed), (1, True))
+
+    def test_each_fixture_makes_exactly_its_declared_registrations(self):
+        c, failed = scan(write(9, b"clean", ret=5), registrations=1)
+        self.assertEqual((c["registration_mismatch"], failed), (1, True))
+        c, failed = scan(registration(), registrations=0)
+        self.assertEqual((c["registration_mismatch"], failed), (1, True))
+        c, failed = scan(registration(), registration(ident=b"secondrevision01"), registrations=1)
+        self.assertEqual((c["registration_mismatch"], failed), (1, True))
+        c, failed = scan(write(9, b"clean", ret=5), registration(), registrations=1)
+        self.assertEqual((c["registration_mismatch"], failed), (0, False))
+        vector = next(k for k in write_tap.FIXTURES if k.endswith("files_and_logs"))
+        self.assertEqual(write_tap.REGISTRATIONS, {vector: 1})
+
+    def test_file_writes_are_held_only_until_the_registrations_are_complete(self):
+        s = write_tap.Scan((MARK,), 1)
+        s.feed(write(9, b"before", ret=6, path="/tmp/f").replace("9 ", py(9) + " ", 1))
+        held = s.retained[("9", "/tmp/f")]
+        self.assertEqual(bytes(held), b"before")
+        s.feed(registration())
+        self.assertEqual((len(held), s.held, dict(s.retained)), (0, 0, {}))
+        s.feed(write(9, b"after", ret=5, path="/tmp/f").replace("9 ", py(9) + " ", 1))
+        self.assertEqual(dict(s.retained), {})
+        s.finish()
+        self.assertFalse(s.failed())
+        s = write_tap.Scan((MARK,), 0)
+        s.feed(write(9, b"never held", ret=10, path="/tmp/f").replace("9 ", py(9) + " ", 1))
+        self.assertEqual((dict(s.retained), s.held), ({}, 0))
+
+
+class DiagnosticsAndReports(unittest.TestCase):
+    """F-S16CM4-06, the bounded parts: incomplete diagnostics, missing command names, fixed report
+    categories, and the observer's held plaintext."""
+
+    def test_an_incomplete_python_diagnostic_fails(self):
+        unread = (f'[{{iov_base="{hx(b"upmsd: ")}", iov_len=7}}, {{iov_base=0x10, iov_len=64}}], 2')
+        for line in (f"{py(9)} writev(2<pipe:[5]>, {unread}) = 7",
+                     f'{py(9)} write(1<pipe:[5]>, "{hx(b"abc")}"..., 100) = 100',
+                     f"{py(9)} writev(2<pipe:[5]>, {unread} <unfinished ...>"):
+            with self.subTest(line=line):
+                c, failed = scan(line, "9 +++ killed by SIGKILL +++")
+                self.assertEqual(c["incomplete_diagnostics"], 1)
+                self.assertTrue(failed)
+        c, failed = scan(f'{py(9)} write(2<pipe:[5]>, "{hx(b"fine")}", 4) = 4')
+        self.assertEqual((c["incomplete_diagnostics"], failed), (0, False))
+
+    def test_a_line_without_a_command_name_fails(self):
+        s = write_tap.Scan((MARK,))
+        for line in (write(9, b"clean", ret=5), "9 +++ exited with 0 +++"):
+            s.feed(line)
+        c = s.finish()
+        self.assertEqual((c["missing_commands"], c["ends_by_command"]), (2, {"missing exited": 1}))
+        self.assertTrue(s.failed())
+        self.assertEqual(s.samples[0], ("no command", f"command=missing kind=write length={len(write(9, b'clean', ret=5))}"))
+
+    def test_reports_name_fixed_categories_only(self):
+        secret = hx(b"SyntheticTapUnitMarker")
+        s = write_tap.Scan((MARK,))
+        s.feed(f'9<{secret}> write({fd()}, "{hx(b"x")}", 1) = 1')
+        s.feed(f'10<{hx(b"python3")}> SyntheticTapUnitMarker(3, "x") = 1')
+        s.feed(f'10<{hx(b"python3")}> +++ exited with 0 +++')
+        c = s.finish()
+        report = repr((s.samples, c))
+        self.assertNotIn("SyntheticTapUnitMarker", report)
+        self.assertNotIn(secret, report)
+        self.assertEqual(c["commands"], ["python", "unlisted"])
+        self.assertEqual(c["writes_by_command"], {"unlisted": 1})
+        self.assertEqual([summary for _reason, summary in s.samples],
+                         [f'command=unlisted kind=write length={len(f"9<{secret}> write({fd()}, \"{hx(b"x")}\", 1) = 1")}',
+                          f'command=python kind=other length={len(f"10<{hx(b"python3")}> SyntheticTapUnitMarker(3, \"x\") = 1")}'])
+
+    def test_tracer_messages_are_fixed_categories_and_unknown_ones_fail(self):
+        kinds = {
+            "strace: attach: ptrace(PTRACE_SEIZE, 9): Operation not permitted": "strace failure",
+            "strace: Cannot find executable 'SyntheticTapUnitMarker'": "strace failure",
+            "strace: dispatch_event: pid 41 has delayed wait data set already": "strace notice: delayed wait data",
+            "strace: something new about SyntheticTapUnitMarker": "strace unrecognized",
+            "SyntheticTapUnitMarker printed by the program": "program stderr line",
+        }
+        for message, kind in kinds.items():
+            with self.subTest(message=message):
+                self.assertEqual(write_tap._tracer_kind(message), kind)
+        self.assertEqual(write_tap.TRACER_FAILURES, ("strace failure", "strace unrecognized"))
+
+    def test_held_plaintext_is_capped_and_zeroed(self):
+        s = write_tap.Scan((MARK,))
+        s.feed(f'{py(9)} write(2<pipe:[5]>, "{hx(b"diagnostic")}", 10) = 10')
+        s.feed(write(9, b"file bytes", ret=10, path="/tmp/f").replace("9 ", py(9) + " ", 1))
+        diagnostic, held = s.diagnostics[("9", 2)], s.retained[("9", "/tmp/f")]
+        tail = s.tails[("9", "/tmp/f")]
+        self.assertEqual((bytes(diagnostic), bytes(held), s.held), (b"diagnostic", b"file bytes", 20))
+        c = s.finish()
+        self.assertEqual((len(diagnostic), len(held), len(tail), s.held, c["retained_bytes_peak"]), (0, 0, 0, 0, 20))
+        self.assertFalse(s.failed())
+        with mock.patch.object(write_tap, "RETAIN_CAP", 15):
+            c, failed = scan(f'{py(9)} write(2<pipe:[5]>, "{hx(b"diagnostic")}", 10) = 10',
+                             write(9, b"file bytes", ret=10, path="/tmp/f"))
+        self.assertEqual((c["retention_overflow"], c["retained_bytes_peak"]), (1, 10))
+        self.assertTrue(failed)
 
 
 class Inventory(unittest.TestCase):
