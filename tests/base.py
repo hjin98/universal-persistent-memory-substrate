@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import os
 import shutil
 import tempfile
@@ -107,6 +108,26 @@ class TenantCase(DbCase):
     def tearDownClass(cls) -> None:
         cls.committer.close()
         shutil.rmtree(cls.keydir, ignore_errors=True)       # the class's key file and credentials
+
+
+@contextlib.contextmanager
+def offline_for_upgrade(inst, *committers):
+    """The operator stops the instance for an upgrade (contract proposal 0.1, M1 and M6): its committer
+    sessions, the given fixture committers' and its serving guard close; afterwards they reopen in
+    ``Instance.start``'s order. In-process fixtures stand in for stopping the processes."""
+    held = []
+    for c in (inst.committer, *committers):
+        if c is not None and all(c is not h for h in held):
+            held.append(c)
+    for c in held:
+        c.close()
+    inst.release_serving()
+    try:
+        yield
+    finally:
+        inst.hold_serving()
+        for c in held:
+            c.acquire()
 
 
 def second_tenant(core_dsn: str) -> dict:

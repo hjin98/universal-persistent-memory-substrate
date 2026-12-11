@@ -20,7 +20,7 @@ trusted. Two kinds exist:
 
 Migrations run offline (the migration and serving contract, proposal 0.1, M1 to M6;
 F-S16CM3-01, F-S16CM4-01 and -02): as the cluster's bootstrap superuser, only while no
-service-role session (``upms_core``, ``upms_worker``) is connected to the database, and with
+service-role session (``upms_core``, ``upms_worker``, ``upms_backup``) is connected to the database, and with
 the database closed to those roles until the migration ends. A migration
 
 * takes the migration lock exclusively or refuses at once: ``instance_serving`` while a serving
@@ -148,7 +148,7 @@ MIGRATIONS: tuple[Migration, ...] = (
 CODE_VERSION = MIGRATIONS[-1].version
 
 _LOCK_KEY = 0x55504D53_4D494752  # "UPMSMIGR"
-SERVICE_ROLES = ("upms_core", "upms_worker")
+SERVICE_ROLES = ("upms_core", "upms_worker", "upms_backup")
 
 _BOOTSTRAP = """
 CREATE SCHEMA IF NOT EXISTS upms_migration;

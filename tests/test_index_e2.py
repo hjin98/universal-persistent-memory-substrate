@@ -22,6 +22,7 @@ from .test_index import LocalIndexer, ServingCase
 from .test_skeleton import FakeClient, SessionCase
 from .test_session_capture import CaptureCase
 from . import review_mutants
+from .base import offline_for_upgrade
 
 
 # Since 11a (R8-2), E2 leaves out records whose tags no reader can satisfy. These tests check how
@@ -627,17 +628,17 @@ class StructuralReadiness(Integration):
         # Recreate incomplete legacy provenance and verify that migration refuses it atomically.
         self.sql("UPDATE canonical.record SET source_classes = ARRAY['M'] WHERE revision_id = %s", (revision,))
         self.sql("DELETE FROM upms_migration.record WHERE version = 10")
-        self.inst.release_serving()        # the server stops for the upgrade (F-S16CM3-01)
-        with self.assertRaisesRegex(psycopg.errors.CheckViolation, "Rebuild the database and re-add the renderings"):
-            migrate.migrate(self.super_dsn)
-        self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (revision,)),
-                         [(["M"],)])
-        self.assertEqual(self.sql("SELECT version FROM upms_migration.record WHERE version = 10"), [])
-        self.assertEqual(self.sql("SELECT scope_id FROM serving.e2_ready"), [(self.scope,)])
-        # Restore the valid fixture and exercise readiness invalidation independently of the guard.
-        self.sql("UPDATE canonical.record SET source_classes = ARRAY['M','R'] WHERE revision_id = %s", (revision,))
-        self.assertEqual(migrate.migrate(self.super_dsn).applied, [10])
-        self.inst.hold_serving()
+        # The server stops for the upgrade (M1, M6) and serves again only once the registry is current.
+        with offline_for_upgrade(self.inst, getattr(self, "committer", None)):
+            with self.assertRaisesRegex(psycopg.errors.CheckViolation, "Rebuild the database and re-add the renderings"):
+                migrate.migrate(self.super_dsn)
+            self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (revision,)),
+                             [(["M"],)])
+            self.assertEqual(self.sql("SELECT version FROM upms_migration.record WHERE version = 10"), [])
+            self.assertEqual(self.sql("SELECT scope_id FROM serving.e2_ready"), [(self.scope,)])
+            # Restore the valid fixture and exercise readiness invalidation independently of the guard.
+            self.sql("UPDATE canonical.record SET source_classes = ARRAY['M','R'] WHERE revision_id = %s", (revision,))
+            self.assertEqual(migrate.migrate(self.super_dsn).applied, [10])
         state = self.ok(cli_conn, "status")
         self.assertEqual((state["e1"], state["e2"]), ({self.scope: "published"}, {self.scope: "unavailable"}))
         self.assertEqual(self.sql("SELECT source_classes FROM canonical.record WHERE revision_id = %s", (revision,)),

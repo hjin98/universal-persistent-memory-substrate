@@ -169,6 +169,7 @@ class RoundTwoInspections(unittest.TestCase):
             "context", "history", "evidence", "expand", "search", "discover", "approve", "set-session-grant",
             "set-permissions", "set-scope-config", "add-restriction-tag", "explain-access", "config", "ping",
             "status", "explain-capture", "hostcheck", "backup", "restore", "keys", "rebuild",
+            "upgrade",      # M6, the owner's direction of 11 December 2026 (contract proposal 0.1)
         }
         with patch.object(argparse.ArgumentParser, "parse_args", collect), patch("sys.stdout", io.StringIO()):
             with self.assertRaises(SystemExit) as finished:

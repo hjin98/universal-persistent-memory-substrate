@@ -15,6 +15,7 @@ from upms.index_jobs import APPEND, MERGE, REBUILD, IndexJobs
 from upms.objectstore import ObjectStore
 from upms.resources import Processing
 
+from .base import offline_for_upgrade
 from .test_increment11a_db import SearchCase
 from .test_restore import RestoreCase
 
@@ -528,23 +529,22 @@ class RenderingWindows(SearchCase):
                     self.assertTrue(cursor == [rendered, 0, 1] and not stored[1])
                     self.assertTrue(any(loc.rendering == rendered for loc, _ in self.rows(version, physical=True)))
                     # Put the fixture's real partial body in the predecessor catalogue, including its three-field cursor.
-                    self.inst.release_serving()   # the server stops for the upgrade (F-S16CM3-01)
-                    with psycopg.connect(self.super_dsn, autocommit=True) as conn:
-                        with conn.transaction():
-                            conn.execute("UPDATE canonical.segment SET continuation=%s WHERE segment_id=%s",
-                                         (Jsonb(cursor), part.identity))
-                            conn.execute("DROP FUNCTION upms_meta.backfill_deferred_language(text)")
-                            conn.execute("ALTER TABLE canonical.span DROP COLUMN analysis_generation,"
-                                         " DROP COLUMN language_detection, DROP COLUMN language_deferred,"
-                                         " DROP COLUMN language_retry_at, DROP COLUMN language_corrected")
-                            conn.execute("ALTER TABLE canonical.control DROP COLUMN language_tag")
-                            conn.execute("ALTER TABLE canonical.segment DROP COLUMN analysis_generations,"
-                                         " DROP COLUMN windowed_renderings")
-                            conn.execute("ALTER TABLE canonical.scope_config DROP COLUMN reviewed_language_binding")
-                            conn.execute("DELETE FROM upms_migration.record WHERE version=%s",
-                                         (migrate.ANALYSIS_GENERATION_SCHEMA,))
-                        self.assertEqual(migrate.migrate_connection(conn).applied, [migrate.ANALYSIS_GENERATION_SCHEMA])
-                    self.inst.hold_serving()
+                    with offline_for_upgrade(self.inst, getattr(self, "committer", None)):   # the server stops for the upgrade (M1, M6)
+                        with psycopg.connect(self.super_dsn, autocommit=True) as conn:
+                            with conn.transaction():
+                                conn.execute("UPDATE canonical.segment SET continuation=%s WHERE segment_id=%s",
+                                             (Jsonb(cursor), part.identity))
+                                conn.execute("DROP FUNCTION upms_meta.backfill_deferred_language(text)")
+                                conn.execute("ALTER TABLE canonical.span DROP COLUMN analysis_generation,"
+                                             " DROP COLUMN language_detection, DROP COLUMN language_deferred,"
+                                             " DROP COLUMN language_retry_at, DROP COLUMN language_corrected")
+                                conn.execute("ALTER TABLE canonical.control DROP COLUMN language_tag")
+                                conn.execute("ALTER TABLE canonical.segment DROP COLUMN analysis_generations,"
+                                             " DROP COLUMN windowed_renderings")
+                                conn.execute("ALTER TABLE canonical.scope_config DROP COLUMN reviewed_language_binding")
+                                conn.execute("DELETE FROM upms_migration.record WHERE version=%s",
+                                             (migrate.ANALYSIS_GENERATION_SCHEMA,))
+                            self.assertEqual(migrate.migrate_connection(conn).applied, [migrate.ANALYSIS_GENERATION_SCHEMA])
                     self.assertFalse(any(loc.rendering == rendered for loc, _ in self.rows(version)))
                     if operation == "correct":
                         self.build(APPEND, tier="A", embedding_version=2)

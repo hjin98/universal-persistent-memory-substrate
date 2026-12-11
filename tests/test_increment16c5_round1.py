@@ -342,7 +342,11 @@ class CatalogueMigration(DbCase):
                             " AND tablename = 'lifecycle_stage' AND attname IN ('wrapped_key','sealed')")[0][0]
         self.assertEqual(samples(), 2)
         (before,), = self.sql("SELECT pg_relation_filenode('pg_statistic')")
-        with psycopg.connect(self.core_dsn) as idle:
+        with psycopg.connect(self.core_dsn) as service:        # M1: a service session refuses first
+            with self.assertRaises(UpmsError) as refused:
+                migrate.migrate(self.super_dsn)
+            self.assertEqual(refused.exception.fields.get("reason"), "service_sessions")
+        with psycopg.connect(self.super_dsn) as idle:          # a non-service transaction meets the snapshot guard
             idle.execute("SELECT pg_current_xact_id()")
             with self.assertRaises(UpmsError) as blocked:
                 migrate.migrate(self.super_dsn)
