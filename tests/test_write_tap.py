@@ -118,6 +118,17 @@ class Parser(unittest.TestCase):
         self.assertEqual((c["killed_at_entry"], c["unresolved_interruptions"]), (0, 1))
         self.assertTrue(failed)
 
+    def test_each_unresolved_interruption_is_sampled_with_a_fixed_reason(self):
+        s = write_tap.Scan((MARK,), None)
+        for line in ("9 ????( <unfinished ...>", "9 +++ exited with 0 +++",
+                     "10 ????( <unfinished ...>", "10 +++ killed by SIGTERM +++", "11 ????( <unfinished ...>"):
+            s.feed(re.sub(r"^(\d+) ", lambda m: py(m[1]) + " ", line))
+        c = s.finish()
+        self.assertEqual(c["unresolved_interruptions"], 3)
+        self.assertEqual(sorted(r for r, _l in s.samples),
+                         ["interrupted entry, end SIGTERM", "interrupted entry, end exited",
+                          "interrupted entry, end trace end"])
+
     def test_bare_entry_at_end_of_trace_is_unresolved(self):
         c, failed = scan("9 ????( <unfinished ...>")
         self.assertEqual(c["unresolved_interruptions"], 1)

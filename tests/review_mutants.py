@@ -8744,6 +8744,12 @@ MUTANTS += [
 # The write tap rewritten for F-S16CM4-04 to -06: the earlier tap rules re-anchored to the new code
 # (same rule, same intended tests).
 _REANCHOR = {
+    "tap_error_return_not_scanned": [
+        ('                self.c["error_returns"] += 1\n            elif not value',
+         '                self.c["error_returns"] += 1\n                return\n            elif not value')],
+    "tap_any_exit_is_killed_at_entry": [
+        ('            if life == "killed by SIGKILL":\n                self.c["killed_at_entry"] += 1',
+         '            if True:\n                self.c["killed_at_entry"] += 1')],
     "tap_unknown_return_not_scanned": [
         ('            if value == "?":\n                self.c["unknown_returns"] += 1\n'
          '            elif value.startswith("-")',
@@ -8753,7 +8759,7 @@ _REANCHOR = {
         ("        return data, m[2] is None and tail is not None and len(data) == int(tail[1])",
          "        return data, True")],
     "tap_split_marker_missed": [
-        ("        self.tails[key] = joined[-self.overlap:]\n", "        self.tails[key] = b\"\"\n")],
+        ("        self.tails[key] = joined[-self.overlap:]\n", "        self.tails[key] = bytearray()\n")],
     "tap_device_writes_unparsed": [
         ('(?:<(?P<device>(?:char|block) \\d+:\\d+)>)?>', '>')],
     "c16cm3_tap_unknown_role_accepted": [

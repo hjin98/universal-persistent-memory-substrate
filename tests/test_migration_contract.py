@@ -19,6 +19,7 @@ import unittest
 
 import psycopg
 
+import upms
 from upms import config, daemon
 from upms.db import migrate
 
@@ -29,7 +30,8 @@ PG_BIN = os.environ.get("UPMS_PG_BIN")
 class UpgradeCase(unittest.TestCase):
     def test_upgrade_refused_while_serving_fenced_exit_then_upgrade_and_reopen(self):
         root = tempfile.mkdtemp(prefix="uu", dir="/tmp")
-        src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        # The package under test, as imported (a mutant run puts its copy first on the path).
+        src = os.path.dirname(os.path.dirname(os.path.abspath(upms.__file__)))
         env = dict(os.environ)
 
         def entry(module: str) -> list[str]:

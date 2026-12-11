@@ -201,6 +201,18 @@ def submitted(kind, args):
     return _vector(kind, args)
 
 
+def _why_incomplete(kind, args):
+    """A fixed category for an incomplete buffer: elided, a bad suffix, or a short vector."""
+    if kind in ("write", "pwrite64"):
+        m = _FLAT.match(args)
+        if m is None:
+            return "unquoted"
+        if m[2] is not None:
+            return "elided"
+        return "suffix" if _SUFFIX[kind].fullmatch(args, m.end()) is None else "length"
+    return "vector"
+
+
 def _vector(kind, args):
     """A writev-family array, parsed whole: ``[{iov_base=..., iov_len=N}, ...]`` and the call's own
     suffix (``iovcnt`` for writev, ``iovcnt, offset`` for pwritev, ``iovcnt, offset, flags`` for
@@ -476,17 +488,24 @@ class Scan:
         call = self.pending.pop(pid, None)
         if call is None:
             return
+        # Each unresolved interruption is sampled with a fixed reason: the pending call's kind and
+        # how its task ended (a signal name, "exited", "execve" or "trace end"), never its buffer.
+        end = ("trace end" if life is None else life.split(" (")[0].replace("killed by ", "")
+               if life.startswith("killed by ") else "exited" if life.startswith("exited") else "execve")
         if call == "????(":
-            self.c["killed_at_entry" if life == "killed by SIGKILL" else "unresolved_interruptions"] += 1
+            if life == "killed by SIGKILL":
+                self.c["killed_at_entry"] += 1
+            else:
+                self._odd("unresolved_interruptions", f"interrupted entry, end {end}", self.line)
             return
         parsed = _CALL.match(call)
         if parsed is None:
-            self.c["unresolved_interruptions"] += 1
+            self._odd("unresolved_interruptions", f"interrupted unparsed call, end {end}", self.line)
             return
         path = _path(parsed["path"])
         where = destination(path)
         if where == "unknown":
-            self.c["unresolved_interruptions"] += 1
+            self._odd("unresolved_interruptions", f"interrupted {parsed['kind']} decoration, end {end}", self.line)
             return
         self._diagnostic(pid, int(parsed["fd"]), parsed["kind"], parsed["args"])
         if where == "nonfile":
@@ -497,7 +516,9 @@ class Scan:
             if data.startswith(REGISTER):      # an interrupted registration is never one
                 self._odd("malformed_registrations", "registration", self.line)
             if not complete:
-                self.c["unresolved_interruptions"] += 1
+                self._odd("unresolved_interruptions",
+                          f"interrupted {parsed['kind']} incomplete {_why_incomplete(parsed['kind'], parsed['args'])}, "
+                          f"end {end}", self.line)
                 return
             self.c["interrupted_file_inputs_scanned"] += 1
             self._account(pid, path, data)
