@@ -157,6 +157,7 @@ class CliAndResources(unittest.TestCase):
             args = SimpleNamespace(bootstrap=False, test_replica=False)
             with patch.object(archive.os, "statvfs", return_value=space), \
                     patch.object(daemon, "pg_running", return_value=True), \
+                    patch.object(daemon, "pg_listening_socket", side_effect=lambda cfg: cfg.pg_socket_dir), \
                     patch.object(daemon, "Instance", return_value=inst), \
                     patch.object(daemon, "Daemon") as server:
                 disk.require()

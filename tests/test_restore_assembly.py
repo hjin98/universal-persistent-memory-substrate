@@ -342,7 +342,7 @@ class RestoreLogic(unittest.TestCase):
         self.addCleanup(lambda: self.assertTrue(serving.called))
         server = daemon.Daemon(SimpleNamespace(restored=True, restore_pending=None, replica=replica,
                                               core_conninfo="fixture", cfg=SimpleNamespace(data_dir="/fixture"),
-                                              require_serving=serving))
+                                              require_serving=serving, fenced=threading.Event()))
         server._configured = True
         conn = daemon.Connection(server, None, transmitter_name="cli")
         frame = {"id": 1, "op": "delete_confirm"}
