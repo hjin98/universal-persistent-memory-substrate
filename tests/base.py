@@ -112,9 +112,10 @@ class TenantCase(DbCase):
 
 @contextlib.contextmanager
 def offline_for_upgrade(inst, *committers):
-    """The operator stops the instance for an upgrade (contract proposal 0.1, M1 and M6): its committer
-    sessions, the given fixture committers' and its serving guard close; afterwards they reopen in
-    ``Instance.start``'s order. In-process fixtures stand in for stopping the processes."""
+    """The operator stops the instance for an upgrade (contract proposal 0.2, M8): its committer
+    sessions, the given fixture committers' and its serving session close; afterwards they reopen in
+    ``Instance.start``'s order. In-process fixtures stand in for stopping the processes; the upgrade's
+    isolated server is tested with processes (``test_migration_contract``)."""
     held = []
     for c in (inst.committer, *committers):
         if c is not None and all(c is not h for h in held):

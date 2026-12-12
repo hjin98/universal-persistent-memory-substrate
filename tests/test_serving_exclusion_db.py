@@ -1,19 +1,21 @@
-"""Migration and serving exclude each other (D4 §5.4; the migration and serving contract,
-proposal 0.1, M1 to M5; Sol's reviews F-S16CM3-01, F-S16CM4-01 to -03).
+"""Serving admission and fail-stop in process (D4 §5.4; the migration and serving contract,
+proposal 0.2, M2, M4 to M6; Sol's reviews F-S16CM3-01, F-S16CM4-01, F-S16CM5-04 and -05).
 
-A serving process holds the migration lock shared on a dedicated session from before its admission
-check until it stops; a migration takes it exclusively or refuses at once, closes the database to the
-service roles and refuses while any service-role session is connected. These tests drive the real
-migrator against a serving instance: idle; with a request paused after admission (before its
-snapshot); paused at its release commit with the right held and the response assembled; and with a
-transaction past its fence check when the guard is lost. They stage a second migrator and the
-three-party handoff, a lone or lock-less service session, a compatible registry under a held lock,
-the canonical paths that run before an operation's own admission (``hostcheck``, ``hello``,
-``indexer_hello``), a lost guard (fenced, never reacquired, a restore's reopening included), the
-worker's guard and the daemon's watchdog, and record the cost of the per-request check.
+Under 0.2 an upgrade migrates only on an isolated server, after a verified stop, so exclusion is
+tested with processes (``test_migration_contract.py``). These tests drive the in-process parts: a
+second migrator refused at once and writing nothing (M2); the worker's serving session, its
+registry refusals (an unknown version, and ``registry_unreadable`` on a schema before migration 45)
+and its check after opening a session (M4); a request admitted before the serving session is lost,
+which may read but whose release (a canonical transaction begun after the loss) is refused as
+``release_unavailable``, and a transaction already begun, which ends on its own session, while every
+later frame is ``fenced`` (M5); the canonical paths that run before an operation's own admission (``hostcheck``,
+``hello``, ``indexer_hello``; M6); one sticky fence for every frame (``ping`` and both hello forms on
+the wire), never cleared and never re-admitted (a restore's reopening included), and a released
+session told apart from a lost one; the daemon's watchdog; and the cost of the per-request check.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import statistics
@@ -25,7 +27,7 @@ from unittest.mock import patch
 
 import psycopg
 
-from upms import daemon, worker
+from upms import daemon, protocol, worker
 from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -51,47 +53,27 @@ class ServingExclusion(BatchFixture):
         self.addCleanup(self._restore_serving)
 
     def _restore_serving(self):
+        self.sql("GRANT USAGE ON SCHEMA upms_migration TO upms_worker")
         self.sql("DROP TABLE IF EXISTS upms_meta.fixture_exclusion")
         self.sql("DELETE FROM upms_migration.record WHERE version > %s", (migrate.CODE_VERSION,))
-        self.inst.fenced.clear()                   # test only: the next test serves a fresh guard
+        self.inst.fenced.clear()                   # test only: the next test serves a fresh session
         if self.inst.committer._lock_conn is None:
             self.inst.committer.acquire()
         if self.inst._serving is None or self.inst._serving.closed:
+            with self.inst._serving_mutex:
+                self.inst._serving = None
             self.inst.hold_serving()
-
-    def stop_serving(self):
-        """The server stops: its committer sessions and its serving session end (as at exit)."""
-        self.inst.committer.close()
-        self.inst.release_serving()
 
     def registry(self):
         return self.sql("SELECT version, state FROM upms_migration.record ORDER BY version")
 
-    def open_to_service_roles(self):
-        return self.sql("SELECT has_database_privilege('upms_core', current_database(), 'CONNECT'),"
-                        " has_database_privilege('upms_worker', current_database(), 'CONNECT'),"
-                        " has_database_privilege('public', current_database(), 'CONNECT')")
-
-    def assert_migration_refused(self, reason="instance_serving"):
-        before = self.registry()
-        upgrade = ThreadPoolExecutor(1).submit(migrate.migrate, self.super_dsn, _step())
-        try:
-            upgrade.result(REFUSAL_SECONDS)
-        except UpmsError as error:
-            refused = error
-        except TimeoutError:
-            self.fail("the migrator waited instead of refusing (M2)")
-        else:
-            self.fail("the migration was not refused")
-        self.assertEqual(refused.to_dict(), {"error": "unsupported_in_slice", "reason": reason})
-        self.assertEqual(self.registry(), before)
-        self.assertEqual(self.sql("SELECT to_regclass('upms_meta.fixture_exclusion') IS NULL"), [(True,)])
-        # A refusal leaves the database open to the service roles, and closed to PUBLIC (M1).
-        self.assertEqual(self.open_to_service_roles(), [(True, True, False)])
-
     def terminate_guard(self, conn=None):
         pid = (conn or self.inst._serving).info.backend_pid
         self.assertEqual(self.sql("SELECT pg_terminate_backend(%s, 5000)", (pid,)), [(True,)])
+
+    def role_sessions(self, role):
+        return self.sql("SELECT count(*) FROM pg_stat_activity WHERE usename = %s"
+                        " AND datname = current_database()", (role,))[0][0]
 
     def paused_request(self, op, args, pause):
         """Run ``op`` on the agent connection in a thread; ``pause`` blocks it at one point."""
@@ -101,99 +83,62 @@ class ServingExclusion(BatchFixture):
         self.assertTrue(pause.reached.wait(PAUSE_SECONDS), "the request never reached its pause")
         return thread, result
 
-    # ------------------------------------------------------------------ the migrator and the start
-    def test_a_serving_instance_refuses_the_migrator_and_keeps_the_registry(self):
-        self.assert_migration_refused()
-        # Once the server stops, the same upgrade runs; this code then refuses to start on it.
-        self.stop_serving()
-        report = migrate.migrate(self.super_dsn, _step())
-        self.assertEqual(self.open_to_service_roles(), [(True, True, False)])
-        self.assertEqual(report.applied, [migrate.CODE_VERSION + 1])
-        with self.assertRaises(UpmsError) as start:
-            self.inst.hold_serving()
-        self.assertEqual(start.exception.to_dict(), {"error": "schema_unsupported",
-                                                     "schema_version": migrate.CODE_VERSION + 1,
-                                                     "code_version": migrate.CODE_VERSION})
+    def wire_hello(self, frame):
+        """``frame`` through ``Daemon.serve``, as a socket peer sends it; the first reply frame."""
+        wire = io.BytesIO()
+        protocol.write_frame(wire, frame)
+        wire.seek(0)
+        response = io.BytesIO()
+        self.d.serve(daemon.Connection(self.d, daemon.Peer(os.getpid(), os.geteuid(), os.getegid())),
+                     wire, response)
+        return json.loads(response.getvalue())
 
-    def test_a_migration_in_progress_refuses_a_start_and_a_worker(self):
-        self.stop_serving()
-        inside, finish = threading.Event(), threading.Event()
-
-        def hook(point):
-            inside.set()
-            self.assertTrue(finish.wait(PAUSE_SECONDS))
-        upgrade = ThreadPoolExecutor(1).submit(migrate.migrate, self.super_dsn, _step(), hook=hook)
-        self.assertTrue(inside.wait(PAUSE_SECONDS))
-        try:
-            # The database is closed to the service roles while the migration runs (M1, M3).
-            self.assertEqual(self.open_to_service_roles(), [(False, False, False)])
-            with self.assertRaises(UpmsError) as start:
-                self.inst.hold_serving()
-            self.assertEqual(start.exception.to_dict(),
-                             {"error": "schema_unsupported", "reason": "migration_running"})
-            with self.assertRaises(UpmsError) as guard:
-                worker.Guard(self.worker_dsn)
-            self.assertEqual(guard.exception.to_dict(),
-                             {"error": "schema_unsupported", "reason": "migration_running"})
-            with self.assertRaises(psycopg.OperationalError):
-                psycopg.connect(self.core_dsn).close()       # no service session at all
-        finally:
-            finish.set()
-        self.assertEqual(upgrade.result(PAUSE_SECONDS).applied, [migrate.CODE_VERSION + 1])
-        self.assertEqual(self.open_to_service_roles(), [(True, True, False)])
-
-    def test_a_held_lock_on_a_compatible_registry_refuses_a_start(self):
-        """F-S16CM4-03: the lock alone refuses the start; the registry would admit it."""
-        self.stop_serving()
-        with psycopg.connect(self.super_dsn, autocommit=True) as holder:
-            holder.execute("SELECT pg_advisory_lock(%s)", (migrate._LOCK_KEY,))
-            migrate.require_current(holder)                  # compatible: only the lock refuses
-            for start in (self.inst.hold_serving, lambda: worker.Guard(self.worker_dsn)):
-                with self.assertRaises(UpmsError) as refused:
-                    start()
-                self.assertEqual(refused.exception.to_dict(),
-                                 {"error": "schema_unsupported", "reason": "migration_running"})
-
-    def test_a_second_migrator_and_the_three_party_handoff_are_refused_at_once(self):
-        """M2, F-S16CM4-02: a migrator never waits, even when the holder changes under it."""
-        self.stop_serving()
-        with psycopg.connect(self.super_dsn, autocommit=True) as first, \
-                psycopg.connect(self.super_dsn, autocommit=True) as server:
+    # ------------------------------------------------------------------ the migrator (M2)
+    def test_a_second_migrator_is_refused_at_once_and_writes_nothing(self):
+        before = self.registry()
+        with psycopg.connect(self.super_dsn, autocommit=True) as first:
             first.execute("SELECT pg_advisory_lock(%s)", (migrate._LOCK_KEY,))
-            self.assert_migration_refused("migration_running")
-            # The handoff: the second migrator sees no shared holder, the first finishes, and a
-            # server takes the lock shared before the second could act on what it saw.
-            count = migrate._lock_holders
+            upgrade = ThreadPoolExecutor(1).submit(migrate.migrate, self.super_dsn, _step())
+            try:
+                upgrade.result(REFUSAL_SECONDS)
+            except UpmsError as error:
+                refused = error
+            except TimeoutError:
+                # F-S16CM5-08: end the waiting migrator and join it before any cleanup, so it cannot
+                # migrate the fixture once the lock is released.
+                first.execute("SELECT pg_cancel_backend(pid) FROM pg_stat_activity"
+                              " WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()")
+                try:
+                    upgrade.result(PAUSE_SECONDS)
+                except Exception:          # noqa: BLE001: the cancelled migrator's own error
+                    pass
+                self.fail("the migrator waited instead of refusing (M2)")
+            else:
+                self.fail("the migration was not refused")
+        self.assertEqual(refused.to_dict(), {"error": "unsupported_in_slice", "reason": "migration_running"})
+        self.assertEqual(self.registry(), before)
+        self.assertEqual(self.sql("SELECT to_regclass('upms_meta.fixture_exclusion') IS NULL"), [(True,)])
 
-            def handoff(conn, mode):
-                seen = count(conn, mode)
-                first.execute("SELECT pg_advisory_unlock(%s)", (migrate._LOCK_KEY,))
-                server.execute("SELECT pg_advisory_lock_shared(%s)", (migrate._LOCK_KEY,))
-                return seen
-            with patch.object(migrate, "_lock_holders", handoff):
-                self.assert_migration_refused("migration_running")
-            self.assertEqual(migrate._lock_holders(first, "ShareLock"), 1)
-
-    def test_a_lone_or_lock_less_service_session_refuses_the_migrator(self):
-        """M1: a worker without its guard, or a build that takes no lock, still keeps it out."""
-        self.stop_serving()
-        for dsn in (self.worker_dsn, self.core_dsn):
-            with self.subTest(dsn=dsn.split("user=")[-1]), psycopg.connect(dsn, autocommit=True) as lone:
-                lone.execute("SELECT 1")
-                self.assert_migration_refused("service_sessions")
-        self.assertEqual(migrate.migrate(self.super_dsn, _step()).applied, [migrate.CODE_VERSION + 1])
-
-    def test_a_worker_guard_excludes_the_migrator_and_fences_when_lost(self):
-        self.stop_serving()
+    # ------------------------------------------------------------------ the worker (M4, M5)
+    def test_a_worker_serving_session_admits_refuses_and_fences(self):
         guard = worker.Guard(self.worker_dsn)
         try:
             guard.check()
-            self.assert_migration_refused("instance_serving")
+            w = worker.Worker(self.inst.cfg.tenant, self.worker_dsn, None, None, guard=guard)
+            w.connect().close()                              # the serving session is alive: used
             self.terminate_guard(guard._conn)
-            for _ in range(2):                               # never taken again (M4)
+            # A session opened after the loss is closed unused, and the worker is fenced (M4).
+            with self.assertRaises(worker.Fenced):
+                w.connect()
+            for _ in range(2):                               # never taken again (M5)
                 with self.assertRaises(worker.Fenced):
                     guard.check()
             self.assertTrue(guard.lost)
+            for _ in range(100):
+                if self.role_sessions("upms_worker") == 0:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(self.role_sessions("upms_worker"), 0)
         finally:
             guard.close()
         self.sql("INSERT INTO upms_migration.record(version,name,digest,state)"
@@ -204,8 +149,16 @@ class ServingExclusion(BatchFixture):
                          {"error": "schema_unsupported", "schema_version": migrate.CODE_VERSION + 1,
                           "code_version": migrate.CODE_VERSION})
 
-    # ------------------------------------------------------------------ admitted requests in flight
-    def test_a_request_paused_after_admission_before_its_snapshot_blocks_the_migrator(self):
+    def test_a_worker_that_may_not_read_the_registry_is_refused_by_sqlstate(self):
+        """F-S16CM5-05: a schema before migration 45 gives the worker no access to the registry."""
+        self.sql("REVOKE USAGE ON SCHEMA upms_migration FROM upms_worker")
+        with self.assertRaises(UpmsError) as refused:
+            worker.Guard(self.worker_dsn)
+        self.assertEqual(refused.exception.to_dict(), {"error": "schema_unsupported", "reason": "registry_unreadable"})
+        self.assertEqual(self.role_sessions("upms_worker"), 0)
+
+    # ------------------------------------------------------------------ admitted work in flight (M5)
+    def test_a_request_admitted_before_the_loss_releases_nothing_and_later_frames_are_fenced(self):
         revision = self.direct("Synthetic paused admission witness.")
         allowed, expand = daemon.OPERATIONS["expand"]
         pause = _Pause()
@@ -216,43 +169,20 @@ class ServingExclusion(BatchFixture):
         with patch.dict(daemon.OPERATIONS, {"expand": (allowed, paused)}):
             thread, result = self.paused_request("expand", {"revision": revision, "detail": "full"}, pause)
             try:
-                self.assert_migration_refused()
+                self.terminate_guard()
+                # The next checked frame finds the loss; from then on ``ping`` too is fenced (M5).
+                self.assertEqual(self.call(self.mcp, "get_overview", level="L0", detail="index")["error"], "fenced")
+                self.assertEqual(self.call(self.mcp, "ping")["error"], "fenced")
             finally:
                 pause.release()
                 thread.join(PAUSE_SECONDS)
-        self.assertNotIn("error", result["reply"])
-        self.assertIn("Synthetic paused admission witness.", json.dumps(result["reply"]))
+        # It could still read, but its release is a canonical transaction begun after the loss: refused,
+        # so it answers ``release_unavailable`` (I-78) and no content (M5).
+        self.assertEqual({k: v for k, v in result["reply"].items() if k != "id"}, {"error": "release_unavailable"})
+        self.assertNotIn("Synthetic paused admission witness.", json.dumps(result["reply"]))
+        self.assertEqual(self.call(self.mcp, "expand", revision=revision)["error"], "fenced")
 
-    def test_a_request_paused_at_its_release_commit_blocks_the_migrator(self):
-        """F-S16CM4-03: paused at ``release.before_commit``, with its right held and its response
-        assembled, not at the right's acquisition."""
-        revision = self.direct("Synthetic paused release witness.")
-        failpoints = self.inst.delivery.failpoints
-        hit = failpoints.hit
-        pause, seen = _Pause(thread_only=True), {}
-
-        def paused(name):
-            if name == "release.before_commit" and threading.get_ident() != pause._main:
-                frame = sys._getframe(1)
-                seen["text"] = frame.f_locals["content"].text
-                seen["right"] = frame.f_locals["held"].right_id
-                pause.hold()
-            return hit(name)
-        with patch.object(failpoints, "hit", paused):
-            thread, result = self.paused_request("expand", {"revision": revision, "detail": "full"}, pause)
-            try:
-                self.assertIn("Synthetic paused release witness.", seen["text"])
-                self.assertEqual(self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s",
-                                          (seen["right"],)), [("held",)])
-                self.assert_migration_refused()
-            finally:
-                pause.release()
-                thread.join(PAUSE_SECONDS)
-        self.assertNotIn("error", result["reply"])
-        self.assertIn("Synthetic paused release witness.", json.dumps(result["reply"]))
-
-    def test_a_transaction_past_its_fence_check_keeps_the_migrator_out_after_the_guard_is_lost(self):
-        """F-S16CM4-01, M1: the guard ends, but the transaction's own session still refuses the migrator."""
+    def test_a_transaction_begun_before_the_loss_ends_on_its_own_session(self):
         revision = self.direct("Synthetic post-fence witness.")
         committer = self.inst.committer
         begin = committer._begin
@@ -266,9 +196,6 @@ class ServingExclusion(BatchFixture):
             thread, result = self.paused_request("expand", {"revision": revision, "detail": "full"}, pause)
             try:
                 self.terminate_guard()
-                with psycopg.connect(self.super_dsn, autocommit=True) as conn:
-                    self.assertEqual(migrate._lock_holders(conn, "ShareLock"), 0)
-                self.assert_migration_refused("service_sessions")
             finally:
                 pause.release()
                 thread.join(PAUSE_SECONDS)
@@ -303,34 +230,48 @@ class ServingExclusion(BatchFixture):
             self.connection("mcp")
             self.assertTrue(authenticate.called)
 
-    # ------------------------------------------------------------------ a lost serving session
-    def test_a_lost_serving_session_fences_requests_and_commits_and_is_never_reacquired(self):
+    # ------------------------------------------------------------------ a lost serving session (M5)
+    def test_a_lost_serving_session_fences_every_frame_and_is_never_readmitted(self):
         revision = self.direct("Synthetic lost session witness.")
         self.terminate_guard()
         for op, args in (("expand", {"revision": revision, "detail": "full"}),
-                         ("get_overview", {"level": "L0", "detail": "index"})):
+                         ("get_overview", {"level": "L0", "detail": "index"}), ("ping", {})):
             reply = self.call(self.mcp, op, **args)
             self.assertEqual({k: v for k, v in reply.items() if k != "id"}, {"error": "fenced"}, op)
         self.assertTrue(self.inst.fenced.is_set())
-        # A background commit (no request) is fenced at the committer's fence check.
+        # Both hello forms, on the wire, say ``fenced`` (not ``unauthenticated``).
+        for frame in ({"op": "hello", "owner_credential": self.secret["owner"].hex(),
+                       "transmitter_credential": self.secret["mcp"].hex()},
+                      {"op": "indexer_hello", "credential": self.secret["indexer"].hex()}):
+            with self.subTest(op=frame["op"]):
+                self.assertEqual(self.wire_hello(frame), {"error": "fenced"})
+        # A background commit (no request) is fenced at the committer's check.
         with psycopg.connect(self.core_dsn, autocommit=True) as conn, self.assertRaises(UpmsError) as commit:
             with conn.transaction():
                 self.inst.committer._begin(conn)
         self.assertEqual(commit.exception.code, "fenced")
-        # Nothing holds the lock now, but the process's sessions still keep the migrator out (M1).
-        with psycopg.connect(self.super_dsn, autocommit=True) as conn:
-            self.assertEqual(migrate._lock_holders(conn, "ShareLock"), 0)
-        self.assert_migration_refused("service_sessions")
-        # The instance never takes the lock again: not a new start, not a restore's reopening (M4).
+        # Never admitted again: not a new start, not a restore's reopening (M5).
         for reopen in (self.inst.hold_serving, self.inst.start, lambda: self.d.restore_opened({"state": "open"})):
             with self.assertRaises(UpmsError) as again:
                 reopen()
             self.assertEqual(again.exception.code, "fenced")
-        self.assertTrue(self.inst._serving.closed)
         self.assertEqual(self.call(self.mcp, "expand", revision=revision)["error"], "fenced")
-        # Once its sessions end (the process exits), the migration runs.
-        self.inst.committer.close()
-        self.assertEqual(migrate.migrate(self.super_dsn, _step()).applied, [migrate.CODE_VERSION + 1])
+
+    def test_a_closed_serving_session_fences_and_a_released_one_does_not(self):
+        """F-S16CM5-04: one sticky transition, however the loss is found."""
+        self.inst.release_serving()                          # on purpose: stopping, not lost
+        with self.assertRaises(UpmsError):
+            self.inst.require_serving()
+        self.assertFalse(self.inst.fenced.is_set())
+        self.inst.hold_serving()                             # a released instance may serve again
+        self.inst.require_serving()
+        self.inst._serving.close()                           # found already closed: lost
+        with self.assertRaises(UpmsError) as lost:
+            self.inst.require_serving(registry=False)
+        self.assertEqual(lost.exception.code, "fenced")
+        self.assertTrue(self.inst.fenced.is_set())
+        with self.assertRaises(UpmsError):
+            self.inst.hold_serving()
 
     def test_the_daemon_watchdog_stops_a_fenced_daemon_with_its_exit_status(self):
         stopped = threading.Event()

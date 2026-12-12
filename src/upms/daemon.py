@@ -96,8 +96,8 @@ TRANSMITTERS = ("cli", "mcp")
 MAX_TEXT_FIELD = 256          # integration names, builds, session keys
 
 
-# The exit status of a daemon whose serving session was lost (M4); distinct from 2 (invalid
-# configuration) and 3 (start refused). A supervisor restarts it; the restart passes M3 again.
+# The exit status of a daemon whose serving session was lost (contract 0.2, M5); distinct from 2
+# (invalid configuration) and 3 (start refused). A supervisor restarts it; the restart passes M4 again.
 FENCED_EXIT = 4
 
 def _log(event: str, **fields: object) -> None:
@@ -172,16 +172,19 @@ class Instance:
                                            allowance=cfg.task_content_ref, engine_ms=cfg.task_engine_ms)
                          if sizer is not None else None)
         self.payload_repairs: dict[str, str] = {}
-        # The serving session (migrate.serve): the migration lock held shared while this instance
-        # serves (F-S16CM3-01). Every request, hello and canonical commit checks it first.
+        # The serving session (migrate.serve; contract 0.2, M4): opened before any other session, the
+        # registry checked on it. Every request, hello and canonical commit checks it first. No
+        # upgrade can run while this process lives (it holds the runtime lock), so the session's
+        # loss means the server went away, never that a migration ran under it.
         self._serving: psycopg.Connection | None = None
         self._serving_mutex = threading.Lock()
-        # Set once the serving session is found lost (M4): the instance never takes the lock again,
-        # a restore's reopening included, and a serving daemon exits (``Daemon._watch_serving``).
+        # The fence (M5): one sticky transition, set however the loss is found. From then on every
+        # frame is answered ``fenced``, the instance is never admitted again (a restore's reopening
+        # included), and a serving daemon exits (``Daemon._watch_serving``).
         self.fenced = threading.Event()
-        # A commit proves only that the serving session, and so the migration lock, is still held:
-        # the registry is checked when a request is admitted and, for a logged entry, again in its
-        # authorization phase, where a lost registry is a typed void receipt (I-3), not a fence.
+        # A commit checks only that the serving session is alive: the registry is checked when a
+        # request is admitted and, for a logged entry, again in its authorization phase, where a
+        # lost registry is a typed void receipt (I-3), not a fence (M6).
         self.committer.serving_check = lambda: self.require_serving(registry=False)
         self._recover_payloads = True
         self.restore_pending = None
@@ -193,12 +196,17 @@ class Instance:
         return self._server_key if self._server_key is not None else credentials.server_key(self.kms)
 
     def require_serving(self, *, registry: bool = True) -> None:
-        """D4 §5.4 at the serving boundary: the serving session still holds the migration lock and,
-        unless ``registry`` is false, its registry is this code's. A lost session is never
-        reacquired: ``fenced`` from then on."""
+        """D4 §5.4 at the serving boundary: the serving session is alive and, unless ``registry`` is
+        false, its registry is this code's. A session found lost, by a failed check or already
+        closed, fences the instance for good (M5); one released on purpose is not serving."""
         with self._serving_mutex:
+            if self.fenced.is_set():
+                raise UpmsError("fenced")
             conn = self._serving
-            if conn is None or conn.closed:
+            if conn is None:
+                raise UpmsError("fenced")             # released (stopping) or never held
+            if conn.closed:
+                self.fenced.set()
                 raise UpmsError("fenced")
             try:
                 if registry:
@@ -228,19 +236,20 @@ class Instance:
             raise
 
     def hold_serving(self) -> None:
-        """§5.4: no migration runs while this instance serves; the registry is checked under the lock."""
+        """§5.4 at admission (M4): open the serving session and check the registry on it."""
         with self._serving_mutex:
             if self.fenced.is_set():
-                raise UpmsError("fenced")             # a lost session is never reacquired (M4)
+                raise UpmsError("fenced")             # a fenced instance is never admitted again (M5)
             if self._serving is not None and not self._serving.closed:
                 raise UpmsError("fenced")             # one serving session per instance
             self._serving = migrate.serve(self.core_conninfo)
 
     def release_serving(self) -> None:
-        """End the serving session (the instance stops serving; a migration may then run)."""
+        """End the serving session on purpose (the instance stops serving); not a fence."""
         with self._serving_mutex:
             if self._serving is not None:
                 self._serving.close()
+                self._serving = None
 
     def _start(self) -> None:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
@@ -535,10 +544,12 @@ class Connection:
                     raise UpmsError("forbidden", reason="reauthentication_required")
                 raise UpmsError("forbidden", reason="transmitter")
             pending = self.daemon.instance.restore_pending
+            if inst.fenced.is_set():
+                raise UpmsError("fenced")             # every frame, ``ping`` included (M5)
             if op != "ping":
-                # An admitted connection is served only while the serving session holds the
-                # migration lock and the registry stays this code's (D4 §5.4: an unknown version is
-                # never read; F-S16CM2-06, F-S16CM3-01). ``ping`` reads only in-process state.
+                # An admitted connection is served only while the serving session is alive and the
+                # registry stays this code's (D4 §5.4: an unknown version is never read;
+                # F-S16CM2-06, F-S16CM3-01). ``ping`` reads only in-process state.
                 inst.require_serving()
             if op == "hostcheck":
                 return {"id": rid, "result": fn(self, args)}
@@ -2002,11 +2013,11 @@ class Daemon:
     WATCH_SECONDS = 1.0
 
     def _watch_serving(self):
-        """M4: a lost serving session stops the daemon, with exit status ``FENCED_EXIT``.
+        """M5: a lost serving session stops the daemon, with exit status ``FENCED_EXIT``.
 
-        Requests and commits find the loss themselves; this notices it without one, within
-        ``WATCH_SECONDS``. The process then exits, which ends every database session it holds, so
-        a migration refused by those sessions (``service_sessions``) can run once it has gone."""
+        Requests and commits find the loss themselves; this notices it without one, at its next
+        poll (``WATCH_SECONDS``). That bound is liveness only: no upgrade can start while this
+        process holds the runtime lock, and none migrates the server it was admitted on (M1, M4)."""
         while not self._stop.wait(self.WATCH_SECONDS):
             if self.instance.fenced.is_set():
                 break
@@ -2245,8 +2256,9 @@ class Daemon:
                     if is_owner and (notices := self.host_checks.take_notices()):
                         greeting["hostcheck_notices"] = notices
                 write_frame(wfile, {"result": greeting})
-            except UpmsError:
-                write_frame(wfile, {"error": "unauthenticated"})
+            except UpmsError as error:
+                # A fenced instance says so, for both hello forms (M5); any other failure says nothing.
+                write_frame(wfile, {"error": "fenced" if error.code == "fenced" else "unauthenticated"})
                 return
             while True:
                 frame = read_frame(rfile, declared_files=conn.transmitter_name == "cli")
@@ -2296,6 +2308,38 @@ def pg_start(cfg: config.Config, *, extra_options="") -> None:
 def pg_stop(cfg: config.Config) -> None:
     subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-m", "fast", "stop"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def pg_listening_socket(cfg: config.Config) -> str | None:
+    """The socket directory the cluster's server listens on, from ``postmaster.pid`` (its fifth
+    line), or None without that file. Meaningful only while ``pg_running``."""
+    try:
+        with open(os.path.join(cfg.pg_data, "postmaster.pid"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return None
+    return lines[4] if len(lines) > 4 else ""
+
+
+PG_CTL_SECONDS = 60
+
+
+def pg_start_maintenance(cfg: config.Config, socket_dir: str, superuser: str) -> None:
+    """Start the cluster isolated (contract 0.2, M1): on the private ``socket_dir`` only, with an
+    ``hba_file`` there that admits the bootstrap superuser by peer identity and nothing else, no
+    replication included. ``hba_file`` is fixed for the server's life (it can be set only at start),
+    and authentication precedes any database access, so no service role can enter it."""
+    if '"' in superuser or "\n" in superuser:
+        raise UpmsError("forbidden", reason="superuser_name")
+    hba = os.path.join(socket_dir, "pg_hba.conf")
+    fd = os.open(hba, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f'# upms upgrade: the bootstrap superuser only (contract 0.2, M1)\nlocal all "{superuser}" peer\n')
+    opts = (f"-c listen_addresses='' -c unix_socket_directories={socket_dir} -c hba_file={hba}"
+            " -c wal_level=replica -c synchronous_commit=on -c fsync=on")
+    subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-t", str(PG_CTL_SECONDS),
+                    "-l", os.path.join(cfg.data_dir, "pg.log"), "-o", opts, "start"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 @contextmanager
@@ -2432,7 +2476,12 @@ def _run_instance(cfg, args):
         # A cluster this run starts, or tried to start, is asked to stop on every exit: a start
         # that failed or timed out included, since pg_ctl may leave the server starting
         # (F-I8AR-02). The stop itself can fail; then the operator inspects the cluster.
-        if not pg_running(cfg):
+        if pg_running(cfg):
+            if pg_listening_socket(cfg) != cfg.pg_socket_dir:
+                # An upgrade's isolated server, running or left by an interrupted upgrade (contract
+                # 0.2, M4, M7): refused before anything is started or connected.
+                raise UpmsError("schema_unsupported", reason="maintenance")
+        else:
             started_pg = True
             pg_start(cfg)
         if args.bootstrap:

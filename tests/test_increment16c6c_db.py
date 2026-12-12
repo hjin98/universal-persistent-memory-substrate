@@ -876,15 +876,9 @@ class WorkOwners(BatchFixture):
             hits += 1
             if hits == 2:
                 armed.hit(point)
-        # F-S16CM3-01: no migration runs while this instance serves; the registry is left untouched.
-        with self.assertRaises(UpmsError) as refused:
-            migrate.migrate(self.super_dsn, migrations, hook=interrupt)
-        self.assertEqual(refused.exception.to_dict(),
-                         {"error": "unsupported_in_slice", "reason": "instance_serving"})
-        self.assertEqual((hits, self.sql("SELECT count(*) FROM upms_migration.record WHERE version = %s",
-                                         (step,))), (0, [(0,)]))
-        # The server stops (its committer and serving sessions end, M1); the upgrade is interrupted
-        # mid-batch.
+        # The server stops (its committer and serving sessions end; contract 0.2, M8: the upgrade's
+        # own refusal of a serving instance is tested with processes, test_migration_contract); the
+        # upgrade is interrupted mid-batch.
         self.inst.committer.close()
         self.inst.release_serving()
         try:

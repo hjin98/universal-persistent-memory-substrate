@@ -18,6 +18,10 @@ from tests import write_tap
 
 MARK = b"SyntheticTapUnitMarker"
 IDENT = b"r7wq2generatedrevisionid"
+# A public revision handle's shape (upms.ids: 26 lower-case base32 characters).
+REVISION = b"r7wq2generatedrevisionidzz"
+TYPED = (("revision",),)      # the vector fixture's declared registrations
+TRUSTED = "10"                # the traced command's PID in these lines (``registration`` writes as it)
 
 
 def hx(data):
@@ -47,8 +51,17 @@ def write(pid, data, ret=None, path="/tmp/upmspg1/base/1", size=None):
     return head + (" <unfinished ...>" if ret is None else f") = {ret}")
 
 
-def scan(*lines, registrations=None):
-    s = write_tap.Scan((MARK,), registrations)
+def pg(pid=9):
+    return f"{pid}<{hx(b'postgres')}>"
+
+
+def lock(datadir="/tmp/upmspg1/d", pid=9):
+    """A postgres process writing its data directory's lock file, which marks that directory as cluster storage."""
+    return f'{pg(pid)} write({fd(datadir + "/postmaster.pid")}, "{hx(b"4242")}", 4) = 4'
+
+
+def scan(*lines, registrations=None, trusted=TRUSTED):
+    s = write_tap.Scan((MARK,), registrations, trusted)
     for line in lines:
         s.feed(re.sub(r"^(\d+) ", lambda m: py(m[1]) + " ", line))
     return s.finish(), s.failed()
@@ -432,17 +445,18 @@ class Registration(unittest.TestCase):
                 self.assertTrue(failed)
 
     def test_an_identifier_in_a_file_before_registration_is_caught(self):
-        for expected in (None, 1):
+        for expected in (None, TYPED):
             with self.subTest(registrations=expected):
-                c, failed = scan(write(9, b"id " + IDENT, ret=len(IDENT) + 3, path="/tmp/fixture/tmpfile"),
-                                 registration(), registrations=expected)
+                c, failed = scan(write(9, b"id " + REVISION, ret=len(REVISION) + 3, path="/tmp/fixture/tmpfile"),
+                                 registration(ident=REVISION), registrations=expected)
                 self.assertEqual((c["identifier_hits"], c["marker_hits"], c["registrations"]), (1, 0, 1))
                 self.assertTrue(failed)
 
     def test_an_identifier_in_a_file_after_registration_is_caught(self):
-        for expected in (None, 1):
+        for expected in (None, TYPED):
             with self.subTest(registrations=expected):
-                c, failed = scan(registration(), write(9, IDENT, ret=len(IDENT), path="/tmp/fixture/tmpfile"),
+                c, failed = scan(registration(ident=REVISION),
+                                 write(9, REVISION, ret=len(REVISION), path="/tmp/fixture/tmpfile"),
                                  registrations=expected)
                 self.assertEqual((c["identifier_hits"], c["registrations"]), (1, 1))
                 self.assertTrue(failed)
@@ -467,40 +481,334 @@ class Registration(unittest.TestCase):
         self.assertEqual(c["diagnostic_hits"], 1)
 
     def test_the_database_keeps_identifiers_but_not_markers(self):
-        # A record handle is stored as a text key, so the database's own writes may hold it.
-        pg = f"9<{hx(b'postgres')}>"
-        c, failed = scan(registration(), f'{pg} write({fd()}, "{hx(IDENT)}", {len(IDENT)}) = {len(IDENT)}')
-        self.assertEqual((c["identifier_hits"], failed), (0, False))
-        c, failed = scan(registration(), f'{pg} write({fd()}, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}')
+        # A revision handle is stored as a text key, so the database's own relation files may hold it;
+        # a declared marker is a hit there all the same.
+        relation = "/tmp/upmspg1/d/base/5/16384"
+        c, failed = scan(lock(), registration(ident=REVISION),
+                         f'{pg()} write({fd(relation)}, "{hx(REVISION)}", {len(REVISION)}) = {len(REVISION)}',
+                         registrations=TYPED)
+        self.assertEqual((c["identifier_hits"], c["storage_writes"], failed), (0, 1, False))
+        c, failed = scan(lock(), registration(ident=REVISION),
+                         f'{pg()} write({fd(relation)}, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}', registrations=TYPED)
         self.assertEqual((c["marker_hits"], failed), (1, True))
 
     def test_each_fixture_makes_exactly_its_declared_registrations(self):
-        c, failed = scan(write(9, b"clean", ret=5), registrations=1)
+        c, failed = scan(write(9, b"clean", ret=5), registrations=TYPED)
         self.assertEqual((c["registration_mismatch"], failed), (1, True))
-        c, failed = scan(registration(), registrations=0)
+        c, failed = scan(registration(ident=REVISION), registrations=())
         self.assertEqual((c["registration_mismatch"], failed), (1, True))
-        c, failed = scan(registration(), registration(ident=b"secondrevision01"), registrations=1)
+        c, failed = scan(registration(ident=REVISION), registration(ident=b"secondrevisionidentifier22"),
+                         registrations=TYPED)
         self.assertEqual((c["registration_mismatch"], failed), (1, True))
-        c, failed = scan(write(9, b"clean", ret=5), registration(), registrations=1)
+        c, failed = scan(write(9, b"clean", ret=5), registration(ident=REVISION), registrations=TYPED)
         self.assertEqual((c["registration_mismatch"], failed), (0, False))
         vector = next(k for k in write_tap.FIXTURES if k.endswith("files_and_logs"))
-        self.assertEqual(write_tap.REGISTRATIONS, {vector: 1})
+        self.assertEqual(write_tap.REGISTRATIONS, {vector: TYPED})
 
     def test_file_writes_are_held_only_until_the_registrations_are_complete(self):
-        s = write_tap.Scan((MARK,), 1)
+        s = write_tap.Scan((MARK,), TYPED, TRUSTED)
         s.feed(write(9, b"before", ret=6, path="/tmp/f").replace("9 ", py(9) + " ", 1))
-        held = s.retained[("9", "/tmp/f")]
+        held = s.retained[("9", "/tmp/f", False)]
         self.assertEqual(bytes(held), b"before")
-        s.feed(registration())
-        self.assertEqual((len(held), s.held, dict(s.retained)), (0, 0, {}))
+        s.feed(registration(ident=REVISION))
+        self.assertEqual((len(held), s.held - len(s.tails[("9", "/tmp/f")]), dict(s.retained)), (0, 0, {}))
         s.feed(write(9, b"after", ret=5, path="/tmp/f").replace("9 ", py(9) + " ", 1))
         self.assertEqual(dict(s.retained), {})
         s.finish()
         self.assertFalse(s.failed())
-        s = write_tap.Scan((MARK,), 0)
+        s = write_tap.Scan((MARK,), (), TRUSTED)
         s.feed(write(9, b"never held", ret=10, path="/tmp/f").replace("9 ", py(9) + " ", 1))
-        self.assertEqual((dict(s.retained), s.held), ({}, 0))
+        self.assertEqual((dict(s.retained), s.held), ({}, len(b"never held")))      # only its tail
 
+
+class TrustedRegistration(unittest.TestCase):
+    """F-S16CM5-06: a registration binds the trusted fixture process and the declared identifier types and
+    count; any other registrant, count or type fails closed."""
+
+    def test_only_the_traced_command_may_register(self):
+        c, failed = scan(registration(pid=10), trusted="10")
+        self.assertEqual((c["registrations"], c["malformed_registrations"], failed), (1, 0, False))
+        # An otherwise identical registration by another Python process (a descendant) fails, as does
+        # any registration when the trusted process is unknown.
+        for trusted in ("11", None):
+            with self.subTest(trusted=trusted):
+                c, failed = scan(registration(pid=10), trusted=trusted)
+                self.assertEqual((c["registrations"], c["registered_identifiers"], c["malformed_registrations"]),
+                                 (0, 0, 1))
+                self.assertTrue(failed)
+
+    def test_a_foreign_registrant_cannot_satisfy_the_count_with_a_decoy(self):
+        # The vector fixture's real handle is never registered; a descendant registers a well-shaped decoy.
+        decoy = b"decoyrevisionhandle2345672"
+        c, failed = scan(registration(pid=11, ident=decoy), write(9, REVISION, ret=len(REVISION), path="/tmp/f"),
+                         registrations=TYPED, trusted="10")
+        self.assertEqual((c["registrations"], c["malformed_registrations"], c["registration_mismatch"]), (0, 1, 1))
+        self.assertTrue(failed)
+
+    def test_a_registration_must_carry_its_declared_types_and_count(self):
+        c, failed = scan(registration(ident=REVISION), registrations=TYPED)
+        self.assertEqual((c["registrations"], c["registration_mismatch"], failed), (1, 0, False))
+        cases = {
+            "two identifiers": REVISION + b"\0" + b"secondrevisionidentifier22",
+            "not a revision handle": IDENT,
+            "upper-case handle": REVISION.upper(),
+            "27 characters": REVISION + b"a",
+        }
+        for name, idents in cases.items():
+            with self.subTest(case=name):
+                c, failed = scan(registration(ident=idents), registrations=TYPED)
+                self.assertEqual((c["registrations"], c["registration_mismatch"]), (1, 1))
+                self.assertTrue(failed)
+
+    def test_a_mistyped_identifier_has_no_storage_allowance(self):
+        relation = "/tmp/upmspg1/d/base/5/16384"
+        c, failed = scan(lock(), registration(ident=IDENT),
+                         f'{pg()} write({fd(relation)}, "{hx(IDENT)}", {len(IDENT)}) = {len(IDENT)}', registrations=TYPED)
+        self.assertEqual((c["registration_mismatch"], c["identifier_hits"]), (1, 1))
+        self.assertTrue(failed)
+
+    def test_the_revision_type_is_the_products_identifier_shape(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("upms_ids_probe", write_tap.ROOT / "src" / "upms" / "ids.py")
+        ids = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ids)
+        for _ in range(20):
+            value = ids.new_id()
+            self.assertTrue(ids.is_id(value))
+            self.assertTrue(write_tap.IDENT_TYPES["revision"].fullmatch(value.encode()))
+        for value in ("a" * 25, "a" * 27, "A" * 26, "0" * 26, "8" * 26):
+            self.assertEqual(bool(write_tap.IDENT_TYPES["revision"].fullmatch(value.encode())), ids.is_id(value))
+
+    def test_root_tracee_is_the_single_direct_child(self):
+        import subprocess
+        import sys
+        parent = subprocess.Popen(
+            [sys.executable, "-I", "-c", "import subprocess, sys; child = subprocess.Popen([sys.executable, '-I', "
+             "'-c', 'import time; time.sleep(30)']); print(child.pid, flush=True); child.wait()"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            child = parent.stdout.readline().strip()
+            self.assertEqual(write_tap.root_tracee(parent.pid, timeout=5), child)
+            self.assertIsNone(write_tap.root_tracee(int(child), timeout=0.05))      # no child
+        finally:
+            for pid in write_tap._children(parent.pid):
+                write_tap.os.kill(pid, write_tap.signal.SIGKILL)
+            parent.wait()
+            parent.stdout.close()
+        self.assertIsNone(write_tap.root_tracee(parent.pid, timeout=0.05))          # gone
+
+
+class StorageAllowance(unittest.TestCase):
+    """F-S16CM5-06: the database exemption is typed and placed. A registered revision handle may occur
+    only in a postgres write to a relation or WAL file of a data directory whose lock file postgres
+    wrote; the same bytes by the same command anywhere else, or by any other command, are a hit."""
+
+    data = "/tmp/upmspg1/d"
+
+    def run_write(self, path, comm=b"postgres", registrations=TYPED, locked=True, ident=REVISION):
+        line = f'9<{hx(comm)}> write({fd(path)}, "{hx(b"key " + ident)}", {len(ident) + 4}) = {len(ident) + 4}'
+        lines = ((lock(self.data),) if locked else ()) + (registration(ident=ident), line)
+        return scan(*lines, registrations=registrations)
+
+    def test_the_allowed_key_occurrence_passes(self):
+        for rest in ("base/5/16384", "base/5/16384.1", "base/5/16384_fsm", "base/5/16384_vm", "global/1262",
+                     "pg_wal/000000010000000000000001", "pg_wal/xlogtemp.4242"):
+            with self.subTest(path=rest):
+                c, failed = self.run_write(f"{self.data}/{rest}")
+                self.assertEqual((c["identifier_hits"], c["storage_writes"], failed), (0, 1, False))
+
+    def test_the_same_bytes_at_any_other_destination_fail(self):
+        for path in (f"{self.data}/base/pgsql_tmp/pgsql_tmp4242.0", f"{self.data}/base/5/t3_16384",
+                     f"{self.data}/log/postgresql.log", "/tmp/upmspg1/log", f"{self.data}/pg_stat_tmp/global.stat",
+                     f"{self.data}/pg_logical/snapshots/0-1.snap", f"{self.data}/base/5/16384.tmp",
+                     "/tmp/upms-diagnostic/report.txt", "/tmp/other/base/5/16384"):
+            with self.subTest(path=path):
+                c, failed = self.run_write(path)
+                self.assertEqual((c["identifier_hits"], c["storage_writes"]), (1, 0))
+                self.assertTrue(failed)
+
+    def test_the_same_destination_by_another_command_fails(self):
+        for comm in (b"pg_dump", b"pg_basebackup", b"pg_restore", b"initdb", b"python3"):
+            with self.subTest(command=comm):
+                c, failed = self.run_write(f"{self.data}/base/5/16384", comm=comm)
+                self.assertEqual(c["identifier_hits"], 1)
+                self.assertTrue(failed)
+
+    def test_storage_needs_an_observed_data_directory(self):
+        c, failed = self.run_write(f"{self.data}/base/5/16384", locked=False)
+        self.assertEqual((c["identifier_hits"], c["storage_writes"], failed), (1, 0, True))
+
+    def test_untyped_and_other_typed_identifiers_have_no_allowance(self):
+        c, failed = self.run_write(f"{self.data}/base/5/16384", registrations=None)
+        self.assertEqual((c["identifier_hits"], failed), (1, True))
+        token = b"opaquetoken0123456789"
+        with mock.patch.dict(write_tap.IDENT_TYPES, {"token": re.compile(rb"[0-9a-z]{21}")}):
+            c, failed = self.run_write(f"{self.data}/base/5/16384", registrations=(("token",),), ident=token)
+            self.assertEqual((c["registration_mismatch"], c["identifier_hits"], failed), (0, 1, True))
+            # Written before its registration, it is held even in storage and caught when registered.
+            line = f'{pg()} write({fd(self.data + "/base/5/16384")}, "{hx(token)}", {len(token)}) = {len(token)}'
+            c, failed = scan(lock(self.data), line, registration(ident=token), registrations=(("token",),))
+            self.assertEqual((c["identifier_hits"], failed), (1, True))
+
+    def test_before_registration_storage_is_not_held_and_other_postgres_files_are(self):
+        s = write_tap.Scan((MARK,), TYPED, TRUSTED)
+        for line in (lock(self.data),
+                     f'{pg()} write({fd(self.data + "/base/5/16384")}, "{hx(REVISION)}", {len(REVISION)}) = 26',
+                     f'{pg()} write({fd("/tmp/upmspg1/log")}, "{hx(REVISION)}", {len(REVISION)}) = 26'):
+            s.feed(line)
+        self.assertEqual(sorted(k[1:] for k in s.retained), [(self.data + "/postmaster.pid", False),
+                                                            ("/tmp/upmspg1/log", False)])
+        s.feed(registration(ident=REVISION))
+        c = s.finish()
+        self.assertEqual((c["identifier_hits"], c["storage_writes"]), (1, 1))
+        self.assertTrue(s.failed())
+
+    def test_an_unfinished_call_is_settled_under_its_own_tasks_role(self):
+        relation = fd(self.data + "/base/5/16384")
+        python_call = f'{py(12)} write({relation}, "{hx(REVISION)}", {len(REVISION)} <unfinished ...>'
+        postgres_call = f'{pg(13)} write({relation}, "{hx(REVISION)}", {len(REVISION)} <unfinished ...>'
+        after = f'{pg()} write({fd(self.data + "/base/5/1")}, "{hx(b"x")}", 1) = 1'
+        # A Python task's interrupted write to a relation file is a hit, even when the trace ends on a
+        # postgres line; a postgres task's is allowed, even when it ends on a Python line.
+        c, failed = scan(lock(self.data), registration(ident=REVISION), python_call, after, registrations=TYPED)
+        self.assertEqual((c["interrupted_file_inputs_scanned"], c["identifier_hits"], failed), (1, 1, True))
+        c, failed = scan(lock(self.data), registration(ident=REVISION), postgres_call,
+                         f'{py(14)} write({fd("/tmp/f")}, "{hx(b"x")}", 1) = 1', registrations=TYPED)
+        self.assertEqual((c["interrupted_file_inputs_scanned"], c["identifier_hits"], failed), (1, 0, False))
+
+    def test_markers_and_diagnostics_keep_the_broad_oracle(self):
+        # S-9 unchanged: a declared marker is a hit in storage, and a registered handle in a Python
+        # diagnostic is a hit.
+        relation = f"{self.data}/base/5/16384"
+        c, failed = scan(lock(self.data), registration(ident=REVISION),
+                         f'{pg()} write({fd(relation)}, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}',
+                         f'{py(9)} write(2<pipe:[5]>, "{hx(REVISION)}", 26) = 26', registrations=TYPED)
+        self.assertEqual((c["marker_hits"], c["diagnostic_hits"], failed), (1, 1, True))
+
+
+class Bounds(unittest.TestCase):
+    """F-S16CM5-07: every content buffer is bounded, and the diagnostic drain must finish."""
+
+    def test_a_line_over_the_line_cap_fails_unparsed(self):
+        long = write(9, MARK + b"x" * 60, ret=82)
+        with mock.patch.object(write_tap, "LINE_CAP", len(py(9)) + len(long) - 3):
+            c, failed = scan(long)
+        self.assertEqual((c["line_overflow"], c["writes"], c["marker_hits"]), (1, 0, 0))
+        self.assertTrue(failed)
+        with mock.patch.object(write_tap, "LINE_CAP", 4 * len(long)):
+            c, failed = scan(long)
+        self.assertEqual((c["line_overflow"], c["writes"], c["marker_hits"]), (0, 1, 1))
+
+    def test_a_resumed_call_over_the_line_cap_fails(self):
+        # Each line fits the cap; the call text they join does not.
+        start = f'9 write({fd()}, "{hx(b"x" * 10)}", 10 <unfinished ...>'
+        resume = "9 <... write resumed>) = -1 EIO (" + "e" * 80 + ")"
+        with mock.patch.object(write_tap, "LINE_CAP", len(py(9)) + len(start) - 1):
+            c, failed = scan(start, resume)
+        self.assertEqual((c["line_overflow"], c["writes"]), (1, 0))
+        self.assertTrue(failed)
+        c, failed = scan(start, resume)
+        self.assertEqual((c["line_overflow"], c["writes"], c["error_returns"], failed), (0, 1, 1, False))
+
+    def test_the_measured_line_peak_is_the_parsed_call_text(self):
+        line = write(9, b"abc", ret=3)
+        c, _ = scan(line)
+        text = line.split(" ", 1)[1]
+        self.assertEqual(c["line_chars_peak"], len(text))
+
+    def test_bounded_lines_never_hold_an_overlong_line(self):
+        import io
+
+        class Recorder(io.StringIO):
+            def readline(self, size=-1):
+                line = super().readline(size)
+                reads.append((size, len(line)))
+                return line
+        reads = []
+        stream = Recorder("short\n" + "y" * 1000 + "\nlast line\n" + "z" * 150)
+        out = list(write_tap.bounded_lines(stream, 100))
+        self.assertEqual(out, [("short\n", True), ("y" * 64, False), ("last line\n", True), ("z" * 64, False)])
+        self.assertTrue(all(size == 101 and got <= 101 for size, got in reads), reads)
+        exact = list(write_tap.bounded_lines(io.StringIO("a" * 100 + "\n" + "b" * 100), 100))
+        self.assertEqual(exact, [("a" * 100 + "\n", True), ("b" * 100, True)])
+        binary = list(write_tap.bounded_lines(io.BytesIO(b"strace: " + b"q" * 500 + b"\nok\n"), 100))
+        self.assertEqual(binary, [(b"strace: " + b"q" * 56, False), (b"ok\n", True)])
+
+    def test_unfinished_call_text_counts_against_the_cap(self):
+        start = f'9 write({fd()}, "{hx(b"x" * 10)}", 10 <unfinished ...>'
+        s = write_tap.Scan((MARK,))
+        s.feed(start.replace("9 ", py(9) + " ", 1))
+        text = s.pending["9"]
+        self.assertEqual(s.held, len(text))
+        s.feed(f"{py(9)} <... write resumed>) = 10")
+        self.assertEqual((s.pending, s.held), ({}, 10 + 10))        # held write + its tail
+        with mock.patch.object(write_tap, "RETAIN_CAP", len(text) - 1):
+            c, failed = scan(start, "9 +++ killed by SIGKILL +++")
+        self.assertEqual(c["retention_overflow"], 1)
+        self.assertTrue(failed)
+
+    def test_tails_count_against_the_cap(self):
+        lines = [write(9, b"t" * 10, ret=10, path=f"/tmp/f{i}") for i in range(4)]
+        s = write_tap.Scan((MARK,), (), TRUSTED)          # nothing held for registration: only tails
+        for line in lines:
+            s.feed(line.replace("9 ", py(9) + " ", 1))
+        self.assertEqual((s.held, sum(map(len, s.tails.values()))), (40, 40))
+        s.feed(f"{py(9)} +++ exited with 0 +++")
+        self.assertEqual((s.held, s.tails), (0, {}))
+        with mock.patch.object(write_tap, "RETAIN_CAP", 35):
+            c, failed = scan(*lines, registrations=())
+        self.assertEqual((c["retention_overflow"], c["retained_bytes_peak"]), (1, 30))
+        self.assertTrue(failed)
+
+    def fake_trace(self, stderr, timeout=0.2):
+        class Tracee:
+            pid = 1
+
+            def __init__(self, *args, **kwargs):
+                self.stderr = stderr
+
+            def wait(self):
+                return 0
+        with mock.patch.object(write_tap.subprocess, "Popen", Tracee), \
+                mock.patch.object(write_tap, "root_tracee", return_value="10"), \
+                mock.patch.object(write_tap, "DRAIN_TIMEOUT", timeout):
+            return write_tap.trace(["true"], {}, (MARK,))
+
+    def test_trace_fails_when_the_diagnostic_drain_does_not_finish(self):
+        import os
+        read, keep = os.pipe()
+        stderr = os.fdopen(read, "rb")
+        try:
+            status, c, scan_ = self.fake_trace(stderr)
+            self.assertEqual((status, c["drain_incomplete"], scan_.trusted), (0, 1, "10"))
+            self.assertTrue(scan_.failed())
+        finally:
+            os.close(keep)
+
+    def test_trace_fails_when_the_drain_ends_without_reaching_the_end(self):
+        import threading
+
+        class Broken:
+            def read(self, size):
+                return b""
+
+            def readline(self, size):
+                raise OSError("read failed")
+        with mock.patch.object(threading, "excepthook"):
+            _status, c, scan_ = self.fake_trace(Broken(), timeout=5)
+        self.assertEqual(c["drain_incomplete"], 1)
+        self.assertTrue(scan_.failed())
+
+    def test_a_completed_drain_passes_and_an_overlong_strace_line_is_unrecognized(self):
+        import io
+        notice = b"strace: dispatch_event: pid 41 has delayed wait data set already\n"
+        _status, c, scan_ = self.fake_trace(io.BytesIO(notice + b"program line\n"), timeout=5)
+        self.assertEqual((c["drain_incomplete"], c["tracer_failures"], scan_.failed()), (0, 0, False))
+        self.assertEqual(c["tracer_messages"], {"program stderr line": 1, "strace notice: delayed wait data": 1})
+        with mock.patch.object(write_tap, "TRACER_LINE_CAP", 40):
+            _status, c, scan_ = self.fake_trace(io.BytesIO(notice), timeout=5)
+        self.assertEqual((c["tracer_messages"], c["tracer_failures"]), ({"strace unrecognized": 1}, 1))
+        self.assertTrue(scan_.failed())
 
 class DiagnosticsAndReports(unittest.TestCase):
     """F-S16CM4-06, the bounded parts: incomplete diagnostics, missing command names, fixed report
@@ -560,11 +868,13 @@ class DiagnosticsAndReports(unittest.TestCase):
         s = write_tap.Scan((MARK,))
         s.feed(f'{py(9)} write(2<pipe:[5]>, "{hx(b"diagnostic")}", 10) = 10')
         s.feed(write(9, b"file bytes", ret=10, path="/tmp/f").replace("9 ", py(9) + " ", 1))
-        diagnostic, held = s.diagnostics[("9", 2)], s.retained[("9", "/tmp/f")]
+        diagnostic, held = s.diagnostics[("9", 2)], s.retained[("9", "/tmp/f", False)]
         tail = s.tails[("9", "/tmp/f")]
-        self.assertEqual((bytes(diagnostic), bytes(held), s.held), (b"diagnostic", b"file bytes", 20))
+        # Measured: the diagnostic, the held write and that stream's tail.
+        self.assertEqual((bytes(diagnostic), bytes(held), bytes(tail), s.held),
+                         (b"diagnostic", b"file bytes", b"file bytes", 30))
         c = s.finish()
-        self.assertEqual((len(diagnostic), len(held), len(tail), s.held, c["retained_bytes_peak"]), (0, 0, 0, 0, 20))
+        self.assertEqual((len(diagnostic), len(held), len(tail), s.held, c["retained_bytes_peak"]), (0, 0, 0, 0, 30))
         self.assertFalse(s.failed())
         with mock.patch.object(write_tap, "RETAIN_CAP", 15):
             c, failed = scan(f'{py(9)} write(2<pipe:[5]>, "{hx(b"diagnostic")}", 10) = 10',

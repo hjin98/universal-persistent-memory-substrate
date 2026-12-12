@@ -27,19 +27,22 @@ from .resources import Processing
 
 
 LEASE_RENEWAL_MARGIN = 15
-FENCED_EXIT = 4     # the guard was lost (M4); as upmsd's
+FENCED_EXIT = 4     # the serving session was lost (contract 0.2, M5); as upmsd's
 
 
 class Fenced(Exception):
-    """This worker's migration guard was lost: stop every lane and exit (M4)."""
+    """This worker's serving session was lost: stop every lane and exit (M5)."""
 
 
 class Guard:
-    """The worker's migration guard (M3, M4): the migration lock held shared on a dedicated
-    session, taken before any other database session, with the registry checked under it.
+    """The worker's serving session (contract 0.2, M4, M5): opened before any other database
+    session, with the registry checked on it.
 
-    ``check`` runs before every scheduling pass and every job. A lost session is never taken again:
-    ``Fenced`` from then on, and the process exits with ``FENCED_EXIT``, ending its sessions."""
+    A worker holds no host lock, so it stays on the server it was admitted on by checking this
+    session after opening any other (``Worker.connect``): a session opened on a later server finds
+    this one gone (a session never outlives its server). ``check`` also runs before every scheduling
+    pass and every job, and once more before ``--once`` reports. A lost session is never taken
+    again: ``Fenced`` from then on, and the process exits with ``FENCED_EXIT``, ending its sessions."""
 
     def __init__(self, conninfo):
         self._conninfo = conninfo
@@ -128,12 +131,25 @@ def _failure_reason(error):
 
 class Worker:
     def __init__(self, tenant, conninfo, store, client, *, clock=time.monotonic,
-                 admit_staging=False, model=None, hook=None):
+                 admit_staging=False, model=None, hook=None, guard=None):
         self.tenant, self.conninfo, self.store = tenant, conninfo, store
+        self.guard = guard
         self.client, self.clock = client, clock
         self.admit_staging = admit_staging
         self.hook = hook
         self.model = model or embedding.LocalModel(None)
+
+    def connect(self) -> psycopg.Connection:
+        """A database session, used only once the serving session is found alive after it opened
+        (M4): on a later server the serving session is gone, and the worker is fenced."""
+        conn = psycopg.connect(self.conninfo, autocommit=True)
+        if self.guard is not None:
+            try:
+                self.guard.check()
+            except BaseException:
+                conn.close()
+                raise
+        return conn
 
     def _lock_scope(self, conn, scope, tier="E1") -> bool:
         lock = worker_lock(self.tenant, scope, tier)
@@ -149,7 +165,7 @@ class Worker:
         """Stage an immutable batch and submit it to the committer."""
         if tier == "A" and lane is None:
             lane = "ordinary"
-        with psycopg.connect(self.conninfo, autocommit=True) as c:
+        with self.connect() as c:
             if not self._lock_scope(c, scope, tier):
                 if lane is not None:
                     self.client.call("index_blocked", scope=scope, tier=tier, lane=lane)
@@ -430,7 +446,7 @@ def _serve_lane(cfg, lane, stop=None, model=None, hook=None, guard=None):
                     guard.check()
                 with IndexClient(cfg.socket, places) as client:
                     worker = Worker(cfg.tenant, cfg.worker_conninfo(), store, client,
-                                    admit_staging=True, model=model, hook=hook)
+                                    admit_staging=True, model=model, hook=hook, guard=guard)
                     response = client.call("index_schedule", lane=lane)
                     for job in response["work"]:
                         if guard is not None:
@@ -480,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
             hook = Failpoints.parse(armed, log=lambda name: print(f"upms-worker: failpoint {name}",
                                                                 file=sys.stderr, flush=True)).hit
         try:
-            guard = Guard(cfg.worker_conninfo())       # before any other database session (M3)
+            guard = Guard(cfg.worker_conninfo())       # before any other database session (M4)
         except UpmsError as error:
             print(f"upms-worker: startup_refused code={error.code} reason={error.fields.get('reason')}",
                   file=sys.stderr, flush=True)
@@ -490,7 +506,11 @@ def main(argv: list[str] | None = None) -> int:
                 # The ordinary lane leaves the oldest entry for the sweep.
                 results = [_serve_lane(cfg, lane, model=model, hook=hook, guard=guard)
                            for lane in ("ordinary", "sweep")]
-                return FENCED_EXIT if guard.lost else int(not all(results))
+                try:
+                    guard.check()                      # once more before reporting (M5)
+                except Fenced:
+                    return FENCED_EXIT
+                return int(not all(results))
             stop = Event()
             runners = [Thread(target=_serve_lane, args=(cfg, lane, stop, model, hook, guard), daemon=True)
                        for lane in ("ordinary", "sweep")]

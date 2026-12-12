@@ -100,4 +100,18 @@ def restore_diagnostic(error: UpmsError) -> str:
             return f"{error.code} copy={copy} reason={reason}"
     elif error.code == "disk_reserve" and reason in ("measurement_unavailable", "startup_margin"):
         return f"{error.code} reason={reason}"
+    elif error.code == "schema_unsupported":
+        # A refused start names its registered reason and versions (contract 0.2, M4; F-S16CM5-05).
+        parts = [error.code]
+        if isinstance(reason, str) and reason in _SCHEMA_REASONS:
+            parts.append(f"reason={reason}")
+        for name in ("schema_version", "code_version"):
+            value = error.fields.get(name)
+            if type(value) is int:
+                parts.append(f"{name}={value}")
+        return " ".join(parts)
     return error.code
+
+
+_SCHEMA_REASONS = frozenset({"maintenance", "migration_pending", "registry_unreadable",
+                             "migration_definition_changed", "upgrade_interrupted"})

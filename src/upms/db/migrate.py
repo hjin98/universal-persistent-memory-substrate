@@ -18,26 +18,20 @@ trusted. Two kinds exist:
   migration is a new forward migration, so no restriction, tombstone, barrier
   or history row is dropped and no erased byte is restored (T16 part a).
 
-Migrations run offline (the migration and serving contract, proposal 0.1, M1 to M6;
-F-S16CM3-01, F-S16CM4-01 and -02): as the cluster's bootstrap superuser, only while no
-service-role session (``upms_core``, ``upms_worker``, ``upms_backup``) is connected to the database, and with
-the database closed to those roles until the migration ends. A migration
+Migrations of an existing instance run offline, on an isolated server (the migration and serving
+contract, proposal 0.2, M1 to M8; F-S16CM5-01 to -05). ``upms upgrade`` (``cli.upgrade``) verifies the
+cluster is stopped, starts it on a private socket whose ``hba_file`` admits only the bootstrap
+superuser, migrates, validates the registry with ``require_current`` and stops it again. No service
+role can authenticate to that server, so exclusion does not depend on anything a serving process
+holds. This module therefore checks nothing about other sessions: ``migrate`` refuses at once only
+when another migration holds the migration lock (``migration_running``; it never waits), and its
+callers (the upgrade, ``upms init``, restore's staged clusters, an archive test's scratch database)
+own the isolation.
 
-* takes the migration lock exclusively or refuses at once: ``instance_serving`` while a serving
-  process holds it shared, ``migration_running`` otherwise (M2; it never waits);
-* revokes ``CONNECT`` on the database from ``PUBLIC`` and the service roles, then refuses with
-  ``service_sessions`` (granting ``CONNECT`` back) if any service-role session is still connected
-  (M1). A process that lost its lock but still holds sessions, a worker, or a build from before
-  this contract is excluded the same way, because each shows up as a service-role session;
-* grants ``CONNECT`` to the service roles again when it ends, completed or failed. A migrator that
-  crashes leaves the database closed to them and its record ``running``; the instance stays
-  closed until the upgrade step is rerun, which resumes or rolls back (D4 §5.4).
-
-Serving processes (``upmsd`` and every ``upms-worker``) take the lock shared on a dedicated
-session (``serve``) before any other database session and check the registry under it (M3). A
-process that finds that session gone answers ``fenced``, never takes the lock again, and exits
-(M4). Not covered: a connection whose ``CONNECT`` check precedes the revoke but which registers in
-``pg_stat_activity`` only after the scan, and writes by a superuser or outside the service roles.
+Serving processes (``upmsd`` and every ``upms-worker``) open a serving session (``serve``) before any
+other database session and check the registry on it (M4). A role that cannot read the registry (a
+worker on a schema before migration 45) is refused as ``registry_unreadable``, recognised by its
+SQLSTATE. A process that finds its serving session gone is fenced for good and exits (M5).
 """
 from __future__ import annotations
 
@@ -48,7 +42,6 @@ from importlib import resources
 from typing import Callable
 
 import psycopg
-import psycopg.sql
 from psycopg.types.json import Jsonb
 
 from ..errors import UpmsError
@@ -148,7 +141,6 @@ MIGRATIONS: tuple[Migration, ...] = (
 CODE_VERSION = MIGRATIONS[-1].version
 
 _LOCK_KEY = 0x55504D53_4D494752  # "UPMSMIGR"
-SERVICE_ROLES = ("upms_core", "upms_worker", "upms_backup")
 
 _BOOTSTRAP = """
 CREATE SCHEMA IF NOT EXISTS upms_migration;
@@ -219,32 +211,19 @@ def require_current(conn: psycopg.Connection,
         version = m.version
 
 
-def _lock_holders(conn: psycopg.Connection, mode: str) -> int:
-    """Sessions of this database holding the migration lock in ``mode``."""
-    return conn.execute(
-        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND mode = %s"
-        " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
-        " AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = %s",
-        (mode, _LOCK_KEY)).fetchone()[0]
-
-
 def serve(conninfo: str) -> psycopg.Connection:
-    """A serving session: the migration lock held shared, then the registry checked under it.
+    """A serving session, with the registry checked on it (M4).
 
-    The caller keeps the returned connection open for as long as it serves and closes it to stop.
-    A migration in progress, or one that crashed and left the database closed to the service
-    roles, refuses the start (``migration_running``; M3); an incompatible registry refuses it as
-    ``require_current`` does."""
+    The caller keeps the returned connection open for as long as it serves and closes it to stop;
+    its loss fences the caller (M5). An incompatible registry refuses the start as
+    ``require_current`` does; a role that may not read the registry refuses it as
+    ``registry_unreadable`` (SQLSTATE 42501, never message text)."""
+    conn = psycopg.connect(conninfo, autocommit=True)
     try:
-        conn = psycopg.connect(conninfo, autocommit=True)
-    except psycopg.OperationalError as error:
-        if "permission denied for database" not in str(error):
-            raise
-        raise UpmsError("schema_unsupported", reason="migration_running") from None
-    try:
-        if not conn.execute("SELECT pg_try_advisory_lock_shared(%s)", (_LOCK_KEY,)).fetchone()[0]:
-            raise UpmsError("schema_unsupported", reason="migration_running")
-        require_current(conn)
+        try:
+            require_current(conn)
+        except psycopg.errors.InsufficientPrivilege:
+            raise UpmsError("schema_unsupported", reason="registry_unreadable") from None
     except BaseException:
         conn.close()
         raise
@@ -257,47 +236,12 @@ def migrate(conninfo: str, migrations: tuple[Migration, ...] = MIGRATIONS, *, ho
         return migrate_connection(conn, migrations, hook=hook)
 
 
-def _service_sessions(conn: psycopg.Connection) -> int:
-    """Service-role sessions connected to this database, other than this one (M1)."""
-    return conn.execute(
-        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
-        " AND usename = ANY(%s) AND pid <> pg_backend_pid()", (list(SERVICE_ROLES),)).fetchone()[0]
-
-
-def _connect_grant(conn: psycopg.Connection, grant: bool) -> None:
-    """Open (``grant``) or close the database to the service roles that exist (M1).
-
-    ``PUBLIC`` never gets ``CONNECT`` back: after the first migration only the service roles and
-    superusers may connect."""
-    roles = [r for (r,) in conn.execute("SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
-                                        (list(SERVICE_ROLES),))]
-    db = psycopg.sql.Identifier(conn.info.dbname)
-    if grant:
-        if roles:
-            conn.execute(psycopg.sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
-                db, psycopg.sql.SQL(", ").join(map(psycopg.sql.Identifier, roles))))
-        return
-    conn.execute(psycopg.sql.SQL("REVOKE CONNECT ON DATABASE {} FROM {}").format(
-        db, psycopg.sql.SQL(", ").join([psycopg.sql.SQL("PUBLIC"), *map(psycopg.sql.Identifier, roles)])))
-
-
 def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ...] = MIGRATIONS, *, hook=None) -> Report:
-    """Apply migrations on the caller's writable, autocommit admin connection, offline (M1, M2)."""
+    """Apply migrations on the caller's writable, autocommit admin connection; the caller owns the
+    isolation (M1)."""
     report = Report()
     if not conn.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,)).fetchone()[0]:
-        # Never wait (M2): a serving process holds the lock shared, or another migration holds it.
-        reason = "instance_serving" if _lock_holders(conn, "ShareLock") else "migration_running"
-        raise UpmsError("unsupported_in_slice", reason=reason)
-    try:
-        _connect_grant(conn, False)
-        if _service_sessions(conn):
-            raise UpmsError("unsupported_in_slice", reason="service_sessions")
-    except BaseException:
-        try:
-            _connect_grant(conn, True)
-        finally:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
-        raise
+        raise UpmsError("unsupported_in_slice", reason="migration_running")     # never waits (M2)
     try:
         with conn.transaction():
             conn.execute(_BOOTSTRAP)
@@ -368,8 +312,5 @@ def migrate_connection(conn: psycopg.Connection, migrations: tuple[Migration, ..
                 raise ValueError(f"unknown migration kind {m.kind!r}")
         report.version = current_version(conn, migrations)
     finally:
-        try:
-            _connect_grant(conn, True)
-        finally:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+        conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
     return report

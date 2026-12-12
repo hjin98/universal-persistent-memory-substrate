@@ -26,13 +26,20 @@ and key-store work runs in the core process (§3.1, §3.2; F-I8A-03).
    ``cli``; then exits.
 6. Stop the cluster. ``upmsd --config <file>`` starts it again.
 
-**``upms upgrade``** (§5.4; the migration and serving contract, proposal 0.1, M1, M2, M6): with
-``upmsd``, every ``upms-worker`` and ``upms-backup`` stopped, take the instance's runtime lock, start
-the cluster if it is not running, apply the pending schema migrations as the bootstrap superuser,
-print the report, and stop the cluster again if this command started it. Every refusal is
-immediate and writes nothing: a running ``upmsd`` on this host (``instance_serving``), a serving
-process or another migration holding the migration lock, or service-role sessions still connected.
-An interrupted upgrade is resumed or rolled back by running the command again.
+**``upms --config PATH upgrade``** (§5.4; the migration and serving contract, proposal 0.2, M1 to
+M3, M7, M8). With ``upmsd`` and every ``upms-worker`` stopped and the cluster stopped:
+
+1. Refuse at once, before writing anything, opening a database session or starting a server, when the
+   instance's runtime lock is held (``instance_busy``: ``upmsd``, a restore or another upgrade) or the
+   cluster runs on its service socket (``cluster_running``). A server left on a private socket by an
+   interrupted upgrade is stopped, and the upgrade goes on.
+2. Start the cluster isolated: on a new private socket directory, with an ``hba_file`` that admits only
+   the bootstrap superuser. No service role can authenticate to it.
+3. Apply the pending migrations as the bootstrap superuser (resuming an interrupted one), then check the
+   registry is exactly this code's.
+4. Stop that server, verify it stopped, and print the report. A failure after step 1 also stops and
+   verifies the server it started or tried to start, and reports its stage; the registry keeps the
+   progress, and running the command again recovers.
 """
 from __future__ import annotations
 
@@ -116,23 +123,79 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
     return path
 
 
-def upgrade(cfg: config.Config) -> migrate.Report:
-    """``upms upgrade``: migrate this instance's database offline (M6); see the module text."""
+def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
+    """``upms upgrade``: migrate this instance's database on an isolated server (contract 0.2);
+    see the module text."""
+    import shutil
+    import tempfile
     from contextlib import ExitStack
 
-    from .daemon import pg_running, pg_start, pg_stop, runtime_lock
+    from psycopg.conninfo import make_conninfo
 
+    from .daemon import pg_listening_socket, pg_running, pg_start_maintenance, pg_stop, runtime_lock
+
+    hit = hook or (lambda name: None)
+    user = getpass.getuser()
     with ExitStack() as stack:
+        # Admission (M2): the host lock and the cluster's run state only; nothing written yet.
         try:
-            stack.enter_context(runtime_lock(cfg))       # no upmsd serves, or starts, meanwhile
+            stack.enter_context(runtime_lock(cfg))
         except UpmsError as error:
             if error.fields.get("reason") != "instance_running":
                 raise
-            raise UpmsError("unsupported_in_slice", reason="instance_serving") from None
-        if not pg_running(cfg):
-            pg_start(cfg)
-            stack.callback(pg_stop, cfg)
-        return migrate.migrate(cfg.super_conninfo(getpass.getuser()))
+            raise UpmsError("unsupported_in_slice", reason="instance_busy") from None
+        if pg_running(cfg, timeout=UPGRADE_STATUS_SECONDS):
+            if pg_listening_socket(cfg) == cfg.pg_socket_dir:
+                raise UpmsError("unsupported_in_slice", reason="cluster_running")
+            leftover = pg_listening_socket(cfg)
+            pg_stop(cfg)                                    # an interrupted upgrade's server (M7)
+            if pg_running(cfg, timeout=UPGRADE_STATUS_SECONDS):
+                raise UpmsError("unsupported_in_slice", reason="maintenance_server_running")
+            if (leftover and os.path.dirname(leftover) == os.path.dirname(cfg.socket)
+                    and os.path.basename(leftover).startswith("upgrade-")):
+                shutil.rmtree(leftover, ignore_errors=True)  # its private socket directory
+        stage = "start"
+        try:
+            # The runtime directory is the owner's, mode 0700 (checked by runtime_lock).
+            socket_dir = tempfile.mkdtemp(prefix="upgrade-", dir=os.path.dirname(cfg.socket))
+            stack.callback(shutil.rmtree, socket_dir, ignore_errors=True)
+            stack.callback(_stop_maintenance, cfg, socket_dir)   # a failed start may have started it
+            pg_start_maintenance(cfg, socket_dir, user)
+            hit("upgrade.after_maintenance_start")
+            conninfo = make_conninfo(host=socket_dir, dbname=cfg.database, user=user, connect_timeout=10)
+            stage = "migrate"
+            report = migrate.migrate(conninfo, hook=hook)
+            stage = "validate"
+            with psycopg.connect(conninfo, autocommit=True) as c:
+                migrate.require_current(c)              # publication only on this code's registry (M3)
+            hit("upgrade.after_validation")
+            stage = "stop"
+            stack.close()                               # stop it and verify, before reporting (M3)
+        except UpmsError as error:
+            error.fields.setdefault("stage", stage)
+            raise
+        except (OSError, subprocess.SubprocessError, psycopg.Error) as error:
+            # Typed, content-free: the stage reached and the failure's class only (M3).
+            raise UpmsError("schema_unsupported", reason="upgrade_interrupted", stage=stage,
+                            cause=type(error).__name__) from None
+    return report
+
+
+UPGRADE_STATUS_SECONDS = 30
+
+
+def _stop_maintenance(cfg: config.Config, socket_dir: str) -> None:
+    """Stop the upgrade's own server and verify it stopped (M3). A server on any other socket is
+    not this upgrade's and is left alone."""
+    from .daemon import pg_listening_socket, pg_running, pg_stop
+
+    if not pg_running(cfg, timeout=UPGRADE_STATUS_SECONDS):
+        return
+    if pg_listening_socket(cfg) != socket_dir:
+        raise UpmsError("unsupported_in_slice", reason="cluster_running")
+    pg_stop(cfg)
+    if pg_running(cfg, timeout=UPGRADE_STATUS_SECONDS):
+        raise UpmsError("unsupported_in_slice", reason="maintenance_server_running")
 
 
 def _bootstrap(path: str, quota_bytes: int) -> None:
@@ -629,10 +692,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"upms: invalid configuration: {e}", file=sys.stderr)
         return 2
     if a.cmd == "upgrade":
+        hook = None
+        if armed := os.environ.get("UPMS_TEST_FAILPOINTS"):
+            from .delivery import Failpoints
+
+            hook = Failpoints.parse(armed, log=lambda name: print(f"upms: failpoint {name}", file=sys.stderr,
+                                                                  flush=True)).hit
         try:
-            report = upgrade(cfg)
+            report = upgrade(cfg, hook=hook)
         except UpmsError as error:
-            print(f"upms: upgrade refused: {json.dumps(error.to_dict(), sort_keys=True)}", file=sys.stderr)
+            verb = "failed" if "stage" in error.fields else "refused"
+            print(f"upms: upgrade {verb}: {json.dumps(error.to_dict(), sort_keys=True)}", file=sys.stderr)
             return 3
         except (OSError, RuntimeError, subprocess.SubprocessError, psycopg.Error) as error:
             print(f"upms: upgrade failed: {type(error).__name__}", file=sys.stderr)
