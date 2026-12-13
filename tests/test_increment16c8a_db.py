@@ -911,14 +911,18 @@ class StorageBoundaries(SearchCase):
                    vector.tobytes())
         model = self.model_binding.get()
         stderr = io.StringIO()
-        with redirect_stderr(stderr), patch.object(model, "passage", return_value=vector):
+        # S-9 is about storage, not latency: under the write tap every process is traced and the
+        # overview's 0.2 s scan deadline would serve its designed partial page (tap13).
+        with redirect_stderr(stderr), patch.object(model, "passage", return_value=vector), \
+                patch.object(overview, "SCAN_SECONDS", 30):
             revision = self.capture_text(f"部署 {marker} deployment `ZirconKernel`.")
             write_tap.register(revision)        # its diagnostics oracle below; under the S-9 tap too
             self.build()
             self.build(tier="A")
             self.inst.projection.drain_ready(128)
             lines = self.hub(level="L0", detail="excerpt")
-            self.assertIn(marker, json.dumps(lines))
+            # The page is not printed on failure: it carries the registered handle (a diagnostic hit).
+            self.assertTrue(marker in json.dumps(lines), "the hub page lacks the marker")
             self.assertEqual(self.sql("SELECT count(*) FROM serving.hub_line WHERE handle=%s", (revision,)), [(1,)])
             self.assertTrue(any(locator.revision == revision and value.tobytes() == vector.tobytes()
                                 for locator, value in self.rows(embedding.SERVED, physical=True)))

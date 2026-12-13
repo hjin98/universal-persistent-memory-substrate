@@ -1,0 +1,8 @@
+{
+ "c16cm6_tap_probe_child_trusted": {
+  "class": "tests.test_write_tap.TrustedRegistration",
+  "kind": "FAIL",
+  "exc": "^AssertionError: '\\d+' != '\\d+'",
+  "where": "test_write_tap.py:615"
+ }
+}

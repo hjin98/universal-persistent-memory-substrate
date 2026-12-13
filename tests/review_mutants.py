@@ -9000,6 +9000,9 @@ MUTANTS += [
 # The write tap's rules added for F-S16CM6-07 and -08 (file-class allowance with its counter and
 # qualification, registrant retirement, no raw line kept past its record).
 MUTANTS += [
+    ("c16cm6_tap_probe_child_trusted", "S-9 a fork of the tracer that runs nothing is not the traced command", _TAP,
+     [('        kids = {kid for kid in kids if _cmdline(kid) not in (None, b"", own)}\n', "")],
+     ["test_a_fork_of_the_tracer_that_runs_nothing_is_not_the_traced_command"]),
     ("c16cm6_tap_allowed_uncounted", "S-9 each allowed storage occurrence is counted by file class", _TAP,
      [("            if storage and any(ident in joined for ident in self.allowed):", "            if False:")],
      ["test_one_value_is_exempt_only_at_its_allowed_destinations", "test_the_allowed_key_occurrence_passes"]),

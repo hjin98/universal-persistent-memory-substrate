@@ -598,6 +598,27 @@ class TrustedRegistration(unittest.TestCase):
             parent.stdout.close()
         self.assertIsNone(write_tap.root_tracee(parent.pid, timeout=0.05))          # gone
 
+    def test_a_fork_of_the_tracer_that_runs_nothing_is_not_the_traced_command(self):
+        """tap13: strace's startup probe children are forks that never execute a command; the first
+        child seen alone must not be taken for the traced command."""
+        import subprocess
+        import sys
+        parent = subprocess.Popen(
+            [sys.executable, "-I", "-c", "import os, subprocess, sys, time\n"
+             "if os.fork() == 0:\n    time.sleep(3); os._exit(0)\n"
+             "time.sleep(1)\n"
+             "child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'])\n"
+             "print(child.pid, flush=True); child.wait()"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            trusted = write_tap.root_tracee(parent.pid, timeout=10)  # only the probe-like fork for 1 s
+            self.assertEqual(trusted, parent.stdout.readline().strip())
+        finally:
+            for pid in write_tap._children(parent.pid):
+                write_tap.os.kill(pid, write_tap.signal.SIGKILL)
+            parent.wait()
+            parent.stdout.close()
+
 
 class StorageAllowance(unittest.TestCase):
     """F-S16CM5-06: the database exemption is typed and placed. A registered revision handle may occur
