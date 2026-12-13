@@ -81,7 +81,7 @@ class Failpoints:
              "capture.after_stage", "capture.after_commit_before_rename",
              "log.before_local_append", "log.after_local_append", "log.before_offsite_send",
              "log.drop_offsite_ack", "log.after_offsite_ack", "commit.before_decision",
-             "barrier.before_ack", "migration.mid_batch", "upgrade.after_maintenance_start", "upgrade.after_validation", "restore.before_log_apply",
+             "barrier.before_ack", "migration.mid_batch", "upgrade.after_launch_record", "upgrade.after_maintenance_start", "upgrade.after_validation", "restore.before_log_apply",
              "archive.after_snapshot", "archive.mid_upload", "archive.after_partial", "archive.after_move", "archive.after_record",
              "archive.before_old_delete", "shutdown.before_archive", "reconcile.mid_scan",
              "redact.after_stage", "commit.mid_canonical_transaction",

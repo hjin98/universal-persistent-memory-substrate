@@ -1,5 +1,6 @@
 """Serving admission and fail-stop in process (D4 §5.4; the migration and serving contract,
-proposal 0.2, M2, M4 to M6; Sol's reviews F-S16CM3-01, F-S16CM4-01, F-S16CM5-04 and -05).
+proposals 0.2 and 0.3, M2, M4 to M6; Sol's reviews F-S16CM3-01, F-S16CM4-01, F-S16CM5-04 and -05,
+F-S16CM6-04 and -05).
 
 Under 0.2 an upgrade migrates only on an isolated server, after a verified stop, so exclusion is
 tested with processes (``test_migration_contract.py``). These tests drive the in-process parts: a
@@ -28,6 +29,7 @@ from unittest.mock import patch
 import psycopg
 
 from upms import daemon, protocol, worker
+from upms import release as release_module
 from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
@@ -56,12 +58,18 @@ class ServingExclusion(BatchFixture):
         self.sql("GRANT USAGE ON SCHEMA upms_migration TO upms_worker")
         self.sql("DROP TABLE IF EXISTS upms_meta.fixture_exclusion")
         self.sql("DELETE FROM upms_migration.record WHERE version > %s", (migrate.CODE_VERSION,))
+        try:
+            self.inst.require_serving(registry=False)   # a loss no check found yet is found here
+            healthy = True
+        except UpmsError:
+            healthy = False
         self.inst.fenced.clear()                   # test only: the next test serves a fresh session
         if self.inst.committer._lock_conn is None:
             self.inst.committer.acquire()
-        if self.inst._serving is None or self.inst._serving.closed:
+        if not healthy:
             with self.inst._serving_mutex:
                 self.inst._serving = None
+                self.inst._serving_state = "never_held"
             self.inst.hold_serving()
 
     def registry(self):
@@ -185,14 +193,23 @@ class ServingExclusion(BatchFixture):
     def test_a_transaction_begun_before_the_loss_ends_on_its_own_session(self):
         revision = self.direct("Synthetic post-fence witness.")
         committer = self.inst.committer
-        begin = committer._begin
+        begin, commit = committer._begin, release_module.commit
         pause = _Pause(thread_only=True)
+        releasing = threading.local()
+
+        def release_commit(*args, **kwargs):
+            releasing.on = True
+            try:
+                return commit(*args, **kwargs)
+            finally:
+                releasing.on = False
 
         def paused(conn):
             out = begin(conn)
-            pause.hold()                           # past the fence check, transaction open
+            if getattr(releasing, "on", False):
+                pause.hold()                       # the release's own transaction, past its begin check
             return out
-        with patch.object(committer, "_begin", paused):
+        with patch.object(committer, "_begin", paused), patch.object(release_module, "commit", release_commit):
             thread, result = self.paused_request("expand", {"revision": revision, "detail": "full"}, pause)
             try:
                 self.terminate_guard()
@@ -200,7 +217,71 @@ class ServingExclusion(BatchFixture):
                 pause.release()
                 thread.join(PAUSE_SECONDS)
         self.assertFalse(thread.is_alive())
+        # Its begin check passed before the loss: it commits on its own session and its reply is
+        # sent, content and committed release right included (contract 0.3, M5).
+        self.assert_released(result["reply"], "Synthetic post-fence witness.")
         self.assertEqual(self.call(self.mcp, "expand", revision=revision)["error"], "fenced")
+
+    def assert_released(self, reply, text):
+        self.assertIn("result", reply, reply)
+        self.assertIn(text, json.dumps(reply))
+        right = reply["result"]["right_id"]
+        self.assertEqual(self.sql("SELECT state FROM canonical.release_right WHERE right_id = %s", (right,)),
+                         [("committed",)])
+
+    def held_at(self, name, op, args):
+        """``op`` on the agent connection in a thread, held at the failpoint ``name``."""
+        failpoints = self.inst.delivery.failpoints        # the fixture replaces the instance's own
+        self.addCleanup(failpoints._released[name].clear)
+        result = {}
+        with patch.dict(failpoints.armed, {name: "hold"}):
+            thread = threading.Thread(target=lambda: result.update(reply=self.call(self.mcp, op, **args)))
+            thread.start()
+            deadline = time.monotonic() + PAUSE_SECONDS
+            while name not in failpoints.fired:
+                self.assertLess(time.monotonic(), deadline, f"the request never reached {name}")
+                time.sleep(0.01)
+            try:
+                self.terminate_guard()
+            finally:
+                failpoints.release(name)
+                thread.join(PAUSE_SECONDS)
+        self.assertFalse(thread.is_alive())
+        return result["reply"]
+
+    def test_a_release_whose_transaction_begins_after_the_loss_is_refused_before_commit(self):
+        """Loss at the pre-release-commit point: the release transaction's begin check comes after the
+        loss, so it is refused, ``release_unavailable`` and no content (M5)."""
+        revision = self.direct("Synthetic pre-commit witness.")
+        reply = self.held_at("release.before_commit", "expand", {"revision": revision, "detail": "full"})
+        self.assertEqual({k: v for k, v in reply.items() if k != "id"}, {"error": "release_unavailable"})
+        self.assertNotIn("Synthetic pre-commit witness.", json.dumps(reply))
+        self.assertTrue(self.inst.fenced.is_set())
+
+    def test_a_release_committed_before_the_loss_is_sent(self):
+        """Loss at the pre-send point: the release committed on the admitted server, so its reply is
+        sent under the unchanged release-right rules (M5)."""
+        revision = self.direct("Synthetic pre-send witness.")
+        reply = self.held_at("release.after_commit_before_send", "expand", {"revision": revision, "detail": "full"})
+        self.assert_released(reply, "Synthetic pre-send witness.")
+        # Nothing checked the session after the loss; the next checked frame finds it, then ``ping``.
+        self.assertEqual(self.call(self.mcp, "get_overview", level="L0", detail="index")["error"], "fenced")
+        self.assertEqual(self.call(self.mcp, "ping")["error"], "fenced")
+
+    def test_a_request_whose_server_went_away_gets_a_typed_answer_on_its_live_connection(self):
+        """The server is gone under an admitted request (its session fails): the answer is typed and
+        the connection stays (contract 0.3, M5): ``release_unavailable`` to an agent, ``fenced``
+        otherwise. EOF only when the daemon exits."""
+        def gone(conn, args):
+            self.terminate_guard()
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+        cli = self.connection("cli")
+        allowed, _ = daemon.OPERATIONS["expand"]
+        with patch.dict(daemon.OPERATIONS, {"expand": (allowed, gone)}):
+            reply = self.d.dispatch(self.mcp, {"id": 3, "op": "expand", "args": {"revision": new_id()}})
+        self.assertEqual(reply, {"id": 3, "error": "release_unavailable"})
+        self.assertEqual(self.d.dispatch(self.mcp, {"id": 4, "op": "ping", "args": {}}), {"id": 4, "error": "fenced"})
+        self.assertEqual(self.d.dispatch(cli, {"id": 5, "op": "status", "args": {}}), {"id": 5, "error": "fenced"})
 
     # ------------------------------------------------------------------ paths before admission
     def test_hostcheck_and_hello_read_nothing_canonical_under_an_incompatible_registry(self):
@@ -256,6 +337,35 @@ class ServingExclusion(BatchFixture):
                 reopen()
             self.assertEqual(again.exception.code, "fenced")
         self.assertEqual(self.call(self.mcp, "expand", revision=revision)["error"], "fenced")
+
+    def test_the_fence_answers_first_for_every_decoded_frame(self):
+        """F-S16CM6-04: once fenced, no earlier answer: an unknown operation, a transmitter not allowed,
+        a malformed argument shape, and a quiescing daemon all answer ``fenced`` (contract 0.3, M5)."""
+        cli = self.connection("cli")
+        self.terminate_guard()
+        self.assertEqual(self.call(self.mcp, "get_overview", level="L0", detail="index")["error"], "fenced")
+        frames = ((self.mcp, {"id": 1, "op": "no_such_operation", "args": {}}),
+                  (self.mcp, {"id": 2, "op": "config_apply", "args": {}}),
+                  (self.mcp, {"id": 3, "op": "expand", "args": []}),
+                  (cli, {"id": 4, "op": "status", "args": {}, "extra": 1}))
+        for conn, frame in frames:
+            with self.subTest(op=frame["op"]):
+                self.assertEqual(conn.handle(frame), {"id": frame["id"], "error": "fenced"})
+                self.assertEqual(self.d.dispatch(conn, frame), {"id": frame["id"], "error": "fenced"})
+        with patch.object(self.d, "_quiescing", True):
+            self.assertEqual(self.d.dispatch(cli, {"id": 6, "op": "status", "args": {}}), {"id": 6, "error": "fenced"})
+
+    def test_a_held_session_found_closed_at_start_is_lost_not_replaced(self):
+        """F-S16CM6-04: ``start()`` with a held session already closed fences; it never opens another."""
+        old = self.inst._serving
+        old.close()
+        with patch.object(migrate, "serve", side_effect=AssertionError("reopened")):
+            with self.assertRaises(UpmsError) as started:
+                self.inst.start()
+        self.assertEqual(started.exception.code, "fenced")
+        self.assertTrue(self.inst.fenced.is_set())
+        self.assertIs(self.inst._serving, old)
+        self.assertEqual(self.inst._serving_state, "lost")
 
     def test_a_closed_serving_session_fences_and_a_released_one_does_not(self):
         """F-S16CM5-04: one sticky transition, however the loss is found."""

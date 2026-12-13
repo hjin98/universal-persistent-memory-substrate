@@ -32,16 +32,20 @@ Only counters are printed; no traced byte is stored. The scan fails closed:
   process (the tracer's direct child, ``root_tracee``), to the null device, with its full length
   returned; any other write starting with its prefix, a descendant's included, fails the run and is
   scanned like every write. Each fixture must make exactly its declared registrations, each with its
-  declared identifier types and count (``REGISTRATIONS``, F-S16CM5-06). Registered identifiers are
-  sought in every file write: writes made before the fixture's registrations are complete are held and
-  scanned when they are (F-S16CM4-05). The one exception is typed and placed: a registered public
-  revision handle may occur in a ``postgres`` write to a relation or WAL file of a data directory whose
+  declared identifier types and count (``REGISTRATIONS``, F-S16CM5-06). The registrant is retired
+  when the trace reports its process exited or killed, so a later task reusing its PID cannot
+  register (F-S16CM6-07). Registered identifiers are sought in every file write: writes made before
+  the fixture's registrations are complete are held and scanned when they are (F-S16CM4-05). The one
+  exception is typed and placed at file-class granularity: a registered public revision handle may
+  occur in a ``postgres`` write to a relation's main fork or a WAL file of a data directory whose
   lock file that role wrote in the trace (``STORAGE_KEY_TYPES``); the same bytes in any other file,
-  or written by any other command, are a hit;
+  or written by any other command, are a hit. Which relation, row or column holds the handle is not
+  visible in the trace; each allowed occurrence is counted by file class (``allowed_key_writes``);
 - every marker and identifier is also sought in its lower-case forms;
 - what the observer holds between lines (diagnostics, file writes awaiting registration, per-stream
   tails and unfinished calls' text) is capped together at ``RETAIN_CAP``, and one line's text at
-  ``LINE_CAP``, beyond which the run fails; held bytes are kept in byte arrays zeroed on release;
+  ``LINE_CAP``, beyond which the run fails; held bytes are kept in byte arrays zeroed on release; the
+  raw line and the decoded command name are dropped when their line is recorded (F-S16CM6-08);
 - the tracer's standard error must drain completely after the traced command ends, or the run fails;
 - a line without a ``-Y`` command name fails the run.
 
@@ -126,7 +130,12 @@ NULL_DEVICE = ("/dev/null", "char 1:3")
 # and is not parsed. Every decode and join buffer is built from one such text: a decoded buffer is at
 # most LINE_CAP // 4 bytes (each byte is printed as four characters, ``\xNN``) and a scan window at
 # most that plus one tail. The tracer's standard error is read in lines of at most TRACER_LINE_CAP
-# bytes; a longer one is discarded past its prefix.
+# bytes; a longer one is discarded past its prefix. Those per-line working allocations (the raw line,
+# a resumed call's joined text, decoded buffers and scan windows) are bounded by LINE_CAP but not
+# counted in RETAIN_CAP: each lives only while its line is recorded, and the observer drops its
+# reference to the raw line, the decoded command name and the role when the record ends
+# (F-S16CM6-08). Text strings are immutable, so dropping one releases it to the allocator, which
+# does not erase it.
 RETAIN_CAP = 64 << 20
 LINE_CAP = (64 << 20) + (1 << 20)
 TRACER_LINE_CAP = 64 << 10
@@ -147,17 +156,23 @@ ROLE_NAMES = frozenset(("postgres", "pg_ctl", "initdb", "pg_dump", "pg_restore",
 _PYTHON = re.compile(r"python3?(?:\.\d+)?")
 # The one typed allowance for registered identifiers (F-S16CM5-06): a public revision handle is stored
 # as a text key, so it may occur in the database's own storage, and only there. It is exempt only in
-# a write by a ``postgres`` process to a relation file (any fork or segment, under base/<database>/ or
-# global/) or a WAL segment (or the temporary file PostgreSQL zero-fills and renames into one) of a
-# data directory where a ``postgres`` process wrote its lock file (``postmaster.pid``) in this trace.
-# The same bytes anywhere else are a hit: a temporary relation, a spill file under base/pgsql_tmp,
-# the server log, statistics, a dump or backup, or any write by another command. An identifier of any
+# a write by a ``postgres`` process to a relation's main fork (any segment, under base/<database>/)
+# or a WAL segment (or the temporary file PostgreSQL fills and renames into one) of a data directory
+# where a ``postgres`` process wrote its lock file (``postmaster.pid``) in this trace. The same bytes
+# anywhere else are a hit: a free-space, visibility or init fork and a shared catalog under global/
+# (none holds a table's row data), a temporary relation, a spill file under base/pgsql_tmp, the
+# server log, statistics, a dump or backup, or any write by another command. An identifier of any
 # other type has no allowance. Declared markers are sought in every write.
+# The binding is a file class, not a key occurrence (F-S16CM6-07): a relation file is named by its
+# relfilenode, so the trace cannot tell the relation, row or column that holds the handle; a handle
+# persisted in an unrelated table of the same database is exempt here and needs the fixture's own
+# relation and field check. Each write in which an allowed handle occurs is counted by its file class
+# (``allowed_key_writes``: ``relation`` or ``wal``), so a run shows whether the allowance was used.
 STORAGE_KEY_TYPES = frozenset(("revision",))
 STORAGE_ROLE = "postgres"
 LOCK_FILE = "postmaster.pid"
-_STORAGE = re.compile(r"(?P<data>/.+)/(?:(?:base/\d+|global)/\d+(?:_fsm|_vm|_init)?(?:\.\d+)?"
-                      r"|pg_wal/(?:[0-9A-F]{24}|xlogtemp\.\d+))")
+_STORAGE = re.compile(r"(?P<data>/.+)/(?:base/\d+/\d+(?:\.\d+)?"
+                      r"|(?P<wal>pg_wal/(?:[0-9A-F]{24}|xlogtemp\.\d+)))")
 # The repository's marker spellings: a whitespace-free literal of one of these shapes in a traced
 # fixture's source must be in that fixture's inventory.
 MARKER_SHAPE = re.compile(r"^(?:Synthetic[A-Z][A-Za-z]+|S6C[A-Z]\w+|\w*Fixture\w*_s6c|\w+_47|"
@@ -335,6 +350,12 @@ def destination(path):
     return "unknown"
 
 
+def storage_class(path):
+    """The file class of a storage path for ``allowed_key_writes``: ``wal`` or ``relation``."""
+    m = _STORAGE.fullmatch(path)
+    return "wal" if m is not None and m["wal"] else "relation"
+
+
 def register(*identifiers):
     """Under the tap, name identifiers a fixture generated at run time; outside it, nothing.
 
@@ -367,13 +388,14 @@ class Scan:
     ``None`` (unit and qualification controls) accepts any number of untyped registrations, which
     have no storage allowance, and holds every file write until ``finish``. ``trusted`` is the PID
     (as strace prints it) of the only process whose registration is accepted (``root_tracee``);
-    ``None`` accepts none."""
+    ``None`` accepts none. It is retired when the trace reports that process exited or killed."""
 
     def __init__(self, markers, registrations=None, trusted=None):
         self.markers = forms(markers)
         self.expected = registrations
         self.trusted = trusted
-        self.identifiers = self.unexempt = ()
+        self.identifiers = self.unexempt = self.allowed = ()
+        self.allowed_keys = collections.Counter()      # writes in storage holding an allowed handle
         self.overlap = max(max(map(len, self.markers)), IDENT_MAX) - 1
         self.pending, self.pending_roles, self.tails, self.pids, self.data_dirs = {}, {}, {}, set(), set()
         self.samples = []      # (reason, summary) for the first failures of each kind, for the run log
@@ -400,8 +422,8 @@ class Scan:
             "signal_lines", "core_signal_deaths", "unknown_roles", "missing_commands", "diagnostic_writes",
             "diagnostic_bytes", "incomplete_diagnostics", "diagnostic_hits", "registrations",
             "malformed_registrations", "registration_mismatch", "registered_identifiers", "storage_writes",
-            "retained_bytes_peak", "retention_overflow", "line_chars_peak", "line_overflow",
-            "drain_incomplete"), 0)
+            "storage_writes_unscanned", "retained_bytes_peak", "retention_overflow", "line_chars_peak",
+            "line_overflow", "drain_incomplete"), 0)
 
     @property
     def retaining(self):
@@ -446,6 +468,17 @@ class Scan:
         self._odd("line_overflow", "line cap", "")
 
     def feed(self, line):
+        """Record one trace line. Its raw text, decoded command name and role are dropped when the
+        record ends, whatever it found, so no line outlives its record (F-S16CM6-08)."""
+        try:
+            self._record(line)
+        finally:
+            self._forget()
+
+    def _forget(self):
+        self.line, self.comm, self.role = "", None, None
+
+    def _record(self, line):
         line = line.rstrip("\n")
         if len(line) > LINE_CAP:
             self.overlong()
@@ -483,6 +516,11 @@ class Scan:
                 self.ends_by_command[f"{self.role} {end[0]}{' ' + end[2] if end[0] == 'killed' else ''}"] += 1
                 if end[0] == "killed" and (end[2] in CORE_SIGNALS or "core dumped" in life[1]):
                     self._odd("core_signal_deaths", "core signal", line)
+            # The registrant's process has ended (or its end is unrecognised): a later task that
+            # reuses its PID cannot register (F-S16CM6-07). An execve by another of its threads does
+            # not end it.
+            if pid == self.trusted and (life is None or not life[1].startswith("superseded")):
+                self.trusted = None
             for key in [k for k in self.tails if k[0] == pid]:
                 _zero((self._drop_tail(key),))
             return
@@ -551,6 +589,7 @@ class Scan:
         self.exempt.update(v for v, kind in zip(values, types) if kind in STORAGE_KEY_TYPES)
         self.identifiers = forms(self.registered)
         self.unexempt = forms(self.registered - self.exempt)
+        self.allowed = forms(self.exempt)
         if not self.retaining:
             self._release()
         return True
@@ -616,9 +655,13 @@ class Scan:
         if self.retaining:
             if self.hold_storage or not storage:
                 self._hold(self.retained[(*key, storage)], data)
+            else:       # neither held nor scanned for identifiers: no allowed occurrence is counted
+                self.c["storage_writes_unscanned"] += 1
         else:
             needles = self.unexempt if storage else self.identifiers
             self.c["identifier_hits"] += any(ident in joined for ident in needles)
+            if storage and any(ident in joined for ident in self.allowed):
+                self.allowed_keys[storage_class(path)] += 1
         tail = joined[-self.overlap:]
         if self._admit(len(tail)):
             self.tails[key] = tail
@@ -629,9 +672,11 @@ class Scan:
     def _release(self):
         """Scan the held file writes for every registered identifier (those in cluster storage for
         identifiers without the storage allowance), then zero and drop them."""
-        for (_pid, _path, storage), stream in self.retained.items():
+        for (_pid, path, storage), stream in self.retained.items():
             needles = self.unexempt if storage else self.identifiers
             self.c["identifier_hits"] += any(ident in stream for ident in needles)
+            if storage and any(ident in stream for ident in self.allowed):
+                self.allowed_keys[storage_class(path)] += 1
             self.held -= len(stream)
         _zero(self.retained.values())
         self.retained.clear()
@@ -700,6 +745,11 @@ class Scan:
         self.diagnostics.clear()
         self.tails.clear()
         self.held = 0
+        # No raw line, decoded command name or role survives finish (F-S16CM6-08); ``commands`` keeps
+        # only their fixed roles.
+        self._forget()
+        self.seen.clear()
+        self.c["allowed_key_writes"] = dict(sorted(self.allowed_keys.items()))
         self.c["writer_processes"] = len(self.pids)
         self.c["writes_by_command"] = dict(sorted(self.by_command.items()))
         self.c["writes_by_path_class"] = dict(sorted(self.by_path.items()))

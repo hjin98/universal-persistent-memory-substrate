@@ -26,20 +26,25 @@ and key-store work runs in the core process (§3.1, §3.2; F-I8A-03).
    ``cli``; then exits.
 6. Stop the cluster. ``upmsd --config <file>`` starts it again.
 
-**``upms --config PATH upgrade``** (§5.4; the migration and serving contract, proposal 0.2, M1 to
-M3, M7, M8). With ``upmsd`` and every ``upms-worker`` stopped and the cluster stopped:
+**``upms --config PATH upgrade``** (§5.4; the migration and serving contract, proposal 0.3, M1 to
+M3, M7 to M9). With ``upmsd`` and every ``upms-worker`` stopped and the cluster stopped:
 
-1. Refuse at once, before writing anything, opening a database session or starting a server, when the
-   instance's runtime lock is held (``instance_busy``: ``upmsd``, a restore or another upgrade) or the
-   cluster runs on its service socket (``cluster_running``). A server left on a private socket by an
-   interrupted upgrade is stopped, and the upgrade goes on.
-2. Start the cluster isolated: on a new private socket directory, with an ``hba_file`` that admits only
-   the bootstrap superuser. No service role can authenticate to it.
-3. Apply the pending migrations as the bootstrap superuser (resuming an interrupted one), then check the
+1. Refuse at once, before opening a database session, starting or stopping a server, or writing anything
+   but the runtime lock's lease file: ``instance_busy`` (the runtime lock is held), ``cluster_running`` (a
+   server runs that no launch record owns, the service server or one still starting included),
+   ``cluster_status_unknown`` (``pg_ctl status`` gives no run state), ``synchronous_replica`` (the
+   configuration names a synchronous standby; M9) or ``configuration_unreadable``.
+2. A server owned by a launch record (an interrupted upgrade's) is stopped and the stop verified; a
+   verified-stopped attempt's private files and record are removed.
+3. Write the launch record, then start the cluster isolated: on a new private socket directory, with an
+   ``hba_file`` that admits only the bootstrap superuser. The record gains the server's PID and start
+   time.
+4. Apply the pending migrations as the bootstrap superuser (resuming an interrupted one), then check the
    registry is exactly this code's.
-4. Stop that server, verify it stopped, and print the report. A failure after step 1 also stops and
-   verifies the server it started or tried to start, and reports its stage; the registry keeps the
-   progress, and running the command again recovers.
+5. Stop that server, verify it stopped (``pg_ctl status`` 3 only), remove the private files and the
+   record, and print the report. A failure after step 1 stops only a server the record owns, removes the
+   private files only after a verified stop, and reports its stage with ``maintenance`` ``stopped`` or
+   ``unverified``; running the command again recovers.
 """
 from __future__ import annotations
 
@@ -124,43 +129,63 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
 
 
 def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
-    """``upms upgrade``: migrate this instance's database on an isolated server (contract 0.2);
-    see the module text."""
-    import shutil
+    """``upms upgrade``: migrate this instance's database on an isolated server it owns (contract
+    0.3); see the module text."""
     import tempfile
     from contextlib import ExitStack
 
     from psycopg.conninfo import make_conninfo
 
-    from .daemon import pg_listening_socket, pg_running, pg_start_maintenance, pg_stop, runtime_lock
+    from . import daemon as d
 
     hit = hook or (lambda name: None)
     user = getpass.getuser()
     with ExitStack() as stack:
-        # Admission (M2): the host lock and the cluster's run state only; nothing written yet.
+        # Admission (M2): the runtime lock, the run state, postmaster.pid, the launch record and the
+        # configuration files only. Nothing but the lease file is written before this decides.
         try:
-            stack.enter_context(runtime_lock(cfg))
+            stack.enter_context(d.runtime_lock(cfg))
         except UpmsError as error:
             if error.fields.get("reason") != "instance_running":
                 raise
             raise UpmsError("unsupported_in_slice", reason="instance_busy") from None
-        if pg_running(cfg, timeout=UPGRADE_STATUS_SECONDS):
-            if pg_listening_socket(cfg) == cfg.pg_socket_dir:
+        record = d.read_launch_record(cfg)
+        owned = False
+        if d.pg_status(cfg, timeout=UPGRADE_STATUS_SECONDS) == "running":
+            if not d.owns_server(cfg, record, d.postmaster_identity(cfg)):
                 raise UpmsError("unsupported_in_slice", reason="cluster_running")
-            leftover = pg_listening_socket(cfg)
-            pg_stop(cfg)                                    # an interrupted upgrade's server (M7)
-            if pg_running(cfg, timeout=UPGRADE_STATUS_SECONDS):
-                raise UpmsError("unsupported_in_slice", reason="maintenance_server_running")
-            if (leftover and os.path.dirname(leftover) == os.path.dirname(cfg.socket)
-                    and os.path.basename(leftover).startswith("upgrade-")):
-                shutil.rmtree(leftover, ignore_errors=True)  # its private socket directory
-        stage = "start"
+            owned = True                                     # an interrupted upgrade's server (M7)
+        if d.pg_config_value(cfg, "synchronous_standby_names").strip("'\" "):
+            raise UpmsError("unsupported_in_slice", reason="synchronous_replica")      # M9
+        port = d.pg_config_value(cfg, "port")
+        runtime = os.path.dirname(cfg.socket)
+        # The private socket's path, ``<runtime>/upgrade-XXXXXXXX/.s.PGSQL.<port>``, within the limit.
+        if len(os.fsencode(os.path.join(runtime, "upgrade-" + "x" * 8, f".s.PGSQL.{port}"))) > UNIX_PATH_MAX:
+            raise UpmsError("unsupported_in_slice", reason="socket_path")
+
+        stage, launched = "recover", record is not None
         try:
+            if owned and not d.pg_stop_verified(cfg):
+                raise UpmsError("schema_unsupported", reason="upgrade_interrupted", stage=stage,
+                                maintenance="unverified")
+            if record is not None:
+                _remove_private(cfg, record)                 # verified stopped: its files go, record last
+                launched = False
+            stage = "start"
             # The runtime directory is the owner's, mode 0700 (checked by runtime_lock).
-            socket_dir = tempfile.mkdtemp(prefix="upgrade-", dir=os.path.dirname(cfg.socket))
-            stack.callback(shutil.rmtree, socket_dir, ignore_errors=True)
-            stack.callback(_stop_maintenance, cfg, socket_dir)   # a failed start may have started it
-            pg_start_maintenance(cfg, socket_dir, user)
+            socket_dir = tempfile.mkdtemp(prefix="upgrade-", dir=runtime)
+            record = {"pg_data": os.path.realpath(cfg.pg_data), "socket_dir": socket_dir,
+                      "hba_file": os.path.join(socket_dir, "pg_hba.conf")}
+            d.write_launch_record(cfg, record)
+            launched = True
+            hit("upgrade.after_launch_record")
+            d.pg_start_maintenance(cfg, socket_dir, user)
+            ident = d.postmaster_identity(cfg)
+            if not d.owns_server(cfg, record, ident):
+                raise UpmsError("schema_unsupported", reason="upgrade_interrupted", stage=stage,
+                                maintenance="unverified")
+            record = {**record, "pid": ident["pid"], "start": ident["start"]}
+            d.write_launch_record(cfg, record)
             hit("upgrade.after_maintenance_start")
             conninfo = make_conninfo(host=socket_dir, dbname=cfg.database, user=user, connect_timeout=10)
             stage = "migrate"
@@ -170,32 +195,57 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
                 migrate.require_current(c)              # publication only on this code's registry (M3)
             hit("upgrade.after_validation")
             stage = "stop"
-            stack.close()                               # stop it and verify, before reporting (M3)
+            if not d.pg_stop_verified(cfg):
+                raise UpmsError("schema_unsupported", reason="upgrade_interrupted", stage=stage,
+                                maintenance="unverified")
+            _remove_private(cfg, record)
+            launched = False
         except UpmsError as error:
+            if launched and "maintenance" not in error.fields:
+                error.fields["maintenance"] = _stop_owned(cfg, record)
             error.fields.setdefault("stage", stage)
             raise
         except (OSError, subprocess.SubprocessError, psycopg.Error) as error:
-            # Typed, content-free: the stage reached and the failure's class only (M3).
+            # Typed, content-free: the stage reached, the server's state and the failure's class (M3).
+            maintenance = _stop_owned(cfg, record) if launched else "stopped"
             raise UpmsError("schema_unsupported", reason="upgrade_interrupted", stage=stage,
-                            cause=type(error).__name__) from None
+                            maintenance=maintenance, cause=type(error).__name__) from None
     return report
 
 
 UPGRADE_STATUS_SECONDS = 30
+UNIX_PATH_MAX = 107                 # sun_path holds 108 bytes, the terminating NUL included
 
 
-def _stop_maintenance(cfg: config.Config, socket_dir: str) -> None:
-    """Stop the upgrade's own server and verify it stopped (M3). A server on any other socket is
-    not this upgrade's and is left alone."""
-    from .daemon import pg_listening_socket, pg_running, pg_stop
+def _stop_owned(cfg: config.Config, record: dict | None) -> str:
+    """After a failure: stop the server only if the launch record owns it, and remove the attempt's
+    private files only after a verified stop (M3). ``stopped`` or ``unverified``."""
+    from . import daemon as d
 
-    if not pg_running(cfg, timeout=UPGRADE_STATUS_SECONDS):
-        return
-    if pg_listening_socket(cfg) != socket_dir:
-        raise UpmsError("unsupported_in_slice", reason="cluster_running")
-    pg_stop(cfg)
-    if pg_running(cfg, timeout=UPGRADE_STATUS_SECONDS):
-        raise UpmsError("unsupported_in_slice", reason="maintenance_server_running")
+    try:
+        if d.pg_status(cfg, timeout=UPGRADE_STATUS_SECONDS) == "running":
+            if not d.owns_server(cfg, record, d.postmaster_identity(cfg)):
+                return "unverified"                         # not proven ours: nothing is stopped
+            if not d.pg_stop_verified(cfg):
+                return "unverified"
+    except UpmsError:
+        return "unverified"
+    _remove_private(cfg, record)
+    return "stopped"
+
+
+def _remove_private(cfg: config.Config, record: dict | None) -> None:
+    """A verified-stopped attempt's private socket directory, then its launch record (M3). Only a
+    directory named ``upgrade-*`` directly under the runtime directory is removed."""
+    import shutil
+
+    from . import daemon as d
+
+    socket_dir = (record or {}).get("socket_dir")
+    if (isinstance(socket_dir, str) and os.path.dirname(socket_dir) == os.path.dirname(cfg.socket)
+            and os.path.basename(socket_dir).startswith("upgrade-")):
+        shutil.rmtree(socket_dir, ignore_errors=True)
+    d.remove_launch_record(cfg)
 
 
 def _bootstrap(path: str, quota_bytes: int) -> None:

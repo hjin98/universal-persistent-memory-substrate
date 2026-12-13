@@ -1,0 +1,261 @@
+{
+ "c16cm3_cm2_stale_past_fence": {
+  "class": "tests.test_increment16c8b_db.RetrievalCases",
+  "exc": "^AssertionError: '[^']+' unexpectedly found in \\[",
+  "kind": "FAIL",
+  "where": "test_increment16c8b_db.py:857"
+ },
+ "c16cm3_commit_checks_registry": {
+  "class": "tests.test_increment16c6c_db.RoundThreeTypedVoid",
+  "exc": "^AssertionError: 'release_unavailable' != 'schema_unsupported'",
+  "kind": "FAIL",
+  "where": "test_increment16c6c_db.py:2336"
+ },
+ "c16cm3_commit_fence_unchecked": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: UpmsError not raised$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:330"
+ },
+ "c16cm3_hello_unchecked": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: UpmsError not raised$",
+  "kind": "FAIL",
+  "subtest": "op='hello'",
+  "where": "test_serving_exclusion_db.py:304"
+ },
+ "c16cm3_hostcheck_before_serving_check": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: \\{'resul",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:297"
+ },
+ "c16cm3_lost_session_reconnects": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: \\{'resul",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:321"
+ },
+ "c16cm3_request_check_dropped": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: \\{'resul",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:297"
+ },
+ "c16cm4_fence_not_sticky": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: UpmsError not raised$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:336"
+ },
+ "c16cm4_fenced_exit_zero": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: 0 != 4$",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:222"
+ },
+ "c16cm4_watchdog_never_stops": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: False is not true$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:396"
+ },
+ "c16cm4_worker_guard_reconnects": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: Fenced not raised$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:139"
+ },
+ "c16cm5_closed_session_not_fenced": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: False is not true$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:382"
+ },
+ "c16cm5_daemon_enters_maintenance": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: 1 != 3\\b",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:302"
+ },
+ "c16cm5_fenced_hello_unauthenticated": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: \\{'error': 'unauthenticated'\\} != \\{'error': 'fenced'\\}",
+  "kind": "FAIL",
+  "subtest": "op='hello'",
+  "where": "test_serving_exclusion_db.py:328"
+ },
+ "c16cm5_leftover_server_refused": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: 3 != 0 : upms: upgrade failed:",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:143"
+ },
+ "c16cm5_maintenance_admits_service_roles": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: OperationalError not raised$",
+  "kind": "FAIL",
+  "subtest": "role='upms_core', socket='private'",
+  "where": "test_migration_contract.py:183"
+ },
+ "c16cm5_maintenance_on_service_socket": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: the upgrade never reached upgrade\\.after_maintenance_start:",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:84"
+ },
+ "c16cm5_migrator_waits": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: the migrator waited instead of refusing \\(M2\\)$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:123"
+ },
+ "c16cm5_once_reports_success": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: 0 != 4$",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:283"
+ },
+ "c16cm5_ping_unfenced": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: \\{'result': \\{'configured': True\\}\\} != \\{'error': 'fenced'\\}$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:321"
+ },
+ "c16cm5_registry_unreadable_untyped": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^psycopg\\.errors\\.InsufficientPrivilege\\b",
+  "kind": "ERROR",
+  "where": "test_serving_exclusion_db.py:164"
+ },
+ "c16cm5_release_is_a_loss": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: True is not false$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:375"
+ },
+ "c16cm5_startup_reason_hidden": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: 'startup_refused code=schema_unsupported reason=migration_pending' not found in",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:238"
+ },
+ "c16cm5_upgrade_ignores_runtime_lock": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: '\"reason\": \"instance_busy\"' not found in",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:158"
+ },
+ "c16cm5_worker_session_unchecked": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: Fenced not raised$",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:139"
+ },
+ "c16cm6_committed_release_withheld": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: 'result' not found in \\{'id': 7, 'error': '",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:226"
+ },
+ "c16cm6_daemon_ignores_record": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^subprocess\\.TimeoutExpired: Command",
+  "kind": "ERROR",
+  "subtest": "failpoint='upgrade\\.after_launch_record'",
+  "where": "test_migration_contract.py:107"
+ },
+ "c16cm6_lost_answer_fenced_for_agents": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: \\{'id': 3, 'error': 'fenced'\\} != \\{'id': 3, 'error': 'release_unavailable'\\}",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:282"
+ },
+ "c16cm6_lost_answer_untyped": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^psycopg\\.OperationalError: server closed the connection unexpectedly",
+  "kind": "ERROR",
+  "where": "test_serving_exclusion_db.py:277"
+ },
+ "c16cm6_owns_ignores_identity": {
+  "class": "tests.test_migration_contract.Ownership",
+  "exc": "^AssertionError: True is not false$",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:400"
+ },
+ "c16cm6_owns_ignores_socket": {
+  "class": "tests.test_migration_contract.Ownership",
+  "exc": "^AssertionError: True is not false$",
+  "kind": "FAIL",
+  "subtest": "'socket': '/run/upms/pg'",
+  "where": "test_migration_contract.py:399"
+ },
+ "c16cm6_owns_ignores_status": {
+  "class": "tests.test_migration_contract.Ownership",
+  "exc": "^AssertionError: True is not false$",
+  "kind": "FAIL",
+  "subtest": "'socket': '/run/upms/upgrade-abc', 'status': 'starting'",
+  "where": "test_migration_contract.py:399"
+ },
+ "c16cm6_private_removed_unverified": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^TypeError: 'NoneType' object is not subscriptable",
+  "kind": "ERROR",
+  "where": "test_migration_contract.py:355"
+ },
+ "c16cm6_quiescing_before_fence": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: \\{'id': 6, 'error': 'restore_incomplete', 'reason': 'replacing_instance'\\} != \\{'id': 6, 'error': 'fenced'\\}",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:356"
+ },
+ "c16cm6_record_not_written": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: unexpectedly None$",
+  "kind": "FAIL",
+  "subtest": "failpoint='upgrade\\.after_launch_record'",
+  "where": "test_migration_contract.py:368"
+ },
+ "c16cm6_server_left_running": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: True is not false$",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:145"
+ },
+ "c16cm6_socket_path_unchecked": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: UpmsError not raised$",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:377"
+ },
+ "c16cm6_start_closed_not_lost": {
+  "class": "tests.test_serving_exclusion_db.ServingExclusion",
+  "exc": "^AssertionError: False is not true",
+  "kind": "FAIL",
+  "where": "test_serving_exclusion_db.py:366"
+ },
+ "c16cm6_status_unknown_is_stopped": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: '\"reason\": \"cluster_status_unknown\"' not found in",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:289"
+ },
+ "c16cm6_stop_unverified_published": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: UpmsError not raised$",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:350"
+ },
+ "c16cm6_synchronous_replica_admitted": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^subprocess\\.TimeoutExpired: Command",
+  "kind": "ERROR",
+  "where": "test_migration_contract.py:72"
+ },
+ "c16cm6_unowned_server_stopped": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: 0 != 3\\b",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:167"
+ }
+}

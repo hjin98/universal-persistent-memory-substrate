@@ -57,6 +57,7 @@ import argparse
 import base64
 import binascii
 import fcntl
+import json
 import os
 import select
 import socket
@@ -177,6 +178,9 @@ class Instance:
         # upgrade can run while this process lives (it holds the runtime lock), so the session's
         # loss means the server went away, never that a migration ran under it.
         self._serving: psycopg.Connection | None = None
+        # never_held, held, released (ended on purpose) or lost (contract 0.3, M5). A session can be
+        # opened only from never_held or released; a held one found closed or failing is lost.
+        self._serving_state = "never_held"
         self._serving_mutex = threading.Lock()
         # The fence (M5): one sticky transition, set however the loss is found. From then on every
         # frame is answered ``fenced``, the instance is never admitted again (a restore's reopening
@@ -203,10 +207,10 @@ class Instance:
             if self.fenced.is_set():
                 raise UpmsError("fenced")
             conn = self._serving
-            if conn is None:
-                raise UpmsError("fenced")             # released (stopping) or never held
+            if self._serving_state != "held" or conn is None:
+                raise UpmsError("fenced")             # released (stopping) or never held: not a loss
             if conn.closed:
-                self.fenced.set()
+                self._lose()
                 raise UpmsError("fenced")
             try:
                 if registry:
@@ -214,18 +218,24 @@ class Instance:
                 else:
                     conn.execute("SELECT 1")
             except psycopg.Error:
-                self.fenced.set()
-                conn.close()
+                self._lose()
                 raise UpmsError("fenced") from None
+
+    def _lose(self) -> None:
+        """The serving session is lost: the sticky transition (M5). Called under the mutex."""
+        self._serving_state = "lost"
+        self.fenced.set()
+        if self._serving is not None:
+            self._serving.close()
 
     def start(self) -> None:
         if hasattr(self.committer, "label_model"):
             self.committer.label_model.get()
         # A start that left a restore pending keeps its serving session; the restore's opening
         # starts again under the same session (its registry checked once more by ``require_serving``).
-        held = self._serving is not None and not self._serving.closed
+        held = self._serving_state == "held"
         if held:
-            self.require_serving()
+            self.require_serving()                # a held session found closed is lost, never replaced
         else:
             self.hold_serving()
         try:
@@ -238,11 +248,14 @@ class Instance:
     def hold_serving(self) -> None:
         """§5.4 at admission (M4): open the serving session and check the registry on it."""
         with self._serving_mutex:
-            if self.fenced.is_set():
+            if self.fenced.is_set() or self._serving_state == "lost":
                 raise UpmsError("fenced")             # a fenced instance is never admitted again (M5)
-            if self._serving is not None and not self._serving.closed:
+            if self._serving_state == "held":
+                if self._serving is None or self._serving.closed:
+                    self._lose()                      # held and gone: lost, not reopened
                 raise UpmsError("fenced")             # one serving session per instance
             self._serving = migrate.serve(self.core_conninfo)
+            self._serving_state = "held"
 
     def release_serving(self) -> None:
         """End the serving session on purpose (the instance stops serving); not a fence."""
@@ -250,6 +263,8 @@ class Instance:
             if self._serving is not None:
                 self._serving.close()
                 self._serving = None
+            if self._serving_state == "held":
+                self._serving_state = "released"
 
     def _start(self) -> None:
         with psycopg.connect(self.core_conninfo, autocommit=True) as c:
@@ -533,6 +548,8 @@ class Connection:
         inst = self.daemon.instance
         restore_operation = op in ("restore_acknowledge", "restore_attest_continuity", "restore_resolve")
         try:
+            if inst.fenced.is_set():
+                raise UpmsError("fenced")             # before any other check (contract 0.3, M5)
             if not isinstance(op, str) or not isinstance(args, dict) or set(frame) - {"id", "op", "args"}:
                 raise UpmsError("plan_invalid", reason="frame")
             handler = OPERATIONS.get(op)
@@ -544,8 +561,6 @@ class Connection:
                     raise UpmsError("forbidden", reason="reauthentication_required")
                 raise UpmsError("forbidden", reason="transmitter")
             pending = self.daemon.instance.restore_pending
-            if inst.fenced.is_set():
-                raise UpmsError("fenced")             # every frame, ``ping`` included (M5)
             if op != "ping":
                 # An admitted connection is served only while the serving session is alive and the
                 # registry stays this code's (D4 §5.4: an unknown version is never read;
@@ -622,6 +637,16 @@ class Connection:
                     and (inst.restored or restore_operation)):
                 fields.update(copy="offsite", reason="unreachable")
             return {"id": rid, **fields}
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            # Database work of an admitted request failed. If the serving session is lost (the server
+            # went away), the answer is typed on this live connection (M5): an agent session gets
+            # ``release_unavailable`` (I-78), any other client ``fenced``. Otherwise, as before.
+            try:
+                inst.require_serving(registry=False)
+            except UpmsError:
+                if inst.fenced.is_set():
+                    return {"id": rid, "error": "release_unavailable" if self.transmitter_name == "mcp" else "fenced"}
+            raise
 
     # -------------------------------------------------- operations
     def op_ping(self, args: dict) -> dict:
@@ -1949,6 +1974,8 @@ class Daemon:
             self._quiescing = False
 
     def dispatch(self, conn, frame):
+        if self.instance.fenced.is_set():
+            return {"id": request_id(frame), "error": "fenced"}   # before quiescing (contract 0.3, M5)
         with self._admission:
             if self._quiescing:
                 return {"id": request_id(frame), "error": "restore_incomplete", "reason": "replacing_instance"}
@@ -2322,6 +2349,122 @@ def pg_listening_socket(cfg: config.Config) -> str | None:
 
 
 PG_CTL_SECONDS = 60
+PG_STATUS_SECONDS = 30
+
+
+def pg_status(cfg: config.Config, *, timeout: float = PG_STATUS_SECONDS) -> str:
+    """``running`` (``pg_ctl status`` 0) or ``stopped`` (3); any other exit, such as 4 for a data
+    directory that cannot be read, or no answer in time, is not a run state (contract 0.3, F8)."""
+    try:
+        r = subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "status"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise UpmsError("unsupported_in_slice", reason="cluster_status_unknown") from None
+    if r.returncode in (0, 3):
+        return "running" if r.returncode == 0 else "stopped"
+    raise UpmsError("unsupported_in_slice", reason="cluster_status_unknown")
+
+
+def postmaster_identity(cfg: config.Config) -> dict | None:
+    """The running server as ``postmaster.pid`` names it (F7): PID, data directory, start time,
+    first bound socket directory (empty until one is bound) and status. None without the file."""
+    try:
+        with open(os.path.join(cfg.pg_data, "postmaster.pid"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return None
+    field = (lambda i: lines[i].strip() if len(lines) > i else "")
+    return {"pid": field(0), "data": field(1), "start": field(2), "socket": field(4), "status": field(7)}
+
+
+LAUNCH_RECORD = "upgrade-launch.json"
+
+
+def _sync_directory(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_launch_record(cfg: config.Config) -> dict | None:
+    """An upgrade's launch record (contract 0.3, M3), or None. One that cannot be read is kept and
+    treated as present: nothing is owned by it, and ``upmsd`` refuses while it exists."""
+    try:
+        with open(os.path.join(cfg.data_dir, LAUNCH_RECORD), "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def write_launch_record(cfg: config.Config, record: dict) -> None:
+    """Replace the launch record durably: written, synced, renamed, and the directory synced."""
+    path = os.path.join(cfg.data_dir, LAUNCH_RECORD)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(record, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".tmp", path)
+    _sync_directory(cfg.data_dir)
+
+
+def remove_launch_record(cfg: config.Config) -> None:
+    try:
+        os.unlink(os.path.join(cfg.data_dir, LAUNCH_RECORD))
+    except FileNotFoundError:
+        return
+    _sync_directory(cfg.data_dir)
+
+
+def owns_server(cfg: config.Config, record: dict | None, ident: dict | None) -> bool:
+    """Whether the running server is the one the launch record launched (M3): the same data
+    directory, ``ready``, bound to the record's socket directory, and, once the record holds them,
+    the same PID and start time. Anything else, a server still starting included, is not owned."""
+    if not record or not ident or not record.get("socket_dir"):
+        return False
+    if ident["status"] != "ready" or ident["socket"] != record["socket_dir"]:
+        return False
+    data = os.path.realpath(ident["data"]) if ident["data"] else ""
+    if not data or data != os.path.realpath(cfg.pg_data) or data != os.path.realpath(record.get("pg_data", "")):
+        return False
+    if "pid" in record and (record["pid"], record.get("start")) != (ident["pid"], ident["start"]):
+        return False
+    return True
+
+
+def pg_stop_verified(cfg: config.Config, *, timeout: float = PG_CTL_SECONDS) -> bool:
+    """Stop the cluster and prove it stopped (M3): the stop's own result is checked, and only a
+    following ``pg_ctl status`` of 3 counts. False means the stop is unverified."""
+    try:
+        r = subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-t", str(int(timeout)),
+                            "-m", "fast", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=timeout + 30)
+    except subprocess.TimeoutExpired:
+        return False
+    try:
+        stopped = pg_status(cfg) == "stopped"
+    except UpmsError:
+        return False
+    return stopped and (r.returncode == 0 or postmaster_identity(cfg) is None)
+
+
+def pg_config_value(cfg: config.Config, name: str) -> str:
+    """A parameter's value from the cluster's configuration files, without starting a server (F9)."""
+    try:
+        r = subprocess.run([os.path.join(cfg.pg_bin, "postgres"), "-D", cfg.pg_data, "-C", name],
+                           capture_output=True, text=True, timeout=PG_STATUS_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise UpmsError("unsupported_in_slice", reason="configuration_unreadable") from None
+    if r.returncode != 0:
+        raise UpmsError("unsupported_in_slice", reason="configuration_unreadable")
+    return r.stdout.strip()
 
 
 def pg_start_maintenance(cfg: config.Config, socket_dir: str, superuser: str) -> None:
@@ -2476,10 +2619,13 @@ def _run_instance(cfg, args):
         # A cluster this run starts, or tried to start, is asked to stop on every exit: a start
         # that failed or timed out included, since pg_ctl may leave the server starting
         # (F-I8AR-02). The stop itself can fail; then the operator inspects the cluster.
+        if read_launch_record(cfg) is not None:
+            # An upgrade launched and has not published (contract 0.3, M4, M7): refused before
+            # anything is started or connected, whatever the cluster's state.
+            raise UpmsError("schema_unsupported", reason="maintenance")
         if pg_running(cfg):
             if pg_listening_socket(cfg) != cfg.pg_socket_dir:
-                # An upgrade's isolated server, running or left by an interrupted upgrade (contract
-                # 0.2, M4, M7): refused before anything is started or connected.
+                # A server on another socket, an upgrade's isolated one included (M4).
                 raise UpmsError("schema_unsupported", reason="maintenance")
         else:
             started_pg = True

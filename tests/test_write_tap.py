@@ -315,9 +315,10 @@ class Parser(unittest.TestCase):
 
     def test_rejected_line_samples_carry_no_buffer_bytes(self):
         s = write_tap.Scan((MARK,))
-        s.feed(f'9<{hx(b"python3")}> write(3<weird:[1]>, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}')
+        line = f'9<{hx(b"python3")}> write(3<weird:[1]>, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}'
+        s.feed(line)
         s.finish()
-        self.assertEqual(s.samples, [("decoration", f"command=python kind=write length={len(s.line)}")])
+        self.assertEqual(s.samples, [("decoration", f"command=python kind=write length={len(line)}")])
 
     def test_register_writes_only_under_the_tap(self):
         with mock.patch.object(write_tap.os, "write") as wrote, mock.patch.dict(write_tap.os.environ,
@@ -611,20 +612,25 @@ class StorageAllowance(unittest.TestCase):
         return scan(*lines, registrations=registrations)
 
     def test_the_allowed_key_occurrence_passes(self):
-        for rest in ("base/5/16384", "base/5/16384.1", "base/5/16384_fsm", "base/5/16384_vm", "global/1262",
-                     "pg_wal/000000010000000000000001", "pg_wal/xlogtemp.4242"):
+        for rest, kind in (("base/5/16384", "relation"), ("base/5/16384.1", "relation"),
+                           ("pg_wal/000000010000000000000001", "wal"), ("pg_wal/xlogtemp.4242", "wal")):
             with self.subTest(path=rest):
                 c, failed = self.run_write(f"{self.data}/{rest}")
                 self.assertEqual((c["identifier_hits"], c["storage_writes"], failed), (0, 1, False))
+                self.assertEqual(c["allowed_key_writes"], {kind: 1})
 
     def test_the_same_bytes_at_any_other_destination_fail(self):
-        for path in (f"{self.data}/base/pgsql_tmp/pgsql_tmp4242.0", f"{self.data}/base/5/t3_16384",
+        # F-S16CM6-07: a relation's free-space, visibility and init forks and the shared catalogs hold
+        # no table rows, so the allowance is a relation's main fork and WAL only.
+        for path in (f"{self.data}/base/5/16384_fsm", f"{self.data}/base/5/16384_vm",
+                     f"{self.data}/base/5/16384_init", f"{self.data}/base/5/16384_fsm.1", f"{self.data}/global/1262",
+                     f"{self.data}/base/pgsql_tmp/pgsql_tmp4242.0", f"{self.data}/base/5/t3_16384",
                      f"{self.data}/log/postgresql.log", "/tmp/upmspg1/log", f"{self.data}/pg_stat_tmp/global.stat",
                      f"{self.data}/pg_logical/snapshots/0-1.snap", f"{self.data}/base/5/16384.tmp",
                      "/tmp/upms-diagnostic/report.txt", "/tmp/other/base/5/16384"):
             with self.subTest(path=path):
                 c, failed = self.run_write(path)
-                self.assertEqual((c["identifier_hits"], c["storage_writes"]), (1, 0))
+                self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_writes"]), (1, 0, {}))
                 self.assertTrue(failed)
 
     def test_the_same_destination_by_another_command_fails(self):
@@ -684,6 +690,67 @@ class StorageAllowance(unittest.TestCase):
                          f'{pg()} write({fd(relation)}, "{hx(MARK)}", {len(MARK)}) = {len(MARK)}',
                          f'{py(9)} write(2<pipe:[5]>, "{hx(REVISION)}", 26) = 26', registrations=TYPED)
         self.assertEqual((c["marker_hits"], c["diagnostic_hits"], failed), (1, 1, True))
+
+
+class AllowanceQualification(unittest.TestCase):
+    """F-S16CM6-07: the allowance binds a file class, not a key occurrence. In one trace the same
+    registered value is exempt at an allowed destination and a hit at a forbidden one; each allowed
+    occurrence is counted by its file class; and the registrant is retired when its process ends."""
+
+    data = "/tmp/upmspg1/d"
+
+    def key(self, path, ident=REVISION):
+        return f'{pg()} write({fd(path)}, "{hx(b"key " + ident)}", {len(ident) + 4}) = {len(ident) + 4}'
+
+    def test_one_value_is_exempt_only_at_its_allowed_destinations(self):
+        allowed = (f"{self.data}/base/5/16384", f"{self.data}/base/5/16385.2",
+                   f"{self.data}/pg_wal/000000010000000000000001")
+        forbidden = (f"{self.data}/base/5/16384_fsm", f"{self.data}/global/1262", f"{self.data}/log/postgresql.log",
+                     "/tmp/upms-other/base/5/16384")
+        for order in (allowed + forbidden, forbidden + allowed):
+            with self.subTest(first=order[0]):
+                c, failed = scan(lock(self.data), registration(ident=REVISION), *map(self.key, order),
+                                 registrations=TYPED)
+                self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_writes"]),
+                                 (len(forbidden), len(allowed), {"relation": 2, "wal": 1}))
+                self.assertTrue(failed)
+        # The allowed destinations alone pass; a storage write without the handle is not counted.
+        c, failed = scan(lock(self.data), registration(ident=REVISION), *map(self.key, allowed),
+                         f'{pg()} write({fd(self.data + "/base/5/1")}, "{hx(b"x")}", 1) = 1', registrations=TYPED)
+        self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_writes"], failed),
+                         (0, 4, {"relation": 2, "wal": 1}, False))
+
+    def test_a_held_storage_write_is_counted_when_released(self):
+        # With an identifier type that has no allowance, storage writes are held until registration;
+        # the allowed handle in them is counted when they are scanned.
+        token = b"opaquetoken0123456789"
+        with mock.patch.dict(write_tap.IDENT_TYPES, {"token": re.compile(rb"[0-9a-z]{21}")}):
+            c, failed = scan(lock(self.data), self.key(f"{self.data}/base/5/16384"),
+                             self.key(f"{self.data}/pg_wal/000000010000000000000001"),
+                             registration(ident=REVISION + b"\0" + token), registrations=(("revision", "token"),))
+        self.assertEqual((c["registration_mismatch"], c["identifier_hits"], c["storage_writes_unscanned"],
+                          c["allowed_key_writes"], failed), (0, 0, 0, {"relation": 1, "wal": 1}, False))
+
+    def test_storage_writes_before_a_typed_registration_are_counted_unscanned(self):
+        c, failed = scan(lock(self.data), self.key(f"{self.data}/base/5/16384"), registration(ident=REVISION),
+                         self.key(f"{self.data}/base/5/16384"), registrations=TYPED)
+        self.assertEqual((c["storage_writes"], c["storage_writes_unscanned"], c["allowed_key_writes"], failed),
+                         (2, 1, {"relation": 1}, False))
+
+    def test_the_registrant_is_retired_when_its_process_ends(self):
+        c, failed = scan(registration(pid=10), f"{py(10)} +++ exited with 0 +++", trusted="10")
+        self.assertEqual((c["registrations"], failed), (1, False))
+        for end in ("exited with 0", "killed by SIGKILL", "killed by SIGTERM"):
+            with self.subTest(end=end):
+                c, failed = scan(f"{py(10)} +++ {end} +++", registration(pid=10), trusted="10")
+                self.assertEqual((c["registrations"], c["malformed_registrations"]), (0, 1))
+                self.assertTrue(failed)
+        # Another task's end does not retire it, nor does an execve by one of its threads, which strace
+        # reports under the leader's PID while the process continues (strace 5.16 maybe_switch_tcbs).
+        for line in (f"{py(11)} +++ exited with 0 +++", f"{py(10)} +++ superseded by execve in pid 12 +++"):
+            with self.subTest(line=line):
+                c, failed = scan(line, registration(pid=10), trusted="10")
+                self.assertEqual((c["registrations"], c["malformed_registrations"], failed), (1, 0, False))
 
 
 class Bounds(unittest.TestCase):
@@ -746,6 +813,22 @@ class Bounds(unittest.TestCase):
             c, failed = scan(start, "9 +++ killed by SIGKILL +++")
         self.assertEqual(c["retention_overflow"], 1)
         self.assertTrue(failed)
+
+    def test_no_raw_line_or_command_name_survives_its_record(self):
+        # F-S16CM6-08: the last line carries content and an unlisted command named after part of it;
+        # neither the line nor the decoded name is kept after its record or after finish.
+        comm = MARK[:15]
+        s = write_tap.Scan((MARK,))
+        s.feed(f'{py(9)} write({fd("/tmp/f")}, "{hx(b"clean")}", 5) = 5')
+        self.assertEqual((s.line, s.comm, s.role), ("", None, None))
+        s.feed(f'9<{hx(comm)}> write({fd("/tmp/f")}, "{hx(b"a " + MARK)}", {len(MARK) + 2}) = {len(MARK) + 2}')
+        self.assertEqual((s.line, s.comm, s.role), ("", None, None))
+        c = s.finish()
+        self.assertEqual((s.line, s.comm, s.role, s.seen, s.held), ("", None, None, set(), 0))
+        self.assertEqual((c["marker_hits"], c["unknown_roles"], c["commands"]), (1, 1, ["python", "unlisted"]))
+        kept = repr({name: value for name, value in vars(s).items() if name != "markers"})
+        for text in (hx(MARK), hx(comm), comm.decode()):
+            self.assertNotIn(text, kept)
 
     def test_tails_count_against_the_cap(self):
         lines = [write(9, b"t" * 10, ret=10, path=f"/tmp/f{i}") for i in range(4)]
