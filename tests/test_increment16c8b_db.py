@@ -2895,6 +2895,14 @@ raise SystemExit(daemon.main(sys.argv[2:]))
         self.stop()
         self.start()
         (scope,), = self.sql_target("SELECT home_scope FROM canonical.record WHERE revision_id=%s", (replacement,))
+        # The redaction's purge takes priority over index builds (``purge_priority``) and may still be
+        # running after the restart under load: wait, bounded, until the scope has none purging.
+        import time
+        deadline = time.monotonic() + 120
+        while self.sql_target("SELECT 1 FROM canonical.deletion WHERE state = 'purging' AND barrier_cutoff ? %s",
+                              (scope,)):
+            self.assertLess(time.monotonic(), deadline, "the redaction's purge did not finish")
+            time.sleep(0.5)
         cfg = self.product_cfg
         with IndexClient(cfg.socket, self.places()) as client:
             store = ObjectStore(cfg.objects)
