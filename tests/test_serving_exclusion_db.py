@@ -114,12 +114,17 @@ class ServingExclusion(BatchFixture):
             except TimeoutError:
                 # F-S16CM5-08: end the waiting migrator and join it before any cleanup, so it cannot
                 # migrate the fixture once the lock is released.
-                first.execute("SELECT pg_cancel_backend(pid) FROM pg_stat_activity"
-                              " WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()")
+                # F-S16CM6-06: terminate the waiting session, then prove the migrator ended before the
+                # lock (and the fixture) is released; a migrator still running is reported, never left.
+                first.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                              " WHERE wait_event_type = 'Lock' AND wait_event = 'advisory'"
+                              " AND pid <> pg_backend_pid()")
                 try:
                     upgrade.result(PAUSE_SECONDS)
-                except Exception:          # noqa: BLE001: the cancelled migrator's own error
+                except Exception:          # noqa: BLE001: the terminated migrator's own error
                     pass
+                if not upgrade.done():
+                    os._exit(70)           # cannot prove it ended: stop before the lock is released
                 self.fail("the migrator waited instead of refusing (M2)")
             else:
                 self.fail("the migration was not refused")

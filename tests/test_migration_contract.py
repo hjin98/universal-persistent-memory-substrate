@@ -240,6 +240,11 @@ class UpgradeCase(unittest.TestCase):
         daemon.pg_stop(self.cfg)
         # Killed inside migration 45's transaction: nothing of it commits (M7, interrupted).
         self.crash(self.held_upgrade("migration.mid_batch"))
+        record = daemon.read_launch_record(self.cfg)          # the owned server is still up (M7)
+        with self.superuser(record["socket_dir"]) as c:       # rolled back: schema 44, as before
+            self.assertEqual(c.execute("SELECT count(*) FROM upms_migration.record WHERE version = 45").fetchone(), (0,))
+            self.assertEqual(c.execute("SELECT has_table_privilege('upms_worker', 'upms_migration.record', 'SELECT')")
+                             .fetchone(), (False,))
         status, err = self.refused_start()
         self.assertEqual(status, 3, err)
         self.assertIn("reason=maintenance", err)
