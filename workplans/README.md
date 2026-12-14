@@ -517,6 +517,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Migration_Contract_0_6_Claude_Opus_5_5_Review.md` | Cross-family delta review record | F-CL06-01 and -02 are Serious Challenges to prepared-attempt retirement and proven archives-only recovery. F-CL06-03 through -09 specify remaining boundaries. |
 
 | `UPMS_Owner_Direction_Increment_16c_Isolated_Recovery_2026-12-14.md` | Owner direction | Qualified isolated reader selected for proven in-place recovery after a failed migration. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_7.md` | D4 proposal and proposed evidence amendment (Codex) | Addresses both 0.6 Serious Challenges. Binds pre-migration reader qualification, prepared-intent retirement and the accepted owner/archival/log boundaries. Review and owner adoption open. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_7.md` | D4 proposal and proposed evidence amendment (Codex) | Addresses both 0.6 Serious Challenges. Binds pre-migration reader qualification, prepared-intent retirement and the accepted owner/archival/log boundaries. Claude Opus 5.5 returned **NO-PASS** on recovery scope. |
+
+| `UPMS_Migration_Contract_0_7_Claude_Opus_5_5_Review.md` | Cross-family delta review record | Clears prepared retirement at design level. F-CL07-01 and -02 require a corrected recovery build and explicit archive compatibility. |
+| `UPMS_Owner_Direction_Increment_16c_Recovery_Build_And_Archive_Scope_2026-12-14.md` | Owner direction | Corrected contract-aware recovery build only. Refuse plans with unrepresentable intermediate states before writes. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_8.md` | D4 proposal and proposed evidence amendment (Codex) | Owner-directed recovery scope with recorded plan digests and corrected-build staging. Independent review and owner adoption open. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
