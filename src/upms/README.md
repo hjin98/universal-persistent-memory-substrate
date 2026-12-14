@@ -1088,7 +1088,7 @@ Not covered:
 - reconciliation of processes and clusters against the expected writers;
 - which relation, row or column holds an allowed handle. No fixture checks that a registered handle occurs only in its expected relations and columns. The vector fixture checks only that `serving.hub_line` holds it.
 - roles as executable identities. A role is the `-Y` command name, which a traced process can set for itself.
-- a live control of registrant retirement; it has unit controls only. The storage allowance and its file-class counters are used live by the vector fixture. A page written twice counts twice in `allowed_key_occurrences`, so it is not a count of stored values.
+- a live control of registrant retirement; it has unit controls only. Nor is there a live run that puts one value at an allowed and at a forbidden destination. The storage allowance and its file-class counters are used live by the vector fixture. A page written twice counts twice in `allowed_key_occurrences`, so it is not a count of stored values.
 - live qualification of the `pwritev` and `pwritev2` formats.
 
 Under the tap, the traced processes keep a zero core-dump limit but stay dumpable, because an unprivileged tracer cannot read a non-dumpable process's buffers or descriptors; the protection itself is tested without the tap. This is a changed configuration, not the protected one. With dumpability on, a core-generating signal would hand the process's memory to a piped core handler despite the zero limit, so the tap fails any run in which a traced process dies that way and records the handler. The tap sees only the traced descendants of each fixture: a writer started outside that tree, and the protected configuration itself, are not observed.
