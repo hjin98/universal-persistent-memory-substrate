@@ -513,6 +513,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_5.md` | D4 proposal (Codex) | Increment 16c offline maintenance and serving. Frozen at `a5c1e4e`. Claude Opus 5.5 returned **NO-PASS**. |
 | `UPMS_Migration_Contract_0_5_Claude_Opus_5_5_Review.md` | Cross-family review record | F-CL05-01 Serious Challenge to pending-intent recovery, F-CL05-02 through -12, and supplementary review of Claude’s 0.4 work. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_6.md` | D4 proposal and proposed evidence amendment (Codex) | Successor to 0.5. Read-only preparation retirement, stopped-target restore admission, narrower worker and replication envelope, and case bindings. Independent review and owner decisions open. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_6.md` | D4 proposal and proposed evidence amendment (Codex) | Successor to 0.5. Read-only preparation retirement, stopped-target restore admission, narrower worker and replication envelope, and case bindings. Claude Opus 5.5 returned **NO-PASS**; owner decisions open. |
+| `UPMS_Migration_Contract_0_6_Claude_Opus_5_5_Review.md` | Cross-family delta review record | F-CL06-01 and -02 are Serious Challenges to prepared-attempt retirement and proven archives-only recovery. F-CL06-03 through -09 specify remaining boundaries. |
+
+| `UPMS_Owner_Direction_Increment_16c_Isolated_Recovery_2026-12-14.md` | Owner direction | Qualified isolated reader selected for proven in-place recovery after a failed migration. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_7.md` | D4 proposal and proposed evidence amendment (Codex) | Addresses both 0.6 Serious Challenges. Binds pre-migration reader qualification, prepared-intent retirement and the accepted owner/archival/log boundaries. Review and owner adoption open. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
