@@ -1,0 +1,392 @@
+{
+ "c16cm3_tap_backquoted_unchecked": {
+  "class": "tests.test_write_tap.Inventory",
+  "exc": "^AssertionError: False is not true",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:1040"
+ },
+ "c16cm3_tap_core_signal_ignored": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:290"
+ },
+ "c16cm3_tap_diagnostics_unscanned": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 1,\\ 0,\\ 0,\\ 0\\) != \\(1,\\ 1,\\ 1,\\ 0,\\ 0\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:309"
+ },
+ "c16cm3_tap_embedded_token_unchecked": {
+  "class": "tests.test_write_tap.Inventory",
+  "exc": "^AssertionError: Lists differ: \\[\\] != \\[",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:1048"
+ },
+ "c16cm3_tap_iovcnt_unchecked": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:253"
+ },
+ "c16cm3_tap_registration_ignored": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 0,\\ 0,\\ 0,\\ 0\\) != \\(1,\\ 1,\\ 1,\\ 0,\\ 0\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:309"
+ },
+ "c16cm3_tap_samples_keep_buffers": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Lists differ: \\[\\('decoration', '",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:321"
+ },
+ "c16cm3_tap_unknown_decoration_nonfile": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1\\) != \\(1,\\ 0\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:276"
+ },
+ "c16cm3_tap_unknown_role_accepted": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ \\['unlisted'\\]\\) != \\(1,\\ \\['unlisted'\\]\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:298"
+ },
+ "c16cm3_tap_unread_member_accepted": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1\\) != \\(1,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:247"
+ },
+ "c16cm4_tap_command_names_in_reports": {
+  "class": "tests.test_write_tap.DiagnosticsAndReports",
+  "exc": "^AssertionError: 'SyntheticTapUnitMarker' unexpectedly found in ",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:978"
+ },
+ "c16cm4_tap_held_writes_dropped": {
+  "class": "tests.test_write_tap.Registration",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 0,\\ 1\\) != \\(1,\\ 0,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:453"
+ },
+ "c16cm4_tap_identifiers_not_in_files": {
+  "class": "tests.test_write_tap.Registration",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1\\) != \\(1,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:462"
+ },
+ "c16cm4_tap_incomplete_diagnostic_ok": {
+  "class": "tests.test_write_tap.DiagnosticsAndReports",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:956"
+ },
+ "c16cm4_tap_missing_command_ok": {
+  "class": "tests.test_write_tap.DiagnosticsAndReports",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ \\{'missing\\ exited':\\ 1\\}\\) != \\(2,\\ \\{'missing\\ exited':\\ 1\\}\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:966"
+ },
+ "c16cm4_tap_null_array_rejected": {
+  "class": "tests.test_write_tap.VectorArguments",
+  "exc": "^AssertionError: False is not true",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:401"
+ },
+ "c16cm4_tap_registered_prefix_exempt": {
+  "class": "tests.test_write_tap.Registration",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 0,\\ 0,\\ 0\\) != \\(0,\\ 1,\\ 1,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:419"
+ },
+ "c16cm4_tap_registration_count_unchecked": {
+  "class": "tests.test_write_tap.Registration",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ False\\) != \\(1,\\ True\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:498"
+ },
+ "c16cm4_tap_registration_inexact": {
+  "class": "tests.test_write_tap.Registration",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 1,\\ 0\\) != \\(0,\\ 0,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:444"
+ },
+ "c16cm4_tap_retention_uncapped": {
+  "class": "tests.test_write_tap.DiagnosticsAndReports",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 10\\) != \\(1,\\ 10\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:1014"
+ },
+ "c16cm4_tap_suffix_unbound": {
+  "class": "tests.test_write_tap.VectorArguments",
+  "exc": "^AssertionError: True is not false",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:395"
+ },
+ "c16cm4_tap_tracer_unknown_ok": {
+  "class": "tests.test_write_tap.DiagnosticsAndReports",
+  "exc": "^AssertionError: Tuples differ: \\('strace\\ failure',\\) != \\('strace\\ failure',\\ 'strace\\ unrecognized'\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:997"
+ },
+ "c16cm5_tap_any_data_directory": {
+  "class": "tests.test_write_tap.StorageAllowance",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1,\\ False\\) != \\(1,\\ 0,\\ True\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:666"
+ },
+ "c16cm5_tap_any_destination_is_storage": {
+  "class": "tests.test_write_tap.StorageAllowance",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 2,\\ \\{'relation':\\ 1\\}\\) != \\(1,\\ 0,\\ \\{\\}\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:654"
+ },
+ "c16cm5_tap_any_registrant": {
+  "class": "tests.test_write_tap.TrustedRegistration",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 0,\\ 0\\) != \\(0,\\ 1,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:546"
+ },
+ "c16cm5_tap_any_storage_writer": {
+  "class": "tests.test_write_tap.StorageAllowance",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:661"
+ },
+ "c16cm5_tap_any_type_exempt": {
+  "class": "tests.test_write_tap.StorageAllowance",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ False\\) != \\(1,\\ True\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:670"
+ },
+ "c16cm5_tap_drain_failure_passes": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: False is not true",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:932"
+ },
+ "c16cm5_tap_drain_unchecked": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:931"
+ },
+ "c16cm5_tap_line_overflow_passes": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: False is not true",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:813"
+ },
+ "c16cm5_tap_line_uncapped": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1,\\ 1\\) != \\(1,\\ 0,\\ 0\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:812"
+ },
+ "c16cm5_tap_overlong_strace_line_ok": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: Tuples differ: \\(\\{'program\\ stderr\\ line':\\ 1\\},\\ 0\\) != \\(\\{'strace\\ unrecognized':\\ 1\\},\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:942"
+ },
+ "c16cm5_tap_pending_role_borrowed": {
+  "class": "tests.test_write_tap.StorageAllowance",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 1,\\ True\\) != \\(1,\\ 0,\\ False\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:704"
+ },
+ "c16cm5_tap_pending_uncapped": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: 0 != 133$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:858"
+ },
+ "c16cm5_tap_registration_types_unchecked": {
+  "class": "tests.test_write_tap.TrustedRegistration",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 0\\) != \\(1,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:561"
+ },
+ "c16cm5_tap_resumed_uncapped": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1\\) != \\(1,\\ 0\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:824"
+ },
+ "c16cm5_tap_storage_held": {
+  "class": "tests.test_write_tap.StorageAllowance",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ False\\) != \\(1,\\ True\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:670"
+ },
+ "c16cm5_tap_tails_uncapped": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 40\\) != \\(40,\\ 40\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:887"
+ },
+ "c16cm5_tap_unbounded_read": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: Lists differ: \\[\\('sh",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:846"
+ },
+ "c16cm6_tap_allowed_uncounted": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: Tuples differ: \\(4, 3, \\{\\}\\) != \\(4, 3, \\{'relation': 2, 'wal': 1\\}\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:735"
+ },
+ "c16cm6_tap_any_end_retires": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1,\\ True\\) != \\(1,\\ 0,\\ False\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:802"
+ },
+ "c16cm6_tap_any_fork_is_storage": {
+  "class": "tests.test_write_tap.StorageAllowance",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1,\\ \\{'relation':\\ 1\\}\\) != \\(1,\\ 0,\\ \\{\\}\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:654"
+ },
+ "c16cm6_tap_execve_retires": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1,\\ True\\) != \\(1,\\ 0,\\ False\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:802"
+ },
+ "c16cm6_tap_held_allowed_uncounted": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 0,\\ 0,\\ \\{\\},\\ False\\) != \\(0,\\ 0,\\ 0,\\ \\{'relation':\\ 1,\\ 'wal':\\ 1\\},\\ False\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:752"
+ },
+ "c16cm6_tap_line_kept": {
+  "class": "tests.test_write_tap.Bounds",
+  "exc": "^AssertionError: Tuples differ: \\('9<",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:872"
+ },
+ "c16cm6_tap_probe_child_trusted": {
+  "class": "tests.test_write_tap.TrustedRegistration",
+  "exc": "^AssertionError: '\\d+' != '\\d+'",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:615"
+ },
+ "c16cm6_tap_registrant_kept": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 0\\) != \\(0,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:795"
+ },
+ "c16cm6_tap_storage_class_conflated": {
+  "class": "tests.test_write_tap.StorageAllowance",
+  "exc": "^AssertionError: \\{'relation': 1\\} != \\{'wal': 1\\}$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:641"
+ },
+ "c16cm6_tap_unscanned_uncounted": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: Tuples differ: \\(2,\\ 0,\\ \\{'relation':\\ 1\\},\\ False\\) != \\(2,\\ 1,\\ \\{'relation':\\ 1\\},\\ False\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:786"
+ },
+ "c16cm7_tap_occurrences_collapsed": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: Tuples differ: \\(\\{'relation': 3\\}, 0, False\\) != \\(\\{'relation': 4\\}, 0, False\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:764"
+ },
+ "c16cm7_tap_role_name_kept": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: 'job' unexpectedly found in ",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:780"
+ },
+ "c16cm7_tap_tail_counted_again": {
+  "class": "tests.test_write_tap.AllowanceQualification",
+  "exc": "^AssertionError: Tuples differ: \\(\\{'relation': (?:[5-9]|\\d\\d)\\}, 0, False\\) != \\(\\{'relation': 4\\}, 0, False\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:764"
+ },
+ "tap_abbreviated_iovec_accepted": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:184"
+ },
+ "tap_any_exit_is_killed_at_entry": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 0\\) != \\(0,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:123"
+ },
+ "tap_device_writes_unparsed": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 0,\\ 1\\) != \\(1,\\ 1,\\ 0\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:201"
+ },
+ "tap_error_return_not_scanned": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 0\\) != \\(1,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:100"
+ },
+ "tap_lower_case_not_scanned": {
+  "class": "tests.test_write_tap.Inventory",
+  "exc": "^AssertionError: b'syntheticmolybdenummergeprobe' not found in ",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:1054"
+ },
+ "tap_missing_marker_unchecked": {
+  "class": "tests.test_write_tap.Inventory",
+  "exc": "^AssertionError: False is not true",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:1032"
+ },
+ "tap_pending_survives_task_exit": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(0,\\ 1\\) != \\(1,\\ 0\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:118"
+ },
+ "tap_split_marker_missed": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:190"
+ },
+ "tap_stale_marker_unchecked": {
+  "class": "tests.test_write_tap.Inventory",
+  "exc": "^AssertionError: False is not true",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:1026"
+ },
+ "tap_truncation_accepted": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:173"
+ },
+ "tap_unknown_line_ignored": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:345"
+ },
+ "tap_unknown_return_not_scanned": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: Tuples differ: \\(1,\\ 0\\) != \\(1,\\ 1\\)",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:84"
+ },
+ "tap_unmatched_resume_accepted": {
+  "class": "tests.test_write_tap.Parser",
+  "exc": "^AssertionError: 0 != 1$",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:162"
+ }
+}

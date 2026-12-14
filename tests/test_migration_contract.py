@@ -125,8 +125,8 @@ class UpgradeCase(unittest.TestCase):
 
     def refused_maintenance(self):
         status, err = self.refused_start()
-        self.assertEqual(status, 3, err)
         self.assertIn("startup_refused code=schema_unsupported reason=maintenance", err)
+        self.assertEqual(status, 3)
 
     def append(self, name, text):
         """Add lines to one of the cluster's configuration files; undone at the end of the test."""
@@ -156,10 +156,12 @@ class UpgradeCase(unittest.TestCase):
         return proc
 
     def refused_start(self):
-        """A ``upmsd`` start that must be refused: its status and standard error."""
+        """A ``upmsd`` start that must be refused: its status (None if it served) and standard error."""
         proc = self.serve()
         try:
             status = proc.wait(60)
+        except subprocess.TimeoutExpired:
+            status = None
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -381,6 +383,7 @@ class UpgradeCase(unittest.TestCase):
             daemon.write_launch_record(self.cfg, {"pg_data": os.path.realpath(self.cfg.pg_data), "directory": other})
 
         def garbage():
+            os.unlink(record)
             with open(record, "w") as f:
                 f.write("{")
 
@@ -398,7 +401,11 @@ class UpgradeCase(unittest.TestCase):
         self.assertEqual(self.state_at(other), before)
         self.assertEqual(self.leftovers(), [os.path.basename(other)])
         daemon.pg_stop(self.cfg)
-        self.assert_published(self.cli("upgrade"), [])       # the unreadable record is an ended attempt's
+        for write in (garbage, link):                        # present, though it cannot be read (M4)
+            with self.subTest(stopped=write.__name__):
+                write()
+                self.refused_maintenance()
+        self.assert_published(self.cli("upgrade"), [])       # it is an ended attempt's
 
     def state_at(self, host):
         with self.superuser(host) as c:
@@ -412,8 +419,8 @@ class UpgradeCase(unittest.TestCase):
             status, err = self.refused_start()
         finally:
             os.chmod(self.cfg.pg_data, 0o700)
-        self.assertEqual(status, 3, err)
         self.assertIn("startup_refused code=unsupported_in_slice reason=cluster_status_unknown", err)
+        self.assertEqual(status, 3)
         self.assert_nothing_left()
 
     def test_a_synchronous_standby_is_refused_wherever_it_is_configured(self):
@@ -577,6 +584,7 @@ class UpgradeCase(unittest.TestCase):
             with patch.object(upgrade, "STOP_SECONDS", 1):
                 self.failed("stop", "unverified", freeze)
             record = daemon.read_launch_record(self.cfg)
+            self.assertIsNotNone(record)
             self.assertEqual(self.leftovers(), [os.path.basename(record["directory"])])
             self.refused(self.cli("upgrade"), "instance_busy")
         finally:
@@ -619,7 +627,7 @@ class UpgradeCase(unittest.TestCase):
                       (migrate.CODE_VERSION + 1,))
         daemon.pg_stop(self.cfg)
         fields = self.failed("migrate", "stopped", None)
-        self.assertEqual(fields["schema_version"], migrate.CODE_VERSION + 1)
+        self.assertEqual(fields.get("schema_version"), migrate.CODE_VERSION + 1)
         self.assertNotIn("cause", fields)
         self.assert_nothing_left()
 
