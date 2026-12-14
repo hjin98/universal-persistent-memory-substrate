@@ -16,7 +16,7 @@ from threading import Condition, Event, Lock, Thread
 
 import psycopg
 
-from . import config, credentials, e2, embedding, index, lexical, similarity
+from . import config, credentials, e2, embedding, index, lexical, restore, similarity
 from .client import IndexClient
 from .db import migrate
 from .errors import UpmsError
@@ -496,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
             hook = Failpoints.parse(armed, log=lambda name: print(f"upms-worker: failpoint {name}",
                                                                 file=sys.stderr, flush=True)).hit
         try:
+            restore.require_no_source_stage(cfg.data_dir)
             guard = Guard(cfg.worker_conninfo())       # before any other database session (M4)
         except UpmsError as error:
             print(f"upms-worker: startup_refused code={error.code} reason={error.fields.get('reason')}",

@@ -626,6 +626,7 @@ def sweep_staging(cfg):
 
 
 def _publish(stage, cfg, replacing, identity, *, archived=False):
+    restore.require_no_source_stage(stage.data_dir)
     dest = Path(cfg.data_dir)
     if replacing:
         if dest.is_symlink() or _retired(dest) is not None:

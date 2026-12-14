@@ -177,6 +177,8 @@ class SourceVersionStage(RestoreCase):
         out = self.stage(target, hook=observe)
         self.assertEqual(out["state"], "open")
         self.assertEqual(out["proof"], "proven")
+        with open(os.path.join(data, restore.SOURCE_STAGE_MARKER), encoding="ascii") as marker:
+            self.assertEqual(marker.read(), out["restore_id"])
         self.assertEqual(observed, {"restore.before_log_apply": (44, 3), "restore.after_replay": (44, 4),
                                     "restore.after_purge": (44, 4)})
         self.assertEqual(self.permission(core), self.permission(self.core_dsn))
@@ -204,36 +206,61 @@ class SourceVersionStage(RestoreCase):
         self.assertEqual(migrate.migrate(admin).applied, [45])
         with migrate.serve(core):
             pass
+        with self.assertRaises(UpmsError) as private:
+            restore.require_no_source_stage(data)
+        self.assertEqual(private.exception.fields["reason"], "maintenance")
         self.assertEqual(self.permission(core), self.permission(self.core_dsn))
 
     def test_refuses_unbound_head_and_nonexact_registry_before_schema_install(self):
-        for bad in ("head", "registry"):
+        for bad in ("head_digest", "head_position", "registry"):
             with self.subTest(bad=bad):
                 target = self.fresh()
                 v = self.validated(self.path)
                 if bad == "registry":
                     v.manifest["schema"].pop(1)
                 with self.assertRaises(UpmsError) as refused:
-                    self.stage(target, validated=v, digest="0" * 64 if bad == "head" else None)
+                    self.stage(target, validated=v, digest="0" * 64 if bad == "head_digest" else None,
+                               head=self.head - 1 if bad == "head_position" else None)
                 self.assertEqual(refused.exception.fields["reason"],
-                                 "source_head_mismatch" if bad == "head" else "recovery_profile_unavailable")
+                                 "recovery_profile_unavailable" if bad == "registry" else "source_head_mismatch")
                 self.assertEqual(self.q(target[0], "SELECT to_regnamespace('upms_migration') IS NULL"),
                                  [(True,)])
 
     def test_refuses_authenticated_suffix_that_could_require_offsite(self):
-        target = self.fresh()
-        path = os.path.join(self.dir("offsite-suffix"), "log.bin")
+        for mode in ({"replica_enabled": True}, {"replica_enabled": None}, {}):
+            with self.subTest(mode=mode):
+                target = self.fresh()
+                local, log = self.copied_log()
+                body = next(e.body for e in log.entries() if e.body["kind"] == "backup_config")
+                state = {k: v for k, v in body["replayable_state"].items() if k != "replica_enabled"}
+                entry = log.append({**body, "replayable_state": {**state, **mode}})
+                with self.assertRaises(UpmsError) as refused:
+                    self.stage(target, surviving=local.raw(), head=entry.position,
+                               digest=hashlib.sha256(entry.framed).hexdigest())
+                self.assertEqual(refused.exception.fields["reason"], "stage_requires_offsite")
+                self.assertEqual(self.q(target[1], "SELECT state FROM upms_meta.restore_state"), [("replaying",)])
+                self.assertEqual(self.permission(target[1])[0][0], 3)
+                self.assertEqual(self.local_log.raw(), self.surviving)
+
+    def copied_log(self):
+        path = os.path.join(self.dir("suffix"), "log.bin")
         local = rl.FileLogCopy(path)
         local.replace_from(1, self.local_log.frames())
-        log = rl.RecoveryLog(LOG_KEY, local, None)
-        body = next(e.body for e in log.entries() if e.body["kind"] == "backup_config")
-        entry = log.append({**body, "replayable_state": {**body["replayable_state"], "replica_enabled": True}})
+        return local, rl.RecoveryLog(LOG_KEY, local, None)
+
+    def test_unresolved_suffix_refuses_before_the_restore_record(self):
+        target = self.fresh()
+        local, log = self.copied_log()
+        body = next(e.body for e in reversed(log.entries()) if e.body["kind"] == "permission_revision")
+        args = perm_args(self.scope, 4, "r---")
+        entry = log.append({**body, "request_binding": self.committer.binding(
+            self.owner, new_id(), "permission_revision", args)})
         with self.assertRaises(UpmsError) as refused:
             self.stage(target, surviving=local.raw(), head=entry.position,
                        digest=hashlib.sha256(entry.framed).hexdigest())
-        self.assertEqual(refused.exception.fields["reason"], "stage_requires_offsite")
+        self.assertEqual(refused.exception.fields["reason"], "source_state_unproved")
         self.assertEqual(self.q(target[1], "SELECT state FROM upms_meta.restore_state"), [("replaying",)])
-        self.assertEqual(self.permission(target[1])[0][0], 3)
+        self.assertEqual(self.q(target[1], "SELECT count(*) FROM canonical.restore_record"), [(0,)])
         self.assertEqual(self.local_log.raw(), self.surviving)
 
     def test_interruption_after_private_restore_record_leaves_source_and_credentials_intact(self):

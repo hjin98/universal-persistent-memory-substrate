@@ -97,6 +97,7 @@ WARNING = ("This restore cannot prove that it has the latest recovery-log positi
            "objections may be lost (core 6.29 §12.7). The instance will open under containment.")
 _SOURCE_STAGE_VERSION = 44
 _SOURCE_STAGE_BUILD_VERSION = 45
+SOURCE_STAGE_MARKER = ".restore-source-stage"
 
 
 def _now() -> _dt.datetime:
@@ -154,15 +155,25 @@ def _source_stage_registry() -> tuple[migrate.Migration, ...]:
     return tuple(m for m in migrate.MIGRATIONS if m.version <= _SOURCE_STAGE_VERSION)
 
 
+def require_no_source_stage(data_dir: str) -> None:
+    """Ordinary commands have no authority over a private source-version stage."""
+    try:
+        os.lstat(os.path.join(data_dir, SOURCE_STAGE_MARKER))
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    raise UpmsError("schema_unsupported", reason="maintenance")
+
+
 def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str, restore_id: str,
           credential_places: creds.CredentialPlaces, hook: Callable[[str], None], *,
           source_stage=False) -> dict:
     m = v.manifest
-    archive_version = max(ver for ver, _ in m["schema"])
     if source_stage:
         registry = _source_stage_registry()
         if m["schema"] != [[step.version, step.digest()] for step in registry]:
-            raise UpmsError("schema_unsupported", schema_version=archive_version,
+            raise UpmsError("schema_unsupported", schema_version=max(ver for ver, _ in m["schema"]),
                             reason="recovery_profile_unavailable")
         migrate.migrate(admin_conninfo, registry)
         with psycopg.connect(admin_conninfo, autocommit=True) as c:
@@ -170,6 +181,7 @@ def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str
     else:
         _schema_admissible(m)
         migrate.migrate(admin_conninfo)
+    archive_version = max(ver for ver, _ in m["schema"])
     with psycopg.connect(admin_conninfo, autocommit=True) as c:
         # Written before any archived row: an interrupted restore is never served (I-40).
         c.execute("INSERT INTO upms_meta.restore_state (restore_id, tenant_id, archive_id, cut, cut_at,"
@@ -430,6 +442,8 @@ def _stage_archive_at_source(v: archive.Validated, *, admin_conninfo: str, core_
     credentials = creds.CredentialPlaces(os.path.join(data_dir, "restore-owner"),
                                          os.path.join(data_dir, "credentials"))
     restore_id = new_id()
+    archive._write_file(os.path.join(data_dir, SOURCE_STAGE_MARKER), restore_id.encode("ascii"))
+    creds._fsync_dir(data_dir)
     _load(v, admin_conninfo, places, pg_bin, restore_id, credentials, hook, source_stage=True)
     hook("restore.after_load")
     stage_loaded(core_conninfo, places, restore_id, m["cut_at"], proof, None,
@@ -735,17 +749,20 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
                 _bind_restore_copy(log, remote, _replica_mode(conn, tenant))
 
         if source_stage:
-            # Refuse even a formerly enabled or undecided revision. Replay can
-            # recover decisions from canonical rows, so the final mode alone
-            # cannot prove the absence of an earlier off-site obligation.
+            # Require every archived configuration and every logged proposal
+            # to be archives-only. A later disable cannot discharge an earlier
+            # off-site obligation during replay.
             protected = conn.execute("SELECT 1 FROM canonical.backup_config"
                                      " WHERE tenant_id = %s AND replica_enabled LIMIT 1",
                                      (tenant,)).fetchone()
-            if protected or any(e.body["kind"] == "backup_config" and e.body["replayable_state"]["replica_enabled"]
+            if protected or any(e.body["kind"] == "backup_config"
+                                and e.body["replayable_state"].get("replica_enabled") is not False
                                 for e in log.entries()):
                 raise UpmsError("restore_incomplete", step="replay", reason="stage_requires_offsite")
         hook("restore.before_log_apply")
         report = replay(ops, restore_id, head, before_decision=bind_copy)
+        if source_stage and (report["unresolved_entries"] or report["missing_references"]):
+            raise UpmsError("restore_incomplete", step="replay", reason="source_state_unproved")
         hook("restore.after_replay")
         if scratch:
             return {**report, "purged_payloads": _purge_tombstoned(committer, places)}

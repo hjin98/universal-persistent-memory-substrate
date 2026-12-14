@@ -2414,6 +2414,7 @@ def write_launch_record(cfg: config.Config, record: dict) -> None:
 
 def require_no_launch_record(cfg: config.Config, *, allow_missing_directory=False) -> None:
     """Establish durable journal absence before ordinary service or replacement."""
+    recovery.require_no_source_stage(cfg.data_dir)
     if read_launch_record(cfg) is not None:
         raise UpmsError("schema_unsupported", reason="maintenance")
     try:

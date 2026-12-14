@@ -38,7 +38,7 @@ from contextlib import ExitStack, contextmanager
 
 import psycopg
 
-from . import config, daemon
+from . import config, daemon, restore
 from .db import migrate
 from .errors import UpmsError
 
@@ -408,11 +408,13 @@ def check_migration_source(conn: psycopg.Connection) -> bool:
 def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
     try:
         stack.enter_context(daemon.runtime_lock(cfg, suffix=".cutover"))
-        return stack.enter_context(daemon.runtime_lock(cfg))
+        lease = stack.enter_context(daemon.runtime_lock(cfg))
     except UpmsError as error:
         if error.fields.get("reason") != "instance_running":
             raise
         raise _refuse("instance_busy") from None
+    restore.require_no_source_stage(cfg.data_dir)
+    return lease
 
 
 def abandon_prepared(cfg: config.Config) -> None:

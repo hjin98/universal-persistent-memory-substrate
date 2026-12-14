@@ -173,6 +173,21 @@ class RestoreLogic(unittest.TestCase):
                 self.assertIsNotNone(daemon.read_launch_record(cfg))
             sweep.assert_not_called()
 
+    def test_ordinary_exchange_refuses_a_source_version_stage(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = make_config(root, "fixture")
+            data = Path(cfg.data_dir)
+            data.mkdir()
+            identity = new_id()
+            stage = restore_command._scratch(str(restore_command._published_name(cfg, identity)), root, cfg)
+            marker = Path(stage.data_dir, restore.SOURCE_STAGE_MARKER)
+            marker.write_text(new_id())
+            with self.assertRaises(UpmsError) as refused:
+                restore_command._publish(stage, cfg, True, identity)
+            self.assertEqual(refused.exception.fields["reason"], "maintenance")
+            self.assertTrue(marker.is_file())
+            self.assertFalse((data / ".restore-retired").exists())
+
     def test_BK11g_scratch_sweep_waits_for_lock_and_verifies_removal(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = make_config(directory, "fixture")

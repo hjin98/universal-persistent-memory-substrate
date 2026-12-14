@@ -40,7 +40,8 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 import upms
-from upms import cli as upms_cli, config, credentials, daemon, delivery, mcp, release, restore_command, upgrade, worker
+from upms import cli as upms_cli, config, credentials, daemon, delivery, mcp, release, restore, restore_command
+from upms import upgrade, worker
 from upms.client import Client
 from upms.db import migrate
 from upms.errors import UpmsError
@@ -655,6 +656,20 @@ class UpgradeCase(unittest.TestCase):
             self.refused(self.cli("upgrade"), "instance_busy")
             self.assertIsNone(daemon.read_launch_record(self.cfg))
         self.assert_nothing_left()
+
+    def test_source_stage_marker_fences_ordinary_daemon_worker_and_upgrade(self):
+        marker = os.path.join(self.cfg.data_dir, restore.SOURCE_STAGE_MARKER)
+        with open(marker, "w", encoding="ascii") as file:
+            file.write(new_id())
+        self.refused(self.cli("upgrade"), "maintenance")
+        self.refused_maintenance()
+        run = subprocess.run([*self.entry("worker"), "--config", self.path, "--once"],
+                             capture_output=True, text=True, timeout=45)
+        self.assertEqual(run.returncode, 3, run.stderr)
+        self.assertIn("startup_refused code=schema_unsupported reason=maintenance", run.stderr)
+        self.assertIsNone(daemon.read_launch_record(self.cfg))
+        self.assertEqual(self.status(), 3)
+        self.assertTrue(os.path.isfile(marker))
 
     # ------------------------------------------------------------------ the maintenance sessions (M1)
     def test_the_sessions_use_the_configured_port_and_no_libpq_default(self):
