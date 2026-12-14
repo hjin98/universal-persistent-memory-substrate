@@ -100,6 +100,8 @@ def restore_diagnostic(error: UpmsError) -> str:
             return f"{error.code} copy={copy} reason={reason}"
     elif error.code == "disk_reserve" and reason in ("measurement_unavailable", "startup_margin"):
         return f"{error.code} reason={reason}"
+    elif error.code == "unsupported_in_slice" and reason == "cluster_status_unknown":
+        return f"{error.code} reason={reason}"              # contract 0.4, M4
     elif error.code == "schema_unsupported":
         # A refused start names its registered reason and versions (contract 0.2, M4; F-S16CM5-05).
         parts = [error.code]

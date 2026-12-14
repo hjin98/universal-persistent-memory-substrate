@@ -1,0 +1,290 @@
+"""``upms --config PATH upgrade`` (D4 §5.4; the migration and serving contract, proposal 0.4, M1 to M3,
+M7 to M9): migrate an instance's database on an isolated server that is this process's own child.
+
+With ``upmsd`` and every ``upms-worker`` stopped and the cluster stopped:
+
+1. Take the runtime lock without waiting, then refuse at once, before opening a database session,
+   starting a server or writing anything but the lease file: ``instance_busy`` (the lock is held),
+   ``cluster_status_unknown`` (``pg_ctl status`` gives no run state), ``cluster_running`` (any server;
+   with the lock held it cannot be an upgrade's), ``synchronous_replica`` (M9),
+   ``configuration_unreadable`` or ``socket_path``.
+2. Remove the private files of an attempt that ended before it published.
+3. Write the launch record, create a private socket directory, and start ``postgres`` there as a child
+   (``Server``). The child inherits the lock, so the lock is held while any process of that server
+   lives, and the kernel tells it to shut down when this process ends, however it ends.
+4. Apply the pending migrations as the bootstrap superuser (resuming an interrupted one), then check the
+   registry is exactly this code's. Each session is checked to be the child's before its first statement.
+5. Stop the child, verify the stop, remove the private files and the record, and report. A failure after
+   step 1 does the same and reports its ``stage`` with ``maintenance`` ``stopped`` or ``unverified``; an
+   unverified stop, or a removal that fails, keeps the record. Running the command again recovers.
+
+This process signals its own child and nothing else: no other server is ever stopped.
+"""
+from __future__ import annotations
+
+import ctypes
+import getpass
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import time
+from contextlib import ExitStack, contextmanager
+
+import psycopg
+
+from . import config, daemon
+from .db import migrate
+from .errors import UpmsError
+
+START_SECONDS = 60
+STOP_SECONDS = 60
+UNIX_PATH_MAX = 107                 # sun_path holds 108 bytes, the terminating NUL included
+PRIVATE = "upgrade-"                # a private directory's name starts so, directly under the runtime directory
+_PR_SET_PDEATHSIG = 1
+_SYNC = "synchronous_standby_names"
+
+
+def _refuse(reason: str) -> UpmsError:
+    return UpmsError("unsupported_in_slice", reason=reason)
+
+
+def _interrupted(stage: str, **fields) -> UpmsError:
+    return UpmsError("schema_unsupported", reason="upgrade_interrupted", stage=stage, **fields)
+
+
+@contextmanager
+def libpq_defaults_cleared():
+    """No ``PG*`` variable reaches libpq or the server: an address, service, port or option set there
+    could send a session elsewhere (M1, F14)."""
+    kept = {name: os.environ.pop(name) for name in list(os.environ) if name.startswith("PG")}
+    try:
+        yield
+    finally:
+        os.environ.update(kept)
+
+
+def config_value(cfg: config.Config, pg_data: str, name: str) -> str:
+    """A parameter's value from the cluster's configuration files, without starting a server (F9).
+    Exactly as printed, less the newline ``postgres -C`` adds: nothing is trimmed (M9)."""
+    try:
+        r = subprocess.run([os.path.join(cfg.pg_bin, "postgres"), "-D", pg_data, "-C", name],
+                           capture_output=True, text=True, timeout=daemon.PG_STATUS_SECONDS)
+    except (subprocess.TimeoutExpired, UnicodeDecodeError):
+        raise _refuse("configuration_unreadable") from None
+    if r.returncode != 0:
+        raise _refuse("configuration_unreadable")
+    return r.stdout.removesuffix("\n")
+
+
+def last_start_synchronous(text: str) -> bool:
+    """Whether the last start's command line (``postmaster.opts``, F15) set a synchronous standby. A line
+    that names the setting and is not plainly readable is refused as ``configuration_unreadable``."""
+    name = re.compile(r"synchronous[-_]standby[-_]names", re.IGNORECASE)
+    if not name.search(text):
+        return False
+    # <program> "arg" "arg" ...: PostgreSQL quotes each argument and escapes nothing, so a value that
+    # itself holds a quote, or an empty argument, cannot be told from the separators.
+    line = re.fullmatch(r'[^"]+((?: "[^"]+")*)\s*', text)
+    found = [a for a in re.findall(r'"([^"]+)"', line[1])] if line else [text]
+    values = []
+    for arg in found:
+        if name.search(arg):
+            setting = re.fullmatch(r"(?:-c|--)?" + name.pattern + r"=(.*)", arg, re.IGNORECASE | re.DOTALL)
+            if setting is None:
+                raise _refuse("configuration_unreadable")
+            values.append(setting[1])
+    return values[-1] != ""
+
+
+class Server:
+    """The maintenance server: this process's child, on the cluster directory resolved and held open at
+    admission (M1, M3)."""
+
+    def __init__(self, cfg: config.Config, lease: int) -> None:
+        self.cfg, self.lease = cfg, lease
+        self.user = getpass.getuser()
+        self.pg_data = os.path.realpath(cfg.pg_data)
+        self.child: subprocess.Popen | None = None
+        self.ready = False
+        self.directory = self.port = None
+        self._stopped: bool | None = None
+        self._data: int | None = None
+
+    def close(self) -> None:
+        if self._data is not None:
+            os.close(self._data)
+            self._data = None
+
+    def _pid_file(self) -> list[str] | None:
+        """``postmaster.pid`` in the directory held open (F7); None without the file."""
+        try:
+            fd = os.open("postmaster.pid", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self._data)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+
+    def admit(self) -> None:
+        """M2, with the runtime lock held: decide, or refuse and change nothing."""
+        if daemon.pg_status(self.cfg, pg_data=self.pg_data) == "running":
+            raise _refuse("cluster_running")
+        self._data = os.open(self.pg_data, os.O_RDONLY | os.O_DIRECTORY)
+        if config_value(self.cfg, self.pg_data, _SYNC) != "":
+            raise _refuse("synchronous_replica")
+        try:
+            with open(os.open("postmaster.opts", os.O_RDONLY, dir_fd=self._data), encoding="utf-8") as f:
+                synchronous = last_start_synchronous(f.read())
+        except FileNotFoundError:
+            synchronous = False                             # never started
+        except (OSError, UnicodeDecodeError):
+            raise _refuse("configuration_unreadable") from None
+        if synchronous:
+            raise _refuse("synchronous_replica")
+        self.port = config_value(self.cfg, self.pg_data, "port")
+        runtime = os.path.dirname(self.cfg.socket)
+        self.directory = os.path.join(runtime, PRIVATE + secrets.token_hex(4))
+        if len(os.fsencode(os.path.join(self.directory, f".s.PGSQL.{self.port}"))) > UNIX_PATH_MAX:
+            raise _refuse("socket_path")
+
+    def launch(self) -> None:
+        """Start ``postgres`` in the private directory: the child is the postmaster itself (F10)."""
+        if '"' in self.user or "\n" in self.user:
+            raise UpmsError("forbidden", reason="superuser_name")
+        os.mkdir(self.directory, 0o700)
+        hba = os.path.join(self.directory, "pg_hba.conf")
+        with os.fdopen(os.open(hba, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
+            f.write(f'# upms upgrade: the bootstrap superuser only (contract 0.4, M1)\nlocal all "{self.user}" peer\n')
+        # On the command line, so no file, ALTER SYSTEM or reload changes them while it runs (F13).
+        fixed = {"listen_addresses": "", "unix_socket_directories": self.directory, "port": self.port,
+                 "hba_file": hba, "wal_level": "replica", "synchronous_commit": "on", "fsync": "on", _SYNC: ""}
+        argv = [os.path.join(self.cfg.pg_bin, "postgres"), "-D", self.pg_data]
+        for name, value in fixed.items():
+            argv += ["-c", f"{name}={value}"]
+        # The death signal follows the thread that forks: an upgrade runs in its process's main thread.
+        libc, parent = ctypes.CDLL(None), os.getpid()
+
+        def tie():
+            # In the child before exec: a fast shutdown when the upgrade ends (F11). A parent that
+            # ended before this took effect is noticed here.
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            if libc.prctl(_PR_SET_PDEATHSIG, signal.SIGINT, 0, 0, 0) != 0 or os.getppid() != parent:
+                os._exit(1)
+        with open(os.path.join(self.cfg.data_dir, "pg.log"), "ab") as log:
+            self.child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                          pass_fds=(self.lease,), start_new_session=True, preexec_fn=tie)
+
+    def await_ready(self) -> None:
+        deadline = time.monotonic() + START_SECONDS
+        while True:
+            if self.child.poll() is not None or time.monotonic() > deadline:
+                raise _interrupted("start")
+            lines = self._pid_file() or []
+            if len(lines) > 7 and lines[0] == str(self.child.pid) and lines[7].strip() == "ready":
+                self.ready = True
+                return
+            time.sleep(0.05)
+
+    def connect(self) -> psycopg.Connection:
+        """A superuser session on the child, or none: the peer that listens must be the child (F14)."""
+        conn = psycopg.connect(host=self.directory, hostaddr="", port=self.port, dbname=self.cfg.database,
+                               user=self.user, connect_timeout=10, autocommit=True)
+        try:
+            with socket.socket(fileno=os.dup(conn.pgconn.socket)) as peer:
+                pid, _uid, _gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if pid != self.child.pid:
+                raise _interrupted("connect")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def stop(self) -> bool:
+        """Stop the child and verify it (M3), once. True only for a verified stop: the child collected,
+        with status 0 if it had become ready; no ``postmaster.pid``; and ``pg_ctl status`` 3."""
+        if self._stopped is None:
+            self._stopped = self._stop()
+        return self._stopped
+
+    def _stop(self) -> bool:
+        if self.child is None:
+            return True                                     # no child was created: nothing ran
+        try:
+            if self.child.poll() is None:
+                self.child.send_signal(signal.SIGINT)       # not collected yet, so the PID is still its own
+            status = self.child.wait(STOP_SECONDS)
+            if self.ready and status != 0:
+                return False
+            return self._pid_file() is None and daemon.pg_status(self.cfg, pg_data=self.pg_data) == "stopped"
+        except (subprocess.TimeoutExpired, OSError, UpmsError):
+            return False
+
+
+def remove_attempt(cfg: config.Config) -> None:
+    """The private directories, then the launch record, each synced (M3). Called with the lock held and
+    no server of an upgrade alive, so every private directory is an ended attempt's. A removal that
+    fails raises and leaves the record."""
+    runtime = os.path.dirname(cfg.socket)
+    for name in os.listdir(runtime):
+        if name.startswith(PRIVATE):
+            shutil.rmtree(os.path.join(runtime, name))
+    daemon._sync_directory(runtime)
+    daemon.remove_launch_record(cfg)
+
+
+def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
+    """Migrate this instance's database; see the module text."""
+    hit = hook or (lambda name: None)
+    with ExitStack() as stack:
+        try:
+            lease = stack.enter_context(daemon.runtime_lock(cfg))
+        except UpmsError as error:
+            if error.fields.get("reason") != "instance_running":
+                raise
+            raise _refuse("instance_busy") from None
+        stack.enter_context(libpq_defaults_cleared())
+        server = Server(cfg, lease)
+        stack.callback(server.close)
+        server.admit()
+        stage = "recover"
+        try:
+            remove_attempt(cfg)
+            stage = "start"
+            daemon.write_launch_record(cfg, {"pg_data": server.pg_data, "directory": server.directory})
+            hit("upgrade.after_launch_record")
+            server.launch()
+            hit("upgrade.after_launch")
+            server.await_ready()
+            hit("upgrade.after_maintenance_start")
+            stage = "migrate"
+            with server.connect() as conn:
+                report = migrate.migrate_connection(conn, hook=hook)
+            stage = "validate"
+            with server.connect() as conn:
+                migrate.require_current(conn)               # publication only on this code's registry
+            hit("upgrade.after_validation")
+            stage = "stop"
+            if not server.stop():
+                raise _interrupted(stage)
+            hit("upgrade.after_stop")
+            stage = "cleanup"
+            remove_attempt(cfg)
+        except BaseException as error:
+            stopped = server.stop()
+            if stopped:
+                try:
+                    remove_attempt(cfg)
+                except OSError:
+                    pass                                    # the record stays; the next run removes it
+            if isinstance(error, (OSError, subprocess.SubprocessError, psycopg.Error)):
+                # Typed and content-free: the failure's class only.
+                error = _interrupted(stage, cause=type(error).__name__)
+            if isinstance(error, UpmsError):
+                error.fields.update(stage=stage, maintenance="stopped" if stopped else "unverified")
+                raise error from None
+            raise
+    return report

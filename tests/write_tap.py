@@ -40,7 +40,7 @@ Only counters are printed; no traced byte is stored. The scan fails closed:
   occur in a ``postgres`` write to a relation's main fork or a WAL file of a data directory whose
   lock file that role wrote in the trace (``STORAGE_KEY_TYPES``); the same bytes in any other file,
   or written by any other command, are a hit. Which relation, row or column holds the handle is not
-  visible in the trace; each allowed occurrence is counted by file class (``allowed_key_writes``);
+  visible in the trace; each allowed occurrence is counted by file class (``allowed_key_occurrences``);
 - every marker and identifier is also sought in its lower-case forms;
 - what the observer holds between lines (diagnostics, file writes awaiting registration, per-stream
   tails and unfinished calls' text) is capped together at ``RETAIN_CAP``, and one line's text at
@@ -167,7 +167,7 @@ _PYTHON = re.compile(r"python3?(?:\.\d+)?")
 # relfilenode, so the trace cannot tell the relation, row or column that holds the handle; a handle
 # persisted in an unrelated table of the same database is exempt here and needs the fixture's own
 # relation and field check. Each write in which an allowed handle occurs is counted by its file class
-# (``allowed_key_writes``: ``relation`` or ``wal``), so a run shows whether the allowance was used.
+# (``allowed_key_occurrences``: ``relation`` or ``wal``), so a run shows whether the allowance was used.
 STORAGE_KEY_TYPES = frozenset(("revision",))
 STORAGE_ROLE = "postgres"
 LOCK_FILE = "postmaster.pid"
@@ -367,7 +367,7 @@ def destination(path):
 
 
 def storage_class(path):
-    """The file class of a storage path for ``allowed_key_writes``: ``wal`` or ``relation``."""
+    """The file class of a storage path for ``allowed_key_occurrences``: ``wal`` or ``relation``."""
     m = _STORAGE.fullmatch(path)
     return "wal" if m is not None and m["wal"] else "relation"
 
@@ -397,6 +397,14 @@ def register(*identifiers):
         os.close(fd)
 
 
+def occurrences(stream, needle, start):
+    """How many times ``needle`` occurs in ``stream`` with its end after ``start``."""
+    count, at = 0, stream.find(needle, max(0, start - len(needle) + 1))
+    while at >= 0:
+        count, at = count + 1, stream.find(needle, at + 1)
+    return count
+
+
 class Scan:
     """Feed strace lines; read ``counters`` after ``finish``.
 
@@ -411,13 +419,12 @@ class Scan:
         self.expected = registrations
         self.trusted = trusted
         self.identifiers = self.unexempt = self.allowed = ()
-        self.allowed_keys = collections.Counter()      # writes in storage holding an allowed handle
+        self.allowed_keys = collections.Counter()      # occurrences of an allowed handle in storage
         self.overlap = max(max(map(len, self.markers)), IDENT_MAX) - 1
         self.pending, self.pending_roles, self.tails, self.pids, self.data_dirs = {}, {}, {}, set(), set()
         self.samples = []      # (reason, summary) for the first failures of each kind, for the run log
         self.comm = self.role = None
         self.line = ""
-        self.seen = set()
         self.by_command, self.by_path = collections.Counter(), collections.Counter()
         self.ends_by_command, self.commands = collections.Counter(), set()
         self.registered, self.exempt = set(), set()
@@ -512,11 +519,10 @@ class Scan:
         self.role = role(self.comm)
         if self.role == "missing":
             self._odd("missing_commands", "no command", line)
-        elif self.comm not in self.seen:
-            self.seen.add(self.comm)
-            self.commands.add(self.role)
+        else:
+            self.commands.add(self.role)        # a fixed category, never the decoded name
             if self.role == "unlisted":
-                self._odd("unknown_roles", "role", line)
+                self._odd("unknown_roles", "role", line)      # counts lines (F-S16CM7-08)
         if text.startswith("--- ") and text.endswith(" ---"):
             self.c["signal_lines"] += 1
             return
@@ -676,8 +682,8 @@ class Scan:
         else:
             needles = self.unexempt if storage else self.identifiers
             self.c["identifier_hits"] += any(ident in joined for ident in needles)
-            if storage and any(ident in joined for ident in self.allowed):
-                self.allowed_keys[storage_class(path)] += 1
+            if storage:
+                self._allow(path, joined, len(prior))
         tail = joined[-self.overlap:]
         if self._admit(len(tail)):
             self.tails[key] = tail
@@ -685,14 +691,21 @@ class Scan:
             _zero((tail,))
         _zero((prior, joined))
 
+    def _allow(self, path, stream, start):
+        """Count each occurrence of an allowed handle that ends after ``start`` once, so one in the tail
+        carried from an earlier write is not counted again and held writes count as scanned ones do
+        (F-S16CM7-08). A page written twice counts twice: these are written bytes, not stored values."""
+        if count := sum(occurrences(stream, ident, start) for ident in self.allowed):
+            self.allowed_keys[storage_class(path)] += count
+
     def _release(self):
         """Scan the held file writes for every registered identifier (those in cluster storage for
         identifiers without the storage allowance), then zero and drop them."""
         for (_pid, path, storage), stream in self.retained.items():
             needles = self.unexempt if storage else self.identifiers
             self.c["identifier_hits"] += any(ident in stream for ident in needles)
-            if storage and any(ident in stream for ident in self.allowed):
-                self.allowed_keys[storage_class(path)] += 1
+            if storage:
+                self._allow(path, stream, 0)
             self.held -= len(stream)
         _zero(self.retained.values())
         self.retained.clear()
@@ -764,8 +777,7 @@ class Scan:
         # No raw line, decoded command name or role survives finish (F-S16CM6-08); ``commands`` keeps
         # only their fixed roles.
         self._forget()
-        self.seen.clear()
-        self.c["allowed_key_writes"] = dict(sorted(self.allowed_keys.items()))
+        self.c["allowed_key_occurrences"] = dict(sorted(self.allowed_keys.items()))
         self.c["writer_processes"] = len(self.pids)
         self.c["writes_by_command"] = dict(sorted(self.by_command.items()))
         self.c["writes_by_path_class"] = dict(sorted(self.by_path.items()))

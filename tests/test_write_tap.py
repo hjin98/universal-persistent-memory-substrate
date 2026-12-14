@@ -638,7 +638,7 @@ class StorageAllowance(unittest.TestCase):
             with self.subTest(path=rest):
                 c, failed = self.run_write(f"{self.data}/{rest}")
                 self.assertEqual((c["identifier_hits"], c["storage_writes"], failed), (0, 1, False))
-                self.assertEqual(c["allowed_key_writes"], {kind: 1})
+                self.assertEqual(c["allowed_key_occurrences"], {kind: 1})
 
     def test_the_same_bytes_at_any_other_destination_fail(self):
         # F-S16CM6-07: a relation's free-space, visibility and init forks and the shared catalogs hold
@@ -651,7 +651,7 @@ class StorageAllowance(unittest.TestCase):
                      "/tmp/upms-diagnostic/report.txt", "/tmp/other/base/5/16384"):
             with self.subTest(path=path):
                 c, failed = self.run_write(path)
-                self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_writes"]), (1, 0, {}))
+                self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_occurrences"]), (1, 0, {}))
                 self.assertTrue(failed)
 
     def test_the_same_destination_by_another_command_fails(self):
@@ -732,13 +732,13 @@ class AllowanceQualification(unittest.TestCase):
             with self.subTest(first=order[0]):
                 c, failed = scan(lock(self.data), registration(ident=REVISION), *map(self.key, order),
                                  registrations=TYPED)
-                self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_writes"]),
+                self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_occurrences"]),
                                  (len(forbidden), len(allowed), {"relation": 2, "wal": 1}))
                 self.assertTrue(failed)
         # The allowed destinations alone pass; a storage write without the handle is not counted.
         c, failed = scan(lock(self.data), registration(ident=REVISION), *map(self.key, allowed),
                          f'{pg()} write({fd(self.data + "/base/5/1")}, "{hx(b"x")}", 1) = 1', registrations=TYPED)
-        self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_writes"], failed),
+        self.assertEqual((c["identifier_hits"], c["storage_writes"], c["allowed_key_occurrences"], failed),
                          (0, 4, {"relation": 2, "wal": 1}, False))
 
     def test_a_held_storage_write_is_counted_when_released(self):
@@ -750,12 +750,40 @@ class AllowanceQualification(unittest.TestCase):
                              self.key(f"{self.data}/pg_wal/000000010000000000000001"),
                              registration(ident=REVISION + b"\0" + token), registrations=(("revision", "token"),))
         self.assertEqual((c["registration_mismatch"], c["identifier_hits"], c["storage_writes_unscanned"],
-                          c["allowed_key_writes"], failed), (0, 0, 0, {"relation": 1, "wal": 1}, False))
+                          c["allowed_key_occurrences"], failed), (0, 0, 0, {"relation": 1, "wal": 1}, False))
+
+    def test_each_allowed_occurrence_is_counted_once_held_or_not(self):
+        """F-S16CM7-08: an occurrence carried in a stream's tail is not counted again, two in one write
+        are two, one split across writes is one, and holding the writes changes no count."""
+        path = f"{self.data}/base/5/16384"
+
+        def put(data):
+            return f'{pg()} write({fd(path)}, "{hx(data)}", {len(data)}) = {len(data)}'
+        writes = (put(b"a " + REVISION), put(b"b"), put(REVISION + b" " + REVISION), put(REVISION[:9]), put(REVISION[9:]))
+        c, failed = scan(lock(self.data), registration(ident=REVISION), *writes, registrations=TYPED)
+        self.assertEqual((c["allowed_key_occurrences"], c["identifier_hits"], failed), ({"relation": 4}, 0, False))
+        token = b"opaquetoken0123456789"
+        with mock.patch.dict(write_tap.IDENT_TYPES, {"token": re.compile(rb"[0-9a-z]{21}")}):
+            for held in range(len(writes) + 1):
+                with self.subTest(held=held):
+                    c, failed = scan(lock(self.data), *writes[:held], registration(ident=REVISION + b"\0" + token),
+                                     *writes[held:], registrations=(("revision", "token"),))
+                    self.assertEqual((c["allowed_key_occurrences"], c["identifier_hits"], failed),
+                                     ({"relation": 4}, 0, False))
+
+    def test_many_command_names_are_counted_and_none_is_held(self):
+        """F-S16CM7-08: no set of decoded names grows outside the cap; each line is counted."""
+        s = write_tap.Scan((MARK,))
+        for i in range(50):
+            s.feed(f'9<{hx(b"job%d" % i)}> write({fd("/tmp/f")}, "{hx(b"x")}", 1) = 1')
+        self.assertEqual(s.c["unknown_roles"], 50)
+        self.assertNotIn("job", repr(vars(s)))
+        self.assertEqual(s.commands, {"unlisted"})
 
     def test_storage_writes_before_a_typed_registration_are_counted_unscanned(self):
         c, failed = scan(lock(self.data), self.key(f"{self.data}/base/5/16384"), registration(ident=REVISION),
                          self.key(f"{self.data}/base/5/16384"), registrations=TYPED)
-        self.assertEqual((c["storage_writes"], c["storage_writes_unscanned"], c["allowed_key_writes"], failed),
+        self.assertEqual((c["storage_writes"], c["storage_writes_unscanned"], c["allowed_key_occurrences"], failed),
                          (2, 1, {"relation": 1}, False))
 
     def test_the_registrant_is_retired_when_its_process_ends(self):
@@ -845,7 +873,7 @@ class Bounds(unittest.TestCase):
         s.feed(f'9<{hx(comm)}> write({fd("/tmp/f")}, "{hx(b"a " + MARK)}", {len(MARK) + 2}) = {len(MARK) + 2}')
         self.assertEqual((s.line, s.comm, s.role), ("", None, None))
         c = s.finish()
-        self.assertEqual((s.line, s.comm, s.role, s.seen, s.held), ("", None, None, set(), 0))
+        self.assertEqual((s.line, s.comm, s.role, s.held), ("", None, None, 0))
         self.assertEqual((c["marker_hits"], c["unknown_roles"], c["commands"]), (1, 1, ["python", "unlisted"]))
         kept = repr({name: value for name, value in vars(s).items() if name != "markers"})
         for text in (hx(MARK), hx(comm), comm.decode()):

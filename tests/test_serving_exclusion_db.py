@@ -1,5 +1,5 @@
 """Serving admission and fail-stop in process (D4 §5.4; the migration and serving contract,
-proposals 0.2 and 0.3, M2, M4 to M6; Sol's reviews F-S16CM3-01, F-S16CM4-01, F-S16CM5-04 and -05,
+proposal 0.4, M2, M4 to M6; Sol's reviews F-S16CM3-01, F-S16CM4-01, F-S16CM5-04 and -05,
 F-S16CM6-04 and -05).
 
 Under 0.2 an upgrade migrates only on an isolated server, after a verified stop, so exclusion is
@@ -20,13 +20,13 @@ import io
 import json
 import os
 import statistics
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import psycopg
+from psycopg.conninfo import make_conninfo
 
 from upms import daemon, protocol, worker
 from upms import release as release_module
@@ -106,28 +106,28 @@ class ServingExclusion(BatchFixture):
         before = self.registry()
         with psycopg.connect(self.super_dsn, autocommit=True) as first:
             first.execute("SELECT pg_advisory_lock(%s)", (migrate._LOCK_KEY,))
-            upgrade = ThreadPoolExecutor(1).submit(migrate.migrate, self.super_dsn, _step())
+            # F-S16CM5-08, -06-06, -07-07: a migrator that waits is ended by its own session's name and
+            # proven ended before the lock (and the fixture) is released, on every path out of here.
+            name = "fixture-migrator-" + new_id()
+            upgrade = ThreadPoolExecutor(1).submit(
+                migrate.migrate, make_conninfo(self.super_dsn, application_name=name), _step())
+            refused = None
             try:
                 upgrade.result(REFUSAL_SECONDS)
             except UpmsError as error:
                 refused = error
             except TimeoutError:
-                # F-S16CM5-08: end the waiting migrator and join it before any cleanup, so it cannot
-                # migrate the fixture once the lock is released.
-                # F-S16CM6-06: terminate the waiting session, then prove the migrator ended before the
-                # lock (and the fixture) is released; a migrator still running is reported, never left.
-                first.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
-                              " WHERE wait_event_type = 'Lock' AND wait_event = 'advisory'"
-                              " AND pid <> pg_backend_pid()")
+                pass
+            finally:
                 try:
-                    upgrade.result(PAUSE_SECONDS)
-                except Exception:          # noqa: BLE001: the terminated migrator's own error
-                    pass
-                if not upgrade.done():
-                    os._exit(70)           # cannot prove it ended: stop before the lock is released
-                self.fail("the migrator waited instead of refusing (M2)")
-            else:
-                self.fail("the migration was not refused")
+                    if not upgrade.done():
+                        first.execute("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity"
+                                      " WHERE application_name = %s", (name,))
+                        upgrade.exception(PAUSE_SECONDS)
+                finally:
+                    if not upgrade.done():
+                        os._exit(70)
+            self.assertIsNotNone(refused, "the migrator waited or migrated instead of refusing (M2)")
         self.assertEqual(refused.to_dict(), {"error": "unsupported_in_slice", "reason": "migration_running"})
         self.assertEqual(self.registry(), before)
         self.assertEqual(self.sql("SELECT to_regclass('upms_meta.fixture_exclusion') IS NULL"), [(True,)])
@@ -222,8 +222,8 @@ class ServingExclusion(BatchFixture):
                 pause.release()
                 thread.join(PAUSE_SECONDS)
         self.assertFalse(thread.is_alive())
-        # Its begin check passed before the loss: it commits on its own session and its reply is
-        # sent, content and committed release right included (contract 0.3, M5).
+        # Its begin check passed before the loss: it commits on its own session and its reply is handed
+        # to the send owner with a ``committed`` right, which alone lets nothing out (contract 0.4, M5).
         self.assert_released(result["reply"], "Synthetic post-fence witness.")
         self.assertEqual(self.call(self.mcp, "expand", revision=revision)["error"], "fenced")
 
@@ -263,9 +263,9 @@ class ServingExclusion(BatchFixture):
         self.assertNotIn("Synthetic pre-commit witness.", json.dumps(reply))
         self.assertTrue(self.inst.fenced.is_set())
 
-    def test_a_release_committed_before_the_loss_is_sent(self):
+    def test_a_release_committed_before_the_loss_is_handed_over(self):
         """Loss at the pre-send point: the release committed on the admitted server, so its reply is
-        sent under the unchanged release-right rules (M5)."""
+        handed over; its send still needs ``begin_send`` (contract 0.4, M5; ``LiveSocket``)."""
         revision = self.direct("Synthetic pre-send witness.")
         reply = self.held_at("release.after_commit_before_send", "expand", {"revision": revision, "detail": "full"})
         self.assert_released(reply, "Synthetic pre-send witness.")
@@ -275,7 +275,7 @@ class ServingExclusion(BatchFixture):
 
     def test_a_request_whose_server_went_away_gets_a_typed_answer_on_its_live_connection(self):
         """The server is gone under an admitted request (its session fails): the answer is typed and
-        the connection stays (contract 0.3, M5): ``release_unavailable`` to an agent, ``fenced``
+        the connection stays (contract 0.4, M5): ``release_unavailable`` to an agent, ``fenced``
         otherwise. EOF only when the daemon exits."""
         def gone(conn, args):
             self.terminate_guard()
@@ -345,7 +345,7 @@ class ServingExclusion(BatchFixture):
 
     def test_the_fence_answers_first_for_every_decoded_frame(self):
         """F-S16CM6-04: once fenced, no earlier answer: an unknown operation, a transmitter not allowed,
-        a malformed argument shape, and a quiescing daemon all answer ``fenced`` (contract 0.3, M5)."""
+        a malformed argument shape, and a quiescing daemon all answer ``fenced`` (contract 0.4, M5)."""
         cli = self.connection("cli")
         self.terminate_guard()
         self.assertEqual(self.call(self.mcp, "get_overview", level="L0", detail="index")["error"], "fenced")
@@ -359,6 +359,23 @@ class ServingExclusion(BatchFixture):
                 self.assertEqual(self.d.dispatch(conn, frame), {"id": frame["id"], "error": "fenced"})
         with patch.object(self.d, "_quiescing", True):
             self.assertEqual(self.d.dispatch(cli, {"id": 6, "op": "status", "args": {}}), {"id": 6, "error": "fenced"})
+        for frame in ({"op": "ping", "args": {}}, {"id": "7", "op": "ping", "args": {}}):
+            with self.subTest(frame=frame), self.assertRaises(protocol.ProtocolError):
+                self.d.dispatch(cli, frame)                # no well-formed ID: the connection closes
+
+    def test_a_fence_set_while_a_request_waits_for_admission_precedes_quiescing(self):
+        """F-S16CM7-05: the fence and the quiescing flag are read together, the fence first."""
+        cli, fenced, lock = self.connection("cli"), self.inst.fenced, self.d._admission
+
+        class Admission:
+            def __enter__(self):
+                lock.acquire()
+                fenced.set()                               # set by another thread just before admission
+
+            def __exit__(self, *exc):
+                lock.release()
+        with patch.object(self.d, "_quiescing", True), patch.object(self.d, "_admission", Admission()):
+            self.assertEqual(self.d.dispatch(cli, {"id": 1, "op": "status", "args": {}}), {"id": 1, "error": "fenced"})
 
     def test_a_held_session_found_closed_at_start_is_lost_not_replaced(self):
         """F-S16CM6-04: ``start()`` with a held session already closed fences; it never opens another."""

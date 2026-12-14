@@ -19,10 +19,9 @@ trusted. Two kinds exist:
   or history row is dropped and no erased byte is restored (T16 part a).
 
 Migrations of an existing instance run offline, on an isolated server (the migration and serving
-contract, proposal 0.3, M1 to M9; F-S16CM5-01 to -05, F-S16CM6-01 to -05). ``upms upgrade``
-(``cli.upgrade``) verifies the cluster is stopped, records its launch, starts it on a private socket
-whose ``hba_file`` admits only the bootstrap superuser, migrates, validates the registry with
-``require_current``, and stops it again, verified, before removing the launch record. No service
+contract, proposal 0.4, M1 to M9). ``upms upgrade`` (``upgrade.py``) starts that server as its own
+child on a private socket whose ``hba_file`` admits only the bootstrap superuser, migrates, validates
+the registry with ``require_current``, and stops it again, verified, before it reports. No service
 role can authenticate to that server, so exclusion does not depend on anything a serving process
 holds. This module therefore checks nothing about other sessions: ``migrate`` refuses at once only
 when another migration holds the migration lock (``migration_running``; it never waits), and its

@@ -156,7 +156,7 @@ class CliAndResources(unittest.TestCase):
             inst = Mock(committer=SimpleNamespace(disk=disk))
             args = SimpleNamespace(bootstrap=False, test_replica=False)
             with patch.object(archive.os, "statvfs", return_value=space), \
-                    patch.object(daemon, "pg_running", return_value=True), \
+                    patch.object(daemon, "pg_status", return_value="running"), \
                     patch.object(daemon, "pg_listening_socket", side_effect=lambda cfg: cfg.pg_socket_dir), \
                     patch.object(daemon, "read_launch_record", return_value=None), \
                     patch.object(daemon, "Instance", return_value=inst), \

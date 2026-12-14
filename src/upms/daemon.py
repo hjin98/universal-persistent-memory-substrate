@@ -178,7 +178,7 @@ class Instance:
         # upgrade can run while this process lives (it holds the runtime lock), so the session's
         # loss means the server went away, never that a migration ran under it.
         self._serving: psycopg.Connection | None = None
-        # never_held, held, released (ended on purpose) or lost (contract 0.3, M5). A session can be
+        # never_held, held, released (ended on purpose) or lost (contract 0.4, M5). A session can be
         # opened only from never_held or released; a held one found closed or failing is lost.
         self._serving_state = "never_held"
         self._serving_mutex = threading.Lock()
@@ -549,7 +549,7 @@ class Connection:
         restore_operation = op in ("restore_acknowledge", "restore_attest_continuity", "restore_resolve")
         try:
             if inst.fenced.is_set():
-                raise UpmsError("fenced")             # before any other check (contract 0.3, M5)
+                raise UpmsError("fenced")             # before any other check (contract 0.4, M5)
             if not isinstance(op, str) or not isinstance(args, dict) or set(frame) - {"id", "op", "args"}:
                 raise UpmsError("plan_invalid", reason="frame")
             handler = OPERATIONS.get(op)
@@ -1974,11 +1974,13 @@ class Daemon:
             self._quiescing = False
 
     def dispatch(self, conn, frame):
-        if self.instance.fenced.is_set():
-            return {"id": request_id(frame), "error": "fenced"}   # before quiescing (contract 0.3, M5)
+        rid = request_id(frame)               # a frame without a well-formed ID cannot be answered (M5)
         with self._admission:
+            # Read together, the fence first: no request gets the quiescing answer once fenced (M5).
+            if self.instance.fenced.is_set():
+                return {"id": rid, "error": "fenced"}
             if self._quiescing:
-                return {"id": request_id(frame), "error": "restore_incomplete", "reason": "replacing_instance"}
+                return {"id": rid, "error": "restore_incomplete", "reason": "replacing_instance"}
             self._active_requests += 1
         try:
             return conn.handle(frame)
@@ -2348,33 +2350,20 @@ def pg_listening_socket(cfg: config.Config) -> str | None:
     return lines[4] if len(lines) > 4 else ""
 
 
-PG_CTL_SECONDS = 60
 PG_STATUS_SECONDS = 30
 
 
-def pg_status(cfg: config.Config, *, timeout: float = PG_STATUS_SECONDS) -> str:
+def pg_status(cfg: config.Config, *, timeout: float = PG_STATUS_SECONDS, pg_data: str | None = None) -> str:
     """``running`` (``pg_ctl status`` 0) or ``stopped`` (3); any other exit, such as 4 for a data
-    directory that cannot be read, or no answer in time, is not a run state (contract 0.3, F8)."""
+    directory that cannot be read, or no answer in time, is not a run state (contract 0.4, F8)."""
     try:
-        r = subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "status"],
+        r = subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", pg_data or cfg.pg_data, "status"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise UpmsError("unsupported_in_slice", reason="cluster_status_unknown") from None
     if r.returncode in (0, 3):
         return "running" if r.returncode == 0 else "stopped"
     raise UpmsError("unsupported_in_slice", reason="cluster_status_unknown")
-
-
-def postmaster_identity(cfg: config.Config) -> dict | None:
-    """The running server as ``postmaster.pid`` names it (F7): PID, data directory, start time,
-    first bound socket directory (empty until one is bound) and status. None without the file."""
-    try:
-        with open(os.path.join(cfg.pg_data, "postmaster.pid"), encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except FileNotFoundError:
-        return None
-    field = (lambda i: lines[i].strip() if len(lines) > i else "")
-    return {"pid": field(0), "data": field(1), "start": field(2), "socket": field(4), "status": field(7)}
 
 
 LAUNCH_RECORD = "upgrade-launch.json"
@@ -2389,16 +2378,18 @@ def _sync_directory(path: str) -> None:
 
 
 def read_launch_record(cfg: config.Config) -> dict | None:
-    """An upgrade's launch record (contract 0.3, M3), or None. One that cannot be read is kept and
-    treated as present: nothing is owned by it, and ``upmsd`` refuses while it exists."""
+    """The record of an upgrade that has not published (contract 0.4, M3), or None. It proves nothing
+    about any server. One that cannot be opened, read or parsed counts as present: an empty record."""
     try:
-        with open(os.path.join(cfg.data_dir, LAUNCH_RECORD), "rb") as f:
-            raw = f.read()
+        fd = os.open(os.path.join(cfg.data_dir, LAUNCH_RECORD), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
+    except OSError:
+        return {}
     try:
-        record = json.loads(raw)
-    except ValueError:
+        with os.fdopen(fd, "rb") as f:
+            record = json.loads(f.read())
+    except (OSError, ValueError, RecursionError):
         return {}
     return record if isinstance(record, dict) else {}
 
@@ -2423,71 +2414,10 @@ def remove_launch_record(cfg: config.Config) -> None:
     _sync_directory(cfg.data_dir)
 
 
-def owns_server(cfg: config.Config, record: dict | None, ident: dict | None) -> bool:
-    """Whether the running server is the one the launch record launched (M3): the same data
-    directory, ``ready``, bound to the record's socket directory, and, once the record holds them,
-    the same PID and start time. Anything else, a server still starting included, is not owned."""
-    if not record or not ident or not record.get("socket_dir"):
-        return False
-    if ident["status"] != "ready" or ident["socket"] != record["socket_dir"]:
-        return False
-    data = os.path.realpath(ident["data"]) if ident["data"] else ""
-    if not data or data != os.path.realpath(cfg.pg_data) or data != os.path.realpath(record.get("pg_data", "")):
-        return False
-    if "pid" in record and (record["pid"], record.get("start")) != (ident["pid"], ident["start"]):
-        return False
-    return True
-
-
-def pg_stop_verified(cfg: config.Config, *, timeout: float = PG_CTL_SECONDS) -> bool:
-    """Stop the cluster and prove it stopped (M3): the stop's own result is checked, and only a
-    following ``pg_ctl status`` of 3 counts. False means the stop is unverified."""
-    try:
-        r = subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-t", str(int(timeout)),
-                            "-m", "fast", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=timeout + 30)
-    except subprocess.TimeoutExpired:
-        return False
-    try:
-        stopped = pg_status(cfg) == "stopped"
-    except UpmsError:
-        return False
-    return stopped and (r.returncode == 0 or postmaster_identity(cfg) is None)
-
-
-def pg_config_value(cfg: config.Config, name: str) -> str:
-    """A parameter's value from the cluster's configuration files, without starting a server (F9)."""
-    try:
-        r = subprocess.run([os.path.join(cfg.pg_bin, "postgres"), "-D", cfg.pg_data, "-C", name],
-                           capture_output=True, text=True, timeout=PG_STATUS_SECONDS)
-    except subprocess.TimeoutExpired:
-        raise UpmsError("unsupported_in_slice", reason="configuration_unreadable") from None
-    if r.returncode != 0:
-        raise UpmsError("unsupported_in_slice", reason="configuration_unreadable")
-    return r.stdout.strip()
-
-
-def pg_start_maintenance(cfg: config.Config, socket_dir: str, superuser: str) -> None:
-    """Start the cluster isolated (contract 0.2, M1): on the private ``socket_dir`` only, with an
-    ``hba_file`` there that admits the bootstrap superuser by peer identity and nothing else, no
-    replication included. ``hba_file`` is fixed for the server's life (it can be set only at start),
-    and authentication precedes any database access, so no service role can enter it."""
-    if '"' in superuser or "\n" in superuser:
-        raise UpmsError("forbidden", reason="superuser_name")
-    hba = os.path.join(socket_dir, "pg_hba.conf")
-    fd = os.open(hba, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(f'# upms upgrade: the bootstrap superuser only (contract 0.2, M1)\nlocal all "{superuser}" peer\n')
-    opts = (f"-c listen_addresses='' -c unix_socket_directories={socket_dir} -c hba_file={hba}"
-            " -c wal_level=replica -c synchronous_commit=on -c fsync=on")
-    subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", cfg.pg_data, "-w", "-t", str(PG_CTL_SECONDS),
-                    "-l", os.path.join(cfg.data_dir, "pg.log"), "-o", opts, "start"],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
 @contextmanager
 def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
-    """A restoring process and a serving process cannot own the same configured endpoint."""
+    """A restoring process and a serving process cannot own the same configured endpoint. Yields the
+    lock's descriptor: an upgrade's server inherits it, so the lock lasts while that server lives."""
     parent = os.path.dirname(cfg.socket)
     os.makedirs(parent, mode=0o700, exist_ok=True)
     st = os.lstat(parent)
@@ -2499,7 +2429,7 @@ def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
             fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError:
             raise UpmsError("restore_incomplete", reason="instance_running") from None
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -2620,12 +2550,12 @@ def _run_instance(cfg, args):
         # that failed or timed out included, since pg_ctl may leave the server starting
         # (F-I8AR-02). The stop itself can fail; then the operator inspects the cluster.
         if read_launch_record(cfg) is not None:
-            # An upgrade launched and has not published (contract 0.3, M4, M7): refused before
+            # An upgrade began and has not published (contract 0.4, M4, M7): refused before
             # anything is started or connected, whatever the cluster's state.
             raise UpmsError("schema_unsupported", reason="maintenance")
-        if pg_running(cfg):
+        if pg_status(cfg) == "running":                # neither running nor stopped is refused (M4)
             if pg_listening_socket(cfg) != cfg.pg_socket_dir:
-                # A server on another socket, an upgrade's isolated one included (M4).
+                # A server on another socket (M4).
                 raise UpmsError("schema_unsupported", reason="maintenance")
         else:
             started_pg = True
