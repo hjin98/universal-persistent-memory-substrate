@@ -9133,3 +9133,18 @@ MUTANTS += [
        '            self.commands.add(self.comm)        #')],
      ['test_many_command_names_are_counted_and_none_is_held']),
 ]
+
+MUTANTS += [
+    ("c16cm13_apply_without_recovery_profile", "M3 a pending migration requires a qualified recovery profile",
+     "upms/upgrade.py",
+     [('            with server.connect(read_only=True) as conn:\n'
+       '                require_current_source(conn)\n',
+       '            with server.connect() as conn:\n'
+       '                migrate.migrate_connection(conn)\n')],
+     ["test_pending_predecessor_migration_refuses_without_a_qualified_recovery_profile"]),
+    ("c16cm13_overwrite_started_intent", "M7 an earlier started intent remains in custody without a qualified profile",
+     "upms/upgrade.py",
+     [('        if previous is not None and previous["phase"] == "migration_started":\n'
+       '            raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable")\n', '')],
+     ["test_started_intent_stays_in_custody_even_when_the_registry_is_current"]),
+]
