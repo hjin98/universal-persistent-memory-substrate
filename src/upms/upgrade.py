@@ -58,6 +58,21 @@ def _interrupted(stage: str, **fields) -> UpmsError:
 
 
 @contextmanager
+def child_reaping():
+    """Keep child exit statuses from the first admission probe through shutdown."""
+    try:
+        # On Linux signal.signal replaces the disposition without SA_NOCLDWAIT. The command's
+        # main thread owns the maintenance child and serializes every wait and stop signal.
+        previous = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    except (OSError, ValueError):
+        raise _refuse("child_reaping_unavailable") from None
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
+@contextmanager
 def libpq_defaults_cleared():
     """No ``PG*`` variable reaches libpq or the server: an address, service, port or option set there
     could send a session elsewhere (M1, F14)."""
@@ -74,7 +89,7 @@ def config_value(cfg: config.Config, pg_data: str, name: str) -> str:
     try:
         r = subprocess.run([os.path.join(cfg.pg_bin, "postgres"), "-D", pg_data, "-C", name],
                            capture_output=True, text=True, timeout=daemon.PG_STATUS_SECONDS)
-    except (subprocess.TimeoutExpired, UnicodeDecodeError):
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         raise _refuse("configuration_unreadable") from None
     if r.returncode != 0:
         raise _refuse("configuration_unreadable")
@@ -98,7 +113,7 @@ def last_start_synchronous(text: str) -> bool:
             if setting is None:
                 raise _refuse("configuration_unreadable")
             values.append(setting[1])
-    return values[-1] != ""
+    return bool(values and values[-1])
 
 
 class Server:
@@ -110,6 +125,7 @@ class Server:
         self.user = getpass.getuser()
         self.pg_data = os.path.realpath(cfg.pg_data)
         self.child: subprocess.Popen | None = None
+        self._launch_attempted = False
         self.ready = False
         self.directory = self.port = None
         self._stopped: bool | None = None
@@ -172,16 +188,28 @@ class Server:
             # In the child before exec: a fast shutdown when the upgrade ends (F11). A parent that
             # ended before this took effect is noticed here.
             signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
             if libc.prctl(_PR_SET_PDEATHSIG, signal.SIGINT, 0, 0, 0) != 0 or os.getppid() != parent:
                 os._exit(1)
         with open(os.path.join(self.cfg.data_dir, "pg.log"), "ab") as log:
+            self._launch_attempted = True
             self.child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                           pass_fds=(self.lease,), start_new_session=True, preexec_fn=tie)
+
+    def _child_status(self) -> int | None:
+        """Read the real wait status. ECHILD means ownership was lost, never a successful exit."""
+        child = self.child
+        if child.returncode is None:
+            pid, status = os.waitpid(child.pid, os.WNOHANG)
+            if pid:
+                # Popen still owns the process object. Record the status consumed by this waiter.
+                child.returncode = os.waitstatus_to_exitcode(status)
+        return child.returncode
 
     def await_ready(self) -> None:
         deadline = time.monotonic() + START_SECONDS
         while True:
-            if self.child.poll() is not None or time.monotonic() > deadline:
+            if self._child_status() is not None or time.monotonic() > deadline:
                 raise _interrupted("start")
             lines = self._pid_file() or []
             if len(lines) > 7 and lines[0] == str(self.child.pid) and lines[7].strip() == "ready":
@@ -212,15 +240,22 @@ class Server:
 
     def _stop(self) -> bool:
         if self.child is None:
-            return True                                     # no child was created: nothing ran
+            return not self._launch_attempted
         try:
-            if self.child.poll() is None:
-                self.child.send_signal(signal.SIGINT)       # not collected yet, so the PID is still its own
-            status = self.child.wait(STOP_SECONDS)
+            status = self._child_status()
+            if status is None:
+                # Only this thread waits for the child. Even if the child exits here, normal
+                # reaping keeps its PID reserved until the wait below collects it.
+                os.kill(self.child.pid, signal.SIGINT)
+                deadline = time.monotonic() + STOP_SECONDS
+                while (status := self._child_status()) is None:
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.05)
             if self.ready and status != 0:
                 return False
             return self._pid_file() is None and daemon.pg_status(self.cfg, pg_data=self.pg_data) == "stopped"
-        except (subprocess.TimeoutExpired, OSError, UpmsError):
+        except (OSError, UpmsError):
             return False
 
 
@@ -240,6 +275,7 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
     """Migrate this instance's database; see the module text."""
     hit = hook or (lambda name: None)
     with ExitStack() as stack:
+        stack.enter_context(child_reaping())
         try:
             lease = stack.enter_context(daemon.runtime_lock(cfg))
         except UpmsError as error:

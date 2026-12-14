@@ -687,7 +687,7 @@ class StopPredicate(unittest.TestCase):
     def verdict(self, *, ready=True, code=0, pid_file=None, status="stopped"):
         server = upgrade.Server.__new__(upgrade.Server)
         server.cfg, server.pg_data, server.ready, server._stopped = None, "/fixture/pg", ready, None
-        server.child = SimpleNamespace(poll=lambda: code, wait=lambda seconds: code)
+        server.child = SimpleNamespace(returncode=code)
         server._pid_file = lambda: pid_file
         with patch.object(daemon, "pg_status", **({"side_effect": status} if isinstance(status, Exception)
                                                   else {"return_value": status})):
@@ -701,10 +701,51 @@ class StopPredicate(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(self.verdict(**change))
 
+    def test_unknown_child_status_never_authorizes_a_signal_or_verified_stop(self):
+        server = upgrade.Server.__new__(upgrade.Server)
+        server.child = SimpleNamespace(pid=123, returncode=None)
+        server._stopped = None
+        with (patch.object(upgrade.os, "waitpid", side_effect=ChildProcessError),
+              patch.object(upgrade.os, "kill") as send):
+            self.assertFalse(server.stop())
+        send.assert_not_called()
+
+    def test_an_attempted_launch_without_a_child_handle_is_unverified(self):
+        server = upgrade.Server.__new__(upgrade.Server)
+        server.child, server._stopped, server._launch_attempted = None, None, True
+        self.assertFalse(server.stop())
+
+    def test_ignored_sigchld_is_reset_before_the_first_helper(self):
+        script = """
+import signal, subprocess, sys
+from unittest.mock import patch
+from upms import daemon, upgrade
+from upms.errors import UpmsError
+
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+
+def admission(_cfg):
+    child = subprocess.run([sys.executable, '-c', 'raise SystemExit(23)'], timeout=5)
+    assert child.returncode == 23, child.returncode
+    raise UpmsError('restore_incomplete', reason='instance_running')
+
+with patch.object(daemon, 'runtime_lock', admission):
+    try:
+        upgrade.upgrade(None)
+    except UpmsError as error:
+        assert error.fields['reason'] == 'instance_busy'
+    else:
+        raise AssertionError('admission should refuse')
+assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+"""
+        child = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(child.returncode, 0, child.stderr)
+
     def test_the_last_start_is_read_as_postgresql_writes_it(self):
         line = '/pg/bin/postgres "-D" "/d" "-c" "port=5432"'
         name = "synchronous_standby_names"
         for text, expected in ((line + "\n", False), (f'{line} "-c" "{name}="\n', False),
+                               (f'/pg/{name}/bin/postgres "-D" "/d"\n', False),
                                (f'{line} "-c" "{name}=a"\n', True), (f'{line} "--{name.replace("_", "-")}=a"\n', True),
                                (f'{line} "-c" "{name.upper()}=a"\n', True),
                                (f'{line} "-c" "{name}=a" "-c" "{name}="\n', False),
