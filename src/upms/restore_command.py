@@ -832,17 +832,20 @@ def _test_work(cfg):
 
 @contextlib.contextmanager
 def _restore_work(cfg, scratch):
-    from .daemon import runtime_lock
+    from .daemon import require_no_launch_record, runtime_lock
 
+    if scratch:
+        with _test_work(cfg) as work:
+            yield work
+        return
+    # Upgrade and daemon startup acquire this lock before the runtime lease.
+    # A journal cannot appear between ordinary admission and replacement.
     with runtime_lock(cfg, suffix=".cutover"):
+        require_no_launch_record(cfg, allow_missing_directory=True)
         sweep_staging(cfg)
-        if not scratch:
-            data = Path(cfg.data_dir)
-            with tempfile.TemporaryDirectory(prefix=f".{data.name}.restore-work-", dir=data.parent) as work:
-                yield work
-            return
-    with _test_work(cfg) as work:
-        yield work
+        data = Path(cfg.data_dir)
+        with tempfile.TemporaryDirectory(prefix=f".{data.name}.restore-work-", dir=data.parent) as work:
+            yield work
 
 
 def main(cfg, argv):

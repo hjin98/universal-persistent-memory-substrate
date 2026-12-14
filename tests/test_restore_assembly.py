@@ -142,6 +142,37 @@ class RestoreLogic(unittest.TestCase):
             self.assertEqual(restore_command.restore_custody(data),
                              [{"kind": "retained_instance", "state": "unknown_custody"}])
 
+    def test_ordinary_restore_refuses_a_pending_upgrade_before_sweeping(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = make_config(root, "fixture")
+            data = Path(cfg.data_dir)
+            data.mkdir()
+            for name in (daemon.LAUNCH_RECORD, daemon.LAUNCH_RECORD + ".tmp"):
+                with self.subTest(record=name), patch.object(restore_command, "sweep_staging") as sweep:
+                    record = data / name
+                    record.write_text("pending")
+                    try:
+                        with self.assertRaises(UpmsError) as refused, restore_command._restore_work(cfg, False):
+                            self.fail("ordinary replacement must not start")
+                        self.assertEqual(refused.exception.code, "schema_unsupported")
+                        self.assertEqual(refused.exception.fields["reason"], "maintenance")
+                        sweep.assert_not_called()
+                        self.assertEqual(record.read_text(), "pending")
+                    finally:
+                        record.unlink()
+
+    def test_archive_test_restore_does_not_sweep_or_require_a_clear_live_journal(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = make_config(root, "fixture")
+            data = Path(cfg.data_dir)
+            data.mkdir()
+            (data / daemon.LAUNCH_RECORD).write_text("pending")
+            with (patch.object(restore_command, "sweep_staging") as sweep,
+                  restore_command._restore_work(cfg, True) as work):
+                self.assertTrue(Path(work).is_dir())
+                self.assertIsNotNone(daemon.read_launch_record(cfg))
+            sweep.assert_not_called()
+
     def test_BK11g_scratch_sweep_waits_for_lock_and_verifies_removal(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = make_config(directory, "fixture")

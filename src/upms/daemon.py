@@ -2412,8 +2412,8 @@ def write_launch_record(cfg: config.Config, record: dict) -> None:
     _sync_directory(cfg.data_dir)
 
 
-def _service_cluster_running(cfg: config.Config) -> bool:
-    """Check admission under the runtime lease, before sweeping or starting anything."""
+def require_no_launch_record(cfg: config.Config, *, allow_missing_directory=False) -> None:
+    """Establish durable journal absence before ordinary service or replacement."""
     if read_launch_record(cfg) is not None:
         raise UpmsError("schema_unsupported", reason="maintenance")
     try:
@@ -2421,12 +2421,20 @@ def _service_cluster_running(cfg: config.Config) -> bool:
     except FileNotFoundError:
         try:
             _sync_directory(cfg.data_dir)
+        except FileNotFoundError:
+            if not allow_missing_directory:
+                raise UpmsError("schema_unsupported", reason="maintenance") from None
         except OSError:
             raise UpmsError("schema_unsupported", reason="maintenance") from None
     except OSError:
         raise UpmsError("schema_unsupported", reason="maintenance") from None
     else:
         raise UpmsError("schema_unsupported", reason="maintenance")
+
+
+def _service_cluster_running(cfg: config.Config) -> bool:
+    """Check admission under the runtime lease, before sweeping or starting anything."""
+    require_no_launch_record(cfg)
     running = pg_status(cfg) == "running"
     if running and pg_listening_socket(cfg) != cfg.pg_socket_dir:
         raise UpmsError("schema_unsupported", reason="maintenance")

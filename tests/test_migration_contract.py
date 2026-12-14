@@ -650,6 +650,12 @@ class UpgradeCase(unittest.TestCase):
         self.assertEqual(seen, [True])
         self.assert_nothing_left()
 
+    def test_ordinary_restore_cutover_blocks_upgrade_before_journal_creation(self):
+        with restore_command._restore_work(self.cfg, False):
+            self.refused(self.cli("upgrade"), "instance_busy")
+            self.assertIsNone(daemon.read_launch_record(self.cfg))
+        self.assert_nothing_left()
+
     # ------------------------------------------------------------------ the maintenance sessions (M1)
     def test_the_sessions_use_the_configured_port_and_no_libpq_default(self):
         """F-S16CM7-06: a nondefault port, and an environment that would send libpq elsewhere."""
@@ -890,7 +896,8 @@ from upms.errors import UpmsError
 
 signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 
-def admission(_cfg):
+def admission(_cfg, *, suffix):
+    assert suffix == '.cutover'
     child = subprocess.run([sys.executable, '-c', 'raise SystemExit(23)'], timeout=5)
     assert child.returncode == 23, child.returncode
     raise UpmsError('restore_incomplete', reason='instance_running')
