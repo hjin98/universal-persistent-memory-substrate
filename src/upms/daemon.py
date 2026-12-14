@@ -2353,13 +2353,14 @@ def pg_listening_socket(cfg: config.Config) -> str | None:
 PG_STATUS_SECONDS = 30
 
 
-def pg_status(cfg: config.Config, *, timeout: float = PG_STATUS_SECONDS, pg_data: str | None = None) -> str:
+def pg_status(cfg: config.Config, *, timeout: float = PG_STATUS_SECONDS, pg_data: str | None = None,
+              pass_fds: tuple[int, ...] = ()) -> str:
     """``running`` (``pg_ctl status`` 0) or ``stopped`` (3); any other exit, such as 4 for a data
     directory that cannot be read, or no answer in time, is not a run state (contract 0.4, F8)."""
     try:
         r = subprocess.run([os.path.join(cfg.pg_bin, "pg_ctl"), "-D", pg_data or cfg.pg_data, "status"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-    except subprocess.TimeoutExpired:
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, pass_fds=pass_fds)
+    except (OSError, subprocess.TimeoutExpired):
         raise UpmsError("unsupported_in_slice", reason="cluster_status_unknown") from None
     if r.returncode in (0, 3):
         return "running" if r.returncode == 0 else "stopped"

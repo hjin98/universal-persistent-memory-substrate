@@ -83,12 +83,12 @@ def libpq_defaults_cleared():
         os.environ.update(kept)
 
 
-def config_value(cfg: config.Config, pg_data: str, name: str) -> str:
+def config_value(cfg: config.Config, pg_data: str, name: str, *, data_fd: int) -> str:
     """A parameter's value from the cluster's configuration files, without starting a server (F9).
     Exactly as printed, less the newline ``postgres -C`` adds: nothing is trimmed (M9)."""
     try:
         r = subprocess.run([os.path.join(cfg.pg_bin, "postgres"), "-D", pg_data, "-C", name],
-                           capture_output=True, text=True, timeout=daemon.PG_STATUS_SECONDS)
+                           capture_output=True, text=True, timeout=daemon.PG_STATUS_SECONDS, pass_fds=(data_fd,))
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         raise _refuse("configuration_unreadable") from None
     if r.returncode != 0:
@@ -130,6 +130,7 @@ class Server:
         self.directory = self.port = None
         self._stopped: bool | None = None
         self._data: int | None = None
+        self.system_identifier: str | None = None
 
     def close(self) -> None:
         if self._data is not None:
@@ -145,12 +146,45 @@ class Server:
         with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
             return f.read().splitlines()
 
+    @property
+    def target(self) -> str:
+        return f"/proc/self/fd/{self._data}"
+
+    def require_target(self, path: str) -> None:
+        try:
+            same = os.path.samestat(os.fstat(self._data), os.stat(path))
+        except OSError:
+            same = False
+        if not same:
+            raise _refuse("cluster_target_unverified")
+
+    def _cluster_status(self) -> str:
+        return daemon.pg_status(self.cfg, pg_data=self.target, pass_fds=(self._data,))
+
+    def _system_identifier(self) -> str:
+        try:
+            result = subprocess.run([os.path.join(self.cfg.pg_bin, "pg_controldata"), self.target],
+                                    capture_output=True, text=True, timeout=daemon.PG_STATUS_SECONDS,
+                                    pass_fds=(self._data,), env={**os.environ, "LC_ALL": "C"}, check=True)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise _refuse("cluster_target_unverified") from None
+        match = re.search(r"^Database system identifier:[ \t]*([0-9]+)$", result.stdout, re.MULTILINE)
+        if match is None:
+            raise _refuse("cluster_target_unverified")
+        return match[1]
+
     def admit(self) -> None:
         """M2, with the runtime lock held: decide, or refuse and change nothing."""
-        if daemon.pg_status(self.cfg, pg_data=self.pg_data) == "running":
+        try:
+            self._data = os.open(self.pg_data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            raise _refuse("cluster_target_unverified") from None
+        self.require_target(self.cfg.pg_data)
+        self.require_target(config_value(self.cfg, self.target, "data_directory", data_fd=self._data))
+        if self._cluster_status() == "running":
             raise _refuse("cluster_running")
-        self._data = os.open(self.pg_data, os.O_RDONLY | os.O_DIRECTORY)
-        if config_value(self.cfg, self.pg_data, _SYNC) != "":
+        self.system_identifier = self._system_identifier()
+        if config_value(self.cfg, self.target, _SYNC, data_fd=self._data) != "":
             raise _refuse("synchronous_replica")
         try:
             with open(os.open("postmaster.opts", os.O_RDONLY, dir_fd=self._data), encoding="utf-8") as f:
@@ -161,7 +195,7 @@ class Server:
             raise _refuse("configuration_unreadable") from None
         if synchronous:
             raise _refuse("synchronous_replica")
-        self.port = config_value(self.cfg, self.pg_data, "port")
+        self.port = config_value(self.cfg, self.target, "port", data_fd=self._data)
         runtime = os.path.dirname(self.cfg.socket)
         self.directory = os.path.join(runtime, PRIVATE + secrets.token_hex(4))
         if len(os.fsencode(os.path.join(self.directory, f".s.PGSQL.{self.port}"))) > UNIX_PATH_MAX:
@@ -176,9 +210,10 @@ class Server:
         with os.fdopen(os.open(hba, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
             f.write(f'# upms upgrade: the bootstrap superuser only (contract 0.4, M1)\nlocal all "{self.user}" peer\n')
         # On the command line, so no file, ALTER SYSTEM or reload changes them while it runs (F13).
-        fixed = {"listen_addresses": "", "unix_socket_directories": self.directory, "port": self.port,
+        fixed = {"data_directory": self.target, "listen_addresses": "", "unix_socket_directories": self.directory,
+                 "port": self.port,
                  "hba_file": hba, "wal_level": "replica", "synchronous_commit": "on", "fsync": "on", _SYNC: ""}
-        argv = [os.path.join(self.cfg.pg_bin, "postgres"), "-D", self.pg_data]
+        argv = [os.path.join(self.cfg.pg_bin, "postgres"), "-D", self.target]
         for name, value in fixed.items():
             argv += ["-c", f"{name}={value}"]
         # The death signal follows the thread that forks: an upgrade runs in its process's main thread.
@@ -194,7 +229,7 @@ class Server:
         with open(os.path.join(self.cfg.data_dir, "pg.log"), "ab") as log:
             self._launch_attempted = True
             self.child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                          pass_fds=(self.lease,), start_new_session=True, preexec_fn=tie)
+                                          pass_fds=(self.lease, self._data), start_new_session=True, preexec_fn=tie)
 
     def _child_status(self) -> int | None:
         """Read the real wait status. ECHILD means ownership was lost, never a successful exit."""
@@ -226,6 +261,9 @@ class Server:
                 pid, _uid, _gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             if pid != self.child.pid:
                 raise _interrupted("connect")
+            identifier, = conn.execute("SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
+            if str(identifier % (1 << 64)) != self.system_identifier:
+                raise _refuse("cluster_target_unverified")
         except BaseException:
             conn.close()
             raise
@@ -254,7 +292,7 @@ class Server:
                     time.sleep(0.05)
             if self.ready and status != 0:
                 return False
-            return self._pid_file() is None and daemon.pg_status(self.cfg, pg_data=self.pg_data) == "stopped"
+            return self._pid_file() is None and self._cluster_status() == "stopped"
         except (OSError, UpmsError):
             return False
 
@@ -297,6 +335,7 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
             server.await_ready()
             hit("upgrade.after_maintenance_start")
             stage = "migrate"
+            server.require_target(cfg.pg_data)
             with server.connect() as conn:
                 report = migrate.migrate_connection(conn, hook=hook)
             stage = "validate"
@@ -308,10 +347,12 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
                 raise _interrupted(stage)
             hit("upgrade.after_stop")
             stage = "cleanup"
+            server.require_target(cfg.pg_data)
             remove_attempt(cfg)
         except BaseException as error:
             stopped = server.stop()
-            if stopped:
+            target_unverified = isinstance(error, UpmsError) and error.fields.get("reason") == "cluster_target_unverified"
+            if stopped and not target_unverified:
                 try:
                     remove_attempt(cfg)
                 except OSError:

@@ -420,7 +420,7 @@ class UpgradeCase(unittest.TestCase):
     def test_no_run_state_refuses_the_upgrade_and_upmsd(self):
         os.chmod(self.cfg.pg_data, 0)
         try:
-            self.refused(self.cli("upgrade"), "cluster_status_unknown")
+            self.refused(self.cli("upgrade"), "cluster_target_unverified")
             status, err = self.refused_start()
         finally:
             os.chmod(self.cfg.pg_data, 0o700)
@@ -502,9 +502,8 @@ class UpgradeCase(unittest.TestCase):
                     "-c", f"unix_socket_directories={private}"], timeout=60, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL).returncode, 0)
 
-    def test_a_data_directory_renamed_after_admission_does_not_move_the_upgrade(self):
-        """F-S16CM7-01, -07: the configured path leads elsewhere once the attempt has begun; the upgrade
-        keeps the directory it resolved and holds open (M3)."""
+    def test_a_configured_alias_change_blocks_upgrade_publication(self):
+        """F-S16CM8-03: the original cluster stays pinned, but a changed alias cannot publish."""
         real, other = self.cfg.pg_data + ".real", os.path.join(self.root, "elsewhere")
         os.rename(self.cfg.pg_data, real)
         os.symlink(real, self.cfg.pg_data)
@@ -516,12 +515,57 @@ class UpgradeCase(unittest.TestCase):
                 os.symlink(other, self.cfg.pg_data)
             elif name == "upgrade.after_maintenance_start":
                 self.assertTrue(os.path.exists(os.path.join(real, "postmaster.pid")))
-        self.assertEqual(upgrade.upgrade(self.cfg, hook=swap).applied, [])
-        self.assertEqual(os.listdir(other), [])
-        self.assertFalse(os.path.exists(os.path.join(real, "postmaster.pid")))
-        os.unlink(self.cfg.pg_data)
-        os.symlink(real, self.cfg.pg_data)
-        self.assert_nothing_left()
+        try:
+            fields = self.failed("migrate", "stopped", swap, code="unsupported_in_slice")
+            self.assertEqual(fields["reason"], "cluster_target_unverified")
+            self.assertEqual(os.listdir(other), [])
+            self.assertFalse(os.path.exists(os.path.join(real, "postmaster.pid")))
+            self.assertIsNotNone(daemon.read_launch_record(self.cfg))
+        finally:
+            os.unlink(self.cfg.pg_data)
+            os.symlink(real, self.cfg.pg_data)
+        self.assert_published(self.cli("upgrade"), [])
+
+    def test_replacing_the_resolved_postgresql_directory_does_not_start_the_replacement(self):
+        original, replacement = self.cfg.pg_data + ".moved", self.cfg.pg_data + ".replacement"
+        subprocess.run([os.path.join(PG_BIN, "initdb"), "-D", replacement, "-A", "peer", "-U", getpass.getuser()],
+                       check=True, capture_output=True, timeout=60)
+
+        def control_at(directory):
+            with open(os.path.join(directory, "global", "pg_control"), "rb") as control:
+                return control.read()
+
+        replacement_control = control_at(replacement)
+
+        def swap(name):
+            if name == "upgrade.after_launch_record":
+                os.rename(self.cfg.pg_data, original)
+                os.rename(replacement, self.cfg.pg_data)
+            elif name == "upgrade.after_maintenance_start":
+                self.assertTrue(os.path.isfile(os.path.join(original, "postmaster.pid")))
+                self.assertFalse(os.path.exists(os.path.join(self.cfg.pg_data, "postmaster.pid")))
+
+        try:
+            fields = self.failed("migrate", "stopped", swap, code="unsupported_in_slice")
+            self.assertEqual(fields["reason"], "cluster_target_unverified")
+            self.assertEqual(control_at(self.cfg.pg_data), replacement_control)
+            self.assertIsNotNone(daemon.read_launch_record(self.cfg))
+        finally:
+            if os.path.isdir(original):
+                os.rename(self.cfg.pg_data, replacement)
+                os.rename(original, self.cfg.pg_data)
+        self.assert_published(self.cli("upgrade"), [])
+
+    def test_redirecting_data_directory_is_refused_before_launch(self):
+        other = self.cfg.pg_data + ".other"
+        os.mkdir(other)
+        undo = self.append("postgresql.conf", f"data_directory = '{other}'\n")
+        try:
+            self.refused(self.cli("upgrade"), "cluster_target_unverified")
+            self.assertEqual(os.listdir(other), [])
+            self.assert_nothing_left()
+        finally:
+            undo()
 
     def test_a_second_upgrade_is_refused_while_the_first_runs(self):
         """F-S16CM7-07: two real upgrades; the second is refused at once and the first publishes."""
@@ -687,6 +731,7 @@ class StopPredicate(unittest.TestCase):
     def verdict(self, *, ready=True, code=0, pid_file=None, status="stopped"):
         server = upgrade.Server.__new__(upgrade.Server)
         server.cfg, server.pg_data, server.ready, server._stopped = None, "/fixture/pg", ready, None
+        server._data = 10
         server.child = SimpleNamespace(returncode=code)
         server._pid_file = lambda: pid_file
         with patch.object(daemon, "pg_status", **({"side_effect": status} if isinstance(status, Exception)
