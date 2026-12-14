@@ -250,6 +250,17 @@ class KitAndBuild(BackupCase):
             archive.validate(self.path, other, os.path.join(self.dir("w"), "v"), pg_bin=PG_BIN)
         self.assertEqual(e.exception.code, "archive_identity_mismatch")
 
+    def test_forensic_purpose_refuses_even_with_a_valid_service_archive_signature(self):
+        work = self.dir("forensic")
+        path = repack(self.path, self.kit, self.kms, os.path.join(work, "forensic.upmsarc"),
+                      manifest_patch={"purpose": "forensic_only"})
+        self.assertEqual(archive.verify_signature(path, self.kit),
+                         archive.verify_signature(self.path, self.kit))
+        with self.assertRaises(UpmsError) as refused:
+            archive.validate(path, self.kit, os.path.join(work, "verify"), pg_bin=PG_BIN)
+        self.assertEqual(refused.exception.code, "archive_failed")
+        self.assertEqual(refused.exception.fields, {"reason": "forensic_only", "part": "manifest"})
+
     def test_missing_payload_fails_the_build_and_publishes_nothing(self):
         ref = self.sql("SELECT payload_ref FROM canonical.event WHERE tenant_id = %s ORDER BY revision_id"
                        " LIMIT 1", (self.tenant,))[0][0]

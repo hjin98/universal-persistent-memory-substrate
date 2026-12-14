@@ -817,6 +817,8 @@ def _is_time(v) -> bool:
 
 def check_manifest(m: object) -> None:
     """Every field restore and discovery read has its type and invariants (F-I5R-08)."""
+    if isinstance(m, dict) and m.get("purpose") == "forensic_only":
+        raise UpmsError("archive_failed", reason="forensic_only", part="manifest")
     ok = isinstance(m, dict)
     ok = ok and m.get("format") == FORMAT and isinstance(m.get("instance"), str) \
         and isinstance(m.get("tenant_id"), str) and _is_int(m.get("cut")) \

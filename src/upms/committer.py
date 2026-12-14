@@ -218,10 +218,13 @@ class Committer:
 
     # ------------------------------------------------------------ lease
 
+    def require_schema(self, conn: psycopg.Connection) -> None:
+        migrate.require_current(conn)
+
     def acquire(self) -> int:
         lock_conn = psycopg.connect(self.conninfo, autocommit=True)
         try:
-            migrate.require_current(lock_conn)          # §5.4: never serve an unknown schema
+            self.require_schema(lock_conn)              # §5.4: never serve an unknown schema
             # A restore that has not completed keeps the instance closed (§14.4 step 2; I-40).
             st = lock_conn.execute(
                 "SELECT restore_id, state, unproven_interval FROM upms_meta.restore_state"

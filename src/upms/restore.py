@@ -95,6 +95,8 @@ LOG_KEY_SECRET = "upms/log_key"
 WARNING = ("This restore cannot prove that it has the latest recovery-log position. Records committed "
            "after {archive_time} may be missing: deleted content may return, and restrictions and "
            "objections may be lost (core 6.29 §12.7). The instance will open under containment.")
+_SOURCE_STAGE_VERSION = 44
+_SOURCE_STAGE_BUILD_VERSION = 45
 
 
 def _now() -> _dt.datetime:
@@ -144,12 +146,30 @@ def _schema_admissible(manifest: dict) -> None:
         raise UpmsError("schema_unsupported", schema_version=top)
 
 
+def _source_stage_registry() -> tuple[migrate.Migration, ...]:
+    # 45 changes only the worker's registry grants. New builds need their own
+    # compatibility evidence for the source reducers and production finalizer.
+    if migrate.CODE_VERSION != _SOURCE_STAGE_BUILD_VERSION:
+        raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable")
+    return tuple(m for m in migrate.MIGRATIONS if m.version <= _SOURCE_STAGE_VERSION)
+
+
 def _load(v: archive.Validated, admin_conninfo: str, places: Places, pg_bin: str, restore_id: str,
-          credential_places: creds.CredentialPlaces, hook: Callable[[str], None]) -> dict:
+          credential_places: creds.CredentialPlaces, hook: Callable[[str], None], *,
+          source_stage=False) -> dict:
     m = v.manifest
-    _schema_admissible(m)
     archive_version = max(ver for ver, _ in m["schema"])
-    migrate.migrate(admin_conninfo)
+    if source_stage:
+        registry = _source_stage_registry()
+        if m["schema"] != [[step.version, step.digest()] for step in registry]:
+            raise UpmsError("schema_unsupported", schema_version=archive_version,
+                            reason="recovery_profile_unavailable")
+        migrate.migrate(admin_conninfo, registry)
+        with psycopg.connect(admin_conninfo, autocommit=True) as c:
+            migrate.require_current(c, registry)
+    else:
+        _schema_admissible(m)
+        migrate.migrate(admin_conninfo)
     with psycopg.connect(admin_conninfo, autocommit=True) as c:
         # Written before any archived row: an interrupted restore is never served (I-40).
         c.execute("INSERT INTO upms_meta.restore_state (restore_id, tenant_id, archive_id, cut, cut_at,"
@@ -387,6 +407,37 @@ def begin(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str, data
                         hook=hook, trace=trace, stage_only=stage_only)
 
 
+def _stage_archive_at_source(v: archive.Validated, *, admin_conninfo: str, core_conninfo: str,
+                             data_dir: str, pg_bin: str, surviving: bytes,
+                             expected_head: int, expected_head_digest: str,
+                             hook: Callable[[str], None] = lambda _: None) -> dict:
+    """Load and finalize a proven archive inside a caller-owned private stage.
+
+    The caller owns the custody and provenance of the original writer's log,
+    checks all available heads and markers, and binds this archive to the
+    pre-attempt journal. This function has no authority to publish the stage.
+    """
+    m = v.manifest
+    places = Places(data_dir)
+    _fresh(admin_conninfo, places, empty_cluster=True)
+    with open(v.part("log/log.bin"), "rb") as f:
+        proof = prove(bytes.fromhex(v.keys()["log_key"]), f.read(), surviving,
+                      in_place=True, archive_last=m["log"]["last"])
+    if (not proof.proven or not proof.frames or len(proof.frames) != expected_head
+            or hashlib.sha256(proof.frames[-1]).hexdigest() != expected_head_digest):
+        raise UpmsError("restore_incomplete", step="prepare", reason="source_head_mismatch")
+    os.makedirs(data_dir, mode=0o700, exist_ok=True)
+    credentials = creds.CredentialPlaces(os.path.join(data_dir, "restore-owner"),
+                                         os.path.join(data_dir, "credentials"))
+    restore_id = new_id()
+    _load(v, admin_conninfo, places, pg_bin, restore_id, credentials, hook, source_stage=True)
+    hook("restore.after_load")
+    stage_loaded(core_conninfo, places, restore_id, m["cut_at"], proof, None,
+                 fault_class="corruption", hook=hook, stage_only=True)
+    return _complete(core_conninfo=core_conninfo, places=places, restore_id=restore_id, hook=hook,
+                     source_stage=True)
+
+
 
 def _canonical_gap(cut_time, end):
     # A restoring host may report an earlier time than the cut's source host.
@@ -589,15 +640,38 @@ class Continuity:
 
 # ==================================================================== steps 3 and 4
 
+class _SourceStageCommitter(Committer):
+    def __init__(self, conninfo, tenant, kms, request_key, restore_id):
+        super().__init__(conninfo, tenant, kms, request_key, restoring=True)
+        self.restore_id = restore_id
+
+    def require_schema(self, conn: psycopg.Connection) -> None:
+        migrate.require_current(conn, _source_stage_registry())
+        admissible = conn.execute(
+            "SELECT 1 FROM upms_meta.restore_state WHERE restore_id = %s AND tenant_id = %s"
+            " AND archive_id IS NOT NULL AND state = 'replaying' AND proof = 'proven'"
+            " AND log_source = 'surviving_in_place' AND replica_log_socket IS NULL",
+            (self.restore_id, self.tenant_id)).fetchone()
+        if admissible is None:
+            raise UpmsError("restore_incomplete", step="replay", reason="source_stage_required")
+
+
 def instance(core_conninfo: str, data_dir: str, tenant_id: str, *, restoring: bool = False,
-             cfg: Config | None = None, places: Places | None = None, remote=None, hook=None):
+             cfg: Config | None = None, places: Places | None = None, remote=None, hook=None,
+             _source_restore_id: str | None = None):
     """The restored instance's committer, key store, log and log-first operations."""
     places = places or Places(data_dir)
     if cfg is not None and (cfg.data_dir != data_dir or cfg.tenant != tenant_id):
         raise ValueError("configuration does not name this instance")
     kms = crypto.LocalKeyStore(cfg.key_store if cfg else places.keys, create=False)
     log_key = kms.get_secret(LOG_KEY_SECRET)
-    committer = Committer(core_conninfo, tenant_id, kms, derive_request_key(log_key), restoring=restoring)
+    request_key = derive_request_key(log_key)
+    if _source_restore_id is None:
+        committer = Committer(core_conninfo, tenant_id, kms, request_key, restoring=restoring)
+    else:
+        if not restoring or cfg is not None or remote is not None:
+            raise ValueError("source-version replay requires a private restore stage")
+        committer = _SourceStageCommitter(core_conninfo, tenant_id, kms, request_key, _source_restore_id)
     committer.acquire()
     try:
         try:
@@ -633,7 +707,10 @@ def handlers(tenant_id: str, *, committer=None, store=None, hook=None) -> dict:
             "restore_review": RestoreReview()}
 
 
-def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remote=None, scratch=False) -> dict:
+def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remote=None, scratch=False,
+              source_stage=False) -> dict:
+    if source_stage and (scratch or remote is not None):
+        raise ValueError("source-version replay requires stage-local production finalization")
     with psycopg.connect(core_conninfo, autocommit=True) as c:
         st = c.execute("SELECT tenant_id, archive_id, cut, cut_at, proof, unproven_interval, log_head,"
                        " acknowledged_at, state, credentials_replaced, fault_class, gap_interval, started_at"
@@ -642,17 +719,31 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
     tenant, archive_id, cut, cut_at, proof, interval, head, acknowledged_at, state, replaced, fault, gap, started = st
     if state != "replaying":
         raise UpmsError("plan_invalid", reason="restore_not_replaying")
-    if remote is None and not scratch:
+    if remote is None and not scratch and not source_stage:
         remote = restore_remote(core_conninfo, tenant, restore_id)
     committer, _kms, log, ops = instance(core_conninfo, places.data_dir, tenant, restoring=True,
-                                        places=places, hook=hook)
+                                        places=places, hook=hook,
+                                        _source_restore_id=restore_id if source_stage else None)
     try:
         conn = committer._connection()
 
         def bind_copy():
-            if not scratch:
+            if source_stage:
+                if _replica_mode(conn, tenant):
+                    raise UpmsError("restore_incomplete", step="replay", reason="stage_requires_offsite")
+            elif not scratch:
                 _bind_restore_copy(log, remote, _replica_mode(conn, tenant))
 
+        if source_stage:
+            # Refuse even a formerly enabled or undecided revision. Replay can
+            # recover decisions from canonical rows, so the final mode alone
+            # cannot prove the absence of an earlier off-site obligation.
+            protected = conn.execute("SELECT 1 FROM canonical.backup_config"
+                                     " WHERE tenant_id = %s AND replica_enabled LIMIT 1",
+                                     (tenant,)).fetchone()
+            if protected or any(e.body["kind"] == "backup_config" and e.body["replayable_state"]["replica_enabled"]
+                                for e in log.entries()):
+                raise UpmsError("restore_incomplete", step="replay", reason="stage_requires_offsite")
         hook("restore.before_log_apply")
         report = replay(ops, restore_id, head, before_decision=bind_copy)
         hook("restore.after_replay")

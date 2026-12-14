@@ -3,6 +3,7 @@ BK-1 (restore), BK-3 (i), (iv), BK-4 (in part), BK-10 (c) and RETRY-1 (c), in th
 increment builds)."""
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import threading
@@ -14,6 +15,7 @@ import psycopg
 from upms import archive, authz, backup, credentials, crypto, recovery_log as rl, restore, sessions
 from upms.capture import capture_direct, parse_payload_ref
 from upms.committer import Committer, derive_request_key
+from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.logged import LoggedOperations
@@ -115,6 +117,124 @@ class RestoreCase(BackupCase):
         return tuple(self.q(dsn, f"SELECT count(*), md5(coalesce(string_agg(h, '' ORDER BY h), ''))"
                                  f" FROM (SELECT md5(row({sel})::text) h FROM canonical.\"{table}\" {where}) s",
                             params)[0])
+
+
+@unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
+class SourceVersionStage(RestoreCase):
+    """A real archive and authenticated suffix, both produced on schema 44."""
+
+    source_registry = tuple(step for step in migrate.MIGRATIONS if step.version <= 44)
+
+    @classmethod
+    def prepare_schema(cls):
+        migrate.migrate(cls.super_dsn, cls.source_registry)
+
+    @classmethod
+    def setUpClass(cls):
+        # This fixture uses the current fixture drivers on schema 44. Override
+        # their default registry guard only while creating the source evidence.
+        require_current = migrate.require_current
+        with mock.patch.object(migrate, "require_current",
+                               lambda conn: require_current(conn, cls.source_registry)):
+            super().setUpClass()
+            cls.scope = cls.ids["scope"]
+            opened = cls.ops.run(principal=cls.owner, request_id=new_id(), operation="permission_revision",
+                                 args=perm_args(cls.scope, 2, "r---"))
+            assert opened.outcome == "committed", opened.result
+            cls.path = cls.archive_cls()
+            restricted = cls.ops.run(principal=cls.owner, request_id=new_id(), operation="permission_revision",
+                                     args=perm_args(cls.scope, 3, "----"))
+            assert restricted.outcome == "committed", restricted.result
+        cls.surviving = cls.local_log.raw()
+        cls.head = cls.log.head
+        cls.head_digest = hashlib.sha256(cls.local_log.frames()[-1]).hexdigest()
+
+    def stage(self, target, *, validated=None, surviving=None, head=None, digest=None, hook=lambda _: None):
+        admin, core, data = target
+        with mock.patch.object(restore, "restore_remote", side_effect=AssertionError("remote discovery")), \
+                mock.patch.object(restore, "_bind_restore_copy", side_effect=AssertionError("remote binding")):
+            return restore._stage_archive_at_source(
+                validated or self.validated(self.path), admin_conninfo=admin, core_conninfo=core,
+                data_dir=data, pg_bin=PG_BIN, surviving=self.surviving if surviving is None else surviving,
+                expected_head=self.head if head is None else head,
+                expected_head_digest=self.head_digest if digest is None else digest, hook=hook)
+
+    def permission(self, dsn):
+        return self.q(dsn, "SELECT revision_no, entries FROM canonical.permission_revision WHERE scope_id = %s"
+                           " ORDER BY revision_no DESC LIMIT 1", (self.scope,))
+
+    def test_finalizes_proven_replay_at_source_before_corrected_migration(self):
+        target = self.fresh()
+        admin, core, data = target
+        observed = {}
+
+        def observe(point):
+            if point in {"restore.before_log_apply", "restore.after_replay", "restore.after_purge"}:
+                with psycopg.connect(admin) as c:
+                    version = migrate.current_version(c)
+                observed[point] = version, self.permission(core)[0][0]
+
+        out = self.stage(target, hook=observe)
+        self.assertEqual(out["state"], "open")
+        self.assertEqual(out["proof"], "proven")
+        self.assertEqual(observed, {"restore.before_log_apply": (44, 3), "restore.after_replay": (44, 4),
+                                    "restore.after_purge": (44, 4)})
+        self.assertEqual(self.permission(core), self.permission(self.core_dsn))
+        custody = ("SELECT backup_id, archive_id, state, covered_positions, claimed_names,"
+                   " closure, may_exist, off_machine FROM canonical.backup_inventory ORDER BY backup_id")
+        expected_custody = self.q(self.core_dsn, custody)
+        self.assertTrue(any(row[2] == "current" for row in expected_custody))
+        self.assertEqual(self.q(core, custody), expected_custody)
+        self.assertEqual(self.q(core, "SELECT state, proof, log_head FROM upms_meta.restore_state"),
+                         [("open", "proven", self.head)])
+        self.assertEqual(self.q(core, "SELECT proof FROM canonical.restore_record WHERE restore_id = %s",
+                                (out["restore_id"],)), [("proven",)])
+        local = rl.FileLogCopy.open_local(restore.Places(data).log)
+        frames = local.frames()
+        self.assertGreater(len(frames), self.head)
+        self.assertEqual(b"".join(frames[:self.head]), self.surviving)
+        self.assertEqual(self.local_log.raw(), self.surviving)
+        staged = credentials.CredentialPlaces(os.path.join(data, "restore-owner"), os.path.join(data, "credentials"))
+        for name in staged.places():
+            self.assertFalse(os.path.lexists(staged.path(name)))
+            self.assertTrue(os.path.isfile(credentials.pending_name(staged.path(name), out["restore_id"])))
+        with self.assertRaises(UpmsError) as refused:
+            migrate.serve(core)
+        self.assertEqual(refused.exception.fields["reason"], "migration_pending")
+        self.assertEqual(migrate.migrate(admin).applied, [45])
+        with migrate.serve(core):
+            pass
+        self.assertEqual(self.permission(core), self.permission(self.core_dsn))
+
+    def test_refuses_unbound_head_and_nonexact_registry_before_schema_install(self):
+        for bad in ("head", "registry"):
+            with self.subTest(bad=bad):
+                target = self.fresh()
+                v = self.validated(self.path)
+                if bad == "registry":
+                    v.manifest["schema"].pop(1)
+                with self.assertRaises(UpmsError) as refused:
+                    self.stage(target, validated=v, digest="0" * 64 if bad == "head" else None)
+                self.assertEqual(refused.exception.fields["reason"],
+                                 "source_head_mismatch" if bad == "head" else "recovery_profile_unavailable")
+                self.assertEqual(self.q(target[0], "SELECT to_regnamespace('upms_migration') IS NULL"),
+                                 [(True,)])
+
+    def test_refuses_authenticated_suffix_that_could_require_offsite(self):
+        target = self.fresh()
+        path = os.path.join(self.dir("offsite-suffix"), "log.bin")
+        local = rl.FileLogCopy(path)
+        local.replace_from(1, self.local_log.frames())
+        log = rl.RecoveryLog(LOG_KEY, local, None)
+        body = next(e.body for e in log.entries() if e.body["kind"] == "backup_config")
+        entry = log.append({**body, "replayable_state": {**body["replayable_state"], "replica_enabled": True}})
+        with self.assertRaises(UpmsError) as refused:
+            self.stage(target, surviving=local.raw(), head=entry.position,
+                       digest=hashlib.sha256(entry.framed).hexdigest())
+        self.assertEqual(refused.exception.fields["reason"], "stage_requires_offsite")
+        self.assertEqual(self.q(target[1], "SELECT state FROM upms_meta.restore_state"), [("replaying",)])
+        self.assertEqual(self.permission(target[1])[0][0], 3)
+        self.assertEqual(self.local_log.raw(), self.surviving)
 
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
