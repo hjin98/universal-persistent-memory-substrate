@@ -187,8 +187,8 @@ class Server:
             raise _refuse("cluster_target_unverified")
         return match[1]
 
-    def admit(self) -> None:
-        """M2, with the runtime lock held: decide, or refuse and change nothing."""
+    def pin_stopped_cluster(self) -> None:
+        """Bind one cluster and establish its stopped status under the runtime lease."""
         try:
             self._data = os.open(self.pg_data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError:
@@ -198,6 +198,14 @@ class Server:
         if self._cluster_status() == "running":
             raise _refuse("cluster_running")
         self.system_identifier = self._system_identifier()
+
+    def cluster_identity(self) -> dict:
+        directory = os.fstat(self._data)
+        return {"device": directory.st_dev, "inode": directory.st_ino, "system_identifier": self.system_identifier}
+
+    def admit(self) -> None:
+        """M2, with the runtime lock held: decide, or refuse and change nothing."""
+        self.pin_stopped_cluster()
         if config_value(self.cfg, self.target, _SYNC, data_fd=self._data) != "":
             raise _refuse("synchronous_replica")
         try:
@@ -397,23 +405,58 @@ def check_migration_source(conn: psycopg.Connection) -> bool:
     return False
 
 
+def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
+    try:
+        return stack.enter_context(daemon.runtime_lock(cfg))
+    except UpmsError as error:
+        if error.fields.get("reason") != "instance_running":
+            raise
+        raise _refuse("instance_busy") from None
+
+
+def abandon_prepared(cfg: config.Config) -> None:
+    """Retire a preparation after establishing exclusion, with no PostgreSQL launch or SQL."""
+    with ExitStack() as stack:
+        stack.enter_context(child_reaping())
+        lease = take_upgrade_lease(cfg, stack)
+        stack.enter_context(libpq_defaults_cleared())
+        server = Server(cfg, lease)
+        stack.callback(server.close)
+        server.pin_stopped_cluster()
+        intent = checked_intent(cfg, server.cluster_identity())
+        if intent is None:
+            raise _refuse("no_prepared_attempt")
+        if intent["phase"] != "prepared":
+            raise _refuse("migration_already_started")
+        server.require_target(cfg.pg_data)
+        path = os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD)
+        try:
+            remove_attempt_files(cfg, intent["directory"])
+            try:
+                os.unlink(path + ".tmp")
+            except FileNotFoundError:
+                pass
+            os.unlink(path)
+        except OSError:
+            raise _interrupted("abandon", maintenance="stopped") from None
+        try:
+            daemon._sync_directory(cfg.data_dir)
+        except OSError:
+            raise UpmsError("schema_unsupported", reason="retirement_uncertain",
+                            stage="abandon", maintenance="stopped") from None
+
+
 def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
     """Migrate this instance's database; see the module text."""
     hit = hook or (lambda name: None)
     with ExitStack() as stack:
         stack.enter_context(child_reaping())
-        try:
-            lease = stack.enter_context(daemon.runtime_lock(cfg))
-        except UpmsError as error:
-            if error.fields.get("reason") != "instance_running":
-                raise
-            raise _refuse("instance_busy") from None
+        lease = take_upgrade_lease(cfg, stack)
         stack.enter_context(libpq_defaults_cleared())
         server = Server(cfg, lease)
         stack.callback(server.close)
         server.admit()
-        identity = os.fstat(server._data)
-        cluster = {"device": identity.st_dev, "inode": identity.st_ino, "system_identifier": server.system_identifier}
+        cluster = server.cluster_identity()
         previous = checked_intent(cfg, cluster)
         intent = {"version": 1, "cluster": cluster, "directory": os.path.basename(server.directory),
                   "phase": "prepared" if previous is None else previous["phase"]}

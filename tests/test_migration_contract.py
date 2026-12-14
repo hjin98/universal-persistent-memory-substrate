@@ -312,6 +312,10 @@ class UpgradeCase(unittest.TestCase):
         daemon.pg_stop(self.cfg)
         # Killed inside migration 45's transaction: nothing of it commits (M7, interrupted).
         self.crash(self.held_upgrade("migration.mid_batch"))
+        marker = daemon.read_launch_record(self.cfg)
+        self.assertEqual(marker["phase"], "migration_started")
+        self.refused(self.cli("upgrade", "--abandon-prepared"), "migration_already_started")
+        self.assertEqual(daemon.read_launch_record(self.cfg), marker)
         daemon.pg_start(self.cfg)
         with self.superuser() as c:                          # rolled back: schema 44, as before
             self.assertEqual(c.execute("SELECT count(*) FROM upms_migration.record WHERE version = 45").fetchone(), (0,))
@@ -692,6 +696,17 @@ class UpgradeCase(unittest.TestCase):
                 self.assertIsNotNone(daemon.read_launch_record(self.cfg))
                 self.refused_maintenance()
                 self.assert_published(self.cli("upgrade"), [])
+
+    def test_abandon_prepared_retires_a_crashed_read_only_attempt(self):
+        self.crash(self.held_upgrade("upgrade.after_stop"))
+        record = daemon.read_launch_record(self.cfg)
+        self.assertEqual(record["phase"], "prepared")
+        self.assertEqual(self.leftovers(), [record["directory"]])
+        self.refused_maintenance()
+        done = self.cli("upgrade", "--abandon-prepared")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"state": "prepared_retired"})
+        self.assert_nothing_left()
 
     def test_the_lock_outlives_the_upgrade_and_its_postmaster_while_a_backend_lives(self):
         """F12: ``pg_ctl status`` says stopped, and an orphaned backend still refuses the next upgrade."""

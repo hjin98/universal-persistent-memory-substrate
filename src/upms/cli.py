@@ -492,7 +492,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--runtime-dir")
     p.add_argument("--pg-bin", default=os.path.dirname(sys.executable))
     p.add_argument("--embedding-model-dir")
-    sub.add_parser("upgrade", help="apply pending schema migrations with the instance stopped")
+    upgrade_parser = sub.add_parser("upgrade", help="apply pending schema migrations with the instance stopped")
+    upgrade_parser.add_argument("--abandon-prepared", action="store_true",
+                                help="retire an interrupted attempt that never enabled migration writes")
     p = sub.add_parser("add")
     p.add_argument("text", nargs="?")
     p.add_argument("--file")
@@ -613,6 +615,10 @@ def main(argv: list[str] | None = None) -> int:
             hook = Failpoints.parse(armed, log=lambda name: print(f"upms: failpoint {name}", file=sys.stderr,
                                                                   flush=True)).hit
         try:
+            if a.abandon_prepared:
+                upgrade.abandon_prepared(cfg)
+                print(json.dumps({"state": "prepared_retired"}))
+                return 0
             report = upgrade.upgrade(cfg, hook=hook)
         except UpmsError as error:
             verb = "failed" if "stage" in error.fields else "refused"
