@@ -412,7 +412,11 @@ class UpgradeCase(unittest.TestCase):
             with self.subTest(stopped=write.__name__):
                 write()
                 self.refused_maintenance()
-        self.assert_published(self.cli("upgrade"), [])       # it is an ended attempt's
+                self.refused(self.cli("upgrade"), "maintenance_journal_invalid")
+                self.assertTrue(os.path.isdir(other))
+        os.unlink(record)
+        os.rmdir(other)
+        self.assert_published(self.cli("upgrade"), [])
 
     def state_at(self, host):
         with self.superuser(host) as c:
@@ -773,6 +777,46 @@ class UpgradeCase(unittest.TestCase):
             self.assertIn('"stage": "recover"', done.stderr)
         finally:
             os.chmod(kept[0], 0o700)
+        self.assert_published(self.cli("upgrade"), [])
+
+    def test_upgrade_never_removes_an_unrelated_private_prefix_directory(self):
+        unrelated = os.path.join(self.runtime, "upgrade-0badcafe")
+        os.mkdir(unrelated)
+        sentinel = os.path.join(unrelated, "unrelated")
+        with open(sentinel, "wb") as f:
+            f.write(b"outside the attempt")
+        try:
+            done = self.cli("upgrade")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIsNone(daemon.read_launch_record(self.cfg))
+            self.assertEqual(self.leftovers(), [os.path.basename(unrelated)])
+            with open(sentinel, "rb") as f:
+                self.assertEqual(f.read(), b"outside the attempt")
+        finally:
+            shutil.rmtree(unrelated, ignore_errors=True)
+
+    def test_publication_sync_failure_is_distinct_after_the_record_is_unlinked(self):
+        armed = False
+        sync = daemon._sync_directory
+        path = os.path.join(self.cfg.data_dir, daemon.LAUNCH_RECORD)
+
+        def after_stop(name):
+            nonlocal armed
+            if name == "upgrade.after_stop":
+                armed = True
+
+        def fail_sync(directory):
+            if armed and directory == self.cfg.data_dir and not os.path.exists(path):
+                raise OSError("fixture directory sync")
+            return sync(directory)
+
+        with patch.object(daemon, "_sync_directory", side_effect=fail_sync):
+            fields = self.failed("publish", "stopped", after_stop)
+            self.assertEqual(fields["reason"], "publication_uncertain")
+            self.assertFalse(os.path.exists(path))
+            with self.assertRaises(UpmsError) as error:
+                daemon._service_cluster_running(self.cfg)
+            self.assertEqual(error.exception.fields["reason"], "maintenance")
         self.assert_published(self.cli("upgrade"), [])
 
     def test_a_typed_refusal_during_the_attempt_keeps_its_code_and_stops_the_server(self):

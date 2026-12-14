@@ -2389,7 +2389,12 @@ def read_launch_record(cfg: config.Config) -> dict | None:
         return {}
     try:
         with os.fdopen(fd, "rb") as f:
-            record = json.loads(f.read())
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return {}
+            data = f.read(65537)
+            if len(data) > 65536:
+                return {}
+            record = json.loads(data)
     except (OSError, ValueError, RecursionError):
         return {}
     return record if isinstance(record, dict) else {}
@@ -2404,14 +2409,6 @@ def write_launch_record(cfg: config.Config, record: dict) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(path + ".tmp", path)
-    _sync_directory(cfg.data_dir)
-
-
-def remove_launch_record(cfg: config.Config) -> None:
-    try:
-        os.unlink(os.path.join(cfg.data_dir, LAUNCH_RECORD))
-    except FileNotFoundError:
-        pass
     _sync_directory(cfg.data_dir)
 
 

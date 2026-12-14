@@ -295,11 +295,13 @@ class Server:
                 return
             time.sleep(0.05)
 
-    def connect(self) -> psycopg.Connection:
+    def connect(self, *, read_only: bool = False) -> psycopg.Connection:
         """A superuser session on the child, or none: the peer that listens must be the child (F14)."""
+        options = "-c synchronous_commit=local -c session_preload_libraries= -c local_preload_libraries="
+        if read_only:
+            options += " -c default_transaction_read_only=on"
         conn = psycopg.connect(host=self.directory, hostaddr="", port=self.port, dbname=self.cfg.database,
-                               user=self.user, connect_timeout=10, autocommit=True,
-                               options="-c synchronous_commit=local -c session_preload_libraries= -c local_preload_libraries=")
+                               user=self.user, connect_timeout=10, autocommit=True, options=options)
         try:
             with socket.socket(fileno=os.dup(conn.pgconn.socket)) as peer:
                 pid, _uid, _gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
@@ -348,16 +350,51 @@ class Server:
             return False
 
 
-def remove_attempt(cfg: config.Config) -> None:
-    """The private directories, then the launch record, each synced (M3). Called with the lock held and
-    no server of an upgrade alive, so every private directory is an ended attempt's. A removal that
-    fails raises and leaves the record."""
+def remove_attempt_files(cfg: config.Config, directory: str) -> None:
+    """Remove the named attempt's private directory under the runtime lease."""
     runtime = os.path.dirname(cfg.socket)
-    for name in os.listdir(runtime):
-        if name.startswith(PRIVATE):
-            shutil.rmtree(os.path.join(runtime, name))
+    path = os.path.join(runtime, directory)
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise
     daemon._sync_directory(runtime)
-    daemon.remove_launch_record(cfg)
+
+
+def checked_intent(cfg: config.Config, cluster: dict) -> dict | None:
+    previous = daemon.read_launch_record(cfg)
+    if previous is not None and (
+        type(previous.get("version")) is not int or previous.get("version") != 1 or previous.get("cluster") != cluster
+        or previous.get("phase") not in ("prepared", "migration_started")
+        or not isinstance(previous.get("directory"), str)
+        or not re.fullmatch(re.escape(PRIVATE) + r"[0-9a-f]{8}", previous["directory"])
+    ):
+        raise _refuse("maintenance_journal_invalid")
+    try:
+        daemon._sync_directory(cfg.data_dir)
+    except OSError:
+        raise _refuse("maintenance_journal_unverified") from None
+    return previous
+
+
+def check_migration_source(conn: psycopg.Connection) -> bool:
+    """Return whether the pinned database needs a known migration, without writing."""
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        enabled, = conn.execute("SELECT EXISTS (SELECT FROM pg_catalog.pg_subscription WHERE subenabled)").fetchone()
+        if enabled:
+            raise _refuse("maintenance_profile")
+        exists, = conn.execute("SELECT to_regclass('upms_migration.record') IS NOT NULL").fetchone()
+        if not exists:
+            raise UpmsError("schema_unsupported", reason="registry_missing")
+        try:
+            migrate.require_current(conn)
+        except UpmsError as error:
+            if error.fields.get("reason") == "migration_pending":
+                return True
+            raise
+    return False
 
 
 def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
@@ -375,11 +412,25 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
         server = Server(cfg, lease)
         stack.callback(server.close)
         server.admit()
+        identity = os.fstat(server._data)
+        cluster = {"device": identity.st_dev, "inode": identity.st_ino, "system_identifier": server.system_identifier}
+        previous = checked_intent(cfg, cluster)
+        intent = {"version": 1, "cluster": cluster, "directory": os.path.basename(server.directory),
+                  "phase": "prepared" if previous is None else previous["phase"]}
+        intent_written = False
         stage = "recover"
         try:
-            remove_attempt(cfg)
+            if previous is not None:
+                remove_attempt_files(cfg, previous["directory"])
+            try:
+                os.unlink(os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD + ".tmp"))
+            except FileNotFoundError:
+                pass
             stage = "start"
-            daemon.write_launch_record(cfg, {"pg_data": server.pg_data, "directory": server.directory})
+            if os.path.lexists(server.directory):
+                raise _interrupted(stage)
+            daemon.write_launch_record(cfg, intent)
+            intent_written = True
             hit("upgrade.after_launch_record")
             server.launch()
             hit("upgrade.after_launch")
@@ -387,17 +438,17 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
             hit("upgrade.after_maintenance_start")
             stage = "migrate"
             server.require_target(cfg.pg_data)
-            with server.connect() as conn:
-                with conn.transaction():
-                    conn.execute("SET TRANSACTION READ ONLY")
-                    enabled, = conn.execute(
-                        "SELECT EXISTS (SELECT FROM pg_catalog.pg_subscription WHERE subenabled)"
-                    ).fetchone()
-                    if enabled:
-                        raise _refuse("maintenance_profile")
-                report = migrate.migrate_connection(conn, hook=hook)
+            with server.connect(read_only=True) as conn:
+                pending = check_migration_source(conn)
+            if pending:
+                intent["phase"] = "migration_started"
+                daemon.write_launch_record(cfg, intent)
+                with server.connect() as conn:
+                    report = migrate.migrate_connection(conn, hook=hook)
+            else:
+                report = migrate.Report(version=migrate.CODE_VERSION)
             stage = "validate"
-            with server.connect() as conn:
+            with server.connect(read_only=True) as conn:
                 migrate.require_current(conn)               # publication only on this code's registry
             hit("upgrade.after_validation")
             stage = "stop"
@@ -406,20 +457,37 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
             hit("upgrade.after_stop")
             stage = "cleanup"
             server.require_target(cfg.pg_data)
-            remove_attempt(cfg)
+            remove_attempt_files(cfg, intent["directory"])
+            stage = "publish"
+            os.unlink(os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD))
+            try:
+                daemon._sync_directory(cfg.data_dir)
+            except OSError:
+                raise UpmsError("schema_unsupported", reason="publication_uncertain") from None
         except BaseException as error:
             stopped = server.stop()
             target_unverified = isinstance(error, UpmsError) and error.fields.get("reason") == "cluster_target_unverified"
-            if stopped and not target_unverified:
+            retirement_uncertain = False
+            if (stopped and not target_unverified and intent_written and intent["phase"] == "prepared"
+                    and stage not in ("recover", "cleanup", "publish")):
                 try:
-                    remove_attempt(cfg)
-                except OSError:
-                    pass                                    # the record stays; the next run removes it
+                    server.require_target(cfg.pg_data)
+                    remove_attempt_files(cfg, intent["directory"])
+                    os.unlink(os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD))
+                except (OSError, UpmsError):
+                    pass  # Preserve pending custody; the command reports the original failure.
+                else:
+                    try:
+                        daemon._sync_directory(cfg.data_dir)
+                    except OSError:
+                        retirement_uncertain = True
             if isinstance(error, (OSError, subprocess.SubprocessError, psycopg.Error)):
                 # Typed and content-free: the failure's class only.
                 error = _interrupted(stage, cause=type(error).__name__)
             if isinstance(error, UpmsError):
                 error.fields.update(stage=stage, maintenance="stopped" if stopped else "unverified")
+                if retirement_uncertain:
+                    error.fields["coordination"] = "retirement_uncertain"
                 raise error from None
             raise
     return report
