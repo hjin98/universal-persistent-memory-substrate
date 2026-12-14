@@ -40,10 +40,11 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 import upms
-from upms import cli as upms_cli, config, credentials, daemon, delivery, mcp, release, upgrade, worker
+from upms import cli as upms_cli, config, credentials, daemon, delivery, mcp, release, restore_command, upgrade, worker
 from upms.client import Client
 from upms.db import migrate
 from upms.errors import UpmsError
+from upms.ids import new_id
 
 from .test_skeleton import SIZER
 
@@ -428,6 +429,22 @@ class UpgradeCase(unittest.TestCase):
         self.assertIn("startup_refused code=unsupported_in_slice reason=cluster_status_unknown", err)
         self.assertEqual(status, 3)
         self.assert_nothing_left()
+
+    def test_pending_temporary_journal_refuses_daemon_before_restore_sweep(self):
+        stage = restore_command._published_name(self.cfg, new_id())
+        stage.mkdir()
+        residue = stage / "fixture-residue"
+        residue.write_bytes(b"restore stage remains untouched")
+        pending = os.path.join(self.cfg.data_dir, daemon.LAUNCH_RECORD + ".tmp")
+        with open(pending, "w", encoding="utf-8") as record:
+            record.write("{")
+        try:
+            self.refused_maintenance()
+            self.assertEqual(residue.read_bytes(), b"restore stage remains untouched")
+            self.assertEqual(self.status(), 3)
+        finally:
+            os.unlink(pending)
+            shutil.rmtree(stage, ignore_errors=True)
 
     def test_a_synchronous_standby_is_refused_wherever_it_is_configured(self):
         """M9, F-S16CM7-02: each configuration file, a quoted space, and the last start's command line."""
@@ -830,6 +847,17 @@ assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
 """
         child = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15)
         self.assertEqual(child.returncode, 0, child.stderr)
+
+    def test_serving_syncs_a_visible_journal_absence_before_probing_the_cluster(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = SimpleNamespace(data_dir=root)
+            with (patch.object(daemon, "_sync_directory", side_effect=OSError) as sync,
+                  patch.object(daemon, "pg_status") as status):
+                with self.assertRaises(UpmsError) as refused:
+                    daemon._service_cluster_running(cfg)
+            self.assertEqual(refused.exception.fields, {"reason": "maintenance"})
+            sync.assert_called_once_with(root)
+            status.assert_not_called()
 
     def test_the_last_start_is_read_as_postgresql_writes_it(self):
         line = '/pg/bin/postgres "-D" "/d" "-c" "port=5432"'

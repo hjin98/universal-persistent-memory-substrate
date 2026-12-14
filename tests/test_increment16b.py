@@ -156,14 +156,11 @@ class CliAndResources(unittest.TestCase):
             inst = Mock(committer=SimpleNamespace(disk=disk))
             args = SimpleNamespace(bootstrap=False, test_replica=False)
             with patch.object(archive.os, "statvfs", return_value=space), \
-                    patch.object(daemon, "pg_status", return_value="running"), \
-                    patch.object(daemon, "pg_listening_socket", side_effect=lambda cfg: cfg.pg_socket_dir), \
-                    patch.object(daemon, "read_launch_record", return_value=None), \
                     patch.object(daemon, "Instance", return_value=inst), \
                     patch.object(daemon, "Daemon") as server:
                 disk.require()
                 with self.assertRaises(UpmsError) as error:
-                    daemon._run_instance(Mock(), args)
+                    daemon._run_instance(Mock(), args, postgres_running=True)
                 self.assertEqual((error.exception.code, error.exception.fields),
                                  ("disk_reserve", {"reason": "startup_margin"}))
                 server.assert_not_called()

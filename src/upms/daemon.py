@@ -2411,8 +2411,29 @@ def remove_launch_record(cfg: config.Config) -> None:
     try:
         os.unlink(os.path.join(cfg.data_dir, LAUNCH_RECORD))
     except FileNotFoundError:
-        return
+        pass
     _sync_directory(cfg.data_dir)
+
+
+def _service_cluster_running(cfg: config.Config) -> bool:
+    """Check admission under the runtime lease, before sweeping or starting anything."""
+    if read_launch_record(cfg) is not None:
+        raise UpmsError("schema_unsupported", reason="maintenance")
+    try:
+        os.lstat(os.path.join(cfg.data_dir, LAUNCH_RECORD + ".tmp"))
+    except FileNotFoundError:
+        try:
+            _sync_directory(cfg.data_dir)
+        except OSError:
+            raise UpmsError("schema_unsupported", reason="maintenance") from None
+    except OSError:
+        raise UpmsError("schema_unsupported", reason="maintenance") from None
+    else:
+        raise UpmsError("schema_unsupported", reason="maintenance")
+    running = pg_status(cfg) == "running"
+    if running and pg_listening_socket(cfg) != cfg.pg_socket_dir:
+        raise UpmsError("schema_unsupported", reason="maintenance")
+    return running
 
 
 @contextmanager
@@ -2533,9 +2554,10 @@ def main(argv: list[str] | None = None) -> int:
         with ExitStack() as running:
             with runtime_lock(cfg, suffix=".cutover"):
                 running.enter_context(runtime_lock(cfg))
+                postgres_running = _service_cluster_running(cfg)
                 sweep_staging(cfg)
                 sweep_test_jobs(cfg)
-            return _run_instance(cfg, args)
+            return _run_instance(cfg, args, postgres_running=postgres_running)
     except (LogError, CopyUnavailable) as error:
         print(f"upmsd: startup_refused code={restore_diagnostic(log_refusal(error))}", file=sys.stderr, flush=True)
         return 3
@@ -2544,21 +2566,13 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
 
-def _run_instance(cfg, args):
+def _run_instance(cfg, args, *, postgres_running):
     started_pg = False
     try:
         # A cluster this run starts, or tried to start, is asked to stop on every exit: a start
         # that failed or timed out included, since pg_ctl may leave the server starting
         # (F-I8AR-02). The stop itself can fail; then the operator inspects the cluster.
-        if read_launch_record(cfg) is not None:
-            # An upgrade began and has not published (contract 0.4, M4, M7): refused before
-            # anything is started or connected, whatever the cluster's state.
-            raise UpmsError("schema_unsupported", reason="maintenance")
-        if pg_status(cfg) == "running":                # neither running nor stopped is refused (M4)
-            if pg_listening_socket(cfg) != cfg.pg_socket_dir:
-                # A server on another socket (M4).
-                raise UpmsError("schema_unsupported", reason="maintenance")
-        else:
+        if not postgres_running:
             started_pg = True
             pg_start(cfg)
         if args.bootstrap:
