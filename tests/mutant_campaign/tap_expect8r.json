@@ -1,0 +1,14 @@
+{
+ "c16cm6_tap_probe_child_trusted": {
+  "class": "tests.test_write_tap.TrustedRegistration",
+  "exc": "^AssertionError: '\\d+' != '\\d+'",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:621"
+ },
+ "c16cm7_tap_empty_tracer_line_accepted": {
+  "class": "tests.test_write_tap.TrustedRegistration",
+  "exc": "^AssertionError: '\\d+' != '\\d+'",
+  "kind": "FAIL",
+  "where": "test_write_tap.py:621"
+ }
+}

@@ -336,9 +336,6 @@ def root_tracee(tracer_pid, timeout=10.0):
     ``timeout`` seconds; no registration is then accepted (F-S16CM5-06). A child still sharing the
     tracer's command line (one of strace's own forks) is not the traced command."""
     deadline = time.monotonic() + timeout
-    own = _cmdline(tracer_pid)
-    if own is None:
-        return None
     while True:
         kids = set()
         try:
@@ -349,7 +346,12 @@ def root_tracee(tracer_pid, timeout=10.0):
         # strace forks short-lived probe children at startup (ptrace feature tests); a fork that has
         # not executed anything shares the tracer's command line, and an exited one has none. Only a
         # child running its own command is the traced command (tap13: a probe was once taken).
-        kids = {kid for kid in kids if _cmdline(kid) not in (None, b"", own)}
+        # The tracer's own command line is empty for a moment after its exec, so it is read on each
+        # pass and nothing is judged against an empty one (closure8's failed control).
+        own = _cmdline(tracer_pid)
+        if own is None:
+            return None
+        kids = {kid for kid in kids if _cmdline(kid) not in (None, b"", own)} if own else set()
         if len(kids) == 1:
             return kids.pop()
         if len(kids) > 1 or time.monotonic() >= deadline:

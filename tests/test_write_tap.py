@@ -611,7 +611,13 @@ class TrustedRegistration(unittest.TestCase):
              "print(child.pid, flush=True); child.wait()"],
             stdout=subprocess.PIPE, text=True)
         try:
-            trusted = write_tap.root_tracee(parent.pid, timeout=10)  # only the probe-like fork for 1 s
+            deadline = write_tap.time.monotonic() + 10
+            while not write_tap._children(parent.pid) and write_tap.time.monotonic() < deadline:
+                write_tap.time.sleep(0.01)
+            real, unset = write_tap._cmdline, [b""]                  # as just after the tracer's exec
+            with mock.patch.object(write_tap, "_cmdline", lambda pid: (
+                    unset.pop() if unset and str(pid) == str(parent.pid) else real(pid))):
+                trusted = write_tap.root_tracee(parent.pid, timeout=10)  # only the probe-like fork for 1 s
             self.assertEqual(trusted, parent.stdout.readline().strip())
         finally:
             for pid in write_tap._children(parent.pid):

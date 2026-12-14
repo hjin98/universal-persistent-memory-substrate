@@ -476,6 +476,7 @@ RETIRED = [
     ('c16cm6_owns_ignores_identity', 'owns_server is gone (F-S16CM7-01).'),
     ('c16cm6_server_left_running', 'Its anchor is gone; an unstopped child is c16cm6_stop_unverified_published.'),
     ('c16cm6_synchronous_replica_admitted', 'Replaced by the c16cm7_sync_* mutants (F-S16CM7-02).'),
+    ('c16cm7_begin_send_unchecked', "Survived closure8: begin_send's request check refuses the same loss first. The transaction's own check is c16cm7_begin_send_begun_after_the_loss."),
     ('c16cm6_tap_commands_kept', 'The set of decoded names it kept is gone (F-S16CM7-08).'),
 ]
 
@@ -8911,7 +8912,7 @@ MUTANTS += [
 # qualification, registrant retirement, no raw line kept past its record).
 MUTANTS += [
     ("c16cm6_tap_probe_child_trusted", "S-9 a fork of the tracer that runs nothing is not the traced command", _TAP,
-     [('        kids = {kid for kid in kids if _cmdline(kid) not in (None, b"", own)}\n', "")],
+     [('not in (None, b"", own)}', 'not in (None, b"")}')],
      ["test_a_fork_of_the_tracer_that_runs_nothing_is_not_the_traced_command"]),
     ("c16cm6_tap_storage_class_conflated", "S-9 allowed occurrences are counted per file class", _TAP,
      [('return "wal" if m is not None and m["wal"] else "relation"', 'return "relation"')],
@@ -9104,11 +9105,10 @@ MUTANTS += [
      [('            self._call("begin_send", right_id=right)\n',
        '            pass\n')],
      ['test_a_loss_between_the_release_commit_and_begin_send_withholds_the_content']),
-    ('c16cm7_begin_send_unchecked', 'M5 no right becomes sending by a transaction begun after the loss',
-     'upms/daemon.py',
-     [('            release.begin_send(self.daemon.instance.committer, right)\n',
-       '            with psycopg.connect(self.daemon.instance.core_conninfo, autocommit=True) as c:\n                c.execute("UPDATE canonical.release_right SET state = \'sending\' WHERE right_id = %s", (right,))\n')],
-     ['test_a_loss_between_the_release_commit_and_begin_send_withholds_the_content']),
+    ('c16cm7_begin_send_begun_after_the_loss', 'M5 no right becomes sending by a transaction begun after the loss',
+     'upms/committer.py',
+     [('        if self.serving_check is not None:\n            self.serving_check()\n', '')],
+     ['test_a_loss_between_begin_sends_admission_and_its_transaction_withholds_the_content']),
     ('c16cm6_tap_allowed_uncounted', 'S-9 each allowed storage occurrence is counted by file class', _TAP,
      [('                self._allow(path, joined, len(prior))\n',
        '                pass\n')],
@@ -9117,6 +9117,9 @@ MUTANTS += [
      [('                self._allow(path, stream, 0)\n',
        '                pass\n')],
      ['test_a_held_storage_write_is_counted_when_released']),
+    ('c16cm7_tap_empty_tracer_line_accepted', "S-9 no child is judged against the tracer's command line before it is set", _TAP,
+     [('not in (None, b"", own)} if own else set()', 'not in (None, b"", own)}')],
+     ['test_a_fork_of_the_tracer_that_runs_nothing_is_not_the_traced_command']),
     ('c16cm7_tap_tail_counted_again', 'S-9 an occurrence in the carried tail is not counted again', _TAP,
      [('self._allow(path, joined, len(prior))',
        'self._allow(path, joined, 0)')],

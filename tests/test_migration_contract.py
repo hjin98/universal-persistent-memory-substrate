@@ -17,6 +17,7 @@ PostgreSQL and, in ``LiveSocket``, the real daemon, client and MCP adapter over 
 """
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import getpass
 import json
@@ -38,7 +39,7 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 
 import upms
-from upms import cli as upms_cli, config, credentials, daemon, delivery, mcp, upgrade, worker
+from upms import cli as upms_cli, config, credentials, daemon, delivery, mcp, release, upgrade, worker
 from upms.client import Client
 from upms.db import migrate
 from upms.errors import UpmsError
@@ -273,8 +274,12 @@ class UpgradeCase(unittest.TestCase):
                 self.assertIn("reason=instance_running", err)
             finally:
                 os.kill(server, signal.SIGCONT)
-        finally:
-            self.crash(held)                                 # ... and then the server ends by itself
+        except BaseException:                                # keep the failure: no assertion in the teardown
+            held.kill()
+            held.wait(30)
+            held.stderr.close()
+            raise
+        self.crash(held)                                     # ... and then the server ends by itself
         self.refused_maintenance()
         self.assert_published(self.cli("upgrade"), [])
         proc = self.serve()
@@ -472,6 +477,50 @@ class UpgradeCase(unittest.TestCase):
         with patch.object(upgrade, "UNIX_PATH_MAX", 20), self.assertRaises(UpmsError) as refused:
             upgrade.upgrade(self.cfg)
         self.assertEqual(refused.exception.to_dict(), {"error": "unsupported_in_slice", "reason": "socket_path"})
+        self.assert_nothing_left()
+
+    def test_the_platforms_own_socket_path_limit_is_the_one_checked(self):
+        """F-S16CM7-07: the longest path PostgreSQL accepts is admitted and one byte more is refused."""
+        runtime = os.path.dirname(self.cfg.socket)
+        fixed = len(os.path.join(runtime, "upgrade-" + "0" * 8, ".s.PGSQL.5432"))
+        for extra, admitted in ((107 - fixed, True), (108 - fixed, False)):
+            with self.subTest(admitted=admitted):
+                longer = runtime + "x" * extra
+                os.mkdir(longer, 0o700)
+                cfg = dataclasses.replace(self.cfg, socket=os.path.join(longer, "upmsd.sock"))
+                if admitted:
+                    self.assertEqual(upgrade.upgrade(cfg).version, migrate.CODE_VERSION)
+                    continue
+                with self.assertRaises(UpmsError) as refused:
+                    upgrade.upgrade(cfg)
+                self.assertEqual(refused.exception.fields, {"reason": "socket_path"})
+                # PostgreSQL itself refuses that path, so the check is neither early nor late.
+                private = os.path.join(longer, "upgrade-" + "0" * 8)
+                os.mkdir(private, 0o700)
+                self.assertNotEqual(subprocess.run([
+                    os.path.join(PG_BIN, "postgres"), "-D", self.cfg.pg_data, "-c", "listen_addresses=",
+                    "-c", f"unix_socket_directories={private}"], timeout=60, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL).returncode, 0)
+
+    def test_a_data_directory_renamed_after_admission_does_not_move_the_upgrade(self):
+        """F-S16CM7-01, -07: the configured path leads elsewhere once the attempt has begun; the upgrade
+        keeps the directory it resolved and holds open (M3)."""
+        real, other = self.cfg.pg_data + ".real", os.path.join(self.root, "elsewhere")
+        os.rename(self.cfg.pg_data, real)
+        os.symlink(real, self.cfg.pg_data)
+        os.mkdir(other, 0o700)
+
+        def swap(name):
+            if name == "upgrade.after_launch_record":
+                os.unlink(self.cfg.pg_data)
+                os.symlink(other, self.cfg.pg_data)
+            elif name == "upgrade.after_maintenance_start":
+                self.assertTrue(os.path.exists(os.path.join(real, "postmaster.pid")))
+        self.assertEqual(upgrade.upgrade(self.cfg, hook=swap).applied, [])
+        self.assertEqual(os.listdir(other), [])
+        self.assertFalse(os.path.exists(os.path.join(real, "postmaster.pid")))
+        os.unlink(self.cfg.pg_data)
+        os.symlink(real, self.cfg.pg_data)
         self.assert_nothing_left()
 
     def test_a_second_upgrade_is_refused_while_the_first_runs(self):
@@ -774,6 +823,18 @@ class LiveSocket(UpgradeCase):
         with self.assertRaises(UpmsError) as greeting:       # the fenced greeting, on the wire
             self.connected("cli")
         self.assertEqual(greeting.exception.code, "fenced")
+
+    def test_a_loss_between_begin_sends_admission_and_its_transaction_withholds_the_content(self):
+        """The request passed its own fence check; the transaction's begin check finds the loss (M5)."""
+        server, begin = self.adapter(), release.begin_send
+
+        def lost_first(*args):
+            self.lose()
+            begin(*args)
+        with patch.object(release, "begin_send", lost_first):
+            self.expand(server)
+        self.assert_withheld(server)
+        self.assertEqual(self.rights()[-1:], ["committed"])
 
     def test_a_loss_after_begin_send_lets_the_result_out_and_leaves_the_right_sending(self):
         server = self.adapter()

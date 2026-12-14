@@ -1,0 +1,5 @@
+c16cm7_begin_send_begun_after_the_loss
+c16cm7_lock_not_inherited
+c16cm7_stop_ignores_exit_status
+c16cm7_stop_ignores_pid_file
+c16cm7_stop_ignores_run_state

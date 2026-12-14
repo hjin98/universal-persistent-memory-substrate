@@ -1,0 +1,35 @@
+{
+ "c16cm7_begin_send_begun_after_the_loss": {
+  "class": "tests.test_migration_contract.LiveSocket",
+  "exc": "^AssertionError: False is not true$",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:779"
+ },
+ "c16cm7_lock_not_inherited": {
+  "class": "tests.test_migration_contract.UpgradeCase",
+  "exc": "^AssertionError: '\"reason\": \"instance_busy\"' not found in",
+  "kind": "FAIL",
+  "where": "test_migration_contract.py:363"
+ },
+ "c16cm7_stop_ignores_exit_status": {
+  "class": "tests.test_migration_contract.StopPredicate",
+  "exc": "^AssertionError: True is not false$",
+  "kind": "FAIL",
+  "subtest": "^\\[status\\]$",
+  "where": "test_migration_contract.py:702"
+ },
+ "c16cm7_stop_ignores_pid_file": {
+  "class": "tests.test_migration_contract.StopPredicate",
+  "exc": "^AssertionError: True is not false$",
+  "kind": "FAIL",
+  "subtest": "^\\[pid file\\]$",
+  "where": "test_migration_contract.py:702"
+ },
+ "c16cm7_stop_ignores_run_state": {
+  "class": "tests.test_migration_contract.StopPredicate",
+  "exc": "^AssertionError: True is not false$",
+  "kind": "FAIL",
+  "subtest": "^\\[running\\]$",
+  "where": "test_migration_contract.py:702"
+ }
+}
