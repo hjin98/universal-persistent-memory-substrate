@@ -191,6 +191,8 @@ class SourceVersionStage(RestoreCase):
                          [("open", "proven", self.head)])
         self.assertEqual(self.q(core, "SELECT proof FROM canonical.restore_record WHERE restore_id = %s",
                                 (out["restore_id"],)), [("proven",)])
+        self.assertEqual(self.q(core, "SELECT state FROM canonical.unresolved_copy WHERE restore_id = %s",
+                                (out["restore_id"],)), [("open",)])
         local = rl.FileLogCopy.open_local(restore.Places(data).log)
         frames = local.frames()
         self.assertGreater(len(frames), self.head)
@@ -262,6 +264,52 @@ class SourceVersionStage(RestoreCase):
         self.assertEqual(self.q(target[1], "SELECT state FROM upms_meta.restore_state"), [("replaying",)])
         self.assertEqual(self.q(target[1], "SELECT count(*) FROM canonical.restore_record"), [(0,)])
         self.assertEqual(self.local_log.raw(), self.surviving)
+
+    def test_conflicting_archived_outcome_refuses_before_the_restore_record(self):
+        target = self.fresh()
+        logged = next(e for e in self.log.entries() if e.body["kind"] == "permission_revision")
+
+        def conflicting_row(point):
+            if point == "restore.after_load":
+                with psycopg.connect(target[0]) as conn:
+                    updated = conn.execute("UPDATE canonical.idempotency SET outcome = 'void'"
+                                           " WHERE tenant_id = %s AND log_position = %s",
+                                           (self.tenant, logged.position)).rowcount
+                self.assertEqual(updated, 1)
+
+        with self.assertRaises(UpmsError) as refused:
+            self.stage(target, hook=conflicting_row)
+        self.assertEqual(refused.exception.fields["reason"], "source_state_unproved")
+        self.assertEqual(self.q(target[1], "SELECT count(*) FROM canonical.restore_record"), [(0,)])
+
+    def test_committed_entry_with_missing_reference_refuses_before_the_restore_record(self):
+        target = self.fresh()
+        local, log = self.copied_log()
+        prior = next(e for e in reversed(log.entries()) if e.body["kind"] == "permission_revision")
+        decision = log.resolved()[prior.position]
+        args = perm_args(self.scope, 4, "----")
+        binding = self.committer.binding(self.owner, new_id(), "permission_revision", args)
+        entry = log.append({**prior.body, "request_binding": binding, "needed_refs": [new_id()]})
+        end = log.append({**decision.body, "decides": entry.position, "result_ref": new_id()})
+        with self.assertRaises(UpmsError) as refused:
+            self.stage(target, surviving=local.raw(), head=end.position, digest=hashlib.sha256(end.framed).hexdigest())
+        self.assertEqual(refused.exception.fields["reason"], "source_state_unproved")
+        self.assertEqual(self.q(target[1], "SELECT count(*) FROM canonical.restore_record"), [(0,)])
+
+    def test_archived_replica_configuration_refuses_before_replay(self):
+        target = self.fresh()
+
+        def enabled_replica(point):
+            if point == "restore.after_load":
+                with psycopg.connect(target[0]) as conn:
+                    updated = conn.execute("UPDATE canonical.backup_config SET replica_enabled = true"
+                                           " WHERE tenant_id = %s", (self.tenant,)).rowcount
+                self.assertEqual(updated, 1)
+
+        with self.assertRaises(UpmsError) as refused:
+            self.stage(target, hook=enabled_replica)
+        self.assertEqual(refused.exception.fields["reason"], "stage_requires_offsite")
+        self.assertEqual(self.permission(target[1])[0][0], 3)
 
     def test_interruption_after_private_restore_record_leaves_source_and_credentials_intact(self):
         target = self.fresh()

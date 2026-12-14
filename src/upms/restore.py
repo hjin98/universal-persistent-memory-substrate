@@ -753,7 +753,7 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
             # to be archives-only. A later disable cannot discharge an earlier
             # off-site obligation during replay.
             protected = conn.execute("SELECT 1 FROM canonical.backup_config"
-                                     " WHERE tenant_id = %s AND replica_enabled LIMIT 1",
+                                     " WHERE tenant_id = %s AND replica_enabled IS NOT FALSE LIMIT 1",
                                      (tenant,)).fetchone()
             if protected or any(e.body["kind"] == "backup_config"
                                 and e.body["replayable_state"].get("replica_enabled") is not False
@@ -761,7 +761,7 @@ def _complete(*, core_conninfo: str, places: Places, restore_id: str, hook, remo
                 raise UpmsError("restore_incomplete", step="replay", reason="stage_requires_offsite")
         hook("restore.before_log_apply")
         report = replay(ops, restore_id, head, before_decision=bind_copy)
-        if source_stage and (report["unresolved_entries"] or report["missing_references"]):
+        if source_stage and (ops.contained or report["missing_references"]):
             raise UpmsError("restore_incomplete", step="replay", reason="source_state_unproved")
         hook("restore.after_replay")
         if scratch:
