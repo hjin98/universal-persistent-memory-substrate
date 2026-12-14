@@ -521,6 +521,12 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 
 | `UPMS_Migration_Contract_0_7_Claude_Opus_5_5_Review.md` | Cross-family delta review record | Clears prepared retirement at design level. F-CL07-01 and -02 require a corrected recovery build and explicit archive compatibility. |
 | `UPMS_Owner_Direction_Increment_16c_Recovery_Build_And_Archive_Scope_2026-12-14.md` | Owner direction | Corrected contract-aware recovery build only. Refuse plans with unrepresentable intermediate states before writes. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_8.md` | D4 proposal and proposed evidence amendment (Codex) | Owner-directed recovery scope with recorded plan digests and corrected-build staging. Independent review and owner adoption open. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_8.md` | D4 proposal and proposed evidence amendment (Codex) | Owner-directed recovery scope with recorded plan digests and corrected-build staging. Claude Opus 5.5 returned **NO-PASS** on suspect-source recovery and credential ordering. |
+
+| `UPMS_Migration_Contract_0_8_Claude_Opus_5_5_Review.md` | Cross-family delta review record | Clears bounded admission design. F-CL08-01 and -02 concern suspect committed output and credential custody. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_9.md` | D4 proposal (Codex) | Pre-migration archive binding and staged credentials. Claude Opus 5.5 returned **NO-PASS** on forensic guard intake and staged replay. |
+| `UPMS_Migration_Contract_0_9_Claude_Opus_5_5_Review.md` | Cross-family delta review record | F-CL09-01 and -02 identify forensic guard confusion and replay occurring after exchange under the old staging mechanism. |
+| `UPMS_Owner_Direction_Increment_16c_Forensic_Guard_2026-12-14.md` | Owner direction | Seal a forensic-only guard of the failed source. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_10.md` | D4 proposal and evidence amendment (Codex) | Owner-directed forensic-only envelope, independently verified pre-attempt reconstruction and completed staged replay before exchange. Review and ratification open. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
