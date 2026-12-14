@@ -236,6 +236,29 @@ class SourceVersionStage(RestoreCase):
         self.assertEqual(self.permission(target[1])[0][0], 3)
         self.assertEqual(self.local_log.raw(), self.surviving)
 
+    def test_interruption_after_private_restore_record_leaves_source_and_credentials_intact(self):
+        target = self.fresh()
+        _admin, core, data = target
+        old_token = credentials.read_credential(self.credential_places.path("owner"))
+        old_permission = self.permission(self.core_dsn)
+
+        def interrupt(point):
+            if point == "restore.after_record":
+                raise Crash(point)
+
+        with self.assertRaisesRegex(Crash, "restore.after_record"):
+            self.stage(target, hook=interrupt)
+        [(rid, state)] = self.q(core, "SELECT restore_id, state FROM upms_meta.restore_state")
+        self.assertEqual(state, "replaying")
+        self.assertEqual(self.q(core, "SELECT proof FROM canonical.restore_record WHERE restore_id = %s", (rid,)),
+                         [("proven",)])
+        staged = credentials.CredentialPlaces(os.path.join(data, "restore-owner"), os.path.join(data, "credentials"))
+        self.assertFalse(os.path.lexists(staged.path("owner")))
+        self.assertTrue(os.path.isfile(credentials.pending_name(staged.path("owner"), rid)))
+        self.assertEqual(self.local_log.raw(), self.surviving)
+        self.assertEqual(credentials.read_credential(self.credential_places.path("owner")), old_token)
+        self.assertEqual(self.permission(self.core_dsn), old_permission)
+
 
 @unittest.skipUnless(PG_BIN, "UPMS_PG_BIN names the PostgreSQL binaries")
 class ArchiveOnly(RestoreCase):
