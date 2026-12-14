@@ -36,6 +36,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import psycopg
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 import upms
@@ -567,6 +568,50 @@ class UpgradeCase(unittest.TestCase):
         finally:
             undo()
 
+    def test_configured_wal_archiving_is_refused_without_starting_a_helper(self):
+        marker = os.path.join(self.root, "archive-helper-ran")
+        undo = self.append("postgresql.conf", f"archive_mode = on\narchive_command = 'touch {marker}'\n")
+        try:
+            self.refused(self.cli("upgrade"), "maintenance_profile")
+            self.assertFalse(os.path.exists(marker))
+            self.assert_nothing_left()
+        finally:
+            undo()
+
+    def test_enabled_logical_subscription_is_detected_with_apply_workers_disabled(self):
+        daemon.pg_start(self.cfg)
+        try:
+            with self.superuser() as conn:
+                publisher = make_conninfo(host=os.path.join(self.root, "no-publisher"), dbname="postgres")
+                conn.execute(sql.SQL("CREATE SUBSCRIPTION upgrade_fixture CONNECTION {}"
+                                     " PUBLICATION upgrade_fixture WITH (connect=false)").format(sql.Literal(publisher)))
+                conn.execute("ALTER SUBSCRIPTION upgrade_fixture ENABLE")
+        finally:
+            daemon.pg_stop(self.cfg)
+
+        def inspect(name):
+            if name == "upgrade.after_maintenance_start":
+                with self.superuser(self.postmaster()[2]) as conn:
+                    self.assertEqual(conn.execute("SHOW max_logical_replication_workers").fetchone(), ("0",))
+                    self.assertEqual(conn.execute("SELECT count(*) FROM pg_stat_subscription"
+                                                  " WHERE pid IS NOT NULL").fetchone(), (0,))
+
+        fields = self.failed("migrate", "stopped", inspect, code="unsupported_in_slice")
+        self.assertEqual(fields["reason"], "maintenance_profile")
+        self.assert_nothing_left()
+
+    def test_migration_startup_options_override_database_preloads_and_commit_default(self):
+        daemon.pg_start(self.cfg)
+        try:
+            with self.superuser() as conn:
+                database = sql.Identifier(self.cfg.database)
+                conn.execute(sql.SQL("ALTER DATABASE {} SET synchronous_commit = off").format(database))
+                conn.execute(sql.SQL("ALTER DATABASE {} SET session_preload_libraries = 'upms_upgrade_missing_library'")
+                             .format(database))
+        finally:
+            daemon.pg_stop(self.cfg)
+        self.assert_published(self.cli("upgrade"), [])
+
     def test_a_second_upgrade_is_refused_while_the_first_runs(self):
         """F-S16CM7-07: two real upgrades; the second is refused at once and the first publishes."""
         seen = []
@@ -797,10 +842,10 @@ assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
                                (f'{line} "-c" "{name}=" "-c" "{name}=a"\n', True),
                                (f'{line} "-c" "{name}= "\n', True)):
             with self.subTest(text=text):
-                self.assertEqual(upgrade.last_start_synchronous(text), expected)
+                self.assertEqual(bool(upgrade.last_start_settings(text).get(name)), expected)
         for text in (f'{line} "-c" "{name}=" ""\n', f'{line} "-c" "{name}="a b""\n', f'{line} "-c" "x{name}=a"\n'):
             with self.subTest(text=text), self.assertRaises(UpmsError) as refused:
-                upgrade.last_start_synchronous(text)
+                upgrade.last_start_settings(text)
             self.assertEqual(refused.exception.fields, {"reason": "configuration_unreadable"})
 
 

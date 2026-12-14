@@ -30,6 +30,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -47,6 +48,11 @@ UNIX_PATH_MAX = 107                 # sun_path holds 108 bytes, the terminating 
 PRIVATE = "upgrade-"                # a private directory's name starts so, directly under the runtime directory
 _PR_SET_PDEATHSIG = 1
 _SYNC = "synchronous_standby_names"
+_MAINTENANCE_SETTINGS = {
+    "archive_mode": "off", "archive_command": "", "archive_library": "", "restore_command": "",
+    "archive_cleanup_command": "", "recovery_end_command": "", "shared_preload_libraries": "",
+    "session_preload_libraries": "", "local_preload_libraries": "",
+}
 
 
 def _refuse(reason: str) -> UpmsError:
@@ -96,24 +102,32 @@ def config_value(cfg: config.Config, pg_data: str, name: str, *, data_fd: int) -
     return r.stdout.removesuffix("\n")
 
 
-def last_start_synchronous(text: str) -> bool:
-    """Whether the last start's command line (``postmaster.opts``, F15) set a synchronous standby. A line
-    that names the setting and is not plainly readable is refused as ``configuration_unreadable``."""
-    name = re.compile(r"synchronous[-_]standby[-_]names", re.IGNORECASE)
-    if not name.search(text):
-        return False
-    # <program> "arg" "arg" ...: PostgreSQL quotes each argument and escapes nothing, so a value that
-    # itself holds a quote, or an empty argument, cannot be told from the separators.
-    line = re.fullmatch(r'[^"]+((?: "[^"]+")*)\s*', text)
-    found = [a for a in re.findall(r'"([^"]+)"', line[1])] if line else [text]
-    values = []
-    for arg in found:
-        if name.search(arg):
-            setting = re.fullmatch(r"(?:-c|--)?" + name.pattern + r"=(.*)", arg, re.IGNORECASE | re.DOTALL)
-            if setting is None:
+def last_start_settings(text: str) -> dict[str, str]:
+    """Read server settings from PostgreSQL's quoted argument record, never a shell command."""
+    # PostgreSQL leaves argument-internal quotes unescaped. Reject ambiguous records and arguments
+    # outside the supported service and maintenance launch forms.
+    line = re.fullmatch(r'[^"\r\n]+?((?: "[^"\r\n]+")*)\n?', text)
+    if line is None or not text.strip():
+        raise _refuse("configuration_unreadable")
+    args = iter(re.findall(r'"([^"\r\n]+)"', line[1]))
+    settings = {}
+    for arg in args:
+        if arg in ("-D", "-k", "-p"):
+            if next(args, None) is None:
                 raise _refuse("configuration_unreadable")
-            values.append(setting[1])
-    return bool(values and values[-1])
+            continue
+        if arg == "-c":
+            setting = next(args, "")
+        elif arg.startswith(("-c", "--")):
+            setting = arg[2:]
+        else:
+            raise _refuse("configuration_unreadable")
+        name, separator, value = setting.partition("=")
+        name = name.lower().replace("-", "_")
+        if not separator or not re.fullmatch(r"[a-z_][a-z_0-9.]*", name) or (_SYNC in name and name != _SYNC):
+            raise _refuse("configuration_unreadable")
+        settings[name] = value
+    return settings
 
 
 class Server:
@@ -187,19 +201,47 @@ class Server:
         if config_value(self.cfg, self.target, _SYNC, data_fd=self._data) != "":
             raise _refuse("synchronous_replica")
         try:
-            with open(os.open("postmaster.opts", os.O_RDONLY, dir_fd=self._data), encoding="utf-8") as f:
-                synchronous = last_start_synchronous(f.read())
+            fd = os.open("postmaster.opts", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._data)
+            with os.fdopen(fd, encoding="utf-8") as options:
+                if not stat.S_ISREG(os.fstat(options.fileno()).st_mode):
+                    raise _refuse("configuration_unreadable")
+                recorded = options.read(16385)
+                if len(recorded) > 16384:
+                    raise _refuse("configuration_unreadable")
+                settings = last_start_settings(recorded)
         except FileNotFoundError:
-            synchronous = False                             # never started
+            settings = {}
         except (OSError, UnicodeDecodeError):
             raise _refuse("configuration_unreadable") from None
-        if synchronous:
+        if settings.get(_SYNC, ""):
             raise _refuse("synchronous_replica")
+        self.require_maintenance_profile(settings)
         self.port = config_value(self.cfg, self.target, "port", data_fd=self._data)
         runtime = os.path.dirname(self.cfg.socket)
         self.directory = os.path.join(runtime, PRIVATE + secrets.token_hex(4))
         if len(os.fsencode(os.path.join(self.directory, f".s.PGSQL.{self.port}"))) > UNIX_PATH_MAX:
             raise _refuse("socket_path")
+
+    def require_maintenance_profile(self, last_settings: dict[str, str]) -> None:
+        for setting, allowed in _MAINTENANCE_SETTINGS.items():
+            effective = config_value(self.cfg, self.target, setting, data_fd=self._data)
+            if effective != allowed or last_settings.get(setting, allowed) != allowed:
+                raise _refuse("maintenance_profile")
+        for marker in ("standby.signal", "recovery.signal"):
+            if os.path.lexists(os.path.join(self.target, marker)):
+                raise _refuse("maintenance_profile")
+        try:
+            wal = os.stat("pg_wal", dir_fd=self._data, follow_symlinks=False)
+            tablespaces = os.stat("pg_tblspc", dir_fd=self._data, follow_symlinks=False)
+            routed_storage = not stat.S_ISDIR(wal.st_mode) or not stat.S_ISDIR(tablespaces.st_mode)
+            routed_storage = routed_storage or bool(os.listdir(os.path.join(self.target, "pg_tblspc")))
+        except OSError:
+            raise _refuse("configuration_unreadable") from None
+        if routed_storage:
+            raise _refuse("maintenance_profile")
+        wal_level = config_value(self.cfg, self.target, "wal_level", data_fd=self._data)
+        if "logical" in (wal_level, last_settings.get("wal_level")):
+            raise _refuse("maintenance_profile")
 
     def launch(self) -> None:
         """Start ``postgres`` in the private directory: the child is the postmaster itself (F10)."""
@@ -212,7 +254,8 @@ class Server:
         # On the command line, so no file, ALTER SYSTEM or reload changes them while it runs (F13).
         fixed = {"data_directory": self.target, "listen_addresses": "", "unix_socket_directories": self.directory,
                  "port": self.port,
-                 "hba_file": hba, "wal_level": "replica", "synchronous_commit": "on", "fsync": "on", _SYNC: ""}
+                 "hba_file": hba, "wal_level": "replica", "synchronous_commit": "local", "fsync": "on", _SYNC: "",
+                 "max_logical_replication_workers": "0", **_MAINTENANCE_SETTINGS}
         argv = [os.path.join(self.cfg.pg_bin, "postgres"), "-D", self.target]
         for name, value in fixed.items():
             argv += ["-c", f"{name}={value}"]
@@ -255,7 +298,8 @@ class Server:
     def connect(self) -> psycopg.Connection:
         """A superuser session on the child, or none: the peer that listens must be the child (F14)."""
         conn = psycopg.connect(host=self.directory, hostaddr="", port=self.port, dbname=self.cfg.database,
-                               user=self.user, connect_timeout=10, autocommit=True)
+                               user=self.user, connect_timeout=10, autocommit=True,
+                               options="-c synchronous_commit=local -c session_preload_libraries= -c local_preload_libraries=")
         try:
             with socket.socket(fileno=os.dup(conn.pgconn.socket)) as peer:
                 pid, _uid, _gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
@@ -264,6 +308,13 @@ class Server:
             identifier, = conn.execute("SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
             if str(identifier % (1 << 64)) != self.system_identifier:
                 raise _refuse("cluster_target_unverified")
+            settings = conn.execute(
+                "SELECT current_setting('fsync'), current_setting('synchronous_commit'),"
+                " current_setting('synchronous_standby_names'), current_setting('session_preload_libraries'),"
+                " current_setting('local_preload_libraries'), current_setting('max_logical_replication_workers')"
+            ).fetchone()
+            if settings != ("on", "local", "", "", "", "0"):
+                raise _interrupted("connect")
         except BaseException:
             conn.close()
             raise
@@ -337,6 +388,13 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
             stage = "migrate"
             server.require_target(cfg.pg_data)
             with server.connect() as conn:
+                with conn.transaction():
+                    conn.execute("SET TRANSACTION READ ONLY")
+                    enabled, = conn.execute(
+                        "SELECT EXISTS (SELECT FROM pg_catalog.pg_subscription WHERE subenabled)"
+                    ).fetchone()
+                    if enabled:
+                        raise _refuse("maintenance_profile")
                 report = migrate.migrate_connection(conn, hook=hook)
             stage = "validate"
             with server.connect() as conn:
