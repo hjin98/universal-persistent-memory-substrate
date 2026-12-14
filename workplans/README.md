@@ -511,4 +511,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate1a_Core_Implementation_Workplan_Candidate_4_Astra_Review.md` | Review record (OpenAI Astra) | **PASS** for candidate 4 as a plan fit to put to the owner and begin increment 8 under (option A's replica work included; option B not pre-approved) |
 | `UPMS_Owner_Decisions_Gate1a_Core_Workplan_2026-11-22.md` | Owner decision record | D-183: workplan candidate 4 approved as the cycle plan, increment 8 may begin; D-184: option (A), the replica contract built and tested against F-MODE `replica`, deployment archive-only, no physical-secondary qualification |
 
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_5.md` | D4 proposal (Codex) | Increment 16c offline maintenance and serving. Frozen at `a5c1e4e`. Claude Opus 5.5 returned **NO-PASS**. |
+| `UPMS_Migration_Contract_0_5_Claude_Opus_5_5_Review.md` | Cross-family review record | F-CL05-01 Serious Challenge to pending-intent recovery, F-CL05-02 through -12, and supplementary review of Claude’s 0.4 work. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_6.md` | D4 proposal and proposed evidence amendment (Codex) | Successor to 0.5. Read-only preparation retirement, stopped-target restore admission, narrower worker and replication envelope, and case bindings. Independent review and owner decisions open. |
+
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
