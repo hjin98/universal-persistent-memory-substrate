@@ -12,11 +12,13 @@ With ``upmsd`` and every ``upms-worker`` stopped and the cluster stopped:
 3. Write the launch record, create a private socket directory, and start ``postgres`` there as a child
    (``Server``). The child inherits the lock, so the lock is held while any process of that server
    lives, and the kernel tells it to shut down when this process ends, however it ends.
-4. Apply the pending migrations as the bootstrap superuser (resuming an interrupted one), then check the
-   registry is exactly this code's. Each session is checked to be the child's before its first statement.
+4. Check the registry on read-only sessions verified to belong to the child. This candidate has
+   no qualified recovery profile. A pending migration refuses before any migration write. A
+   previously started migration is refused before launch and its intent remains in custody.
 5. Stop the child, verify the stop, remove the private files and the record, and report. A failure after
    step 1 does the same and reports its ``stage`` with ``maintenance`` ``stopped`` or ``unverified``; an
-   unverified stop, or a removal that fails, keeps the record. Running the command again recovers.
+   unverified stop, or a removal that fails, keeps the record. A subsequent run can retire an
+   interrupted preparation after verifying exclusion.
 
 This process signals its own child and nothing else: no other server is ever stopped.
 """
@@ -386,8 +388,8 @@ def checked_intent(cfg: config.Config, cluster: dict) -> dict | None:
     return previous
 
 
-def check_migration_source(conn: psycopg.Connection) -> bool:
-    """Return whether the pinned database needs a known migration, without writing."""
+def require_current_source(conn: psycopg.Connection) -> None:
+    """Check the pinned database without permitting an unqualified migration."""
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
         enabled, = conn.execute("SELECT EXISTS (SELECT FROM pg_catalog.pg_subscription WHERE subenabled)").fetchone()
@@ -399,10 +401,11 @@ def check_migration_source(conn: psycopg.Connection) -> bool:
         try:
             migrate.require_current(conn)
         except UpmsError as error:
-            if error.fields.get("reason") == "migration_pending":
-                return True
-            raise
-    return False
+            if error.fields.get("reason") != "migration_pending":
+                raise
+            raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable",
+                            schema_version=error.fields["schema_version"],
+                            code_version=error.fields["code_version"]) from None
 
 
 def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
@@ -450,7 +453,7 @@ def abandon_prepared(cfg: config.Config) -> None:
 
 
 def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
-    """Migrate this instance's database; see the module text."""
+    """Validate an existing instance under maintenance custody; see the module text."""
     hit = hook or (lambda name: None)
     with ExitStack() as stack:
         stack.enter_context(child_reaping())
@@ -461,8 +464,10 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
         server.admit()
         cluster = server.cluster_identity()
         previous = checked_intent(cfg, cluster)
+        if previous is not None and previous["phase"] == "migration_started":
+            raise UpmsError("schema_unsupported", reason="recovery_profile_unavailable")
         intent = {"version": 1, "cluster": cluster, "directory": os.path.basename(server.directory),
-                  "phase": "prepared" if previous is None else previous["phase"]}
+                  "phase": "prepared"}
         intent_written = False
         stage = "recover"
         try:
@@ -485,14 +490,7 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
             stage = "migrate"
             server.require_target(cfg.pg_data)
             with server.connect(read_only=True) as conn:
-                pending = check_migration_source(conn)
-            if pending:
-                intent["phase"] = "migration_started"
-                daemon.write_launch_record(cfg, intent)
-                with server.connect() as conn:
-                    report = migrate.migrate_connection(conn, hook=hook)
-            else:
-                report = migrate.Report(version=migrate.CODE_VERSION)
+                require_current_source(conn)
             stage = "validate"
             with server.connect(read_only=True) as conn:
                 migrate.require_current(conn)               # publication only on this code's registry
@@ -514,7 +512,7 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
             stopped = server.stop()
             target_unverified = isinstance(error, UpmsError) and error.fields.get("reason") == "cluster_target_unverified"
             retirement_uncertain = False
-            if (stopped and not target_unverified and intent_written and intent["phase"] == "prepared"
+            if (stopped and not target_unverified and intent_written
                     and stage not in ("recover", "cleanup", "publish")):
                 try:
                     server.require_target(cfg.pg_data)
@@ -536,4 +534,4 @@ def upgrade(cfg: config.Config, *, hook=None) -> migrate.Report:
                     error.fields["coordination"] = "retirement_uncertain"
                 raise error from None
             raise
-    return report
+    return migrate.Report(version=migrate.CODE_VERSION)

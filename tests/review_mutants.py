@@ -8485,7 +8485,7 @@ MUTANTS += [
      'upms/errors.py',
      [('            parts.append(f"reason={reason}")\n',
        '            pass\n')],
-     ['test_a_pending_migration_on_predecessor_grants_and_a_crash_inside_it']),
+     ['test_pending_predecessor_migration_refuses_without_a_qualified_recovery_profile']),
     ('c16cm5_registry_unreadable_untyped', 'M4/F-S16CM5-05 a role that may not read the registry is refused by SQLSTATE',
      'upms/db/migrate.py',
      [('        except psycopg.errors.InsufficientPrivilege:\n',

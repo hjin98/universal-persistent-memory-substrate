@@ -297,7 +297,7 @@ class UpgradeCase(unittest.TestCase):
             err = self.stop(proc)
         self.assertIn("fenced", err)
 
-    def test_a_pending_migration_on_predecessor_grants_and_a_crash_inside_it(self):
+    def test_pending_predecessor_migration_refuses_without_a_qualified_recovery_profile(self):
         daemon.pg_start(self.cfg)
         with self.superuser() as c:                          # schema 44, as migration 45 found it
             c.execute("REVOKE SELECT ON upms_migration.record FROM upms_worker")
@@ -311,34 +311,41 @@ class UpgradeCase(unittest.TestCase):
         self.assertIn("startup_refused code=schema_unsupported reason=migration_pending", err)
         self.assertTrue(daemon.pg_running(self.cfg))         # upmsd did not start it, so leaves it
         daemon.pg_stop(self.cfg)
-        # Killed inside migration 45's transaction: nothing of it commits (M7, interrupted).
-        self.crash(self.held_upgrade("migration.mid_batch"))
-        marker = daemon.read_launch_record(self.cfg)
-        self.assertEqual(marker["phase"], "migration_started")
-        self.refused(self.cli("upgrade", "--abandon-prepared"), "migration_already_started")
-        self.assertEqual(daemon.read_launch_record(self.cfg), marker)
+        done = self.cli("upgrade")
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertIn('"reason": "recovery_profile_unavailable"', done.stderr)
+        self.assertIn('"schema_version": 44', done.stderr)
+        self.assertIn('"maintenance": "stopped"', done.stderr)
+        self.assert_nothing_left()
         daemon.pg_start(self.cfg)
-        with self.superuser() as c:                          # rolled back: schema 44, as before
-            self.assertEqual(c.execute("SELECT count(*) FROM upms_migration.record WHERE version = 45").fetchone(), (0,))
-            self.assertEqual(c.execute("SELECT has_table_privilege('upms_worker', 'upms_migration.record', 'SELECT')")
-                             .fetchone(), (False,))
-        daemon.pg_stop(self.cfg)
-        self.refused_maintenance()
-        self.assert_published(self.cli("upgrade"), [45])
-        daemon.pg_start(self.cfg)
-        with self.superuser() as c:
-            self.assertEqual(c.execute("SELECT state FROM upms_migration.record WHERE version = 45").fetchone(),
-                             ("applied",))
-            self.assertTrue(c.execute("SELECT has_schema_privilege('upms_worker', 'upms_migration', 'USAGE')")
-                            .fetchone()[0])
-        daemon.pg_stop(self.cfg)
-        proc = self.serve()
         try:
-            self.assertIsNone(proc.poll())
-            once = self.worker_once()
-            self.assertEqual(once.returncode, 0, once.stderr)
+            with self.superuser() as c:
+                self.assertEqual(c.execute("SELECT count(*) FROM upms_migration.record WHERE version = 45")
+                                 .fetchone(), (0,))
+                self.assertEqual(c.execute("SELECT has_table_privilege('upms_worker', 'upms_migration.record', 'SELECT')")
+                                 .fetchone(), (False,))
         finally:
-            self.stop(proc)
+            daemon.pg_stop(self.cfg)
+
+    def test_started_intent_stays_in_custody_even_when_the_registry_is_current(self):
+        self.crash(self.held_upgrade("upgrade.after_stop"))
+        record = daemon.read_launch_record(self.cfg)
+        record["phase"] = "migration_started"
+        daemon.write_launch_record(self.cfg, record)
+        journal = os.path.join(self.cfg.data_dir, daemon.LAUNCH_RECORD)
+        with open(journal, "rb") as f:
+            original = f.read()
+        residue = os.path.join(self.runtime, record["directory"], "fixture")
+        with open(residue, "wb") as f:
+            f.write(b"retain this attempt")
+        self.refused(self.cli("upgrade"), "recovery_profile_unavailable")
+        self.refused(self.cli("upgrade", "--abandon-prepared"), "migration_already_started")
+        with open(journal, "rb") as f:
+            self.assertEqual(f.read(), original)
+        with open(residue, "rb") as f:
+            self.assertEqual(f.read(), b"retain this attempt")
+        self.assertEqual(self.status(), 3)
+        self.refused_maintenance()
 
     def test_a_worker_session_on_a_later_server_fences_and_once_reports_a_late_loss(self):
         daemon.pg_start(self.cfg)
