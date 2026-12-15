@@ -530,6 +530,17 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_10.md` | D4 proposal and evidence amendment (Codex) | Owner-directed forensic-only envelope, independently verified pre-attempt reconstruction and completed staged replay before exchange. Claude Opus 5.5 returned **NO-PASS** on the source-version load and stage-local finalization. |
 
 | `UPMS_Migration_Contract_0_10_Claude_Opus_5_5_Review.md` | Cross-family forensic and replay review record | Forensic envelope converged as text. F-CL10-01 and -02 identify ordinary load order and external replay effects. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_11.md` | D4 proposal and evidence amendment (Codex) | New source-version restore mode, stage-local archives-only replay, forensic custody and retained-instance boundary. Implementation witnesses and independent review open. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_11.md` | D4 proposal and evidence amendment (Codex) | Source-version restore mode, stage-local archives-only replay, forensic custody and retained-instance boundary. Superseded by 0.12. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_12.md` | D4 proposal and evidence amendment (Codex) | Requires a proved starting cut. The inventory-only reconstruction hypothesis tested under 0.13 failed. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_13.md` | D4 proposal and evidence amendment (Codex) | Pending upgrades remain fenced before any migration write while no recovery profile is qualified. |
+| `UPMS_Migration_Contract_0_13_Review_Disposition.md` | Cross-family review disposition | Binds Claude Opus 5.5's review, the negative inventory-only replay result and the refusal checks. |
+| `UPMS_Increment_16c_Stopped_Source_Image_Review_Disposition.md` | Cross-family feasibility review disposition | Bounded same-host physical copy evidence at schema 44. No product admission, custody or deployment qualification. |
+| `UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_1.md` | D3 proposal (Codex) | Attempt-scoped physical recovery image. Claude Opus 5.5 returned **NO-PASS**. |
+| `UPMS_Increment_16c_Recovery_Image_D3_0_1_Claude_Opus_5_5_Review.md` | Cross-family review | Identifies physical remnants, publication ordering, image origin authentication and startup custody issues. |
+| `UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_2.md` | D3 proposal (Codex) | Logical exact-cut image. Superseded by 0.3 following independent review. |
+| `UPMS_Increment_16c_Recovery_Image_D3_0_2_Claude_Opus_5_5_Review.md` | Cross-family review | Holds exact 0.2 for replacement storage protection and payload/log erasure rules. |
+| `UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_3.md` | D3 proposal (Codex) | Logical exact-cut image with live-storage protection parity, payload selection and original-log erasure checks. Pending owner ratification. |
+| `UPMS_Increment_16c_Recovery_Image_D3_0_3_Claude_Opus_5_5_Review.md` | Cross-family delta review | **PASS** for submitting the exact 0.3 design to the owner. Retains the 0.13 pre-write refusal until D4 qualification. |
+| `UPMS_Increment_16c_Recovery_Image_D3_0_3_Review_Disposition.md` | Review disposition | Exact authority and evidence bindings, interpretations for ratification, and remaining D4 and 16c gates. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
