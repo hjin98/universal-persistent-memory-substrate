@@ -4,6 +4,10 @@ The caller owns the pinned source, writer exclusion, verified ordinary archive
 and private source-version archive load. A matching cut establishes the
 canonical projection and archive-publication suffix. It does not qualify
 storage, log erasure, process custody or an upgrade.
+
+The admitted suffix consists of six inline operation/decision frames for
+one local copy; demotion of a previous current copy is outside this profile.
+The file inventory supports canonical event payloads only.
 """
 
 from dataclasses import dataclass
@@ -96,7 +100,7 @@ def _log_rows(conn: psycopg.Connection, tenant: str, entries: list[rl.Entry], la
         " i.result_ref, i.commit_position, i.committed_at, r.operation, r.outcome, r.commit_position,"
         " r.committed_at, r.error_code, to_jsonb(i) - ARRAY['tenant_id','log_position','operation','principal',"
         " 'request_ref','request_digest','outcome','result_ref','commit_position','committed_at']"
-        " FROM canonical.idempotency i JOIN canonical.result_record r"
+        " FROM canonical.idempotency i LEFT JOIN canonical.result_record r"
         " ON (i.tenant_id, i.result_ref) = (r.tenant_id, r.result_id)"
         " WHERE i.tenant_id = %s AND i.log_position IS NOT NULL", (tenant,)
     )
@@ -239,7 +243,7 @@ def _suffix(source, selected, entries, rows, result_reader, *, tenant, name, pos
 
 def _projection(source, anchor, selected, copy_id, result_ids):
     """Stream exact canonical rows, removing just the independently matched four-table delta."""
-    base = ("SELECT relname FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace"
+    base = ("SELECT relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_namespace.oid = relnamespace"
             " WHERE nspname = 'canonical' AND relkind IN ('r', 'p', 'f')")
     tables = set(selected.manifest["row_counts"])
     if any({r[0] for r in conn.execute(base)} != tables for conn in (source, anchor)):
@@ -247,8 +251,7 @@ def _projection(source, anchor, selected, copy_id, result_ids):
     last = selected.manifest["log"]["last"]
     exclusions = {
         "backup_inventory": (sql.SQL(" WHERE backup_id <> %s"), (copy_id,)),
-        "idempotency": (sql.SQL(" WHERE (result_ref, log_position) NOT IN (VALUES (%s,%s), (%s,%s), (%s,%s))"
-                               " OR log_position IS NULL"),
+        "idempotency": (sql.SQL(" WHERE ((result_ref, log_position) IN (VALUES (%s,%s), (%s,%s), (%s,%s))) IS NOT TRUE"),
                         tuple(field for pair in zip(result_ids, (last + 1, last + 3, last + 5)) for field in pair)),
         "key_inventory": (sql.SQL(" WHERE (subject_ref = ANY(%s) AND key_kind = 'unit_data') IS NOT TRUE"),
                           (result_ids,)),

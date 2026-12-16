@@ -16,7 +16,7 @@ from threading import Condition, Event, Lock, Thread
 
 import psycopg
 
-from . import config, credentials, daemon, e2, embedding, index, lexical, similarity
+from . import config, credentials, daemon, e2, embedding, index, lexical, restore, similarity, upgrade_custody
 from .client import IndexClient
 from .db import migrate
 from .errors import UpmsError
@@ -496,7 +496,12 @@ def main(argv: list[str] | None = None) -> int:
             hook = Failpoints.parse(armed, log=lambda name: print(f"upms-worker: failpoint {name}",
                                                                 file=sys.stderr, flush=True)).hit
         try:
-            daemon.require_no_launch_record(cfg)
+            upgrade_custody.require_absent(cfg)
+            restore.require_no_source_stage(cfg.data_dir)
+            launch = daemon.read_launch_record(cfg)
+            if launch is not None and (type(launch.get("version")) is not int or launch["version"] != 1
+                                       or "attempt" in launch):
+                raise UpmsError("schema_unsupported", reason="maintenance")
             guard = Guard(cfg.worker_conninfo())       # before any other database session (M4)
         except UpmsError as error:
             print(f"upms-worker: startup_refused code={error.code} reason={error.fields.get('reason')}",

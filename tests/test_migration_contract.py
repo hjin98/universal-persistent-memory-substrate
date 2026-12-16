@@ -349,7 +349,7 @@ class UpgradeCase(unittest.TestCase):
         self.assertEqual(self.status(), 3)
         self.refused_maintenance()
 
-    def test_image_authority_alone_fences_after_interruption_before_local_projection(self):
+    def test_image_authority_alone_fences_when_local_projection_is_lost(self):
         def interrupt(mark):
             if mark == "image.after_prepared_authority":
                 raise RuntimeError("fixture interruption")
@@ -365,6 +365,7 @@ class UpgradeCase(unittest.TestCase):
 
         authority = Path(upgrade_custody.path(self.cfg))
         saved = authority.read_bytes()
+        Path(self.cfg.data_dir, daemon.LAUNCH_RECORD).unlink()
         self.assertIsNone(daemon.read_launch_record(self.cfg))
         self.refused_maintenance()
         self.refused(self.cli("upgrade", "--abandon-prepared"), "maintenance")
@@ -373,18 +374,28 @@ class UpgradeCase(unittest.TestCase):
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn("startup_refused code=schema_unsupported reason=maintenance", result.stderr)
         self.assertEqual(authority.read_bytes(), saved)
+        moved_socket = dataclasses.replace(self.cfg, socket=os.path.join(self.root, "other", "socket"))
+        with self.assertRaises(UpmsError) as refused:
+            upgrade_custody.require_absent(moved_socket)
+        self.assertEqual(refused.exception.fields["reason"], "maintenance")
         self.assertEqual(self.status(), 3)
 
-    def test_image_local_projection_preserves_attempt_if_authority_is_missing(self):
+    def test_image_local_projection_fences_if_interrupted_before_authority(self):
+        def interrupt(mark):
+            if mark == "image.after_prepared_projection":
+                raise RuntimeError("fixture interruption")
+
         with ExitStack() as stack:
             lease = upgrade.take_upgrade_lease(self.cfg, stack)
             server = upgrade.Server(self.cfg, lease)
             stack.callback(server.close)
             server.admit()
-            record = upgrade._prepare_image_attempt(self.cfg, server, profile_digest="0" * 64, hit=lambda _: None)
-            self.assertEqual(daemon.read_launch_record(self.cfg), record)
+            with self.assertRaisesRegex(RuntimeError, "fixture interruption"):
+                upgrade._prepare_image_attempt(self.cfg, server, profile_digest="0" * 64, hit=interrupt)
+            record = daemon.read_launch_record(self.cfg)
+            self.assertEqual(record["phase"], "prepared")
             self.assertFalse(os.path.exists(server.directory))
-        Path(upgrade_custody.path(self.cfg)).unlink()
+        self.assertFalse(Path(upgrade_custody.path(self.cfg)).exists())
         self.refused_maintenance()
         self.refused(self.cli("upgrade", "--abandon-prepared"), "maintenance_journal_invalid")
         self.refused(self.cli("upgrade"), "maintenance_journal_invalid")

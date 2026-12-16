@@ -149,6 +149,20 @@ class StartingCutCase(_StartingCutFixture):
         finally:
             self.sql("ALTER TABLE canonical.result_record DISABLE ROW LEVEL SECURITY")
 
+    def test_schema_drift_with_nullable_logged_result_cannot_hide_a_row(self):
+        result_id, position = self.sql(
+            "SELECT result_ref, log_position FROM canonical.idempotency WHERE operation = 'archive_copy'"
+            " ORDER BY log_position LIMIT 1"
+        )[0]
+        self.sql("ALTER TABLE canonical.idempotency ALTER COLUMN result_ref DROP NOT NULL")
+        try:
+            self.sql("UPDATE canonical.idempotency SET result_ref = NULL WHERE log_position = %s", (position,))
+            self.refused("log_rows")
+        finally:
+            self.sql("UPDATE canonical.idempotency SET result_ref = %s WHERE log_position = %s",
+                     (result_id, position))
+            self.sql("ALTER TABLE canonical.idempotency ALTER COLUMN result_ref SET NOT NULL")
+
     def test_missing_or_changed_payload_bytes_refuse(self):
         unit = self.read().payloads[0].unit
         path = Path(self.store._committed_path(unit))
