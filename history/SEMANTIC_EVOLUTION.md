@@ -502,3 +502,9 @@ Each entry names the previous semantics, the replacement, the triggering evidenc
 - **Trigger:** the owner's choice "(b) Kit replaces credentials" over archiving the server key, after the increment-6 review raised SC-R6A-01.
 - **Affected:** D4 §§4.2, 5.2, 14.1, 14.4, 14.5, 14.7, 15 and R-26; evidence BK-11; profile P-13. Core 6.29, D1 1.22 and D2 1.11 unchanged.
 - **Disposition:** ratified by the owner on 20 November 2026 (`UPMS_Owner_Ratification_D4_0_51_Evidence_1_53_Profile_0_60_2026-11-20.md`) after three Astra rounds (`UPMS_D4_0_51_Evidence_1_53_Astra_Review.md`, PASS). SC-R6A-01 stays open until §14.7 is implemented.
+
+## An upgrade binds a logical recovery cut (15 December 2026)
+
+- **Trigger:** the ordinary archive's inventory-only replay lost three complete results and their key rows. A stopped physical copy reproduced the cut in a fixture and could also carry already-erased material in source pages and WAL.
+- **Decision:** the owner ratified exact recovery-image D3 0.3 after independent review. In the supervised archives-only pilot a single attempt uses a signed, encrypted logical image of the pre-upgrade cut. The ordinary archive and the failed-source forensic guard retain their established roles. The original writer's in-place log supplies the position proof. Durable active-instance selection precedes image retirement, and replacement storage inherits existing live protection.
+- **Disposition:** `UPMS_Owner_Ratification_Increment_16c_Recovery_Image_D3_0_3_2026-12-15.md` binds the architecture and its two interpretations. The pilot's pending migrations continue to refuse before writes until D4 qualifies and the owner authorizes a profile.

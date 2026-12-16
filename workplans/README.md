@@ -539,8 +539,11 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Increment_16c_Recovery_Image_D3_0_1_Claude_Opus_5_5_Review.md` | Cross-family review | Identifies physical remnants, publication ordering, image origin authentication and startup custody issues. |
 | `UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_2.md` | D3 proposal (Codex) | Logical exact-cut image. Superseded by 0.3 following independent review. |
 | `UPMS_Increment_16c_Recovery_Image_D3_0_2_Claude_Opus_5_5_Review.md` | Cross-family review | Holds exact 0.2 for replacement storage protection and payload/log erasure rules. |
-| `UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_3.md` | D3 proposal (Codex) | Logical exact-cut image with live-storage protection parity, payload selection and original-log erasure checks. Pending owner ratification. |
+| `UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_3.md` | Ratified D3 supplement (Codex) | Logical exact-cut image with live-storage protection parity, payload selection and original-log erasure checks. Ratified for the supervised archives-only pilot on 15 December. |
 | `UPMS_Increment_16c_Recovery_Image_D3_0_3_Claude_Opus_5_5_Review.md` | Cross-family delta review | **PASS** for submitting the exact 0.3 design to the owner. Retains the 0.13 pre-write refusal until D4 qualification. |
 | `UPMS_Increment_16c_Recovery_Image_D3_0_3_Review_Disposition.md` | Review disposition | Exact authority and evidence bindings, interpretations for ratification, and remaining D4 and 16c gates. |
+| `UPMS_Owner_Ratification_Increment_16c_Recovery_Image_D3_0_3_2026-12-15.md` | Owner ratification record | Binds exact 0.3, its independent review and the N3-01/N3-02 interpretations. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_14.md` | D4 proposal and qualification plan (Codex) | Specifies the ratified logical-image path under the inherited 0.13 refusal until qualification and authorization. |
+| `UPMS_Increment_16c_Decision_Cut_Feasibility_2026-12-15.md` | Bounded fixture evidence | Matches five real predecessor commit decisions and one real void to canonical rows and tests the missing-row refusal. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
