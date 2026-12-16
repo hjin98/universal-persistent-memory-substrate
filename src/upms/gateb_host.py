@@ -1,13 +1,13 @@
 """Read-only Linux observations for the proposed Gate B profile.
 
 These checks are point-in-time. The coordinator must hold the allocation
-descriptors and establish lifecycle exclusion and secret-lifetime continuity.
+descriptors and keep the lifecycle lock through the protected operation.
 """
 
 from __future__ import annotations
 
 import ctypes
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -157,8 +157,19 @@ class AllocationIdentity:
     filesystem_uuid: str
     protection: ProtectionIdentity
     inode: int
-    object_witness: DirectoryObjectWitness
-    nonce_digest: str
+    nonce: bytes
+    object_witness: DirectoryObjectWitness | None = None
+
+    @property
+    def nonce_digest(self) -> str:
+        return hashlib.sha256(self.nonce).hexdigest()
+
+    def matches(self, other: AllocationIdentity) -> bool:
+        """Compare aid-1, corroborated by the inode generation when qualified at both reads."""
+        return ((self.schema, self.filesystem_uuid, self.protection, self.inode, self.nonce) ==
+                (other.schema, other.filesystem_uuid, other.protection, other.inode, other.nonce)
+                and (self.object_witness is None or other.object_witness is None
+                     or self.object_witness == other.object_witness))
 
 
 @dataclass(frozen=True)
@@ -292,9 +303,9 @@ def parse_retirement_request(raw: bytes, boot_id: str) -> RetirementCompletion:
 
 
 def parse_manifest(raw: bytes) -> Manifest:
-    """Read whole manifest revisions 3–5 without skipping malformed rows."""
+    """Read whole manifest revisions 3–6 without skipping malformed rows."""
     lines = _lines(raw, "manifest")
-    revision = {"format\t4": 4, "format\t5": 5}.get(lines[0], 3)
+    revision = {"format\t4": 4, "format\t5": 5, "format\t6": 6}.get(lines[0], 3)
     current = {}
     retired = {}
     completions = {}
@@ -345,13 +356,13 @@ def parse_manifest(raw: bytes) -> Manifest:
             tainted = revision >= 4 and _manifest_flag(fields[6], "taint")
             _require(not (reason == "rekey" and tainted), "manifest: tainted request retirement")
             retired[name, generation] = RetiredGeneration(name, generation, _uuid(fs), at, reason, request_id, tainted)
-        elif revision == 5 and tag == "opening":
+        elif revision >= 5 and tag == "opening":
             _require(len(fields) == 6, "manifest: wrong opening field count")
             name, gen, fs, boot, intent, taint = fields
             _require(name in ALLOCATIONS[1:] and name not in openings, "manifest: duplicate or invalid opening")
             openings[name] = OpeningGeneration(name, _positive_number(gen), _uuid(fs), _uuid(boot),
                                                 _manifest_flag(intent, "open intent"), _manifest_flag(taint, "taint"))
-        elif revision == 5 and tag == "incident":
+        elif revision >= 5 and tag == "incident":
             _require(incident is None and len(fields) >= 3 and len(fields) % 2 == 1
                      and _REQUEST_ID.fullmatch(fields[0]), "manifest: malformed or duplicate incident")
             affected = tuple((name, _positive_number(gen)) for name, gen in zip(fields[1::2], fields[2::2]))
@@ -359,12 +370,12 @@ def parse_manifest(raw: bytes) -> Manifest:
             incident = PolicyIncident(fields[0], affected)
             continue
         elif revision >= 4 and tag in ("done", "intent"):
-            _require(tag == "done" or revision == 5, "manifest: unexpected intent")
+            _require(tag == "done" or revision >= 5, "manifest: unexpected intent")
             _require(len(fields) == 8, "manifest: wrong completion field count")
             request, enrollment, attempt, name, gen, fs, digest, boot = fields
             target = completions if tag == "done" else intents
             _require(request not in target, "manifest: duplicate request record")
-            if revision == 5:
+            if revision >= 5:
                 target[request] = RetirementCompletion(*_request_fields(fields[:7]), _uuid(boot))
             else:
                 _require(all(_REQUEST_ID.fullmatch(value) for value in (request, enrollment, attempt))
@@ -395,7 +406,7 @@ def parse_manifest(raw: bytes) -> Manifest:
                      == (name, generation, retirement.filesystem_uuid), "manifest: completion binding differs")
             requests.add(retirement.request_id)
     _require(requests == completions.keys(), "manifest: completion without its retirement")
-    if revision == 5:
+    if revision >= 5:
         generations = {ref: entry.filesystem_uuid for ref, entry in retired.items()}
         for name in ALLOCATIONS[1:]:
             if name in current:
@@ -596,26 +607,31 @@ def _observe_chain(fd: int, record: CurrentGeneration, paths: HostPaths) -> tupl
     return ChainObservation(fs, protection, device, mount_id), info.st_ino
 
 
-def _nonce_digest(fd: int, name: str) -> str:
+def _registered_nonce(fd: int, name: str) -> bytes:
     _require(name not in ("", ".", "..") and "/" not in name and "\0" not in name,
              "invalid registration nonce filename")
     with os.fdopen(os.open(name, _FILE_FLAGS, dir_fd=fd), "rb") as file:
         _require(stat.S_ISREG(os.fstat(file.fileno()).st_mode), "nonce: expected a regular file")
         nonce = file.read(33)
     _require(len(nonce) == 32, "nonce: expected 32 bytes")
-    return hashlib.sha256(nonce).hexdigest()
+    return nonce
 
 
 def allocation_identity(fd: int, record: CurrentGeneration, *, nonce_name: str,
-                        paths: HostPaths = HostPaths()) -> AllocationSample:
+                        paths: HostPaths = HostPaths(),
+                        corroborate_inode_generation: bool = False) -> AllocationSample:
     """Sample aid-1 on an open allocation directory, including its settled nonce."""
     try:
         observation, inode = _observe_chain(fd, record, paths)
-        mapper = _below(paths.dev / "mapper" / ("upms-" + record.name), paths.dev)
-        _require(_metadata_csum(mapper, observation.device, observation.filesystem_uuid),
-                 "ext4: metadata_csum required for the inode generation witness")
+        nonce = _registered_nonce(fd, nonce_name)
+        witness = None
+        if corroborate_inode_generation:
+            mapper = _below(paths.dev / "mapper" / ("upms-" + record.name), paths.dev)
+            _require(_metadata_csum(mapper, observation.device, observation.filesystem_uuid),
+                     "ext4: metadata_csum required for inode generation corroboration")
+            witness = directory_object_witness(fd)
         durable = AllocationIdentity("aid-1", observation.filesystem_uuid, observation.protection,
-                                     inode, directory_object_witness(fd), _nonce_digest(fd, nonce_name))
+                                     inode, nonce, witness)
         return AllocationSample(durable, observation)
     except (OSError, RuntimeError) as error:
         if isinstance(error, HostUnknown):
@@ -639,7 +655,37 @@ def _marker(raw: bytes) -> tuple[str, str, dict[str, tuple[int, str]]]:
     return _uuid(boot), digest, generations
 
 
+@contextmanager
+def lifecycle_readiness(paths: HostPaths = HostPaths()):
+    """Hold the owner's shared lifecycle lock across readiness and caller use."""
+    directory = paths.run / "upms-luks"
+    with ExitStack() as descriptors:
+        try:
+            parent = os.open(directory, _DIRECTORY_FLAGS)
+            descriptors.callback(os.close, parent)
+            info = os.fstat(parent)
+            _require(info.st_uid == 0 and not info.st_mode & 0o022, "untrusted lifecycle lock directory")
+            lock = os.open("lifecycle.lock", _FILE_FLAGS, dir_fd=parent)
+            descriptors.callback(os.close, lock)
+            info = os.fstat(lock)
+            _require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                     and stat.S_IMODE(info.st_mode) == 0o644, "untrusted lifecycle lock")
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            visible = (directory / "lifecycle.lock").lstat()
+            _require((info.st_dev, info.st_ino) == (visible.st_dev, visible.st_ino),
+                     "lifecycle lock changed while acquiring it")
+        except OSError as error:
+            raise HostUnknown("lifecycle lock unavailable") from error
+        yield _check_readiness(paths)
+
+
 def check_readiness(paths: HostPaths = HostPaths()) -> tuple[ChainObservation, ...]:
+    """Take a diagnostic sample. Use lifecycle_readiness for a protected operation."""
+    with lifecycle_readiness(paths) as observations:
+        return observations
+
+
+def _check_readiness(paths: HostPaths) -> tuple[ChainObservation, ...]:
     """Check the current-boot marker against every current allocation and live mount."""
     manifest_path = paths.etc / "upms-luks.d/manifest.tsv"
     marker_path = paths.run / "upms-luks/ready"
@@ -649,7 +695,7 @@ def check_readiness(paths: HostPaths = HostPaths()) -> tuple[ChainObservation, .
         manifest_raw = _owner_file(manifest_path)
         ready_raw = _owner_file(marker_path)
         manifest = parse_manifest(manifest_raw)
-        _require(manifest.revision == 5, "ready: owner manifest revision 5 required")
+        _require(manifest.revision == 6, "ready: owner manifest revision 6 required")
         _require(not manifest.restores, "ready: restore hold")
         _require(manifest.incident is None and not manifest.openings
                  and all(item.boot_id != current_boot for item in manifest.intents),
@@ -729,6 +775,7 @@ def _core_pattern_is_non_file(paths: HostPaths) -> bool:
     _require(raw.endswith(b"\n"), "core_pattern: incomplete input")
     pattern = raw[:-1].decode("ascii", errors="replace")
     return (_CORE_FILE.fullmatch(pattern) is None
+            or "/" in pattern and not pattern.startswith("/")
             or pattern.rsplit("/", 1)[-1] in (".", ".."))
 
 

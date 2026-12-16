@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 import json
 import os
+import re
 import sys
 from time import perf_counter
 import types
@@ -44,7 +45,7 @@ def directory(role, generation=None):
         "instance-fs" if persistent else f"fs:{role}:{generation}",
         "luks2" if persistent else "plain-ephemeral",
         system_identifier=f"pg:{role}" if role in ("live", "stage") else "",
-        witness_qualified=True, witness_provider="fixture-non-aliasing")
+        protection_identity="luks:instance:1" if persistent else f"ephemeral:{role}:{generation}")
 
 
 def initial(rule=None):
@@ -78,7 +79,7 @@ def evidence_values(model, serial, omit, scopes, incident):
 
 
 @lru_cache(maxsize=4096)
-def evidence(state, omit=None):
+def evidence(state, omit=None, *, lock=None):
     serial = 1 + sum(row.kind in ("prepared", "re_registration") for row in rows(state))
     incidents = {(role, number): row.data[0] for row in state.policy_log.records
                  if row.kind == "policy_taint_observed" for role, number in row.data[1]} if state.policy_log else {}
@@ -89,12 +90,13 @@ def evidence(state, omit=None):
                         for slot in state.scratches)
     return p.Evidence(state, attestations, p.Enrollment(
         state.instance, "enrollment-1", state.ledger_path, "proof-" + p.Check.FIRST.value, "pending"),
-        nonces, request_ids, filesystems)
+        nonces, request_ids, filesystems, lock or p.LockMode.SHARED, policy_sample_clean=True,
+        lifecycle_session="fixture-acquisition")
 
 
 OWNER_ACTIONS = {"authorize_first_enrollment", "begin_owner_close",
                  "owner_disposes_unavailable_scratch", "owner_resolves_unbound_scratch",
-                 "authorize_re_registration"}
+                 "authorize_re_registration", "project_supervisor_policy_incident"}
 ROLE_ACTIONS = {"verify_scratch_path_removal", "request_retirement", "begin_owner_close",
                 "acknowledge_and_adopt_successor", "owner_disposes_unavailable_scratch",
                 "owner_resolves_unbound_scratch"}
@@ -121,7 +123,8 @@ def check(condition, property_name, state, operation=""):
 
 def plan(state, action, role=None, *, generation=None, omit=None):
     actor = p.Actor.OWNER_TOOL if action.value in OWNER_ACTIONS else p.Actor.SUPERVISOR
-    return p.begin(state, action, evidence(state, omit), actor=actor, role=role, generation=generation)
+    lock = p.LockMode.EXCLUSIVE if actor == p.Actor.OWNER_TOOL else p.LockMode.SHARED
+    return p.begin(state, action, evidence(state, omit, lock=lock), actor=actor, role=role, generation=generation)
 
 
 def classify(state):
@@ -148,7 +151,8 @@ def assert_edge(state, step):
         slot = p._slot(state, step.role)
         check(step.after is None, "mapping identity is observed", state, operation)
         opened = directory(step.role, slot.opening[0])
-    after = p.apply(state, step, actor=expected, opened=opened)
+    lock = p.LockMode.EXCLUSIVE if expected == p.Actor.OWNER_TOOL else p.LockMode.SHARED
+    after = p.apply(state, step, actor=expected, opened=opened, evidence=evidence(state, lock=lock))
     if operation == "admit_ordinary_entry":
         check(state == after and serves(state), "admission is read-only", state, operation)
         return after
@@ -159,10 +163,10 @@ def assert_edge(state, step):
               "owner does not write supervisor stores", state, operation)
     else:
         check((after.enrollment, after.readiness, after.owner_dispositions, after.replacement_authorization,
-               after.policy_guard, after.policy_incident, after.policy_uncertain, after.restore_events,
+               after.policy_guard, after.policy_incident, after.policy_uncertain, after.restore_events, after.policy_projected,
                tuple(replace(slot, request=None, directory=None) for slot in after.scratches)) ==
               (state.enrollment, state.readiness, state.owner_dispositions, state.replacement_authorization,
-               state.policy_guard, state.policy_incident, state.policy_uncertain, state.restore_events,
+               state.policy_guard, state.policy_incident, state.policy_uncertain, state.restore_events, state.policy_projected,
                tuple(replace(slot, request=None, directory=None) for slot in state.scratches)),
               "supervisor does not write owner stores", state, operation)
     current = phase(state)
@@ -206,10 +210,11 @@ def assert_edge(state, step):
         observed = p._directory(state, step.role)
         planned = fact(state, "re_registration") or fact(state, "prepared")
         binding = next(b for b in planned.data[1] if b.role == step.role)
-        check(observed.witness_qualified and observed.object_id == binding.object_id
-              and observed.witness_provider == binding.witness_provider
+        check(observed.object_id and observed.object_id == binding.object_id
+              and state.descriptor_session == binding.descriptor_session
               and observed.inode == binding.inode and observed.filesystem == binding.filesystem
               and observed.protection == binding.protection
+              and observed.protection_identity == binding.protection_identity
               and observed.system_identifier == binding.system_identifier,
               "positive object continuity", state, operation)
         check(not any(row.kind == "registered" and row.data[0] == binding for row in rows(state)),
@@ -219,8 +224,12 @@ def assert_edge(state, step):
                    for ref in row.data[1]}
         check(all((role, number) in witness and p._slot(state, role).generations[number - 1].tainted
                   for role, number in state.policy_uncertain), "taint before guard clearance", state)
-    if operation not in ("publish_readiness", "withdraw_retirement_readiness", "withdraw_policy_readiness"):
+    if operation not in ("publish_readiness", "withdraw_retirement_readiness", "withdraw_policy_readiness",
+                         "project_supervisor_policy_incident"):
         check(after.readiness == state.readiness, "only owner publishes readiness", state, operation)
+    if operation == p.Action.ABANDON.value:
+        check(not any(row.kind == "migration_started" and row.attempt == current.attempt
+                      for row in rows(state)), "no abandonment after durable start", state, operation)
     selections = [row.attempt for row in rows(after) if row.kind == "selected"]
     check(len(selections) == len(set(selections)), "irrevocable selection", state, operation)
     return after
@@ -242,7 +251,7 @@ def continuation_checks(state, decision):
         "publish_generation": ("OWNER_CLOSE",), "publish_readiness": ("OWNER_CLOSE",),
         "close_requested_mapping": ("OWNER_CLOSE",),
         "record_request_completion": ("OWNER_CLOSE", "CLOSE_RESULT"),
-        "record_policy_witness": ("POLICY",), "persist_generation_taint": ("POLICY",),
+        "record_policy_witness": () if state.policy_sample else ("POLICY",),
     }.get(operation, ())
     for missing in p.Check:
         without = p.reconcile(state, evidence(state, omit=missing))
@@ -288,6 +297,12 @@ def forward_ready(state):
     for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE, p.Action.START, p.Action.WRITE):
         state = settle(act(state, action))
     return state
+
+
+def supervisor_sample(state, incident):
+    sample = p.Attestation(p.Check.POLICY, p.Actor.SUPERVISOR, "b" * 64, incident=incident)
+    observed = replace(evidence(state), attestations=(sample,), policy_sample_clean=False)
+    return p.sample_supervisor_policy_violation(state, incident, observed)
 
 
 def close(state, role):
@@ -457,6 +472,9 @@ TERMINAL_HOLDS = {
     "enrollment_terminal": "Completed de-enrollment ends this enrollment.",
     "owner_restore_pending_provenance": "The recorded restore requires independent owner provenance.",
     "restore_history_missing": "A surviving restore serial cannot authenticate the missing history.",
+    "interrupted_registration_descriptor_lost": "A registering directory lost the descriptor that proves continuity.",
+    "interrupted_rescission_descriptor_lost": "A pre-barrier rescission is durable but its remaining original-directory cleanup has no continuity proof after the descriptor was lost.",
+    "started_recovery_path_unproved": "Durable start precludes abandonment. Unavailable original scratch has been accounted for and this model has neither a current first-write path nor a proven migration result.",
 }
 
 # Consult these reasons only in a trace that actually injected loss or damaged
@@ -466,7 +484,7 @@ EVIDENCE_LOSS_HOLDS = {
     "close_intent_field_missing": "The owner's close intent no longer agrees with generation history.",
     "close_readiness_unverified": "The close lacks its measured scratch identity or readiness evidence.",
     "de_enrollment_release_unverified": "The de-enrollment record lacks its released predecessor projection.",
-    "directory_continuity_unproved": "A bound directory was removed, replaced, or lost its qualified witness.",
+    "directory_continuity_unproved": "The bound location or qualified corroborating observation differs.",
     "generation_disposition_missing": "A consumed generation lost its retirement attribution.",
     "generation_filesystem_missing": "The reserved generation lost its filesystem identity.",
     "generation_history_missing": "The generation serial and surviving history no longer agree.",
@@ -475,12 +493,12 @@ EVIDENCE_LOSS_HOLDS = {
     "owner_enrollment_line_missing": "The sovereign enrollment line is missing.",
     "persistent_allocation_not_ready": "A persistent directory or its measured identity is unavailable.",
     "phase_authority_missing_or_stale": "The phase authority no longer matches the ledger.",
-    "phase_fence_missing_or_stale": "The phase's stage fence is unavailable or stale.",
+    "phase_fence_missing_or_stale": "The preceding journal or the stage fence differs before the phase projects.",
     "phase_journal_missing_or_stale": "The projection journal is unavailable or stale.",
     "policy_continuity_record_missing": "The policy guard and sampled incident scope no longer agree.",
     "policy_history_missing": "The independent policy witness chain is unavailable.",
     "prepared_authority_missing_after_stage_fence": "The stage fence survived its authority.",
-    "registered_nonce_missing_or_unverified": "The registered nonce cannot be reconstructed from its digest.",
+    "registered_nonce_missing_or_unverified": "The registered nonce bytes are absent or differ, or an unexpected temporary remains.",
     "release_fence_lost_before_settlement": "Release lost its custody fence before settlement.",
     "rescinded_preparation_continuity_unproved": "The rescission cannot authenticate the surviving directories.",
     "retained_original_intent_missing": "The retained-original assertion lacks its durable owner intent.",
@@ -497,10 +515,86 @@ EVIDENCE_LOSS_HOLDS = {
     "unpublished_mapping_unverified": "The unpublished mapping lacks the observed filesystem identity.",
 }
 
-LOSS_INCIDENT_PREFIXES = ("loss:", "directory_removed:", "inode_reuse:", "malformed_final:",
-                          "partial_temporary:", "witness_collision_unqualified:", "wrong_request:",
-                          "sample_then_loss:", "restore:", "restore_lost_body:")
-EXIT_EDGES = 8
+# Classify the actual perturbation. An unrelated loss cannot excuse a hold.
+_FIELD_CAUSES = {
+    "authority": "authority", "journal": "journal", "stage_marker": "fence",
+    "retained_intent": "retained", "enrollment_line": "enrollment", "readiness": "readiness",
+    "policy_sample": "policy_guard", "policy_guard": "policy_guard", "policy_log_missing": "policy_log",
+    "restore_event_body": "restore_history", "restore_serial": "restore_history",
+    "generation_serial": "generation_record", "number": "generation_record",
+    "current": "generation_record", "opening": "generation_record", "retired_by": "generation_record",
+    "filesystem": "generation_filesystem", "close_intents": "close_intent",
+    "close_request": "close_intent", "completions": "completion", "request": "request",
+    "tainted": "taint_field", "nonce_final": "nonce", "nonce_temporary": "nonce",
+}
+
+_HOLD_CAUSES = {
+    "J_missing_after_A": {"journal"},
+    "close_intent_field_missing": {"close_intent"},
+    "close_readiness_unverified": {"readiness", "directory", "generation_record"},
+    "de_enrollment_release_unverified": {"authority", "journal", "fence", "restore"},
+    "directory_continuity_unproved": {"directory", "restore"},
+    "generation_disposition_missing": {"generation_record"},
+    "generation_filesystem_missing": {"generation_filesystem"},
+    "generation_history_missing": {"generation_record"},
+    "host_generation_not_ready": {"readiness", "directory", "generation_record",
+                                  "authority", "journal", "fence", "taint_field", "restore"},
+    "ledger_missing_or_chain_broken": {"ledger"},
+    "owner_enrollment_line_missing": {"enrollment"},
+    "persistent_allocation_not_ready": {"directory", "restore"},
+    "phase_authority_missing_or_stale": {"authority", "restore"},
+    "phase_fence_missing_or_stale": {"journal", "fence", "restore"},
+    "phase_journal_missing_or_stale": {"journal", "restore"},
+    "policy_continuity_record_missing": {"policy_guard"},
+    "policy_history_missing": {"policy_log"},
+    "prepared_authority_missing_after_stage_fence": {"authority", "restore"},
+    "registered_nonce_missing_or_unverified": {"nonce", "directory", "restore"},
+    "release_fence_lost_before_settlement": {"journal", "fence", "restore"},
+    "rescinded_preparation_continuity_unproved": {"directory", "descriptor", "nonce", "restore"},
+    "rescission_cleanup_unverified": {"authority", "journal", "fence", "restore"},
+    "retained_original_intent_missing": {"retained", "restore"},
+    "retirement_completion_missing": {"completion"},
+    "retirement_request_binding_mismatch": {"wrong_request"},
+    "retirement_request_missing_after_close_intent": {"request"},
+    "settled_phase_authority_missing_or_stale": {"authority", "restore"},
+    "settled_phase_projection_missing_or_stale": {"journal", "fence", "restore"},
+    "settled_prepared_projection_missing_or_stale": {"authority", "journal", "fence", "restore"},
+    "stage_fence_missing_or_stale": {"fence", "restore"},
+    "successor_lineage_or_readiness_unverified": {"readiness", "directory", "generation_record"},
+    "taint_manifest_field_missing": {"taint_field", "policy_guard"},
+    "unacknowledged_request_missing": {"request"},
+    "unexpected_nonce_file": {"nonce"},
+    "unexpected_nonce_temporary": {"nonce"},
+    "unpublished_mapping_unverified": {"directory", "generation_record"},
+}
+EVIDENCE_LOSS_HOLDS.update({
+    "rescission_cleanup_unverified": "The remaining custody projections disagree with the rescission.",
+    "taint_manifest_field_missing": "The supervisor witness survives without its owner taint projection.",
+    "unexpected_nonce_temporary": "Registration has a temporary with unexplained bytes.",
+})
+
+
+def incident_cause(label):
+    if label.startswith(("loss:", "sample_then_loss:")):
+        field = label.rsplit(":", 1)[-1]
+        if re.match(r"loss:ledger_(file|tail|row_)", label):
+            return "ledger"
+        if label.startswith("loss:policy_witness_row:"):
+            return "policy_log"
+        if re.search(r":generation:[0-9]+$", label):
+            return "generation_record"
+        return _FIELD_CAUSES.get(field)
+    kind = label.partition(":")[0]
+    return {
+        "directory_removed": "directory", "inode_reuse": "nonce",
+        "malformed_final": "nonce", "partial_temporary": "nonce",
+        "wrong_request": "wrong_request", "restore": "restore",
+        "restore_lost_body": "restore_history", "registration_descriptor_lost": "descriptor",
+        "process_crash_local_sync_lost": "descriptor", "host_restart_every_principal_state": "descriptor",
+    }.get(kind)
+
+
+EXIT_EDGES = 10
 EXIT_RECONCILIATION = 64
 
 
@@ -598,7 +692,7 @@ class Exploration:
         return group, state
 
     def probe(self, state, decision, *, depth, origin):
-        key = state, depth, origin.startswith(LOSS_INCIDENT_PREFIXES)
+        key = state, depth, incident_cause(origin)
         if key in self.incident_commands:
             self.verify_exit(state, decision, origin)
             return self.incident_commands[key]
@@ -628,7 +722,7 @@ class Exploration:
         if decision.reason in TERMINAL_HOLDS:
             self.exceptions[decision.reason, "terminal"] += 1
         elif distance is None:
-            if origin.startswith(LOSS_INCIDENT_PREFIXES) and decision.reason in EVIDENCE_LOSS_HOLDS:
+            if incident_cause(origin) in _HOLD_CAUSES.get(decision.reason, ()):
                 self.exceptions[decision.reason, "evidence loss"] += 1
             else:
                 self.failures.setdefault((origin, decision.reason), state)
@@ -670,11 +764,7 @@ class Exploration:
                 if op == p.Operation.WRITE_NONCE_TEMPORARY:
                     run(f"partial_temporary:{role}", changed_directory(state, role, temporary="partial"))
                     run(f"malformed_final:{role}", changed_directory(state, role, final="malformed"), hold=True)
-                    # A distinct replacement happens to report the same
-                    # inode and token. The provider cannot warrant either.
-                    colliding_replacement = replace(item, witness_qualified=False)
-                    run(f"witness_collision_unqualified:{role}",
-                        p._put_directory(state, colliding_replacement), hold=True)
+                    run(f"registration_descriptor_lost:{role}", p.process_crash(state), hold=True)
                 if op == p.Operation.SYNC_VISIBLE_NONCE:
                     run(f"rename_did_not_persist:{role}", changed_directory(
                         state, role, final="", temporary=item.final))
@@ -693,6 +783,9 @@ class Exploration:
             run("sampled_policy_violation", guarded)
             run("sample_then_loss:policy_sample", replace(guarded, policy_uncertain=()), hold=True)
             run("sample_then_loss:policy_guard", replace(guarded, policy_guard=False), hold=True)
+            # The focused test covers crashes on both sides of this append.
+            if decision.reason in ("awaiting_exchange_attestation", "settled_protocol_state"):
+                run("supervisor_first_policy_violation", supervisor_sample(state, "supervisor-sample"))
         run("host_restart_every_principal_state", p.host_restart(state, 1))
         current = phase(state)
         if current is not None:
@@ -759,7 +852,7 @@ class Exploration:
         check(self.counts["principal restart placements"] == len(nodes), "restart at every principal state", start)
         check(len(self.schedules) == 24, "every role order and image slot", start)
         self.counts["role orders with image placement"] = len(self.schedules)
-        self.counts["endpoint/depth/evidence-loss tuples including principal"] = len(self.incident_commands)
+        self.counts["endpoint/depth/cause tuples including principal"] = len(self.incident_commands)
         self.counts["distinct endpoints including principal"] = len(self.exit_checks)
         return self
 
@@ -787,7 +880,7 @@ class TestGateBProtocol(unittest.TestCase):
                 continue
             self.fail(f"{action.value} accepted with omitted proof {omit} at {classify(state).reason}")
 
-    def test_exploration(self):
+    def test_z_exploration(self):
         # A disposable path is passed by the evidence run. The source tree
         # table is replaced only after the test module succeeds.
         destination = os.environ.get("UPMS_GATEB_PROTOCOL_TABLE")
@@ -799,7 +892,7 @@ class TestGateBProtocol(unittest.TestCase):
 
     def explore(self, out):
         if out:
-            out.write("# Gate B protocol model reachable states, round 4\n\n"
+            out.write("# Gate B protocol model reachable states, round 5\n\n"
                       "Three scratch roles under SSDP 7.2.1. Numbered rows form the principal "
                       "schedule. Each state derives from its predecessor and edge. Incident groups "
                       "list independent perturbations of the numbered observation. See the evidence "
@@ -823,6 +916,141 @@ class TestGateBProtocol(unittest.TestCase):
                     print(f"{rule.value} unexplained exit failures: {list(exploration.failures)}", flush=True)
                     (origin, reason), state = next(iter(exploration.failures.items()))
                     check(False, "no bounded exit or listed hold", state, f"{origin}/{reason}")
+
+    def test_no_write_boundary_round4_state_307(self):
+        rescinded = settle(act(act(enroll(initial()), p.Action.PREPARE), p.Action.RESCIND))
+        state = prepare(rescinded)
+        for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE):
+            state = settle(act(state, action))
+        self.assertEqual(phase(act(state, p.Action.ABANDON)).kind, p.Phase.SELECTED)
+        started = act(state, p.Action.START)
+        while True:
+            self.assert_refused(started, p.Action.ABANDON)
+            if not classify(started).step:
+                break
+            started = assert_edge(started, classify(started).step)
+        self.assertIsNotNone(fact(started, "migration_started_settled"))
+        self.assertIsNone(fact(started, "migration_write"))
+        self.assertFalse(serves(started))
+        written = act(started, p.Action.WRITE)
+        self.assertEqual(phase(act(written, p.Action.FORWARD)).kind, p.Phase.SELECTED)
+        restarted = settle(p.host_restart(started, 1))
+        for role in p.PROFILE_SCRATCH:
+            restarted = settle(act(restarted, p.Action.DISPOSE, role))
+        self.assertEqual(classify(restarted).reason, "started_recovery_path_unproved")
+        self.assert_refused(restarted, p.Action.WRITE, p.Action.ABANDON, p.Action.FORWARD, p.Action.CORRECTED)
+        self.assertFalse(serves(restarted))
+
+    def test_registered_identity_across_restart(self):
+        state = enroll(initial())
+        state = changed_directory(state, "live", inode_generation=17)
+        prepared = prepare(state)
+        restarted = settle(p.host_restart(prepared, 1))
+        live = p._directory(restarted, "live")
+        no_descriptor = changed_directory(restarted, "live", object_id="", inode_generation=-1)
+        self.assertNotEqual(classify(no_descriptor).reason, "directory_continuity_unproved")
+        self.assertEqual(classify(no_descriptor).reason, "bound_scratch_requires_explicit_disposition")
+        for role in p.PROFILE_SCRATCH:
+            no_descriptor = settle(act(no_descriptor, p.Action.DISPOSE, role))
+        self.assertEqual(classify(no_descriptor).outcome, p.Outcome.PROCEED)
+        self.assertIsNotNone(plan(no_descriptor, p.Action.ABANDON))
+        changed_generation = changed_directory(restarted, "live", inode_generation=18)
+        self.assertEqual(classify(changed_generation).reason, "directory_continuity_unproved")
+        changed_protection = restarted
+        for role in p.PERSISTENT_ROLES:
+            changed_protection = changed_directory(changed_protection, role, protection_identity="luks:other:1")
+        self.assertEqual(classify(changed_protection).reason, "directory_continuity_unproved")
+        for nonce in ("", live.final + "00"):
+            replaced = changed_directory(restarted, "live", object_id="new descriptor", final=nonce)
+            self.assertEqual(classify(replaced).reason, "registered_nonce_missing_or_unverified")
+            self.assert_refused(replaced, p.Action.ABANDON)
+        interrupted = act(state, p.Action.PREPARE)
+        interrupted = settle(p.host_restart(interrupted, 1))
+        self.assertEqual(classify(interrupted).reason, "interrupted_registration_descriptor_lost")
+
+    def test_supervisor_records_before_owner_projection(self):
+        state = enroll(initial())
+        sampled = supervisor_sample(state, "supervisor-first")
+        self.assertEqual(sampled.policy_log, state.policy_log)
+        self.assert_refused(sampled, p.Action.ADMIT, p.Action.PREPARE, p.Action.PROJECT_POLICY)
+        before_record = p.process_crash(sampled)
+        self.assertEqual(before_record.policy_log, state.policy_log)
+        self.assertIsNone(before_record.policy_sample)
+        no_resample = replace(evidence(before_record), policy_sample_clean=False)
+        self.assertFalse(p.may_serve(before_record, no_resample))
+        self.assertEqual(p.reconcile(before_record, no_resample).reason, "current_clean_policy_sample_required")
+        self.assertTrue(serves(before_record))
+        resampled = supervisor_sample(before_record, "next-sample")
+        self.assertEqual(classify(resampled).step.after.policy_log.records[-1].data[0], "next-sample")
+        first = classify(sampled).step
+        self.assertEqual(first.operation, p.Operation.RECORD_POLICY_WITNESS)
+        recorded = assert_edge(sampled, first)
+        self.assertEqual(recorded.readiness, state.readiness)
+        self.assertEqual(recorded.scratches, state.scratches)
+        self.assertEqual(recorded.policy_log.records[-1].data[0], "supervisor-first")
+        for held in (recorded, p.process_crash(recorded), p.host_restart(recorded, 1)):
+            self.assertEqual(classify(held).reason, "supervisor_policy_incident_awaiting_owner_projection")
+            self.assertFalse(serves(held))
+            self.assert_refused(held, p.Action.PREPARE)
+            projected = act(held, p.Action.PROJECT_POLICY)
+            self.assertIsNone(projected.readiness)
+            for ref in projected.policy_uncertain:
+                self.assertIn(ref, recorded.policy_log.records[-1].data[1])
+            complete = settle(projected)
+            self.assertTrue(all(slot.generations[0].tainted for slot in complete.scratches))
+            self.assertFalse(serves(complete))
+
+    def test_lifecycle_exclusion_at_readiness_and_use(self):
+        idle = enroll(initial())
+        for mode in (None, p.LockMode.EXCLUSIVE):
+            incorrect = replace(evidence(idle), lifecycle_lock=mode)
+            self.assertFalse(p.may_serve(idle, incorrect))
+            with self.assertRaisesRegex(p.Refused, "lifecycle_lock_required"):
+                p.begin(idle, p.Action.ADMIT, incorrect, actor=p.Actor.SUPERVISOR)
+        started = prepare(idle)
+        for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE, p.Action.START):
+            started = settle(act(started, action))
+        for state, action, role in (
+            (idle, p.Action.ADMIT, None),
+            (started, p.Action.WRITE, None),
+            (select(idle), p.Action.REMOVE_PATHS, p.PROFILE_SCRATCH[0]),
+        ):
+            step = plan(state, action, role)
+            stale_lock = replace(evidence(state), lifecycle_lock=None)
+            with self.assertRaisesRegex(p.Refused, "lifecycle_lock_required"):
+                p.apply(state, step, actor=p.Actor.SUPERVISOR, evidence=stale_lock)
+            reacquired = replace(evidence(state), lifecycle_session="new-acquisition")
+            with self.assertRaisesRegex(p.Refused, "supervisor_lifecycle_session_changed"):
+                p.apply(state, step, actor=p.Actor.SUPERVISOR, evidence=reacquired)
+            assert_edge(state, step)
+        with self.assertRaisesRegex(p.Refused, "lifecycle_lock_required"):
+            p.begin(initial(), p.Action.AUTHORIZE, evidence(initial()), actor=p.Actor.OWNER_TOOL)
+
+    def test_five_nine_edge_taint_exits(self):
+        # Independent reconstructions of L-2. There are nine unresolved,
+        # retired generations, and every advancing command resolves only one.
+        for variant in range(5):
+            with self.subTest(variant=variant):
+                state = enroll(initial())
+                for boot in range(1, 4):
+                    if variant & (1 << (boot - 1)):
+                        witnessed = settle(supervisor_sample(state, f"supervisor-{boot}"))
+                        state = settle(act(witnessed, p.Action.PROJECT_POLICY))
+                    else:
+                        state = settle(p.sampled_policy_violation(state))
+                    state = settle(p.host_restart(state, boot))
+                pending = {(slot.role, item.number) for slot in state.scratches
+                           for item in slot.generations if item.tainted}
+                self.assertEqual(len(pending), 9)
+                self.assertEqual(classify(state).reason, "other_tainted_generation_requires_owner_resolution")
+                self.assertEqual(exit_distance(state, classify(state), restart=False), 9)
+                for role, number in sorted(pending):
+                    self.assertFalse(serves(state))
+                    self.assertTrue(all(step.operation == p.Operation.OWNER_RESOLVES_UNBOUND_SCRATCH
+                                        for step in planned_commands(state)))
+                    state = settle(act(state, p.Action.RESOLVE_UNBOUND, role, generation=number))
+                self.assertTrue(serves(state))
+        print("L-2 five reconstructed taint cases: 9 explicit edges each", flush=True)
 
     def test_f15_01(self):
         state = enroll(initial())
@@ -848,21 +1076,33 @@ class TestGateBProtocol(unittest.TestCase):
         self.assertEqual(classify(prepared).outcome, p.Outcome.PROCEED)
         self.assertFalse(serves(prepared))
 
-    def test_unsettled_prepared_restart_has_exit(self):
+    def test_unsettled_prepared_restart_holds(self):
         prepared = act(enroll(initial()), p.Action.PREPARE)
         count = 0
         while not fact(prepared, "prepared_settled"):
             with self.subTest(prefix=classify(prepared).reason):
                 booted = settle(p.host_restart(prepared, 1))
-                self.assertEqual(classify(booted).reason, "bound_scratch_requires_explicit_disposition")
+                self.assertEqual(classify(booted).reason, "interrupted_registration_descriptor_lost")
                 for role in p.PROFILE_SCRATCH:
-                    self.assert_refused(booted, p.Action.REMOVE_PATHS, role=role)
-                    booted = settle(act(booted, p.Action.DISPOSE, role))
-                self.assert_refused(booted, p.Action.INVENTORY, p.Action.READER, p.Action.START)
-                self.assertTrue(serves(release(settle(act(booted, p.Action.ABANDON)))))
+                    self.assert_refused(booted, p.Action.REMOVE_PATHS, p.Action.DISPOSE, role=role)
+                self.assert_refused(booted, p.Action.INVENTORY, p.Action.READER, p.Action.START, p.Action.ABANDON)
+                self.assertFalse(serves(booted))
             prepared = assert_edge(prepared, classify(prepared).step)
             count += 1
         self.assertEqual(count, 4)
+
+    def test_rescission_with_taint_and_lost_descriptor(self):
+        planned = act(enroll(initial()), p.Action.PREPARE)
+        prefix = assert_edge(planned, classify(planned).step)
+        rescinded = act(prefix, p.Action.RESCIND)
+        held = settle(p.sampled_policy_violation(rescinded))
+        self.assertEqual(classify(held).reason, "other_tainted_generation_requires_owner_resolution")
+        self.assertEqual(exit_distance(held, classify(held)), 4)
+        booted = settle(p.host_restart(held, 1))
+        for role in p.PROFILE_SCRATCH:
+            booted = settle(act(booted, p.Action.RESOLVE_UNBOUND, role, generation=1))
+        self.assertEqual(classify(booted).reason, "interrupted_rescission_descriptor_lost")
+        self.assertFalse(serves(booted))
 
     def test_attestation_origin_and_scope(self):
         role, other, _ = p.PROFILE_SCRATCH
@@ -878,7 +1118,7 @@ class TestGateBProtocol(unittest.TestCase):
         tainted = settle(p.sampled_policy_violation(measured))
         self.assert_refused(tainted, p.Action.DISPOSE, p.Action.REMOVE_PATHS, role=role)
         rebooted = settle(p.host_restart(tainted, 1))
-        env = evidence(rebooted, omit=p.Check.DISPOSE)
+        env = evidence(rebooted, omit=p.Check.DISPOSE, lock=p.LockMode.EXCLUSIVE)
         stale = p.Attestation(p.Check.DISPOSE, p.Actor.OWNER_TOOL, "bad", role, 1, "another-incident")
         with self.assertRaises(p.Refused):
             p.begin(rebooted, p.Action.DISPOSE, replace(env, attestations=(*env.attestations, stale)),
@@ -899,11 +1139,12 @@ class TestGateBProtocol(unittest.TestCase):
             tainted = settle(p.sampled_policy_violation(observed))
             if before_move:
                 tainted = swap(tainted)
+            self.assertEqual(classify(tainted).reason, "restart_required_for_disposition")
             self.assert_refused(tainted, p.Action.EXCHANGE)
             rebooted = settle(p.host_restart(tainted, 1))
             role = p.PROFILE_SCRATCH[0]
             self.assert_refused(rebooted, p.Action.DISPOSE, role=role, omit=p.Check.DISPOSE)
-            self.assert_refused(changed_directory(rebooted, "live", object_id="replacement"),
+            self.assert_refused(changed_directory(rebooted, "live", object_id="replacement", inode=999),
                                 p.Action.DISPOSE, role=role)
             self.assert_refused(rebooted, p.Action.EXCHANGE)
             for role in p.PROFILE_SCRATCH:
@@ -926,13 +1167,15 @@ class TestGateBProtocol(unittest.TestCase):
 
     def test_exit_exception_requires_injected_loss(self):
         retained = settle(act(forward_ready(enroll(initial())), p.Action.RETAIN_ORIGINAL))
-        replaced = changed_directory(retained, "live", object_id="replacement")
+        replaced = changed_directory(retained, "live", object_id="replacement", inode=999)
         decision = classify(replaced)
         self.assertEqual(decision.reason, "directory_continuity_unproved")
         exploration = Exploration(retained.restore_rule, None)
-        exploration.verify_exit(replaced, decision, "inode_reuse:live")
+        exploration.verify_exit(replaced, decision, "directory_removed:live")
         self.assertEqual(exploration.exceptions[decision.reason, "evidence loss"], 1)
         self.assertFalse(exploration.failures)
+        exploration.verify_exit(replaced, decision, "loss:ledger_file")
+        self.assertIn(("loss:ledger_file", decision.reason), exploration.failures)
         exploration.verify_exit(replaced, decision, "sampled_policy_violation")
         self.assertIn(("sampled_policy_violation", decision.reason), exploration.failures)
 
@@ -1081,7 +1324,7 @@ class TestGateBProtocol(unittest.TestCase):
         for role in p.PROFILE_SCRATCH:
             state = complete_role(state, role)
         released = release(state)
-        replacement = changed_directory(released, "custody", object_id="new custody", final="")
+        replacement = changed_directory(released, "custody", object_id="new custody", inode=999, final="")
         self.assertFalse(serves(replacement))
         self.assert_refused(replacement, p.Action.REREGISTER)
         self.assert_refused(replacement, p.Action.AUTHORIZE_REREGISTER, omit=p.Check.REREGISTER)
@@ -1109,7 +1352,9 @@ class TestGateBProtocol(unittest.TestCase):
         retained = settle(act(started, p.Action.RETAIN_ORIGINAL))
         self.assert_refused(retained, p.Action.EXCHANGE, p.Action.CORRECTED)
         moved = swap(retained)
-        self.assertEqual(classify(moved).outcome, p.Outcome.HOLD)
+        self.assertEqual(classify(moved).reason, "awaiting_exchange_attestation")
+        self.assertEqual(classify(changed_directory(moved, "live", final="")).reason,
+                         "registered_nonce_missing_or_unverified")
         self.assert_refused(moved, p.Action.EXCHANGE, omit=p.Check.EXCHANGE)
         attested = act(moved, p.Action.EXCHANGE)
         self.assert_refused(attested, p.Action.FORWARD)
@@ -1131,12 +1376,9 @@ class TestGateBProtocol(unittest.TestCase):
                 self.assertIsNone(crashed.nonce_sync)
                 with self.assertRaises(p.Refused):
                     p.apply(crashed, classify(state).step, actor=p.Actor.SUPERVISOR)
-                self.assertEqual(settle(crashed), settle(state))
-                # Reconcile once after the crash, then crash again after a
-                # successful sync effect to check a second actual knowledge loss.
-                recovered = assert_edge(crashed, classify(crashed).step)
-                self.assertIsNotNone(recovered.nonce_sync)
-                self.assertEqual(p.process_crash(recovered), crashed)
+                self.assertEqual(classify(crashed).reason, "interrupted_registration_descriptor_lost")
+                self.assertEqual(classify(p.process_crash(crashed)).reason,
+                                 "interrupted_registration_descriptor_lost")
                 crash_placements += 1
         self.assertEqual(crash_placements, 18)
         state = settle(act(state, p.Action.ABANDON))
@@ -1182,11 +1424,13 @@ class TestGateBProtocol(unittest.TestCase):
         step = classify(rebooted).step
         self.assertIsNone(step.after)
         for observation in (None, directory(p.PROFILE_SCRATCH[1], 2),
-                            replace(directory(role, 2), witness_qualified=False)):
+                            replace(directory(role, 2), inode=0)):
             with self.assertRaises(p.Refused):
-                p.apply(rebooted, step, actor=p.Actor.OWNER_TOOL, opened=observation)
+                p.apply(rebooted, step, actor=p.Actor.OWNER_TOOL, opened=observation,
+                        evidence=evidence(rebooted, lock=p.LockMode.EXCLUSIVE))
         observation = replace(directory(role, 2), object_id="actual-observed-directory")
-        opened = p.apply(rebooted, step, actor=p.Actor.OWNER_TOOL, opened=observation)
+        opened = p.apply(rebooted, step, actor=p.Actor.OWNER_TOOL, opened=observation,
+                        evidence=evidence(rebooted, lock=p.LockMode.EXCLUSIVE))
         self.assertEqual(p._slot(opened, role).directory, observation)
         self.assertIsNone(opened.readiness)
         self.assertFalse(serves(opened))
@@ -1219,7 +1463,17 @@ class TestGateBProtocol(unittest.TestCase):
 
 
 def mutation_probe(test, scenario):
-    if scenario == "policy_around_move":
+    if scenario == "started_boundary":
+        test.test_no_write_boundary_round4_state_307()
+    elif scenario == "registered_restart":
+        test.test_registered_identity_across_restart()
+    elif scenario == "supervisor_first":
+        test.test_supervisor_records_before_owner_projection()
+    elif scenario == "lifecycle_lock":
+        test.test_lifecycle_exclusion_at_readiness_and_use()
+    elif scenario == "gate_c_reasons":
+        test.test_reregistration_exchange_and_restore()
+    elif scenario == "policy_around_move":
         test.test_policy_incident_around_observed_slot_move()
     elif scenario == "classification":
         classify(initial())
@@ -1254,7 +1508,7 @@ def mutation_probe(test, scenario):
         prefix = act(state, p.Action.PREPARE)
         while classify(prefix).step.operation != p.Operation.WRITE_NONCE_TEMPORARY:
             prefix = assert_edge(prefix, classify(prefix).step)
-        for changes in (dict(object_id="recreated"), dict(witness_qualified=False)):
+        for changes in (dict(object_id="recreated"), dict(object_id="")):
             test.assertEqual(classify(changed_directory(prefix, "live", **changes)).outcome, p.Outcome.HOLD)
         registered = prepare(state)
         test.assertEqual(classify(changed_directory(registered, "live", final="")).outcome, p.Outcome.HOLD)
@@ -1277,7 +1531,7 @@ def mutation_probe(test, scenario):
         test.test_taint_suffix_commands_and_two_restarts(report=False)
     elif scenario == "reattest_binding":
         prepared = prepare(state)
-        changed = changed_directory(prepared, "live", object_id="same-fs-replacement", final="")
+        changed = changed_directory(prepared, "live", object_id="same-fs-replacement", inode=999, final="")
         history = p._history(prepared.ledger)
         try:
             result, = p._bindings(changed, evidence(changed), history, ("live",))
@@ -1318,14 +1572,42 @@ def mutation_probe(test, scenario):
 _SKIP_PROOF = '    _require(check is None or _has(state, evidence, check, role, number, incident), "current_proof_required")'
 
 MUTATIONS = (
+    ("abandon_after_started", "started_boundary",
+     "head.kind == Phase.PREPARED and not history.fact(Phase.STARTED)",
+     'head.kind in (Phase.PREPARED, Phase.STARTED) and not history.fact("migration_write")'),
+    ("registered_needs_descriptor", "registered_restart",
+     "        if not _registered(directory, binding):",
+     "        if not _same_object(state, directory, binding) or not _registered(directory, binding):"),
+    ("skip_registered_protection_identity", "registered_restart",
+     "            and directory.protection_identity == binding.protection_identity\n", ""),
+    ("ignore_qualified_inode_generation", "registered_restart",
+     """            and (binding.inode_generation < 0
+                 or directory.inode_generation < 0
+                 or directory.inode_generation == binding.inode_generation))""", ")"),
+    ("drop_supervisor_witness_after_crash", "supervisor_first",
+     'return _hold("supervisor_policy_incident_awaiting_owner_projection")',
+     "return None"),
+    ("apply_without_lock", "lifecycle_lock",
+     '    _require(_lifecycle_held(state, evidence, actor), "lifecycle_lock_required")\n'
+     '    if actor == Actor.SUPERVISOR:\n        _require(step.lifecycle_session',
+     '    if actor == Actor.SUPERVISOR:\n        _require(step.lifecycle_session'),
+    ("apply_after_reacquisition", "lifecycle_lock",
+     '        _require(step.lifecycle_session == evidence.lifecycle_session, "supervisor_lifecycle_session_changed")\n',
+     ''),
+    ("resume_without_next_sample", "supervisor_first",
+     'if evidence.lifecycle_lock is LockMode.SHARED and not evidence.policy_sample_clean:',
+     'if False:'),
+    ("mask_moved_arrangement", "gate_c_reasons",
+     "    moved = exchange_window and _observed_move(state, history)", "    moved = False"),
     ("dispose_requires_original_slots", "policy_around_move",
-     "allocation = _allocation_check(state, history, moved=True)", "pass"),
+     "        allocation = _allocation_check(state, history, moved=moved)",
+     "        allocation = _allocation_check(state, history)"),
     ("dispose_skips_moved_identity", "policy_around_move",
-     "allocation = _allocation_check(state, history, moved=True)", "allocation = None"),
+     "        allocation = _allocation_check(state, history, moved=moved)",
+     "        allocation = None"),
     ("dispose_accepts_move_before_retention", "policy_around_move",
-     'if (allocation == "directory_continuity_unproved"\n'
-     '                and history.fact("original_retention_settled") and not history.fact("exchange")):',
-     'if allocation == "directory_continuity_unproved":'),
+     "        moved = _exchange_window(history) and _observed_move(state, history)",
+     "        moved = _observed_move(state, history)"),
     ("exchange_ignores_unresolved_taint", "policy_around_move",
      """and _allocation_check(state, history, moved=True) is None and not any(
                      g.tainted and g.number not in _resolved(state, slot.role)
@@ -1357,18 +1639,14 @@ MUTATIONS = (
         if container.journal"""),
     ("inode_alone", "nonce", "            and directory.object_id == binding.object_id\n", ""),
     ("replay_registered_nonce", "nonce",
-     "    reason = _allocation_check(state, history)\n    if reason:",
-     """    reason = _allocation_check(state, history)
-    if reason == "registered_nonce_missing_or_unverified":
-        binding = _prepared(history, head.attempt).data[1][0]
-        return _nonce_step(state, head.attempt, binding)
-    if reason:"""),
-    ("ignore_missing_ledger", "missing_ledger", "    if reason:\n        return _hold(reason)\n    policy",
+     '        if not _registered(directory, binding):\n            return "registered_nonce_missing_or_unverified"',
+     '        pass'),
+    ("ignore_missing_ledger", "missing_ledger", "    if reason:\n        return _hold(reason)\n    if not (_lifecycle_held",
      """    if reason == "ledger_missing_or_chain_broken":
         return Decision(Outcome.PROCEED, "ignore_lost_ledger")
     if reason:
         return _hold(reason)
-    policy"""),
+    if not (_lifecycle_held"""),
     ("ignore_recorded_restore", "restore", '    if state.restore_events:\n        return "owner_restore_pending_provenance"\n', ""),
     ("reconcile_without_advancing", "advance", "_step(state, operation, after, role)",
      "_step(state, operation, state, role)"),
@@ -1387,20 +1665,21 @@ MUTATIONS = (
      "head is None or head.kind in (Phase.RELEASED, Phase.PREPARED))\n\n\nCHECKS"),
     ("seal_after_one_role", "all_roles", "and _closed_all(state, history), \"terminal_copy_or_key_disposition_unproved\"",
      "and any(_finished(history, role) for role, _ in _bound(history)), \"terminal_copy_or_key_disposition_unproved\""),
-    ("lose_session_sync", "sync", "return replace(state, scratches=scratches, nonce_sync=None)",
+    ("lose_session_sync", "sync",
+     "return replace(state, scratches=scratches, nonce_sync=None, policy_sample=None,\n"
+     "                   descriptor_session=state.descriptor_session + 1)",
      "return state"),
     ("ignore_taint_field_loss", "taint",
      '            if ref in observed and not generation.tainted and not incomplete:\n                return "taint_manifest_field_missing"\n', ""),
-    ("unqualified_witness", "nonce", "directory and directory.witness_qualified and directory.witness_provider",
-     "directory and directory.witness_provider"),
+    ("lost_registration_session", "sync",
+     "            and state.descriptor_session == binding.descriptor_session", ""),
     ("retire_with_missing_selected_journal", "selected_journal",
      "and settled.data == (head.digest,) and _has_active_fences(state, head))",
      "and settled.data == (head.digest,))"),
-    ("clear_policy_before_witness", "taint", "    assert state.policy_log is not None\n    witness = next",
+    ("clear_policy_before_witness", "taint", "    witness = next",
      """    if state.policy_guard:
         return _continue(state, "clear_policy_guard", replace(state, policy_guard=False))
-    assert state.policy_log is not None
     witness = next"""),
-    ("bindings_uses_filesystem_only", "reattest_binding", "if b.role == role and _same_object(directory, b)), None)",
+    ("bindings_uses_filesystem_only", "reattest_binding", "if b.role == role and _aid_location(directory, b)), None)",
      "if b.role == role and directory.filesystem == b.filesystem), None)"),
 )

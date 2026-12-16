@@ -50,6 +50,7 @@ class Action(str, Enum):
     ACCOUNT = "verify_terminal_accounting"
     RELEASE = "positive_release"
     DEENROLL = "de_enrollment"
+    PROJECT_POLICY = "project_supervisor_policy_incident"
     RESOLVE_UNBOUND = "owner_resolves_unbound_scratch"
     AUTHORIZE_REREGISTER = "authorize_re_registration"
     REREGISTER = "plan_re_registration"
@@ -60,6 +61,11 @@ class Action(str, Enum):
 class Actor(str, Enum):
     SUPERVISOR = "supervisor"
     OWNER_TOOL = "owner_tool"
+
+
+class LockMode(str, Enum):
+    SHARED = "shared"
+    EXCLUSIVE = "exclusive"
 
 
 class Check(str, Enum):
@@ -127,7 +133,7 @@ Operation = Enum("Operation", {value.upper(): value for value in
 
 _OWNER_OPERATIONS = frozenset((
     Action.AUTHORIZE, Action.CLOSE, Action.DISPOSE, Action.RESOLVE_UNBOUND,
-    Action.AUTHORIZE_REREGISTER,
+    Action.AUTHORIZE_REREGISTER, Action.PROJECT_POLICY,
     "activate_enrollment", "mark_enrollment_terminal", "record_restart_retirement",
     "retire_interrupted_open", "reserve_generation", "record_open_intent", "open_mapping",
     "publish_generation", "publish_readiness", "withdraw_retirement_readiness", "close_requested_mapping",
@@ -136,7 +142,7 @@ _OWNER_OPERATIONS = frozenset((
 ))
 AID_SCHEMA = "aid-1"
 ZERO = "0" * 64
-RECORD_SCHEMA = "gateb-record-3"
+RECORD_SCHEMA = "gateb-record-4"
 RETIREMENTS = frozenset(("restart", "abandoned-open", "rekey"))
 BootId = int | str
 
@@ -148,9 +154,11 @@ class Binding:
     filesystem: str
     inode: int
     object_id: str
-    nonce: str
+    nonce: str  # Exact 32 nonce bytes encoded as lowercase hexadecimal.
     system_identifier: str = ""
-    witness_provider: str = ""
+    inode_generation: int = -1
+    descriptor_session: int = 0
+    protection_identity: str = ""
 
 
 @dataclass(frozen=True)
@@ -163,8 +171,8 @@ class Directory:
     system_identifier: str = ""
     temporary: str = ""
     final: str = ""
-    witness_qualified: bool = False
-    witness_provider: str = ""
+    inode_generation: int = -1
+    protection_identity: str = ""
 
 
 @dataclass(frozen=True)
@@ -237,7 +245,7 @@ def _decode_value(value):
         if schema != AID_SCHEMA or set(value) != names | {"schema"}:
             raise ValueError("invalid allocation binding")
         arguments = {name: value[name] for name in names}
-        if any(type(item) is not (int if name == "inode" else str)
+        if any(type(item) is not (int if name in ("inode", "inode_generation", "descriptor_session") else str)
                for name, item in arguments.items()):
             raise ValueError("invalid allocation binding field")
         return Binding(**arguments)
@@ -344,6 +352,9 @@ class State:
     replacement_authorization: tuple | None = None
     policy_log: Ledger | None = Ledger()
     nonce_sync: NonceSync | None = None
+    descriptor_session: int = 0
+    policy_sample: tuple[str, tuple[tuple[str, int], ...], str] | None = None
+    policy_projected: tuple[str, ...] = ()
 
     @cached_property
     def _hash(self) -> int:
@@ -377,6 +388,10 @@ class Evidence:
     nonces: tuple[tuple[str, str], ...] = ()
     request_ids: tuple[tuple[str, str], ...] = ()
     filesystem_ids: tuple[tuple[str, int, str], ...] = ()
+    lifecycle_lock: LockMode | None = None
+    policy_sample_clean: bool = False
+    lifecycle_session: str = ""
+    # The adapter gives each lock acquisition a fresh session identity.
     # Boot and the generation are part of State, so a stale attestation
     # cannot authorize a step against the same names after a restart.
 
@@ -388,6 +403,7 @@ class Step:
     before: State
     after: State | None
     role: str | None = None
+    lifecycle_session: str = ""
 
 
 @dataclass(frozen=True)
@@ -419,13 +435,19 @@ def initial_state(restore_rule: RestoreRule = RestoreRule.VIA_TOOL, *,
                  (boot, _current_set(scratches)), False)
 
 
+def _lifecycle_held(state: State, evidence: Evidence | None, actor: Actor) -> bool:
+    mode = LockMode.SHARED if actor == Actor.SUPERVISOR else LockMode.EXCLUSIVE
+    return (evidence is not None and evidence.state == state and evidence.lifecycle_lock is mode
+            and bool(evidence.lifecycle_session))
+
+
 def _step(state: State, operation: str, after: State | None, role: str | None = None) -> Step:
     actor = Actor.OWNER_TOOL if operation in _OWNER_OPERATIONS else Actor.SUPERVISOR
     return Step(Operation(operation), actor, state, after, role)
 
 
 def apply(state: State, step: Step, *, actor: Actor,
-          opened: Directory | None = None) -> State:
+          opened: Directory | None = None, evidence: Evidence | None = None) -> State:
     """Validate the actor and observation of one completed effect.
 
     The adapter executes the operation, then re-reads instead of persisting
@@ -434,6 +456,11 @@ def apply(state: State, step: Step, *, actor: Actor,
     """
     _require(state == step.before, "stale_step")
     _require(isinstance(actor, Actor) and actor == step.actor, "wrong_actor")
+    _require(_lifecycle_held(state, evidence, actor), "lifecycle_lock_required")
+    if actor == Actor.SUPERVISOR:
+        _require(step.lifecycle_session == evidence.lifecycle_session, "supervisor_lifecycle_session_changed")
+        if step.operation != Operation.RECORD_POLICY_WITNESS:
+            _require(evidence.policy_sample_clean, "current_clean_policy_sample_required")
     if step.operation == Operation.OPEN_MAPPING:
         slot = _slot(state, step.role)
         _require(slot.opening is not None and opened is not None
@@ -581,19 +608,38 @@ def _put_directory(state: State, directory: Directory) -> State:
 
 
 def _usable(directory: Directory | None) -> bool:
-    return bool(directory and directory.witness_qualified and directory.witness_provider and directory.object_id
-                and directory.filesystem and directory.protection and directory.inode > 0)
+    return bool(directory and directory.filesystem and directory.protection
+                and directory.protection_identity and directory.inode > 0)
 
 
-def _same_object(directory: Directory | None, binding: Binding) -> bool:
-    # The adapter qualifies non-aliasing for the filesystem and fault model.
-    # A provider that only happens to return equal bytes supplies no proof.
+def _aid_location(directory: Directory | None, binding: Binding) -> bool:
     return (_usable(directory) and directory.inode == binding.inode
-            and directory.object_id == binding.object_id
-            and directory.witness_provider == binding.witness_provider
             and directory.filesystem == binding.filesystem
             and directory.protection == binding.protection
-            and directory.system_identifier == binding.system_identifier)
+            and directory.protection_identity == binding.protection_identity
+            and directory.system_identifier == binding.system_identifier
+            and (binding.inode_generation < 0
+                 or directory.inode_generation < 0
+                 or directory.inode_generation == binding.inode_generation))
+
+
+def _same_object(state: State, directory: Directory | None, binding: Binding) -> bool:
+    # A held descriptor authorizes registration only in its own session.
+    return (_aid_location(directory, binding) and bool(directory.object_id)
+            and directory.object_id == binding.object_id
+            and state.descriptor_session == binding.descriptor_session)
+
+
+def _binding_problem(state: State, directory: Directory | None, binding: Binding,
+                     registered: bool) -> str | None:
+    if not _aid_location(directory, binding):
+        return "directory_continuity_unproved"
+    if registered:
+        if not _registered(directory, binding):
+            return "registered_nonce_missing_or_unverified"
+    elif not _same_object(state, directory, binding):
+        return "interrupted_registration_descriptor_lost"
+    return None
 
 
 def _bindings(state: State, evidence: Evidence, history: History,
@@ -603,20 +649,22 @@ def _bindings(state: State, evidence: Evidence, history: History,
         directory = _directory(state, role)
         _require(_usable(directory), "directory_continuity_unproved")
         previous = next((b for b in reversed(history.registrations)
-                         if b.role == role and _same_object(directory, b)), None)
+                         if b.role == role and _aid_location(directory, b)), None)
         if reuse and previous is not None:
             _require(_registered(directory, previous), "registered_nonce_missing_or_unverified")
             result.append(previous)
             continue
-        _require(previous is None and not directory.final and not directory.temporary,
+        _require(bool(directory.object_id) and previous is None
+                 and not directory.final and not directory.temporary,
                  "fresh_directory_required")
         nonce = next((value for name, value in evidence.nonces if name == role), "")
-        _require(bool(nonce) and all(binding.nonce != nonce
-                                    for binding in (*history.registrations, *result)),
+        _require(len(nonce) == 64 and all(char in "0123456789abcdef" for char in nonce)
+                 and all(binding.nonce != nonce for binding in (*history.registrations, *result)),
                  "fresh_registration_nonce_required")
         result.append(Binding(role, directory.protection, directory.filesystem,
                               directory.inode, directory.object_id, nonce, directory.system_identifier,
-                              directory.witness_provider))
+                              directory.inode_generation, state.descriptor_session,
+                              directory.protection_identity))
     return tuple(result)
 
 
@@ -626,8 +674,8 @@ def _registered(directory: Directory, binding: Binding) -> bool:
 
 def _nonce_step(state: State, attempt: int, binding: Binding) -> Decision:
     directory = _directory(state, binding.role)
-    if not _same_object(directory, binding):
-        return _hold("directory_continuity_unproved")
+    if not _same_object(state, directory, binding):
+        return _hold("interrupted_registration_descriptor_lost")
     local = state.nonce_sync
     if local is None or local.binding != binding:
         local = NonceSync(binding)
@@ -721,7 +769,7 @@ def _persistent_ready(state: State) -> bool:
     directories = state.container.directories
     return (tuple(item.role for item in directories) == PERSISTENT_ROLES
             and all(_usable(item) and item.protection == "luks2" for item in directories)
-            and len({item.filesystem for item in directories}) == 1
+            and len({(item.filesystem, item.protection_identity) for item in directories}) == 1
             and len({item.inode for item in directories}) == len(directories))
 
 
@@ -762,7 +810,18 @@ def _observed_taints(state: State) -> frozenset[tuple[str, int]]:
                      for ref in row.data[1])
 
 
+def _pending_supervisor_incident(state: State) -> Record | None:
+    assert state.policy_log is not None
+    return next((row for row in state.policy_log.records
+                 if row.kind == "policy_taint_observed" and len(row.data) == 4
+                 and row.data[3] == Actor.SUPERVISOR.value
+                 and row.data[0] not in state.policy_projected), None)
+
+
 def _policy_step(state: State, evidence: Evidence | None) -> Decision | None:
+    pending = _pending_supervisor_incident(state)
+    if pending is not None:
+        return _hold("supervisor_policy_incident_awaiting_owner_projection")
     if not state.policy_uncertain:
         return _hold("policy_continuity_record_missing") if state.policy_guard else None
     assert state.policy_log is not None
@@ -786,8 +845,6 @@ def _policy_step(state: State, evidence: Evidence | None) -> Decision | None:
         if not generation.tainted:
             if not state.policy_guard:
                 return _hold("taint_manifest_field_missing")
-            if not _has(state, evidence, Check.POLICY, incident=state.policy_incident):
-                return _hold("host_policy_continuity_unknown")
             after = _set_generation(slot, replace(generation, tainted=True))
             return _continue(state, "persist_generation_taint", _put_slot(state, after), role)
     if state.policy_guard:
@@ -808,6 +865,8 @@ def _loss_or_restore(state: State) -> str | None:
     if tuple(slot.role for slot in state.scratches) != state.scratch_roles:
         return "scratch_role_set_missing_or_mismatched"
     observed = _observed_taints(state)
+    pending = _pending_supervisor_incident(state)
+    unprojected = pending.data[1] if pending is not None else ()
     expected_requests = {_request(row) for row in state.ledger.records if row.kind == "retirement_request"}
     if any((row.attempt, *row.data) not in state.owner_dispositions
            for row in state.ledger.records if row.kind == "owner_disposition"):
@@ -829,7 +888,7 @@ def _loss_or_restore(state: State) -> str | None:
             if not generation.filesystem:
                 return "generation_filesystem_missing"
             ref = (slot.role, generation.number)
-            incomplete = state.policy_guard and ref in state.policy_uncertain
+            incomplete = ref in unprojected or state.policy_guard and ref in state.policy_uncertain
             if ref in observed and not generation.tainted and not incomplete:
                 return "taint_manifest_field_missing"
             if generation.tainted and ref not in observed:
@@ -1033,11 +1092,22 @@ def _allocation_check(state: State, history: History, *, moved: bool = False,
         if exchanged and role in ("live", "stage"):
             role = "stage" if role == "live" else "live"
         directory = _directory(state, role)
-        if not _same_object(directory, binding):
-            return "directory_continuity_unproved"
-        if binding in history.registrations and not _registered(directory, binding):
-            return "registered_nonce_missing_or_unverified"
+        problem = _binding_problem(state, directory, binding, binding in history.registrations)
+        if problem:
+            return problem
     return None
+
+
+def _exchange_window(history: History) -> bool:
+    return (history.head is not None and history.head.kind == Phase.STARTED
+            and history.fact("original_retention_settled") is not None
+            and history.fact("exchange") is None)
+
+
+def _observed_move(state: State, history: History) -> bool:
+    _, bindings = _prepared(history, history.head.attempt).data
+    return all(_aid_location(_directory(state, "stage" if binding.role == "live" else "live"), binding)
+               for binding in bindings if binding.role in ("live", "stage"))
 
 
 def _resolved(state: State, role: str) -> set[int]:
@@ -1147,13 +1217,35 @@ def _retirement(state: State, history: History, slot: Scratch, number: int,
 
 
 def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
-    """Classify one observation; perform at most one attributed effect then re-read."""
+    """Classify one locked observation and bind a supervisor effect to that acquisition."""
+    decision = _reconcile(state, evidence)
+    if (decision.step is not None and decision.step.actor == Actor.SUPERVISOR
+            and _lifecycle_held(state, evidence, Actor.SUPERVISOR)):
+        return replace(decision, step=replace(decision.step, lifecycle_session=evidence.lifecycle_session))
+    return decision
+
+
+def _reconcile(state: State, evidence: Evidence | None) -> Decision:
+    """Plan at most one attributed recovery effect before the caller re-reads."""
+    if state.policy_sample is not None:
+        if not _valid_chain(state.policy_log):
+            return _hold("policy_history_missing")
+        if not _lifecycle_held(state, evidence, Actor.SUPERVISOR):
+            return _hold("supervisor_lifecycle_lock_required")
+        return _continue(state, "record_policy_witness", replace(
+            _append(state, "policy_taint_observed", 0, *state.policy_sample,
+                    Actor.SUPERVISOR.value, policy=True), policy_sample=None, nonce_sync=None))
     reason = _loss_or_restore(state)
     if reason:
         return _hold(reason)
+    if not (_lifecycle_held(state, evidence, Actor.SUPERVISOR)
+            or _lifecycle_held(state, evidence, Actor.OWNER_TOOL)):
+        return _hold("lifecycle_lock_required")
     policy = _policy_step(state, evidence)
     if policy is not None:
         return policy
+    if evidence.lifecycle_lock is LockMode.SHARED and not evidence.policy_sample_clean:
+        return _hold("current_clean_policy_sample_required")
     for attempt, role, number, tainted, request, removal, incident, proof in state.owner_dispositions:
         if attempt and not any(row.kind == "owner_disposition" and row.attempt == attempt
                                and row.data[:2] == (role, number) for row in state.ledger.records):
@@ -1176,9 +1268,15 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
         return _hold(str(error))
     head = history.head
     container = state.container
-    reason = _allocation_check(state, history)
+    exchange_window = _exchange_window(history)
+    moved = exchange_window and _observed_move(state, history)
+    reason = _allocation_check(state, history, moved=moved)
     if reason:
         return _hold(reason)
+
+    if moved and any(g.tainted and g.number == slot.mapping
+                     for slot in state.scratches for g in slot.generations):
+        return _hold("restart_required_for_disposition")
 
     bound = _bound(history)
     for slot in state.scratches:
@@ -1227,8 +1325,12 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
         return _hold("host_generation_not_ready")
     if history.canceled is not None:
         canceled = history.canceled
-        if any(not _same_object(_directory(state, binding.role), binding)
-               for binding in canceled.data[1] if binding.role in PERSISTENT_ROLES):
+        problems = {_binding_problem(state, _directory(state, binding.role), binding,
+                                     binding in history.registrations)
+                    for binding in canceled.data[1] if binding.role in PERSISTENT_ROLES} - {None}
+        if problems == {"interrupted_registration_descriptor_lost"}:
+            return _hold("interrupted_rescission_descriptor_lost")
+        if problems:
             return _hold("rescinded_preparation_continuity_unproved")
         if (container.authority != (head.digest if head else None)
                 or container.stage_marker is not None
@@ -1277,15 +1379,18 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
             return _continue(state, "settle_retained_original_intent", _append(
                 state, "original_retention_settled", head.attempt, head.digest))
 
-    if (head is not None and head.kind == Phase.STARTED
-            and history.fact("original_retention_settled") and not history.fact("exchange")):
-        return _hold("awaiting_exact_gate_c_slot_move")
+    if exchange_window:
+        return _hold("awaiting_exchange_attestation" if moved else "awaiting_exact_gate_c_slot_move")
+    if (head is not None and head.kind == Phase.STARTED and not history.fact("migration_write")
+            and any(history.scratch_fact("owner_disposition", role) for role, _ in bound)):
+        return _hold("started_recovery_path_unproved")
     return Decision(Outcome.PROCEED, "settled_protocol_state")
 
 
 def may_serve(state: State, evidence: Evidence | None = None) -> bool:
     """Ordinary admission at the currently observed live slot."""
-    if reconcile(state, evidence).outcome != Outcome.PROCEED or state.enrollment is None:
+    if (not _lifecycle_held(state, evidence, Actor.SUPERVISOR)
+            or reconcile(state, evidence).outcome != Outcome.PROCEED or state.enrollment is None):
         return False
     head = effective_phase(state)
     return state.enrollment.status == "active" and (head is None or head.kind == Phase.RELEASED)
@@ -1327,8 +1432,17 @@ def _require(condition: bool, reason: str) -> None:
 def _begin(state: State, action: Action, evidence: Evidence | None,
            role: str | None, generation: int | None) -> State:
     check = CHECKS.get(action)
-    _require(_loss_or_restore(state) is None and not state.policy_uncertain
-             and not state.policy_guard and not state.booting, "durable_state_unverified")
+    _require(_loss_or_restore(state) is None and state.policy_sample is None
+             and not state.policy_uncertain and not state.policy_guard, "durable_state_unverified")
+    pending = _pending_supervisor_incident(state)
+    if action == Action.PROJECT_POLICY:
+        _require(pending is not None, "supervisor_policy_incident_required")
+        incident, affected, _, _ = pending.data
+        _require(all(_generation(_slot(state, role), number) is not None
+                     for role, number in affected), "taint_generation_unverified")
+        return replace(state, readiness=None, policy_uncertain=affected, policy_guard=True,
+                       policy_incident=incident, policy_projected=(*state.policy_projected, incident))
+    _require(pending is None and not state.booting, "durable_state_unverified")
     assert state.ledger is not None
     history = _history(state.ledger)
     head = history.head
@@ -1401,12 +1515,8 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         number = bound.get(role)
         item = _generation(slot, number)
         settled = history.fact(head.kind + "_settled") if head else None
-        allocation = _allocation_check(state, history)
-        if (allocation == "directory_continuity_unproved"
-                and history.fact("original_retention_settled") and not history.fact("exchange")):
-            # The exact external slot move can precede both taint disposition
-            # and the supervisor's exchange record.
-            allocation = _allocation_check(state, history, moved=True)
+        moved = _exchange_window(history) and _observed_move(state, history)
+        allocation = _allocation_check(state, history, moved=moved)
         _require(head is not None and head.kind in (Phase.PREPARED, Phase.STARTED, Phase.SELECTED)
                  and settled is not None and settled.data == (head.digest,) and _has_active_fences(state, head)
                  and allocation is None and _host_ready(state)
@@ -1438,7 +1548,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                      "pending_re_registration")
         original = dict((b.role, b) for b in _prepared(history, head.attempt).data[1])
         replacements = {b.role: b for b in previous.data[1]} if previous else {}
-        changed = tuple(role for role in PERSISTENT_ROLES if not _same_object(
+        changed = tuple(role for role in PERSISTENT_ROLES if not _aid_location(
             _directory(state, role), replacements.get(role, original[role])))
         _require(bool(changed) and _allocation_check(state, history, replacing=changed) is None,
                  "replacement_scope_unproved")
@@ -1523,7 +1633,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         return _append(state, "retain_original", attempt, head.digest, _proof(state, evidence, Check.RETAIN))
     if action in (Action.ABANDON, Action.FORWARD, Action.CORRECTED):
         if action == Action.ABANDON:
-            _require(head.kind in (Phase.PREPARED, Phase.STARTED) and not history.fact("migration_write"),
+            _require(head.kind == Phase.PREPARED and not history.fact(Phase.STARTED),
                      "no_write_abandonment_unproved")
         else:
             _require(head.kind == Phase.STARTED and history.fact("migration_write") is not None,
@@ -1619,10 +1729,16 @@ def begin(state: State, action: Action, evidence: Evidence | None = None, *, act
     _require((actor == Actor.OWNER_TOOL) == (action in _OWNER_OPERATIONS), "wrong_actor")
     _require((role is not None) == (action in _ROLE_ACTIONS)
              and (generation is not None) == (action == Action.RESOLVE_UNBOUND), "wrong_action_scope")
+    _require(_lifecycle_held(state, evidence, actor), "lifecycle_lock_required")
+    if actor == Actor.SUPERVISOR:
+        _require(evidence.policy_sample_clean, "current_clean_policy_sample_required")
     after = _begin(state, action, evidence, role, generation)
     operation = ("withdraw_retirement_readiness"
                  if action == Action.CLOSE and state.readiness is not None else action.value)
-    return _step(state, operation, after, role)
+    step = _step(state, operation, after, role)
+    if actor == Actor.SUPERVISOR:
+        return replace(step, lifecycle_session=evidence.lifecycle_session)
+    return step
 
 
 def process_crash(state: State) -> State:
@@ -1630,13 +1746,14 @@ def process_crash(state: State) -> State:
     scratches = tuple(
         replace(slot, interrupted_open=True) if slot.opening and slot.open_intent and slot.mapping is None else slot
         for slot in state.scratches)
-    return replace(state, scratches=scratches, nonce_sync=None)
+    return replace(state, scratches=scratches, nonce_sync=None, policy_sample=None,
+                   descriptor_session=state.descriptor_session + 1)
 
 
 def host_restart(state: State, boot: BootId) -> State:
     """Observe a new boot and all mappings absent; never reopen an old key."""
     _require(boot != state.boot, "fresh_boot_identity_required")
-    return replace(state, nonce_sync=None, scratches=tuple(
+    return replace(process_crash(state), scratches=tuple(
         replace(slot, mapping=None, directory=None) for slot in state.scratches),
         boot=boot, readiness=None, booting=True)
 
@@ -1651,7 +1768,7 @@ def restore_container(state: State, snapshot: Container) -> State:
 
 def record_restore(state: State, event: str, *, actor: Actor) -> Step:
     _require(actor == Actor.OWNER_TOOL and state.restore_rule == RestoreRule.VIA_TOOL and bool(event)
-             and event not in state.restore_events, "owner_restore_event_required")
+             and state.policy_sample is None and event not in state.restore_events, "owner_restore_event_required")
     return _step(state, "record_owner_restore", replace(
         state, restore_events=(*state.restore_events, event), restore_serial=state.restore_serial + 1))
 
@@ -1664,7 +1781,7 @@ def _policy_affected(state: State) -> tuple[tuple[str, int], ...]:
 
 def withdraw_policy_readiness(state: State, *, actor: Actor) -> Step:
     """Fence the host before the owner samples the key-lifetime policy."""
-    _require(actor == Actor.OWNER_TOOL and state.readiness is not None,
+    _require(actor == Actor.OWNER_TOOL and state.readiness is not None and state.policy_sample is None,
              "owner_policy_withdrawal_required")
     return _step(state, "withdraw_policy_readiness", replace(state, readiness=None))
 
@@ -1675,7 +1792,8 @@ def record_policy_incident(state: State, incident: str, affected: tuple[tuple[st
     eligible = _policy_affected(state)
     _require(actor == Actor.OWNER_TOOL and state.readiness is None
              and bool(incident) and not state.policy_incident
-             and _valid_chain(state.policy_log) and bool(affected)
+             and _valid_chain(state.policy_log) and state.policy_sample is None
+             and _pending_supervisor_incident(state) is None and bool(affected)
              and affected == eligible
              and all(row.data[0] != incident for row in state.policy_log.records),
              "owner_policy_incident_scope_unverified")
@@ -1683,14 +1801,31 @@ def record_policy_incident(state: State, incident: str, affected: tuple[tuple[st
         state, nonce_sync=None, policy_uncertain=affected, policy_guard=True, policy_incident=incident))
 
 
+def sample_supervisor_policy_violation(state: State, incident: str, evidence: Evidence) -> State:
+    """Observe one violation in the locked process before the durable ledger append."""
+    affected = _policy_affected(state)
+    _require(_lifecycle_held(state, evidence, Actor.SUPERVISOR) and bool(incident)
+             and state.policy_sample is None and not state.policy_incident and bool(affected)
+             and _valid_chain(state.policy_log) and _pending_supervisor_incident(state) is None
+             and all(row.data[0] != incident for row in state.policy_log.records),
+             "supervisor_policy_sample_unverified")
+    proof = _proof(state, evidence, Check.POLICY, incident=incident)
+    _require(len(proof) == 64 and all(char in "0123456789abcdef" for char in proof),
+             "supervisor_policy_sample_unverified")
+    return replace(state, policy_sample=(incident, affected, proof))
+
+
 def sampled_policy_violation(state: State) -> State:
     """Test environment supplies an owner incident for the observed live set."""
     if state.readiness is not None:
-        state = apply(state, withdraw_policy_readiness(state, actor=Actor.OWNER_TOOL), actor=Actor.OWNER_TOOL)
+        state = apply(state, withdraw_policy_readiness(state, actor=Actor.OWNER_TOOL),
+                      actor=Actor.OWNER_TOOL, evidence=Evidence(state, (), lifecycle_lock=LockMode.EXCLUSIVE,
+                                                       lifecycle_session="fixture-owner"))
     affected = _policy_affected(state)
     incident = f"incident-{len(state.policy_log.records) + 1}"
     step = record_policy_incident(state, incident, affected, actor=Actor.OWNER_TOOL)
-    return apply(state, step, actor=Actor.OWNER_TOOL)
+    return apply(state, step, actor=Actor.OWNER_TOOL, evidence=Evidence(state, (), lifecycle_lock=LockMode.EXCLUSIVE,
+                                                       lifecycle_session="fixture-owner"))
 
 
 def retirement_completion(state: State, request: Request,

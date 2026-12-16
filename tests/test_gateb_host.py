@@ -49,6 +49,9 @@ class HostTree(unittest.TestCase):
         self.boot_path = put(self.paths.proc / "sys/kernel/random/boot_id", BOOT + "\n")
         self.mountinfo = self.paths.proc / "self/mountinfo"
         self.marker_path = self.paths.run / "upms-luks/ready"
+        self.lock_path = put(self.marker_path.with_name("lifecycle.lock"), "")
+        self.lock_path.parent.chmod(0o755)
+        self.lock_path.chmod(0o644)
         self.manifest_path = self.paths.etc / "upms-luks.d/manifest.tsv"
         self.opened = {}
         self.devices = {}
@@ -56,7 +59,7 @@ class HostTree(unittest.TestCase):
         self.mappers = {}
         self.loops = {}
         self.uuids = {}
-        rows = ["format\t5\n"]
+        rows = ["format\t6\n"]
         ready = []
         for index, name in enumerate(gate.ALLOCATIONS):
             dm = self.paths.sys / f"devices/virtual/block/dm-{index}"
@@ -155,9 +158,10 @@ class HostTree(unittest.TestCase):
     def owner_stat(self, fd):
         info = REAL_FSTAT(fd)
         path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-        if path in (self.manifest_path, self.marker_path):
+        if path in (self.manifest_path, self.marker_path, self.lock_path, self.lock_path.parent):
             owner = 1000 if path == self.change_owner else 0
-            return SimpleNamespace(st_uid=owner, st_mode=info.st_mode)
+            return SimpleNamespace(st_uid=owner, st_mode=info.st_mode, st_nlink=info.st_nlink,
+                                   st_dev=info.st_dev, st_ino=info.st_ino)
         return info
 
     def ext4_ioctl(self, fd, request, buffer):
@@ -171,8 +175,9 @@ class HostTree(unittest.TestCase):
         buffer[:] = struct.pack("=II", *self.ext4_reply) + uuid.UUID(self.uuids[self.opened[fd]]).bytes
         return 0
 
-    def sample(self):
-        return gate.allocation_identity(self.fd, self.entry, nonce_name="nonce", paths=self.paths)
+    def sample(self, *, corroborate=True):
+        return gate.allocation_identity(self.fd, self.entry, nonce_name="nonce", paths=self.paths,
+                                        corroborate_inode_generation=corroborate)
 
     def test_identity_survives_rename_and_session_number_change(self):
         first = self.sample()
@@ -181,7 +186,7 @@ class HostTree(unittest.TestCase):
         self.assertEqual(first.identity, self.sample().identity)
         self.assertEqual(first.identity, gate.AllocationIdentity(
             "aid-1", fs_uuid(0), self.entry.protection, REAL_FSTAT(self.fd).st_ino,
-            gate.DirectoryObjectWitness("ext4-inode-generation", 123), hashlib.sha256(NONCE).hexdigest(),
+            NONCE, gate.DirectoryObjectWitness("ext4-inode-generation", 123),
         ))
         # Keep the filesystem, protection facts, inode and nonce. Re-enumerate the mapper and mount.
         dm = self.mappers["instance"]
@@ -212,7 +217,11 @@ class HostTree(unittest.TestCase):
         second = self.sample()
         self.assertEqual(first.identity.inode, second.identity.inode)
         self.assertEqual(first.identity.nonce_digest, second.identity.nonce_digest)
-        self.assertNotEqual(first.identity, second.identity)
+        self.assertFalse(first.identity.matches(second.identity))
+        without_witness = self.sample(corroborate=False)
+        self.assertIsNone(without_witness.identity.object_witness)
+        self.assertEqual(without_witness.identity.nonce, NONCE)
+        self.assertTrue(first.identity.matches(without_witness.identity))
 
     def test_metadata_csum_and_mount_elsewhere_required(self):
         self.metadata_csum = False
@@ -224,7 +233,7 @@ class HostTree(unittest.TestCase):
         with self.assertRaisesRegex(gate.HostUnknown, "second mount"):
             self.sample()
 
-    def test_missing_directory_witness_is_unknown(self):
+    def test_missing_directory_witness_refuses_when_qualified(self):
         def ioctl(fd, request, buffer):
             if request == 0x80087601:
                 raise OSError(errno.ENOTTY, "missing provider")
@@ -232,6 +241,7 @@ class HostTree(unittest.TestCase):
         self.ioctl.side_effect = ioctl
         with self.assertRaisesRegex(gate.HostUnknown, "inode generation unavailable"):
             self.sample()
+        self.assertEqual(self.sample(corroborate=False).identity.nonce, NONCE)
 
     def test_unlinked_descriptor(self):
         self.extra_links[self.fd] = 0
@@ -385,7 +395,7 @@ class HostTree(unittest.TestCase):
         with self.assertRaisesRegex(gate.HostUnknown, "unreadable"):
             self.sample()
 
-    def test_revision5_manifest(self):
+    def test_revision6_manifest(self):
         manifest = gate.read_manifest(self.paths)
         self.assertEqual([entry.name for entry in manifest.current], list(gate.ALLOCATIONS))
         self.assertEqual(manifest.current[0].size_gib, 8)
@@ -393,21 +403,23 @@ class HostTree(unittest.TestCase):
         self.assertEqual(manifest.retired, (gate.RetiredGeneration(
             "verify", 1, fs_uuid(80), AT, "restart",
         ),))
-        self.assertEqual(manifest.revision, 5)
+        self.assertEqual(manifest.revision, 6)
         self.assertTrue(all(entry.preallocated for entry in manifest.current))
 
     def test_revision3_manifest_readable_but_cannot_authorize_readiness(self):
-        legacy = self.manifest_text.removeprefix("format\t5\n").replace("\tyes\tno\n", "\n")
+        legacy = self.manifest_text.removeprefix("format\t6\n").replace("\tyes\tno\n", "\n")
         put(self.manifest_path, legacy.replace("\trestart\t-\tno", "\tmapping-absent-key-never-persisted"))
         self.assertEqual(gate.read_manifest(self.paths).revision, 3)
-        with self.assertRaisesRegex(gate.HostUnknown, "revision 5 required"):
+        with self.assertRaisesRegex(gate.HostUnknown, "revision 6 required"):
             gate.check_readiness(self.paths)
 
-    def test_revision4_diagnostic_only(self):
-        put(self.manifest_path, self.manifest_text.replace("format\t5", "format\t4", 1))
-        self.assertEqual(gate.read_manifest(self.paths).revision, 4)
-        with self.assertRaisesRegex(gate.HostUnknown, "revision 5 required"):
-            gate.check_readiness(self.paths)
+    def test_revisions4_and5_diagnostic_only(self):
+        for revision in (4, 5):
+            with self.subTest(revision=revision):
+                put(self.manifest_path, self.manifest_text.replace("format\t6", f"format\t{revision}", 1))
+                self.assertEqual(gate.read_manifest(self.paths).revision, revision)
+                with self.assertRaisesRegex(gate.HostUnknown, "revision 6 required"):
+                    gate.check_readiness(self.paths)
 
     def test_malformed_manifest_table(self):
         valid = self.manifest_text
@@ -450,6 +462,30 @@ class HostTree(unittest.TestCase):
         self.assertEqual([o.filesystem_uuid for o in observations], list(self.uuids.values()))
         self.assertEqual([o.protection.kind for o in observations], ["luks2"] + ["plain-ephemeral"] * 3)
         self.assertEqual([o.mount_id for o in observations], [100, 101, 102, 103])
+
+    def test_shared_lifecycle_lock_spans_sample_and_use(self):
+        with self.lock_path.open("rb") as other:
+            with gate.lifecycle_readiness(self.paths) as observations:
+                self.assertEqual(len(observations), len(gate.ALLOCATIONS))
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_missing_unowned_or_substituted_lifecycle_lock_refuses(self):
+        self.lock_path.parent.chmod(0o775)
+        with self.assertRaisesRegex(gate.HostUnknown, "untrusted lifecycle lock directory"):
+            gate.check_readiness(self.paths)
+        self.lock_path.parent.chmod(0o755)
+        self.change_owner = self.lock_path
+        with self.assertRaisesRegex(gate.HostUnknown, "untrusted lifecycle lock"):
+            gate.check_readiness(self.paths)
+        self.change_owner = None
+        self.lock_path.rename(self.lock_path.with_suffix(".other"))
+        with self.assertRaisesRegex(gate.HostUnknown, "lifecycle lock unavailable"):
+            gate.check_readiness(self.paths)
+        self.lock_path.symlink_to(self.lock_path.with_suffix(".other"))
+        with self.assertRaisesRegex(gate.HostUnknown, "lifecycle lock unavailable"):
+            gate.check_readiness(self.paths)
 
     def test_restore_and_preallocation_hold_even_with_matching_marker(self):
         for changed, reason in (
@@ -584,11 +620,12 @@ class MemoryPolicy(unittest.TestCase):
 
     def test_core_pattern_file_counterfactuals(self):
         for pattern in ("|/usr/share/apport/apport %p", "@/run/core.sock", "@@/run/core.sock",
-                        " |pipe", "", " /var/core", "core.%z", "/", "coré", "dir\tcore"):
+                        " |pipe", "", " /var/core", "core.%z", "/", "coré", "dir\tcore",
+                        "./core.%%", "relative/core", "/var/core/bad@name", "core|name"):
             with self.subTest(pattern=pattern):
                 put(self.inputs["core_pattern"], pattern + "\n")
                 self.assertEqual(gate.sample_memory_policy(self.paths)["core_pattern"], gate.Status.VIOLATION)
-        for pattern in ("core", "/var/core/core.%p.%t", "./core.%%"):
+        for pattern in ("core", "/var/core/core.%p.%t", "core.%%"):
             with self.subTest(pattern=pattern):
                 put(self.inputs["core_pattern"], pattern + "\n")
                 self.assertEqual(gate.sample_memory_policy(self.paths)["core_pattern"], gate.Status.OK)
@@ -816,7 +853,7 @@ class OwnerTool(unittest.TestCase):
         put(self.root / "sys/kernel/kexec_crash_loaded", "0\n")
         self.ready = self.root / "run/upms-luks/ready"
         self.manifest = self.root / "etc/upms-luks.d/manifest.tsv"
-        self.state = self.root / "etc/upms-luks/owner-v5.json"
+        self.state = self.root / "etc/upms-luks/owner-v6.json"
         self.trace = self.root / "trace"
         self.owner_name = pwd.getpwuid(os.getuid()).pw_name
 
@@ -1187,14 +1224,44 @@ class OwnerTool(unittest.TestCase):
         self.invoke("setup")
         self.settled()
 
+    def test_never_enrolled_teardown_refuses_bound_or_nonmatching_evidence(self):
+        self.invoke("setup")
+        self.assertEqual(self.settled().revision, 6)
+        self.assertEqual(json.loads(self.state.read_text())["version"], 6)
+        clean = self.manifest.read_text()
+        saved = self.snapshot()
+        for extra, reason in (
+            ("enrollment\texample\tenrollment-1\n", "waiting for supervisor"),
+            ("bound\tverify\t1\n", "bound generation"),
+            ("unrecognized\trow\n", "unrecognized owner manifest"),
+        ):
+            with self.subTest(extra=extra):
+                put(self.manifest, clean + extra)
+                self.assertIn(reason, self.invoke("teardown", status=1).stderr)
+                self.assertTrue((self.root / "var/lib/upms-luks/instance.img").exists())
+                if extra.startswith(("enrollment", "bound")) and "waiting" not in reason:
+                    self.assertIn("lifecycle owner", self.invoke("open", status=1).stderr)
+                    self.assertEqual(self.manifest.read_text(), clean + extra)
+                self.reset(saved)
+        self.invoke("teardown", kill="teardown-remove-verify", status=-signal.SIGKILL)
+        self.invoke("teardown")
+        self.assertFalse((self.manifest.parent / "teardown.tsv").exists())
+        self.assertFalse(self.manifest.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_teardown_reports_absent_manifest_without_deletion(self):
+        self.assertIn("no owner manifest", self.invoke("teardown", status=1).stderr)
+        self.invoke("setup", kill="setup-state", status=-signal.SIGKILL)
+        self.assertTrue(self.state.exists())
+        self.assertFalse(self.manifest.exists())
+        self.assertIn("no owner manifest", self.invoke("teardown", status=1).stderr)
+        self.assertTrue(self.state.exists())
+
     def test_teardown_skips_uninstalled_unit(self):
         self.invoke("setup", kill="open-intent-visible-verify", status=-signal.SIGKILL)
         self.assertFalse((self.root / "etc/systemd/system/upms-luks.service").exists())
-        self.assertIn("waiting for supervisor", self.invoke("teardown", status=1).stderr)
-        _, challenge = (self.manifest.parent / "teardown.tsv").read_text().split("\t", 1)
-        permit = put(self.root / "requests/teardown.tsv", "unbound-disposable\t" + challenge)
-        permit.chmod(0o600)
         self.invoke("teardown")
+        self.assertFalse((self.manifest.parent / "teardown.tsv").exists())
         self.assertFalse(self.state.exists())
         self.assertNotIn("systemctl ", (self.root / "commands").read_text())
 
@@ -1203,11 +1270,12 @@ class OwnerTool(unittest.TestCase):
         unit = self.root / "etc/systemd/system/upms-luks.service"
         self.assertTrue(unit.exists())
         self.assertFalse(json.loads(self.state.read_text())["installed"])
-        self.assertIn("waiting for supervisor", self.invoke("teardown", status=1).stderr)
-        _, challenge = (self.manifest.parent / "teardown.tsv").read_text().split("\t", 1)
-        permit = put(self.root / "requests/teardown.tsv", "unbound-disposable\t" + challenge)
-        permit.chmod(0o600)
+        self.assertFalse(self.ready.exists())
+        manifest = gate.parse_manifest(self.manifest.read_bytes())
+        self.assertEqual({entry.name for entry in manifest.current}, set(gate.ALLOCATIONS))
+        self.assertFalse(manifest.openings)
         self.invoke("teardown")
+        self.assertFalse((self.manifest.parent / "teardown.tsv").exists())
         self.assertFalse(unit.exists())
         self.assertFalse(self.state.exists())
         self.assertIn("systemctl disable\n", (self.root / "commands").read_text())
@@ -1330,7 +1398,8 @@ class OwnerTool(unittest.TestCase):
         step = fixture.classify(state).step
         state = p.apply(state, step, actor=p.Actor.OWNER_TOOL,
                         opened=replace(fixture.directory(verify, actual.protection.generation),
-                                       filesystem=actual.filesystem_uuid))
+                                       filesystem=actual.filesystem_uuid),
+                        evidence=fixture.evidence(state, lock=p.LockMode.EXCLUSIVE))
         state = fixture.settle(state)
         compare(successor, state)
         self.assertEqual(fixture.classify(state).outcome, p.Outcome.PROCEED)
@@ -1345,7 +1414,7 @@ class OwnerTool(unittest.TestCase):
         self.assertFalse(self.ready.exists())
         state = fixture.assert_edge(state, p.withdraw_policy_readiness(state, actor=p.Actor.OWNER_TOOL))
         state = p.apply(state, p.record_policy_incident(state, incident.identity, affected, actor=p.Actor.OWNER_TOOL),
-                        actor=p.Actor.OWNER_TOOL)
+                        actor=p.Actor.OWNER_TOOL, evidence=fixture.evidence(state, lock=p.LockMode.EXCLUSIVE))
         self.assertEqual(fixture.classify(state).step.operation, p.Operation.RECORD_POLICY_WITNESS)
         state = fixture.assert_edge(state, fixture.classify(state).step)
         witness = state.policy_log.records[-1]

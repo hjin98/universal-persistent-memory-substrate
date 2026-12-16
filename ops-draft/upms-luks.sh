@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate B owner tool, revision 5. Disposable allocations only.
+# Gate B owner tool, revision 6. Disposable allocations only.
 # Owner setup procedure for a systemd Linux host:
 #   Allow about 24 GiB free on / (or on the filesystem for /var/lib/upms-luks).
 #   Required commands come from bash, Python 3.10+, libc-bin (getent),
@@ -21,9 +21,11 @@
 # ~/.local/state/upms/retire-requests, under that account's recorded home.
 # A recorded restore requires independent owner provenance.
 #
-# Teardown first withdraws readiness and writes /etc/upms-luks.d/teardown.tsv.
-# The supervisor must measure that no generation is bound under lifecycle
-# exclusion and provide a mode-0600 request file teardown.tsv, owned by NAME.
+# For a never-enrolled disposable setup, teardown checks the owner manifest
+# and request history under lifecycle exclusion and withdraws readiness.
+# Otherwise teardown requires the existing supervisor permit. The supervisor
+# must measure that no generation is bound under lifecycle exclusion and
+# provide a mode-0600 request file teardown.tsv, owned by NAME.
 # Its single tab-separated row is unbound-disposable, challenge ID and manifest
 # SHA-256 from that exact challenge. The tool checks file ownership, challenge,
 # manifest and absence of other requests. The challenge fields are public.
@@ -216,9 +218,15 @@ def read_regular(path, uid, mode=None, *, parent=None):
         return data
 
 
+def core_file_pattern(pattern):
+    return (CORE_FILE.fullmatch(pattern) is not None
+            and (pattern.startswith("/") or "/" not in pattern)
+            and pattern.rsplit("/", 1)[-1] not in (".", ".."))
+
+
 def owner_account(name):
     require(OWNER_NAME.fullmatch(name), "invalid --owner-user name")
-    result = subprocess.run(["getent", "passwd", name], env={"PATH": PATH, "LC_ALL": "C"},
+    result = subprocess.run(["/usr/bin/getent", "passwd", name], env={"PATH": PATH, "LC_ALL": "C"},
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     fields = result.stdout.rstrip("\n").split(":")
     require(result.returncode == 0 and len(result.stdout.splitlines()) == 1 and len(fields) == 7
@@ -249,7 +257,7 @@ class Tool:
         self.dev = root / "dev/mapper"
         self.sys = root / "sys"
         self.manifest = self.pub / "manifest.tsv"
-        self.state_file = self.keys / "owner-v5.json"
+        self.state_file = self.keys / "owner-v6.json"
         self.ready = self.run / "ready"
         self.key = self.keys / "instance.key"
         self.installed = root / "usr/local/sbin/upms-luks"
@@ -307,6 +315,8 @@ class Tool:
                 return
             if STUB and action == "setup":
                 self.store.parent.mkdir(parents=True, exist_ok=True)
+            if action == "teardown" and not self.state_file.exists() and not self.manifest.exists():
+                raise ValueError("no owner manifest; no disposable setup to tear down")
             self.store_fd = trusted_dir(self.root, self.store, create_last=action == "setup")
             require(stat.S_IMODE(os.fstat(self.store_fd).st_mode) == 0o700, "unexpected backing store mode")
             for path, mode in ((self.keys, 0o700), (self.pub, 0o755), (self.mounts, 0o755)):
@@ -315,8 +325,8 @@ class Tool:
                 else:
                     require(path.is_dir(), "setup has not initialized the owner directories")
                     directory(path, mode)
-            require(all(path.name in ("instance.key", "owner-v5.json")
-                        or path.name.startswith(".owner-v5.json.") for path in self.keys.iterdir()),
+            require(all(path.name in ("instance.key", "owner-v6.json")
+                        or path.name.startswith(".owner-v6.json.") for path in self.keys.iterdir()),
                     "held: earlier key custody needs explicit owner disposition")
             self.load(action)
             if self.account is not None:
@@ -335,6 +345,7 @@ class Tool:
             if action == "teardown":
                 self.teardown()
                 return
+            self.check_manifest_custody()
             require(not self.state.get("teardown"), "held: disposable teardown is latched")
             if self.state.get("teardown_pending"):
                 require(action == "open", "held: teardown is awaiting the supervisor")
@@ -360,13 +371,13 @@ class Tool:
     def load(self, action):
         if self.state_file.exists():
             self.state = json.loads(read_regular(self.state_file, os.geteuid(), 0o600))
-            require(self.state["version"] == 5 and self.state["restore_serial"] == len(self.state["restores"]),
+            require(self.state["version"] == 6 and self.state["restore_serial"] == len(self.state["restores"]),
                     "owner state or restore history is incomplete")
             self.check_store()
             return
         require(action == "setup", "owner state absent; run setup first")
         require(not self.ready.exists(), "held: withdraw earlier-version readiness with the owner")
-        self.state = {"version": 5, "boot": None, "phase": "setup", "installed": False,
+        self.state = {"version": 6, "boot": None, "phase": "setup", "installed": False,
                       "disposable": not self.manifest.exists(),
                       "store_identity": identity(os.fstat(self.store_fd)), "backings": {},
                       "preallocated": [], "volumes": {name: [] for name in NAMES},
@@ -427,8 +438,7 @@ class Tool:
              or check(self.sys / "power/disk", lambda value: value == "[disabled]\n"))),
             ("crash kernel", self.sys / "kernel/kexec_crash_loaded", lambda text: text == "0\n"),
             ("core pattern", proc / "sys/kernel/core_pattern",
-             lambda text: CORE_FILE.fullmatch(text.removesuffix("\n")) is not None
-             and text.removesuffix("\n").rsplit("/", 1)[-1] not in (".", "..")),
+             lambda text: text.endswith("\n") and core_file_pattern(text[:-1])),
         ):
             if not check(path, predicate):
                 failures.append(name)
@@ -455,7 +465,7 @@ class Tool:
             record = json.loads(raw)
             previous = self.state.get("policy_tail", "0" * 64)
             require(isinstance(record, list) and len(record) == 6
-                    and record[:3] == ["gateb-record-3", "policy_taint_observed", 0]
+                    and record[:3] == ["gateb-record-4", "policy_taint_observed", 0]
                     and isinstance(record[3], list) and len(record[3]) == 3
                     and record[3][:2] == incident and isinstance(record[3][2], str)
                     and DIGEST.fullmatch(record[3][2]) and record[4] == previous
@@ -788,6 +798,8 @@ class Tool:
         for name in NAMES:
             self.open_generation(name, self.active(name))
         if not self.state["installed"]:
+            # Preserve exact disposable custody if installation is interrupted.
+            self.publish_manifest()
             self.install()
         self.state["phase"] = "ready"
         self.save("boot-settled")
@@ -867,8 +879,8 @@ class Tool:
         self.publish_ready()
         print(json.dumps(saved, sort_keys=True))
 
-    def publish_manifest(self):
-        rows = [("format", "5")]
+    def manifest_bytes(self):
+        rows = [("format", "6")]
         for name in NAMES:
             for gen in self.state["volumes"][name]:
                 number = gen["number"]
@@ -895,7 +907,20 @@ class Tool:
         if incident and incident[1]:
             rows.append(("incident", incident[0], *(item.removeprefix("scratch:") if isinstance(item, str) else item
                                                    for ref in incident[1] for item in ref)))
-        data = "".join("\t".join(map(str, row)) + "\n" for row in rows).encode()
+        return "".join("\t".join(map(str, row)) + "\n" for row in rows).encode()
+
+    def check_manifest_custody(self):
+        try:
+            raw = read_regular(self.manifest, os.geteuid())
+        except FileNotFoundError:
+            return
+        tags = {line.partition(b"\t")[0] for line in raw.splitlines()}
+        require(not tags.intersection({b"enrollment", b"bound"}),
+                "held: manifest enrollment or bound generation requires its lifecycle owner")
+
+    def publish_manifest(self):
+        self.check_manifest_custody()
+        data = self.manifest_bytes()
         atomic(self.manifest, data)
         self.point("manifest")
         return data
@@ -939,27 +964,45 @@ class Tool:
         if self.installed.exists() or self.installed.is_symlink():
             require(hashlib.sha256(read_regular(self.installed, os.geteuid(), 0o755)).hexdigest()
                     == self.state["install_sha256"], "held: installed binary differs from owner state")
-        # The supervisor measures binding after the owner withdraws readiness
-        # and latches the fresh challenge. The owner verifies the response.
         if not self.state.get("teardown"):
-            pending = self.state.get("teardown_pending")
-            digest = hashlib.sha256(read_regular(self.manifest, os.geteuid())).hexdigest()
-            if pending is None:
-                self.withdraw("teardown-withdraw")
-                pending = [uuid.uuid4().hex, digest]
-                self.state["teardown_pending"] = pending
-                self.save("teardown-pending")
-            require(pending[1] == digest, "held: manifest differs since teardown fencing")
-            challenge = self.pub / "teardown.tsv"
-            atomic(challenge, ("teardown-challenge\t" + "\t".join(pending) + "\n").encode())
             try:
-                permit = read_regular(self.requests / "teardown.tsv", self.owner, 0o600)
+                manifest = read_regular(self.manifest, os.geteuid())
             except FileNotFoundError:
-                raise ValueError("held: waiting for supervisor unbound disposable authorization") from None
-            require(permit == ("unbound-disposable\t" + "\t".join(pending) + "\n").encode(),
-                    "held: missing current unbound disposable authorization")
-            require(not set(self.requests.glob("*.tsv")) - {self.requests / "teardown.tsv"},
-                    "held: outstanding requests")
+                raise ValueError("no owner manifest; resume setup before disposable teardown") from None
+            lines = manifest.splitlines()
+            tags = {line.partition(b"\t")[0] for line in lines}
+            require(lines and lines[0] == b"format\t6"
+                    and tags <= {b"format", b"cur", b"opening", b"ret", b"done", b"intent",
+                                 b"restore", b"incident", b"enrollment", b"bound"},
+                    "held: unrecognized owner manifest")
+            require(not tags.intersection({b"bound", b"restore", b"incident", b"intent"}),
+                    "held: manifest has bound generation, restore, policy, or close intent")
+            requests = set(self.requests.glob("*.tsv"))
+            pending = self.state.get("teardown_pending")
+            never_enrolled = (manifest == self.manifest_bytes()
+                              and b"enrollment" not in tags and b"done" not in tags
+                              and not self.state["requests"] and not requests and pending is None
+                              and not any(gen["tainted"] for volume in self.state["volumes"].values()
+                                          for gen in volume))
+            if never_enrolled:
+                self.withdraw("teardown-withdraw")
+            else:
+                digest = hashlib.sha256(manifest).hexdigest()
+                if pending is None:
+                    self.withdraw("teardown-withdraw")
+                    pending = [uuid.uuid4().hex, digest]
+                    self.state["teardown_pending"] = pending
+                    self.save("teardown-pending")
+                require(pending[1] == digest, "held: manifest differs since teardown fencing")
+                challenge = self.pub / "teardown.tsv"
+                atomic(challenge, ("teardown-challenge\t" + "\t".join(pending) + "\n").encode())
+                try:
+                    permit = read_regular(self.requests / "teardown.tsv", self.owner, 0o600)
+                except FileNotFoundError:
+                    raise ValueError("held: waiting for supervisor unbound disposable authorization") from None
+                require(permit == ("unbound-disposable\t" + "\t".join(pending) + "\n").encode(),
+                        "held: missing current unbound disposable authorization")
+                require(not requests - {self.requests / "teardown.tsv"}, "held: outstanding requests")
             self.state["teardown"] = True
             self.state["teardown_unit"] = unit or self.state["installed"]
             self.save("teardown-intent")
