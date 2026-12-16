@@ -49,6 +49,15 @@ class Action(str, Enum):
     ACCOUNT = "verify_terminal_accounting"
     RELEASE = "positive_release"
     DEENROLL = "de_enrollment"
+    RESOLVE_UNBOUND = "owner_resolves_unbound_scratch"
+    REREGISTER = "plan_re_registration"
+    EXCHANGE = "attest_slot_exchange"
+    READER = "authorize_capture_reader"
+
+
+class Actor(str, Enum):
+    SUPERVISOR = "supervisor"
+    OWNER_TOOL = "owner_tool"
 
 
 class Check(str, Enum):
@@ -67,6 +76,11 @@ class Check(str, Enum):
     ACCOUNT = "matching_mirror_or_read_only_projection_and_credentials"
     RELEASE = "selected_allocation_proof_and_release_recheck"
     TERMINAL = "owner_verified_terminal_disposition"
+    POLICY = "observed_policy_violation_and_exact_live_generations"
+    READER = "capture_reader_and_protected_sinks"
+    EXCHANGE = "exact_prebound_exchange_and_parent_sync"
+    REREGISTER = "owner_authorized_replacement_and_released_custody"
+    RETAIN = "qualified_original_guard_and_exchange_plan"
 
 
 class Phase(str, Enum):
@@ -78,9 +92,46 @@ class Phase(str, Enum):
     DEENROLLED = "de_enrolled"
 
 
-ROLES = ("live", "stage", "custody", "scratch")
+PERSISTENT_ROLES = ("live", "stage", "custody")
+PROFILE_SCRATCH = ("scratch:verify", "scratch:decompress", "scratch:diag")
+ROLES = PERSISTENT_ROLES + PROFILE_SCRATCH
+
+# Each operation is an immediate effect, including effects performed by the
+# owner tool. A decision never grants one actor the other actor's authority.
+_RECONCILIATION_OPERATIONS = (
+    "activate_enrollment", "mark_enrollment_terminal",
+    "project_prepared_journal", "project_prepared_authority", "install_stage_fence",
+    "settle_prepared", "project_migration_started_authority",
+    "project_migration_started_journal", "settle_migration_started",
+    "project_selected_authority", "project_selected_journal", "settle_selected",
+    "project_sealed_authority", "project_sealed_journal", "settle_sealed",
+    "project_released_authority", "settle_released", "clear_released_journal",
+    "clear_released_stage_marker", "clear_rescinded_journal", "finish_rescission",
+    "project_retained_original_intent", "settle_retained_original_intent",
+    "write_nonce_temporary", "sync_nonce_temporary", "remove_partial_nonce_temporary",
+    "rename_nonce", "sync_visible_nonce", "sync_nonce_directory", "mark_registered",
+    "record_restart_retirement", "retire_interrupted_open", "reserve_generation",
+    "open_mapping", "publish_generation", "publish_readiness",
+    "publish_retirement_request", "close_requested_mapping", "record_request_completion",
+    "remove_acknowledged_request", "record_owner_restore",
+    "record_policy_witness", "persist_generation_taint", "clear_policy_guard",
+    "finish_policy_invalidation",
+)
+Operation = Enum("Operation", {value.upper(): value for value in
+                              (*(action.value for action in Action),
+                               *_RECONCILIATION_OPERATIONS)}, type=str)
+
+_OWNER_OPERATIONS = frozenset((
+    Action.AUTHORIZE, Action.CLOSE, Action.DISPOSE, Action.RESOLVE_UNBOUND,
+    "activate_enrollment", "mark_enrollment_terminal", "record_restart_retirement",
+    "retire_interrupted_open", "reserve_generation", "open_mapping",
+    "publish_generation", "publish_readiness", "close_requested_mapping",
+    "record_request_completion", "record_owner_restore", "persist_generation_taint",
+))
 AID_SCHEMA = "aid-1"
 ZERO = "0" * 64
+RECORD_SCHEMA = "gateb-record-2"
+BootId = int | str
 
 
 @dataclass(frozen=True)
@@ -92,6 +143,7 @@ class Binding:
     object_id: str
     nonce: str
     system_identifier: str = ""
+    witness_provider: str = ""
 
 
 @dataclass(frozen=True)
@@ -103,10 +155,9 @@ class Directory:
     protection: str
     system_identifier: str = ""
     temporary: str = ""
-    temporary_synced: bool = False
     final: str = ""
-    file_synced: bool = False
-    directory_synced: bool = False
+    witness_qualified: bool = False
+    witness_provider: str = ""
 
 
 @dataclass(frozen=True)
@@ -148,7 +199,7 @@ class Request:
 @dataclass(frozen=True)
 class Completion:
     request: Request
-    boot: int
+    boot: BootId
 
 
 @dataclass(frozen=True)
@@ -160,19 +211,64 @@ class Record:
     digest: str
 
 
+def _encode_value(value):
+    if isinstance(value, Binding):
+        return {"schema": AID_SCHEMA, **{f.name: getattr(value, f.name) for f in fields(value)}}
+    if type(value) is tuple:
+        return [_encode_value(item) for item in value]
+    if type(value) in (str, int, bool):
+        return value
+    raise TypeError(type(value).__name__)
+
+
+def _decode_value(value):
+    if type(value) is dict:
+        schema = value.get("schema")
+        names = {f.name for f in fields(Binding)}
+        if schema != AID_SCHEMA or set(value) != names | {"schema"}:
+            raise ValueError("invalid allocation binding")
+        arguments = {name: value[name] for name in names}
+        if any(type(item) is not (int if name == "inode" else str)
+               for name, item in arguments.items()):
+            raise ValueError("invalid allocation binding field")
+        return Binding(**arguments)
+    if type(value) is list:
+        return tuple(_decode_value(item) for item in value)
+    if type(value) in (str, int, bool):
+        return value
+    raise ValueError("invalid record value")
+
+
+def _record_bytes(value) -> bytes:
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+
+
 @lru_cache(maxsize=8192)
 def _record(kind: str, attempt: int, data: tuple, previous: str) -> Record:
-    # Only protocol-owned scalars, tuples and explicitly encoded Bindings
-    # enter the digest. No Python object repr or filesystem path resolution.
-    def encode(value):
-        if isinstance(value, Binding):
-            return [AID_SCHEMA, value.role, value.protection, value.filesystem,
-                    value.inode, value.object_id, value.nonce, value.system_identifier]
-        raise TypeError(type(value).__name__)
+    kind = str(kind.value) if isinstance(kind, Phase) else kind
+    raw = _record_bytes([RECORD_SCHEMA, kind, attempt, _encode_value(data), previous])
+    return Record(kind, attempt, data, previous, sha256(raw).hexdigest())
 
-    raw = json.dumps((kind, attempt, data, previous), default=encode,
-                     ensure_ascii=True, separators=(",", ":"))
-    return Record(kind, attempt, data, previous, sha256(raw.encode("ascii")).hexdigest())
+
+def encode_record(record: Record) -> bytes:
+    """Canonical Gate B round 2 record, excluding session-local knowledge."""
+    return _record_bytes([RECORD_SCHEMA, record.kind, record.attempt, _encode_value(record.data),
+                          record.previous, record.digest])
+
+
+def decode_record(raw: bytes) -> Record:
+    """Decode and verify the envelope and digest. Chain checks remain separate."""
+    value = json.loads(raw)
+    if type(value) is not list or len(value) != 6 or value[0] != RECORD_SCHEMA:
+        raise ValueError("invalid record envelope")
+    _, kind, attempt, data, previous, digest = value
+    if (type(kind) is not str or type(attempt) is not int or attempt < 0
+            or type(data) is not list or type(previous) is not str or type(digest) is not str):
+        raise ValueError("invalid record header")
+    record = _record(kind, attempt, _decode_value(data), previous)
+    if record.digest != digest or encode_record(record) != raw:
+        raise ValueError("invalid record digest or noncanonical encoding")
+    return record
 
 
 @dataclass(frozen=True)
@@ -191,6 +287,30 @@ class Ledger:
 
 
 @dataclass(frozen=True)
+class Scratch:
+    role: str
+    generations: tuple[Generation, ...]
+    current: int | None
+    mapping: int | None
+    directory: Directory | None
+    generation_serial: int = 1
+    opening: tuple[int, BootId] | None = None
+    request: Request | None = None
+    completions: tuple[Completion, ...] = ()
+    close_intents: tuple[tuple[int, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class NonceSync:
+    # Caller-held, descriptor-scoped knowledge. All three fields are discarded
+    # with the session. A durable registered row supersedes this knowledge.
+    binding: Binding
+    temporary: bool = False
+    file: bool = False
+    directory: bool = False
+
+
+@dataclass(frozen=True)
 class State:
     instance: str
     ledger_path: str
@@ -198,23 +318,18 @@ class State:
     enrollment: Enrollment | None
     ledger: Ledger | None
     container: Container
-    generations: tuple[Generation, ...]
-    current: int | None
-    mapping: int | None
-    scratch: Directory | None
-    boot: int
-    readiness: tuple[int, int] | None
+    scratches: tuple[Scratch, ...]
+    scratch_roles: tuple[str, ...]
+    boot: BootId
+    readiness: tuple[BootId, tuple[tuple[str, int], ...]] | None
     booting: bool
-    request: Request | None = None
-    completions: tuple[Completion, ...] = ()
     restore_events: tuple[str, ...] = ()
     restore_serial: int = 0
-    opening: tuple[int, int] | None = None
-    generation_serial: int = 1
-    # A failed sample leaves a fail-closed witness outside the instance
-    # until the taint is durable. The real provider must warrant this.
-    policy_uncertain: int | None = None
+    # The detector supplies two independently detectable guard fields.
+    policy_uncertain: tuple[tuple[str, int], ...] = ()
     policy_guard: bool = False
+    policy_log: Ledger | None = Ledger()
+    nonce_sync: NonceSync | None = None
 
     @cached_property
     def _hash(self) -> int:
@@ -232,15 +347,18 @@ class Evidence:
     attestations: tuple[tuple[Check, str], ...]
     owner_line: Enrollment | None = None
     nonces: tuple[tuple[str, str], ...] = ()
+    request_ids: tuple[tuple[str, str], ...] = ()
     # Boot and the generation are part of State, so a stale attestation
     # cannot authorize a step against the same names after a restart.
 
 
 @dataclass(frozen=True)
 class Step:
-    operation: str
+    operation: Operation
+    actor: Actor
     before: State
-    after: State
+    after: State | None
+    role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -256,32 +374,65 @@ class Refused(ValueError):
     """The requested action or a saved step lacks its current preconditions."""
 
 
-def initial_state(restore_rule: RestoreRule) -> State:
-    """Disposable profile with an independently provisioned empty ledger slot."""
-    directories = tuple(Directory(role, f"{role}-object", 100 + index, "instance-fs", "luks2",
-                                  f"{role}-pg-system" if role in ("live", "stage") else "")
-                        for index, role in enumerate(ROLES[:-1]))
-    return State("instance-1", "ledger-1", restore_rule, None, Ledger(),
-                 Container(directories=directories), (Generation(0),), 0, 0,
-                 _scratch(0), 0, (0, 0), False)
+def initial_state(restore_rule: RestoreRule = RestoreRule.VIA_TOOL, *,
+                  instance: str, ledger_path: str, directories: tuple[Directory, ...],
+                  scratches: tuple[Scratch, ...], boot: BootId,
+                  scratch_roles: tuple[str, ...] = PROFILE_SCRATCH) -> State:
+    """Observation of an independently provisioned empty ledger slot."""
+    roles = tuple(slot.role for slot in scratches)
+    _require(roles == scratch_roles and bool(roles) and len(set(roles)) == len(roles)
+             and all(role.startswith("scratch:") for role in roles),
+             "invalid_scratch_roles")
+    _require(tuple(item.role for item in directories) == PERSISTENT_ROLES,
+             "invalid_persistent_roles")
+    return State(instance, ledger_path, restore_rule, None, Ledger(),
+                 Container(directories=directories), scratches, scratch_roles, boot,
+                 (boot, _current_set(scratches)), False)
 
 
-def apply(state: State, step: Step) -> State:
-    """Apply an immediate plan to exactly its checked state."""
-    if state != step.before:
-        raise Refused("stale_step")
+def _step(state: State, operation: str, after: State | None, role: str | None = None) -> Step:
+    actor = Actor.OWNER_TOOL if operation in _OWNER_OPERATIONS else Actor.SUPERVISOR
+    return Step(Operation(operation), actor, state, after, role)
+
+
+def apply(state: State, step: Step, *, actor: Actor,
+          opened: Directory | None = None) -> State:
+    """Validate the actor and observation of one completed effect.
+
+    The adapter executes the operation, then re-reads instead of persisting
+    this State as one object. For OPEN_MAPPING it supplies the actual directory
+    observed under the reservation. A reservation alone gives no readiness.
+    """
+    _require(state == step.before, "stale_step")
+    _require(isinstance(actor, Actor) and actor == step.actor, "wrong_actor")
+    if step.operation == Operation.OPEN_MAPPING:
+        slot = _slot(state, step.role)
+        _require(slot.opening is not None and opened is not None
+                 and opened.role == slot.role and _usable(opened)
+                 and all(other.directory is None or
+                         other.directory.filesystem != opened.filesystem
+                         for other in state.scratches)
+                 and all(other.filesystem != opened.filesystem
+                         for other in state.container.directories)
+                 and opened.protection == "plain-ephemeral"
+                 and not opened.final and not opened.temporary, "opened_mapping_unverified")
+        return _put_slot(state, replace(slot, mapping=slot.opening[0], directory=opened))
+    _require(opened is None and step.after is not None, "unexpected_observation")
     return step.after
 
 
-def _append(state: State, kind: str, attempt: int = 0, *data) -> State:
-    ledger = state.ledger
+def _append(state: State, kind: str, attempt: int = 0, *data, policy: bool = False) -> State:
+    ledger = state.policy_log if policy else state.ledger
     assert ledger is not None
     entry = _record(kind, attempt, data, ledger.tail)
-    return replace(state, ledger=Ledger((*ledger.records, entry), entry.digest))
+    updated = Ledger((*ledger.records, entry), entry.digest)
+    return replace(state, policy_log=updated) if policy else replace(state, ledger=updated)
 
 
 @lru_cache(maxsize=8192)
-def _valid_chain(ledger: Ledger) -> bool:
+def _valid_chain(ledger: Ledger | None) -> bool:
+    if ledger is None:
+        return False
     expected = ZERO
     for row in ledger.records:
         if row != _record(row.kind, row.attempt, row.data, expected):
@@ -303,6 +454,10 @@ class History:
 
     def fact(self, kind: str) -> Record | None:
         return next((row for row in reversed(self.attempt) if row.kind == kind), None)
+
+    def scratch_fact(self, kind: str, role: str) -> Record | None:
+        return next((row for row in reversed(self.attempt)
+                     if row.kind == kind and row.data[0] == role), None)
 
 
 @lru_cache(maxsize=8192)
@@ -338,8 +493,9 @@ def _hold(reason: str) -> Decision:
     return Decision(Outcome.HOLD, reason)
 
 
-def _continue(state: State, operation: str, after: State) -> Decision:
-    return Decision(Outcome.CONTINUE, operation, Step(operation, state, after))
+def _continue(state: State, operation: str, after: State | None,
+              role: str | None = None, *, reason: str | None = None) -> Decision:
+    return Decision(Outcome.CONTINUE, reason or operation, _step(state, operation, after, role))
 
 
 def _has(state: State, evidence: Evidence | None, check: Check) -> bool:
@@ -352,174 +508,274 @@ def _proof(state: State, evidence: Evidence | None, check: Check) -> str:
     return next((digest for name, digest in evidence.attestations if name == check), "")
 
 
-def _scratch(number: int) -> Directory:
-    return Directory("scratch", f"scratch-object-{number}", 200,
-                     f"scratch-fs-{number}", "plain-ephemeral")
+def _slot(state: State, role: str | None) -> Scratch:
+    for slot in state.scratches:
+        if slot.role == role:
+            return slot
+    raise Refused("unknown_scratch_role")
+
+
+def _put_slot(state: State, slot: Scratch) -> State:
+    return replace(state, scratches=tuple(slot if old.role == slot.role else old
+                                          for old in state.scratches))
+
+
+def _current_set(slots: tuple[Scratch, ...]) -> tuple[tuple[str, int], ...]:
+    return tuple((slot.role, slot.current) for slot in slots if slot.current is not None)
 
 
 def _directory(state: State, role: str) -> Directory | None:
-    if role == "scratch":
-        return state.scratch
+    if role not in PERSISTENT_ROLES:
+        return _slot(state, role).directory
     return next((directory for directory in state.container.directories
                  if directory.role == role), None)
 
 
 def _put_directory(state: State, directory: Directory) -> State:
-    if directory.role == "scratch":
-        return replace(state, scratch=directory)
+    if directory.role not in PERSISTENT_ROLES:
+        slot = _slot(state, directory.role)
+        return _put_slot(state, replace(slot, directory=directory))
     directories = tuple(directory if old.role == directory.role else old
                         for old in state.container.directories)
     return replace(state, container=replace(state.container, directories=directories))
 
 
-def _bindings(state: State, evidence: Evidence, history: History) -> tuple[Binding, ...]:
-    result = []
-    for role in ROLES:
-        directory = _directory(state, role)
-        if directory is None:
-            raise Refused("directory_missing")
-        filesystem = directory.filesystem
-        previous = next((b for b in history.registrations if b.role == role
-                         and b.filesystem == filesystem), None)
-        if previous:
-            result.append(previous)
-            continue
-        nonce = next((value for name, value in evidence.nonces if name == role), "")
-        if not nonce or any(binding.nonce == nonce for binding in (*history.registrations, *result)):
-            raise Refused("fresh_registration_nonce_required")
-        result.append(Binding(role, directory.protection, filesystem,
-                              directory.inode, directory.object_id, nonce, directory.system_identifier))
-    return tuple(result)
+def _usable(directory: Directory | None) -> bool:
+    return bool(directory and directory.witness_qualified and directory.witness_provider and directory.object_id
+                and directory.filesystem and directory.protection and directory.inode > 0)
 
 
 def _same_object(directory: Directory | None, binding: Binding) -> bool:
-    # object_id is an independent continuity witness, never the inode.
-    return (directory is not None and directory.inode == binding.inode
+    # The adapter qualifies non-aliasing for the filesystem and fault model.
+    # A provider that only happens to return equal bytes supplies no proof.
+    return (_usable(directory) and directory.inode == binding.inode
             and directory.object_id == binding.object_id
+            and directory.witness_provider == binding.witness_provider
             and directory.filesystem == binding.filesystem
             and directory.protection == binding.protection
             and directory.system_identifier == binding.system_identifier)
 
 
+def _bindings(state: State, evidence: Evidence, history: History,
+              roles: tuple[str, ...], *, reuse: bool = True) -> tuple[Binding, ...]:
+    result = []
+    for role in roles:
+        directory = _directory(state, role)
+        _require(_usable(directory), "directory_continuity_unproved")
+        previous = next((b for b in reversed(history.registrations)
+                         if b.role == role and _same_object(directory, b)), None)
+        if reuse and previous is not None:
+            _require(_registered(directory, previous), "registered_nonce_missing_or_unverified")
+            result.append(previous)
+            continue
+        _require(previous is None and not directory.final and not directory.temporary,
+                 "fresh_directory_required")
+        nonce = next((value for name, value in evidence.nonces if name == role), "")
+        _require(bool(nonce) and all(binding.nonce != nonce
+                                    for binding in (*history.registrations, *result)),
+                 "fresh_registration_nonce_required")
+        result.append(Binding(role, directory.protection, directory.filesystem,
+                              directory.inode, directory.object_id, nonce, directory.system_identifier,
+                              directory.witness_provider))
+    return tuple(result)
+
+
 def _registered(directory: Directory, binding: Binding) -> bool:
-    return (directory.final == binding.nonce and not directory.temporary
-            and directory.file_synced and directory.directory_synced)
+    return directory.final == binding.nonce and not directory.temporary
 
 
-def _nonce_step(state: State, prepared: Record, binding: Binding) -> Decision:
+def _nonce_step(state: State, attempt: int, binding: Binding) -> Decision:
     directory = _directory(state, binding.role)
-    if directory is None or not _same_object(directory, binding):
+    if not _same_object(directory, binding):
         return _hold("directory_continuity_unproved")
+    local = state.nonce_sync
+    if local is None or local.binding != binding:
+        local = NonceSync(binding)
     if directory.final:
-        if directory.final != binding.nonce or directory.temporary:
+        if not _registered(directory, binding):
             return _hold("unexpected_nonce_file")
-        if not directory.file_synced:
-            return _continue(state, "sync_visible_nonce", _put_directory(
-                state, replace(directory, file_synced=True)))
-        if not directory.directory_synced:
-            return _continue(state, "sync_nonce_directory", _put_directory(
-                state, replace(directory, directory_synced=True)))
-        return _continue(state, "mark_registered", _append(
-            state, "registered", prepared.attempt, binding))
+        if not local.file:
+            return _continue(state, "sync_visible_nonce", replace(
+                state, nonce_sync=replace(local, file=True)), binding.role)
+        if not local.directory:
+            return _continue(state, "sync_nonce_directory", replace(
+                state, nonce_sync=replace(local, directory=True)), binding.role)
+        return _continue(state, "mark_registered", replace(
+            _append(state, "registered", attempt, binding), nonce_sync=None), binding.role)
     if directory.temporary == "partial":
-        return _continue(state, "remove_partial_nonce_temporary", _put_directory(
-            state, replace(directory, temporary="", temporary_synced=False)))
+        return _continue(state, "remove_partial_nonce_temporary", replace(_put_directory(
+            state, replace(directory, temporary="")), nonce_sync=None), binding.role)
     if not directory.temporary:
-        return _continue(state, "write_nonce_temporary", _put_directory(
-            state, replace(directory, temporary=binding.nonce, temporary_synced=False)))
+        return _continue(state, "write_nonce_temporary", replace(_put_directory(
+            state, replace(directory, temporary=binding.nonce)), nonce_sync=None), binding.role)
     if directory.temporary != binding.nonce:
         return _hold("unexpected_nonce_temporary")
-    if not directory.temporary_synced:
-        return _continue(state, "sync_nonce_temporary", _put_directory(
-            state, replace(directory, temporary_synced=True)))
-    return _continue(state, "rename_nonce", _put_directory(
-        state, replace(directory, temporary="", temporary_synced=False, final=binding.nonce,
-                       file_synced=False, directory_synced=False)))
+    if not local.temporary:
+        return _continue(state, "sync_nonce_temporary", replace(
+            state, nonce_sync=replace(local, temporary=True)), binding.role)
+    return _continue(state, "rename_nonce", replace(_put_directory(
+        state, replace(directory, temporary="", final=binding.nonce)), nonce_sync=None), binding.role)
 
-def _set_generation(state: State, generation: Generation) -> State:
-    return replace(state, generations=tuple(
+
+def _set_generation(slot: Scratch, generation: Generation) -> Scratch:
+    return replace(slot, generations=tuple(
         generation if previous.number == generation.number else previous
-        for previous in state.generations))
+        for previous in slot.generations))
 
 
-def _generation(state: State, number: int | None) -> Generation | None:
-    if number is None or not 0 <= number < len(state.generations):
+def _generation(slot: Scratch, number: int | None) -> Generation | None:
+    if number is None or not 0 <= number < len(slot.generations):
         return None
-    return state.generations[number]
+    return slot.generations[number]
 
 
 def _request(row: Record) -> Request:
-    return Request(*row.data)
+    return Request(*row.data[1:])
 
 
-def _open_generation(state: State, prefix: str) -> Decision:
-    if state.opening is None:
-        number = len(state.generations)
-        return _continue(state, prefix + "_reserve_generation", replace(
-            state, opening=(number, state.boot), generation_serial=number + 1, generations=(*state.generations, Generation(number))))
-    number, boot = state.opening
-    generation = _generation(state, number)
+def _open_generation(state: State, slot: Scratch) -> Decision:
+    if slot.opening is None:
+        number = slot.generation_serial
+        after = replace(slot, opening=(number, state.boot), generation_serial=number + 1,
+                        generations=(*slot.generations, Generation(number)))
+        return _continue(state, "reserve_generation", _put_slot(state, after), slot.role)
+    number, boot = slot.opening
+    generation = _generation(slot, number)
     assert generation is not None
     if boot != state.boot:
-        after = _set_generation(state, replace(generation, retired_by="restart"))
-        return _continue(state, prefix + "_retire_interrupted_open", replace(after, opening=None))
+        after = _set_generation(slot, replace(generation, retired_by="restart"))
+        return _continue(state, "retire_interrupted_open", _put_slot(
+            state, replace(after, opening=None)), slot.role)
     if generation.tainted:
         return _hold("opening_generation_tainted")
-    if state.mapping is None:
-        return _continue(state, prefix + "_open_mapping", replace(
-            state, mapping=number, scratch=_scratch(number), readiness=None))
-    if state.mapping != number or state.scratch is None:
+    if slot.mapping is None:
+        return _continue(state, "open_mapping", None, slot.role)
+    if slot.mapping != number or not _usable(slot.directory):
         return _hold("unpublished_mapping_unverified")
-    return _continue(state, prefix + "_publish_generation", replace(
-        state, current=number, opening=None))
+    return _continue(state, "publish_generation", _put_slot(
+        state, replace(slot, current=number, opening=None)), slot.role)
+
+
+def _role_ready(slot: Scratch) -> bool:
+    current = _generation(slot, slot.current)
+    return (current is not None and not current.tainted and slot.mapping == slot.current
+            and _usable(slot.directory) and slot.directory.role == slot.role
+            and slot.directory.protection == "plain-ephemeral")
+
+
+def _readiness(state: State) -> tuple[BootId, tuple[tuple[str, int], ...]]:
+    return state.boot, _current_set(state.scratches)
+
+
+def _persistent_ready(state: State) -> bool:
+    directories = state.container.directories
+    return (tuple(item.role for item in directories) == PERSISTENT_ROLES
+            and all(_usable(item) and item.protection == "luks2" for item in directories)
+            and len({item.filesystem for item in directories}) == 1
+            and len({item.inode for item in directories}) == len(directories))
+
+
+def _host_ready(state: State) -> bool:
+    mounted = tuple(slot.directory for slot in state.scratches if slot.directory is not None)
+    filesystems = {item.filesystem for item in mounted}
+    return (state.readiness == _readiness(state) and all(_role_ready(slot) for slot in state.scratches)
+            and len(filesystems) == len(mounted)
+            and filesystems.isdisjoint(item.filesystem for item in state.container.directories))
 
 
 def _boot(state: State) -> Decision:
-    if state.current is not None and state.mapping != state.current:
-        generation = _generation(state, state.current)
-        assert generation is not None
-        after = _set_generation(state, replace(generation, retired_by="restart"))
-        return _continue(state, "record_restart_retirement", replace(after, current=None))
-    if state.current is None:
-        return _open_generation(state, "boot")
-    current = _generation(state, state.current)
-    if current is None or current.tainted or state.scratch is None:
+    for slot in state.scratches:
+        if slot.current is not None and slot.mapping != slot.current:
+            generation = _generation(slot, slot.current)
+            assert generation is not None
+            after = _set_generation(slot, replace(generation, retired_by="restart"))
+            return _continue(state, "record_restart_retirement", _put_slot(
+                state, replace(after, current=None)), slot.role)
+    for slot in state.scratches:
+        if slot.current is None:
+            return _open_generation(state, slot)
+    if not _persistent_ready(state) or not all(_role_ready(slot) for slot in state.scratches):
         return _hold("boot_generation_unverified")
-    return _continue(state, "boot_publish_readiness", replace(
-        state, readiness=(state.boot, state.current), booting=False))
+    return _continue(state, "publish_readiness", replace(
+        state, readiness=_readiness(state), booting=False))
+
+
+def _observed_taints(state: State) -> frozenset[tuple[str, int]]:
+    assert state.policy_log is not None
+    return frozenset(ref for row in state.policy_log.records if row.kind == "policy_taint_observed"
+                     for ref in row.data[0])
+
+
+def _policy_step(state: State, evidence: Evidence | None) -> Decision | None:
+    if not state.policy_uncertain:
+        return _hold("policy_continuity_record_missing") if state.policy_guard else None
+    observed = _observed_taints(state)
+    if any(ref not in observed for ref in state.policy_uncertain):
+        if not state.policy_guard:
+            return _hold("policy_continuity_record_missing")
+        if not _has(state, evidence, Check.POLICY):
+            return _hold("host_policy_continuity_unknown")
+        return _continue(state, "record_policy_witness", _append(
+            state, "policy_taint_observed", 0, state.policy_uncertain,
+            _proof(state, evidence, Check.POLICY), policy=True))
+    for role, number in state.policy_uncertain:
+        slot = _slot(state, role)
+        generation = _generation(slot, number)
+        if generation is None:
+            return _hold("taint_generation_unverified")
+        if not generation.tainted:
+            if not state.policy_guard:
+                return _hold("taint_manifest_field_missing")
+            if not _has(state, evidence, Check.POLICY):
+                return _hold("host_policy_continuity_unknown")
+            after = _set_generation(slot, replace(generation, tainted=True))
+            return _continue(state, "persist_generation_taint", _put_slot(state, after), role)
+    if state.policy_guard:
+        return _continue(state, "clear_policy_guard", replace(state, policy_guard=False))
+    return _continue(state, "finish_policy_invalidation", replace(state, policy_uncertain=()))
 
 
 def _loss_or_restore(state: State) -> str | None:
-    if state.policy_guard != (state.policy_uncertain is not None):
-        return "policy_continuity_record_missing"
     if state.restore_serial != len(state.restore_events):
         return "restore_history_missing"
     if state.restore_events:
         return "owner_restore_pending_provenance"
     if state.ledger is None or not _valid_chain(state.ledger):
         return "ledger_missing_or_chain_broken"
-    if tuple(g.number for g in state.generations) != tuple(range(len(state.generations))):
-        return "generation_history_missing"
-    if not state.generations or len(state.generations) != state.generation_serial:
-        return "generation_history_missing"
-    if state.current is not None:
-        current = _generation(state, state.current)
-        if current is None or current.retired_by:
-            return "current_generation_unverified"
-    if state.opening is not None:
-        opening = _generation(state, state.opening[0])
-        if opening is None or opening.retired_by or state.current is not None:
-            return "opening_generation_unverified"
-    for generation in state.generations:
-        if (generation.number != state.current and not generation.retired_by
-                and (state.opening is None or state.opening[0] != generation.number)):
-            return "generation_disposition_missing"
-        if generation.retired_by.startswith("request:") and not any(
-            c.request.generation == generation.number
-            and generation.retired_by == "request:" + c.request.identity
-            for c in state.completions
-        ):
-            return "retirement_completion_missing"
+    if not _valid_chain(state.policy_log):
+        return "policy_history_missing"
+    if tuple(slot.role for slot in state.scratches) != state.scratch_roles:
+        return "scratch_role_set_missing_or_mismatched"
+    observed = _observed_taints(state)
+    for slot in state.scratches:
+        if tuple(g.number for g in slot.generations) != tuple(range(slot.generation_serial)):
+            return "generation_history_missing"
+        if slot.current is not None:
+            current = _generation(slot, slot.current)
+            if current is None or current.retired_by:
+                return "current_generation_unverified"
+        if slot.opening is not None:
+            opening = _generation(slot, slot.opening[0])
+            if opening is None or opening.retired_by or slot.current is not None:
+                return "opening_generation_unverified"
+        for generation in slot.generations:
+            ref = (slot.role, generation.number)
+            incomplete = state.policy_guard and ref in state.policy_uncertain
+            if ref in observed and not generation.tainted and not incomplete:
+                return "taint_manifest_field_missing"
+            if generation.tainted and ref not in observed:
+                return "taint_witness_missing"
+            if generation.close_request != dict(slot.close_intents).get(generation.number, ""):
+                return "close_intent_field_missing"
+            if (generation.number != slot.current and not generation.retired_by
+                    and (slot.opening is None or slot.opening[0] != generation.number)):
+                return "generation_disposition_missing"
+            if generation.retired_by.startswith("request:") and not any(
+                c.request.generation == generation.number
+                and generation.retired_by == "request:" + c.request.identity
+                for c in slot.completions
+            ):
+                return "retirement_completion_missing"
     return None
 
 
@@ -572,12 +828,12 @@ def _projection(state: State, history: History, head: Record,
             return _continue(state, "project_prepared_journal", replace(
                 state, container=replace(container, journal=head.digest)))
         if container.journal != head.digest:
-            return _hold("prepared_journal_missing_or_stale")
+            return _hold("J_missing_after_A" if container.authority == head.digest else "prepared_journal_missing_or_stale")
         if container.authority != head.digest:
             if container.stage_marker is not None:
                 return _hold("prepared_authority_missing_after_stage_fence")
             return _continue(state, "project_prepared_authority", replace(
-                state, container=replace(container, authority=head.digest)))
+                state, container=replace(container, authority=head.digest)), reason="L+J_before_A_exact_reconciliation")
         if container.stage_marker is None:
             return _continue(state, "install_stage_fence", replace(
                 state, container=replace(container, stage_marker=head.attempt)))
@@ -652,24 +908,53 @@ def _prepared(history: History, attempt: int) -> Record:
                 and row.kind == Phase.PREPARED)
 
 
-def _allocation_check(state: State, history: History) -> str | None:
+def _bound(history: History) -> tuple[tuple[str, int], ...]:
+    return _prepared(history, history.head.attempt).data[0] if history.head else ()
+
+
+def _has_active_fences(state: State, head: Record) -> bool:
+    return (state.container.authority == state.container.journal == head.digest
+            and state.container.stage_marker == head.attempt)
+
+
+def _released(state: State, history: History) -> bool:
+    head = history.head
+    settled = history.fact("released_settled")
+    return bool(head and head.kind == Phase.RELEASED and settled and history.canceled is None
+                and settled.data == (head.digest,) and state.container.authority == head.digest
+                and state.container.journal is None and state.container.stage_marker is None)
+
+
+def _allocation_check(state: State, history: History, *, moved: bool = False,
+                      replacing: tuple[str, ...] = ()) -> str | None:
     head = history.head
     if head is None:
         return None
-    prepared = _prepared(history, head.attempt)
-    number, bindings = prepared.data
-    selection = history.fact(Phase.SELECTED)
-    if ((selection and selection.data[1] == "stage") or history.fact("original_retention_settled")):
+    generations, bindings = _prepared(history, head.attempt).data
+    if history.fact("original_retention_settled"):
         if state.container.retained_intent != head.attempt:
             return "retained_original_intent_missing"
+    elif state.container.retained_intent is not None and not history.fact("retain_original"):
+        return "unexpected_retained_original_intent"
+    registration = history.fact("re_registration")
+    replacements = {b.role: b for b in registration.data[1]} if registration else {}
+    exchanged = moved or history.fact("exchange") is not None
     for binding in bindings:
-        if binding.role == "scratch":
-            generation = _generation(state, number)
-            if state.current != number or (
-                state.mapping is None and generation is not None and generation.close_request
+        role = binding.role
+        if role in replacing:
+            continue
+        binding = replacements.get(role, binding)
+        if role not in PERSISTENT_ROLES:
+            slot = _slot(state, role)
+            number = dict(generations)[role]
+            generation = _generation(slot, number)
+            if slot.current != number or (
+                slot.mapping is None and generation is not None and generation.close_request
             ):
                 continue
-        directory = _directory(state, binding.role)
+        if exchanged and role in ("live", "stage"):
+            role = "stage" if role == "live" else "live"
+        directory = _directory(state, role)
         if not _same_object(directory, binding):
             return "directory_continuity_unproved"
         if binding in history.registrations and not _registered(directory, binding):
@@ -677,97 +962,116 @@ def _allocation_check(state: State, history: History) -> str | None:
     return None
 
 
-def _retirement(state: State, history: History,
+def _resolved(state: State, role: str) -> set[int]:
+    assert state.ledger is not None and state.policy_log is not None
+    return {row.data[1] for row in (*state.ledger.records, *state.policy_log.records)
+            if row.kind in ("owner_disposition", "unbound_disposition") and row.data[0] == role}
+
+
+def _fresh_generation(slot: Scratch, after: int, boot: BootId,
+                      ready: tuple[BootId, tuple[tuple[str, int], ...]] | None,
+                      resolved: set[int]) -> bool:
+    current = _generation(slot, slot.current)
+    return (current is not None and current.number > after and not current.retired_by
+            and not current.tainted and slot.mapping == current.number
+            and ready is not None and ready[0] == boot
+            and (slot.role, current.number) in ready[1]
+            and all(g.retired_by == "restart" and (not g.tainted or g.number in resolved)
+                    for g in slot.generations[after + 1:current.number]))
+
+
+def _finished(history: History, role: str) -> bool:
+    return bool(history.scratch_fact("retirement_ack", role)
+                or history.scratch_fact("owner_disposition", role))
+
+
+def _closed_all(state: State, history: History) -> bool:
+    return all(_finished(history, role) and _slot(state, role).request is None
+               for role, _ in _bound(history))
+
+
+def _retirement(state: State, history: History, slot: Scratch, number: int,
                 evidence: Evidence | None) -> Decision | None:
     head = history.head
     assert head is not None
-    number, _ = _prepared(history, head.attempt).data
-    generation = _generation(state, number)
+    role = slot.role
+    generation = _generation(slot, number)
     if generation is None:
         return _hold("bound_generation_missing")
-    authorization = history.fact("retirement_request")
+    authorization = history.scratch_fact("retirement_request", role)
     completion = None
     if authorization:
         request = _request(authorization)
-        removal = history.fact("scratch_paths_removed")
+        removal = history.scratch_fact("scratch_paths_removed", role)
         assert state.enrollment is not None
         if (removal is None or request.removal_digest != removal.digest
                 or request.enrollment != state.enrollment.identity
-                or request.role != "scratch" or request.generation != number
-                or request.attempt != head.attempt
-                or state.request not in (None, request)):
+                or request.role != role or request.generation != number
+                or request.attempt != head.attempt or slot.request not in (None, request)):
             return _hold("retirement_request_binding_mismatch")
-        completion = next((entry for entry in state.completions if entry.request == request), None)
-    elif state.request is not None:
+        completion = next((entry for entry in slot.completions if entry.request == request), None)
+    elif slot.request is not None:
         return _hold("unexpected_retirement_request")
 
-    finished = history.fact("retirement_ack") or history.fact("owner_disposition")
-    if finished:
-        if state.request is not None:
-            return _continue(state, "remove_acknowledged_request", replace(state, request=None))
+    if _finished(history, role):
+        if slot.request is not None:
+            return _continue(state, "remove_acknowledged_request", _put_slot(
+                state, replace(slot, request=None)), role)
         return None
-
+    # Taint has its own proof requirement even if close attribution exists.
     if generation.tainted or (generation.retired_by and not completion):
         return _hold("bound_scratch_requires_explicit_disposition")
     if authorization is None:
         return None
     if completion:
-        if state.request is None:
+        if slot.request is None:
             return _hold("unacknowledged_request_missing")
-        if state.current is None or state.readiness != (state.boot, state.current):
+        if slot.current is None:
             if not _has(state, evidence, Check.OWNER_CLOSE):
                 return _hold("successor_owner_proof_required")
-        if state.current is None:
-            return _open_generation(state, "successor")
-        if state.readiness != (state.boot, state.current):
-            current = _generation(state, state.current)
-            if current is None or current.tainted or state.mapping != state.current or state.scratch is None:
-                return _hold("successor_generation_unverified")
-            return _continue(state, "publish_successor_readiness", replace(
-                state, readiness=(state.boot, state.current)))
+            return _open_generation(state, slot)
         return Decision(Outcome.PROCEED, "awaiting_explicit_successor_adoption")
-    if state.request is None:
-        if generation.close_request or state.mapping != number:
+    if slot.request is None:
+        if generation.close_request or slot.mapping != number:
             return _hold("retirement_request_missing_after_close_intent")
-        return _continue(state, "publish_retirement_request", replace(state, request=request))
+        return _continue(state, "publish_retirement_request", _put_slot(
+            state, replace(slot, request=request)), role)
     if not generation.close_request:
-        if state.mapping != number:
+        if slot.mapping != number:
             return _hold("unattributed_mapping_loss")
         return Decision(Outcome.PROCEED, "awaiting_explicit_owner_close")
     if generation.close_request != request.identity:
         return _hold("close_intent_binding_mismatch")
     if not _has(state, evidence, Check.OWNER_CLOSE):
         return _hold("owner_close_revalidation_required")
-    if state.mapping == number:
-        if state.readiness != (state.boot, number):
+    if slot.mapping == number:
+        if not _host_ready(state):
             return _hold("close_readiness_unverified")
-        return _continue(state, "close_requested_mapping", replace(
-            state, mapping=None, scratch=None, readiness=None))
-    if (state.mapping is not None or state.current != number
+        return _continue(state, "close_requested_mapping", _put_slot(
+            state, replace(slot, mapping=None, directory=None)), role)
+    if (slot.mapping is not None or slot.current != number
             or not _has(state, evidence, Check.CLOSE_RESULT)):
         return _hold("closed_mapping_identity_unverified")
-    after = _set_generation(state, replace(generation, retired_by="request:" + request.identity))
-    return _continue(state, "record_request_completion", replace(
-        after, current=None, completions=(*state.completions, Completion(request, state.boot))))
+    after = _set_generation(slot, replace(generation, retired_by="request:" + request.identity))
+    return _continue(state, "record_request_completion", _put_slot(state, replace(
+        after, current=None, completions=(*slot.completions, Completion(request, state.boot)))), role)
 
 
 def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
-    """Classify a durable observation, including crash and fault prefixes.
-
-    Proceed permits evaluating explicit protocol commands. Only may_serve
-    answers ordinary entry. A recovery continuation advances already bound
-    work, and must be revalidated after each step under the appropriate locks.
-    """
+    """Classify one observation; perform at most one attributed effect then re-read."""
     reason = _loss_or_restore(state)
     if reason:
         return _hold(reason)
-    if state.policy_uncertain is not None:
-        return _hold("host_policy_continuity_unknown")
+    policy = _policy_step(state, evidence)
+    if policy is not None:
+        return policy
     if state.booting:
         if not _has(state, evidence, Check.OWNER_CLOSE):
             return _hold("boot_owner_proof_required")
         return _boot(state)
 
+    if not _persistent_ready(state):
+        return _hold("persistent_allocation_not_ready")
     enrollment = _enrollment(state, evidence)
     if enrollment is not None:
         return enrollment
@@ -781,32 +1085,51 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
     reason = _allocation_check(state, history)
     if reason:
         return _hold(reason)
-    current = _generation(state, state.current)
-    host_ready = (current is not None and not current.tainted and state.mapping == state.current
-                  and state.scratch is not None and state.readiness == (state.boot, state.current))
-    current_attempt = _prepared(history, head.attempt).data[0] if head is not None else None
-    resolved = {row.data[0] for row in state.ledger.records if row.kind == "owner_disposition"}
-    if any(g.tainted and g.number not in resolved and g.number != current_attempt
-           for g in state.generations):
-        return _hold("other_tainted_generation_requires_owner_resolution")
+
+    bound = _bound(history)
+    for slot in state.scratches:
+        resolved = _resolved(state, slot.role)
+        if any(g.tainted and g.number not in resolved and (slot.role, g.number) not in bound
+               for g in slot.generations):
+            return _hold("other_tainted_generation_requires_owner_resolution")
+
+    host_ready = _host_ready(state)
+    # A live owner-close sequence can finish across the intentional
+    # readiness gap. It cannot authorize any projection or ordinary entry.
+    settled = history.fact("selected_settled")
+    settled_selection = (head is not None and head.kind == Phase.SELECTED and settled is not None
+                         and settled.data == (head.digest,) and _has_active_fences(state, head))
+    if settled_selection:
+        waiting = []
+        for role, number in bound:
+            retirement = _retirement(state, history, _slot(state, role), number, evidence)
+            if retirement is not None:
+                if retirement.outcome == Outcome.HOLD:
+                    return retirement
+                if retirement.step is not None:
+                    if host_ready or retirement.step.operation in (
+                        Operation.RECORD_REQUEST_COMPLETION, Operation.RESERVE_GENERATION,
+                        Operation.OPEN_MAPPING, Operation.PUBLISH_GENERATION,
+                    ):
+                        return retirement
+                else:
+                    waiting.append(retirement)
+        if not host_ready and all(_role_ready(slot) for slot in state.scratches):
+            if not _has(state, evidence, Check.OWNER_CLOSE):
+                return _hold("successor_owner_proof_required")
+            return _continue(state, "publish_readiness", replace(state, readiness=_readiness(state)))
+        if host_ready and waiting:
+            return waiting[0]
     if not host_ready:
-        # The owner can complete an already authorized close or publish a
-        # successor during the intentional mapping/readiness gap. This
-        # exception grants no supervisor write or fence-clear authority.
-        if (head is not None and head.kind == Phase.SELECTED
-                and history.fact("selected_settled") and container.authority == head.digest
-                and container.journal == head.digest and container.stage_marker == head.attempt
-                and history.fact("retirement_request") and not history.fact("retirement_ack")
-                and not history.fact("owner_disposition")):
-            retirement = _retirement(state, history, evidence)
-            if retirement is not None and retirement.reason in (
-                "record_request_completion", "successor_reserve_generation", "successor_open_mapping",
-                "successor_publish_generation", "publish_successor_readiness",
-            ):
-                return retirement
-            if retirement is not None and retirement.outcome == Outcome.HOLD:
-                return retirement
         return _hold("host_generation_not_ready")
+    if head is not None and head.kind in (Phase.PREPARED, Phase.STARTED):
+        for role, number in bound:
+            if not _finished(history, role):
+                retirement = _retirement(state, history, _slot(state, role), number, evidence)
+                if retirement is not None:
+                    return _hold("bound_scratch_requires_explicit_disposition"
+                                 if retirement.outcome == Outcome.HOLD else "unexpected_retirement_prefix")
+
     if history.canceled is not None:
         canceled = history.canceled
         if any(not _same_object(_directory(state, binding.role), binding)
@@ -825,30 +1148,23 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
     if head is None:
         if (container.authority is not None or container.journal is not None
                 or container.stage_marker is not None or container.retained_intent is not None
-                or state.request is not None):
+                or any(slot.request is not None for slot in state.scratches)):
             return _hold("custody_residue_without_attempt")
     else:
-        if head.kind not in (Phase.RELEASED, Phase.DEENROLLED):
-            number, bindings = _prepared(history, head.attempt).data
-            generation = _generation(state, number)
-            if (generation is None or generation.tainted or generation.retired_by == "restart"):
-                if not history.fact("owner_disposition"):
-                    return _hold("bound_scratch_requires_explicit_disposition")
-        decision = _projection(state, history, head, evidence)
-        if decision is not None:
-            return decision
-        if head.kind == Phase.PREPARED:
+        if head.kind in (Phase.SEALED, Phase.RELEASED, Phase.DEENROLLED) and not _closed_all(state, history):
+            return _hold("all_scratch_dispositions_required")
+        projection = _projection(state, history, head, evidence)
+        if projection is not None:
+            return projection
+        registration = history.fact("re_registration")
+        if head.kind == Phase.PREPARED or registration:
+            bindings = registration.data[1] if registration else head.data[1]
             for binding in bindings:
-                if binding not in history.registrations:
-                    if binding.role == "scratch" and state.current != number:
-                        # Owner disposal may close a generation before registration.
-                        if history.fact("owner_disposition"):
-                            continue
-                        return _hold("registration_generation_unavailable")
-                    return _nonce_step(state, head, binding)
+                if binding not in history.registrations and not _finished(history, binding.role):
+                    return _nonce_step(state, head.attempt, binding)
 
         if history.fact("retain_original") and not history.fact("original_retention_settled"):
-            if not _has(state, evidence, Check.CORRECTED):
+            if not _has(state, evidence, Check.RETAIN):
                 return _hold("retained_original_revalidation_required")
             if container.retained_intent is None:
                 return _continue(state, "project_retained_original_intent", replace(
@@ -858,48 +1174,43 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
             return _continue(state, "settle_retained_original_intent", _append(
                 state, "original_retention_settled", head.attempt, head.digest))
 
-        decision = _retirement(state, history, evidence)
-        if decision is not None:
-            return decision
-
     return Decision(Outcome.PROCEED, "settled_protocol_state")
 
 
 def may_serve(state: State, evidence: Evidence | None = None) -> bool:
+    """Ordinary admission at the currently observed live slot."""
     if reconcile(state, evidence).outcome != Outcome.PROCEED or state.enrollment is None:
         return False
     head = effective_phase(state)
     return state.enrollment.status == "active" and (head is None or head.kind == Phase.RELEASED)
 
 
-def _fresh_generation(state: State, after: int) -> bool:
-    current = _generation(state, state.current)
-    return (current is not None and current.number > after and not current.retired_by
-            and not current.tainted and state.mapping == current.number
-            and state.readiness == (state.boot, current.number)
-            and all(g.retired_by == "restart" and not g.tainted
-                    for g in state.generations[after + 1:current.number]))
-
-
 CHECKS = {
     Action.AUTHORIZE: Check.FIRST,
     Action.ENROLL: Check.FIRST,
     Action.PREPARE: Check.PREPARE,
+    Action.RESCIND: Check.ABANDON,
+    Action.READER: Check.READER,
     Action.IMAGE: Check.IMAGE,
     Action.START: Check.IMAGE,
     Action.WRITE: Check.WRITE,
-    Action.RETAIN_ORIGINAL: Check.CORRECTED,
+    Action.RETAIN_ORIGINAL: Check.RETAIN,
+    Action.EXCHANGE: Check.EXCHANGE,
     Action.ABANDON: Check.ABANDON,
     Action.FORWARD: Check.FORWARD,
     Action.CORRECTED: Check.CORRECTED,
     Action.REMOVE_PATHS: Check.REMOVE,
     Action.CLOSE: Check.OWNER_CLOSE,
     Action.DISPOSE: Check.DISPOSE,
+    Action.RESOLVE_UNBOUND: Check.DISPOSE,
     Action.RETIRE_IMAGE: Check.IMAGE_GONE,
     Action.ACCOUNT: Check.ACCOUNT,
     Action.RELEASE: Check.RELEASE,
     Action.DEENROLL: Check.TERMINAL,
+    Action.REREGISTER: Check.REREGISTER,
 }
+_ROLE_ACTIONS = frozenset((Action.REMOVE_PATHS, Action.REQUEST, Action.CLOSE, Action.ADOPT,
+                           Action.DISPOSE, Action.RESOLVE_UNBOUND))
 
 
 def _require(condition: bool, reason: str) -> None:
@@ -907,21 +1218,26 @@ def _require(condition: bool, reason: str) -> None:
         raise Refused(reason)
 
 
-def _begin(state: State, action: Action, evidence: Evidence | None) -> State:
+def _begin(state: State, action: Action, evidence: Evidence | None,
+           role: str | None, generation: int | None) -> State:
     check = CHECKS.get(action)
     _require(check is None or _has(state, evidence, check), "current_proof_required")
-    _require(_loss_or_restore(state) is None and state.policy_uncertain is None
-             and not state.booting, "durable_state_unverified")
+    _require(_loss_or_restore(state) is None and not state.policy_uncertain
+             and not state.policy_guard and not state.booting, "durable_state_unverified")
     assert state.ledger is not None
     history = _history(state.ledger)
     head = history.head
     if action == Action.AUTHORIZE:
-        _require(state.enrollment is None and not state.ledger.records
+        _require(state.enrollment is None and not state.ledger.records and _host_ready(state)
+                 and _persistent_ready(state)
                  and state.container.authority is None and state.container.journal is None
-                 and state.container.stage_marker is None
-                 and state.container.retained_intent is None and state.request is None,
+                 and state.container.stage_marker is None and state.container.retained_intent is None
+                 and not any(slot.request for slot in state.scratches),
                  "first_enrollment_known_absence_required")
         assert evidence is not None
+        _require(not any(g.tainted and g.number not in _resolved(state, slot.role)
+                         for slot in state.scratches for g in slot.generations),
+                 "unresolved_generation_taint")
         line = evidence.owner_line
         _require(line is not None and line.status == "pending" and bool(line.identity)
                  and line.instance == state.instance and line.ledger_path == state.ledger_path
@@ -931,76 +1247,124 @@ def _begin(state: State, action: Action, evidence: Evidence | None) -> State:
 
     decision = reconcile(state, evidence)
     if action == Action.ENROLL:
-        _require(decision.reason == "awaiting_explicit_first_enrollment", "pending_owner_line_required")
-        assert state.enrollment is not None
-        line = state.enrollment
-        _require(state.current is not None and state.mapping == state.current
-                 and state.readiness == (state.boot, state.current)
-                 and not state.generations[state.current].tainted
+        _require(decision.reason == "awaiting_explicit_first_enrollment" and _host_ready(state)
+                 and not any(g.tainted and g.number not in _resolved(state, slot.role)
+                             for slot in state.scratches for g in slot.generations)
                  and state.container.authority is None and state.container.journal is None
-                 and state.container.stage_marker is None
-                 and state.container.retained_intent is None and state.request is None,
-                 "enrollment_residue_or_host_uncertainty")
+                 and state.container.stage_marker is None and state.container.retained_intent is None
+                 and not any(slot.request for slot in state.scratches),
+                 "pending_owner_line_and_clean_host_required")
+        line = state.enrollment
+        assert line is not None
         return _append(state, "enrolled", 0, line.instance, line.identity,
                        line.ledger_path, line.authorization)
 
+    bound = dict(_bound(history))
+    if action == Action.RESOLVE_UNBOUND:
+        slot = _slot(state, role)
+        item = _generation(slot, generation)
+        _require(item is not None and item.tainted and bool(item.retired_by)
+                 and generation != bound.get(role) and generation not in _resolved(state, role),
+                 "retired_unbound_taint_required")
+        return _append(state, "unbound_disposition", 0, role, generation,
+                       _proof(state, evidence, Check.DISPOSE), policy=True)
+
+    _require(state.enrollment is not None and state.enrollment.status == "active",
+             "active_enrollment_required")
     if action == Action.RESCIND:
         _require(head is not None and head.kind == Phase.PREPARED
-                 and history.fact("prepared_settled") is None
-                 and history.canceled is None, "unsettled_prepared_required")
+                 and history.fact("prepared_settled") is None and history.canceled is None,
+                 "unsettled_prepared_required")
         previous = history.phases[-2].digest if len(history.phases) > 1 else None
         _require(state.container.authority == previous and state.container.stage_marker is None
                  and state.container.journal in (None, head.digest)
-                 and decision.outcome == Outcome.CONTINUE, "irreversible_or_unproved_preparation")
-        return _append(state, "rescission", head.attempt, head.digest)
+                 and decision.step is not None and decision.step.operation in (
+                     Operation.PROJECT_PREPARED_AUTHORITY, Operation.PROJECT_PREPARED_JOURNAL),
+                 "irreversible_or_unproved_preparation")
+        return _append(state, "rescission", head.attempt, head.digest,
+                       _proof(state, evidence, Check.ABANDON))
 
     if action == Action.DISPOSE:
-        _require(decision.reason == "bound_scratch_requires_explicit_disposition"
-                 and head is not None and state.enrollment is not None
-                 and state.enrollment.status == "active"
-                 and state.container.authority == head.digest
-                 and state.container.journal == head.digest
-                 and state.container.stage_marker == head.attempt,
-                 "exact_disposition_scope_required")
-        number, _ = _prepared(history, head.attempt).data
-        generation = _generation(state, number)
-        _require(generation is not None and generation.retired_by == "restart"
-                 and _fresh_generation(state, number), "retired_generation_and_ready_successor_required")
-        _require(head.kind != Phase.STARTED or history.fact("migration_started_settled") is not None,
-                 "started_phase_must_be_settled")
-        _require(head.kind != Phase.PREPARED or history.fact("prepared_settled") is not None,
-                 "prepared_phase_must_be_settled")
-        request = history.fact("retirement_request")
-        _require(state.request is None or (
-            request is not None and state.request == _request(request)),
-            "disposition_request_binding_mismatch")
-        return _append(state, "owner_disposition", head.attempt, number, generation.tainted,
+        slot = _slot(state, role)
+        number = bound.get(role)
+        item = _generation(slot, number)
+        settled = history.fact(head.kind + "_settled") if head else None
+        _require(head is not None and head.kind in (Phase.PREPARED, Phase.STARTED, Phase.SELECTED)
+                 and settled is not None and settled.data == (head.digest,) and _has_active_fences(state, head)
+                 and _allocation_check(state, history) is None and _host_ready(state)
+                 and _persistent_ready(state)
+                 and item is not None and (item.retired_by == "restart"
+                                           or item.tainted and bool(item.retired_by))
+                 and not _finished(history, role), "exact_disposition_scope_required")
+        request = history.scratch_fact("retirement_request", role)
+        _require(slot.request is None or request is not None and slot.request == _request(request),
+                 "disposition_request_binding_mismatch")
+        return _append(state, "owner_disposition", head.attempt, role, number, item.tainted,
                        request.digest if request else "", _proof(state, evidence, Check.DISPOSE))
 
-    _require(decision.outcome == Outcome.PROCEED and state.enrollment is not None
-             and state.enrollment.status == "active", "protocol_not_settled")
+    if action == Action.REREGISTER:
+        _require(_released(state, history) and _closed_all(state, history) and not state.container.retained_intent
+                 and _host_ready(state) and decision.reason == "directory_continuity_unproved"
+                 and not any(g.tainted and g.number not in _resolved(state, slot.role)
+                             for slot in state.scratches for g in slot.generations),
+                 "fully_released_replacement_required")
+        assert head is not None and evidence is not None
+        previous = history.fact("re_registration")
+        if previous:
+            _require(all(b in history.registrations for b in previous.data[1]),
+                     "pending_re_registration")
+        original = dict((b.role, b) for b in _prepared(history, head.attempt).data[1])
+        replacements = {b.role: b for b in previous.data[1]} if previous else {}
+        changed = tuple(role for role in PERSISTENT_ROLES if not _same_object(
+            _directory(state, role), replacements.get(role, original[role])))
+        _require(bool(changed) and _allocation_check(state, history, replacing=changed) is None,
+                 "replacement_scope_unproved")
+        for binding in _bindings(state, evidence, history, changed, reuse=False):
+            replacements[binding.role] = binding
+        return _append(state, "re_registration", head.attempt, head.digest,
+                       tuple(replacements.values()), _proof(state, evidence, Check.REREGISTER))
+
+    if action == Action.EXCHANGE:
+        _require(head is not None and head.kind == Phase.STARTED and _has_active_fences(state, head)
+                 and history.fact("migration_started_settled") and history.fact("original_retention_settled")
+                 and not history.fact("exchange") and _host_ready(state) and _persistent_ready(state)
+                 and _allocation_check(state, history, moved=True) is None and not any(
+                     g.tainted and g.number not in _resolved(state, slot.role)
+                     for slot in state.scratches for g in slot.generations),
+                 "exact_synced_slot_move_required")
+        return _append(state, "exchange", head.attempt, head.digest,
+                       (("live", "stage"), ("stage", "live")), _proof(state, evidence, Check.EXCHANGE))
+
+    _require(decision.outcome == Outcome.PROCEED, "protocol_not_settled")
     if action == Action.PREPARE:
         _require(head is None or head.kind == Phase.RELEASED, "previous_attempt_not_released")
         _require(state.container.retained_intent is None, "retained_original_blocks_replacement")
         prior = [row for row in state.ledger.records if row.kind == Phase.PREPARED]
         attempt = prior[-1].attempt + 1 if prior else 1
-        _require(state.current is not None and not any(
-            row.data[0] == state.current for row in history.phases if row.kind == Phase.PREPARED),
-            "scratch_generation_already_bound")
+        current = _current_set(state.scratches)
+        previously_bound = {ref for row in history.phases if row.kind == Phase.PREPARED
+                            for ref in row.data[0]}
+        _require(not previously_bound.intersection(current), "scratch_generation_already_bound")
         assert evidence is not None
-        return _append(state, Phase.PREPARED, attempt, state.current, _bindings(state, evidence, history))
+        return _append(state, Phase.PREPARED, attempt, current, _bindings(
+            state, evidence, history, PERSISTENT_ROLES + tuple(slot.role for slot in state.scratches)))
 
     _require(head is not None, "attempt_required")
     attempt = head.attempt
+    available = not any(history.scratch_fact("owner_disposition", name) for name in bound)
     if action == Action.INVENTORY:
-        number, _ = _prepared(history, attempt).data
         _require(head.kind == Phase.PREPARED and history.fact("inventory") is None
-                 and state.current == number and history.fact("owner_disposition") is None,
+                 and _current_set(state.scratches) == _bound(history) and available,
                  "active_prepared_copy_plan_required")
-        return _append(state, "inventory", attempt, head.digest, number)
-    if action in (Action.IMAGE, Action.START):
+        return _append(state, "inventory", attempt, head.digest, _bound(history))
+    if action in (Action.READER, Action.IMAGE, Action.START):
         _require(head.kind == Phase.PREPARED and history.fact("inventory") is not None
-                 and history.fact("owner_disposition") is None, "prepared_inventory_required")
+                 and available, "prepared_inventory_required")
+        reader = history.fact("reader_authorized")
+        if action == Action.READER:
+            _require(reader is None, "reader_already_authorized")
+            return _append(state, "reader_authorized", attempt, head.digest, _proof(state, evidence, Check.READER))
+        _require(reader is not None, "capture_reader_authorization_required")
         image = history.fact("image")
         if action == Action.IMAGE:
             _require(image is None, "image_already_bound")
@@ -1009,14 +1373,13 @@ def _begin(state: State, action: Action, evidence: Evidence | None) -> State:
         return _append(state, Phase.STARTED, attempt, image.digest)
     if action == Action.WRITE:
         _require(head.kind == Phase.STARTED and history.fact("migration_write") is None
-                 and history.fact("owner_disposition") is None, "first_write_preconditions_missing")
+                 and available, "first_write_preconditions_missing")
         return _append(state, "migration_write", attempt, head.digest, _proof(state, evidence, Check.WRITE))
     if action == Action.RETAIN_ORIGINAL:
         _require(head.kind == Phase.STARTED and history.fact("migration_write") is not None
                  and state.container.retained_intent is None and history.fact("retain_original") is None,
                  "failed_original_not_established")
-        return _append(state, "retain_original", attempt, head.digest,
-                       _proof(state, evidence, Check.CORRECTED))
+        return _append(state, "retain_original", attempt, head.digest, _proof(state, evidence, Check.RETAIN))
     if action in (Action.ABANDON, Action.FORWARD, Action.CORRECTED):
         if action == Action.ABANDON:
             _require(head.kind == Phase.PREPARED and not history.fact("migration_write"),
@@ -1024,53 +1387,27 @@ def _begin(state: State, action: Action, evidence: Evidence | None) -> State:
         else:
             _require(head.kind == Phase.STARTED and history.fact("migration_write") is not None,
                      "migration_result_unproved")
+        corrected = action == Action.CORRECTED
         _require(history.fact(Phase.SELECTED) is None
-                 and bool(history.fact("original_retention_settled")) == (action == Action.CORRECTED)
-                 and state.container.retained_intent == (attempt if action == Action.CORRECTED else None),
+                 and bool(history.fact("exchange")) == corrected
+                 and bool(history.fact("original_retention_settled")) == corrected
+                 and state.container.retained_intent == (attempt if corrected else None),
                  "selection_or_retained_intent_conflict")
         assert check is not None
         return _append(state, Phase.SELECTED, attempt, check.value,
-                       "stage" if action == Action.CORRECTED else "live", head.digest, _proof(state, evidence, check))
-    number, _ = _prepared(history, attempt).data
-    if action == Action.REMOVE_PATHS:
-        _require(head.kind == Phase.SELECTED and history.fact("scratch_paths_removed") is None
-                 and history.fact("owner_disposition") is None and state.current == number,
-                 "selected_bound_scratch_required")
-        return _append(state, "scratch_paths_removed", attempt, number, head.digest,
-                       _proof(state, evidence, Check.REMOVE))
-    if action == Action.REQUEST:
-        removal = history.fact("scratch_paths_removed")
-        _require(head.kind == Phase.SELECTED and removal is not None
-                 and history.fact("retirement_request") is None
-                 and history.fact("owner_disposition") is None and state.current == number,
-                 "verified_removal_required")
-        return _append(state, "retirement_request", attempt, f"{state.enrollment.identity}/request-{attempt}",
-                       state.enrollment.identity, attempt, "scratch", number, removal.digest)
-    if action == Action.CLOSE:
-        _require(decision.reason == "awaiting_explicit_owner_close" and state.request is not None
-                 and state.mapping == number, "exact_current_request_required")
-        generation = _generation(state, number)
-        assert generation is not None
-        return _set_generation(state, replace(generation, close_request=state.request.identity))
-    if action == Action.ADOPT:
-        _require(decision.reason == "awaiting_explicit_successor_adoption"
-                 and state.request is not None and state.request.generation == number
-                 and _fresh_generation(state, number), "proved_unretired_successor_required")
-        completion = next(c for c in state.completions if c.request == state.request)
-        return _append(state, "retirement_ack", attempt, state.request.identity, number,
-                       state.current, completion.boot)
+                       "stage" if corrected else "live", head.digest, _proof(state, evidence, check))
+    if action in _ROLE_ACTIONS:
+        return _begin_retirement(state, history, _slot(state, role), bound.get(role), action, evidence)
     if action == Action.RETIRE_IMAGE:
         _require(head.kind == Phase.SELECTED and history.fact("image_retired") is None,
                  "selected_image_disposition_required")
         return _append(state, "image_retired", attempt, head.digest, _proof(state, evidence, Check.IMAGE_GONE))
     if action == Action.SEAL:
         _require(head.kind == Phase.SELECTED and history.fact("image_retired") is not None
-                 and (history.fact("retirement_ack") or history.fact("owner_disposition"))
-                 and state.request is None, "terminal_copy_or_key_disposition_unproved")
+                 and _closed_all(state, history), "terminal_copy_or_key_disposition_unproved")
         return _append(state, Phase.SEALED, attempt, head.digest)
     if action == Action.ACCOUNT:
-        _require(head.kind == Phase.SEALED and history.fact("accounted") is None,
-                 "settled_seal_required")
+        _require(head.kind == Phase.SEALED and history.fact("accounted") is None, "settled_seal_required")
         selection = history.fact(Phase.SELECTED)
         assert selection is not None
         mode = "read_only_projection" if selection.data[0] == Check.ABANDON else "terminal_mirror"
@@ -1078,84 +1415,113 @@ def _begin(state: State, action: Action, evidence: Evidence | None) -> State:
     if action == Action.RELEASE:
         accounting = history.fact("accounted")
         _require(head.kind == Phase.SEALED and accounting is not None
-                 and state.container.journal == head.digest and state.container.stage_marker == attempt,
+                 and _has_active_fences(state, head) and _closed_all(state, history),
                  "release_preconditions_missing")
         return _append(state, Phase.RELEASED, attempt, head.digest, accounting.digest,
                        _proof(state, evidence, Check.RELEASE))
     if action == Action.DEENROLL:
-        _require(head.kind == Phase.RELEASED and state.container.retained_intent is None,
+        _require(_released(state, history) and state.container.retained_intent is None,
                  "terminal_disposition_unproved")
         return _append(state, Phase.DEENROLLED, attempt, head.digest, _proof(state, evidence, Check.TERMINAL))
     raise Refused("unknown_action")
 
 
-def begin(state: State, action: Action, evidence: Evidence | None = None) -> Step:
-    """Plan one explicitly requested commit. Reconcile never invents a request."""
-    return Step(action.value, state, _begin(state, action, evidence))
+def _begin_retirement(state: State, history: History, slot: Scratch, number: int | None,
+                      action: Action, evidence: Evidence | None) -> State:
+    head = history.head
+    assert head is not None
+    attempt, role = head.attempt, slot.role
+    _require(head.kind == Phase.SELECTED and number is not None and not _finished(history, role),
+             "selected_bound_scratch_required")
+    removal = history.scratch_fact("scratch_paths_removed", role)
+    if action == Action.REMOVE_PATHS:
+        _require(removal is None and slot.current == number, "selected_bound_scratch_required")
+        return _append(state, "scratch_paths_removed", attempt, role, number, head.digest,
+                       _proof(state, evidence, Check.REMOVE))
+    if action == Action.REQUEST:
+        authorization = history.scratch_fact("retirement_request", role)
+        _require(removal is not None and authorization is None and slot.current == number,
+                 "verified_removal_required")
+        assert evidence is not None and state.enrollment is not None
+        identity = next((identity for name, identity in evidence.request_ids if name == role), "")
+        _require(bool(identity) and not any(row.kind == "retirement_request" and row.data[1] == identity
+                                            for row in state.ledger.records), "fresh_request_identity_required")
+        return _append(state, "retirement_request", attempt, role, identity,
+                       state.enrollment.identity, attempt, role, number, removal.digest)
+    decision = _retirement(state, history, slot, number, evidence)
+    if action == Action.CLOSE:
+        _require(decision is not None and decision.reason == "awaiting_explicit_owner_close"
+                 and slot.request is not None and slot.mapping == number, "exact_current_request_required")
+        generation = _generation(slot, number)
+        assert generation is not None
+        after = _set_generation(slot, replace(generation, close_request=slot.request.identity))
+        return _put_slot(state, replace(after, close_intents=(*after.close_intents,
+                                                              (number, slot.request.identity))))
+    if action == Action.ADOPT:
+        _require(decision is not None and decision.reason == "awaiting_explicit_successor_adoption"
+                 and slot.request is not None and slot.request.generation == number
+                 and _fresh_generation(slot, number, state.boot, state.readiness, _resolved(state, role)),
+                 "proved_unretired_successor_required")
+        completion = next(c for c in slot.completions if c.request == slot.request)
+        return _append(state, "retirement_ack", attempt, role, slot.request.identity, number,
+                       slot.current, completion.boot)
+    raise Refused("unknown_retirement_action")
+
+
+def begin(state: State, action: Action, evidence: Evidence | None = None, *, actor: Actor,
+          role: str | None = None, generation: int | None = None) -> Step:
+    """Plan one explicit action under its actor's authority on this observation."""
+    _require(isinstance(action, Action) and isinstance(actor, Actor), "unknown_action_or_actor")
+    _require((actor == Actor.OWNER_TOOL) == (action in _OWNER_OPERATIONS), "wrong_actor")
+    _require((role is not None) == (action in _ROLE_ACTIONS)
+             and (generation is not None) == (action == Action.RESOLVE_UNBOUND), "wrong_action_scope")
+    return _step(state, action.value, _begin(state, action, evidence, role, generation), role)
 
 
 def process_crash(state: State) -> State:
-    """A process crash loses plans, evidence and leases, never a durable row."""
-    return state
+    """Forget descriptor-scoped sync results; the caller also discards proof and plans."""
+    return replace(state, nonce_sync=None) if state.nonce_sync is not None else state
 
 
-def host_restart(state: State) -> State:
-    """Close every scratch mapping. Boot reconciliation never reopens its key."""
-    return replace(state, mapping=None, scratch=None, boot=state.boot + 1,
-                   readiness=None, booting=True)
+def host_restart(state: State, boot: BootId) -> State:
+    """Observe a new boot and all mappings absent; never reopen an old key."""
+    _require(boot != state.boot, "fresh_boot_identity_required")
+    return replace(process_crash(state), scratches=tuple(
+        replace(slot, mapping=None, directory=None) for slot in state.scratches),
+        boot=boot, readiness=None, booting=True)
 
 
 def restore_container(state: State, snapshot: Container) -> State:
-    """Replace only the instance container; external ledger and manifest survive."""
+    """Observe replacement of only the instance container."""
     if state.restore_rule == RestoreRule.VIA_TOOL:
-        if not state.restore_events or state.restore_serial != len(state.restore_events):
-            raise Refused("restore_event_must_precede_backing_change")
-    return replace(state, container=snapshot)
+        _require(bool(state.restore_events) and state.restore_serial == len(state.restore_events),
+                 "restore_event_must_precede_backing_change")
+    return replace(process_crash(state), container=snapshot)
 
 
-def record_restore(state: State, event: str) -> Step:
-    _require(state.restore_rule == RestoreRule.VIA_TOOL and bool(event)
+def record_restore(state: State, event: str, *, actor: Actor) -> Step:
+    _require(actor == Actor.OWNER_TOOL and state.restore_rule == RestoreRule.VIA_TOOL and bool(event)
              and event not in state.restore_events, "owner_restore_event_required")
-    return Step("record_owner_restore", state, replace(
+    return _step(state, "record_owner_restore", replace(
         state, restore_events=(*state.restore_events, event), restore_serial=state.restore_serial + 1))
 
 
-def directory_lost(state: State, role: str, *, reuse_inode: bool) -> State:
-    directory = _directory(state, role)
-    if directory is None:
-        raise Refused("directory_missing")
-    if reuse_inode:
-        return _put_directory(state, Directory(role, directory.object_id + "-replacement",
-                                               directory.inode, directory.filesystem, directory.protection,
-                                               directory.system_identifier))
-    if role == "scratch":
-        return replace(state, scratch=None)
-    return replace(state, container=replace(state.container, directories=tuple(
-        entry for entry in state.container.directories if entry.role != role)))
-
-
 def sampled_policy_violation(state: State) -> State:
-    _require(state.mapping is not None, "no_live_scratch_secret")
-    # The observation invalidates host authorization before a supervisor
-    # can act. Keeping that invalidation through crashes is an adapter duty.
-    return replace(state, policy_uncertain=state.mapping, readiness=None, policy_guard=True)
-
-
-def record_policy_taint(state: State) -> Step:
-    generation = _generation(state, state.policy_uncertain)
-    _require(generation is not None, "taint_generation_unverified")
-    after = _set_generation(state, replace(generation, tainted=True))
-    return Step("persist_host_policy_taint", state, replace(after, policy_uncertain=None, policy_guard=False))
-
+    """Observe a detector's fail-closed handoff; never edit owner readiness."""
+    live = tuple((slot.role, slot.mapping) for slot in state.scratches if slot.mapping is not None)
+    _require(bool(live), "no_live_scratch_secret")
+    affected = tuple(dict.fromkeys((*state.policy_uncertain, *live)))
+    return replace(process_crash(state), policy_uncertain=affected, policy_guard=True)
 
 
 def retirement_completion(state: State, request: Request,
-                          evidence: Evidence | None = None) -> Completion:
+                          evidence: Evidence | None = None, *, actor: Actor) -> Completion:
     """Re-report an already completed exact owner request without changing it."""
-    _require(_has(state, evidence, Check.OWNER_CLOSE) and _loss_or_restore(state) is None
-             and not state.policy_guard and state.enrollment is not None
+    _require(actor == Actor.OWNER_TOOL and _has(state, evidence, Check.OWNER_CLOSE)
+             and _loss_or_restore(state) is None and not state.policy_guard
+             and not state.policy_uncertain and state.enrollment is not None
              and request.enrollment == state.enrollment.identity, "request_recheck_required")
-    for completion in state.completions:
+    for completion in _slot(state, request.role).completions:
         if completion.request == request:
             return completion
     raise Refused("unknown_or_incomplete_retirement_request")

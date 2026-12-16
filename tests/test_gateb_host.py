@@ -1,9 +1,14 @@
 """Gate B host-helper witnesses. Fake trees substitute only host inputs."""
 
 import errno
+import fcntl
 import hashlib
 import os
 from pathlib import Path
+import json
+import shutil
+import signal
+import subprocess
 from types import SimpleNamespace
 import stat
 import struct
@@ -50,7 +55,7 @@ class HostTree(unittest.TestCase):
         self.mappers = {}
         self.loops = {}
         self.uuids = {}
-        rows = []
+        rows = ["format\t4\n"]
         ready = []
         for index, name in enumerate(gate.ALLOCATIONS):
             dm = self.paths.sys / f"devices/virtual/block/dm-{index}"
@@ -84,11 +89,12 @@ class HostTree(unittest.TestCase):
                 kind, luks, generation = "luks2", LUKS, 1
             else:
                 kind, luks, generation = "plain-ephemeral", "-", 2 if name == "verify" else 1
-            rows.append(f"cur\t{name}\t{generation}\t{kind}\t{luks}\t{fs_uuid(index)}\t{backing}\t8G\t{AT}\n")
+            rows.append(f"cur\t{name}\t{generation}\t{kind}\t{luks}\t{fs_uuid(index)}\t{backing}\t8G\t{AT}\tyes\tno\n")
             ready.append(f"{name} {generation} {fs_uuid(index)}\n")
-        rows.append(f"ret\tverify\t1\t{fs_uuid(80)}\t{AT}\tmapping-absent-key-never-persisted\n")
+        rows.append(f"ret\tverify\t1\t{fs_uuid(80)}\t{AT}\trestart\t-\tno\n")
         self.manifest_text = "".join(rows)
-        self.marker_text = BOOT + "\n" + "".join(ready)
+        self.marker_text = (f"{BOOT}\nmanifest-sha256 {hashlib.sha256(self.manifest_text.encode()).hexdigest()}\n"
+                            + "".join(ready))
         put(self.manifest_path, self.manifest_text)
         put(self.marker_path, self.marker_text)
         self.manifest_path.chmod(0o644)
@@ -98,6 +104,7 @@ class HostTree(unittest.TestCase):
         self.change_owner = None
         self.extra_links = {}
         self.ext4_reply = (16, 0)
+        self.inode_generation = 123
         self.enterContext(patch.object(gate, "_open_directory", side_effect=self.open_directory))
         self.enterContext(patch.object(gate, "_descriptor_stat", side_effect=self.directory_stat))
         self.enterContext(patch.object(gate, "_source_stat", side_effect=self.devices.__getitem__))
@@ -151,6 +158,11 @@ class HostTree(unittest.TestCase):
         return info
 
     def ext4_ioctl(self, fd, request, buffer):
+        if request == 0x80087601:
+            self.assertEqual(fd, self.fd)
+            self.assertEqual(len(buffer), 4)
+            buffer[:] = struct.pack("=I", self.inode_generation)
+            return 0
         self.assertEqual(request, 0x8008662C)
         self.assertEqual(struct.unpack_from("=II", buffer), (16, 0))
         buffer[:] = struct.pack("=II", *self.ext4_reply) + uuid.UUID(self.uuids[self.opened[fd]]).bytes
@@ -166,7 +178,7 @@ class HostTree(unittest.TestCase):
         self.assertEqual(first.identity, self.sample().identity)
         self.assertEqual(first.identity, gate.AllocationIdentity(
             "aid-1", fs_uuid(0), self.entry.protection, REAL_FSTAT(self.fd).st_ino,
-            hashlib.sha256(NONCE).hexdigest(),
+            gate.DirectoryObjectWitness("ext4-inode-generation", 123), hashlib.sha256(NONCE).hexdigest(),
         ))
         # Keep the filesystem, protection facts, inode and nonce. Re-enumerate the mapper and mount.
         dm = self.mappers["instance"]
@@ -190,6 +202,23 @@ class HostTree(unittest.TestCase):
         first = self.sample()
         (self.live / "nonce").write_bytes(bytes(reversed(NONCE)))
         self.assertNotEqual(first.identity, self.sample().identity)
+
+    def test_same_inode_and_nonce_different_directory_witness(self):
+        first = self.sample()
+        self.inode_generation += 1
+        second = self.sample()
+        self.assertEqual(first.identity.inode, second.identity.inode)
+        self.assertEqual(first.identity.nonce_digest, second.identity.nonce_digest)
+        self.assertNotEqual(first.identity, second.identity)
+
+    def test_missing_directory_witness_is_unknown(self):
+        def ioctl(fd, request, buffer):
+            if request == 0x80087601:
+                raise OSError(errno.ENOTTY, "missing provider")
+            return self.ext4_ioctl(fd, request, buffer)
+        self.ioctl.side_effect = ioctl
+        with self.assertRaisesRegex(gate.HostUnknown, "inode generation unavailable"):
+            self.sample()
 
     def test_unlinked_descriptor(self):
         self.extra_links[self.fd] = 0
@@ -286,11 +315,27 @@ class HostTree(unittest.TestCase):
         with self.assertRaisesRegex(gate.HostUnknown, "not visible"):
             self.sample()
 
-    def test_malformed_or_duplicate_unrelated_mountinfo_row(self):
-        for extra in ("123 9 253:1 / /other rw\n", self.mount_rows[-1]):
+    def test_unrelated_nsfs_and_unfamiliar_escapes_are_ignored(self):
+        for extra in (r"123 9 0:4 net:[4026532400] /run/netns/example rw - nsfs nsfs rw",
+                      r"124 9 0:5 /root\999 /other\999 rw - foreign other rw",
+                      self.mount_rows[-1].rstrip("\n")):
             with self.subTest(extra=extra):
-                put(self.mountinfo, "".join(self.mount_rows) + extra)
-                with self.assertRaises(gate.HostUnknown):
+                put(self.mountinfo, "".join(self.mount_rows) + extra + "\n")
+                self.sample()
+
+    def test_malformed_relevant_mountinfo_refuses(self):
+        for extra, message in (
+            (self.mount_rows[0], "duplicate mount ID"),
+            (self.mount_row("instance", 0, id_offset=400, target=self.live, root=r"/root\999"),
+             "invalid mount table escape"),
+            (f"400 9 253:0 / {mount_escape(self.live)} rw\n", "no separator"),
+            (self.mount_row("instance", 0, target=Path("/unrelated"), root="net:[4026532400]"),
+             "expected a canonical absolute path"),
+        ):
+            with self.subTest(extra=extra):
+                original = self.mount_rows[1:] if message.startswith("expected") else self.mount_rows
+                put(self.mountinfo, "".join(original) + extra)
+                with self.assertRaisesRegex(gate.HostUnknown, message):
                     self.sample()
 
     def test_stale_uuid_metadata_cannot_admit_reused_minor(self):
@@ -327,14 +372,23 @@ class HostTree(unittest.TestCase):
         with self.assertRaisesRegex(gate.HostUnknown, "unreadable"):
             self.sample()
 
-    def test_revision3_manifest(self):
+    def test_revision4_manifest(self):
         manifest = gate.read_manifest(self.paths)
         self.assertEqual([entry.name for entry in manifest.current], list(gate.ALLOCATIONS))
         self.assertEqual(manifest.current[0].size_gib, 8)
         self.assertEqual(manifest.current[1].protection.generation, 2)
         self.assertEqual(manifest.retired, (gate.RetiredGeneration(
-            "verify", 1, fs_uuid(80), AT, "mapping-absent-key-never-persisted",
+            "verify", 1, fs_uuid(80), AT, "restart",
         ),))
+        self.assertEqual(manifest.revision, 4)
+        self.assertTrue(all(entry.preallocated for entry in manifest.current))
+
+    def test_revision3_manifest_readable_but_cannot_authorize_readiness(self):
+        legacy = self.manifest_text.removeprefix("format\t4\n").replace("\tyes\tno\n", "\n")
+        put(self.manifest_path, legacy.replace("\trestart\t-\tno", "\tmapping-absent-key-never-persisted"))
+        self.assertEqual(gate.read_manifest(self.paths).revision, 3)
+        with self.assertRaisesRegex(gate.HostUnknown, "revision 4 required"):
+            gate.check_readiness(self.paths)
 
     def test_malformed_manifest_table(self):
         valid = self.manifest_text
@@ -349,7 +403,12 @@ class HostTree(unittest.TestCase):
             "date": valid.replace("2026-12-16", "2026-02-30", 1),
             "duplicate UUID": valid.replace(fs_uuid(0), fs_uuid(1), 1),
             "no successor": valid.replace("cur\tverify\t2", "cur\tverify\t1", 1),
-            "unknown retirement reason": valid.replace("mapping-absent-key-never-persisted", "unknown"),
+            "unknown retirement reason": valid.replace("restart", "unknown"),
+            "unknown preallocation": valid.replace("\tyes\tno\n", "\tmaybe\tno\n", 1),
+            "bad restore sequence": valid + f"restore\t2\tinstance\t{BOOT}\n",
+            "rekey without completion": valid.replace("restart\t-", "rekey\trequest"),
+            "orphan completion": valid + f"done\trequest\tenrollment\tattempt\tverify\t1\t{fs_uuid(80)}"
+                                         f"\t{'a' * 64}\t{BOOT}\n",
             "truncated line": valid.rstrip("\n"),
         }
         for case, data in cases.items():
@@ -372,6 +431,24 @@ class HostTree(unittest.TestCase):
         self.assertEqual([o.filesystem_uuid for o in observations], list(self.uuids.values()))
         self.assertEqual([o.protection.kind for o in observations], ["luks2"] + ["plain-ephemeral"] * 3)
         self.assertEqual([o.mount_id for o in observations], [100, 101, 102, 103])
+
+    def test_restore_and_preallocation_hold_even_with_matching_marker(self):
+        for changed, reason in (
+            (self.manifest_text + f"restore\t1\tinstance\t{BOOT}\n", "restore hold"),
+            (self.manifest_text.replace("\tyes\tno\n", "\tno\tno\n", 1), "unverified preallocation"),
+            (self.manifest_text.replace("\tyes\tno\n", "\tyes\tyes\n", 1), "tainted current generation"),
+        ):
+            with self.subTest(reason=reason):
+                put(self.manifest_path, changed)
+                put(self.marker_path, self.marker_text.replace(
+                    hashlib.sha256(self.manifest_text.encode()).hexdigest(), hashlib.sha256(changed.encode()).hexdigest()))
+                with self.assertRaisesRegex(gate.HostUnknown, reason):
+                    gate.check_readiness(self.paths)
+
+    def test_manifest_change_with_same_generations_refuses_old_marker(self):
+        put(self.manifest_path, self.manifest_text.replace(AT, "2026-12-17T12:00:00Z", 1))
+        with self.assertRaisesRegex(gate.HostUnknown, "manifest digest differs"):
+            gate.check_readiness(self.paths)
 
     def test_stale_boot_marker(self):
         put(self.marker_path, self.marker_text.replace(BOOT, fs_uuid(80), 1))
@@ -427,7 +504,7 @@ class MemoryPolicy(unittest.TestCase):
             "resume": put(self.paths.sys / "power/resume", "0:0\n"),
             "hibernation": put(self.paths.sys / "power/state", "freeze mem\n"),
             "crash_kernel": put(self.paths.sys / "kernel/kexec_crash_loaded", "0\n"),
-            "core_pattern": put(self.paths.proc / "sys/kernel/core_pattern", " |filename\n"),
+            "core_pattern": put(self.paths.proc / "sys/kernel/core_pattern", "core.%p\n"),
         }
         self.prctl = self.enterContext(patch.object(gate.ctypes, "CDLL")).return_value.prctl
         self.prctl.return_value = 0
@@ -465,6 +542,19 @@ class MemoryPolicy(unittest.TestCase):
                 self.limits.return_value = limits
                 self.assertEqual(gate.sample_memory_policy(self.paths)["core_limit"], gate.Status.VIOLATION)
 
+    def test_core_pattern_file_counterfactuals(self):
+        for pattern in ("|/usr/share/apport/apport %p", "@/run/core.sock", "@@/run/core.sock",
+                        " |pipe", "", " /var/core", "core.%z", "/", "coré", "dir\tcore"):
+            with self.subTest(pattern=pattern):
+                put(self.inputs["core_pattern"], pattern + "\n")
+                self.assertEqual(gate.sample_memory_policy(self.paths)["core_pattern"], gate.Status.VIOLATION)
+        for pattern in ("core", "/var/core/core.%p.%t", "./core.%%"):
+            with self.subTest(pattern=pattern):
+                put(self.inputs["core_pattern"], pattern + "\n")
+                self.assertEqual(gate.sample_memory_policy(self.paths)["core_pattern"], gate.Status.OK)
+        self.inputs["core_pattern"].write_bytes(b"core\xff\n")
+        self.assertEqual(gate.sample_memory_policy(self.paths)["core_pattern"], gate.Status.VIOLATION)
+
     def test_malformed_and_missing_policy_inputs(self):
         header = "Filename\tType\tSize\tUsed\tPriority\n"
         for name, value in {
@@ -472,7 +562,7 @@ class MemoryPolicy(unittest.TestCase):
             "resume": "０:０\n",
             "hibernation": "freeze disk\n",
             "crash_kernel": "2\n",
-            "core_pattern": "\n",
+            "core_pattern": "core\ntruncated",
         }.items():
             with self.subTest(check=name):
                 put(self.inputs[name], value)
@@ -517,3 +607,409 @@ class Capacity(unittest.TestCase):
                     writer(fd)
                 self.assertEqual(failure.exception.errno, errno.ENOSPC)
                 self.assertNotIsInstance(failure.exception, gate.CapacityBoundExceeded)
+
+
+# These command shims model device and mount observations as ordinary text.
+# The real script owns its lock, control records, fsyncs, and recovery decisions.
+OWNER_SHIM = r"""#!/usr/bin/python3
+import fcntl
+import json
+import os
+from pathlib import Path
+import resource
+import shutil
+import sys
+
+assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
+root = Path(os.environ["UPMS_STUB_ROOT"])
+program = Path(sys.argv[0]).name
+args = sys.argv[1:]
+fd = os.open(root / "run/upms-luks/lifecycle.lock", os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    pass
+else:
+    sys.exit("owner did not hold the host-wide lock")
+finally:
+    os.close(fd)
+with (root / "commands").open("a") as out:
+    out.write(program + " " + args[0] + "\n")
+
+def put(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value)
+
+mapper = root / "dev/mapper"
+sys_block = root / "sys/block"
+sys_devices = root / "sys/dev/block"
+mounts = root / "mounts.json"
+rows = json.loads(mounts.read_text()) if mounts.exists() else []
+
+if program == "cryptsetup":
+    sub = args[0]
+    if sub in {"luksUUID", "isLuks", "luksFormat"}:
+        header = root / "instance.luks"
+        if sub == "luksUUID":
+            print(header.read_text())
+        elif sub == "isLuks":
+            sys.exit(0 if header.exists() else 1)
+        else:
+            assert not header.exists()
+            put(header, args[args.index("--uuid") + 1])
+    elif sub == "open":
+        backing, name = args[-2:]
+        index = ("upms-instance", "upms-verify", "upms-decompress", "upms-diag").index(name)
+        device, loop_device = f"253:{index}", f"7:{index}"
+        dm = sys_block / f"dm-{index}"
+        loop = sys_block / f"loop{index}"
+        assert not dm.exists()
+        assert not (mapper / name).exists()
+        if index == 0:
+            assert args[args.index("--key-file") + 1] == str(root / "etc/upms-luks/instance.key")
+            prefix = "CRYPT-LUKS2-" + (root / "instance.luks").read_text().replace("-", "")
+            persisted = root / "instance.fs"
+            if persisted.exists():
+                put(dm / "fs", persisted.read_text())
+        else:
+            assert args[args.index("--key-file") + 1] == "/dev/urandom"
+            assert args[args.index("--keyfile-size") + 1] == "64"
+            assert args[args.index("--cipher") + 1] == "aes-xts-plain64"
+            prefix = "CRYPT-PLAIN"
+        put(dm / "dm/name", name)
+        put(dm / "dm/uuid", prefix + "-" + name)
+        put(dm / "dev", device)
+        put(loop / "dev", loop_device)
+        put(loop / "loop/backing_file", backing + "\n")
+        put(loop / "loop/offset", "0\n")
+        put(loop / "loop/sizelimit", "0\n")
+        (dm / "slaves").mkdir()
+        (dm / "slaves" / loop.name).symlink_to(loop)
+        sys_devices.mkdir(parents=True, exist_ok=True)
+        (sys_devices / device).symlink_to(dm)
+        (sys_devices / loop_device).symlink_to(loop)
+        put(mapper / name, device)
+    elif sub == "close":
+        path = mapper / args[1]
+        device = path.read_text()
+        assert not any(row["maj:min"] == device for row in rows)
+        minor = device.split(":")[1]
+        shutil.rmtree((sys_devices / device).resolve())
+        shutil.rmtree((sys_devices / ("7:" + minor)).resolve())
+        (sys_devices / device).unlink()
+        (sys_devices / ("7:" + minor)).unlink()
+        path.unlink()
+    else:
+        raise AssertionError(args)
+elif program == "findmnt":
+    print(json.dumps({"filesystems": rows}))
+elif program == "fallocate":
+    with open(args[-1], "r+b") as stream:
+        stream.write(bytes(int(args[1].rstrip("G")) * 4096))
+elif program in {"blkid", "mkfs.ext4", "e2fsck"}:
+    path = Path(args[-1])
+    fs = (sys_devices / path.read_text()) / "fs"
+    if program == "blkid":
+        if not fs.exists():
+            sys.exit(2)
+        print("UUID=" + fs.read_text() + "\nTYPE=ext4")
+    elif program == "mkfs.ext4":
+        value = args[args.index("-U") + 1]
+        assert not fs.exists()
+        put(fs, value)
+        if path.name == "upms-instance":
+            put(root / "instance.fs", value)
+    else:
+        assert fs.exists()
+elif program == "mount":
+    source, target = args[-2:]
+    assert not any(row["target"] == target for row in rows)
+    rows.append({"target": target, "source": source, "fsroot": "/", "fstype": "ext4",
+                 "maj:min": Path(source).read_text()})
+    mounts.write_text(json.dumps(rows))
+elif program == "umount":
+    assert any(row["target"] == args[0] for row in rows)
+    mounts.write_text(json.dumps([row for row in rows if row["target"] != args[0]]))
+    Path(args[0]).chmod(0o755)
+elif program == "systemctl":
+    assert args[0] in {"daemon-reload", "enable"}
+    if args[0] == "enable":
+        put(root / "unit-enabled", "yes")
+else:
+    raise AssertionError(program)
+"""
+
+
+@unittest.skipIf(os.geteuid() == 0, "owner tool stub requires an unprivileged user")
+class OwnerTool(unittest.TestCase):
+    COMMANDS = ("cryptsetup", "findmnt", "fallocate", "blkid", "mkfs.ext4", "e2fsck", "mount", "umount", "systemctl")
+    SCRIPT = Path(__file__).resolve().parents[1] / "ops-draft/upms-luks.sh"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="upms-luks-test-", dir="/tmp")))
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shim = put(self.root / "shims/driver", OWNER_SHIM)
+        shim.chmod(0o700)
+        for command in self.COMMANDS:
+            (shim.parent / command).symlink_to(shim.name)
+        self.boot_path = put(self.root / "proc/sys/kernel/random/boot_id", BOOT + "\n")
+        self.pattern = put(self.root / "proc/sys/kernel/core_pattern", "core.%p\n")
+        put(self.root / "proc/swaps", "Filename Type Size Used Priority\n")
+        put(self.root / "sys/power/state", "freeze mem\n")
+        put(self.root / "sys/power/resume", "0:0\n")
+        put(self.root / "sys/kernel/kexec_crash_loaded", "0\n")
+        self.ready = self.root / "run/upms-luks/ready"
+        self.manifest = self.root / "etc/upms-luks.d/manifest.tsv"
+        self.state = self.root / "etc/upms-luks/owner-v4.json"
+        self.trace = self.root / "trace"
+
+    def invoke(self, *args, status=0, kill=None, occurrence=1):
+        if kill:
+            put(self.root / "kill", f"{kill} {occurrence}\n")
+        result = subprocess.run(["/bin/bash", self.SCRIPT, "--stub", self.root, *args],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, status, (args, kill, result.stdout, result.stderr))
+        if kill:
+            self.assertFalse((self.root / "kill").exists())
+        return result
+
+    def snapshot(self):
+        snapshot = self.scratch / "snapshot"
+        shutil.copytree(self.root, snapshot, symlinks=True)
+        self.addCleanup(shutil.rmtree, snapshot, True)
+        return snapshot
+
+    def reset(self, snapshot):
+        shutil.rmtree(self.root)
+        shutil.copytree(snapshot, self.root, symlinks=True)
+
+    def settled(self):
+        manifest = gate.parse_manifest(self.manifest.read_bytes())
+        boot, digest, marked = gate._marker(self.ready.read_bytes())
+        self.assertEqual(boot, self.boot_path.read_text().strip())
+        self.assertEqual(digest, hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+        self.assertEqual({entry.name for entry in manifest.current}, set(gate.ALLOCATIONS))
+        self.assertTrue(all(entry.preallocated for entry in manifest.current))
+        self.assertEqual(marked, {entry.name: (entry.protection.generation, entry.filesystem_uuid)
+                                  for entry in manifest.current})
+        self.assertTrue((self.root / "unit-enabled").exists())
+        return manifest
+
+    def write_request(self, generation, request="req-1"):
+        fields = (request, "enrollment", "attempt", generation.name, str(generation.protection.generation),
+                  generation.filesystem_uuid, "a" * 64)
+        path = put(self.root / f"requests/{request}.tsv", "\t".join(fields) + "\n")
+        path.chmod(0o600)
+        return path
+
+    def change_boot(self, *, survive=False, index=80):
+        # Preserve the kernel topology optionally to exercise the owner's
+        # explicit close pass. Normally reboot removes all simulated mappings.
+        put(self.boot_path, fs_uuid(index) + "\n")
+        if not survive:
+            for path in ("sys/block", "sys/dev/block", "dev/mapper"):
+                shutil.rmtree(self.root / path, ignore_errors=True)
+            (self.root / "mounts.json").unlink(missing_ok=True)
+            for target in (self.root / "mnt/upms").iterdir():
+                target.chmod(0o755)
+        self.ready.unlink(missing_ok=True)
+
+    def points(self):
+        seen = {}
+        for point in self.trace.read_text().splitlines():
+            seen[point] = seen.get(point, 0) + 1
+            yield point, seen[point]
+
+    def resume_setup(self):
+        state = json.loads(self.state.read_text())
+        if state.get("policy_sample"):
+            self.invoke("setup", status=1)
+            self.change_boot()
+        self.invoke("setup")
+        self.settled()
+
+    def test_setup_kill_and_resume_at_every_checkpoint(self):
+        snapshot = self.snapshot()
+        self.invoke("setup")
+        self.settled()
+        points = list(self.points())
+        for point, occurrence in points:
+            with self.subTest(point=point, occurrence=occurrence):
+                self.reset(snapshot)
+                self.invoke("setup", kill=point, occurrence=occurrence, status=-signal.SIGKILL)
+                if point != "ready":
+                    self.assertFalse(self.ready.exists())
+                self.resume_setup()
+        print(f"owner stub setup kill placements: {len(points)}", flush=True)
+
+    def test_boot_kill_and_resume_at_every_checkpoint(self):
+        self.invoke("setup")
+        previous = {entry.name: entry for entry in self.settled().current}
+        self.change_boot(survive=True)
+        self.trace.unlink()
+        snapshot = self.snapshot()
+        self.invoke("open")
+        points = list(self.points())
+        for point, occurrence in points:
+            with self.subTest(point=point, occurrence=occurrence):
+                self.reset(snapshot)
+                self.invoke("open", kill=point, occurrence=occurrence, status=-signal.SIGKILL)
+                if point != "ready":
+                    self.assertFalse(self.ready.exists())
+                if json.loads(self.state.read_text()).get("policy_sample"):
+                    self.invoke("open", status=1)
+                    self.change_boot(index=81)
+                self.invoke("open")
+                after = self.settled()
+                self.assertEqual(next(entry for entry in after.current if entry.name == "instance"), previous["instance"])
+                for name in gate.ALLOCATIONS[1:]:
+                    old = previous[name]
+                    retired = next(entry for entry in after.retired if entry.filesystem_uuid == old.filesystem_uuid)
+                    self.assertEqual((retired.reason, retired.request_id), ("restart", None))
+                    self.assertNotEqual(next(entry.filesystem_uuid for entry in after.current if entry.name == name),
+                                        old.filesystem_uuid)
+        print(f"owner stub boot kill placements: {len(points)}", flush=True)
+
+    def test_request_kill_and_retry_at_every_checkpoint(self):
+        self.invoke("setup")
+        previous = next(entry for entry in self.settled().current if entry.name == "verify")
+        request = self.write_request(previous)
+        self.trace.unlink()
+        snapshot = self.snapshot()
+        self.invoke("rekey", "req-1")
+        points = list(self.points())
+        for point, occurrence in points:
+            with self.subTest(point=point, occurrence=occurrence):
+                self.reset(snapshot)
+                self.invoke("rekey", "req-1", kill=point, occurrence=occurrence, status=-signal.SIGKILL)
+                if point != "ready":
+                    self.assertFalse(self.ready.exists())
+                policy_gap = json.loads(self.state.read_text()).get("policy_sample")
+                if point == "request-closed" or policy_gap:
+                    refusal = self.invoke("open" if policy_gap else "rekey",
+                                          *(() if policy_gap else ("req-1",)), status=1)
+                    self.assertIn("held:", refusal.stderr)
+                    self.assertFalse(self.ready.exists())
+                    self.change_boot()
+                    self.invoke("open")
+                    manifest = self.settled()
+                    if point == "request-closed":
+                        self.assertFalse(manifest.completions)
+                        self.assertEqual(manifest.retired[0].reason, "restart")
+                else:
+                    completed = json.loads(self.invoke("rekey", "req-1").stdout)
+                    self.assertEqual(completed["fields"][5], previous.filesystem_uuid)
+                    if not self.ready.exists():
+                        self.invoke("open")
+                    manifest = self.settled()
+                    self.assertEqual(manifest.completions[0].request_id, "req-1")
+                    self.assertTrue(request.exists())
+                    before = self.state.read_bytes(), self.ready.read_bytes(), self.manifest.read_bytes()
+                    self.invoke("rekey", "req-1")
+                    self.assertEqual(before, (self.state.read_bytes(), self.ready.read_bytes(), self.manifest.read_bytes()))
+        print(f"owner stub retirement kill placements: {len(points)}", flush=True)
+
+    def test_repeated_recovery_kills_and_reboot_during_boot(self):
+        self.invoke("setup")
+        verify = next(entry for entry in self.settled().current if entry.name == "verify")
+        self.write_request(verify)
+        self.invoke("rekey", "req-1", kill="request-unmounted", status=-signal.SIGKILL)
+        self.invoke("rekey", "req-1", kill="close-receipt", status=-signal.SIGKILL)
+        self.invoke("rekey", "req-1", kill="mounted-verify", status=-signal.SIGKILL)
+        self.invoke("rekey", "req-1")
+        self.change_boot(index=81)
+        self.invoke("open", kill="open-intent-verify", status=-signal.SIGKILL)
+        reserved = json.loads(self.state.read_text())["volumes"]["verify"][-1]["fs"]
+        self.change_boot(index=82)
+        self.invoke("open", kill="boot-retire-verify", status=-signal.SIGKILL)
+        self.invoke("open")
+        manifest = self.settled()
+        self.assertIn((reserved, "restart"), {(entry.filesystem_uuid, entry.reason) for entry in manifest.retired})
+        self.assertEqual(len(manifest.completions), 1)
+
+    def test_wrong_generation_request_and_restore_refuse(self):
+        self.invoke("setup")
+        current = {entry.name: entry for entry in self.settled().current}
+        req = self.write_request(current["verify"])
+        original = req.read_text()
+        fs = self.root / "sys/block/dm-1/fs"
+        put(fs, fs_uuid(85))
+        self.assertIn("unverified", self.invoke("rekey", "req-1", status=1).stderr)
+        put(fs, current["verify"].filesystem_uuid)
+        put(req, original.replace("req-1", "req-2"))
+        self.assertIn("invalid", self.invoke("rekey", "req-1", status=1).stderr)
+        put(req, original.replace("\t1\t", "\t2\t"))
+        self.assertIn("actual current generation", self.invoke("rekey", "req-1", status=1).stderr)
+        put(req, original)
+        self.invoke("rekey", "req-1", kill="close-intent", status=-signal.SIGKILL)
+        put(req, original.replace("attempt", "other-attempt"))
+        self.assertIn("changed request", self.invoke("rekey", "req-1", status=1).stderr)
+        put(req, original)
+        put(fs, fs_uuid(85))
+        self.assertIn("before close", self.invoke("rekey", "req-1", status=1).stderr)
+        put(fs, current["verify"].filesystem_uuid)
+        self.invoke("rekey", "req-1")
+        req.unlink()
+        self.invoke("rekey", "req-1")
+        for operation in ("close", "destroy"):
+            self.assertIn("held:", self.invoke(operation, status=1).stderr)
+        self.settled()
+        self.invoke("restore", "instance", kill="restore-event", status=-signal.SIGKILL)
+        self.assertFalse(self.ready.exists())
+        self.assertIn("restore event", self.invoke("open", status=1).stderr)
+        self.invoke("restore", "instance")
+        self.assertEqual(gate.parse_manifest(self.manifest.read_bytes()).restores,
+                         (gate.RestoreEvent(1, "instance", BOOT),))
+        self.assertFalse(self.ready.exists())
+
+    def test_existing_instance_key_and_identity_survive_setup(self):
+        header = put(self.root / "instance.luks", LUKS)
+        fs = put(self.root / "instance.fs", fs_uuid(12))
+        backing = put(self.root / "mnt/data/upms-luks/instance.img", "a" * (8 * 4096))
+        backing.parent.chmod(0o700)
+        backing.chmod(0o600)
+        key = self.root / "etc/upms-luks/instance.key"
+        key.parent.mkdir(parents=True, mode=0o700)
+        key.touch(mode=0o400)
+        key.chmod(0o600)
+        key.write_bytes(bytes(64))
+        key.chmod(0o400)
+        key_info = key.stat()
+        put(self.manifest, f"cur\tinstance\t1\tluks2\t{LUKS}\t{fs_uuid(12)}\t{backing}\t8G\t{AT}\n")
+        self.manifest.parent.chmod(0o755)
+        self.manifest.chmod(0o644)
+        self.invoke("setup")
+        instance = self.settled().current[0]
+        self.assertEqual((instance.protection.luks_uuid, instance.filesystem_uuid, instance.opened_utc),
+                         (LUKS, fs_uuid(12), AT))
+        self.assertEqual((key.stat().st_ino, key.stat().st_mtime_ns), (key_info.st_ino, key_info.st_mtime_ns))
+        self.assertEqual((header.read_text(), fs.read_text()), (LUKS, fs_uuid(12)))
+        self.assertNotIn("cryptsetup luksFormat", (self.root / "commands").read_text())
+
+    def test_owner_operation_waits_for_shared_lifecycle_lock(self):
+        self.invoke("status")
+        with (self.root / "run/upms-luks/lifecycle.lock").open("rb") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+            command = ["/bin/bash", self.SCRIPT, "--stub", self.root, "status"]
+            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        process.communicate(timeout=0.3)
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual((process.returncode, stderr), (0, ""))
+                self.assertEqual(stdout, "readiness marker absent\n")
+
+    def test_socket_policy_taints_current_and_refuses_before_next_open(self):
+        self.invoke("setup")
+        opened = (self.root / "commands").read_text().count("cryptsetup open\n")
+        put(self.pattern, "@/run/core.sock\n")
+        result = self.invoke("open", status=1)
+        self.assertIn("memory policy violated", result.stderr)
+        self.assertFalse(self.ready.exists())
+        current = gate.parse_manifest(self.manifest.read_bytes()).current
+        self.assertEqual({entry.name for entry in current if entry.tainted}, set(gate.ALLOCATIONS[1:]))
+        put(self.pattern, "core.%p\n")
+        self.assertIn("tainted generation", self.invoke("open", status=1).stderr)
+        self.assertEqual((self.root / "commands").read_text().count("cryptsetup open\n"), opened)

@@ -23,11 +23,16 @@ import uuid
 
 ALLOCATIONS = ("instance", "verify", "decompress", "diag")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_REQUEST_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 _MOUNT_ESCAPE = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 # Linux asm-generic _IOR('f', 44, struct fsuuid), as on the qualified x86-64 host.
 _EXT4_IOC_GETFSUUID = 0x8008662C
+# Linux x86-64 FS_IOC_GETVERSION is encoded with sizeof(long); ext4 returns u32.
+_FS_IOC_GETVERSION = 0x80087601
+_CORE_FILE = re.compile(r"/?(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+(?:/(?:[A-Za-z0-9_.+-]|%[%cCdDeEfFgGhHiIpPstu])+)*")
 
 
 class Status(StrEnum):
@@ -76,6 +81,9 @@ class ProtectionIdentity:
 class Manifest:
     current: tuple[CurrentGeneration, ...]
     retired: tuple[RetiredGeneration, ...]
+    revision: int
+    completions: tuple[RetirementCompletion, ...]
+    restores: tuple[RestoreEvent, ...]
 
 
 @dataclass(frozen=True)
@@ -84,6 +92,8 @@ class CurrentGeneration:
     filesystem_uuid: str
     size_gib: int
     opened_utc: str
+    preallocated: bool = False
+    tainted: bool = False
 
     @property
     def name(self) -> str:
@@ -97,6 +107,27 @@ class RetiredGeneration:
     filesystem_uuid: str
     retired_utc: str
     reason: str
+    request_id: str | None = None
+    tainted: bool = False
+
+
+@dataclass(frozen=True)
+class RetirementCompletion:
+    request_id: str
+    enrollment: str
+    attempt: str
+    name: str
+    generation: int
+    filesystem_uuid: str
+    ledger_digest: str
+    boot_id: str
+
+
+@dataclass(frozen=True)
+class RestoreEvent:
+    serial: int
+    name: str
+    boot_id: str
 
 
 @dataclass(frozen=True)
@@ -105,7 +136,14 @@ class AllocationIdentity:
     filesystem_uuid: str
     protection: ProtectionIdentity
     inode: int
+    object_witness: DirectoryObjectWitness
     nonce_digest: str
+
+
+@dataclass(frozen=True)
+class DirectoryObjectWitness:
+    provider: str
+    value: int
 
 
 @dataclass(frozen=True)
@@ -209,17 +247,28 @@ def _timestamp(value: str) -> None:
         raise HostUnknown("invalid UTC timestamp") from error
 
 
+def _manifest_flag(value: str, label: str) -> bool:
+    _require(value in ("yes", "no"), f"manifest: unknown {label} status")
+    return value == "yes"
+
+
 def parse_manifest(raw: bytes) -> Manifest:
-    """Read revision 3 facts, rejecting a malformed or inconsistent table whole."""
+    """Read a whole revision 3 or 4 manifest without skipping malformed rows."""
+    lines = _lines(raw, "manifest")
+    revision = 4 if lines[0] == "format\t4" else 3
     current = {}
     retired = {}
+    completions = {}
+    restores = []
     seen_uuids = set()
     backing_paths = set()
-    for line in _lines(raw, "manifest"):
+    for line in lines[1:] if revision == 4 else lines:
         tag, *fields = line.split("\t")
         if tag == "cur":
-            _require(len(fields) == 8, "manifest: wrong current-row field count")
-            name, gen, kind, luks, fs, backing, size, opened = fields
+            _require(len(fields) == (10 if revision == 4 else 8), "manifest: wrong current-row field count")
+            name, gen, kind, luks, fs, backing, size, opened = fields[:8]
+            preallocated = revision == 4 and _manifest_flag(fields[8], "preallocation")
+            tainted = revision == 4 and _manifest_flag(fields[9], "taint")
             _require(name in ALLOCATIONS and name not in current, "manifest: invalid or duplicate allocation")
             if name == "instance":
                 _require(kind == "luks2", "manifest: instance must be LUKS2")
@@ -229,28 +278,65 @@ def parse_manifest(raw: bytes) -> Manifest:
                 luks_uuid = None
             _require(_absolute_path(backing) != "/" and backing not in backing_paths,
                      "manifest: invalid or duplicate backing path")
-            _require(size.endswith("G"), "manifest: expected revision 3 size in GiB")
+            _require(size.endswith("G"), "manifest: expected size in GiB")
             _timestamp(opened)
             protection = ProtectionIdentity(name, _positive_number(gen), kind, luks_uuid, backing)
-            current[name] = CurrentGeneration(protection, _uuid(fs), _positive_number(size[:-1]), opened)
+            current[name] = CurrentGeneration(protection, _uuid(fs), _positive_number(size[:-1]),
+                                              opened, preallocated, tainted)
             backing_paths.add(backing)
         elif tag == "ret":
-            _require(len(fields) == 5, "manifest: wrong retired-row field count")
-            name, gen, fs, at, reason = fields
+            _require(len(fields) == (7 if revision == 4 else 5), "manifest: wrong retired-row field count")
+            name, gen, fs, at, reason = fields[:5]
             generation = _positive_number(gen)
             _require(name in ALLOCATIONS[1:] and (name, generation) not in retired,
                      "manifest: invalid or duplicate retirement")
-            _require(reason == "mapping-absent-key-never-persisted", "manifest: unknown retirement reason")
+            request_id = None
+            if revision == 3:
+                _require(reason == "mapping-absent-key-never-persisted", "manifest: unknown retirement reason")
+            elif reason == "rekey":
+                request_id = fields[5]
+                _require(_REQUEST_ID.fullmatch(request_id) is not None, "manifest: invalid retirement request ID")
+            else:
+                _require(reason in ("restart", "abandoned-open") and fields[5] == "-",
+                         "manifest: invalid non-request retirement")
             _timestamp(at)
-            retired[name, generation] = RetiredGeneration(name, generation, _uuid(fs), at, reason)
+            tainted = revision == 4 and _manifest_flag(fields[6], "taint")
+            _require(not (reason == "rekey" and tainted), "manifest: tainted request retirement")
+            retired[name, generation] = RetiredGeneration(name, generation, _uuid(fs), at, reason, request_id, tainted)
+        elif revision == 4 and tag == "done":
+            _require(len(fields) == 8, "manifest: wrong completion field count")
+            request, enrollment, attempt, name, gen, fs, digest, boot = fields
+            _require(all(_REQUEST_ID.fullmatch(value) for value in (request, enrollment, attempt))
+                     and request not in completions and name in ALLOCATIONS[1:] and _DIGEST.fullmatch(digest),
+                     "manifest: invalid or duplicate completion")
+            completions[request] = RetirementCompletion(request, enrollment, attempt, name, _positive_number(gen),
+                                                         _uuid(fs), digest, _uuid(boot))
+            continue
+        elif revision == 4 and tag == "restore":
+            _require(len(fields) == 3, "manifest: wrong restore field count")
+            serial, name, boot = fields
+            _require(_positive_number(serial) == len(restores) + 1 and name in ALLOCATIONS,
+                     "manifest: invalid restore sequence or allocation")
+            restores.append(RestoreEvent(len(restores) + 1, name, _uuid(boot)))
+            continue
         else:
             raise HostUnknown("manifest: unknown row type")
         _require(fs not in seen_uuids, "manifest: duplicate filesystem UUID")
         seen_uuids.add(fs)
-    for name, generation in retired:
-        _require(name in current and generation < current[name].protection.generation,
-                 "manifest: retirement without a current successor")
-    return Manifest(tuple(current.values()), tuple(retired.values()))
+    requests = set()
+    for (name, generation), retirement in retired.items():
+        _require((name not in current and revision == 4)
+                 or (name in current and generation < current[name].protection.generation),
+                 "manifest: retirement conflicts with current successor")
+        if retirement.request_id is not None:
+            completion = completions.get(retirement.request_id)
+            _require(completion is not None and retirement.request_id not in requests
+                     and (completion.name, completion.generation, completion.filesystem_uuid)
+                     == (name, generation, retirement.filesystem_uuid), "manifest: completion binding differs")
+            requests.add(retirement.request_id)
+    _require(requests == completions.keys(), "manifest: completion without its retirement")
+    return Manifest(tuple(current.values()), tuple(retired.values()), revision,
+                    tuple(completions.values()), tuple(restores))
 
 
 def _owner_file(path: Path) -> bytes:
@@ -269,18 +355,28 @@ def read_manifest(paths: HostPaths = HostPaths()) -> Manifest:
     return parse_manifest(_owner_file(paths.etc / "upms-luks.d/manifest.tsv"))
 
 
-def _decode_mount_field(value: str) -> str:
+def _decode_mount_field(value: str, *, strict: bool = True) -> str:
     def decode(match: re.Match[str]) -> str:
         code = match[0][1:]
-        _require(code in _MOUNT_ESCAPE, "invalid mount table escape")
-        return _MOUNT_ESCAPE[code]
+        if strict:
+            _require(code in _MOUNT_ESCAPE, "invalid mount table escape")
+        return _MOUNT_ESCAPE.get(code, match[0])
 
     return re.sub(r"\\.{0,3}", decode, value)
 
 
-def _mounts(path: Path) -> dict[int, _Mount]:
+def _mounts(path: Path, descriptor_id: int, target: str) -> dict[int, _Mount]:
     mounts = {}
-    for line in _lines(path.read_bytes(), "mountinfo"):
+    for raw_line in path.read_bytes().splitlines(keepends=True):
+        # Scan only the fixed identity and target fields before parsing a row.
+        # Unrelated filesystems can report roots that are not pathnames.
+        scan = raw_line.split(None, 5)
+        matches_id = bool(scan and re.fullmatch(rb"[0-9]+", scan[0])
+                          and scan[0].lstrip(b"0") == str(descriptor_id).encode("ascii"))
+        candidate = (_decode_mount_field(os.fsdecode(scan[4]), strict=False) if len(scan) >= 5 else "")
+        if not (matches_id or candidate == target or candidate.startswith(target + "/")):
+            continue
+        line, = _lines(raw_line, "mountinfo")
         _require("\t" not in line, "mountinfo: unexpected tab")
         fields = line.split(" ")
         # The first six fields are fixed. Optional tags precede the separator.
@@ -338,6 +434,20 @@ def _ext4_uuid(fd: int) -> str:
     return str(uuid.UUID(bytes=bytes(buffer[8:])))
 
 
+def directory_object_witness(fd: int) -> DirectoryObjectWitness:
+    """Read an ext4 directory's inode generation from the already open descriptor.
+
+    Availability does not qualify this finite witness against aliasing.
+    """
+    try:
+        value = bytearray(4)
+        result = fcntl.ioctl(fd, _FS_IOC_GETVERSION, value)
+        _require(result == 0 and len(value) == 4, "ext4: invalid inode generation reply")
+        return DirectoryObjectWitness("ext4-inode-generation", struct.unpack("=I", value)[0])
+    except OSError as error:
+        raise HostUnknown("ext4 inode generation unavailable") from error
+
+
 def _open_directory(path: Path) -> int:
     return os.open(path, _DIRECTORY_FLAGS)
 
@@ -364,9 +474,9 @@ def _observe_chain(fd: int, record: CurrentGeneration, paths: HostPaths) -> tupl
     _require(_single_line(loop / "loop/backing_file") == protection.backing_path, "sysfs: wrong loop backing file")
 
     mount_id = _mount_id(fd, paths)
-    mounts = _mounts(paths.proc / "self/mountinfo")
-    row = mounts.get(mount_id)
     target = paths.mounts / record.name
+    mounts = _mounts(paths.proc / "self/mountinfo", mount_id, str(target))
+    row = mounts.get(mount_id)
     _require(row is not None, "mountinfo: descriptor mount missing")
     _require(row.device == device and row.root == "/" and row.target == str(target)
              and row.filesystem == "ext4", "mountinfo: wrong device, root, target or filesystem")
@@ -406,7 +516,7 @@ def allocation_identity(fd: int, record: CurrentGeneration, *, nonce_name: str,
     try:
         observation, inode = _observe_chain(fd, record, paths)
         durable = AllocationIdentity("aid-1", observation.filesystem_uuid, observation.protection,
-                                     inode, _nonce_digest(fd, nonce_name))
+                                     inode, directory_object_witness(fd), _nonce_digest(fd, nonce_name))
         return AllocationSample(durable, observation)
     except (OSError, RuntimeError) as error:
         if isinstance(error, HostUnknown):
@@ -414,8 +524,12 @@ def allocation_identity(fd: int, record: CurrentGeneration, *, nonce_name: str,
         raise HostUnknown("allocation chain or registration nonce is unreadable") from error
 
 
-def _marker(raw: bytes) -> tuple[str, dict[str, tuple[int, str]]]:
-    boot, *lines = _lines(raw, "ready")
+def _marker(raw: bytes) -> tuple[str, str, dict[str, tuple[int, str]]]:
+    lines = _lines(raw, "ready")
+    _require(len(lines) >= 2 and lines[1].startswith("manifest-sha256 "), "ready: missing manifest digest")
+    boot, binding, *lines = lines
+    digest = binding.removeprefix("manifest-sha256 ")
+    _require(_DIGEST.fullmatch(digest) is not None, "ready: invalid manifest digest")
     generations = {}
     for line in lines:
         fields = line.split(" ")
@@ -423,7 +537,7 @@ def _marker(raw: bytes) -> tuple[str, dict[str, tuple[int, str]]]:
         name, generation, fs = fields
         _require(name in ALLOCATIONS and name not in generations, "ready: invalid or duplicate allocation")
         generations[name] = _positive_number(generation), _uuid(fs)
-    return _uuid(boot), generations
+    return _uuid(boot), digest, generations
 
 
 def check_readiness(paths: HostPaths = HostPaths()) -> tuple[ChainObservation, ...]:
@@ -436,11 +550,16 @@ def check_readiness(paths: HostPaths = HostPaths()) -> tuple[ChainObservation, .
         manifest_raw = _owner_file(manifest_path)
         ready_raw = _owner_file(marker_path)
         manifest = parse_manifest(manifest_raw)
-        marked_boot, marked = _marker(ready_raw)
+        _require(manifest.revision == 4, "ready: owner manifest revision 4 required")
+        _require(not manifest.restores, "ready: restore hold")
+        marked_boot, digest, marked = _marker(ready_raw)
         _require(marked_boot == current_boot, "ready: boot ID mismatch")
         expected = {entry.name: (entry.protection.generation, entry.filesystem_uuid)
                     for entry in manifest.current}
         _require(expected.keys() == set(ALLOCATIONS), "ready: incomplete manifest")
+        _require(all(entry.preallocated for entry in manifest.current), "ready: unverified preallocation")
+        _require(not any(entry.tainted for entry in manifest.current), "ready: tainted current generation")
+        _require(digest == hashlib.sha256(manifest_raw).hexdigest(), "ready: manifest digest differs")
         _require(marked == expected, "ready: generation set differs from manifest")
         observed = []
         with ExitStack() as descriptors:
@@ -503,9 +622,12 @@ def _dumpable() -> bool:
     return flag != 0
 
 
-def _core_pattern_is_pipe(paths: HostPaths) -> bool:
-    pattern = _single_line(paths.proc / "sys/kernel/core_pattern")
-    return pattern.startswith("|")
+def _core_pattern_is_non_file(paths: HostPaths) -> bool:
+    raw = (paths.proc / "sys/kernel/core_pattern").read_bytes()
+    _require(raw.endswith(b"\n"), "core_pattern: incomplete input")
+    pattern = raw[:-1].decode("ascii", errors="replace")
+    return (_CORE_FILE.fullmatch(pattern) is None
+            or pattern.rsplit("/", 1)[-1] in (".", ".."))
 
 
 def _core_limit_is_nonzero() -> bool:
@@ -519,7 +641,7 @@ def sample_memory_policy(paths: HostPaths = HostPaths()) -> dict[str, Status]:
         "resume": lambda: _device(_single_line(paths.sys / "power/resume")) != (0, 0),
         "hibernation": lambda: _hibernation_enabled(paths),
         "crash_kernel": lambda: _crash_kernel_loaded(paths),
-        "core_pattern": lambda: _core_pattern_is_pipe(paths),
+        "core_pattern": lambda: _core_pattern_is_non_file(paths),
         "dumpable": _dumpable,
         "core_limit": _core_limit_is_nonzero,
     }
