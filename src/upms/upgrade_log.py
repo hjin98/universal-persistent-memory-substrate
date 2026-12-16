@@ -33,6 +33,7 @@ def _ids(values: list) -> bool:
 
 
 def _operation(body: dict, source, tenant: str) -> None:
+    rl.check_binding(body["request_binding"])
     _require(set(body) == _OPERATION and is_id(body["result_id"]) and is_id(body["result_scope"])
              and is_id(body["request_binding"]["principal"]) and _ids(body["allocated_ids"])
              and _ids(body["needed_refs"]))

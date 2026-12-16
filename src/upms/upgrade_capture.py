@@ -12,6 +12,7 @@ import stat
 import subprocess
 import time
 
+import psycopg
 from psycopg import sql
 
 from . import archive, backup, canonical, crypto, restore, upgrade, upgrade_custody, upgrade_image, upgrade_log
@@ -21,6 +22,9 @@ from .errors import UpmsError
 from .ids import is_id, new_id
 from .objectstore import ObjectStore, ObjectUnavailable
 from .upgrade_source import verify_starting_cut
+
+
+ORACLE = "schema-44-logical-cut/v1"
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,40 @@ def logical_digest(conn) -> str:
     return digest.hexdigest()
 
 
+def _snapshot_format(conn) -> None:
+    conn.execute("SET LOCAL TIME ZONE 'UTC'")
+    conn.execute("SET LOCAL extra_float_digits = 3")
+    conn.execute("SET LOCAL IntervalStyle = 'postgres'")
+    conn.execute("SET LOCAL DateStyle = 'ISO, MDY'")
+
+
+def _pg_environment() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+
+
+def _catalog_digest(conn, pg_bin: str, snapshot: str) -> str:
+    # Compare the schema produced by the pinned pg_dump directly against
+    # the independent archive anchor. The output is only read, never run.
+    cmd = [os.path.join(pg_bin, "pg_dump"), "--no-password", "--schema-only",
+           "--restrict-key=UPMSCatalogDigest1", "--snapshot", snapshot, "--dbname", conn.info.dsn]
+    digest = sha256()
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=_pg_environment()) as process:
+        try:
+            stream = _Dump(process.stdout, timeout=120)
+            for chunk in iter(lambda: stream.read(1 << 16), b""):
+                digest.update(chunk)
+            if process.wait(timeout=10):
+                raise _refuse("image_catalog")
+        finally:
+            if process.poll() is None:
+                process.kill()
+    extensions = conn.execute(
+        "SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname COLLATE \"C\"").fetchall()
+    digest.update(canonical.dumps(extensions))
+    return digest.hexdigest()
+
+
 def _log(path: str, maximum: int) -> tuple[bytes, list[int]]:
     directory, name = os.path.split(path)
     parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -96,6 +134,37 @@ def _keys(kms: crypto.LocalKeyStore, refs: list[str], log_key: bytes) -> bytes:
     return canonical.dumps({"scope_keys": keys, "log_key": log_key.hex()})
 
 
+def _key_refs(conn, tenant: str) -> tuple[list[str], list[str]]:
+    if conn.execute(
+        "SELECT EXISTS (SELECT FROM canonical.scope_key_version WHERE tenant_id = %s AND state = 'pending')"
+        " OR EXISTS (SELECT FROM canonical.key_inventory WHERE tenant_id = %s AND state = 'destroy_pending')",
+        (tenant, tenant),
+    ).fetchone()[0]:
+        raise _refuse("image_key_transition")
+    if conn.execute(
+        "SELECT 1 FROM canonical.key_inventory WHERE tenant_id = %s AND state = 'destroyed'"
+        " AND octet_length(wrapped_key) <> 0 LIMIT 1", (tenant,),
+    ).fetchone():
+        raise _refuse("image_destroyed_key")
+    required = conn.execute(
+        "WITH purposes AS ("
+        " SELECT scope_key_ref, scope_id, true AS current FROM canonical.scope WHERE tenant_id = %s"
+        " UNION SELECT scope_key_ref, NULL, false FROM canonical.key_inventory"
+        " WHERE tenant_id = %s AND state <> 'destroyed')"
+        " SELECT p.scope_key_ref, v.state, NOT p.current OR p.scope_id = v.scope_id, p.current"
+        " FROM purposes p LEFT JOIN canonical.scope_key_version v"
+        " ON p.scope_key_ref = v.scope_key_ref AND v.tenant_id = %s ORDER BY 1",
+        (tenant,) * 3,
+    ).fetchall()
+    if any(same_scope is not True or state not in {"live", "retired"} or (current and state != "live")
+           for _, state, same_scope, current in required):
+        raise _refuse("image_key_scope")
+    retired = [ref for ref, in conn.execute(
+        "SELECT scope_key_ref FROM canonical.scope_key_version"
+        " WHERE tenant_id = %s AND state IN ('destroyed','abandoned') ORDER BY 1", (tenant,))]
+    return sorted({ref for ref, *_ in required}), retired
+
+
 class _Dump:
     def __init__(self, stream, timeout: float):
         self.stream = stream
@@ -110,13 +179,13 @@ class _Dump:
 
 
 def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: archive.Validated,
-                     archive_name: str, archive_digest: str, store: ObjectStore, reader: Committer,
-                     kit: archive.Kit, source_build: str, maximum_bytes: int, hit) -> Captured:
+                     archive_name: str, store: ObjectStore, reader: Committer, kit: archive.Kit,
+                     attested_source_build: str, maximum_bytes: int, hit) -> Captured:
     """Capture from the owned PostgreSQL child and stop it before sealing.
 
     The supervisor holds both leases, excludes external writers, and supplies
     the exact verified ordinary archive before replay. The caller qualifies
-    persistent allocation and reserves the byte budget. The LocalKeyStore
+    the source build, persistent allocation and byte budget. The LocalKeyStore
     exporter is for this staged implementation, outside production qualification.
     The prepared pair remains installed on success or failure.
     """
@@ -125,13 +194,12 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
     if (not is_id(attempt) or record["image"] != f"upgrade-{attempt}.upmsimg"
             or record["phase"] != "prepared" or record["cluster"] != server.cluster_identity()
             or record["tenant"] != cfg.tenant or reader.tenant_id != cfg.tenant
-            or not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (source_build, archive_digest))
+            or selected.file_digest is None
+            or re.fullmatch(r"[0-9a-f]{64}", attested_source_build) is None
             or not os.path.samefile(store.root, cfg.objects)):
         raise _refuse("image_binding")
     upgrade._require_image_prepared(cfg, record)
-    server.require_target(cfg.pg_data)
-    if server._cluster_status() != "stopped":
-        raise _refuse("image_source_running")
+    server.require_clean_image_source()
     kms = reader.kms
     try:
         original_log, log_identity = _log(cfg.local_log, maximum_bytes)
@@ -146,7 +214,13 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
             source.autocommit = False
             snapshot.enter_context(source.transaction())
             source.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            source.execute("SET LOCAL TIME ZONE 'UTC'")
+            _snapshot_format(source)
+            recovery, directory, pg_version = source.execute(
+                "SELECT pg_catalog.pg_is_in_recovery(), current_setting('data_directory'),"
+                " current_setting('server_version_num')").fetchone()
+            if recovery:
+                raise _refuse("image_source_recovery")
+            server.require_target(directory)
             origin = backup.current_config(source, cfg.tenant)
             if (origin is None or origin["recovery_public_key"] != kit.recovery_recipient
                     or origin["signing_public_key"] != kit.signing_public_key
@@ -156,33 +230,30 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                                       original_log=original_log, log_key=log_key, instance=kit.instance,
                                       result_reader=reader, store=store)
             upgrade_log.verify_contents(source, cfg.tenant, log_key, original_log)
-            if source.execute(
-                "SELECT EXISTS (SELECT FROM canonical.scope_key_version WHERE tenant_id = %s AND state = 'pending')"
-                " OR EXISTS (SELECT FROM canonical.key_inventory WHERE tenant_id = %s AND state = 'destroy_pending')",
-                (cfg.tenant, cfg.tenant),
-            ).fetchone()[0]:
-                raise _refuse("image_key_transition")
-            refs = [ref for ref, in source.execute(
-                "SELECT scope_key_ref FROM canonical.scope WHERE tenant_id = %s UNION"
-                " SELECT scope_key_ref FROM canonical.key_inventory WHERE tenant_id = %s AND state <> 'destroyed'"
-                " UNION SELECT scope_key_ref FROM canonical.scope_key_version WHERE tenant_id = %s"
-                " AND state IN ('live','retired') ORDER BY 1", (cfg.tenant,) * 3)]
+            refs, destroyed = _key_refs(source, cfg.tenant)
+            if any(kms.has_scope_key(ref) for ref in destroyed):
+                raise _refuse("image_destroyed_key")
             keys = _keys(kms, refs, log_key)
             snapshot_id, = source.execute("SELECT pg_export_snapshot()").fetchone()
+            anchor_id, = anchor.execute("SELECT pg_export_snapshot()").fetchone()
+            catalog = _catalog_digest(source, cfg.pg_bin, snapshot_id)
+            if catalog != _catalog_digest(anchor, cfg.pg_bin, anchor_id):
+                raise _refuse("image_catalog")
             source_registry = restore._source_stage_registry()
             binding = {"instance": kit.instance, "tenant": cfg.tenant, "attempt": attempt,
                        "enrollment": record["enrollment"], "profile": record["profile"],
-                       "source_cluster": record["cluster"], "source_build": source_build,
+                       "source_cluster": record["cluster"], "attested_source_build": attested_source_build,
+                       "pg_version": pg_version, "oracle": ORACLE, "catalog_digest": catalog,
                        "source_registry": [[m.version, m.digest()] for m in source_registry],
                        "plan": [[m.version, m.digest()] for m in migrate.MIGRATIONS[len(source_registry):]],
-                       "ordinary_archive_digest": archive_digest,
+                       "ordinary_archive_digest": selected.file_digest,
                        "original_log_identity": log_identity,
                        "cut": _cut_binding(cut),
                        "logical_digest": logical_digest(source)}
             cmd = [os.path.join(cfg.pg_bin, "pg_dump"), "--no-password", "-Fc", "--no-tablespaces",
                    "--snapshot", snapshot_id, "--dbname", source.info.dsn]
             with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  env={k: v for k, v in os.environ.items() if not k.startswith("PG")}) as pg:
+                                  env=_pg_environment()) as pg:
                 names = {"keys", "log", "database"} | {f"payload/{part.unit}" for part in cut.payloads}
 
                 def components():
@@ -198,12 +269,13 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                     snapshot.close()
                     if not server.stop():
                         raise _refuse("image_stop")
-                    server.require_target(cfg.pg_data)
+                    server.require_clean_image_source()
                     upgrade._require_image_prepared(cfg, record)
                     if (_log(cfg.local_log, maximum_bytes) != (original_log, log_identity)
                             or kms.get_secret(restore.LOG_KEY_SECRET) != log_key
                             or kms.get_secret(archive.SIGNING_SECRET) != signing_key
                             or _keys(kms, refs, log_key) != keys
+                            or any(kms.has_scope_key(ref) for ref in destroyed)
                             or store.recovery_inventory() != {part.unit for part in cut.payloads}):
                         raise _refuse("image_external_state")
                     for part in cut.payloads:
@@ -220,7 +292,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                     if pg.poll() is None:
                         pg.kill()
             return Captured(binding, frozenset(names), output)
-    except (OSError, ObjectUnavailable, KeyError, TypeError, ValueError, crypto.KmsUnavailable,
+    except (OSError, ObjectUnavailable, KeyError, TypeError, ValueError, crypto.KmsUnavailable, psycopg.Error,
             subprocess.SubprocessError):
         raise _refuse("image_capture") from None
     finally:
@@ -232,7 +304,7 @@ def _restore_database(stage, pg_bin: str, image: archive._Range) -> None:
            "--single-transaction", "--dbname", stage.info.dsn]
     deadline = time.monotonic() + 120
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          env={k: v for k, v in os.environ.items() if not k.startswith("PG")}) as pg:
+                          env=_pg_environment()) as pg:
         try:
             fd = pg.stdin.fileno()
             os.set_blocking(fd, False)
@@ -265,18 +337,22 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
     """
     upgrade._require_image_prepared(cfg, record)
     binding = captured.binding
-    if (binding["attempt"] != record["attempt"] or binding["enrollment"] != record["enrollment"]
+    if (binding["oracle"] != ORACLE
+            or binding["attempt"] != record["attempt"] or binding["enrollment"] != record["enrollment"]
             or binding["profile"] != record["profile"] or binding["source_cluster"] != record["cluster"]
             or binding["tenant"] != cfg.tenant or binding["instance"] != kit.instance
             or binding["cut"]["archive_id"] != selected.archive_id
+            or binding["ordinary_archive_digest"] != selected.file_digest
             or not stage.autocommit or stage_store.recovery_inventory()):
         raise _refuse("image_verification_binding")
-    system_id, populated = stage.execute(
-        "SELECT system_identifier, EXISTS (SELECT FROM pg_namespace WHERE nspname IN"
-        " ('canonical','upms_meta','upms_migration','serving')) FROM pg_control_system()").fetchone()
-    if populated or str(system_id % (1 << 64)) == record["cluster"]["system_identifier"]:
-        raise _refuse("image_verification_target")
     try:
+        system_id, populated, recovery, version = stage.execute(
+            "SELECT system_identifier, EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname IN"
+            " ('canonical','upms_meta','upms_migration','serving')), pg_catalog.pg_is_in_recovery(),"
+            " current_setting('server_version_num') FROM pg_catalog.pg_control_system()").fetchone()
+        if (populated or recovery or version != binding["pg_version"]
+                or str(system_id % (1 << 64)) == record["cluster"]["system_identifier"]):
+            raise _refuse("image_verification_target")
         with upgrade_custody._parent(cfg) as (directory, identity):
             if identity != record["custody_parent"]:
                 raise _refuse("image_custody")
@@ -308,14 +384,19 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
         _restore_database(stage, cfg.pg_bin, part("database"))
         with stage.transaction():
             stage.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            stage.execute("SET LOCAL TIME ZONE 'UTC'")
+            _snapshot_format(stage)
+            stage_snapshot, = stage.execute("SELECT pg_export_snapshot()").fetchone()
+            refs, _ = _key_refs(stage, cfg.tenant)
+            if set(refs) != keys["scope_keys"].keys():
+                raise _refuse("image_key_scope")
             with closing(Committer(stage.info.dsn, cfg.tenant, kms, derive_request_key(log_key))) as reader:
                 observed = verify_starting_cut(stage, anchor, selected=selected, archive_name=archive_name,
                                                original_log=original_log, log_key=log_key, instance=kit.instance,
                                                result_reader=reader, store=stage_store)
             upgrade_log.verify_contents(stage, cfg.tenant, log_key, original_log)
-            if (_cut_binding(observed) != binding["cut"] or logical_digest(stage) != binding["logical_digest"]):
+            if (_cut_binding(observed) != binding["cut"] or logical_digest(stage) != binding["logical_digest"]
+                    or _catalog_digest(stage, cfg.pg_bin, stage_snapshot) != binding["catalog_digest"]):
                 raise _refuse("image_oracle")
         upgrade._require_image_prepared(cfg, record)
-    except (OSError, ObjectUnavailable, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+    except (OSError, ObjectUnavailable, ValueError, TypeError, KeyError, psycopg.Error, subprocess.SubprocessError):
         raise _refuse("image_verify_load") from None

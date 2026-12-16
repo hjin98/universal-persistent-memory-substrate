@@ -35,7 +35,8 @@ class _StartingCutFixture(RestoreCase):
             super().setUpClass()
         cls.before_archive()
         cls.archive_path = cls.archive_cls()
-        cls.selected = archive.validate(cls.archive_path, cls.kit, cls.tmp + "/image-input", pg_bin=PG_BIN)
+        cls.selected = archive.validate(cls.archive_path, cls.kit, cls.tmp + "/image-input",
+                                        pg_bin=PG_BIN, bind_file=True)
         db = "upgrade_archive_" + new_id()[:10]
         base.cluster().create_database(db)
         cls.anchor_dsn = base.cluster().conninfo(db)

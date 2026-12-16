@@ -108,6 +108,8 @@ class _Plaintext:
                 self.remaining -= len(data)
                 self.digest.update(data)
                 return data
+            if not self.length:
+                raise _error("image_layout")
             self.descriptors.append({"name": name, "size": self.length, "sha256": self.digest.hexdigest()})
             self.component = None
         data, self.footer = self.footer[:size], self.footer[size:]
@@ -138,7 +140,10 @@ def seal(directory: int, filename: str, components: Iterable[tuple[str, BinaryIO
         file.write(MAGIC)
         plain = _Plaintext(components, binding, maximum_bytes)
         encrypted = _Limited(file, maximum_bytes - len(MAGIC) - _TRAILER_BYTES)
-        pyrage.encrypt_io(plain, encrypted, [x25519.Recipient.from_str(recipient)])
+        try:
+            pyrage.encrypt_io(plain, encrypted, [x25519.Recipient.from_str(recipient)])
+        except (pyrage.EncryptError, pyrage.RecipientError):
+            raise _error("image_encryption") from None
         before_publish()
         manifest = sha256(plain.manifest).digest()
         cipher = encrypted.digest.digest()
@@ -218,6 +223,7 @@ def open_verified(directory: int, filename: str, scratch: BinaryIO, *, binding: 
         with os.fdopen(fd, "rb") as file:
             info = os.fstat(file.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1
                     or stat.S_IMODE(info.st_mode) != 0o600
                     or not len(MAGIC) + _TRAILER_BYTES < info.st_size <= maximum_bytes
                     or file.read(len(MAGIC)) != MAGIC):
@@ -237,7 +243,7 @@ def open_verified(directory: int, filename: str, scratch: BinaryIO, *, binding: 
                 signature, _message(binding, kit.recovery_recipient, manifest, before))
             body = _Ciphertext(file, len(MAGIC), stop)
             pyrage.decrypt_io(body, _Limited(scratch, maximum_bytes), [x25519.Identity.from_str(kit.recovery_identity)])
-            if body.left or body.digest.digest() != before:
+            if body.left or body.digest.digest() != before or os.fstat(file.fileno()).st_nlink != 1:
                 raise _error("image_changed")
         return _manifest(scratch, binding, expected_names, manifest)
     except (InvalidSignature, pyrage.DecryptError, pyrage.IdentityError, OSError, ValueError, TypeError, KeyError,

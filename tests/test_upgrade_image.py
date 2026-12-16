@@ -1,6 +1,8 @@
 """Private image envelope and pinned schema-44 capture on disposable data."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from hashlib import sha256
 from io import BytesIO
 import os
 from pathlib import Path
@@ -11,7 +13,7 @@ import unittest
 
 import psycopg
 
-from upms import archive, credentials, crypto, daemon, recovery_log, restore, upgrade, upgrade_capture
+from upms import archive, canonical, credentials, crypto, daemon, recovery_log, restore, upgrade, upgrade_capture
 from upms import upgrade_image, upgrade_log
 from upms.committer import Committer, derive_request_key
 from upms.errors import UpmsError
@@ -117,14 +119,34 @@ class ImageWire(unittest.TestCase):
         partial = self.path / "test.upmsimg.partial"
         final = self.path / "test.upmsimg"
         self.assertTrue(partial.samefile(final))
-        self.sealed = upgrade_image.Seal("0" * 64, "0" * 64, final.stat().st_size)
+        raw = final.read_bytes()
+        self.sealed = upgrade_image.Seal(sha256(raw[len(upgrade_image.MAGIC):-96]).hexdigest(),
+                                         raw[-96:-64].hex(), len(raw))
         with self.assertRaises(UpmsError):
             self.verify()
         self.assertTrue(partial.samefile(final))
+        partial.unlink()
+        self.assertEqual(self.verify()[0].keys(), {"example"})
+
+    def test_hard_link_elsewhere_refuses(self):
+        self.seal()
+        (self.path / "unregistered").hardlink_to(self.path / "test.upmsimg")
+        with self.assertRaises(UpmsError) as error:
+            self.verify()
+        self.assertEqual(error.exception.fields["check"], "image_framing")
+
+    def test_empty_component_has_no_final_name(self):
+        with self.assertRaises(UpmsError) as error:
+            upgrade_image.seal(self.directory, "empty.upmsimg", [("example", BytesIO())],
+                               binding=self.binding, kit=self.kit, signing_private=self.signer,
+                               maximum_bytes=200000, before_publish=lambda: None, hit=lambda _: None)
+        self.assertFalse((self.path / "empty.upmsimg").exists())
+        self.assertEqual(error.exception.fields["check"], "image_encryption")
 
 
 class ImageCaptureCase(_StartingCutFixture):
-    def test_pinned_capture_round_trips_database_log_keys_and_payloads(self):
+    @contextmanager
+    def _prepared_source(self):
         self.committer.close()
         self.kms.put_secret(restore.LOG_KEY_SECRET, LOG_KEY)
         original = base.cluster()
@@ -133,17 +155,15 @@ class ImageCaptureCase(_StartingCutFixture):
         staged.create_database("anchor")
         anchor_dsn = staged.conninfo("anchor")
         self.assertTrue(archive.test_restore(self.selected, scratch_conninfo=anchor_dsn, pg_bin=PG_BIN)["ok"])
-        original.halt()
-        root = Path(self.tmp) / "instance"
-        root.mkdir(mode=0o700)
+        original._run("pg_ctl", "-D", original.data, "-w", "-m", "fast", "stop")
+        root = Path(tempfile.mkdtemp(prefix="i", dir=self.tmp))
         data = root / "pg"
         os.rename(original.data, data)
         self.addCleanup(original.resume)
         self.addCleanup(os.rename, data, original.data)
         cfg = SimpleNamespace(data_dir=str(root), pg_data=str(data), tenant=self.tenant, database=self.dbname,
                               pg_bin=PG_BIN, objects=self.store.root, local_log=self.local_log.path,
-                              socket=str(Path(self.tmp) / "runtime" / "sock"))
-        hit = lambda _: None
+                              socket=str(root / "runtime" / "sock"))
         with ExitStack() as stack:
             stack.enter_context(upgrade.child_reaping())
             lease = upgrade.take_upgrade_lease(cfg, stack)
@@ -151,16 +171,28 @@ class ImageCaptureCase(_StartingCutFixture):
             server = upgrade.Server(cfg, lease)
             stack.callback(server.close)
             server.admit()
+
+            def hit(point):
+                if point == "image.after_ciphertext_sync":
+                    server.require_clean_image_source()
+
             record = upgrade._prepare_image_attempt(cfg, server, profile_digest="1" * 64, hit=hit)
             reader = Committer(self.super_dsn, self.tenant, self.kms, derive_request_key(LOG_KEY))
             stack.callback(reader.close)
-            with psycopg.connect(anchor_dsn) as anchor:
-                anchor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                anchor.execute("SET LOCAL TIME ZONE 'UTC'")
-                captured = upgrade_capture.capture_prepared(
-                    server, record, anchor=anchor, selected=self.selected, archive_name=Path(self.archive_path).name,
-                    archive_digest=archive._sha256_file(self.archive_path), store=self.store, reader=reader,
-                    kit=self.kit, source_build="2" * 64, maximum_bytes=16 << 20, hit=hit)
+            yield cfg, server, record, reader, staged, anchor_dsn, hit
+
+    def _capture(self, server, record, reader, anchor_dsn, hit):
+        with psycopg.connect(anchor_dsn) as anchor:
+            anchor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            anchor.execute("SET LOCAL TIME ZONE 'UTC'")
+            return upgrade_capture.capture_prepared(
+                server, record, anchor=anchor, selected=self.selected, archive_name=Path(self.archive_path).name,
+                store=self.store, reader=reader, kit=self.kit, attested_source_build="2" * 64,
+                maximum_bytes=16 << 20, hit=hit)
+
+    def test_pinned_capture_round_trips_database_log_keys_and_payloads(self):
+        with self._prepared_source() as (cfg, server, record, reader, staged, anchor_dsn, hit):
+            captured = self._capture(server, record, reader, anchor_dsn, hit)
             self.assertTrue(server.stop())
             self.assertEqual(daemon.read_launch_record(cfg), record)
             scratch = BytesIO()  # bounded synthetic fixture; no plaintext transport file
@@ -172,6 +204,15 @@ class ImageCaptureCase(_StartingCutFixture):
                     psycopg.connect(anchor_dsn) as anchor:
                 anchor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 anchor.execute("SET LOCAL TIME ZONE 'UTC'")
+                with self.assertRaises(UpmsError) as error:
+                    wrong_pg = replace(captured, binding={**captured.binding, "pg_version": "150001"})
+                    upgrade_capture.verify_prepared(
+                        cfg, record, wrong_pg, kit=self.kit, scratch=scratch, stage=stage, anchor=anchor,
+                        selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=keys,
+                        stage_store=stage_store, maximum_bytes=16 << 20)
+                self.assertEqual(error.exception.fields["check"], "image_verification_target")
+                self.assertFalse(Path(keys).exists())
+                self.assertEqual(scratch.getvalue(), b"")
                 upgrade_capture.verify_prepared(
                     cfg, record, captured, kit=self.kit, scratch=scratch, stage=stage, anchor=anchor,
                     selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=keys,
@@ -188,13 +229,68 @@ class ImageCaptureCase(_StartingCutFixture):
             self.assertIsNone(fresh.get_secret(credentials.SERVER_KEY_SECRET))
             self.assertIsNone(fresh.get_secret(archive.SIGNING_SECRET))
 
+    def test_unknown_source_function_refuses_before_creating_image(self):
+        with psycopg.connect(self.super_dsn) as source:
+            source.execute("CREATE FUNCTION public.unclassified() RETURNS text LANGUAGE sql"
+                           " AS $$ SELECT 'synthetic retired text'::text $$")
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            with self.assertRaises(UpmsError) as error:
+                self._capture(server, record, reader, anchor_dsn, hit)
+            self.assertEqual(error.exception.fields["check"], "image_catalog")
+            server.require_clean_image_source()
+            self.assertEqual(daemon.read_launch_record(cfg), record)
+            for name in (record["image"], record["image"] + ".partial"):
+                self.assertFalse((Path(cfg.data_dir).parent / name).exists())
+
+    def test_scope_key_projection_refuses_destroyed_reference_and_excludes_unused_retired(self):
+        with psycopg.connect(self.super_dsn) as source:
+            active, scope = source.execute(
+                "SELECT scope_key_ref, scope_id FROM canonical.scope WHERE tenant_id = %s"
+                " ORDER BY scope_id LIMIT 1", (self.tenant,)).fetchone()
+            retired = new_id()
+            source.execute(
+                "INSERT INTO canonical.scope_key_version"
+                " (scope_key_ref, tenant_id, commit_position, committed_at, scope_id, version, state, retired_position)"
+                " VALUES (%s,%s,1,now(),%s,100,'retired',2)", (retired, self.tenant, scope))
+            refs, _ = upgrade_capture._key_refs(source, self.tenant)
+            self.assertIn(active, refs)
+            self.assertNotIn(retired, refs)
+            with self.assertRaises(UpmsError) as error, source.transaction():
+                source.execute(
+                    "UPDATE canonical.key_inventory SET state='destroyed'"
+                    " WHERE tenant_id=%s AND state='live'", (self.tenant,))
+                upgrade_capture._key_refs(source, self.tenant)
+            self.assertEqual(error.exception.fields["check"], "image_destroyed_key")
+            source.execute("UPDATE canonical.scope_key_version"
+                           " SET state='destroyed', destroyed_position=commit_position+2,"
+                           " retired_position=commit_position+1 WHERE scope_key_ref=%s", (active,))
+            self.assertTrue(self.kms.has_scope_key(active))
+            with self.assertRaises(UpmsError) as error:
+                upgrade_capture._key_refs(source, self.tenant)
+            self.assertEqual(error.exception.fields["check"], "image_key_scope")
+            source.rollback()
+
+    def test_unrecovered_crash_state_refuses_before_launch(self):
+        original = Cluster().start()
+        self.addCleanup(original.stop)
+        original.halt()
+        cfg = SimpleNamespace(pg_data=original.data, pg_bin=PG_BIN)
+        server = upgrade.Server(cfg, lease=-1)
+        self.addCleanup(server.close)
+        server.pin_stopped_cluster()
+        self.assertEqual(server._cluster_status(), "stopped")
+        with self.assertRaises(UpmsError) as error:
+            server.require_clean_image_source()
+        self.assertEqual(error.exception.fields["reason"], "maintenance_profile")
+        self.assertIsNone(server.child)
+
     def test_authenticated_branch_with_unclassified_content_refuses(self):
         raw = self.local_log.raw()
         frames, _ = recovery_log.read_frames(raw)
         entries = recovery_log.authenticated_prefix(LOG_KEY, frames)
         with psycopg.connect(self.super_dsn) as conn:
             upgrade_log.verify_contents(conn, self.tenant, LOG_KEY, raw)
-            for field in ("outer", "state"):
+            for field in ("outer", "state", "request_binding"):
                 previous = recovery_log.GENESIS
                 edited = []
                 for i, entry in enumerate(entries):
@@ -203,10 +299,14 @@ class ImageCaptureCase(_StartingCutFixture):
                         if field == "outer":
                             body["unexpected"] = "synthetic erased text"
                         else:
-                            body["replayable_state"] = {**body["replayable_state"], "unexpected": "synthetic erased text"}
-                    frame = recovery_log.frame(LOG_KEY, body)
-                    edited.append(frame.framed)
-                    previous = frame.digest
+                            key = "replayable_state" if field == "state" else field
+                            body[key] = {**body[key], "unexpected": "synthetic erased text"}
+                    # Authenticate the corrupt body without the writer's
+                    # exact-key validator, to exercise the capture reader.
+                    data = canonical.dumps(body)
+                    framed = len(data).to_bytes(4, "big") + data + recovery_log._mac(LOG_KEY, data)
+                    edited.append(framed)
+                    previous = sha256(framed).hexdigest()
                 with self.assertRaises(UpmsError) as error:
                     upgrade_log.verify_contents(conn, self.tenant, LOG_KEY, b"".join(edited))
                 self.assertEqual(error.exception.fields["check"], "log_content")

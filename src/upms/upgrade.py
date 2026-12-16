@@ -178,17 +178,28 @@ class Server:
     def _cluster_status(self) -> str:
         return daemon.pg_status(self.cfg, pg_data=self.target, pass_fds=(self._data,))
 
-    def _system_identifier(self) -> str:
+    def _control_field(self, field: str) -> str:
         try:
             result = subprocess.run([os.path.join(self.cfg.pg_bin, "pg_controldata"), self.target],
                                     capture_output=True, text=True, timeout=daemon.PG_STATUS_SECONDS,
                                     pass_fds=(self._data,), env={**os.environ, "LC_ALL": "C"}, check=True)
         except (OSError, subprocess.SubprocessError, UnicodeError):
             raise _refuse("cluster_target_unverified") from None
-        match = re.search(r"^Database system identifier:[ \t]*([0-9]+)$", result.stdout, re.MULTILINE)
-        if match is None:
+        values = [line.partition(":")[2].strip() for line in result.stdout.splitlines()
+                  if line.partition(":")[0] == field and ":" in line]
+        if len(values) != 1:
             raise _refuse("cluster_target_unverified")
-        return match[1]
+        return values[0]
+
+    def require_clean_image_source(self) -> None:
+        """Image capture starts and finishes on a verified clean primary."""
+        self.require_target(self.cfg.pg_data)
+        if (self._cluster_status() != "stopped"
+                or self._control_field("Database cluster state") != "shut down"
+                or self._control_field("Database system identifier") != self.system_identifier
+                or any(os.path.lexists(os.path.join(self.target, name))
+                       for name in ("standby.signal", "recovery.signal"))):
+            raise _refuse("maintenance_profile")
 
     def pin_stopped_cluster(self) -> None:
         """Bind one cluster and establish its stopped status under the runtime lease."""
@@ -200,7 +211,9 @@ class Server:
         self.require_target(config_value(self.cfg, self.target, "data_directory", data_fd=self._data))
         if self._cluster_status() == "running":
             raise _refuse("cluster_running")
-        self.system_identifier = self._system_identifier()
+        self.system_identifier = self._control_field("Database system identifier")
+        if re.fullmatch(r"[0-9]+", self.system_identifier) is None:
+            raise _refuse("cluster_target_unverified")
 
     def cluster_identity(self) -> dict:
         directory = os.fstat(self._data)
@@ -436,7 +449,7 @@ def _prepare_image_attempt(cfg: config.Config, server: Server, *, profile_digest
     if parent["device"] != cluster["device"]:
         raise _refuse("maintenance_profile")
     attempt = new_id()
-    record = {"version": 2, "tenant": cfg.tenant, "enrollment": new_id(), "attempt": attempt, "cluster": cluster,
+    record = {"version": 3, "tenant": cfg.tenant, "enrollment": new_id(), "attempt": attempt, "cluster": cluster,
               "custody_parent": parent, "directory": os.path.basename(server.directory),
               "phase": "prepared", "profile": profile_digest, "image": f"upgrade-{attempt}.upmsimg"}
     if re.fullmatch(r"[0-9a-f]{64}", profile_digest) is None:
@@ -451,6 +464,8 @@ def _prepare_image_attempt(cfg: config.Config, server: Server, *, profile_digest
 
 
 def _require_image_prepared(cfg: config.Config, record: dict) -> None:
+    if type(record.get("version")) is not int or record["version"] != 3:
+        raise _refuse("maintenance_journal_invalid")
     upgrade_custody.require_prepared(cfg, record)
     if daemon.read_launch_record(cfg) != record or os.path.lexists(
             os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD + ".tmp")):
@@ -459,7 +474,11 @@ def _require_image_prepared(cfg: config.Config, record: dict) -> None:
 
 
 def abandon_prepared(cfg: config.Config) -> None:
-    """Retire a preparation after establishing exclusion, with no PostgreSQL launch or SQL."""
+    """Retire a legacy preparation after establishing exclusion.
+
+    Image attempts are fenced by take_upgrade_lease and checked_intent.
+    Their separate, copy-aware retirement transition is still held.
+    """
     with ExitStack() as stack:
         stack.enter_context(child_reaping())
         lease = take_upgrade_lease(cfg, stack)
