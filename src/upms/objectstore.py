@@ -393,7 +393,15 @@ class ObjectStore:
         An interrupted publication or unrecognized entry leaves custody
         unresolved. The maintenance owner must exclude writers for the scan.
         """
-        self.check_available()
+        root = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+        try:
+            if set(os.listdir(root)) != {"objects", "staging"}:
+                raise ObjectUnavailable("objects", "unknown_store_entry")
+            for name, fd in (("objects", self._objects), ("staging", self._staging)):
+                if not os.path.samestat(os.stat(name, dir_fd=root, follow_symlinks=False), os.fstat(fd)):
+                    raise ObjectUnavailable("objects", "store_changed")
+        finally:
+            os.close(root)
         if os.listdir(self._staging):
             raise ObjectUnavailable("staging", "unfinished_publication")
         units = set()

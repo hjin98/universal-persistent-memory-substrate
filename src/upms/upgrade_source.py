@@ -15,10 +15,12 @@ import re
 
 import psycopg
 from psycopg import sql
+from psycopg.rows import dict_row
+from psycopg.types.range import Range
 from cryptography.exceptions import InvalidTag
 
 from . import archive, crypto, recovery_log as rl, restore
-from .backup import ArchiveCopy
+from .backup import ArchiveCopy, _personal_scope
 from .capture import parse_payload_ref
 from .committer import Committer
 from .db import migrate
@@ -57,6 +59,11 @@ def _snapshot(conn: psycopg.Connection) -> None:
             or conn.execute("SHOW transaction_isolation").fetchone() != ("repeatable read",)
             or conn.execute("SHOW TimeZone").fetchone() != ("UTC",)):
         raise _refuse("snapshot")
+    conn.execute("SET LOCAL row_security = off")
+    conn.execute("SET LOCAL search_path = pg_catalog")
+    conn.execute("SET LOCAL extra_float_digits = 3")
+    conn.execute("SET LOCAL IntervalStyle = 'postgres'")
+    conn.execute("SET LOCAL bytea_output = 'hex'")
     migrate.require_current(conn, restore._source_stage_registry())
 
 
@@ -84,13 +91,20 @@ def _chain(raw: bytes, log_key: bytes) -> list[rl.Entry]:
 
 
 def _log_rows(conn: psycopg.Connection, tenant: str, entries: list[rl.Entry], last: int) -> dict[int, tuple]:
-    rows = {row[0]: row[1:] for row in conn.execute(
+    observed = conn.execute(
         "SELECT i.log_position, i.operation, i.principal, i.request_ref, i.request_digest, i.outcome,"
         " i.result_ref, i.commit_position, i.committed_at, r.operation, r.outcome, r.commit_position,"
-        " r.committed_at, r.error_code FROM canonical.idempotency i JOIN canonical.result_record r"
+        " r.committed_at, r.error_code, to_jsonb(i) - ARRAY['tenant_id','log_position','operation','principal',"
+        " 'request_ref','request_digest','outcome','result_ref','commit_position','committed_at']"
+        " FROM canonical.idempotency i JOIN canonical.result_record r"
         " ON (i.tenant_id, i.result_ref) = (r.tenant_id, r.result_id)"
         " WHERE i.tenant_id = %s AND i.log_position IS NOT NULL", (tenant,)
-    )}
+    )
+    rows = {}
+    for position, *row in observed:
+        if position in rows or row.pop() != {}:
+            raise _refuse("log_rows")
+        rows[position] = tuple(row)
     operations = {e.position: e.body for e in entries if e.body["kind"] in rl.OPERATION_KINDS}
     if rows.keys() != operations.keys():
         raise _refuse("log_rows")
@@ -121,6 +135,32 @@ def _log_rows(conn: psycopg.Connection, tenant: str, entries: list[rl.Entry], la
     if seen != operations.keys():
         raise _refuse("log_decisions")
     return rows
+
+
+def _publication_result(source, reader, tenant, result_id, position, committed_at, expected_result):
+    with source.cursor(row_factory=dict_row) as cur:
+        result = cur.execute("SELECT * FROM canonical.result_record WHERE tenant_id = %s AND result_id = %s",
+                             (tenant, result_id)).fetchone()
+        keys = cur.execute("SELECT * FROM canonical.key_inventory WHERE tenant_id = %s AND subject_ref = %s"
+                           " AND key_kind = 'unit_data'", (tenant, result_id)).fetchall()
+    common = {"tenant_id": tenant, "commit_position": position, "committed_at": committed_at}
+    if result is None or not result.get("sealed") or result != {
+        **common, "result_id": result_id, "operation": "archive_copy", "outcome": "committed",
+        "error_code": None, "sealed": result["sealed"], "missing_since_restore": None, "receipt": None,
+        "deletion_binding": None, "deletion_receipt": None, "related_revisions": [],
+    } or len(keys) != 1:
+        raise _refuse("archive_result")
+    key = keys[0]
+    scope = reader.scope_key_ref(source, _personal_scope(source, tenant))
+    if not is_id(key.get("key_id")) or not key.get("wrapped_key") or key != {
+        **common, "key_id": key["key_id"], "key_version": 1, "key_kind": "unit_data", "subject_ref": result_id,
+        "wrapped_key": key["wrapped_key"], "scope_key_ref": scope,
+        "copies": [{"wrapper": "kms", "identity": scope}], "state": "live", "destroyed_position": None,
+        "unused_position": None, "wrapped_removed_position": None, "rotation_target": False,
+    }:
+        raise _refuse("archive_result")
+    if reader.open_result(source, result_id, cache_keys=False) != expected_result:
+        raise _refuse("archive_result")
 
 
 def _suffix(source, selected, entries, rows, result_reader, *, tenant, name, position, committed_at):
@@ -174,45 +214,44 @@ def _suffix(source, selected, entries, rows, result_reader, *, tenant, name, pos
             writer = principal
             result_id = decided.body["result_ref"]
             result_ids.append(result_id)
-            key_rows = source.execute(
-                "SELECT state, wrapped_key <> ''::bytea, commit_position, committed_at"
-                " FROM canonical.key_inventory WHERE tenant_id = %s AND subject_ref = %s AND key_kind = 'unit_data'",
-                (tenant, result_id)
-            ).fetchall()
-            if (key_rows != [("live", True, rows[op.position][6], rows[op.position][7])]
-                    or result_reader.open_result(source, result_id, cache_keys=False)
-                    != {"backup_id": copy_id, "state": state["state"]}):
-                raise _refuse("archive_result")
+            _publication_result(source, result_reader, tenant, result_id, *rows[op.position][6:8],
+                                {"backup_id": copy_id, "state": state["state"]})
     except (KeyError, TypeError, ValueError, InvalidTag, crypto.ScopeKeyAbsent, crypto.KmsUnavailable):
         raise _refuse("archive_result") from None
     if len(set(result_ids)) != 3 or rows[suffix[-2].position][7] != committed_at:
         raise _refuse("archive_suffix")
-    copy = source.execute(
-        "SELECT kind, location, archive_id, target, name, lower(covered_positions), upper(covered_positions),"
-        " cut_at, state, closure, may_exist, off_machine, attempt, claimed_names, commit_position, committed_at,"
-        " exit_basis, failure, rotation_due, state_at, current_at, attempt_at FROM canonical.backup_inventory"
-        " WHERE tenant_id = %s AND backup_id = %s", (tenant, copy_id)
-    ).fetchone()
+    with source.cursor(row_factory=dict_row) as cur:
+        copy = cur.execute("SELECT * FROM canonical.backup_inventory WHERE tenant_id = %s AND backup_id = %s",
+                           (tenant, copy_id)).fetchone()
     state_at = datetime.fromisoformat(suffix[-2].body["replayable_state"]["time"])
-    if copy != ("archive", target_id, selected.archive_id, target_id, name, manifest["cut"], manifest["cut"] + 1,
-                cut_at, "current", manifest["closure"], True, False, "succeeded", [name], position, committed_at,
-                None, None, None, state_at, state_at, state_at):
+    if copy != {
+        "backup_id": copy_id, "tenant_id": tenant, "commit_position": position, "committed_at": committed_at,
+        "kind": "archive", "covered_positions": Range(manifest["cut"], manifest["cut"] + 1),
+        "location": target_id, "rotation_due": None, "archive_id": selected.archive_id, "target": target_id,
+        "name": name, "state": "current", "closure": manifest["closure"], "exit_basis": None,
+        "state_at": state_at, "current_at": state_at, "cut_at": cut_at, "may_exist": True,
+        "claimed_names": [name], "attempt": "succeeded", "attempt_at": state_at, "failure": None,
+        "off_machine": False, "key_rewrite_position": None,
+    }:
         raise _refuse("archive_copy")
     return copy_id, result_ids
 
 
 def _projection(source, anchor, selected, copy_id, result_ids):
     """Stream exact canonical rows, removing just the independently matched four-table delta."""
-    base = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'canonical' AND table_type = 'BASE TABLE'"
+    base = ("SELECT relname FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace"
+            " WHERE nspname = 'canonical' AND relkind IN ('r', 'p', 'f')")
     tables = set(selected.manifest["row_counts"])
     if any({r[0] for r in conn.execute(base)} != tables for conn in (source, anchor)):
         raise _refuse("archive_tables")
     last = selected.manifest["log"]["last"]
     exclusions = {
         "backup_inventory": (sql.SQL(" WHERE backup_id <> %s"), (copy_id,)),
-        "idempotency": (sql.SQL(" WHERE (result_ref = ANY(%s) AND log_position = ANY(%s)) IS NOT TRUE"),
-                        (result_ids, [last + n for n in (1, 3, 5)])),
-        "key_inventory": (sql.SQL(" WHERE NOT (subject_ref = ANY(%s) AND key_kind = 'unit_data')"), (result_ids,)),
+        "idempotency": (sql.SQL(" WHERE (result_ref, log_position) NOT IN (VALUES (%s,%s), (%s,%s), (%s,%s))"
+                               " OR log_position IS NULL"),
+                        tuple(field for pair in zip(result_ids, (last + 1, last + 3, last + 5)) for field in pair)),
+        "key_inventory": (sql.SQL(" WHERE (subject_ref = ANY(%s) AND key_kind = 'unit_data') IS NOT TRUE"),
+                          (result_ids,)),
         "result_record": (sql.SQL(" WHERE result_id <> ALL(%s)"), (result_ids,)),
     }
     for table in sorted(tables):
@@ -255,6 +294,12 @@ def _payloads(source, selected, result_reader, store, tenant):
         inventory = store.recovery_inventory()
         if inventory & removed or live.keys() & removed:
             raise _refuse("payload_deletion_residue")
+        if removed and source.execute(
+            "SELECT 1 FROM canonical.key_inventory WHERE tenant_id = %s AND key_kind = 'unit_data'"
+            " AND subject_ref = ANY(%s) AND (state <> 'destroyed' OR octet_length(wrapped_key) <> 0) LIMIT 1",
+            (tenant, sorted(removed)),
+        ).fetchone():
+            raise _refuse("payload_deletion_residue")
         if inventory != live.keys() or sorted(live) != sorted(selected.manifest["payload_units"]):
             # Schema 44 has no other admitted owner for a committed object.
             raise _refuse("payload_inventory")
@@ -285,8 +330,10 @@ def verify_starting_cut(source: psycopg.Connection, anchor: psycopg.Connection, 
     """Compare the source with a private, verified archive load before any replay.
 
     Both connections already hold UTC read-only repeatable-read snapshots.
-    Authentic origin, file ownership, and latest-position custody are caller
-    obligations. Original-log bytes are never taken as authority in isolation.
+    The caller binds the anchor to an isolated load of this exact verified
+    archive before replay, and verifies archive name and target custody.
+    The suffix proves record consistency. The pinned original writer and
+    latest-position proof remain caller obligations.
     """
     _snapshot(source)
     _snapshot(anchor)

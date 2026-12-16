@@ -14,8 +14,8 @@ from upms.errors import UpmsError
 from upms.ids import new_id
 
 from . import base
-from .test_backup import LOG_KEY, PG_BIN
-from .test_restore import RestoreCase
+from .test_backup import LOG_KEY, PG_BIN, Crash
+from .test_restore import RestoreCase, perm_args
 
 
 class _PredecessorCommitter(Committer):
@@ -47,10 +47,10 @@ class _StartingCutFixture(RestoreCase):
     def before_archive(cls):
         pass
 
-    def read(self, raw=None, *, archive_name=None):
+    def read(self, raw=None, *, archive_name=None, source_dsn=None):
         with ExitStack() as stack:
             source, anchor = (stack.enter_context(psycopg.connect(dsn))
-                              for dsn in (self.super_dsn, self.anchor_dsn))
+                              for dsn in (source_dsn or self.super_dsn, self.anchor_dsn))
             for conn in (source, anchor):
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 conn.execute("SET LOCAL TIME ZONE 'UTC'")
@@ -117,6 +117,38 @@ class StartingCutCase(_StartingCutFixture):
         finally:
             self.sql("UPDATE canonical.key_inventory SET wrapped_key = %s WHERE subject_ref = %s", (original, result_id))
 
+    def test_complete_publication_rows_are_required(self):
+        changes = (
+            ("archive_copy", "UPDATE canonical.backup_inventory SET key_rewrite_position = 1",
+             "UPDATE canonical.backup_inventory SET key_rewrite_position = NULL"),
+            ("archive_result", """UPDATE canonical.result_record SET related_revisions = '["fixture"]'
+                                  WHERE operation = 'archive_copy'""",
+             "UPDATE canonical.result_record SET related_revisions = '[]' WHERE operation = 'archive_copy'"),
+            ("archive_result", "UPDATE canonical.key_inventory SET unused_position = 1 WHERE subject_ref IN"
+             " (SELECT result_ref FROM canonical.idempotency WHERE operation = 'archive_copy')",
+             "UPDATE canonical.key_inventory SET unused_position = NULL WHERE subject_ref IN"
+             " (SELECT result_ref FROM canonical.idempotency WHERE operation = 'archive_copy')"),
+            ("log_rows", "ALTER TABLE canonical.idempotency ADD COLUMN unexpected boolean DEFAULT true",
+             "ALTER TABLE canonical.idempotency DROP COLUMN unexpected"),
+        )
+        for check, change, undo in changes:
+            with self.subTest(change=change):
+                self.sql(change)
+                try:
+                    self.refused(check)
+                finally:
+                    self.sql(undo)
+        self.read()
+
+    def test_policy_filtered_rows_cannot_form_a_source_view(self):
+        self.sql("ALTER TABLE canonical.result_record ENABLE ROW LEVEL SECURITY")
+        try:
+            self.assertEqual(self.sql("SELECT count(*) FROM canonical.result_record", dsn=self.core_dsn), [(0,)])
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                self.read(source_dsn=self.core_dsn)
+        finally:
+            self.sql("ALTER TABLE canonical.result_record DISABLE ROW LEVEL SECURITY")
+
     def test_missing_or_changed_payload_bytes_refuse(self):
         unit = self.read().payloads[0].unit
         path = Path(self.store._committed_path(unit))
@@ -139,6 +171,12 @@ class StartingCutCase(_StartingCutFixture):
             self.refused("payload_inventory")
         finally:
             self.store.purge({unit})
+        unowned = Path(self.store.root) / "unexpected"
+        unowned.write_bytes(b"unowned fixture")
+        try:
+            self.refused("payload_unverified")
+        finally:
+            unowned.unlink()
         self.read()
 
 
@@ -168,3 +206,47 @@ class TombstonedPayloadCase(_StartingCutFixture):
 
     def test_tombstone_with_leftover_committed_payload_refuses(self):
         self.refused("payload_deletion_residue")
+
+    def test_absence_of_payload_does_not_clear_live_tombstoned_key(self):
+        ref, = self.sql("SELECT payload_ref FROM canonical.event JOIN canonical.tombstone"
+                        " ON logical_or_revision_id = revision_id")[0]
+        path = Path(self.store._committed_path(ref.split(":", 1)[0]))
+        original = path.read_bytes()
+        path.unlink()
+        try:
+            self.refused("payload_deletion_residue")
+        finally:
+            path.write_bytes(original)
+
+
+class VoidPrefixCase(_StartingCutFixture):
+    @classmethod
+    def before_archive(cls):
+        scope = cls.ids["scope"]
+        with psycopg.connect(cls.super_dsn) as conn:
+            current, = conn.execute(
+                "SELECT max(revision_no) FROM canonical.permission_revision WHERE scope_id = %s",
+                (scope,),
+            ).fetchone()
+        with mock.patch.object(cls.committer, "commit_bound", side_effect=Crash):
+            try:
+                cls.ops.run(principal=cls.owner, request_id=new_id(), operation="permission_revision",
+                            args=perm_args(scope, current, "rw--"))
+            except Crash:
+                pending = cls.log.head
+            else:
+                raise AssertionError("the pending operation was not interrupted")
+        # Same conflicting-revision control as the ordinary replay fixture.
+        with psycopg.connect(cls.super_dsn) as conn:
+            conn.execute(
+                "INSERT INTO canonical.permission_revision "
+                "(scope_id,revision_no,tenant_id,commit_position,committed_at,entries)"
+                " SELECT scope_id,revision_no+1,tenant_id,commit_position,committed_at,entries"
+                " FROM canonical.permission_revision WHERE scope_id = %s AND revision_no = %s",
+                (scope, current),
+            )
+        if (pending, "void") not in cls.ops.resolve_unresolved():
+            raise AssertionError("the log did not record the actual void")
+
+    def test_archived_void_matches_source_and_anchor_rows(self):
+        self.read()
