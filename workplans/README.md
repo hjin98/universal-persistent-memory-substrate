@@ -599,10 +599,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_Round_3_Disposition_2026-12-16.md` | Disposition (Claude) | Round 4: H-1, M-A, script Lows. |
 | `UPMS_Gate_B_Round_4_Evidence_2026-12-16.md` | D4 Gate B implementation evidence (Codex) | Round 4: Gate C window disposition; exit check over about 150,000 states per setting with listed terminal and evidence-loss holds; owner script teardown and parameters. |
 | `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_4_2026-12-16.md` | Generated table | Round 4 reachable states with classification and continuation. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_21_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds the round 4 model, host checks and owner tool; OD-4 recorded; four bounded items put to D3 (§B9). Under review. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_21_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds the round 4 model, host checks and owner tool; OD-4 recorded; four bounded items put to D3 (§B9). Superseded by 0.22. |
 | `UPMS_Migration_Contract_0_21_Gate_B_Sol_Review_2026-12-16.md` | Cross-family review (GPT-6.2 Sol) | 0.21: NO-PASS; no-write selection after start contradicts 0.15; registered-directory evidence after restart; OD-5 stays with the owner. |
 | `UPMS_Gate_B_Round_4_Claude_Review_2026-12-16.md` | Cross-family review (Claude) | Round 4: model PASS; owner script PASS for the disposable setup; text claims to correct. |
 | `UPMS_Gate_B_0_21_and_Round_4_Disposition_2026-12-16.md` | Disposition (Claude) | Codex round 5 and proposal 0.22. |
+| `UPMS_Gate_B_Round_5_Evidence_2026-12-16.md` | D4 Gate B implementation evidence (Codex) | Round 5: no-write only before a durable start; registered-directory evidence; supervisor-first policy record; shared lifecycle lock; exit property and full terminal and evidence-loss list; owner tool revision 6. |
+| `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_5_2026-12-16.md` | Generated table | Round 5 reachable states with classification and continuation. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_22_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 5; repairs the 0.21 text blockers; five bounded items to D3 or Gate C (§B9). Under review. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
