@@ -546,7 +546,11 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_14.md` | D4 proposal and qualification plan (Codex) | Specifies the ratified logical-image path under the inherited 0.13 refusal until qualification and authorization. |
 | `UPMS_Migration_Contract_0_14_Claude_Opus_5_5_Review.md` | Cross-family delta review | **NO-PASS** on inherited publication rules, lifecycle custody and reverse log coverage. |
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_15.md` | D4 proposal and qualification plan (Codex) | Addresses the 0.14 findings with explicit clause precedence, publication and custody transitions, and positive reverse coverage. |
+| `UPMS_Migration_Contract_0_15_Claude_Opus_5_5_Review.md` | Cross-family delta review | **PASS** for staged implementation and qualification. Keeps zero admitted production profiles. |
+| `UPMS_Migration_Contract_0_15_Review_Disposition.md` | Review disposition | Records gate interpretations, the narrow first profile and the reverse-coverage witness. |
 | `UPMS_Increment_16c_Decision_Cut_Feasibility_2026-12-15.md` | Bounded fixture evidence | Matches five real predecessor commit decisions and one real void to canonical rows and tests the missing-row refusal. |
 | `UPMS_Increment_16c_Role_ACL_Feasibility_2026-12-15.md` | Bounded fixture evidence | Preserves measured ownership and ACLs in a fresh schema-44 cluster and detects missing membership and a worker overgrant. |
+| `UPMS_Increment_16c_Migration_45_Feasibility_2026-12-15.md` | Bounded fixture evidence | Exact migration DDL interrupted after grant execution rolls back. Successful retry enables worker registry access while preserving 71 non-registry table digests. |
+| `UPMS_Increment_16c_Encrypted_DB_Cut_Feasibility_2026-12-15.md` | Bounded fixture evidence | Streams the encrypted database component at cut 12 and matches all 72 measured tables and eight complete result reads in a fresh cluster. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

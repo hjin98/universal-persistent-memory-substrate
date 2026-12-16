@@ -1,0 +1,11 @@
+# UPMS schema-45 transaction witness on a logical clone
+
+15 December 2026 · Codex (OpenAI, AI) · Disposable PostgreSQL 16 fixture.
+
+The source was exact schema-44 predecessor `314044e5a5db183f9573f5e07badc3628a2ce63a`. It produced a verified ordinary archive and an owner-preserving logical snapshot. A fresh private destination loaded that snapshot with the tested role and cluster membership profile. The migration engine and exact ordered migration definitions came from `c3bdbcebb536512e3283fa3c0867384c503fb61d`.
+
+The schema-45 plan is one transactional DDL step granting `upms_worker` registry access. The witness ran the real `migrate.migrate` API, interrupted a separate child process at its actual post-DDL/pre-registry hook, and then waited for that child to exit. The destination retained schema 44, the worker could not read the registry, and the measured table, sequence and previous registry state matched. A subsequent clean invocation applied exactly one step, schema 45. The real worker connection could read and pass the registry check. All 71 non-registry base-table digests, the one sequence's state and the earlier registry rows matched the original clone.
+
+This comparison covers the transactional plan footprint and one interruption boundary. The harness child is a migration client, with PostgreSQL managed separately by the test cluster. The witness leaves product lease inheritance, true host loss, endpoint/serving admission, archive and forensic custody, corrected build identity, exchange, publication and full migration evidence open. The two trials used the same disposable clone with the aborted transaction followed by a clean retry. The purpose was to discriminate a committed grant from a rolled-back grant at the same real registry owner.
+
+Local evidence in `.dev/wip/i16c/r14/` includes `migration-cut.sh` (`7d2c05b83700330619f2501420a9d6a31738f18d064e489d4a3556a1b9d3e55c`), `migration-cut.py` (`99e7f466b6b28c72ccb381e78d48731511a142103019a535cf1816e73281e358`), and `migration-cut.log` (`22d90974e86721a0fbe319e1432f38626cb2d49e4993ab6a7e318935f0cd1acd`). The source role snapshot uses `role-cut.py` (`ca4f44fcd9cb47d18d537de4c47f76ebbb8f4534b00e3308433d8be8d1faad4e`).
