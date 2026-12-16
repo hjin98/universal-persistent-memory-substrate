@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import json
+import pwd
 import shutil
 import signal
 import subprocess
@@ -688,14 +689,15 @@ rows = json.loads(mounts.read_text()) if mounts.exists() else []
 if program == "cryptsetup":
     sub = args[0]
     if sub in {"luksUUID", "isLuks", "luksFormat"}:
-        header = root / "instance.luks"
+        backing = args[-1]
+        has_header = "user.stub_luks" in os.listxattr(backing)
         if sub == "luksUUID":
-            print(header.read_text())
+            print(os.getxattr(backing, "user.stub_luks").decode())
         elif sub == "isLuks":
-            sys.exit(0 if header.exists() else 1)
+            sys.exit(0 if has_header else 1)
         else:
-            assert not header.exists()
-            put(header, args[args.index("--uuid") + 1])
+            assert not has_header
+            os.setxattr(backing, "user.stub_luks", args[args.index("--uuid") + 1].encode())
     elif sub == "open":
         backing, name = args[-2:]
         index = ("upms-instance", "upms-verify", "upms-decompress", "upms-diag").index(name)
@@ -706,10 +708,9 @@ if program == "cryptsetup":
         assert not (mapper / name).exists()
         if index == 0:
             assert args[args.index("--key-file") + 1] == str(root / "etc/upms-luks/instance.key")
-            prefix = "CRYPT-LUKS2-" + (root / "instance.luks").read_text().replace("-", "")
-            persisted = root / "instance.fs"
-            if persisted.exists():
-                put(dm / "fs", persisted.read_text())
+            prefix = "CRYPT-LUKS2-" + os.getxattr(backing, "user.stub_luks").decode().replace("-", "")
+            if "user.stub_fs" in os.listxattr(backing):
+                put(dm / "fs", os.getxattr(backing, "user.stub_fs").decode())
         else:
             assert args[args.index("--key-file") + 1] == "/dev/urandom"
             assert args[args.index("--keyfile-size") + 1] == "64"
@@ -762,7 +763,8 @@ elif program in {"blkid", "mkfs.ext4", "e2fsck", "dumpe2fs"}:
         assert not fs.exists()
         put(fs, value)
         if path.name == "upms-instance":
-            put(root / "instance.fs", value)
+            backing = (sys_block / "loop0/loop/backing_file").read_text().rstrip("\n")
+            os.setxattr(backing, "user.stub_fs", value.encode())
     else:
         assert fs.exists()
         if program == "dumpe2fs":
@@ -778,7 +780,9 @@ elif program == "umount":
     mounts.write_text(json.dumps([row for row in rows if row["target"] != args[0]]))
     Path(args[0]).chmod(0o755)
 elif program == "systemctl":
-    assert args[0] in {"daemon-reload", "enable", "disable"}
+    assert args[0] in {"daemon-reload", "enable", "stop", "disable"}
+    if args[0] != "daemon-reload":
+        assert (root / "etc/systemd/system" / args[1]).is_file()
     if args[0] == "enable":
         put(root / "unit-enabled", "yes")
     elif args[0] == "disable":
@@ -814,12 +818,15 @@ class OwnerTool(unittest.TestCase):
         self.manifest = self.root / "etc/upms-luks.d/manifest.tsv"
         self.state = self.root / "etc/upms-luks/owner-v5.json"
         self.trace = self.root / "trace"
+        self.owner_name = pwd.getpwuid(os.getuid()).pw_name
 
-    def invoke(self, *args, status=0, kill=None, occurrence=1):
+    def invoke(self, *args, status=0, kill=None, occurrence=1, pass_owner=True):
         if kill:
             put(self.root / "kill", f"{kill} {occurrence}\n")
         if args == ("setup",):
             args = (*args, "--expect-sha256", self.source_digest)
+        if pass_owner and args[0] in ("setup", "open", "rekey", "teardown") and "--owner-user" not in args:
+            args = (*args, "--owner-user", self.owner_name)
         result = subprocess.run(["/bin/bash", self.source, "--stub", self.root, *args],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, status, (args, kill, result.stdout, result.stderr))
@@ -919,6 +926,10 @@ class OwnerTool(unittest.TestCase):
                 self.invoke("setup", kill=point, occurrence=occurrence, status=-signal.SIGKILL)
                 if point != "ready":
                     self.assertFalse(self.ready.exists())
+                if point.startswith("backing-created-"):
+                    name = point.removeprefix("backing-created-")
+                    self.assertIn("unadmitted backing", self.invoke("setup", status=1).stderr)
+                    (self.root / f"var/lib/upms-luks/{name}.img").unlink()
                 self.resume_setup()
         print(f"owner stub setup kill placements: {len(points)}", flush=True)
 
@@ -1043,9 +1054,9 @@ class OwnerTool(unittest.TestCase):
         self.assertFalse(self.ready.exists())
 
     def test_existing_instance_key_and_identity_survive_setup(self):
-        header = put(self.root / "instance.luks", LUKS)
-        fs = put(self.root / "instance.fs", fs_uuid(12))
         backing = put(self.root / "var/lib/upms-luks/instance.img", "a" * (8 * 4096))
+        os.setxattr(backing, "user.stub_luks", LUKS.encode())
+        os.setxattr(backing, "user.stub_fs", fs_uuid(12).encode())
         backing.parent.parent.parent.chmod(0o755)
         backing.parent.parent.chmod(0o755)
         backing.parent.chmod(0o700)
@@ -1065,7 +1076,8 @@ class OwnerTool(unittest.TestCase):
         self.assertEqual((instance.protection.luks_uuid, instance.filesystem_uuid, instance.opened_utc),
                          (LUKS, fs_uuid(12), AT))
         self.assertEqual((key.stat().st_ino, key.stat().st_mtime_ns), (key_info.st_ino, key_info.st_mtime_ns))
-        self.assertEqual((header.read_text(), fs.read_text()), (LUKS, fs_uuid(12)))
+        self.assertEqual(tuple(os.getxattr(backing, k).decode() for k in ("user.stub_luks", "user.stub_fs")),
+                         (LUKS, fs_uuid(12)))
         self.assertNotIn("cryptsetup luksFormat", (self.root / "commands").read_text())
 
     def test_owner_operation_waits_for_shared_lifecycle_lock(self):
@@ -1158,16 +1170,64 @@ class OwnerTool(unittest.TestCase):
         self.assertIn("outstanding requests", self.invoke("teardown", status=1).stderr)
         outstanding.unlink()
         self.invoke("teardown", kill="teardown-remove-verify", status=-signal.SIGKILL)
+        self.invoke("teardown", kill="teardown-unit-removed", status=-signal.SIGKILL)
         self.invoke("teardown")
-        self.assertFalse(self.manifest.exists())
-        self.assertFalse(any((self.root / "var/lib/upms-luks").glob("*.img")))
-        self.assertIn("teardown is latched", self.invoke("open", status=1).stderr)
+        for removed in (self.manifest, self.state, self.ready, self.state.parent / "instance.key",
+                        self.manifest.parent / "teardown.tsv", self.root / "usr/local/sbin/upms-luks",
+                        self.root / "etc/systemd/system/upms-luks.service", self.root / "unit-enabled"):
+            self.assertFalse(removed.exists(), removed)
+        self.assertEqual(list((self.root / "var/lib/upms-luks").iterdir()), [])
+        self.assertTrue(path.exists())
+        self.assertTrue((self.ready.parent / "lifecycle.lock").is_file())
+        self.assertIn("owner state absent", self.invoke("open", status=1).stderr)
+        path.unlink()
+        with self.source.open("ab") as source:
+            source.write(b"\n# second reviewed draft in the fixture\n")
+        self.source_digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        self.invoke("setup")
+        self.settled()
+
+    def test_teardown_skips_uninstalled_unit(self):
+        self.invoke("setup", kill="open-intent-visible-verify", status=-signal.SIGKILL)
+        self.assertFalse((self.root / "etc/systemd/system/upms-luks.service").exists())
+        self.assertIn("waiting for supervisor", self.invoke("teardown", status=1).stderr)
+        _, challenge = (self.manifest.parent / "teardown.tsv").read_text().split("\t", 1)
+        permit = put(self.root / "requests/teardown.tsv", "unbound-disposable\t" + challenge)
+        permit.chmod(0o600)
+        self.invoke("teardown")
+        self.assertFalse(self.state.exists())
+        self.assertNotIn("systemctl ", (self.root / "commands").read_text())
+
+    def test_teardown_removes_unit_published_before_installed_flag(self):
+        self.invoke("setup", kill="install-unit", status=-signal.SIGKILL)
+        unit = self.root / "etc/systemd/system/upms-luks.service"
+        self.assertTrue(unit.exists())
+        self.assertFalse(json.loads(self.state.read_text())["installed"])
+        self.assertIn("waiting for supervisor", self.invoke("teardown", status=1).stderr)
+        _, challenge = (self.manifest.parent / "teardown.tsv").read_text().split("\t", 1)
+        permit = put(self.root / "requests/teardown.tsv", "unbound-disposable\t" + challenge)
+        permit.chmod(0o600)
+        self.invoke("teardown")
+        self.assertFalse(unit.exists())
+        self.assertFalse(self.state.exists())
+        self.assertIn("systemctl disable\n", (self.root / "commands").read_text())
+
+    def test_owner_account_required_and_used_by_boot_unit(self):
+        for arguments in (("setup",), ("open",), ("rekey", "request"), ("teardown",)):
+            self.assertIn("requires --owner-user", self.invoke(*arguments, pass_owner=False, status=1).stderr)
+        self.assertIn("getent", self.invoke("setup", "--expect-sha256", self.source_digest,
+                                           "--owner-user", "0", status=1).stderr)
+        self.assertFalse(self.state.exists())
+        self.invoke("setup")
+        unit = (self.root / "etc/systemd/system/upms-luks.service").read_text()
+        self.assertIn(f"ExecStart=/usr/local/sbin/upms-luks open --owner-user {self.owner_name}\n", unit)
+        self.assertIn("TimeoutStartSec=10min\n", unit)
 
     def test_backing_first_creation_excludes_an_unadmitted_file(self):
         self.invoke("setup", kill="allocate-intent-instance", status=-signal.SIGKILL)
         path = put(self.root / "var/lib/upms-luks/instance.img", "unadmitted")
         path.chmod(0o600)
-        self.assertIn("File exists", self.invoke("setup", status=1).stderr)
+        self.assertIn("unadmitted backing", self.invoke("setup", status=1).stderr)
         self.assertEqual(path.read_text(), "unadmitted")
 
     def test_stub_records_replay_through_strict_reader_and_model(self):

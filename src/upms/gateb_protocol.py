@@ -1401,9 +1401,15 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         number = bound.get(role)
         item = _generation(slot, number)
         settled = history.fact(head.kind + "_settled") if head else None
+        allocation = _allocation_check(state, history)
+        if (allocation == "directory_continuity_unproved"
+                and history.fact("original_retention_settled") and not history.fact("exchange")):
+            # The exact external slot move can precede both taint disposition
+            # and the supervisor's exchange record.
+            allocation = _allocation_check(state, history, moved=True)
         _require(head is not None and head.kind in (Phase.PREPARED, Phase.STARTED, Phase.SELECTED)
                  and settled is not None and settled.data == (head.digest,) and _has_active_fences(state, head)
-                 and _allocation_check(state, history) is None and _host_ready(state)
+                 and allocation is None and _host_ready(state)
                  and _persistent_ready(state)
                  and item is not None and slot.mapping != number
                  and (item.retired_by == "restart" or item.tainted and bool(item.retired_by))
