@@ -544,6 +544,9 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Increment_16c_Recovery_Image_D3_0_3_Review_Disposition.md` | Review disposition | Exact authority and evidence bindings, interpretations for ratification, and remaining D4 and 16c gates. |
 | `UPMS_Owner_Ratification_Increment_16c_Recovery_Image_D3_0_3_2026-12-15.md` | Owner ratification record | Binds exact 0.3, its independent review and the N3-01/N3-02 interpretations. |
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_14.md` | D4 proposal and qualification plan (Codex) | Specifies the ratified logical-image path under the inherited 0.13 refusal until qualification and authorization. |
+| `UPMS_Migration_Contract_0_14_Claude_Opus_5_5_Review.md` | Cross-family delta review | **NO-PASS** on inherited publication rules, lifecycle custody and reverse log coverage. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_15.md` | D4 proposal and qualification plan (Codex) | Addresses the 0.14 findings with explicit clause precedence, publication and custody transitions, and positive reverse coverage. |
 | `UPMS_Increment_16c_Decision_Cut_Feasibility_2026-12-15.md` | Bounded fixture evidence | Matches five real predecessor commit decisions and one real void to canonical rows and tests the missing-row refusal. |
+| `UPMS_Increment_16c_Role_ACL_Feasibility_2026-12-15.md` | Bounded fixture evidence | Preserves measured ownership and ACLs in a fresh schema-44 cluster and detects missing membership and a worker overgrant. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
