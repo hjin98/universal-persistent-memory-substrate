@@ -571,8 +571,11 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Increment_16c_Staged_Capture_D4_Operator_Procedure_Proposal_2026-12-16.md` | D4 operator procedure proposal | Anchor and stage provisioning duties; not yet sufficient as D4 text (T1, T2, T4). |
 | `UPMS_Increment_16c_Capture_Third_Repairs_Claude_Opus_5_5_Review_2026-12-16.md` | Cross-family delta review | **PASS for the narrowed staged claim**; no High; T1 to T5 for the procedure and next round. |
 | `UPMS_Increment_16c_Capture_Third_Repairs_Disposition_2026-12-16.md` | Review disposition | T1 to T5 carried into the next round. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_16_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Gate B allocation identity, protection, scratch, capacity, enrollment and restart. Superseded by 0.17 after review. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_16_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Gate B allocation identity, protection, scratch, capacity, enrollment and restart. Superseded by 0.17. |
 | `UPMS_Migration_Contract_0_16_Gate_B_Sol_Review_2026-12-16.md` | Cross-family review (Sol) | **NO-PASS** as Gate B basis; possible SERIOUS CHALLENGE on G4 scratch-key retirement; Highs on G1 to G6. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_17_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Revision of 0.16 after Sol's review; superseded by 0.18. |
+| `UPMS_Migration_Contract_0_17_Gate_B_Sol_Review_2026-12-16.md` | Cross-family review (Sol) | **NO-PASS**; possible SERIOUS CHALLENGES on trust-boundary scope and recovery-key persistence; scratch-key retirement still unproven. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_18_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Ephemeral-key scratch replaces erase-based retirement; legal-prefix table; narrowed trust boundary. Under review. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
