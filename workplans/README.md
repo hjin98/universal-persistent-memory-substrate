@@ -559,5 +559,6 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Increment_16c_Encrypted_Capture_Evidence_2026-12-16.md` | D4 staged implementation and evidence | Encrypted logical capture and independent verification load on disposable instances, interruption and role drift controls, and open profile qualification. |
 | `UPMS_Increment_16c_Encrypted_Capture_Claude_Opus_5_5_Review_2026-12-16.md` | Cross-family code review | **NO-PASS** on initial capture, with source and key-scope findings. |
 | `UPMS_Increment_16c_Encrypted_Capture_Claude_Opus_5_5_Followup_2026-12-16.md` | Cross-family delta review | **NO-PASS** on the first repair. The evidence record binds subsequent repairs, their local controls and the pending exact-candidate review. |
+| `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
