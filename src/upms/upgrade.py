@@ -92,11 +92,16 @@ def libpq_defaults_cleared():
         os.environ.update(kept)
 
 
-def config_value(cfg: config.Config, pg_data: str, name: str, *, data_fd: int) -> str:
+def config_value(cfg: config.Config, pg_data: str, name: str, *, data_fd: int,
+                 config_file: str | None = None) -> str:
     """A parameter's value from the cluster's configuration files, without starting a server (F9).
     Exactly as printed, less the newline ``postgres -C`` adds: nothing is trimmed (M9)."""
+    command = [os.path.join(cfg.pg_bin, "postgres"), "-D", pg_data, "-C", name]
+    if config_file is not None:
+        # Reparse the running cluster's same main and auto configuration files.
+        command.extend(["-c", f"config_file={config_file}", "-c", f"data_directory={pg_data}"])
     try:
-        r = subprocess.run([os.path.join(cfg.pg_bin, "postgres"), "-D", pg_data, "-C", name],
+        r = subprocess.run(command,
                            capture_output=True, text=True, timeout=daemon.PG_STATUS_SECONDS, pass_fds=(data_fd,))
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         raise _refuse("configuration_unreadable") from None

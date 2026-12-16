@@ -49,6 +49,8 @@ class _StartingCutFixture(RestoreCase):
         pass
 
     def read(self, raw=None, *, archive_name=None, source_dsn=None, archive_target=None):
+        if archive_target is None:
+            archive_target = self.target["target_id"]
         with ExitStack() as stack:
             source, anchor = (stack.enter_context(psycopg.connect(dsn))
                               for dsn in (source_dsn or self.super_dsn, self.anchor_dsn))

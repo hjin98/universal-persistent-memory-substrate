@@ -13,10 +13,12 @@ import unittest
 from unittest import mock
 
 import psycopg
+from psycopg.types.json import Jsonb
 
 from upms import archive, canonical, credentials, crypto, daemon, recovery_log, restore, upgrade, upgrade_capture
-from upms import upgrade_image, upgrade_log
+from upms import upgrade_image, upgrade_log, upgrade_roles
 from upms.committer import Committer, derive_request_key
+from upms.db import migrate
 from upms.errors import UpmsError
 from upms.ids import new_id
 from upms.objectstore import ObjectStore
@@ -193,19 +195,44 @@ class _ImageCaptureFixture(_StartingCutFixture):
                 maximum_bytes=16 << 20, hit=hit)
 
     @contextmanager
-    def _verification_stage(self, staged, anchor_dsn):
-        staged.create_database("verification")
+    def _verification_stage(self, anchor_dsn, *, cluster=None):
+        if cluster is None:
+            cluster = Cluster().start()
+            self.addCleanup(cluster.stop)
+            # Provision schema-44 global roles without touching the load database.
+            migrate.migrate(cluster.conninfo(), restore._source_stage_registry())
+        cluster.create_database("verification")
         scratch = BytesIO()
-        keys = Path(self.tmp) / "independent-keys.json"
-        store = ObjectStore(str(Path(self.tmp) / "independent-objects"))
+        root = Path(tempfile.mkdtemp(prefix="verify-", dir=self.tmp))
+        keys = root / "independent-keys.json"
+        store = ObjectStore(str(root / "independent-objects"))
         self.addCleanup(store.close)
-        with psycopg.connect(staged.conninfo("verification"), autocommit=True) as stage, \
+        with psycopg.connect(cluster.conninfo("verification"), autocommit=True) as stage, \
                 psycopg.connect(anchor_dsn) as anchor:
             anchor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             anchor.execute("SET LOCAL TIME ZONE 'UTC'")
             yield dict(kit=self.kit, scratch=scratch, stage=stage, anchor=anchor,
                        selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=str(keys),
                        stage_store=store, maximum_bytes=16 << 20)
+
+    def _foreign_archive(self):
+        copy_dir = Path(tempfile.mkdtemp(prefix="a", dir=self.tmp))
+        copy = copy_dir / Path(self.archive_path).name
+        shutil.copyfile(self.archive_path, copy)
+        selected = archive.validate(str(copy), self.kit, str(copy_dir / "selection"), pg_bin=PG_BIN, bind_file=True)
+        self.assertEqual(selected.file_binding.digest, self.selected.file_binding.digest)
+        selected.file_binding.require_current(copy.name)
+        return copy, selected
+
+    def _change_anchor_target(self, anchor_dsn, target):
+        self.sql("UPDATE canonical.backup_config SET targets = %s WHERE tenant_id = %s",
+                 (Jsonb([target]), self.tenant), dsn=anchor_dsn)
+
+    def _assert_no_import(self, target):
+        self.assertEqual(len(target["scratch"].getvalue()), 0)
+        self.assertFalse(Path(target["stage_keys"]).exists())
+        self.assertFalse(target["stage_store"].recovery_inventory())
+        self.assertEqual(target["stage"].execute("SELECT to_regnamespace('canonical')").fetchone(), (None,))
 
     def _mutate_archive(self):
         path = Path(self.archive_path)
@@ -230,49 +257,48 @@ class _ImageCaptureFixture(_StartingCutFixture):
 
 class ImageCaptureCase(_ImageCaptureFixture):
     def test_pinned_capture_round_trips_database_log_keys_and_payloads(self):
-        with self._prepared_source() as (cfg, server, record, reader, staged, anchor_dsn, hit):
-            captured = self._capture(server, record, reader, anchor_dsn, hit)
+        # The source's private command line forces 0 while anchor and stage run
+        # at 4. Their explicit file assignment is identical.
+        assignment = "ALTER SYSTEM SET max_logical_replication_workers = 4"
+        self.sql(assignment)
+        self.addCleanup(self.sql, "ALTER SYSTEM RESET max_logical_replication_workers")
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            self.sql(assignment, dsn=anchor_dsn)
+
+            def check_private_override(point):
+                if point == "image.after_source_launch":
+                    with server.connect(read_only=True) as source:
+                        self.assertEqual(source.execute("SHOW max_logical_replication_workers").fetchone(), ("0",))
+                hit(point)
+
+            captured = self._capture(server, record, reader, anchor_dsn, check_private_override)
             self.assertTrue(server.stop())
             self.assertEqual(daemon.read_launch_record(cfg), record)
-            scratch = BytesIO()  # bounded synthetic fixture; no plaintext transport file
-            keys = str(Path(self.tmp) / "independent-keys.json")
-            stage_store = ObjectStore(str(Path(self.tmp) / "independent-objects"))
-            self.addCleanup(stage_store.close)
-            staged.create_database("verification")
-            with psycopg.connect(staged.conninfo("verification"), autocommit=True) as stage, \
-                    psycopg.connect(anchor_dsn) as anchor:
-                anchor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                anchor.execute("SET LOCAL TIME ZONE 'UTC'")
+            with self._verification_stage(anchor_dsn) as target:
+                stage = target["stage"]
+                keys = target["stage_keys"]
+                anchor_id, = target["anchor"].execute(
+                    "SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
+                stage_id, = stage.execute("SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
+                self.assertNotEqual(stage_id, anchor_id)
+                self.assertEqual(stage.execute("SHOW max_logical_replication_workers").fetchone(), ("4",))
+                stage.execute(assignment)
                 with self.assertRaises(UpmsError) as error:
                     wrong_pg = replace(captured, binding={**captured.binding, "pg_version": "150001"})
-                    upgrade_capture.verify_prepared(
-                        cfg, record, wrong_pg, kit=self.kit, scratch=scratch, stage=stage, anchor=anchor,
-                        selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=keys,
-                        stage_store=stage_store, maximum_bytes=16 << 20)
+                    upgrade_capture.verify_prepared(cfg, record, wrong_pg, **target)
                 self.assertEqual(error.exception.fields["check"], "image_verification_target")
-                self.assertFalse(Path(keys).exists())
-                self.assertEqual(scratch.getvalue(), b"")
+                self._assert_no_import(target)
                 stage.execute("ALTER ROLE upms_worker SET lock_timeout = '500ms'")
                 with self.assertRaises(UpmsError) as error:
-                    upgrade_capture.verify_prepared(
-                        cfg, record, captured, kit=self.kit, scratch=scratch, stage=stage, anchor=anchor,
-                        selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=keys,
-                        stage_store=stage_store, maximum_bytes=16 << 20)
+                    upgrade_capture.verify_prepared(cfg, record, captured, **target)
                 self.assertEqual(error.exception.fields["check"], "image_role_database")
-                self.assertFalse(Path(keys).exists())
-                self.assertEqual(scratch.getvalue(), b"")
+                self._assert_no_import(target)
                 stage.execute("ALTER ROLE upms_worker RESET lock_timeout")
-                upgrade_capture.verify_prepared(
-                    cfg, record, captured, kit=self.kit, scratch=scratch, stage=stage, anchor=anchor,
-                    selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=keys,
-                    stage_store=stage_store, maximum_bytes=16 << 20)
+                upgrade_capture.verify_prepared(cfg, record, captured, **target)
                 self.assertEqual(stage.execute("SELECT last_position FROM upms_meta.tenant").fetchone(),
                                  (self.selected.manifest["cut"] + 3,))
                 with self.assertRaises(UpmsError) as error:
-                    upgrade_capture.verify_prepared(
-                        cfg, record, captured, kit=self.kit, scratch=BytesIO(), stage=stage, anchor=anchor,
-                        selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=keys,
-                        stage_store=stage_store, maximum_bytes=16 << 20)
+                    upgrade_capture.verify_prepared(cfg, record, captured, **{**target, "scratch": BytesIO()})
                 self.assertEqual(error.exception.fields["check"], "image_verification_binding")
             fresh = crypto.LocalKeyStore(keys, create=False)
             self.assertIsNone(fresh.get_secret(credentials.SERVER_KEY_SECRET))
@@ -355,17 +381,25 @@ class ImageCaptureCase(_ImageCaptureFixture):
                     marker.unlink()
 
     def test_foreign_byte_identical_archive_refuses_before_launch(self):
-        copy_dir = Path(tempfile.mkdtemp(prefix="a", dir=self.tmp))
-        copy = copy_dir / Path(self.archive_path).name
-        shutil.copyfile(self.archive_path, copy)
-        selected = archive.validate(str(copy), self.kit, str(copy_dir / "selection"), pg_bin=PG_BIN, bind_file=True)
-        self.assertEqual(selected.file_binding.digest, self.selected.file_binding.digest)
-        selected.file_binding.require_current(copy.name)
+        _, selected = self._foreign_archive()
         with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
             with self.assertRaises(UpmsError) as error:
                 self._capture(server, record, reader, anchor_dsn, hit, selected=selected)
             self.assertEqual(error.exception.fields["part"], "selection")
             self.assertFalse(server._launch_attempted)
+            self.assertEqual(daemon.read_launch_record(cfg), record)
+            self._assert_no_image(cfg, record)
+
+    def test_foreign_archive_with_forged_anchor_locator_refuses_at_projection(self):
+        copy, selected = self._foreign_archive()
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            self._change_anchor_target(anchor_dsn, {**self.target, "locator": {"path": str(copy.parent)}})
+            with self.assertRaises(UpmsError) as error:
+                self._capture(server, record, reader, anchor_dsn, hit, selected=selected)
+            self.assertEqual(error.exception.fields["check"], "archive_projection")
+            self.assertTrue(server._launch_attempted)
+            server.require_clean_image_source()
+            self.assertEqual(daemon.read_launch_record(cfg), record)
             self._assert_no_image(cfg, record)
 
     def test_inventoried_archive_mutation_refuses_before_launch(self):
@@ -396,17 +430,35 @@ class ImageCaptureCase(_ImageCaptureFixture):
             self.assertTrue(image.with_suffix(".upmsimg.partial").exists())
 
     def test_inventoried_archive_mutation_after_capture_refuses_before_import(self):
-        with self._prepared_source() as (cfg, server, record, reader, staged, anchor_dsn, hit):
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
             captured = self._capture(server, record, reader, anchor_dsn, hit)
             self._mutate_archive()
-            with self._verification_stage(staged, anchor_dsn) as target:
+            with self._verification_stage(anchor_dsn) as target:
                 with self.assertRaises(UpmsError) as error:
                     upgrade_capture.verify_prepared(cfg, record, captured, **target)
                 self.assertEqual(error.exception.fields["part"], "selection")
-                self.assertEqual(target["scratch"].getvalue(), b"")
-                self.assertFalse(Path(target["stage_keys"]).exists())
-                self.assertFalse(target["stage_store"].recovery_inventory())
-                self.assertEqual(target["stage"].execute("SELECT to_regnamespace('canonical')").fetchone(), (None,))
+                self._assert_no_import(target)
+            self.assertEqual(daemon.read_launch_record(cfg), record)
+
+    def test_changed_anchor_target_refuses_before_import(self):
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            captured = self._capture(server, record, reader, anchor_dsn, hit)
+            self._change_anchor_target(anchor_dsn, {**self.target, "target_id": new_id()})
+            with self._verification_stage(anchor_dsn) as target:
+                with self.assertRaises(UpmsError) as error:
+                    upgrade_capture.verify_prepared(cfg, record, captured, **target)
+                self._assert_no_import(target)
+                self.assertEqual(error.exception.fields["check"], "image_verification_binding")
+            self.assertEqual(daemon.read_launch_record(cfg), record)
+
+    def test_stage_in_anchor_cluster_refuses_before_import(self):
+        with self._prepared_source() as (cfg, server, record, reader, anchor_cluster, anchor_dsn, hit):
+            captured = self._capture(server, record, reader, anchor_dsn, hit)
+            with self._verification_stage(anchor_dsn, cluster=anchor_cluster) as target:
+                with self.assertRaises(UpmsError) as error:
+                    upgrade_capture.verify_prepared(cfg, record, captured, **target)
+                self._assert_no_import(target)
+                self.assertEqual(error.exception.fields["check"], "image_verification_target")
             self.assertEqual(daemon.read_launch_record(cfg), record)
 
     def test_lifecycle_stage_refuses_before_creating_image(self):
@@ -466,14 +518,19 @@ class ImageCaptureCase(_ImageCaptureFixture):
 class ImagePreArchiveCatalogCase(_ImageCaptureFixture):
     ddl = ("CREATE FUNCTION canonical.unclassified() RETURNS text LANGUAGE sql"
            " AS $$ SELECT 'synthetic retired text'::text $$")
+    shared_ddl = None
 
     @classmethod
     def before_archive(cls):
         with psycopg.connect(cls.super_dsn) as source:
+            if cls.shared_ddl is not None:
+                source.execute(cls.shared_ddl)
             source.execute(cls.ddl)
 
     def test_pre_archive_ddl_differs_from_data_only_reference(self):
         with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            if self.shared_ddl is not None:
+                self.sql(self.shared_ddl, dsn=anchor_dsn)
             with self.assertRaises(UpmsError) as error:
                 self._capture(server, record, reader, anchor_dsn, hit)
             self.assertEqual(error.exception.fields["check"], "image_catalog")
@@ -490,6 +547,17 @@ class ImagePreArchiveOwnerCase(ImagePreArchiveCatalogCase):
 
 class ImagePreArchiveSchemaCase(ImagePreArchiveCatalogCase):
     ddl = "CREATE SCHEMA unclassified"
+
+
+class ImagePreArchiveDefaultPrivilegesCase(ImagePreArchiveCatalogCase):
+    ddl = "ALTER DEFAULT PRIVILEGES IN SCHEMA canonical GRANT SELECT ON TABLES TO upms_worker"
+
+
+class ImagePreArchiveEventTriggerCase(ImagePreArchiveCatalogCase):
+    shared_ddl = ("CREATE FUNCTION canonical.fixture_event_trigger() RETURNS event_trigger"
+                  " LANGUAGE plpgsql AS $$ BEGIN NULL; END; $$")
+    ddl = ("CREATE EVENT TRIGGER fixture_event_trigger ON ddl_command_end WHEN TAG IN ('CREATE VIEW')"
+           " EXECUTE FUNCTION canonical.fixture_event_trigger()")
 
 
 class ImageDestroyedKeyCase(_ImageCaptureFixture):
@@ -537,6 +605,10 @@ class ImageRoleDatabaseCase(_ImageCaptureFixture):
         self._refuse_source_drift("ALTER SYSTEM SET lock_timeout = '500ms'",
                                   "ALTER SYSTEM RESET lock_timeout")
 
+    def test_source_overridden_postmaster_setting_refuses_before_capture(self):
+        self._refuse_source_drift("ALTER SYSTEM SET listen_addresses = '*'",
+                                  "ALTER SYSTEM RESET listen_addresses")
+
     def _refuse_source_drift(self, change, reset):
         self.sql(change)
         self.addCleanup(self.sql, reset)
@@ -553,9 +625,9 @@ class ImageRoleDatabaseCase(_ImageCaptureFixture):
             restore_database(stage, pg_bin, database)
             stage.execute("ALTER ROLE upms_worker SET lock_timeout = '500ms'")
 
-        with self._prepared_source() as (cfg, server, record, reader, staged, anchor_dsn, hit):
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
             captured = self._capture(server, record, reader, anchor_dsn, hit)
-            with self._verification_stage(staged, anchor_dsn) as target:
+            with self._verification_stage(anchor_dsn) as target:
                 with mock.patch.object(upgrade_capture, "_restore_database", side_effect=load_with_drift), \
                         self.assertRaises(UpmsError) as error:
                     upgrade_capture.verify_prepared(cfg, record, captured, **target)
@@ -563,3 +635,28 @@ class ImageRoleDatabaseCase(_ImageCaptureFixture):
                 self.assertEqual(target["stage"].execute("SELECT last_position FROM upms_meta.tenant").fetchone(),
                                  (captured.binding["cut"]["position"],))
             self.assertEqual(daemon.read_launch_record(cfg), record)
+
+
+class ImageFileSettingsCase(unittest.TestCase):
+    def test_file_projection_folds_names_and_validates_errors(self):
+        cluster = Cluster().start()
+        self.addCleanup(cluster.stop)
+        cfg = SimpleNamespace(pg_bin=PG_BIN)
+        path = Path(cluster.data) / "postgresql.auto.conf"
+        original = path.read_text()
+        with psycopg.connect(cluster.conninfo()) as conn:
+            conn.execute("SET TRANSACTION READ ONLY")
+            baseline = upgrade_roles.role_database_digest(conn, cfg)
+            path.write_text(original + "\nArchive_Mode = off\n")
+            self.assertEqual(upgrade_roles.role_database_digest(conn, cfg), baseline)
+            path.write_text(original + "\nLoCk_TiMeOuT = '500ms'\n")
+            assigned = upgrade_roles.role_database_digest(conn, cfg)
+            self.assertNotEqual(assigned, baseline)
+            path.write_text(original + "\nLOCK_TIMEOUT = '100ms'\nlock_timeout = '500ms'\n")
+            self.assertEqual(upgrade_roles.role_database_digest(conn, cfg), assigned)
+            for invalid in ("lock_timeout = 'invalid'", "max_connections = 'invalid'",
+                            "upms_unknown_setting = on", "broken syntax starts here"):
+                with self.subTest(invalid=invalid):
+                    path.write_text(original + "\n" + invalid + "\n")
+                    with self.assertRaisesRegex(ValueError, "invalid server configuration"):
+                        upgrade_roles.role_database_digest(conn, cfg)

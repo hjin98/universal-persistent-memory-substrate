@@ -25,7 +25,7 @@ from .upgrade_roles import role_database_digest
 from .upgrade_source import verify_starting_cut
 
 
-ORACLE = "schema-44-logical-cut/v3"
+ORACLE = "schema-44-logical-cut/v4"
 
 
 @dataclass(frozen=True)
@@ -46,7 +46,8 @@ def _cut_binding(cut) -> dict:
 
 def _selected_archive_target(anchor, tenant: str, selected: archive.FileBinding, name: str) -> str:
     # The ordinary writer uses the locator in canonical backup configuration.
-    # The source-cut proof must independently match this target to the inventory.
+    # The caller supplies the pre-launch locator. The source-cut proof matches
+    # the target to the inventory and compares the source and anchor config rows.
     config = backup.current_config(anchor, tenant)
     configured = config["targets"] if config is not None and archive.NAME.fullmatch(name) else ()
     targets = [
@@ -203,8 +204,9 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
     The supervisor holds both leases, excludes external writers, and supplies
     the exact verified ordinary archive before replay. The anchor is an
     empty isolated database built by the known migrations, then loaded
-    through archive.test_restore's data-only path. The caller qualifies
-    the source build, persistent allocation and byte budget. The LocalKeyStore
+    through archive.test_restore's data-only path. The caller supplies its DDL,
+    global roles, server configuration files and pre-launch archive locator,
+    and qualifies the source build, persistent allocation and byte budget. The LocalKeyStore
     exporter is for this staged implementation, outside production qualification.
     The prepared pair remains installed on success or failure.
     """
@@ -262,8 +264,8 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
             catalog = _catalog_digest(source, cfg.pg_bin, snapshot_id)
             if catalog != _catalog_digest(anchor, cfg.pg_bin, anchor_id):
                 raise _refuse("image_catalog")
-            role_database = role_database_digest(source)
-            if role_database != role_database_digest(anchor):
+            role_database = role_database_digest(source, cfg, data_fd=server._data)
+            if role_database != role_database_digest(anchor, cfg):
                 raise _refuse("image_role_database")
             source_registry = restore._source_stage_registry()
             binding = {"instance": kit.instance, "tenant": cfg.tenant, "attempt": attempt,
@@ -388,13 +390,14 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
             "SELECT system_identifier, EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname IN"
             " ('canonical','upms_meta','upms_migration','serving')), pg_catalog.pg_is_in_recovery(),"
             " current_setting('server_version_num') FROM pg_catalog.pg_control_system()").fetchone()
-        if (populated or recovery or version != binding["pg_version"]
+        anchor_id, = anchor.execute("SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
+        if (populated or recovery or version != binding["pg_version"] or system_id == anchor_id
                 or str(system_id % (1 << 64)) == record["cluster"]["system_identifier"]):
             raise _refuse("image_verification_target")
         with stage.transaction():
             stage.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             _snapshot_format(stage)
-            if role_database_digest(stage) != binding["role_database_digest"]:
+            if role_database_digest(stage, cfg) != binding["role_database_digest"]:
                 raise _refuse("image_role_database")
         with upgrade_custody._parent(cfg) as (directory, identity):
             if identity != record["custody_parent"]:
@@ -439,7 +442,7 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
             upgrade_log.verify_contents(stage, cfg.tenant, log_key, original_log)
             if (_cut_binding(observed) != binding["cut"] or logical_digest(stage) != binding["logical_digest"]
                     or _catalog_digest(stage, cfg.pg_bin, stage_snapshot) != binding["catalog_digest"]
-                    or role_database_digest(stage) != binding["role_database_digest"]):
+                    or role_database_digest(stage, cfg) != binding["role_database_digest"]):
                 raise _refuse("image_oracle")
         upgrade._require_image_prepared(cfg, record)
     except (OSError, ObjectUnavailable, ValueError, TypeError, KeyError, psycopg.Error, subprocess.SubprocessError):
