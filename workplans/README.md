@@ -591,6 +591,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_Protocol_Model_Round_2_Evidence_2026-12-16.md` | D4 Gate B implementation evidence (Codex) | Model round 2: three scratch roles, attributed operations, codec, taint witness, exits; 747 principal states per setting; 30 counterfactuals caught. |
 | `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_2_2026-12-16.md` | Generated table | Round 2 reachable states with classification and continuation. |
 | `UPMS_Gate_B_Host_Checks_Round_2_Evidence_2026-12-16.md` | D4 Gate B implementation evidence (Codex) | Inode-generation witness, mount subtree parsing, core pattern classes; owner script revision 4 draft with 156 kill placements on command shims. |
+| `UPMS_Gate_B_Round_2_Claude_Review_2026-12-16.md` | Cross-family review (Claude) | Round 2: model NO-PASS (restart hold without exit, owner taint path, retirement vocabulary, attestation scope, coverage); host checks PASS; owner script revision 4 PASS with repairs (S1 boot unit source, S2 store path). |
+| `UPMS_Gate_B_Round_2_Disposition_2026-12-16.md` | Disposition (Claude) | Round 3 tasks for model and script together. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
