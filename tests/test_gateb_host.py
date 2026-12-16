@@ -55,7 +55,7 @@ class HostTree(unittest.TestCase):
         self.mappers = {}
         self.loops = {}
         self.uuids = {}
-        rows = ["format\t4\n"]
+        rows = ["format\t5\n"]
         ready = []
         for index, name in enumerate(gate.ALLOCATIONS):
             dm = self.paths.sys / f"devices/virtual/block/dm-{index}"
@@ -105,6 +105,8 @@ class HostTree(unittest.TestCase):
         self.extra_links = {}
         self.ext4_reply = (16, 0)
         self.inode_generation = 123
+        self.metadata_csum = True
+        self.enterContext(patch.object(gate, "_metadata_csum", side_effect=lambda *_: self.metadata_csum))
         self.enterContext(patch.object(gate, "_open_directory", side_effect=self.open_directory))
         self.enterContext(patch.object(gate, "_descriptor_stat", side_effect=self.directory_stat))
         self.enterContext(patch.object(gate, "_source_stat", side_effect=self.devices.__getitem__))
@@ -210,6 +212,16 @@ class HostTree(unittest.TestCase):
         self.assertEqual(first.identity.inode, second.identity.inode)
         self.assertEqual(first.identity.nonce_digest, second.identity.nonce_digest)
         self.assertNotEqual(first.identity, second.identity)
+
+    def test_metadata_csum_and_mount_elsewhere_required(self):
+        self.metadata_csum = False
+        with self.assertRaisesRegex(gate.HostUnknown, "metadata_csum"):
+            self.sample()
+        self.metadata_csum = True
+        put(self.mountinfo, "".join(self.mount_rows) + self.mount_row(
+            "instance", 0, id_offset=200, target=self.paths.mounts.parent / "elsewhere"))
+        with self.assertRaisesRegex(gate.HostUnknown, "second mount"):
+            self.sample()
 
     def test_missing_directory_witness_is_unknown(self):
         def ioctl(fd, request, buffer):
@@ -372,7 +384,7 @@ class HostTree(unittest.TestCase):
         with self.assertRaisesRegex(gate.HostUnknown, "unreadable"):
             self.sample()
 
-    def test_revision4_manifest(self):
+    def test_revision5_manifest(self):
         manifest = gate.read_manifest(self.paths)
         self.assertEqual([entry.name for entry in manifest.current], list(gate.ALLOCATIONS))
         self.assertEqual(manifest.current[0].size_gib, 8)
@@ -380,14 +392,20 @@ class HostTree(unittest.TestCase):
         self.assertEqual(manifest.retired, (gate.RetiredGeneration(
             "verify", 1, fs_uuid(80), AT, "restart",
         ),))
-        self.assertEqual(manifest.revision, 4)
+        self.assertEqual(manifest.revision, 5)
         self.assertTrue(all(entry.preallocated for entry in manifest.current))
 
     def test_revision3_manifest_readable_but_cannot_authorize_readiness(self):
-        legacy = self.manifest_text.removeprefix("format\t4\n").replace("\tyes\tno\n", "\n")
+        legacy = self.manifest_text.removeprefix("format\t5\n").replace("\tyes\tno\n", "\n")
         put(self.manifest_path, legacy.replace("\trestart\t-\tno", "\tmapping-absent-key-never-persisted"))
         self.assertEqual(gate.read_manifest(self.paths).revision, 3)
-        with self.assertRaisesRegex(gate.HostUnknown, "revision 4 required"):
+        with self.assertRaisesRegex(gate.HostUnknown, "revision 5 required"):
+            gate.check_readiness(self.paths)
+
+    def test_revision4_diagnostic_only(self):
+        put(self.manifest_path, self.manifest_text.replace("format\t5", "format\t4", 1))
+        self.assertEqual(gate.read_manifest(self.paths).revision, 4)
+        with self.assertRaisesRegex(gate.HostUnknown, "revision 5 required"):
             gate.check_readiness(self.paths)
 
     def test_malformed_manifest_table(self):
@@ -493,6 +511,27 @@ class HostTree(unittest.TestCase):
         self.ioctl.side_effect = ioctl
         with self.assertRaisesRegex(gate.HostUnknown, "publication changed"):
             gate.check_readiness(self.paths)
+
+
+class Ext4Features(unittest.TestCase):
+    def test_exact_device_uuid_and_metadata_csum_bit(self):
+        superblock = bytearray(1024)
+        superblock[56:58] = b"\x53\xef"
+        superblock[104:120] = uuid.UUID(fs_uuid(0)).bytes
+        device = (253, 7)
+        info = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(*device))
+        with (patch.object(gate.os, "open", return_value=42),
+              patch.object(gate.os, "fstat", return_value=info),
+              patch.object(gate.os, "pread", side_effect=lambda *_: bytes(superblock)) as pread,
+              patch.object(gate.os, "close")):
+            self.assertFalse(gate._metadata_csum(Path("/dev/example"), device, fs_uuid(0)))
+            struct.pack_into("<I", superblock, 100, 0x400)
+            self.assertTrue(gate._metadata_csum(Path("/dev/example"), device, fs_uuid(0)))
+            pread.assert_called_with(42, 1024, 1024)
+            with self.assertRaisesRegex(gate.HostUnknown, "UUID"):
+                gate._metadata_csum(Path("/dev/example"), device, fs_uuid(1))
+            with self.assertRaisesRegex(gate.HostUnknown, "wrong device"):
+                gate._metadata_csum(Path("/dev/example"), (253, 8), fs_uuid(0))
 
 
 class MemoryPolicy(unittest.TestCase):
@@ -704,9 +743,14 @@ if program == "cryptsetup":
 elif program == "findmnt":
     print(json.dumps({"filesystems": rows}))
 elif program == "fallocate":
+    replace_source = root / "replace-source-on-fallocate"
+    if replace_source.exists():
+        with (root / "upms-luks.sh").open("ab") as source:
+            source.write(b"\n# fixture changed the source after verification\n")
+        replace_source.unlink()
     with open(args[-1], "r+b") as stream:
         stream.write(bytes(int(args[1].rstrip("G")) * 4096))
-elif program in {"blkid", "mkfs.ext4", "e2fsck"}:
+elif program in {"blkid", "mkfs.ext4", "e2fsck", "dumpe2fs"}:
     path = Path(args[-1])
     fs = (sys_devices / path.read_text()) / "fs"
     if program == "blkid":
@@ -721,6 +765,8 @@ elif program in {"blkid", "mkfs.ext4", "e2fsck"}:
             put(root / "instance.fs", value)
     else:
         assert fs.exists()
+        if program == "dumpe2fs":
+            print("Filesystem features: extents metadata_csum")
 elif program == "mount":
     source, target = args[-2:]
     assert not any(row["target"] == target for row in rows)
@@ -732,9 +778,11 @@ elif program == "umount":
     mounts.write_text(json.dumps([row for row in rows if row["target"] != args[0]]))
     Path(args[0]).chmod(0o755)
 elif program == "systemctl":
-    assert args[0] in {"daemon-reload", "enable"}
+    assert args[0] in {"daemon-reload", "enable", "disable"}
     if args[0] == "enable":
         put(root / "unit-enabled", "yes")
+    elif args[0] == "disable":
+        (root / "unit-enabled").unlink(missing_ok=True)
 else:
     raise AssertionError(program)
 """
@@ -742,12 +790,16 @@ else:
 
 @unittest.skipIf(os.geteuid() == 0, "owner tool stub requires an unprivileged user")
 class OwnerTool(unittest.TestCase):
-    COMMANDS = ("cryptsetup", "findmnt", "fallocate", "blkid", "mkfs.ext4", "e2fsck", "mount", "umount", "systemctl")
+    COMMANDS = ("cryptsetup", "findmnt", "fallocate", "blkid", "mkfs.ext4", "e2fsck", "dumpe2fs", "mount", "umount", "systemctl")
     SCRIPT = Path(__file__).resolve().parents[1] / "ops-draft/upms-luks.sh"
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="upms-luks-test-", dir="/tmp")))
         self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.source = self.root / "upms-luks.sh"
+        shutil.copyfile(self.SCRIPT, self.source)
+        self.source.chmod(0o700)
+        self.source_digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
         shim = put(self.root / "shims/driver", OWNER_SHIM)
         shim.chmod(0o700)
         for command in self.COMMANDS:
@@ -760,13 +812,15 @@ class OwnerTool(unittest.TestCase):
         put(self.root / "sys/kernel/kexec_crash_loaded", "0\n")
         self.ready = self.root / "run/upms-luks/ready"
         self.manifest = self.root / "etc/upms-luks.d/manifest.tsv"
-        self.state = self.root / "etc/upms-luks/owner-v4.json"
+        self.state = self.root / "etc/upms-luks/owner-v5.json"
         self.trace = self.root / "trace"
 
     def invoke(self, *args, status=0, kill=None, occurrence=1):
         if kill:
             put(self.root / "kill", f"{kill} {occurrence}\n")
-        result = subprocess.run(["/bin/bash", self.SCRIPT, "--stub", self.root, *args],
+        if args == ("setup",):
+            args = (*args, "--expect-sha256", self.source_digest)
+        result = subprocess.run(["/bin/bash", self.source, "--stub", self.root, *args],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, status, (args, kill, result.stdout, result.stderr))
         if kill:
@@ -782,6 +836,17 @@ class OwnerTool(unittest.TestCase):
     def reset(self, snapshot):
         shutil.rmtree(self.root)
         shutil.copytree(snapshot, self.root, symlinks=True)
+        if self.state.exists():
+            # A copied fixture has new backing inodes. Rebind only the
+            # snapshot environment here; tests exercise mismatch separately.
+            state = json.loads(self.state.read_text())
+            store = self.root / "var/lib/upms-luks"
+            info = store.stat()
+            state["store_identity"] = [info.st_dev, info.st_ino]
+            for name in state["backings"]:
+                info = (store / (name + ".img")).stat()
+                state["backings"][name] = [info.st_dev, info.st_ino]
+            self.state.write_text(json.dumps(state))
 
     def settled(self):
         manifest = gate.parse_manifest(self.manifest.read_bytes())
@@ -795,9 +860,9 @@ class OwnerTool(unittest.TestCase):
         self.assertTrue((self.root / "unit-enabled").exists())
         return manifest
 
-    def write_request(self, generation, request="req-1"):
-        fields = (request, "enrollment", "attempt", generation.name, str(generation.protection.generation),
-                  generation.filesystem_uuid, "a" * 64)
+    def write_request(self, generation, request="req-1", *, enrollment="enrollment", attempt="1", digest="a" * 64):
+        fields = (request, enrollment, attempt, generation.name, str(generation.protection.generation),
+                  generation.filesystem_uuid, digest)
         path = put(self.root / f"requests/{request}.tsv", "\t".join(fields) + "\n")
         path.chmod(0o600)
         return path
@@ -820,10 +885,25 @@ class OwnerTool(unittest.TestCase):
             seen[point] = seen.get(point, 0) + 1
             yield point, seen[point]
 
-    def resume_setup(self):
+    def witness_policy(self, command, *args):
+        from upms import gateb_protocol as protocol
+
         state = json.loads(self.state.read_text())
-        if state.get("policy_sample"):
-            self.invoke("setup", status=1)
+        if not state.get("policy_sample") or not state["policy_sample"][1]:
+            return False
+        self.invoke(command, *args, status=1)
+        incident = gate.parse_manifest(self.manifest.read_bytes()).incident
+        row = protocol._record("policy_taint_observed", 0,
+                               (incident.identity, tuple(("scratch:" + name, gen)
+                                                         for name, gen in incident.affected), "a" * 64),
+                               state.get("policy_tail", protocol.ZERO))
+        path = self.root / "requests" / f"policy-{incident.identity}.json"
+        put(path, protocol.encode_record(row).decode("ascii"))
+        path.chmod(0o600)
+        return True
+
+    def resume_setup(self):
+        if self.witness_policy("setup"):
             self.change_boot()
         self.invoke("setup")
         self.settled()
@@ -856,8 +936,7 @@ class OwnerTool(unittest.TestCase):
                 self.invoke("open", kill=point, occurrence=occurrence, status=-signal.SIGKILL)
                 if point != "ready":
                     self.assertFalse(self.ready.exists())
-                if json.loads(self.state.read_text()).get("policy_sample"):
-                    self.invoke("open", status=1)
+                if self.witness_policy("open"):
                     self.change_boot(index=81)
                 self.invoke("open")
                 after = self.settled()
@@ -886,9 +965,10 @@ class OwnerTool(unittest.TestCase):
                     self.assertFalse(self.ready.exists())
                 policy_gap = json.loads(self.state.read_text()).get("policy_sample")
                 if point == "request-closed" or policy_gap:
-                    refusal = self.invoke("open" if policy_gap else "rekey",
-                                          *(() if policy_gap else ("req-1",)), status=1)
-                    self.assertIn("held:", refusal.stderr)
+                    if policy_gap:
+                        self.assertTrue(self.witness_policy("open"))
+                    else:
+                        self.assertIn("held:", self.invoke("rekey", "req-1", status=1).stderr)
                     self.assertFalse(self.ready.exists())
                     self.change_boot()
                     self.invoke("open")
@@ -942,7 +1022,7 @@ class OwnerTool(unittest.TestCase):
         self.assertIn("actual current generation", self.invoke("rekey", "req-1", status=1).stderr)
         put(req, original)
         self.invoke("rekey", "req-1", kill="close-intent", status=-signal.SIGKILL)
-        put(req, original.replace("attempt", "other-attempt"))
+        put(req, original.replace("\t1\tverify", "\t2\tverify"))
         self.assertIn("changed request", self.invoke("rekey", "req-1", status=1).stderr)
         put(req, original)
         put(fs, fs_uuid(85))
@@ -965,7 +1045,9 @@ class OwnerTool(unittest.TestCase):
     def test_existing_instance_key_and_identity_survive_setup(self):
         header = put(self.root / "instance.luks", LUKS)
         fs = put(self.root / "instance.fs", fs_uuid(12))
-        backing = put(self.root / "mnt/data/upms-luks/instance.img", "a" * (8 * 4096))
+        backing = put(self.root / "var/lib/upms-luks/instance.img", "a" * (8 * 4096))
+        backing.parent.parent.parent.chmod(0o755)
+        backing.parent.parent.chmod(0o755)
         backing.parent.chmod(0o700)
         backing.chmod(0o600)
         key = self.root / "etc/upms-luks/instance.key"
@@ -990,7 +1072,7 @@ class OwnerTool(unittest.TestCase):
         self.invoke("status")
         with (self.root / "run/upms-luks/lifecycle.lock").open("rb") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
-            command = ["/bin/bash", self.SCRIPT, "--stub", self.root, "status"]
+            command = ["/bin/bash", self.source, "--stub", self.root, "status"]
             with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
                 try:
                     with self.assertRaises(subprocess.TimeoutExpired):
@@ -1001,15 +1083,223 @@ class OwnerTool(unittest.TestCase):
                 self.assertEqual((process.returncode, stderr), (0, ""))
                 self.assertEqual(stdout, "readiness marker absent\n")
 
-    def test_socket_policy_taints_current_and_refuses_before_next_open(self):
+    def test_policy_reports_items_then_projects_only_witnessed_taint(self):
         self.invoke("setup")
         opened = (self.root / "commands").read_text().count("cryptsetup open\n")
         put(self.pattern, "@/run/core.sock\n")
+        put(self.root / "proc/swaps", "Filename Type Size Used Priority\n/swap file 1 0 0\n")
+        put(self.root / "sys/power/resume", "1:2\n")
+        put(self.root / "sys/power/state", "freeze disk\n")
+        put(self.root / "sys/kernel/kexec_crash_loaded", "1\n")
         result = self.invoke("open", status=1)
-        self.assertIn("memory policy violated", result.stderr)
+        for item in ("active swap", "resume device", "hibernation", "crash kernel", "core pattern"):
+            self.assertIn(item, result.stderr)
+        self.assertNotIn("/swap", result.stderr)
         self.assertFalse(self.ready.exists())
+        manifest = gate.parse_manifest(self.manifest.read_bytes())
+        self.assertIsNotNone(manifest.incident)
+        self.assertFalse(any(entry.tainted for entry in manifest.current))
+        self.assertTrue(self.witness_policy("open"))
+        self.invoke("open", status=1)
         current = gate.parse_manifest(self.manifest.read_bytes()).current
         self.assertEqual({entry.name for entry in current if entry.tainted}, set(gate.ALLOCATIONS[1:]))
-        put(self.pattern, "core.%p\n")
-        self.assertIn("tainted generation", self.invoke("open", status=1).stderr)
         self.assertEqual((self.root / "commands").read_text().count("cryptsetup open\n"), opened)
+
+    def test_setup_digest_source_and_store_identity(self):
+        result = self.invoke("setup", "--expect-sha256", "0" * 64, status=1)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+        self.assertFalse(self.state.exists())
+        parent = self.source.parent / "unsafe"
+        parent.mkdir(mode=0o770)
+        parent.chmod(0o770)
+        self.source = Path(shutil.copyfile(self.source, parent / self.source.name))
+        self.assertIn("untrusted directory", self.invoke("setup", status=1).stderr)
+        self.source = self.root / "upms-luks.sh"
+        self.invoke("setup")
+        self.assertEqual((self.root / "usr/local/sbin/upms-luks").read_bytes(), self.source.read_bytes())
+        store = self.root / "var/lib/upms-luks"
+        backing = store / "verify.img"
+        backup = store / "verify-distinct"
+        backing.rename(backup)
+        shutil.copy2(backup, backing)
+        self.assertIn("backing identity differs", self.invoke("open", status=1).stderr)
+        backing.unlink()
+        backup.rename(backing)
+        store.rename(store.with_name("old-store"))
+        shutil.copytree(store.with_name("old-store"), store)
+        self.assertIn("store identity differs", self.invoke("open", status=1).stderr)
+
+    def test_setup_installs_the_verified_buffer_even_if_source_changes(self):
+        expected = self.source.read_bytes()
+        trigger = put(self.root / "replace-source-on-fallocate", "fixture")
+        self.invoke("setup")
+        self.assertFalse(trigger.exists())
+        self.assertNotEqual(self.source.read_bytes(), expected)
+        self.assertEqual((self.root / "usr/local/sbin/upms-luks").read_bytes(), expected)
+
+    def test_teardown_needs_current_unbound_authority_and_no_restore(self):
+        self.invoke("setup")
+        current = self.settled().current[1]
+        outstanding = self.write_request(current)
+        original = self.snapshot()
+        self.invoke("restore", "instance")
+        self.assertIn("restore event", self.invoke("teardown", status=1).stderr)
+        self.reset(original)
+        self.assertIn("waiting for supervisor", self.invoke("teardown", status=1).stderr)
+        self.assertFalse(self.ready.exists())
+        self.assertIn("teardown is awaiting", self.invoke("rekey", "req-1", status=1).stderr)
+        _, incident, digest = (self.root / "etc/upms-luks.d/teardown.tsv").read_text().strip().split("\t")
+        path = put(self.root / "requests/teardown.tsv", f"unbound-disposable\twrong\t{digest}\n")
+        path.chmod(0o600)
+        self.assertIn("unbound", self.invoke("teardown", status=1).stderr)
+        put(path, f"bound-disposable\t{incident}\t{digest}\n")
+        self.assertIn("unbound", self.invoke("teardown", status=1).stderr)
+        put(path, f"unbound-disposable\t{incident}\t{digest}\n")
+        self.assertIn("outstanding requests", self.invoke("teardown", status=1).stderr)
+        outstanding.unlink()
+        self.invoke("teardown", kill="teardown-remove-verify", status=-signal.SIGKILL)
+        self.invoke("teardown")
+        self.assertFalse(self.manifest.exists())
+        self.assertFalse(any((self.root / "var/lib/upms-luks").glob("*.img")))
+        self.assertIn("teardown is latched", self.invoke("open", status=1).stderr)
+
+    def test_backing_first_creation_excludes_an_unadmitted_file(self):
+        self.invoke("setup", kill="allocate-intent-instance", status=-signal.SIGKILL)
+        path = put(self.root / "var/lib/upms-luks/instance.img", "unadmitted")
+        path.chmod(0o600)
+        self.assertIn("File exists", self.invoke("setup", status=1).stderr)
+        self.assertEqual(path.read_text(), "unadmitted")
+
+    def test_stub_records_replay_through_strict_reader_and_model(self):
+        from dataclasses import replace
+
+        from tests import test_gateb_protocol as fixture
+        from upms import gateb_protocol as p
+
+        def read():
+            return gate.parse_manifest(self.manifest.read_bytes())
+
+        def role(name):
+            return "scratch:" + name
+
+        def decoded(row):
+            return p.decode_record(p.encode_record(row))
+
+        def compare(manifest, state):
+            current = {(role(entry.name), entry.protection.generation):
+                       (entry.filesystem_uuid, entry.tainted)
+                       for entry in manifest.current if entry.name != "instance"}
+            retired = {(role(entry.name), entry.generation):
+                       (entry.filesystem_uuid, entry.reason, entry.request_id or "", entry.tainted)
+                       for entry in manifest.retired}
+            openings = {(role(entry.name), entry.generation):
+                        (entry.filesystem_uuid, entry.boot_id, entry.intent, entry.tainted)
+                        for entry in manifest.openings}
+            row = p._record("owner_manifest_observed", 0, (tuple(current.items()), tuple(retired.items()),
+                                                          tuple(openings.items())), p.ZERO)
+            self.assertEqual(decoded(row), row)
+            for slot in state.scratches:
+                for gen in slot.generations:
+                    ref = (slot.role, gen.number)
+                    if gen.retired_by:
+                        self.assertEqual(retired.pop(ref), (gen.filesystem, gen.retired_by,
+                                         gen.close_request if gen.retired_by == "rekey" else "", gen.tainted))
+                    elif slot.current == gen.number:
+                        self.assertEqual(current.pop(ref), (gen.filesystem, gen.tainted))
+                    else:
+                        self.assertEqual(openings.pop(ref), (gen.filesystem, slot.opening[1],
+                                                            slot.open_intent, gen.tainted))
+            self.assertFalse(current or retired or openings)
+            self.assertEqual(tuple(decoded(row) for row in state.ledger.records), state.ledger.records)
+            self.assertEqual(tuple(decoded(row) for row in state.policy_log.records), state.policy_log.records)
+
+        self.invoke("setup")
+        setup = self.settled()
+        scratch = tuple(p.Scratch(role(entry.name), (p.Generation(
+            entry.protection.generation, filesystem=entry.filesystem_uuid),), entry.protection.generation,
+            entry.protection.generation, replace(fixture.directory(role(entry.name), 1),
+                                                 filesystem=entry.filesystem_uuid))
+                        for entry in setup.current if entry.name != "instance")
+        state = p.initial_state(instance="example", ledger_path="external-ledger",
+                                directories=tuple(fixture.directory(name) for name in p.PERSISTENT_ROLES),
+                                scratches=scratch, boot=BOOT)
+        compare(setup, state)
+        fixture.plan(state, p.Action.AUTHORIZE)
+        state = fixture.select(fixture.enroll(state))
+        verify = role("verify")
+        state = fixture.settle(fixture.act(state, p.Action.REMOVE_PATHS, verify))
+        state = fixture.settle(fixture.act(state, p.Action.REQUEST, verify))
+        request = p._slot(state, verify).request
+        current = next(entry for entry in setup.current if entry.name == "verify")
+        path = self.write_request(current, request.identity, enrollment=request.enrollment,
+                                  attempt=str(request.attempt), digest=request.removal_digest)
+        observed = gate.parse_retirement_request(path.read_bytes(), BOOT)
+        self.assertEqual(p.Request(observed.request_id, observed.enrollment, int(observed.attempt),
+                                  role(observed.name), observed.generation, observed.filesystem_uuid,
+                                  observed.ledger_digest), request)
+        fixture.plan(state, p.Action.CLOSE, verify)
+        self.invoke("rekey", request.identity, kill="close-intent-visible", status=-signal.SIGKILL)
+        intended = read()
+        state = fixture.close(state, verify)
+        compare(intended, state)
+        self.assertEqual(intended.intents, (observed,))
+        self.assertEqual(p._generation(p._slot(state, verify), request.generation).close_request, request.identity)
+        self.assertEqual(fixture.classify(state).step.operation, p.Operation.CLOSE_REQUESTED_MAPPING)
+        self.invoke("rekey", request.identity, kill="open-intent-visible-verify", status=-signal.SIGKILL)
+        opening = read()
+        self.assertEqual(len(opening.completions), 1)
+        done = opening.completions[0]
+        self.assertEqual(done, observed)
+        while fixture.classify(state).step.operation != p.Operation.RESERVE_GENERATION:
+            state = fixture.assert_edge(state, fixture.classify(state).step)
+        reserved, = opening.openings
+        ev = replace(fixture.evidence(state), filesystem_ids=((verify, reserved.generation, reserved.filesystem_uuid),))
+        state = fixture.assert_edge(state, p.reconcile(state, ev).step)
+        state = fixture.assert_edge(state, fixture.classify(state).step)
+        compare(opening, state)
+        state = p.process_crash(state)
+        self.assertEqual(fixture.classify(state).step.operation, p.Operation.RETIRE_INTERRUPTED_OPEN)
+        state = fixture.assert_edge(state, fixture.classify(state).step)
+        self.invoke("rekey", request.identity)
+        successor = self.settled()
+        actual = next(entry for entry in successor.current if entry.name == "verify")
+        ev = replace(fixture.evidence(state), filesystem_ids=((verify, actual.protection.generation,
+                                                             actual.filesystem_uuid),))
+        state = fixture.assert_edge(state, p.reconcile(state, ev).step)
+        state = fixture.assert_edge(state, fixture.classify(state).step)
+        step = fixture.classify(state).step
+        state = p.apply(state, step, actor=p.Actor.OWNER_TOOL,
+                        opened=replace(fixture.directory(verify, actual.protection.generation),
+                                       filesystem=actual.filesystem_uuid))
+        state = fixture.settle(state)
+        compare(successor, state)
+        self.assertEqual(fixture.classify(state).outcome, p.Outcome.PROCEED)
+        state = fixture.settle(fixture.act(state, p.Action.ADOPT, verify))
+        path.unlink()
+        put(self.pattern, "|handler\n")
+        self.invoke("open", status=1)
+        guarded = read()
+        compare(guarded, state)
+        incident = guarded.incident
+        affected = tuple((role(name), number) for name, number in incident.affected)
+        self.assertFalse(self.ready.exists())
+        state = fixture.assert_edge(state, p.withdraw_policy_readiness(state, actor=p.Actor.OWNER_TOOL))
+        state = p.apply(state, p.record_policy_incident(state, incident.identity, affected, actor=p.Actor.OWNER_TOOL),
+                        actor=p.Actor.OWNER_TOOL)
+        self.assertEqual(fixture.classify(state).step.operation, p.Operation.RECORD_POLICY_WITNESS)
+        state = fixture.assert_edge(state, fixture.classify(state).step)
+        witness = state.policy_log.records[-1]
+        witness_file = put(self.root / "requests" / f"policy-{incident.identity}.json",
+                           p.encode_record(witness).decode("ascii"))
+        witness_file.chmod(0o600)
+        self.invoke("open", status=1)
+        state = fixture.settle(state)
+        compare(read(), state)
+        self.assertFalse(fixture.serves(state))
+        self.assertEqual(fixture.classify(p.host_restart(state, "replay-next-boot")).outcome, p.Outcome.CONTINUE)
+        self.invoke("restore", "instance")
+        recorded, = read().restores
+        state = fixture.assert_edge(state, p.record_restore(state, str(recorded.serial), actor=p.Actor.OWNER_TOOL))
+        self.assertEqual(fixture.classify(state).reason, "owner_restore_pending_provenance")
+        self.assertFalse(tuple(fixture.command_edges(state, fixture.Counter(), principal=False)))
+        print("stub/model replay: setup, close/open intent, successor, incident, taint, restore", flush=True)

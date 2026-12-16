@@ -50,28 +50,51 @@ def directory(role, generation=None):
 def initial(rule=None):
     kwargs = dict(instance="example", ledger_path="external-ledger",
                   directories=tuple(directory(role) for role in p.PERSISTENT_ROLES),
-                  boot=0, scratches=tuple(p.Scratch(role, (p.Generation(0),), 0, 0, directory(role, 0))
+                  boot=0, scratches=tuple(p.Scratch(role, (p.Generation(1, filesystem=directory(role, 1).filesystem),),
+                                          1, 1, directory(role, 1))
                                          for role in p.PROFILE_SCRATCH))
     return p.initial_state(**kwargs) if rule is None else p.initial_state(rule, **kwargs)
 
 
-@lru_cache(maxsize=128)
-def evidence_values(model, serial, omit):
-    return (tuple((check, "proof-" + check.value) for check in model.Check if check != omit),
-            tuple((role, sha256(f"{serial}/{role}".encode()).hexdigest()) for role in model.ROLES),
-            tuple((role, f"request:{serial}:{role}") for role in model.PROFILE_SCRATCH))
+@lru_cache(maxsize=512)
+def evidence_values(model, serial, omit, scopes, incident):
+    values = []
+    for check in model.Check:
+        if check == omit:
+            continue
+        origin = model.Actor.OWNER_TOOL if check.name in (
+            "FIRST", "OWNER_CLOSE", "CLOSE_RESULT", "DISPOSE", "REREGISTER", "TERMINAL"
+        ) else model.Actor.SUPERVISOR
+        digest = ("a" * 64 if check.name == "POLICY" else "proof-" + check.value)
+        if check.name not in ("REMOVE", "DISPOSE", "CLOSE_RESULT"):
+            values.append(model.Attestation(check, origin, digest,
+                                            incident=incident if check.name == "POLICY" else ""))
+        if check.name in ("REMOVE", "DISPOSE", "OWNER_CLOSE", "CLOSE_RESULT"):
+            values.extend(model.Attestation(check, origin, digest, role, generation,
+                                            policy if check.name == "DISPOSE" else "")
+                          for role, generation, policy in scopes)
+    return (tuple(values), tuple((role, sha256(f"{serial}/{role}".encode()).hexdigest()) for role in model.ROLES),
+            tuple((role, f"request-{serial}-{role.split(':')[-1]}") for role in model.PROFILE_SCRATCH))
 
 
+@lru_cache(maxsize=4096)
 def evidence(state, omit=None):
     serial = 1 + sum(row.kind in ("prepared", "re_registration") for row in rows(state))
-    attestations, nonces, request_ids = evidence_values(p, serial, omit)
+    incidents = {(role, number): row.data[0] for row in state.policy_log.records
+                 if row.kind == "policy_taint_observed" for role, number in row.data[1]} if state.policy_log else {}
+    scopes = tuple((slot.role, gen.number, incidents.get((slot.role, gen.number), ""))
+                   for slot in state.scratches for gen in slot.generations)
+    attestations, nonces, request_ids = evidence_values(p, serial, omit, scopes, state.policy_incident)
+    filesystems = tuple((slot.role, slot.generation_serial, directory(slot.role, slot.generation_serial).filesystem)
+                        for slot in state.scratches)
     return p.Evidence(state, attestations, p.Enrollment(
         state.instance, "enrollment-1", state.ledger_path, "proof-" + p.Check.FIRST.value, "pending"),
-        nonces, request_ids)
+        nonces, request_ids, filesystems)
 
 
 OWNER_ACTIONS = {"authorize_first_enrollment", "begin_owner_close",
-                 "owner_disposes_unavailable_scratch", "owner_resolves_unbound_scratch"}
+                 "owner_disposes_unavailable_scratch", "owner_resolves_unbound_scratch",
+                 "authorize_re_registration"}
 ROLE_ACTIONS = {"verify_scratch_path_removal", "request_retirement", "begin_owner_close",
                 "acknowledge_and_adopt_successor", "owner_disposes_unavailable_scratch",
                 "owner_resolves_unbound_scratch"}
@@ -79,7 +102,8 @@ OWNER_STEPS = OWNER_ACTIONS | {
     "activate_enrollment", "mark_enrollment_terminal", "record_restart_retirement",
     "retire_interrupted_open", "reserve_generation", "open_mapping", "publish_generation",
     "publish_readiness", "close_requested_mapping", "record_request_completion",
-    "record_owner_restore", "persist_generation_taint",
+    "record_owner_restore", "persist_generation_taint", "clear_policy_guard", "finish_policy_invalidation",
+    "record_open_intent", "record_policy_incident", "withdraw_retirement_readiness", "withdraw_policy_readiness",
 }
 
 
@@ -125,7 +149,22 @@ def assert_edge(state, step):
         check(step.after is None, "mapping identity is observed", state, operation)
         opened = directory(step.role, slot.opening[0])
     after = p.apply(state, step, actor=expected, opened=opened)
+    if operation == "admit_ordinary_entry":
+        check(state == after and serves(state), "admission is read-only", state, operation)
+        return after
     check(state != after, "continuation advances", state, operation)
+    if expected == p.Actor.OWNER_TOOL:
+        check((after.ledger, after.policy_log, after.container, tuple(x.request for x in after.scratches)) ==
+              (state.ledger, state.policy_log, state.container, tuple(x.request for x in state.scratches)),
+              "owner does not write supervisor stores", state, operation)
+    else:
+        check((after.enrollment, after.readiness, after.owner_dispositions, after.replacement_authorization,
+               after.policy_guard, after.policy_incident, after.policy_uncertain, after.restore_events,
+               tuple(replace(slot, request=None, directory=None) for slot in after.scratches)) ==
+              (state.enrollment, state.readiness, state.owner_dispositions, state.replacement_authorization,
+               state.policy_guard, state.policy_incident, state.policy_uncertain, state.restore_events,
+               tuple(replace(slot, request=None, directory=None) for slot in state.scratches)),
+              "supervisor does not write owner stores", state, operation)
     current = phase(state)
     container = state.container
     if operation in ("register_copy_obligation", "authorize_capture_reader", "verify_image",
@@ -149,7 +188,7 @@ def assert_edge(state, step):
         ack = rows(after)[-1]
         role, request, old, successor, boot = ack.data
         slot = p._slot(state, role)
-        check(not slot.generations[successor].retired_by and not slot.generations[successor].tainted,
+        check(not slot.generations[successor - 1].retired_by and not slot.generations[successor - 1].tainted,
               "unretired untainted successor", state, operation)
         check(slot.request is not None and role == step.role == slot.request.role
               and dict(fact(state, "prepared").data[0])[role] == old == slot.request.generation
@@ -177,10 +216,10 @@ def assert_edge(state, step):
               "no registered nonce replay", state, operation)
     if operation == "clear_policy_guard":
         witness = {ref for row in state.policy_log.records if row.kind == "policy_taint_observed"
-                   for ref in row.data[0]}
-        check(all((role, number) in witness and p._slot(state, role).generations[number].tainted
+                   for ref in row.data[1]}
+        check(all((role, number) in witness and p._slot(state, role).generations[number - 1].tainted
                   for role, number in state.policy_uncertain), "taint before guard clearance", state)
-    if operation != "publish_readiness":
+    if operation not in ("publish_readiness", "withdraw_retirement_readiness", "withdraw_policy_readiness"):
         check(after.readiness == state.readiness, "only owner publishes readiness", state, operation)
     selections = [row.attempt for row in rows(after) if row.kind == "selected"]
     check(len(selections) == len(set(selections)), "irrevocable selection", state, operation)
@@ -198,6 +237,7 @@ def continuation_checks(state, decision):
         "clear_released_journal": ("RELEASE",), "clear_released_stage_marker": ("RELEASE",),
         "project_retained_original_intent": ("RETAIN",), "settle_retained_original_intent": ("RETAIN",),
         "record_restart_retirement": ("OWNER_CLOSE",), "retire_interrupted_open": ("OWNER_CLOSE",),
+        "record_open_intent": ("OWNER_CLOSE",),
         "reserve_generation": ("OWNER_CLOSE",), "open_mapping": ("OWNER_CLOSE",),
         "publish_generation": ("OWNER_CLOSE",), "publish_readiness": ("OWNER_CLOSE",),
         "close_requested_mapping": ("OWNER_CLOSE",),
@@ -250,9 +290,16 @@ def forward_ready(state):
     return state
 
 
+def close(state, role):
+    if state.readiness is not None:
+        state = act(state, p.Action.CLOSE, role)
+    return act(state, p.Action.CLOSE, role)
+
+
 def complete_role(state, role, *, adopt=True):
-    for action in (p.Action.REMOVE_PATHS, p.Action.REQUEST, p.Action.CLOSE):
+    for action in (p.Action.REMOVE_PATHS, p.Action.REQUEST):
         state = settle(act(state, action, role))
+    state = settle(close(state, role))
     return settle(act(state, p.Action.ADOPT, role)) if adopt else state
 
 
@@ -312,7 +359,8 @@ def loss_cases(state):
                 slot, generations=tuple(g for g in slot.generations if g.number != entry.number)))
             for field in fields(entry):
                 old = getattr(entry, field.name)
-                lost = {"number": -1, "retired_by": "", "close_request": "", "tainted": False}[field.name]
+                lost = {"number": -1, "retired_by": "", "close_request": "", "tainted": False,
+                       "filesystem": ""}[field.name]
                 if old != lost:
                     yield f"{slot.role}:g{entry.number}:{field.name}", p._put_slot(
                         state, replace(slot, generations=tuple(
@@ -343,15 +391,22 @@ def command_intents(state):
 
 def command_edges(state, counts, *, principal):
     for action, role, generation in command_intents(state):
-        if principal and (action in (p.Action.REREGISTER, p.Action.RESOLVE_UNBOUND)
+        if principal and (action in (p.Action.ADMIT, p.Action.AUTHORIZE_REREGISTER,
+                                     p.Action.REREGISTER, p.Action.RESOLVE_UNBOUND)
                           or action == p.Action.PREPARE and any(r.kind == "released" for r in rows(state))
                           or action == p.Action.RESCIND and any(r.kind == "rescission" for r in rows(state))):
             continue
-        if principal and action == p.Action.RETIRE_IMAGE and closed_roles(state) != set(p.PROFILE_SCRATCH):
+        if principal and action == p.Action.RETIRE_IMAGE and any(
+            row.kind == "scratch_paths_removed" and row.data[0] not in closed_roles(state) for row in facts(state)
+        ):
             continue
         if principal and role is not None:
-            first = next((name for name in p.PROFILE_SCRATCH if name not in closed_roles(state)), None)
-            if role != first:
+            # An owner lifecycle transaction has one in-flight request. The
+            # selection of the next role is unrestricted.
+            in_flight = next((row.data[0] for row in facts(state)
+                              if row.kind == "scratch_paths_removed"
+                              and row.data[0] not in closed_roles(state)), None)
+            if in_flight is not None and role != in_flight:
                 continue
         counts["command probes"] += 1
         try:
@@ -368,7 +423,7 @@ def command_edges(state, counts, *, principal):
             else:
                 check(False, "missing command attestation", state, action.value)
             counts["command attestation omissions"] += 1
-        yield action.value + (f"/{role}" if role else ""), after
+        yield step.operation.value + (f"/{role}" if role else ""), after
 
 
 def serves(state):
@@ -379,7 +434,7 @@ def loss_must_hold(state, label):
     if (label.startswith(("ledger_", "policy_witness_row", "policy_log_missing")) or label == "enrollment_line"
             and bool(rows(state)) and not state.booting
             or label.endswith((":generation_serial", ":number", ":retired_by", ":close_request",
-                               ":close_intents", ":completions"))
+                               ":close_intents", ":completions", ":filesystem"))
             or ":generation:" in label
             or label.endswith(":tainted") and not state.policy_guard
             or label in ("restore_event_body", "restore_serial")):
@@ -397,18 +452,23 @@ class Exploration:
         self.counts = Counter()
         self.ops = Counter()
         self.groups = {}
-        self.incident_commands = set()
+        self.incident_commands = {}
+        self.blocked = Counter()
+        self.schedules = set()
         self.omission_states = set()
 
     def continuation(self, state, decision):
-        if state not in self.omission_states:
-            self.omission_states.add(state)
+        signature = (decision.step.operation, decision.step.role, phase(state).kind if phase(state) else None)
+        if signature not in self.omission_states:
+            self.omission_states.add(signature)
             self.counts["continuation attestation omissions"] += continuation_checks(state, decision)
         self.ops[decision.step.operation.value] += 1
         return assert_edge(state, decision.step)
 
     def incident(self, state, label, *, must_hold=False, commands=True):
         self.counts["incident traces"] += 1
+        if label.startswith("command:"):
+            self.counts["first-command suffix traces"] += 1
         path = []
         seen = set()
         while True:
@@ -424,20 +484,61 @@ class Exploration:
                         + (f"/{decision.step.role}" if decision.step.role else "")
                         + (f" [{decision.reason}]" if decision.reason != decision.step.operation.value else ""))
             state = self.continuation(state, decision)
-        accepted = ()
-        if commands and (decision.outcome == p.Outcome.PROCEED or decision.reason in (
-            "bound_scratch_requires_explicit_disposition", "other_tainted_generation_requires_owner_resolution",
-            "L+J_before_A_exact_reconciliation", "J_missing_after_A", "directory_continuity_unproved",
-        )):
-            if state not in self.incident_commands:
-                edges = tuple(command_edges(state, self.counts, principal=False))
-                self.incident_commands.add(state)
-                self.counts["incident commands admitted"] += len(edges)
-                accepted = tuple(name for name, _ in edges)
+        accepted = self.probe(state, decision, depth=2) if commands else ()
         self.counts["incident recovery visits"] += len(seen)
         key = tuple(path), accepted
         group = self.groups.setdefault(key, len(self.groups) + 1)
         return group, state
+
+    def probe(self, state, decision, *, depth):
+        key = (state, depth)
+        if key in self.incident_commands:
+            return self.incident_commands[key]
+        # Corrupt single-copy records cannot be reconstructed from a typed proof.
+        # Probe every other endpoint and retain the exact unresolved reasons.
+        edges = () if p._loss_or_restore(state) else tuple(command_edges(state, self.counts, principal=False))
+        accepted = tuple(name for name, _ in edges)
+        self.incident_commands[key] = accepted
+        self.counts[f"depth-{depth} endpoints"] += 1
+        self.counts["incident commands admitted"] += len(edges)
+        if decision.outcome == p.Outcome.PROCEED:
+            check(bool(edges), "PROCEED has an admissible command", state, decision.reason)
+        if decision.outcome == p.Outcome.HOLD and not edges:
+            if decision.reason in ("other_tainted_generation_requires_owner_resolution",
+                                   "bound_scratch_requires_explicit_disposition",
+                                   "closed_mapping_identity_unverified", "unattributed_mapping_loss"):
+                rebooted = p.host_restart(state, str(state.boot) + "/owner-restart")
+                terminal = settle(rebooted)
+                if next(command_edges(terminal, self.counts, principal=False), None) is not None:
+                    accepted = ("owner_tool/host_restart",)
+                    self.incident_commands[key] = accepted
+                    self.counts["endpoint/depth owner restart exits"] += 1
+                else:
+                    self.blocked[decision.reason] += 1
+            elif decision.reason == "awaiting_exact_gate_c_slot_move":
+                plan(swap(state), p.Action.EXCHANGE)
+                accepted = ("supervisor/observe_exact_gate_c_slot_move",)
+                self.incident_commands[key] = accepted
+            else:
+                self.blocked[decision.reason] += 1
+        if depth > 1:
+            for name, child in edges:
+                if child != state:
+                    _, terminal = self.incident(child, "command:" + name, commands=False)
+                    self.probe(terminal, classify(terminal), depth=depth - 1)
+        return accepted
+
+    def assert_recovery_exit(self, state):
+        """The clean principal/restart family has no evidence-destruction faults."""
+        decision = classify(state)
+        terminal = {"enrollment_terminal", "owner_restore_pending_provenance", "restore_history_missing"}
+        if decision.outcome != p.Outcome.HOLD or decision.reason in terminal:
+            return
+        admitted = self.probe(state, decision, depth=1)
+        if admitted:
+            self.counts["clean holds with named exit"] += 1
+            return
+        check(False, "clean non-terminal hold names an admissible exit", state, decision.reason)
 
     def incidents(self, state, decision, snapshot, previous):
         groups = defaultdict(list)
@@ -445,7 +546,18 @@ class Exploration:
         def run(label, after, *, hold=False):
             group, terminal = self.incident(after, label, must_hold=hold)
             groups[group].append(label)
+            if label == "host_restart_every_principal_state":
+                self.counts["principal restart placements"] += 1
+                self.assert_recovery_exit(terminal)
             return terminal
+
+        role_order = [p.PROFILE_SCRATCH.index(row.data[0]) for row in facts(state)
+                      if row.kind == "scratch_paths_removed"]
+        canonical = role_order == list(range(len(role_order))) and (
+            not fact(state, "image_retired") or closed_roles(state) == set(p.PROFILE_SCRATCH))
+        if not canonical:
+            run("host_restart_every_principal_state", p.host_restart(state, 1))
+            return "; ".join(f"I{key} " + ", ".join(labels) for key, labels in groups.items())
 
         for label, lost in loss_cases(state):
             run("loss:" + label, lost, hold=loss_must_hold(state, label))
@@ -485,13 +597,11 @@ class Exploration:
                 run(f"wrong_request:{slot.role}", p._put_slot(state, replace(slot, request=wrong)), hold=True)
         if any(slot.mapping is not None for slot in state.scratches):
             guarded = p.sampled_policy_violation(state)
-            check(guarded.readiness == state.readiness, "sampler preserves owner readiness", state)
+            check(guarded.readiness is None, "owner withdraws readiness before sampling", state)
             run("sampled_policy_violation", guarded)
             run("sample_then_loss:policy_sample", replace(guarded, policy_uncertain=()), hold=True)
             run("sample_then_loss:policy_guard", replace(guarded, policy_guard=False), hold=True)
-        if fact(state, "selected_settled") and (decision.reason == "settled_protocol_state"
-                                                 or decision.reason.startswith("awaiting_explicit")):
-            run("host_restart_at_selected_checkpoint", p.host_restart(state, 1))
+        run("host_restart_every_principal_state", p.host_restart(state, 1))
         current = phase(state)
         if current is not None:
             restores = [("bootstrap", snapshot)]
@@ -520,6 +630,13 @@ class Exploration:
         for state, parent, via in nodes:
             here = index[state]
             decision = classify(state)
+            self.assert_recovery_exit(state)
+            self.probe(state, decision, depth=1)
+            if phase(state) and phase(state).kind == "selected" and closed_roles(state) == set(p.PROFILE_SCRATCH):
+                order = tuple(row.data[0] if row.kind == "scratch_paths_removed" else "image"
+                              for row in facts(state) if row.kind in ("scratch_paths_removed", "image_retired"))
+                if len(order) == 4:
+                    self.schedules.add(order)
             edges = []
             if decision.step is not None:
                 step = decision.step
@@ -527,7 +644,7 @@ class Exploration:
                               (f"/{step.role}" if step.role else ""), self.continuation(state, decision)))
             edges.extend(command_edges(state, self.counts, principal=True))
             if (fact(state, "original_retention_settled") and not fact(state, "exchange")
-                    and decision.outcome == p.Outcome.PROCEED):
+                    and decision.reason == "awaiting_exact_gate_c_slot_move"):
                 edges.append(("environment/observed_slot_move", swap(state)))
             for name, after in edges:
                 if after not in index:
@@ -548,7 +665,10 @@ class Exploration:
                 self.out.write(f"| {here} | {parent if parent is not None else '-'} | {via} | "
                                f"{desc} | {decision.reason} | {serves(state)} | {incidents} |\n")
         self.counts["principal states"] = len(nodes)
-        self.counts["incident endpoints probed"] = len(self.incident_commands)
+        check(self.counts["principal restart placements"] == len(nodes), "restart at every principal state", start)
+        check(len(self.schedules) == 24, "every role order and image slot", start)
+        self.counts["role orders with image placement"] = len(self.schedules)
+        self.counts["endpoint/depth pairs including principal"] = len(self.incident_commands)
         return self
 
     def summarize(self):
@@ -558,6 +678,11 @@ class Exploration:
             for (path, commands), identifier in self.groups.items():
                 self.out.write(f"| I{identifier} | {' → '.join(path)} | {', '.join(commands) or '—'} |\n")
             self.out.write("\n" + ", ".join(f"{key} {value:,}" for key, value in self.counts.items()) + ".\n\n")
+            self.out.write("| Hold without a command in the bounded model | Endpoint/depth count |\n"
+                           "|---|---:|\n")
+            for reason, count in sorted(self.blocked.items()):
+                self.out.write(f"| {reason} | {count} |\n")
+            self.out.write("\n")
 
 
 class TestGateBProtocol(unittest.TestCase):
@@ -581,7 +706,7 @@ class TestGateBProtocol(unittest.TestCase):
 
     def explore(self, out):
         if out:
-            out.write("# Gate B protocol model reachable states, round 2\n\n"
+            out.write("# Gate B protocol model reachable states, round 3\n\n"
                       "Three scratch roles under SSDP 7.2.1. Numbered rows form the principal "
                       "schedule. Each state derives from its predecessor and edge. Incident groups "
                       "list independent perturbations of the numbered observation. See the evidence "
@@ -598,6 +723,7 @@ class TestGateBProtocol(unittest.TestCase):
                               "record_request_completion", "publish_readiness", "finish_rescission"):
                 self.assertGreater(exploration.ops[operation], 0, operation)
             exploration.summarize()
+            print(f"{rule.value} holds without command {dict(exploration.blocked)}", flush=True)
             print(f"{rule.value} {dict(exploration.counts)} elapsed={perf_counter() - start:.3f}s", flush=True)
 
     def test_f15_01(self):
@@ -624,6 +750,47 @@ class TestGateBProtocol(unittest.TestCase):
         self.assertEqual(classify(prepared).outcome, p.Outcome.PROCEED)
         self.assertFalse(serves(prepared))
 
+    def test_unsettled_prepared_restart_has_exit(self):
+        prepared = act(enroll(initial()), p.Action.PREPARE)
+        count = 0
+        while not fact(prepared, "prepared_settled"):
+            with self.subTest(prefix=classify(prepared).reason):
+                booted = settle(p.host_restart(prepared, 1))
+                self.assertEqual(classify(booted).reason, "bound_scratch_requires_explicit_disposition")
+                for role in p.PROFILE_SCRATCH:
+                    self.assert_refused(booted, p.Action.REMOVE_PATHS, role=role)
+                    booted = settle(act(booted, p.Action.DISPOSE, role))
+                self.assert_refused(booted, p.Action.INVENTORY, p.Action.READER, p.Action.START)
+                self.assertTrue(serves(release(settle(act(booted, p.Action.ABANDON)))))
+            prepared = assert_edge(prepared, classify(prepared).step)
+            count += 1
+        self.assertEqual(count, 4)
+
+    def test_attestation_origin_and_scope(self):
+        role, other, _ = p.PROFILE_SCRATCH
+        selected = select(enroll(initial()))
+        env = evidence(selected, omit=p.Check.REMOVE)
+        for proof in (p.Attestation(p.Check.REMOVE, p.Actor.OWNER_TOOL, "bad", role, 1),
+                      p.Attestation(p.Check.REMOVE, p.Actor.SUPERVISOR, "bad", other, 1),
+                      p.Attestation(p.Check.REMOVE, p.Actor.SUPERVISOR, "bad", role, 2)):
+            with self.assertRaises(p.Refused):
+                p.begin(selected, p.Action.REMOVE_PATHS, replace(env, attestations=(*env.attestations, proof)),
+                        actor=p.Actor.SUPERVISOR, role=role)
+        measured = act(selected, p.Action.REMOVE_PATHS, role)
+        tainted = settle(p.sampled_policy_violation(measured))
+        self.assert_refused(tainted, p.Action.DISPOSE, p.Action.REMOVE_PATHS, role=role)
+        rebooted = settle(p.host_restart(tainted, 1))
+        env = evidence(rebooted, omit=p.Check.DISPOSE)
+        stale = p.Attestation(p.Check.DISPOSE, p.Actor.OWNER_TOOL, "bad", role, 1, "another-incident")
+        with self.assertRaises(p.Refused):
+            p.begin(rebooted, p.Action.DISPOSE, replace(env, attestations=(*env.attestations, stale)),
+                    actor=p.Actor.OWNER_TOOL, role=role)
+        resolved = settle(act(rebooted, p.Action.DISPOSE, role))
+        removal = fact(resolved, "scratch_paths_removed", role)
+        self.assertEqual(fact(resolved, "owner_disposition", role).data[4], removal.digest)
+        self.assertEqual(classify(replace(resolved, owner_dispositions=())).reason,
+                         "owner_disposition_record_missing")
+
     def test_three_roles_and_two_releases(self):
         verify, decompress, diag = p.PROFILE_SCRATCH
         state = select(enroll(initial()))
@@ -635,7 +802,7 @@ class TestGateBProtocol(unittest.TestCase):
         self.assertEqual(closed_roles(state), {verify})
         state = act(state, p.Action.RETIRE_IMAGE)
         self.assert_refused(state, p.Action.SEAL, p.Action.RELEASE)
-        state = settle(act(state, p.Action.CLOSE, decompress))
+        state = settle(close(state, decompress))
         state = settle(act(state, p.Action.ADOPT, diag))
         self.assert_refused(state, p.Action.SEAL)
         state = settle(act(state, p.Action.ADOPT, decompress))
@@ -654,8 +821,8 @@ class TestGateBProtocol(unittest.TestCase):
     def test_taint_suffix_commands_and_two_restarts(self, *, report=True):
         original = select(enroll(initial()))
         guarded = p.sampled_policy_violation(original)
-        self.assertEqual(guarded.readiness, original.readiness)
-        self.assertEqual(set(guarded.policy_uncertain), {(role, 0) for role in p.PROFILE_SCRATCH})
+        self.assertIsNone(guarded.readiness)
+        self.assertEqual(set(guarded.policy_uncertain), {(role, 1) for role in p.PROFILE_SCRATCH})
         self.assertEqual(p.reconcile(guarded).outcome, p.Outcome.HOLD)
         stages = [guarded]
         while classify(stages[-1]).step:
@@ -688,7 +855,7 @@ class TestGateBProtocol(unittest.TestCase):
                 break
             continuation_checks(booting, decision)
             booting = assert_edge(booting, decision.step)
-        self.assertEqual(second_placements, 14)
+        self.assertEqual(second_placements, 17)
         verify, decompress, diag = p.PROFILE_SCRATCH
         self.assert_refused(booting, p.Action.DISPOSE, role=verify, omit=p.Check.DISPOSE)
         for role in (decompress, verify, diag):
@@ -704,8 +871,8 @@ class TestGateBProtocol(unittest.TestCase):
         self.assertEqual(classify(held).reason, "other_tainted_generation_requires_owner_resolution")
         for role in p.PROFILE_SCRATCH:
             self.assert_refused(held, p.Action.RESOLVE_UNBOUND, role=role,
-                                generation=0, omit=p.Check.DISPOSE)
-            held = settle(act(held, p.Action.RESOLVE_UNBOUND, role, generation=0))
+                                generation=1, omit=p.Check.DISPOSE)
+            held = settle(act(held, p.Action.RESOLVE_UNBOUND, role, generation=1))
         self.assertTrue(serves(held))
 
         role = p.PROFILE_SCRATCH[0]
@@ -729,6 +896,40 @@ class TestGateBProtocol(unittest.TestCase):
         self.assertGreater(p._slot(adopted, role).current, p._slot(ready, role).current)
         self.assertTrue(serves(release(adopted)))
 
+    def test_overlapping_supervisor_requests_at_command_depth_five(self):
+        start = select(enroll(initial()))
+        pending = {start}
+        visited = set(pending)
+        traversed = 0
+        adopted = set()
+        overlapping = 0
+        for _ in range(5):
+            next_states = set()
+            for state in pending:
+                scopes = ((action, role) for role in p.PROFILE_SCRATCH
+                          for action in (p.Action.REMOVE_PATHS, p.Action.REQUEST, p.Action.CLOSE, p.Action.ADOPT))
+                for action, role in (*scopes, (p.Action.RETIRE_IMAGE, None)):
+                    try:
+                        step = plan(state, action, role)
+                    except p.Refused:
+                        continue
+                    child = assert_edge(state, step)
+                    if step.operation != p.Operation.WITHDRAW_RETIREMENT_READINESS:
+                        child = settle(child)
+                    traversed += 1
+                    if action == p.Action.ADOPT:
+                        adopted.add(role)
+                    if sum(slot.request is not None for slot in child.scratches) > 1:
+                        overlapping += 1
+                    if child not in visited:
+                        next_states.add(child)
+            visited.update(next_states)
+            pending = next_states
+        self.assertEqual(adopted, set(p.PROFILE_SCRATCH))
+        self.assertGreater(overlapping, 0)
+        print(f"overlap depth=5 states={len(visited)} edges={traversed} "
+              f"edges reaching overlapping requests={overlapping}", flush=True)
+
     def test_reregistration_exchange_and_restore(self):
         enrolled = enroll(initial())
         state = select(enrolled)
@@ -737,8 +938,9 @@ class TestGateBProtocol(unittest.TestCase):
         released = release(state)
         replacement = changed_directory(released, "custody", object_id="new custody", final="")
         self.assertFalse(serves(replacement))
-        self.assert_refused(replacement, p.Action.REREGISTER, omit=p.Check.REREGISTER)
-        planned = act(replacement, p.Action.REREGISTER)
+        self.assert_refused(replacement, p.Action.REREGISTER)
+        self.assert_refused(replacement, p.Action.AUTHORIZE_REREGISTER, omit=p.Check.REREGISTER)
+        planned = act(act(replacement, p.Action.AUTHORIZE_REREGISTER), p.Action.REREGISTER)
         self.assertFalse(serves(planned))
         registered = settle(planned)
         self.assertTrue(serves(registered))
@@ -834,11 +1036,11 @@ class TestGateBProtocol(unittest.TestCase):
             rebooted = assert_edge(rebooted, classify(rebooted).step)
         step = classify(rebooted).step
         self.assertIsNone(step.after)
-        for observation in (None, directory(p.PROFILE_SCRATCH[1], 1),
-                            replace(directory(role, 1), witness_qualified=False)):
+        for observation in (None, directory(p.PROFILE_SCRATCH[1], 2),
+                            replace(directory(role, 2), witness_qualified=False)):
             with self.assertRaises(p.Refused):
                 p.apply(rebooted, step, actor=p.Actor.OWNER_TOOL, opened=observation)
-        observation = replace(directory(role, 1), object_id="actual-observed-directory")
+        observation = replace(directory(role, 2), object_id="actual-observed-directory")
         opened = p.apply(rebooted, step, actor=p.Actor.OWNER_TOOL, opened=observation)
         self.assertEqual(p._slot(opened, role).directory, observation)
         self.assertIsNone(opened.readiness)
@@ -893,7 +1095,7 @@ def mutation_probe(test, scenario):
         elif scenario == "resolve":
             state = settle(p.host_restart(settle(p.sampled_policy_violation(enroll(initial()))), 1))
             test.assert_refused(state, p.Action.RESOLVE_UNBOUND, role=p.PROFILE_SCRATCH[0],
-                                generation=0, omit=p.Check.DISPOSE)
+                                generation=1, omit=p.Check.DISPOSE)
         else:
             test.test_reregistration_exchange_and_restore()
         return
@@ -950,20 +1152,23 @@ def mutation_probe(test, scenario):
         role = p.PROFILE_SCRATCH[0]
         ready = complete_role(select(state), role, adopt=False) if scenario == "tainted_successor" else select(state)
         tainted = settle(p.sampled_policy_violation(ready))
+        # Keep a deliberately replayed marker for these local predicate probes.
+        # The owner normally withdrew it before publishing the policy incident.
+        tainted = replace(tainted, readiness=ready.readiness)
         slot = p._slot(tainted, role)
         if scenario == "tainted_successor":
             # Global unresolved-taint refusal masks this local predicate.
-            test.assertFalse(p._fresh_generation(slot, 0, tainted.boot, tainted.readiness, set()))
+            test.assertFalse(p._fresh_generation(slot, 1, tainted.boot, tainted.readiness, set()))
         elif scenario == "host_ready_taint":
             # All mappings and owner marker still match after the sampler.
             test.assertFalse(p._host_ready(tainted))
         else:
-            decision = p._retirement(tainted, p._history(tainted.ledger), slot, 0, evidence(tainted))
+            decision = p._retirement(tainted, p._history(tainted.ledger), slot, 1, evidence(tainted))
             test.assertIsNotNone(decision)
             test.assertEqual(decision.reason, "bound_scratch_requires_explicit_disposition")
 
 
-_SKIP_PROOF = '    _require(check is None or _has(state, evidence, check), "current_proof_required")'
+_SKIP_PROOF = '    _require(check is None or _has(state, evidence, check, role, number, incident), "current_proof_required")'
 
 MUTATIONS = (
     ("unclassified_hold", "classification", "return Decision(Outcome.HOLD, reason)",
@@ -974,7 +1179,7 @@ MUTATIONS = (
           ("no_selection_proof", "select", "ABANDON"), ("no_release_proof", "release", "RELEASE"),
           ("no_unbound_owner_proof", "resolve", "RESOLVE_UNBOUND"),
           ("no_exchange_sync_proof", "exchange", "EXCHANGE"),
-          ("no_reregistration_proof", "reregister", "REREGISTER"))),
+          ("no_reregistration_proof", "reregister", "AUTHORIZE_REREGISTER"))),
     ("select_twice", "select_twice",
      "    if action in (Action.ABANDON, Action.FORWARD, Action.CORRECTED):",
      """    if action == Action.FORWARD and head.kind == Phase.SELECTED:
@@ -1022,7 +1227,7 @@ MUTATIONS = (
      "head is None or head.kind in (Phase.RELEASED, Phase.PREPARED))\n\n\nCHECKS"),
     ("seal_after_one_role", "all_roles", "and _closed_all(state, history), \"terminal_copy_or_key_disposition_unproved\"",
      "and any(_finished(history, role) for role, _ in _bound(history)), \"terminal_copy_or_key_disposition_unproved\""),
-    ("lose_session_sync", "sync", "return replace(state, nonce_sync=None) if state.nonce_sync is not None else state",
+    ("lose_session_sync", "sync", "return replace(state, scratches=scratches, nonce_sync=None)",
      "return state"),
     ("ignore_taint_field_loss", "taint",
      '            if ref in observed and not generation.tainted and not incomplete:\n                return "taint_manifest_field_missing"\n', ""),
@@ -1031,11 +1236,11 @@ MUTATIONS = (
     ("retire_with_missing_selected_journal", "selected_journal",
      "and settled.data == (head.digest,) and _has_active_fences(state, head))",
      "and settled.data == (head.digest,))"),
-    ("clear_policy_before_witness", "taint", "    observed = _observed_taints(state)\n    if any",
+    ("clear_policy_before_witness", "taint", "    assert state.policy_log is not None\n    witness = next",
      """    if state.policy_guard:
         return _continue(state, "clear_policy_guard", replace(state, policy_guard=False))
-    observed = _observed_taints(state)
-    if any"""),
+    assert state.policy_log is not None
+    witness = next"""),
     ("bindings_uses_filesystem_only", "reattest_binding", "if b.role == role and _same_object(directory, b)), None)",
      "if b.role == role and directory.filesystem == b.filesystem), None)"),
 )

@@ -27,6 +27,7 @@ class Outcome(str, Enum):
 
 
 class Action(str, Enum):
+    ADMIT = "admit_ordinary_entry"
     AUTHORIZE = "authorize_first_enrollment"
     ENROLL = "first_enrollment"
     PREPARE = "prepared"
@@ -50,6 +51,7 @@ class Action(str, Enum):
     RELEASE = "positive_release"
     DEENROLL = "de_enrollment"
     RESOLVE_UNBOUND = "owner_resolves_unbound_scratch"
+    AUTHORIZE_REREGISTER = "authorize_re_registration"
     REREGISTER = "plan_re_registration"
     EXCHANGE = "attest_slot_exchange"
     READER = "authorize_capture_reader"
@@ -110,12 +112,14 @@ _RECONCILIATION_OPERATIONS = (
     "project_retained_original_intent", "settle_retained_original_intent",
     "write_nonce_temporary", "sync_nonce_temporary", "remove_partial_nonce_temporary",
     "rename_nonce", "sync_visible_nonce", "sync_nonce_directory", "mark_registered",
-    "record_restart_retirement", "retire_interrupted_open", "reserve_generation",
+    "record_restart_retirement", "retire_interrupted_open", "reserve_generation", "record_open_intent",
     "open_mapping", "publish_generation", "publish_readiness",
-    "publish_retirement_request", "close_requested_mapping", "record_request_completion",
+    "publish_retirement_request", "withdraw_retirement_readiness", "close_requested_mapping",
+    "record_request_completion",
     "remove_acknowledged_request", "record_owner_restore",
     "record_policy_witness", "persist_generation_taint", "clear_policy_guard",
-    "finish_policy_invalidation",
+    "finish_policy_invalidation", "project_owner_disposition", "record_policy_incident",
+    "withdraw_policy_readiness",
 )
 Operation = Enum("Operation", {value.upper(): value for value in
                               (*(action.value for action in Action),
@@ -123,14 +127,17 @@ Operation = Enum("Operation", {value.upper(): value for value in
 
 _OWNER_OPERATIONS = frozenset((
     Action.AUTHORIZE, Action.CLOSE, Action.DISPOSE, Action.RESOLVE_UNBOUND,
+    Action.AUTHORIZE_REREGISTER,
     "activate_enrollment", "mark_enrollment_terminal", "record_restart_retirement",
-    "retire_interrupted_open", "reserve_generation", "open_mapping",
-    "publish_generation", "publish_readiness", "close_requested_mapping",
+    "retire_interrupted_open", "reserve_generation", "record_open_intent", "open_mapping",
+    "publish_generation", "publish_readiness", "withdraw_retirement_readiness", "close_requested_mapping",
     "record_request_completion", "record_owner_restore", "persist_generation_taint",
+    "clear_policy_guard", "finish_policy_invalidation", "record_policy_incident", "withdraw_policy_readiness",
 ))
 AID_SCHEMA = "aid-1"
 ZERO = "0" * 64
-RECORD_SCHEMA = "gateb-record-2"
+RECORD_SCHEMA = "gateb-record-3"
+RETIREMENTS = frozenset(("restart", "abandoned-open", "rekey"))
 BootId = int | str
 
 
@@ -184,6 +191,7 @@ class Generation:
     retired_by: str = ""
     close_request: str = ""
     tainted: bool = False
+    filesystem: str = ""
 
 
 @dataclass(frozen=True)
@@ -193,6 +201,7 @@ class Request:
     attempt: int
     role: str
     generation: int
+    filesystem: str
     removal_digest: str
 
 
@@ -251,7 +260,7 @@ def _record(kind: str, attempt: int, data: tuple, previous: str) -> Record:
 
 
 def encode_record(record: Record) -> bytes:
-    """Canonical Gate B round 2 record, excluding session-local knowledge."""
+    """Canonical Gate B round 3 record, excluding session-local knowledge."""
     return _record_bytes([RECORD_SCHEMA, record.kind, record.attempt, _encode_value(record.data),
                           record.previous, record.digest])
 
@@ -293,8 +302,10 @@ class Scratch:
     current: int | None
     mapping: int | None
     directory: Directory | None
-    generation_serial: int = 1
+    generation_serial: int = 2
     opening: tuple[int, BootId] | None = None
+    open_intent: bool = False
+    interrupted_open: bool = False
     request: Request | None = None
     completions: tuple[Completion, ...] = ()
     close_intents: tuple[tuple[int, str], ...] = ()
@@ -328,6 +339,9 @@ class State:
     # The detector supplies two independently detectable guard fields.
     policy_uncertain: tuple[tuple[str, int], ...] = ()
     policy_guard: bool = False
+    policy_incident: str = ""
+    owner_dispositions: tuple[tuple, ...] = ()
+    replacement_authorization: tuple | None = None
     policy_log: Ledger | None = Ledger()
     nonce_sync: NonceSync | None = None
 
@@ -340,14 +354,29 @@ class State:
 
 
 @dataclass(frozen=True)
+class Attestation:
+    check: Check
+    origin: Actor
+    digest: str
+    role: str | None = None
+    generation: int | None = None
+    incident: str = ""
+
+
+_OWNER_CHECKS = frozenset((Check.FIRST, Check.OWNER_CLOSE, Check.CLOSE_RESULT,
+                           Check.DISPOSE, Check.REREGISTER, Check.TERMINAL))
+
+
+@dataclass(frozen=True)
 class Evidence:
     """Attestations supplied by the adapter after actual external checks."""
 
     state: State
-    attestations: tuple[tuple[Check, str], ...]
+    attestations: tuple[Attestation, ...]
     owner_line: Enrollment | None = None
     nonces: tuple[tuple[str, str], ...] = ()
     request_ids: tuple[tuple[str, str], ...] = ()
+    filesystem_ids: tuple[tuple[str, int, str], ...] = ()
     # Boot and the generation are part of State, so a stale attestation
     # cannot authorize a step against the same names after a restart.
 
@@ -416,6 +445,11 @@ def apply(state: State, step: Step, *, actor: Actor,
                          for other in state.container.directories)
                  and opened.protection == "plain-ephemeral"
                  and not opened.final and not opened.temporary, "opened_mapping_unverified")
+        generation = _generation(slot, slot.opening[0])
+        assert generation is not None
+        _require(not generation.filesystem or generation.filesystem == opened.filesystem,
+                 "opened_filesystem_differs_from_reservation")
+        slot = _set_generation(slot, replace(generation, filesystem=opened.filesystem))
         return _put_slot(state, replace(slot, mapping=slot.opening[0], directory=opened))
     _require(opened is None and step.after is not None, "unexpected_observation")
     return step.after
@@ -498,14 +532,20 @@ def _continue(state: State, operation: str, after: State | None,
     return Decision(Outcome.CONTINUE, reason or operation, _step(state, operation, after, role))
 
 
-def _has(state: State, evidence: Evidence | None, check: Check) -> bool:
-    return bool(_proof(state, evidence, check))
+def _has(state: State, evidence: Evidence | None, check: Check,
+         role: str | None = None, generation: int | None = None, incident: str = "") -> bool:
+    return bool(_proof(state, evidence, check, role, generation, incident))
 
 
-def _proof(state: State, evidence: Evidence | None, check: Check) -> str:
+def _proof(state: State, evidence: Evidence | None, check: Check,
+           role: str | None = None, generation: int | None = None, incident: str = "") -> str:
     if evidence is None or evidence.state != state:
         return ""
-    return next((digest for name, digest in evidence.attestations if name == check), "")
+    origin = Actor.OWNER_TOOL if check in _OWNER_CHECKS else Actor.SUPERVISOR
+    return next((item.digest for item in evidence.attestations
+                 if isinstance(item, Attestation) and item.check is check and item.origin is origin
+                 and type(item.generation) is type(generation)
+                 and (item.role, item.generation, item.incident) == (role, generation, incident)), "")
 
 
 def _slot(state: State, role: str | None) -> Scratch:
@@ -624,36 +664,46 @@ def _set_generation(slot: Scratch, generation: Generation) -> Scratch:
 
 
 def _generation(slot: Scratch, number: int | None) -> Generation | None:
-    if number is None or not 0 <= number < len(slot.generations):
+    if number is None or not 1 <= number <= len(slot.generations):
         return None
-    return slot.generations[number]
+    return slot.generations[number - 1]
 
 
 def _request(row: Record) -> Request:
     return Request(*row.data[1:])
 
 
-def _open_generation(state: State, slot: Scratch) -> Decision:
+def _open_generation(state: State, slot: Scratch, evidence: Evidence | None) -> Decision:
     if slot.opening is None:
         number = slot.generation_serial
+        filesystem = next((fs for role, gen, fs in evidence.filesystem_ids
+                           if (role, gen) == (slot.role, number)), "") if evidence and evidence.state == state else ""
+        if not filesystem or any(item.filesystem == filesystem for other in state.scratches
+                                 for item in other.generations) or any(
+                                     item.filesystem == filesystem for item in state.container.directories):
+            return _hold("fresh_reservation_filesystem_required")
         after = replace(slot, opening=(number, state.boot), generation_serial=number + 1,
-                        generations=(*slot.generations, Generation(number)))
+                        generations=(*slot.generations, Generation(number, filesystem=filesystem)))
         return _continue(state, "reserve_generation", _put_slot(state, after), slot.role)
     number, boot = slot.opening
     generation = _generation(slot, number)
     assert generation is not None
-    if boot != state.boot:
-        after = _set_generation(slot, replace(generation, retired_by="restart"))
+    if boot != state.boot or slot.interrupted_open:
+        reason = "restart" if boot != state.boot else "abandoned-open"
+        after = _set_generation(slot, replace(generation, retired_by=reason))
         return _continue(state, "retire_interrupted_open", _put_slot(
-            state, replace(after, opening=None)), slot.role)
+            state, replace(after, opening=None, open_intent=False, interrupted_open=False)), slot.role)
     if generation.tainted:
         return _hold("opening_generation_tainted")
+    if not slot.open_intent:
+        return _continue(state, "record_open_intent", _put_slot(
+            state, replace(slot, open_intent=True)), slot.role)
     if slot.mapping is None:
         return _continue(state, "open_mapping", None, slot.role)
     if slot.mapping != number or not _usable(slot.directory):
         return _hold("unpublished_mapping_unverified")
     return _continue(state, "publish_generation", _put_slot(
-        state, replace(slot, current=number, opening=None)), slot.role)
+        state, replace(slot, current=number, opening=None, open_intent=False)), slot.role)
 
 
 def _role_ready(slot: Scratch) -> bool:
@@ -683,7 +733,7 @@ def _host_ready(state: State) -> bool:
             and filesystems.isdisjoint(item.filesystem for item in state.container.directories))
 
 
-def _boot(state: State) -> Decision:
+def _boot(state: State, evidence: Evidence | None) -> Decision:
     for slot in state.scratches:
         if slot.current is not None and slot.mapping != slot.current:
             generation = _generation(slot, slot.current)
@@ -693,31 +743,41 @@ def _boot(state: State) -> Decision:
                 state, replace(after, current=None)), slot.role)
     for slot in state.scratches:
         if slot.current is None:
-            return _open_generation(state, slot)
+            return _open_generation(state, slot, evidence)
     if not _persistent_ready(state) or not all(_role_ready(slot) for slot in state.scratches):
         return _hold("boot_generation_unverified")
     return _continue(state, "publish_readiness", replace(
         state, readiness=_readiness(state), booting=False))
 
 
+def _taint_incident(state: State, role: str | None, number: int | None) -> str:
+    assert state.policy_log is not None
+    return next((row.data[0] for row in reversed(state.policy_log.records)
+                 if row.kind == "policy_taint_observed" and (role, number) in row.data[1]), "")
+
+
 def _observed_taints(state: State) -> frozenset[tuple[str, int]]:
     assert state.policy_log is not None
     return frozenset(ref for row in state.policy_log.records if row.kind == "policy_taint_observed"
-                     for ref in row.data[0])
+                     for ref in row.data[1])
 
 
 def _policy_step(state: State, evidence: Evidence | None) -> Decision | None:
     if not state.policy_uncertain:
         return _hold("policy_continuity_record_missing") if state.policy_guard else None
-    observed = _observed_taints(state)
-    if any(ref not in observed for ref in state.policy_uncertain):
+    assert state.policy_log is not None
+    witness = next((row for row in state.policy_log.records if row.kind == "policy_taint_observed"
+                    and row.data[0] == state.policy_incident), None)
+    if witness is not None and witness.data[1] != state.policy_uncertain:
+        return _hold("policy_incident_scope_mismatch")
+    if witness is None:
         if not state.policy_guard:
             return _hold("policy_continuity_record_missing")
-        if not _has(state, evidence, Check.POLICY):
+        if not _has(state, evidence, Check.POLICY, incident=state.policy_incident):
             return _hold("host_policy_continuity_unknown")
         return _continue(state, "record_policy_witness", _append(
-            state, "policy_taint_observed", 0, state.policy_uncertain,
-            _proof(state, evidence, Check.POLICY), policy=True))
+            state, "policy_taint_observed", 0, state.policy_incident, state.policy_uncertain,
+            _proof(state, evidence, Check.POLICY, incident=state.policy_incident), policy=True))
     for role, number in state.policy_uncertain:
         slot = _slot(state, role)
         generation = _generation(slot, number)
@@ -726,15 +786,16 @@ def _policy_step(state: State, evidence: Evidence | None) -> Decision | None:
         if not generation.tainted:
             if not state.policy_guard:
                 return _hold("taint_manifest_field_missing")
-            if not _has(state, evidence, Check.POLICY):
+            if not _has(state, evidence, Check.POLICY, incident=state.policy_incident):
                 return _hold("host_policy_continuity_unknown")
             after = _set_generation(slot, replace(generation, tainted=True))
             return _continue(state, "persist_generation_taint", _put_slot(state, after), role)
     if state.policy_guard:
         return _continue(state, "clear_policy_guard", replace(state, policy_guard=False))
-    return _continue(state, "finish_policy_invalidation", replace(state, policy_uncertain=()))
+    return _continue(state, "finish_policy_invalidation", replace(state, policy_uncertain=(), policy_incident=""))
 
 
+@lru_cache(maxsize=16384)
 def _loss_or_restore(state: State) -> str | None:
     if state.restore_serial != len(state.restore_events):
         return "restore_history_missing"
@@ -747,8 +808,14 @@ def _loss_or_restore(state: State) -> str | None:
     if tuple(slot.role for slot in state.scratches) != state.scratch_roles:
         return "scratch_role_set_missing_or_mismatched"
     observed = _observed_taints(state)
+    expected_requests = {_request(row) for row in state.ledger.records if row.kind == "retirement_request"}
+    if any((row.attempt, *row.data) not in state.owner_dispositions
+           for row in state.ledger.records if row.kind == "owner_disposition"):
+        return "owner_disposition_record_missing"
     for slot in state.scratches:
-        if tuple(g.number for g in slot.generations) != tuple(range(slot.generation_serial)):
+        if slot.request is not None and (slot.request.role != slot.role or slot.request not in expected_requests):
+            return "retirement_request_binding_mismatch"
+        if tuple(g.number for g in slot.generations) != tuple(range(1, slot.generation_serial)):
             return "generation_history_missing"
         if slot.current is not None:
             current = _generation(slot, slot.current)
@@ -759,6 +826,8 @@ def _loss_or_restore(state: State) -> str | None:
             if opening is None or opening.retired_by or slot.current is not None:
                 return "opening_generation_unverified"
         for generation in slot.generations:
+            if not generation.filesystem:
+                return "generation_filesystem_missing"
             ref = (slot.role, generation.number)
             incomplete = state.policy_guard and ref in state.policy_uncertain
             if ref in observed and not generation.tainted and not incomplete:
@@ -770,9 +839,12 @@ def _loss_or_restore(state: State) -> str | None:
             if (generation.number != slot.current and not generation.retired_by
                     and (slot.opening is None or slot.opening[0] != generation.number)):
                 return "generation_disposition_missing"
-            if generation.retired_by.startswith("request:") and not any(
+            if generation.retired_by and generation.retired_by not in RETIREMENTS:
+                return "unknown_retirement_reason"
+            if generation.retired_by == "rekey" and not any(
                 c.request.generation == generation.number
-                and generation.retired_by == "request:" + c.request.identity
+                and generation.close_request == c.request.identity
+                and generation.filesystem == c.request.filesystem
                 for c in slot.completions
             ):
                 return "retirement_completion_missing"
@@ -790,6 +862,12 @@ def _enrollment(state: State, evidence: Evidence | None) -> Decision | None:
         return _hold("enrollment_binding_mismatch")
     if not rows:
         if line.status == "pending":
+            if (not _host_ready(state) or any(slot.request for slot in state.scratches)
+                    or any((state.container.authority, state.container.journal,
+                            state.container.stage_marker, state.container.retained_intent))
+                    or any(g.tainted and g.number not in _resolved(state, slot.role)
+                           for slot in state.scratches for g in slot.generations)):
+                return _hold("pending_owner_line_and_clean_host_required")
             return Decision(Outcome.PROCEED, "awaiting_explicit_first_enrollment")
         return _hold("expected_enrollment_missing")
     if rows[0].kind != "enrolled" or rows[0].data != (
@@ -964,8 +1042,7 @@ def _allocation_check(state: State, history: History, *, moved: bool = False,
 
 def _resolved(state: State, role: str) -> set[int]:
     assert state.ledger is not None and state.policy_log is not None
-    return {row.data[1] for row in (*state.ledger.records, *state.policy_log.records)
-            if row.kind in ("owner_disposition", "unbound_disposition") and row.data[0] == role}
+    return {number for _, name, number, *_ in state.owner_dispositions if name == role}
 
 
 def _fresh_generation(slot: Scratch, after: int, boot: BootId,
@@ -976,8 +1053,9 @@ def _fresh_generation(slot: Scratch, after: int, boot: BootId,
             and not current.tainted and slot.mapping == current.number
             and ready is not None and ready[0] == boot
             and (slot.role, current.number) in ready[1]
-            and all(g.retired_by == "restart" and (not g.tainted or g.number in resolved)
-                    for g in slot.generations[after + 1:current.number]))
+            and all(g.retired_by in ("restart", "abandoned-open")
+                    and (not g.tainted or g.number in resolved)
+                    for g in slot.generations[after:current.number - 1]))
 
 
 def _finished(history: History, role: str) -> bool:
@@ -1007,6 +1085,7 @@ def _retirement(state: State, history: History, slot: Scratch, number: int,
         if (removal is None or request.removal_digest != removal.digest
                 or request.enrollment != state.enrollment.identity
                 or request.role != role or request.generation != number
+                or request.filesystem != generation.filesystem
                 or request.attempt != head.attempt or slot.request not in (None, request)):
             return _hold("retirement_request_binding_mismatch")
         completion = next((entry for entry in slot.completions if entry.request == request), None)
@@ -1029,7 +1108,10 @@ def _retirement(state: State, history: History, slot: Scratch, number: int,
         if slot.current is None:
             if not _has(state, evidence, Check.OWNER_CLOSE):
                 return _hold("successor_owner_proof_required")
-            return _open_generation(state, slot)
+            return _open_generation(state, slot, evidence)
+        if (not _host_ready(state)
+                or not _fresh_generation(slot, number, state.boot, state.readiness, _resolved(state, role))):
+            return _hold("successor_lineage_or_readiness_unverified")
         return Decision(Outcome.PROCEED, "awaiting_explicit_successor_adoption")
     if slot.request is None:
         if generation.close_request or slot.mapping != number:
@@ -1039,20 +1121,27 @@ def _retirement(state: State, history: History, slot: Scratch, number: int,
     if not generation.close_request:
         if slot.mapping != number:
             return _hold("unattributed_mapping_loss")
+        if not all(_role_ready(other) for other in state.scratches):
+            return _hold("close_readiness_unverified")
+        if any(other.role != role and other.current is not None and dict(other.close_intents).get(other.current)
+               for other in state.scratches):
+            return _hold("other_owner_close_in_progress")
+        if not _has(state, evidence, Check.OWNER_CLOSE, role, number):
+            return _hold("owner_close_revalidation_required")
         return Decision(Outcome.PROCEED, "awaiting_explicit_owner_close")
     if generation.close_request != request.identity:
         return _hold("close_intent_binding_mismatch")
-    if not _has(state, evidence, Check.OWNER_CLOSE):
+    if not _has(state, evidence, Check.OWNER_CLOSE, role, number):
         return _hold("owner_close_revalidation_required")
     if slot.mapping == number:
-        if not _host_ready(state):
+        if not _role_ready(slot):
             return _hold("close_readiness_unverified")
         return _continue(state, "close_requested_mapping", _put_slot(
             state, replace(slot, mapping=None, directory=None)), role)
     if (slot.mapping is not None or slot.current != number
-            or not _has(state, evidence, Check.CLOSE_RESULT)):
+            or not _has(state, evidence, Check.CLOSE_RESULT, role, number)):
         return _hold("closed_mapping_identity_unverified")
-    after = _set_generation(slot, replace(generation, retired_by="request:" + request.identity))
+    after = _set_generation(slot, replace(generation, retired_by="rekey"))
     return _continue(state, "record_request_completion", _put_slot(state, replace(
         after, current=None, completions=(*slot.completions, Completion(request, state.boot)))), role)
 
@@ -1065,10 +1154,15 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
     policy = _policy_step(state, evidence)
     if policy is not None:
         return policy
+    for attempt, role, number, tainted, request, removal, incident, proof in state.owner_dispositions:
+        if attempt and not any(row.kind == "owner_disposition" and row.attempt == attempt
+                               and row.data[:2] == (role, number) for row in state.ledger.records):
+            return _continue(state, "project_owner_disposition", _append(
+                state, "owner_disposition", attempt, role, number, tainted, request, removal, incident, proof), role)
     if state.booting:
         if not _has(state, evidence, Check.OWNER_CLOSE):
             return _hold("boot_owner_proof_required")
-        return _boot(state)
+        return _boot(state, evidence)
 
     if not _persistent_ready(state):
         return _hold("persistent_allocation_not_ready")
@@ -1105,10 +1199,13 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
             retirement = _retirement(state, history, _slot(state, role), number, evidence)
             if retirement is not None:
                 if retirement.outcome == Outcome.HOLD:
-                    return retirement
+                    waiting.append(retirement)
+                    continue
                 if retirement.step is not None:
                     if host_ready or retirement.step.operation in (
                         Operation.RECORD_REQUEST_COMPLETION, Operation.RESERVE_GENERATION,
+                        Operation.RECORD_OPEN_INTENT, Operation.RETIRE_INTERRUPTED_OPEN,
+                        Operation.CLOSE_REQUESTED_MAPPING,
                         Operation.OPEN_MAPPING, Operation.PUBLISH_GENERATION,
                     ):
                         return retirement
@@ -1118,22 +1215,20 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
             if not _has(state, evidence, Check.OWNER_CLOSE):
                 return _hold("successor_owner_proof_required")
             return _continue(state, "publish_readiness", replace(state, readiness=_readiness(state)))
-        if host_ready and waiting:
-            return waiting[0]
+        if waiting:
+            return next((item for item in waiting if item.outcome == Outcome.HOLD), waiting[0])
     if not host_ready:
+        projection = _projection(state, history, head, evidence) if head is not None else None
+        if ((projection is None or projection.outcome == Outcome.CONTINUE
+             or projection.reason.endswith(("_revalidation_required", "_proof_required")))
+                and all(_role_ready(slot) for slot in state.scratches)
+                and _has(state, evidence, Check.OWNER_CLOSE)):
+            return _continue(state, "publish_readiness", replace(state, readiness=_readiness(state)))
         return _hold("host_generation_not_ready")
-    if head is not None and head.kind in (Phase.PREPARED, Phase.STARTED):
-        for role, number in bound:
-            if not _finished(history, role):
-                retirement = _retirement(state, history, _slot(state, role), number, evidence)
-                if retirement is not None:
-                    return _hold("bound_scratch_requires_explicit_disposition"
-                                 if retirement.outcome == Outcome.HOLD else "unexpected_retirement_prefix")
-
     if history.canceled is not None:
         canceled = history.canceled
         if any(not _same_object(_directory(state, binding.role), binding)
-               for binding in canceled.data[1]):
+               for binding in canceled.data[1] if binding.role in PERSISTENT_ROLES):
             return _hold("rescinded_preparation_continuity_unproved")
         if (container.authority != (head.digest if head else None)
                 or container.stage_marker is not None
@@ -1156,6 +1251,14 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
         projection = _projection(state, history, head, evidence)
         if projection is not None:
             return projection
+        if head is not None and head.kind in (Phase.PREPARED, Phase.STARTED):
+            for role, number in bound:
+                if not _finished(history, role):
+                    retirement = _retirement(state, history, _slot(state, role), number, evidence)
+                    if retirement is not None:
+                        return _hold("bound_scratch_requires_explicit_disposition"
+                                     if retirement.outcome == Outcome.HOLD else "unexpected_retirement_prefix")
+
         registration = history.fact("re_registration")
         if head.kind == Phase.PREPARED or registration:
             bindings = registration.data[1] if registration else head.data[1]
@@ -1174,6 +1277,9 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
             return _continue(state, "settle_retained_original_intent", _append(
                 state, "original_retention_settled", head.attempt, head.digest))
 
+    if (head is not None and head.kind == Phase.STARTED
+            and history.fact("original_retention_settled") and not history.fact("exchange")):
+        return _hold("awaiting_exact_gate_c_slot_move")
     return Decision(Outcome.PROCEED, "settled_protocol_state")
 
 
@@ -1207,7 +1313,7 @@ CHECKS = {
     Action.ACCOUNT: Check.ACCOUNT,
     Action.RELEASE: Check.RELEASE,
     Action.DEENROLL: Check.TERMINAL,
-    Action.REREGISTER: Check.REREGISTER,
+    Action.AUTHORIZE_REREGISTER: Check.REREGISTER,
 }
 _ROLE_ACTIONS = frozenset((Action.REMOVE_PATHS, Action.REQUEST, Action.CLOSE, Action.ADOPT,
                            Action.DISPOSE, Action.RESOLVE_UNBOUND))
@@ -1221,12 +1327,15 @@ def _require(condition: bool, reason: str) -> None:
 def _begin(state: State, action: Action, evidence: Evidence | None,
            role: str | None, generation: int | None) -> State:
     check = CHECKS.get(action)
-    _require(check is None or _has(state, evidence, check), "current_proof_required")
     _require(_loss_or_restore(state) is None and not state.policy_uncertain
              and not state.policy_guard and not state.booting, "durable_state_unverified")
     assert state.ledger is not None
     history = _history(state.ledger)
     head = history.head
+    bound = dict(_bound(history))
+    number = generation if action == Action.RESOLVE_UNBOUND else bound.get(role)
+    incident = _taint_incident(state, role, number) if check == Check.DISPOSE else ""
+    _require(check is None or _has(state, evidence, check, role, number, incident), "current_proof_required")
     if action == Action.AUTHORIZE:
         _require(state.enrollment is None and not state.ledger.records and _host_ready(state)
                  and _persistent_ready(state)
@@ -1246,6 +1355,9 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         return replace(state, enrollment=line)
 
     decision = reconcile(state, evidence)
+    if action == Action.ADMIT:
+        _require(may_serve(state, evidence), "ordinary_entry_held")
+        return state
     if action == Action.ENROLL:
         _require(decision.reason == "awaiting_explicit_first_enrollment" and _host_ready(state)
                  and not any(g.tainted and g.number not in _resolved(state, slot.role)
@@ -1259,15 +1371,15 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         return _append(state, "enrolled", 0, line.instance, line.identity,
                        line.ledger_path, line.authorization)
 
-    bound = dict(_bound(history))
     if action == Action.RESOLVE_UNBOUND:
         slot = _slot(state, role)
         item = _generation(slot, generation)
         _require(item is not None and item.tainted and bool(item.retired_by)
                  and generation != bound.get(role) and generation not in _resolved(state, role),
                  "retired_unbound_taint_required")
-        return _append(state, "unbound_disposition", 0, role, generation,
-                       _proof(state, evidence, Check.DISPOSE), policy=True)
+        return replace(state, owner_dispositions=(*state.owner_dispositions,
+                       (0, role, generation, True, "", "mapping-unavailable", incident,
+                        _proof(state, evidence, Check.DISPOSE, role, generation, incident))))
 
     _require(state.enrollment is not None and state.enrollment.status == "active",
              "active_enrollment_required")
@@ -1293,16 +1405,21 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                  and settled is not None and settled.data == (head.digest,) and _has_active_fences(state, head)
                  and _allocation_check(state, history) is None and _host_ready(state)
                  and _persistent_ready(state)
-                 and item is not None and (item.retired_by == "restart"
-                                           or item.tainted and bool(item.retired_by))
+                 and item is not None and slot.mapping != number
+                 and (item.retired_by == "restart" or item.tainted and bool(item.retired_by))
                  and not _finished(history, role), "exact_disposition_scope_required")
         request = history.scratch_fact("retirement_request", role)
         _require(slot.request is None or request is not None and slot.request == _request(request),
                  "disposition_request_binding_mismatch")
-        return _append(state, "owner_disposition", head.attempt, role, number, item.tainted,
-                       request.digest if request else "", _proof(state, evidence, Check.DISPOSE))
+        _require(not any(entry[:3] == (head.attempt, role, number) for entry in state.owner_dispositions),
+                 "owner_disposition_already_recorded")
+        removal = history.scratch_fact("scratch_paths_removed", role)
+        return replace(state, owner_dispositions=(*state.owner_dispositions, (
+            head.attempt, role, number, item.tainted, request.digest if request else "",
+            removal.digest if removal else "mapping-unavailable", incident,
+            _proof(state, evidence, Check.DISPOSE, role, number, incident))))
 
-    if action == Action.REREGISTER:
+    if action in (Action.AUTHORIZE_REREGISTER, Action.REREGISTER):
         _require(_released(state, history) and _closed_all(state, history) and not state.container.retained_intent
                  and _host_ready(state) and decision.reason == "directory_continuity_unproved"
                  and not any(g.tainted and g.number not in _resolved(state, slot.role)
@@ -1319,10 +1436,18 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
             _directory(state, role), replacements.get(role, original[role])))
         _require(bool(changed) and _allocation_check(state, history, replacing=changed) is None,
                  "replacement_scope_unproved")
+        scope = (head.digest, tuple(_directory(state, role) for role in changed))
+        authorization = state.replacement_authorization
+        if action == Action.AUTHORIZE_REREGISTER:
+            _require(authorization is None or authorization[0] != scope,
+                     "replacement_already_authorized")
+            return replace(state, replacement_authorization=(scope, _proof(state, evidence, Check.REREGISTER)))
+        _require(authorization is not None and authorization[0] == scope,
+                 "owner_replacement_authorization_missing")
         for binding in _bindings(state, evidence, history, changed, reuse=False):
             replacements[binding.role] = binding
         return _append(state, "re_registration", head.attempt, head.digest,
-                       tuple(replacements.values()), _proof(state, evidence, Check.REREGISTER))
+                       tuple(replacements.values()), authorization[1])
 
     if action == Action.EXCHANGE:
         _require(head is not None and head.kind == Phase.STARTED and _has_active_fences(state, head)
@@ -1334,6 +1459,16 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                  "exact_synced_slot_move_required")
         return _append(state, "exchange", head.attempt, head.digest,
                        (("live", "stage"), ("stage", "live")), _proof(state, evidence, Check.EXCHANGE))
+
+    if action == Action.CLOSE:
+        settled = history.fact("selected_settled")
+        _require(head is not None and head.kind == Phase.SELECTED and settled is not None
+                 and settled.data == (head.digest,) and _has_active_fences(state, head)
+                 and _allocation_check(state, history) is None and _persistent_ready(state)
+                 and all(_role_ready(slot) for slot in state.scratches)
+                 and decision.reason != "other_tainted_generation_requires_owner_resolution",
+                 "selected_close_fences_unverified")
+        return _begin_retirement(state, history, _slot(state, role), number, action, evidence)
 
     _require(decision.outcome == Outcome.PROCEED, "protocol_not_settled")
     if action == Action.PREPARE:
@@ -1382,7 +1517,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         return _append(state, "retain_original", attempt, head.digest, _proof(state, evidence, Check.RETAIN))
     if action in (Action.ABANDON, Action.FORWARD, Action.CORRECTED):
         if action == Action.ABANDON:
-            _require(head.kind == Phase.PREPARED and not history.fact("migration_write"),
+            _require(head.kind in (Phase.PREPARED, Phase.STARTED) and not history.fact("migration_write"),
                      "no_write_abandonment_unproved")
         else:
             _require(head.kind == Phase.STARTED and history.fact("migration_write") is not None,
@@ -1437,7 +1572,7 @@ def _begin_retirement(state: State, history: History, slot: Scratch, number: int
     if action == Action.REMOVE_PATHS:
         _require(removal is None and slot.current == number, "selected_bound_scratch_required")
         return _append(state, "scratch_paths_removed", attempt, role, number, head.digest,
-                       _proof(state, evidence, Check.REMOVE))
+                       _proof(state, evidence, Check.REMOVE, role, number), slot.directory.filesystem)
     if action == Action.REQUEST:
         authorization = history.scratch_fact("retirement_request", role)
         _require(removal is not None and authorization is None and slot.current == number,
@@ -1447,11 +1582,14 @@ def _begin_retirement(state: State, history: History, slot: Scratch, number: int
         _require(bool(identity) and not any(row.kind == "retirement_request" and row.data[1] == identity
                                             for row in state.ledger.records), "fresh_request_identity_required")
         return _append(state, "retirement_request", attempt, role, identity,
-                       state.enrollment.identity, attempt, role, number, removal.digest)
+                       state.enrollment.identity, attempt, role, number, removal.data[4], removal.digest)
     decision = _retirement(state, history, slot, number, evidence)
     if action == Action.CLOSE:
         _require(decision is not None and decision.reason == "awaiting_explicit_owner_close"
-                 and slot.request is not None and slot.mapping == number, "exact_current_request_required")
+                 and slot.request is not None and slot.mapping == number
+                 and _role_ready(slot), "exact_current_request_required")
+        if state.readiness is not None:
+            return replace(state, readiness=None)
         generation = _generation(slot, number)
         assert generation is not None
         after = _set_generation(slot, replace(generation, close_request=slot.request.identity))
@@ -1475,18 +1613,24 @@ def begin(state: State, action: Action, evidence: Evidence | None = None, *, act
     _require((actor == Actor.OWNER_TOOL) == (action in _OWNER_OPERATIONS), "wrong_actor")
     _require((role is not None) == (action in _ROLE_ACTIONS)
              and (generation is not None) == (action == Action.RESOLVE_UNBOUND), "wrong_action_scope")
-    return _step(state, action.value, _begin(state, action, evidence, role, generation), role)
+    after = _begin(state, action, evidence, role, generation)
+    operation = ("withdraw_retirement_readiness"
+                 if action == Action.CLOSE and state.readiness is not None else action.value)
+    return _step(state, operation, after, role)
 
 
 def process_crash(state: State) -> State:
     """Forget descriptor-scoped sync results; the caller also discards proof and plans."""
-    return replace(state, nonce_sync=None) if state.nonce_sync is not None else state
+    scratches = tuple(
+        replace(slot, interrupted_open=True) if slot.opening and slot.open_intent and slot.mapping is None else slot
+        for slot in state.scratches)
+    return replace(state, scratches=scratches, nonce_sync=None)
 
 
 def host_restart(state: State, boot: BootId) -> State:
     """Observe a new boot and all mappings absent; never reopen an old key."""
     _require(boot != state.boot, "fresh_boot_identity_required")
-    return replace(process_crash(state), scratches=tuple(
+    return replace(state, nonce_sync=None, scratches=tuple(
         replace(slot, mapping=None, directory=None) for slot in state.scratches),
         boot=boot, readiness=None, booting=True)
 
@@ -1506,18 +1650,47 @@ def record_restore(state: State, event: str, *, actor: Actor) -> Step:
         state, restore_events=(*state.restore_events, event), restore_serial=state.restore_serial + 1))
 
 
+def _policy_affected(state: State) -> tuple[tuple[str, int], ...]:
+    return tuple((slot.role, number) for slot in state.scratches
+                 for number in (slot.current, slot.opening[0] if slot.opening and slot.open_intent else None)
+                 if number is not None)
+
+
+def withdraw_policy_readiness(state: State, *, actor: Actor) -> Step:
+    """Fence the host before the owner samples the key-lifetime policy."""
+    _require(actor == Actor.OWNER_TOOL and state.readiness is not None,
+             "owner_policy_withdrawal_required")
+    return _step(state, "withdraw_policy_readiness", replace(state, readiness=None))
+
+
+def record_policy_incident(state: State, incident: str, affected: tuple[tuple[str, int], ...],
+                           *, actor: Actor) -> Step:
+    """Bind an owner sample edge, before any per-generation taint writes."""
+    eligible = _policy_affected(state)
+    _require(actor == Actor.OWNER_TOOL and state.readiness is None
+             and bool(incident) and not state.policy_incident
+             and _valid_chain(state.policy_log) and bool(affected)
+             and affected == eligible
+             and all(row.data[0] != incident for row in state.policy_log.records),
+             "owner_policy_incident_scope_unverified")
+    return _step(state, "record_policy_incident", replace(
+        state, nonce_sync=None, policy_uncertain=affected, policy_guard=True, policy_incident=incident))
+
+
 def sampled_policy_violation(state: State) -> State:
-    """Observe a detector's fail-closed handoff; never edit owner readiness."""
-    live = tuple((slot.role, slot.mapping) for slot in state.scratches if slot.mapping is not None)
-    _require(bool(live), "no_live_scratch_secret")
-    affected = tuple(dict.fromkeys((*state.policy_uncertain, *live)))
-    return replace(process_crash(state), policy_uncertain=affected, policy_guard=True)
+    """Test environment supplies an owner incident for the observed live set."""
+    if state.readiness is not None:
+        state = apply(state, withdraw_policy_readiness(state, actor=Actor.OWNER_TOOL), actor=Actor.OWNER_TOOL)
+    affected = _policy_affected(state)
+    incident = f"incident-{len(state.policy_log.records) + 1}"
+    step = record_policy_incident(state, incident, affected, actor=Actor.OWNER_TOOL)
+    return apply(state, step, actor=Actor.OWNER_TOOL)
 
 
 def retirement_completion(state: State, request: Request,
                           evidence: Evidence | None = None, *, actor: Actor) -> Completion:
     """Re-report an already completed exact owner request without changing it."""
-    _require(actor == Actor.OWNER_TOOL and _has(state, evidence, Check.OWNER_CLOSE)
+    _require(actor == Actor.OWNER_TOOL and _has(state, evidence, Check.OWNER_CLOSE, request.role, request.generation)
              and _loss_or_restore(state) is None and not state.policy_guard
              and not state.policy_uncertain and state.enrollment is not None
              and request.enrollment == state.enrollment.identity, "request_recheck_required")

@@ -21,6 +21,8 @@ import stat
 import struct
 import uuid
 
+from upms.gateb_protocol import RETIREMENTS
+
 ALLOCATIONS = ("instance", "verify", "decompress", "diag")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _REQUEST_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}")
@@ -84,6 +86,9 @@ class Manifest:
     revision: int
     completions: tuple[RetirementCompletion, ...]
     restores: tuple[RestoreEvent, ...]
+    openings: tuple[OpeningGeneration, ...] = ()
+    intents: tuple[RetirementCompletion, ...] = ()
+    incident: PolicyIncident | None = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +126,22 @@ class RetirementCompletion:
     filesystem_uuid: str
     ledger_digest: str
     boot_id: str
+
+
+@dataclass(frozen=True)
+class OpeningGeneration:
+    name: str
+    generation: int
+    filesystem_uuid: str
+    boot_id: str
+    intent: bool
+    tainted: bool
+
+
+@dataclass(frozen=True)
+class PolicyIncident:
+    identity: str
+    affected: tuple[tuple[str, int], ...]
 
 
 @dataclass(frozen=True)
@@ -252,23 +273,44 @@ def _manifest_flag(value: str, label: str) -> bool:
     return value == "yes"
 
 
+def _request_fields(fields: list[str]) -> tuple:
+    request, enrollment, attempt, name, gen, fs, digest = fields
+    _require(all(_REQUEST_ID.fullmatch(value) for value in (request, enrollment))
+             and all(re.fullmatch(r"[1-9][0-9]{0,18}", value) for value in (attempt, gen))
+             and name in ALLOCATIONS[1:] and _DIGEST.fullmatch(digest),
+             "invalid retirement request binding")
+    return request, enrollment, str(_positive_number(attempt)), name, _positive_number(gen), _uuid(fs), digest
+
+
+def parse_retirement_request(raw: bytes, boot_id: str) -> RetirementCompletion:
+    """Read the supervisor-owned request row with the observation's boot."""
+    lines = _lines(raw, "retirement request")
+    _require(len(lines) == 1 and raw.endswith(b"\n"), "retirement request: expected one complete row")
+    fields = lines[0].split("\t")
+    _require(len(fields) == 7, "retirement request: wrong field count")
+    return RetirementCompletion(*_request_fields(fields), _uuid(boot_id))
+
+
 def parse_manifest(raw: bytes) -> Manifest:
-    """Read a whole revision 3 or 4 manifest without skipping malformed rows."""
+    """Read whole manifest revisions 3–5 without skipping malformed rows."""
     lines = _lines(raw, "manifest")
-    revision = 4 if lines[0] == "format\t4" else 3
+    revision = {"format\t4": 4, "format\t5": 5}.get(lines[0], 3)
     current = {}
     retired = {}
     completions = {}
     restores = []
+    openings = {}
+    intents = {}
+    incident = None
     seen_uuids = set()
     backing_paths = set()
-    for line in lines[1:] if revision == 4 else lines:
+    for line in lines[1:] if revision >= 4 else lines:
         tag, *fields = line.split("\t")
         if tag == "cur":
-            _require(len(fields) == (10 if revision == 4 else 8), "manifest: wrong current-row field count")
+            _require(len(fields) == (10 if revision >= 4 else 8), "manifest: wrong current-row field count")
             name, gen, kind, luks, fs, backing, size, opened = fields[:8]
-            preallocated = revision == 4 and _manifest_flag(fields[8], "preallocation")
-            tainted = revision == 4 and _manifest_flag(fields[9], "taint")
+            preallocated = revision >= 4 and _manifest_flag(fields[8], "preallocation")
+            tainted = revision >= 4 and _manifest_flag(fields[9], "taint")
             _require(name in ALLOCATIONS and name not in current, "manifest: invalid or duplicate allocation")
             if name == "instance":
                 _require(kind == "luks2", "manifest: instance must be LUKS2")
@@ -285,7 +327,7 @@ def parse_manifest(raw: bytes) -> Manifest:
                                               opened, preallocated, tainted)
             backing_paths.add(backing)
         elif tag == "ret":
-            _require(len(fields) == (7 if revision == 4 else 5), "manifest: wrong retired-row field count")
+            _require(len(fields) == (7 if revision >= 4 else 5), "manifest: wrong retired-row field count")
             name, gen, fs, at, reason = fields[:5]
             generation = _positive_number(gen)
             _require(name in ALLOCATIONS[1:] and (name, generation) not in retired,
@@ -297,22 +339,40 @@ def parse_manifest(raw: bytes) -> Manifest:
                 request_id = fields[5]
                 _require(_REQUEST_ID.fullmatch(request_id) is not None, "manifest: invalid retirement request ID")
             else:
-                _require(reason in ("restart", "abandoned-open") and fields[5] == "-",
+                _require(reason in RETIREMENTS and fields[5] == "-",
                          "manifest: invalid non-request retirement")
             _timestamp(at)
-            tainted = revision == 4 and _manifest_flag(fields[6], "taint")
+            tainted = revision >= 4 and _manifest_flag(fields[6], "taint")
             _require(not (reason == "rekey" and tainted), "manifest: tainted request retirement")
             retired[name, generation] = RetiredGeneration(name, generation, _uuid(fs), at, reason, request_id, tainted)
-        elif revision == 4 and tag == "done":
+        elif revision == 5 and tag == "opening":
+            _require(len(fields) == 6, "manifest: wrong opening field count")
+            name, gen, fs, boot, intent, taint = fields
+            _require(name in ALLOCATIONS[1:] and name not in openings, "manifest: duplicate or invalid opening")
+            openings[name] = OpeningGeneration(name, _positive_number(gen), _uuid(fs), _uuid(boot),
+                                                _manifest_flag(intent, "open intent"), _manifest_flag(taint, "taint"))
+        elif revision == 5 and tag == "incident":
+            _require(incident is None and len(fields) >= 3 and len(fields) % 2 == 1
+                     and _REQUEST_ID.fullmatch(fields[0]), "manifest: malformed or duplicate incident")
+            affected = tuple((name, _positive_number(gen)) for name, gen in zip(fields[1::2], fields[2::2]))
+            _require(len(set(affected)) == len(affected), "manifest: duplicate incident member")
+            incident = PolicyIncident(fields[0], affected)
+            continue
+        elif revision >= 4 and tag in ("done", "intent"):
+            _require(tag == "done" or revision == 5, "manifest: unexpected intent")
             _require(len(fields) == 8, "manifest: wrong completion field count")
             request, enrollment, attempt, name, gen, fs, digest, boot = fields
-            _require(all(_REQUEST_ID.fullmatch(value) for value in (request, enrollment, attempt))
-                     and request not in completions and name in ALLOCATIONS[1:] and _DIGEST.fullmatch(digest),
-                     "manifest: invalid or duplicate completion")
-            completions[request] = RetirementCompletion(request, enrollment, attempt, name, _positive_number(gen),
-                                                         _uuid(fs), digest, _uuid(boot))
+            target = completions if tag == "done" else intents
+            _require(request not in target, "manifest: duplicate request record")
+            if revision == 5:
+                target[request] = RetirementCompletion(*_request_fields(fields[:7]), _uuid(boot))
+            else:
+                _require(all(_REQUEST_ID.fullmatch(value) for value in (request, enrollment, attempt))
+                         and name in ALLOCATIONS[1:] and _DIGEST.fullmatch(digest), "manifest: invalid completion")
+                target[request] = RetirementCompletion(request, enrollment, attempt, name, _positive_number(gen),
+                                                        _uuid(fs), digest, _uuid(boot))
             continue
-        elif revision == 4 and tag == "restore":
+        elif revision >= 4 and tag == "restore":
             _require(len(fields) == 3, "manifest: wrong restore field count")
             serial, name, boot = fields
             _require(_positive_number(serial) == len(restores) + 1 and name in ALLOCATIONS,
@@ -325,7 +385,7 @@ def parse_manifest(raw: bytes) -> Manifest:
         seen_uuids.add(fs)
     requests = set()
     for (name, generation), retirement in retired.items():
-        _require((name not in current and revision == 4)
+        _require((name not in current and revision >= 4)
                  or (name in current and generation < current[name].protection.generation),
                  "manifest: retirement conflicts with current successor")
         if retirement.request_id is not None:
@@ -335,8 +395,28 @@ def parse_manifest(raw: bytes) -> Manifest:
                      == (name, generation, retirement.filesystem_uuid), "manifest: completion binding differs")
             requests.add(retirement.request_id)
     _require(requests == completions.keys(), "manifest: completion without its retirement")
+    if revision == 5:
+        generations = {ref: entry.filesystem_uuid for ref, entry in retired.items()}
+        for name in ALLOCATIONS[1:]:
+            if name in current:
+                _require(name not in openings, "manifest: current and opening conflict")
+                item = current[name]
+                generations[name, item.protection.generation] = item.filesystem_uuid
+            elif name in openings:
+                item = openings[name]
+                generations[name, item.generation] = item.filesystem_uuid
+            numbers = sorted(gen for role, gen in generations if role == name)
+            _require(numbers == list(range(1, len(numbers) + 1)), "manifest: generation history has a gap")
+            if name in openings:
+                _require(openings[name].generation == numbers[-1], "manifest: opening is not the latest ordinal")
+        for item in intents.values():
+            _require(generations.get((item.name, item.generation)) == item.filesystem_uuid
+                     and item.request_id not in completions, "manifest: close intent binding differs")
+        _require(incident is None or all(ref in generations for ref in incident.affected),
+                 "manifest: incident generation absent")
     return Manifest(tuple(current.values()), tuple(retired.values()), revision,
-                    tuple(completions.values()), tuple(restores))
+                    tuple(completions.values()), tuple(restores), tuple(openings.values()),
+                    tuple(intents.values()), incident)
 
 
 def _owner_file(path: Path) -> bytes:
@@ -365,7 +445,7 @@ def _decode_mount_field(value: str, *, strict: bool = True) -> str:
     return re.sub(r"\\.{0,3}", decode, value)
 
 
-def _mounts(path: Path, descriptor_id: int, target: str) -> dict[int, _Mount]:
+def _mounts(path: Path, descriptor_id: int, target: str, device: tuple[int, int]) -> dict[int, _Mount]:
     mounts = {}
     for raw_line in path.read_bytes().splitlines(keepends=True):
         # Scan only the fixed identity and target fields before parsing a row.
@@ -374,7 +454,8 @@ def _mounts(path: Path, descriptor_id: int, target: str) -> dict[int, _Mount]:
         matches_id = bool(scan and re.fullmatch(rb"[0-9]+", scan[0])
                           and scan[0].lstrip(b"0") == str(descriptor_id).encode("ascii"))
         candidate = (_decode_mount_field(os.fsdecode(scan[4]), strict=False) if len(scan) >= 5 else "")
-        if not (matches_id or candidate == target or candidate.startswith(target + "/")):
+        matches_device = len(scan) >= 3 and scan[2] == f"{device[0]}:{device[1]}".encode("ascii")
+        if not (matches_id or matches_device or candidate == target or candidate.startswith(target + "/")):
             continue
         line, = _lines(raw_line, "mountinfo")
         _require("\t" not in line, "mountinfo: unexpected tab")
@@ -434,6 +515,21 @@ def _ext4_uuid(fd: int) -> str:
     return str(uuid.UUID(bytes=bytes(buffer[8:])))
 
 
+def _metadata_csum(source: Path, device: tuple[int, int], filesystem_uuid: str) -> bool:
+    fd = os.open(source, _FILE_FLAGS)
+    try:
+        info = os.fstat(fd)
+        _require(stat.S_ISBLK(info.st_mode) and (os.major(info.st_rdev), os.minor(info.st_rdev)) == device,
+                 "ext4: superblock descriptor is on the wrong device")
+        data = os.pread(fd, 1024, 1024)
+        _require(len(data) == 1024 and data[56:58] == b"\x53\xef"
+                 and str(uuid.UUID(bytes=data[104:120])) == filesystem_uuid,
+                 "ext4: superblock UUID or magic differs")
+        return bool(struct.unpack_from("<I", data, 100)[0] & 0x400)
+    finally:
+        os.close(fd)
+
+
 def directory_object_witness(fd: int) -> DirectoryObjectWitness:
     """Read an ext4 directory's inode generation from the already open descriptor.
 
@@ -475,14 +571,14 @@ def _observe_chain(fd: int, record: CurrentGeneration, paths: HostPaths) -> tupl
 
     mount_id = _mount_id(fd, paths)
     target = paths.mounts / record.name
-    mounts = _mounts(paths.proc / "self/mountinfo", mount_id, str(target))
+    mounts = _mounts(paths.proc / "self/mountinfo", mount_id, str(target), device)
     row = mounts.get(mount_id)
     _require(row is not None, "mountinfo: descriptor mount missing")
     _require(row.device == device and row.root == "/" and row.target == str(target)
              and row.filesystem == "ext4", "mountinfo: wrong device, root, target or filesystem")
     _require(not any(other.mount_id != mount_id and (
-        other.target == row.target or other.target.startswith(row.target + "/")
-    ) for other in mounts.values()), "mountinfo: stacked mount or submount")
+        other.device == device or other.target == row.target or other.target.startswith(row.target + "/")
+    ) for other in mounts.values()), "mountinfo: stacked mount or submount or second mount of allocation device")
     _require(_absolute_path(row.source).startswith("/dev/"), "mountinfo: source is not a device path")
     source = _below(paths.dev / row.source.removeprefix("/dev/"), paths.dev)
     source_info = _source_stat(source)
@@ -515,6 +611,9 @@ def allocation_identity(fd: int, record: CurrentGeneration, *, nonce_name: str,
     """Sample aid-1 on an open allocation directory, including its settled nonce."""
     try:
         observation, inode = _observe_chain(fd, record, paths)
+        mapper = _below(paths.dev / "mapper" / ("upms-" + record.name), paths.dev)
+        _require(_metadata_csum(mapper, observation.device, observation.filesystem_uuid),
+                 "ext4: metadata_csum required for the inode generation witness")
         durable = AllocationIdentity("aid-1", observation.filesystem_uuid, observation.protection,
                                      inode, directory_object_witness(fd), _nonce_digest(fd, nonce_name))
         return AllocationSample(durable, observation)
@@ -550,8 +649,11 @@ def check_readiness(paths: HostPaths = HostPaths()) -> tuple[ChainObservation, .
         manifest_raw = _owner_file(manifest_path)
         ready_raw = _owner_file(marker_path)
         manifest = parse_manifest(manifest_raw)
-        _require(manifest.revision == 4, "ready: owner manifest revision 4 required")
+        _require(manifest.revision == 5, "ready: owner manifest revision 5 required")
         _require(not manifest.restores, "ready: restore hold")
+        _require(manifest.incident is None and not manifest.openings
+                 and all(item.boot_id != current_boot for item in manifest.intents),
+                 "ready: owner lifecycle or policy incident pending")
         marked_boot, digest, marked = _marker(ready_raw)
         _require(marked_boot == current_boot, "ready: boot ID mismatch")
         expected = {entry.name: (entry.protection.generation, entry.filesystem_uuid)
