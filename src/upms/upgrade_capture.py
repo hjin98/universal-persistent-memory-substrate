@@ -21,10 +21,11 @@ from .db import migrate
 from .errors import UpmsError
 from .ids import is_id, new_id
 from .objectstore import ObjectStore, ObjectUnavailable
+from .upgrade_roles import role_database_digest
 from .upgrade_source import verify_starting_cut
 
 
-ORACLE = "schema-44-logical-cut/v1"
+ORACLE = "schema-44-logical-cut/v2"
 
 
 @dataclass(frozen=True)
@@ -245,11 +246,15 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
             catalog = _catalog_digest(source, cfg.pg_bin, snapshot_id)
             if catalog != _catalog_digest(anchor, cfg.pg_bin, anchor_id):
                 raise _refuse("image_catalog")
+            role_database = role_database_digest(source)
+            if role_database != role_database_digest(anchor):
+                raise _refuse("image_role_database")
             source_registry = restore._source_stage_registry()
             binding = {"instance": kit.instance, "tenant": cfg.tenant, "attempt": attempt,
                        "enrollment": record["enrollment"], "profile": record["profile"],
                        "source_cluster": record["cluster"], "attested_source_build": attested_source_build,
                        "pg_version": pg_version, "oracle": ORACLE, "catalog_digest": catalog,
+                       "role_database_digest": role_database,
                        "source_registry": [[m.version, m.digest()] for m in source_registry],
                        "plan": [[m.version, m.digest()] for m in migrate.MIGRATIONS[len(source_registry):]],
                        "ordinary_archive_digest": selected_file.digest,
@@ -366,6 +371,11 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
         if (populated or recovery or version != binding["pg_version"]
                 or str(system_id % (1 << 64)) == record["cluster"]["system_identifier"]):
             raise _refuse("image_verification_target")
+        with stage.transaction():
+            stage.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            _snapshot_format(stage)
+            if role_database_digest(stage) != binding["role_database_digest"]:
+                raise _refuse("image_role_database")
         with upgrade_custody._parent(cfg) as (directory, identity):
             if identity != record["custody_parent"]:
                 raise _refuse("image_custody")
@@ -408,7 +418,8 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
                                                result_reader=reader, store=stage_store)
             upgrade_log.verify_contents(stage, cfg.tenant, log_key, original_log)
             if (_cut_binding(observed) != binding["cut"] or logical_digest(stage) != binding["logical_digest"]
-                    or _catalog_digest(stage, cfg.pg_bin, stage_snapshot) != binding["catalog_digest"]):
+                    or _catalog_digest(stage, cfg.pg_bin, stage_snapshot) != binding["catalog_digest"]
+                    or role_database_digest(stage) != binding["role_database_digest"]):
                 raise _refuse("image_oracle")
         upgrade._require_image_prepared(cfg, record)
     except (OSError, ObjectUnavailable, ValueError, TypeError, KeyError, psycopg.Error, subprocess.SubprocessError):

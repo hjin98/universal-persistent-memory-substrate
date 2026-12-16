@@ -216,6 +216,16 @@ class ImageCaptureCase(_ImageCaptureFixture):
                 self.assertEqual(error.exception.fields["check"], "image_verification_target")
                 self.assertFalse(Path(keys).exists())
                 self.assertEqual(scratch.getvalue(), b"")
+                stage.execute("ALTER ROLE upms_worker SET lock_timeout = '500ms'")
+                with self.assertRaises(UpmsError) as error:
+                    upgrade_capture.verify_prepared(
+                        cfg, record, captured, kit=self.kit, scratch=scratch, stage=stage, anchor=anchor,
+                        selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=keys,
+                        stage_store=stage_store, maximum_bytes=16 << 20)
+                self.assertEqual(error.exception.fields["check"], "image_role_database")
+                self.assertFalse(Path(keys).exists())
+                self.assertEqual(scratch.getvalue(), b"")
+                stage.execute("ALTER ROLE upms_worker RESET lock_timeout")
                 upgrade_capture.verify_prepared(
                     cfg, record, captured, kit=self.kit, scratch=scratch, stage=stage, anchor=anchor,
                     selected=self.selected, archive_name=Path(self.archive_path).name, stage_keys=keys,
@@ -370,7 +380,7 @@ class ImagePreArchiveCatalogCase(_ImageCaptureFixture):
     @classmethod
     def before_archive(cls):
         with psycopg.connect(cls.super_dsn) as source:
-            source.execute("CREATE FUNCTION public.unclassified() RETURNS text LANGUAGE sql"
+            source.execute("CREATE FUNCTION canonical.unclassified() RETURNS text LANGUAGE sql"
                            " AS $$ SELECT 'synthetic retired text'::text $$")
 
     def test_function_present_before_the_ordinary_archive_is_absent_from_reference_schema(self):
@@ -400,3 +410,19 @@ class ImageDestroyedKeyCase(_ImageCaptureFixture):
                 self._capture(server, record, reader, anchor_dsn, hit)
             self.assertEqual(error.exception.fields["check"], "image_destroyed_key")
             self.assertFalse((Path(cfg.data_dir).parent / (record["image"] + ".partial")).exists())
+
+
+class ImageRoleDatabaseCase(_ImageCaptureFixture):
+    def test_source_role_settings_drift_refuses_before_capture(self):
+        with psycopg.connect(self.super_dsn) as source:
+            source.execute("ALTER ROLE upms_worker SET lock_timeout = '500ms'")
+        self.addCleanup(self._reset_worker_settings)
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            with self.assertRaises(UpmsError) as error:
+                self._capture(server, record, reader, anchor_dsn, hit)
+            self.assertEqual(error.exception.fields["check"], "image_role_database")
+            self.assertFalse((Path(cfg.data_dir).parent / (record["image"] + ".partial")).exists())
+
+    def _reset_worker_settings(self):
+        with psycopg.connect(self.super_dsn) as source:
+            source.execute("ALTER ROLE upms_worker RESET lock_timeout")
