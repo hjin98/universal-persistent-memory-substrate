@@ -688,6 +688,34 @@ def recipient_or_raise(recipient: str) -> str:
 
 # ==================================================================== validation (§14.4 step 1)
 
+@dataclass(frozen=True)
+class FileBinding:
+    path: str
+    file_identity: tuple[int, int, int, int]
+    digest: str
+
+    @classmethod
+    def measure(cls, path: str) -> "FileBinding":
+        path = os.path.abspath(path)
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+                before = os.fstat(file.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+                digest = hashlib.file_digest(file, "sha256").hexdigest()
+                after = os.stat(path, follow_symlinks=False)
+                identity = (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns)
+                if identity != (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns):
+                    raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+        except OSError:
+            raise UpmsError("archive_failed", reason="verification_failed", part="selection") from None
+        return cls(path, identity, digest)
+
+    def require_current(self, basename: str) -> None:
+        if basename != os.path.basename(self.path) or self.measure(self.path) != self:
+            raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+
+
 @dataclass
 class Validated:
     archive_id: str
@@ -696,7 +724,7 @@ class Validated:
     files: list[str] = field(default_factory=list)
     kit_signing_public_key: str = ""
     _identity: str = field(default="", repr=False)   # the recovery private key, in memory only
-    file_digest: str | None = None
+    file_binding: FileBinding | None = None
 
     def part(self, name: str) -> str:
         return os.path.join(self.root, name)
@@ -898,8 +926,7 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
     # Image selection binds the exact protected ordinary archive bytes as
     # well as their signed contents. Its caller excludes archive writers.
     if bind_file:
-        before = os.stat(path)
-        file_digest = _sha256_file(path)
+        binding = FileBinding.measure(path)
     archive_id = verify_signature(path, kit)
     os.makedirs(workdir, mode=0o700, exist_ok=False)
     plain = os.path.join(workdir, "archive.tar.zst")
@@ -967,11 +994,8 @@ def validate(path: str, kit: Kit, workdir: str, *, pg_bin: str, bind_file: bool 
     v = Validated(archive_id, manifest, root, present, kit.signing_public_key, kit.recovery_identity)
     v.keys()                        # the key part opens with this kit
     if bind_file:
-        after = os.stat(path)
-        if (not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns
-                or before.st_size != after.st_size or _sha256_file(path) != file_digest):
-            raise UpmsError("archive_failed", reason="verification_failed", part="selection")
-        v.file_digest = file_digest
+        binding.require_current(os.path.basename(path))
+        v.file_binding = binding
     return v
 
 

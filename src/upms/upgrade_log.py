@@ -13,6 +13,12 @@ from .upgrade_source import _chain
 _COMMON = {"kind", "time", "position", "previous_digest"}
 _OPERATION = _COMMON | {"request_binding", "allocated_ids", "result_id", "replayable_state",
                         "needed_refs", "preconditions", "result_scope"}
+_REVISION = {
+    "permission_revision": {"revision_no", "scope_id", "entries"},
+    "backup_config": {"revision_no", "replica_enabled", "targets", "recovery_public_key", "signing_public_key"},
+}
+_COPY = {"backup_id", "archive_id", "target_id", "name", "cut", "cut_at", "closure", "state",
+         "may_exist", "claimed", "off_machine", "time"}
 
 
 def _refuse() -> UpmsError:
@@ -25,7 +31,8 @@ def _require(predicate: bool) -> None:
 
 
 def _time(value: str) -> bool:
-    return datetime.fromisoformat(value).utcoffset() is not None
+    parsed = datetime.fromisoformat(value)
+    return parsed.utcoffset() is not None and parsed.isoformat() == value
 
 
 def _ids(values: list) -> bool:
@@ -38,9 +45,10 @@ def _operation(body: dict, source, tenant: str) -> None:
              and is_id(body["request_binding"]["principal"]) and _ids(body["allocated_ids"])
              and _ids(body["needed_refs"]))
     kind, state, pre = body["kind"], body["replayable_state"], body["preconditions"]
-    if kind in ("permission_revision", "backup_config"):
+    if kind in _REVISION:
         previous = pre["current_revision"]
-        _require(set(pre) == {"current_revision"} and type(previous) is int and previous >= 0
+        _require(set(state) == _REVISION[kind]
+                 and set(pre) == {"current_revision"} and type(previous) is int and previous >= 0
                  and type(state["revision_no"]) is int and state["revision_no"] == previous + 1
                  and len(body["allocated_ids"]) == 1)
         args = {k: v for k, v in state.items() if k != "revision_no"}
@@ -61,7 +69,9 @@ def _operation(body: dict, source, tenant: str) -> None:
             _require(saved == (False, state["targets"], state["recovery_public_key"], state["signing_public_key"]))
     elif kind == "archive_copy":
         prior = pre["prior_state"]
-        _require(set(pre) == {"prior_state"} and is_id(state["backup_id"]) and _time(state["time"])
+        _require(_COPY <= set(state) <= _COPY | {"attempt"}
+                 and set(pre) == {"prior_state"} and is_id(state["backup_id"])
+                 and _time(state["time"]) and _time(state["cut_at"])
                  and state["off_machine"] is False and not body["needed_refs"]
                  and body["allocated_ids"] == ([state["backup_id"]] if prior is None else []))
         args = {k: v for k, v in state.items() if k not in ("time", "backup_id")}
@@ -70,7 +80,6 @@ def _operation(body: dict, source, tenant: str) -> None:
         normalized = backup.ArchiveCopy(tenant).validate({**args, "prior_state": prior})
         _require(normalized == {**args, "prior_state": prior}
                  and state["closure"] == {"closure": "closed"}
-                 and not set(state) & {"failure", "exit_basis", "rotation_due"}
                  and state["state"] in {"staged", "verified", "current"})
     else:
         raise _refuse()

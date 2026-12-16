@@ -198,7 +198,7 @@ class Server:
                 or self._control_field("Database cluster state") != "shut down"
                 or self._control_field("Database system identifier") != self.system_identifier
                 or any(os.path.lexists(os.path.join(self.target, name))
-                       for name in ("standby.signal", "recovery.signal"))):
+                       for name in ("standby.signal", "recovery.signal", "backup_label", "tablespace_map"))):
             raise _refuse("maintenance_profile")
 
     def pin_stopped_cluster(self) -> None:

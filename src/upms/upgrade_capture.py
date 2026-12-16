@@ -75,6 +75,7 @@ def _snapshot_format(conn) -> None:
     conn.execute("SET LOCAL extra_float_digits = 3")
     conn.execute("SET LOCAL IntervalStyle = 'postgres'")
     conn.execute("SET LOCAL DateStyle = 'ISO, MDY'")
+    conn.execute("SET LOCAL bytea_output = 'hex'")
 
 
 def _pg_environment() -> dict[str, str]:
@@ -137,7 +138,8 @@ def _keys(kms: crypto.LocalKeyStore, refs: list[str], log_key: bytes) -> bytes:
 def _key_refs(conn, tenant: str) -> tuple[list[str], list[str]]:
     if conn.execute(
         "SELECT EXISTS (SELECT FROM canonical.scope_key_version WHERE tenant_id = %s AND state = 'pending')"
-        " OR EXISTS (SELECT FROM canonical.key_inventory WHERE tenant_id = %s AND state = 'destroy_pending')",
+        " OR EXISTS (SELECT FROM canonical.key_inventory WHERE tenant_id = %s AND state = 'destroy_pending')"
+        " OR EXISTS (SELECT FROM upms_meta.lifecycle_stage)",
         (tenant, tenant),
     ).fetchone()[0]:
         raise _refuse("image_key_transition")
@@ -184,17 +186,20 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
     """Capture from the owned PostgreSQL child and stop it before sealing.
 
     The supervisor holds both leases, excludes external writers, and supplies
-    the exact verified ordinary archive before replay. The caller qualifies
+    the exact verified ordinary archive before replay. The anchor is an
+    empty isolated database built by the known migrations, then loaded
+    through archive.test_restore's data-only path. The caller qualifies
     the source build, persistent allocation and byte budget. The LocalKeyStore
     exporter is for this staged implementation, outside production qualification.
     The prepared pair remains installed on success or failure.
     """
     cfg = server.cfg
     attempt = record["attempt"]
+    selected_file = selected.file_binding
     if (not is_id(attempt) or record["image"] != f"upgrade-{attempt}.upmsimg"
             or record["phase"] != "prepared" or record["cluster"] != server.cluster_identity()
             or record["tenant"] != cfg.tenant or reader.tenant_id != cfg.tenant
-            or selected.file_digest is None
+            or selected_file is None
             or re.fullmatch(r"[0-9a-f]{64}", attested_source_build) is None
             or not os.path.samefile(store.root, cfg.objects)):
         raise _refuse("image_binding")
@@ -202,6 +207,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
     server.require_clean_image_source()
     kms = reader.kms
     try:
+        selected_file.require_current(archive_name)
         original_log, log_identity = _log(cfg.local_log, maximum_bytes)
         log_key = kms.get_secret(restore.LOG_KEY_SECRET)
         signing_key = kms.get_secret(archive.SIGNING_SECRET)
@@ -246,7 +252,8 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                        "pg_version": pg_version, "oracle": ORACLE, "catalog_digest": catalog,
                        "source_registry": [[m.version, m.digest()] for m in source_registry],
                        "plan": [[m.version, m.digest()] for m in migrate.MIGRATIONS[len(source_registry):]],
-                       "ordinary_archive_digest": selected.file_digest,
+                       "ordinary_archive_digest": selected_file.digest,
+                       "ordinary_archive_name": archive_name,
                        "original_log_identity": log_identity,
                        "cut": _cut_binding(cut),
                        "logical_digest": logical_digest(source)}
@@ -271,6 +278,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                         raise _refuse("image_stop")
                     server.require_clean_image_source()
                     upgrade._require_image_prepared(cfg, record)
+                    selected_file.require_current(archive_name)
                     if (_log(cfg.local_log, maximum_bytes) != (original_log, log_identity)
                             or kms.get_secret(restore.LOG_KEY_SECRET) != log_key
                             or kms.get_secret(archive.SIGNING_SECRET) != signing_key
@@ -337,15 +345,20 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
     """
     upgrade._require_image_prepared(cfg, record)
     binding = captured.binding
+    selected_file = selected.file_binding
     if (binding["oracle"] != ORACLE
             or binding["attempt"] != record["attempt"] or binding["enrollment"] != record["enrollment"]
             or binding["profile"] != record["profile"] or binding["source_cluster"] != record["cluster"]
             or binding["tenant"] != cfg.tenant or binding["instance"] != kit.instance
             or binding["cut"]["archive_id"] != selected.archive_id
-            or binding["ordinary_archive_digest"] != selected.file_digest
-            or not stage.autocommit or stage_store.recovery_inventory()):
+            or binding["ordinary_archive_name"] != archive_name
+            or selected_file is None or binding["ordinary_archive_digest"] != selected_file.digest
+            or not stage.autocommit):
         raise _refuse("image_verification_binding")
     try:
+        selected_file.require_current(archive_name)
+        if stage_store.recovery_inventory():
+            raise _refuse("image_verification_binding")
         system_id, populated, recovery, version = stage.execute(
             "SELECT system_identifier, EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname IN"
             " ('canonical','upms_meta','upms_migration','serving')), pg_catalog.pg_is_in_recovery(),"

@@ -144,7 +144,7 @@ class ImageWire(unittest.TestCase):
         self.assertEqual(error.exception.fields["check"], "image_encryption")
 
 
-class ImageCaptureCase(_StartingCutFixture):
+class _ImageCaptureFixture(_StartingCutFixture):
     @contextmanager
     def _prepared_source(self):
         self.committer.close()
@@ -181,15 +181,18 @@ class ImageCaptureCase(_StartingCutFixture):
             stack.callback(reader.close)
             yield cfg, server, record, reader, staged, anchor_dsn, hit
 
-    def _capture(self, server, record, reader, anchor_dsn, hit):
+    def _capture(self, server, record, reader, anchor_dsn, hit, *, selected=None):
         with psycopg.connect(anchor_dsn) as anchor:
             anchor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             anchor.execute("SET LOCAL TIME ZONE 'UTC'")
             return upgrade_capture.capture_prepared(
-                server, record, anchor=anchor, selected=self.selected, archive_name=Path(self.archive_path).name,
+                server, record, anchor=anchor, selected=selected or self.selected,
+                archive_name=Path(self.archive_path).name,
                 store=self.store, reader=reader, kit=self.kit, attested_source_build="2" * 64,
                 maximum_bytes=16 << 20, hit=hit)
 
+
+class ImageCaptureCase(_ImageCaptureFixture):
     def test_pinned_capture_round_trips_database_log_keys_and_payloads(self):
         with self._prepared_source() as (cfg, server, record, reader, staged, anchor_dsn, hit):
             captured = self._capture(server, record, reader, anchor_dsn, hit)
@@ -284,29 +287,116 @@ class ImageCaptureCase(_StartingCutFixture):
         self.assertEqual(error.exception.fields["reason"], "maintenance_profile")
         self.assertIsNone(server.child)
 
+    def test_backup_label_and_tablespace_map_refuse_before_launch(self):
+        original = Cluster().start()
+        self.addCleanup(original.stop)
+        original._run("pg_ctl", "-D", original.data, "-w", "-m", "fast", "stop")
+        cfg = SimpleNamespace(pg_data=original.data, pg_bin=PG_BIN)
+        server = upgrade.Server(cfg, lease=-1)
+        self.addCleanup(server.close)
+        server.pin_stopped_cluster()
+        server.require_clean_image_source()
+        for name in ("backup_label", "tablespace_map", "standby.signal", "recovery.signal"):
+            with self.subTest(name=name):
+                marker = Path(original.data) / name
+                marker.touch()
+                try:
+                    with self.assertRaises(UpmsError) as error:
+                        server.require_clean_image_source()
+                    self.assertEqual(error.exception.fields["reason"], "maintenance_profile")
+                    self.assertIsNone(server.child)
+                finally:
+                    marker.unlink()
+
+    def test_measured_archive_identity_must_survive_until_capture(self):
+        copy_dir = Path(tempfile.mkdtemp(prefix="a", dir=self.tmp))
+        copy = copy_dir / Path(self.archive_path).name
+        shutil.copyfile(self.archive_path, copy)
+        selected = archive.validate(str(copy), self.kit, str(copy_dir / "selection"), pg_bin=PG_BIN, bind_file=True)
+        self.assertEqual(selected.file_binding.digest, self.selected.file_binding.digest)
+        wrong_name = copy.with_name("another-archive")
+        with self.assertRaises(UpmsError) as error:
+            selected.file_binding.require_current(wrong_name.name)
+        self.assertEqual(error.exception.fields["part"], "selection")
+        copy.write_bytes(b"replaced disposable archive")
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            with self.assertRaises(UpmsError) as error:
+                self._capture(server, record, reader, anchor_dsn, hit, selected=selected)
+            self.assertEqual(error.exception.fields["part"], "selection")
+            self.assertIsNone(server.child)
+            self.assertEqual(daemon.read_launch_record(cfg), record)
+
     def test_authenticated_branch_with_unclassified_content_refuses(self):
         raw = self.local_log.raw()
         frames, _ = recovery_log.read_frames(raw)
         entries = recovery_log.authenticated_prefix(LOG_KEY, frames)
+        shadowed = {"permission_revision": "expected_revision", "backup_config": "expected_revision",
+                    "archive_copy": "prior_state"}
+
+        def auth(body):
+            # Bypass the writer's validator to reach the capture reader.
+            data = canonical.dumps(body)
+            return recovery_log._LEN.pack(len(data)) + data + recovery_log._mac(LOG_KEY, data)
+
+        self.assertEqual(raw, b"".join(auth(entry.body) for entry in entries))
         with psycopg.connect(self.super_dsn) as conn:
             upgrade_log.verify_contents(conn, self.tenant, LOG_KEY, raw)
-            for field in ("outer", "state", "request_binding"):
+            cases = [(field, 0) for field in ("outer", "state", "request_binding")]
+            for kind in shadowed:
+                cases.append(("shadowed", next(i for i, entry in enumerate(entries) if entry.body["kind"] == kind)))
+            for field, target in cases:
                 previous = recovery_log.GENESIS
                 edited = []
                 for i, entry in enumerate(entries):
                     body = {**entry.body, "previous_digest": previous}
-                    if i == 0:
+                    if i == target:
                         if field == "outer":
                             body["unexpected"] = "synthetic erased text"
+                        elif field == "shadowed":
+                            state = body["replayable_state"]
+                            body["replayable_state"] = {**state, shadowed[body["kind"]]: "synthetic erased text"}
                         else:
                             key = "replayable_state" if field == "state" else field
                             body[key] = {**body[key], "unexpected": "synthetic erased text"}
-                    # Authenticate the corrupt body without the writer's
-                    # exact-key validator, to exercise the capture reader.
-                    data = canonical.dumps(body)
-                    framed = len(data).to_bytes(4, "big") + data + recovery_log._mac(LOG_KEY, data)
+                    framed = auth(body)
                     edited.append(framed)
                     previous = sha256(framed).hexdigest()
                 with self.assertRaises(UpmsError) as error:
                     upgrade_log.verify_contents(conn, self.tenant, LOG_KEY, b"".join(edited))
                 self.assertEqual(error.exception.fields["check"], "log_content")
+
+
+class ImagePreArchiveCatalogCase(_ImageCaptureFixture):
+    @classmethod
+    def before_archive(cls):
+        with psycopg.connect(cls.super_dsn) as source:
+            source.execute("CREATE FUNCTION public.unclassified() RETURNS text LANGUAGE sql"
+                           " AS $$ SELECT 'synthetic retired text'::text $$")
+
+    def test_function_present_before_the_ordinary_archive_is_absent_from_reference_schema(self):
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            with self.assertRaises(UpmsError) as error:
+                self._capture(server, record, reader, anchor_dsn, hit)
+            self.assertEqual(error.exception.fields["check"], "image_catalog")
+            self.assertFalse((Path(cfg.data_dir).parent / (record["image"] + ".partial")).exists())
+
+
+class ImageDestroyedKeyCase(_ImageCaptureFixture):
+    @classmethod
+    def before_archive(cls):
+        ref = cls.kms.create_scope_key()
+        with psycopg.connect(cls.super_dsn) as source:
+            scope, = source.execute("SELECT scope_id FROM canonical.scope WHERE tenant_id = %s"
+                                    " ORDER BY scope_id LIMIT 1", (cls.tenant,)).fetchone()
+            source.execute(
+                "INSERT INTO canonical.scope_key_version"
+                " (scope_key_ref, tenant_id, commit_position, committed_at, scope_id, version, state,"
+                " retired_position, destroyed_position) VALUES (%s,%s,1,now(),%s,100,'destroyed',2,3)",
+                (ref, cls.tenant, scope))
+
+    def test_unreferenced_destroyed_wrapping_secret_refuses_capture(self):
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            with self.assertRaises(UpmsError) as error:
+                self._capture(server, record, reader, anchor_dsn, hit)
+            self.assertEqual(error.exception.fields["check"], "image_destroyed_key")
+            self.assertFalse((Path(cfg.data_dir).parent / (record["image"] + ".partial")).exists())
