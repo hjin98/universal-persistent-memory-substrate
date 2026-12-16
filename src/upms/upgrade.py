@@ -40,9 +40,10 @@ from contextlib import ExitStack, contextmanager
 
 import psycopg
 
-from . import config, daemon, restore
+from . import config, daemon, restore, upgrade_custody
 from .db import migrate
 from .errors import UpmsError
+from .ids import new_id
 
 START_SECONDS = 60
 STOP_SECONDS = 60
@@ -417,7 +418,33 @@ def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
             raise
         raise _refuse("instance_busy") from None
     restore.require_no_source_stage(cfg.data_dir)
+    upgrade_custody.require_absent(cfg)
     return lease
+
+
+def _prepare_image_attempt(cfg: config.Config, server: Server, *, profile_digest: str, hit) -> dict:
+    """Sync the prepared pair before any private image reader can launch.
+
+    The coordinator owns both runtime leases and the stopped pinned server.
+    This transition grants no authority for capture or migration writes.
+    """
+    upgrade_custody.require_absent(cfg)
+    daemon.require_no_launch_record(cfg)
+    server.require_target(cfg.pg_data)
+    record = {"version": 2, "tenant": cfg.tenant, "attempt": new_id(), "cluster": server.cluster_identity(),
+              "directory": os.path.basename(server.directory), "phase": "prepared", "profile": profile_digest}
+    if re.fullmatch(r"[0-9a-f]{64}", profile_digest) is None:
+        raise _refuse("maintenance_profile")
+    upgrade_custody.write_prepared(cfg, record)
+    hit("image.after_prepared_authority")
+    daemon.write_launch_record(cfg, record)
+    hit("image.after_prepared_projection")
+    upgrade_custody.require_prepared(cfg, record)
+    if daemon.read_launch_record(cfg) != record or os.path.lexists(
+            os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD + ".tmp")):
+        raise _refuse("maintenance_journal_unverified")
+    daemon._sync_directory(cfg.data_dir)
+    return record
 
 
 def abandon_prepared(cfg: config.Config) -> None:

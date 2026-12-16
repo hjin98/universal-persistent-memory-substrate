@@ -31,7 +31,9 @@ import tempfile
 import time
 import threading
 import unittest
+from contextlib import ExitStack
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -41,7 +43,7 @@ from psycopg.conninfo import make_conninfo
 
 import upms
 from upms import cli as upms_cli, config, credentials, daemon, delivery, mcp, release, restore, restore_command
-from upms import upgrade, worker
+from upms import upgrade, upgrade_custody, worker
 from upms.client import Client
 from upms.db import migrate
 from upms.errors import UpmsError
@@ -346,6 +348,51 @@ class UpgradeCase(unittest.TestCase):
             self.assertEqual(f.read(), b"retain this attempt")
         self.assertEqual(self.status(), 3)
         self.refused_maintenance()
+
+    def test_image_authority_alone_fences_after_interruption_before_local_projection(self):
+        def interrupt(mark):
+            if mark == "image.after_prepared_authority":
+                raise RuntimeError("fixture interruption")
+
+        with ExitStack() as stack:
+            lease = upgrade.take_upgrade_lease(self.cfg, stack)
+            server = upgrade.Server(self.cfg, lease)
+            stack.callback(server.close)
+            server.admit()
+            with self.assertRaisesRegex(RuntimeError, "fixture interruption"):
+                upgrade._prepare_image_attempt(self.cfg, server, profile_digest="0" * 64, hit=interrupt)
+            self.assertFalse(os.path.exists(server.directory))
+
+        authority = Path(upgrade_custody.path(self.cfg))
+        saved = authority.read_bytes()
+        self.assertIsNone(daemon.read_launch_record(self.cfg))
+        self.refused_maintenance()
+        self.refused(self.cli("upgrade", "--abandon-prepared"), "maintenance")
+        self.refused(self.cli("upgrade"), "maintenance")
+        result = self.worker_once()
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("startup_refused code=schema_unsupported reason=maintenance", result.stderr)
+        self.assertEqual(authority.read_bytes(), saved)
+        self.assertEqual(self.status(), 3)
+
+    def test_image_local_projection_preserves_attempt_if_authority_is_missing(self):
+        with ExitStack() as stack:
+            lease = upgrade.take_upgrade_lease(self.cfg, stack)
+            server = upgrade.Server(self.cfg, lease)
+            stack.callback(server.close)
+            server.admit()
+            record = upgrade._prepare_image_attempt(self.cfg, server, profile_digest="0" * 64, hit=lambda _: None)
+            self.assertEqual(daemon.read_launch_record(self.cfg), record)
+            self.assertFalse(os.path.exists(server.directory))
+        Path(upgrade_custody.path(self.cfg)).unlink()
+        self.refused_maintenance()
+        self.refused(self.cli("upgrade", "--abandon-prepared"), "maintenance_journal_invalid")
+        self.refused(self.cli("upgrade"), "maintenance_journal_invalid")
+        result = self.worker_once()
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("startup_refused code=schema_unsupported reason=maintenance", result.stderr)
+        self.assertEqual(daemon.read_launch_record(self.cfg), record)
+        self.assertEqual(self.status(), 3)
 
     def test_a_worker_session_on_a_later_server_fences_and_once_reports_a_late_loss(self):
         daemon.pg_start(self.cfg)

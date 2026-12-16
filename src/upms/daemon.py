@@ -79,6 +79,7 @@ from . import hostcheck, mirror, resources
 from . import archive_ops, backup, canonical, deletion, history, keys, lifecycle, outbox, purge, release, sessions
 from . import reconcile as archive_reconcile
 from . import search as retrieval
+from . import upgrade_custody
 from .committer import CommitResult, Committer, CommitterBusy, derive_request_key
 from .db import migrate
 from .errors import UpmsError, restore_diagnostic
@@ -2414,6 +2415,7 @@ def write_launch_record(cfg: config.Config, record: dict) -> None:
 
 def require_no_launch_record(cfg: config.Config, *, allow_missing_directory=False) -> None:
     """Establish durable journal absence before ordinary service or replacement."""
+    upgrade_custody.require_absent(cfg)
     recovery.require_no_source_stage(cfg.data_dir)
     if read_launch_record(cfg) is not None:
         raise UpmsError("schema_unsupported", reason="maintenance")
