@@ -387,6 +387,31 @@ class ObjectStore:
             raise ObjectUnavailable(unit, "digest_mismatch")
         return data
 
+    def recovery_inventory(self) -> set[str]:
+        """List committed units in a frozen store without repairing its files.
+
+        An interrupted publication or unrecognized entry leaves custody
+        unresolved. The maintenance owner must exclude writers for the scan.
+        """
+        self.check_available()
+        if os.listdir(self._staging):
+            raise ObjectUnavailable("staging", "unfinished_publication")
+        units = set()
+        for shard_name in os.listdir(self._objects):
+            if re.fullmatch(r"[a-z2-7]{2}", shard_name) is None:
+                raise ObjectUnavailable("objects", "unknown_store_entry")
+            shard = os.open(shard_name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=self._objects)
+            try:
+                for unit in os.listdir(shard):
+                    info = os.stat(unit, dir_fd=shard, follow_symlinks=False)
+                    if (_ID.fullmatch(unit) is None or unit[:2] != shard_name
+                            or not stat.S_ISREG(info.st_mode)):
+                        raise ObjectUnavailable("objects", "unknown_store_entry")
+                    units.add(unit)
+            finally:
+                os.close(shard)
+        return units
+
     def exists(self, unit: str) -> bool:
         _check_ids(unit)
         return os.path.exists(self._committed_path(unit))

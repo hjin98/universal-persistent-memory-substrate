@@ -343,12 +343,13 @@ class Committer:
                scope_key_ref: str) -> bytes:
         return self.unwrap_with_time(key_id, version, subject_ref, wrapped, scope_key_ref)[0]
 
-    def open_result(self, conn: psycopg.Connection, result_id: str) -> dict:
+    def open_result(self, conn: psycopg.Connection, result_id: str, *, cache_keys: bool = True) -> dict:
         """The stored result of ``result_id``.
 
         If its content was deleted under the ordinary lifecycle, the surviving
         receipt (outcome and error code) is returned with ``result_content_deleted``
         (core §12.4); a missing record is reported as ``result_missing``.
+        A custody verification can require unwrapping the stored key directly.
         """
         row = conn.execute(
             "SELECT r.sealed, r.outcome, r.error_code, k.key_id, k.key_version, k.wrapped_key,"
@@ -370,7 +371,10 @@ class Committer:
             if error_code is not None:
                 receipt["error"] = error_code
             return receipt
-        key = self.unwrap(row[3], row[4], result_id, bytes(row[5]), row[6])
+        if cache_keys:
+            key = self.unwrap(row[3], row[4], result_id, bytes(row[5]), row[6])
+        else:
+            key, _ = self.unwrap_with_time(row[3], row[4], result_id, bytes(row[5]), row[6], cache=False)
         return json.loads(crypto.open_sealed(key, self.tenant_id, result_id, "result", bytes(sealed)))
 
     # ------------------------------------------------------------ commit
