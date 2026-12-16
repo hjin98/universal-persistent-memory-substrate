@@ -575,7 +575,9 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Migration_Contract_0_16_Gate_B_Sol_Review_2026-12-16.md` | Cross-family review (Sol) | **NO-PASS** as Gate B basis; possible SERIOUS CHALLENGE on G4 scratch-key retirement; Highs on G1 to G6. |
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_17_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Revision of 0.16 after Sol's review; superseded by 0.18. |
 | `UPMS_Migration_Contract_0_17_Gate_B_Sol_Review_2026-12-16.md` | Cross-family review (Sol) | **NO-PASS**; possible SERIOUS CHALLENGES on trust-boundary scope and recovery-key persistence; scratch-key retirement still unproven. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_18_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Ephemeral-key scratch replaces erase-based retirement; legal-prefix table; narrowed trust boundary. Under review. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_18_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Ephemeral-key scratch replaces erase-based retirement; superseded by 0.19. |
+| `UPMS_Migration_Contract_0_18_Gate_B_Sol_Review_2026-12-16.md` | Cross-family review (Sol) | **NO-PASS**; ephemeral keys accepted; blockers on enrollment after loss, retirement handoff, prefixes, host interval, nonce replay. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_19_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Owner-manifest enrollment expectation, request-bound retirement, per-transition prefix tables, lifetime host policy. Under review. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
