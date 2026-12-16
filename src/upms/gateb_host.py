@@ -1,0 +1,554 @@
+"""Read-only Linux observations for the proposed Gate B profile.
+
+These checks are point-in-time. The coordinator must hold the allocation
+descriptors and establish lifecycle exclusion and secret-lifetime continuity.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import resource
+import stat
+import struct
+import uuid
+
+ALLOCATIONS = ("instance", "verify", "decompress", "diag")
+_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_MOUNT_ESCAPE = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+# Linux asm-generic _IOR('f', 44, struct fsuuid), as on the qualified x86-64 host.
+_EXT4_IOC_GETFSUUID = 0x8008662C
+
+
+class Status(StrEnum):
+    OK = "OK"
+    VIOLATION = "VIOLATION"
+    UNKNOWN = "UNKNOWN"
+
+
+class HostUnknown(RuntimeError):
+    """A required host fact could not be established. Refuse this sample."""
+
+    status = Status.UNKNOWN
+
+
+class CapacityBoundExceeded(RuntimeError):
+    """Observed availability cannot cover the stated remaining demand."""
+
+    status = Status.VIOLATION
+
+    def __init__(self, available: Availability, demand: CapacityDemand):
+        super().__init__("remaining Gate B capacity demand exceeds availability")
+        self.available = available
+        self.demand = demand
+
+
+@dataclass(frozen=True)
+class HostPaths:
+    proc: Path = Path("/proc")
+    sys: Path = Path("/sys")
+    dev: Path = Path("/dev")
+    run: Path = Path("/run")
+    etc: Path = Path("/etc")
+    mounts: Path = Path("/mnt/upms")
+
+
+@dataclass(frozen=True)
+class ProtectionIdentity:
+    allocation: str
+    generation: int
+    kind: str
+    luks_uuid: str | None
+    backing_path: str
+
+
+@dataclass(frozen=True)
+class Manifest:
+    current: tuple[CurrentGeneration, ...]
+    retired: tuple[RetiredGeneration, ...]
+
+
+@dataclass(frozen=True)
+class CurrentGeneration:
+    protection: ProtectionIdentity
+    filesystem_uuid: str
+    size_gib: int
+    opened_utc: str
+
+    @property
+    def name(self) -> str:
+        return self.protection.allocation
+
+
+@dataclass(frozen=True)
+class RetiredGeneration:
+    name: str
+    generation: int
+    filesystem_uuid: str
+    retired_utc: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class AllocationIdentity:
+    schema: str
+    filesystem_uuid: str
+    protection: ProtectionIdentity
+    inode: int
+    nonce_digest: str
+
+
+@dataclass(frozen=True)
+class ChainObservation:
+    filesystem_uuid: str
+    protection: ProtectionIdentity
+    device: tuple[int, int]
+    mount_id: int
+
+
+@dataclass(frozen=True)
+class AllocationSample:
+    identity: AllocationIdentity
+    observation: ChainObservation
+
+
+@dataclass(frozen=True)
+class CapacityDemand:
+    """Remaining worst case in filesystem fragments and inodes, reserves included."""
+
+    blocks: int
+    inodes: int
+    block_size: int
+
+
+@dataclass(frozen=True)
+class Availability:
+    blocks: int
+    inodes: int
+    block_size: int
+
+
+@dataclass(frozen=True)
+class _Mount:
+    mount_id: int
+    device: tuple[int, int]
+    root: str
+    target: str
+    filesystem: str
+    source: str
+
+
+def _require(condition: bool, detail: str) -> None:
+    if not condition:
+        raise HostUnknown(detail)
+
+
+def _lines(raw: bytes, source: str) -> list[str]:
+    try:
+        body = raw.decode("utf-8")
+    except UnicodeError as error:
+        raise HostUnknown(f"{source}: invalid UTF-8") from error
+    _require(body.endswith("\n") and all(c in "\n\t" or c.isprintable() for c in body),
+             f"{source}: incomplete or malformed text")
+    lines = body[:-1].split("\n")
+    _require(all(lines), f"{source}: empty line")
+    return lines
+
+
+def _single_line(path: Path) -> str:
+    lines = _lines(path.read_bytes(), path.name)
+    _require(len(lines) == 1, f"{path.name}: expected one line")
+    return lines[0]
+
+
+def _number(value: str) -> int:
+    _require(re.fullmatch(r"[0-9]{1,20}", value) is not None, "expected ASCII decimal number")
+    return int(value)
+
+
+def _positive_number(value: str) -> int:
+    number = _number(value)
+    _require(number > 0, "expected a positive number")
+    return number
+
+
+def _device(value: str) -> tuple[int, int]:
+    fields = value.split(":")
+    _require(len(fields) == 2, "malformed device number")
+    return _number(fields[0]), _number(fields[1])
+
+
+def _uuid(value: str) -> str:
+    _require(_UUID.fullmatch(value) is not None, "expected canonical UUID")
+    return value
+
+
+def _absolute_path(value: str) -> str:
+    _require(value == "/" or (value.startswith("/") and all(
+        part not in ("", ".", "..") for part in value[1:].split("/")
+    )), "expected a canonical absolute path")
+    return value
+
+
+def _timestamp(value: str) -> None:
+    _require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value)
+             is not None, "expected a UTC timestamp")
+    try:
+        datetime.fromisoformat(value)
+    except ValueError as error:
+        raise HostUnknown("invalid UTC timestamp") from error
+
+
+def parse_manifest(raw: bytes) -> Manifest:
+    """Read revision 3 facts, rejecting a malformed or inconsistent table whole."""
+    current = {}
+    retired = {}
+    seen_uuids = set()
+    backing_paths = set()
+    for line in _lines(raw, "manifest"):
+        tag, *fields = line.split("\t")
+        if tag == "cur":
+            _require(len(fields) == 8, "manifest: wrong current-row field count")
+            name, gen, kind, luks, fs, backing, size, opened = fields
+            _require(name in ALLOCATIONS and name not in current, "manifest: invalid or duplicate allocation")
+            if name == "instance":
+                _require(kind == "luks2", "manifest: instance must be LUKS2")
+                luks_uuid = _uuid(luks)
+            else:
+                _require(kind == "plain-ephemeral" and luks == "-", "manifest: invalid scratch protection")
+                luks_uuid = None
+            _require(_absolute_path(backing) != "/" and backing not in backing_paths,
+                     "manifest: invalid or duplicate backing path")
+            _require(size.endswith("G"), "manifest: expected revision 3 size in GiB")
+            _timestamp(opened)
+            protection = ProtectionIdentity(name, _positive_number(gen), kind, luks_uuid, backing)
+            current[name] = CurrentGeneration(protection, _uuid(fs), _positive_number(size[:-1]), opened)
+            backing_paths.add(backing)
+        elif tag == "ret":
+            _require(len(fields) == 5, "manifest: wrong retired-row field count")
+            name, gen, fs, at, reason = fields
+            generation = _positive_number(gen)
+            _require(name in ALLOCATIONS[1:] and (name, generation) not in retired,
+                     "manifest: invalid or duplicate retirement")
+            _require(reason == "mapping-absent-key-never-persisted", "manifest: unknown retirement reason")
+            _timestamp(at)
+            retired[name, generation] = RetiredGeneration(name, generation, _uuid(fs), at, reason)
+        else:
+            raise HostUnknown("manifest: unknown row type")
+        _require(fs not in seen_uuids, "manifest: duplicate filesystem UUID")
+        seen_uuids.add(fs)
+    for name, generation in retired:
+        _require(name in current and generation < current[name].protection.generation,
+                 "manifest: retirement without a current successor")
+    return Manifest(tuple(current.values()), tuple(retired.values()))
+
+
+def _owner_file(path: Path) -> bytes:
+    try:
+        with os.fdopen(os.open(path, _FILE_FLAGS), "rb") as file:
+            info = os.fstat(file.fileno())
+            _require(stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                     and bool(info.st_mode & stat.S_IROTH) and not info.st_mode & 0o022,
+                     f"{path.name}: expected a world-readable root-owned regular file")
+            return file.read()
+    except OSError as error:
+        raise HostUnknown(f"{path.name}: unreadable owner file") from error
+
+
+def read_manifest(paths: HostPaths = HostPaths()) -> Manifest:
+    return parse_manifest(_owner_file(paths.etc / "upms-luks.d/manifest.tsv"))
+
+
+def _decode_mount_field(value: str) -> str:
+    def decode(match: re.Match[str]) -> str:
+        code = match[0][1:]
+        _require(code in _MOUNT_ESCAPE, "invalid mount table escape")
+        return _MOUNT_ESCAPE[code]
+
+    return re.sub(r"\\.{0,3}", decode, value)
+
+
+def _mounts(path: Path) -> dict[int, _Mount]:
+    mounts = {}
+    for line in _lines(path.read_bytes(), "mountinfo"):
+        _require("\t" not in line, "mountinfo: unexpected tab")
+        fields = line.split(" ")
+        # The first six fields are fixed. Optional tags precede the separator.
+        try:
+            sep = fields.index("-", 6)
+        except ValueError as error:
+            raise HostUnknown("mountinfo: no separator") from error
+        left, right = fields[:sep], fields[sep + 1:]
+        _require(len(right) == 3 and all(left) and right[0] and right[2],
+                 "mountinfo: wrong fields")
+        mount_id = _positive_number(left[0])
+        _number(left[1])
+        _require(mount_id not in mounts, "mountinfo: duplicate mount ID")
+        _require(all(left[5].split(",")) and all(right[2].split(",")), "mountinfo: malformed options")
+        for tag in left[6:]:
+            key, colon, value = tag.partition(":")
+            if key in ("shared", "master", "propagate_from"):
+                _positive_number(value)
+            else:
+                _require(re.fullmatch(r"[a-z_]+", key) is not None and (not colon or bool(value)),
+                         "mountinfo: malformed optional field")
+        mounts[mount_id] = _Mount(mount_id, _device(left[2]),
+                                  _absolute_path(_decode_mount_field(left[3])),
+                                  _absolute_path(_decode_mount_field(left[4])),
+                                  right[0], _decode_mount_field(right[1]))
+    return mounts
+
+
+def _mount_id(fd: int, paths: HostPaths) -> int:
+    lines = _lines((paths.proc / "self/fdinfo" / str(fd)).read_bytes(), "fdinfo")
+    values = [line.partition(":")[2].strip(" \t") for line in lines if line.partition(":")[0] == "mnt_id"]
+    _require(len(values) == 1, "fdinfo: expected one mount ID")
+    return _positive_number(values[0])
+
+
+def _below(path: Path, root: Path) -> Path:
+    resolved = path.resolve(strict=True)
+    _require(resolved.is_relative_to(root.resolve(strict=True)), "path escapes its configured root")
+    return resolved
+
+
+def _descriptor_stat(fd: int) -> os.stat_result:
+    return os.fstat(fd)
+
+
+def _source_stat(path: Path) -> os.stat_result:
+    return path.stat()
+
+
+def _ext4_uuid(fd: int) -> str:
+    # The variable-length struct starts with native u32 length and flags.
+    buffer = bytearray(struct.pack("=II", 16, 0) + bytes(16))
+    fcntl.ioctl(fd, _EXT4_IOC_GETFSUUID, buffer)
+    _require(struct.unpack_from("=II", buffer) == (16, 0), "ext4: invalid filesystem UUID reply")
+    return str(uuid.UUID(bytes=bytes(buffer[8:])))
+
+
+def _open_directory(path: Path) -> int:
+    return os.open(path, _DIRECTORY_FLAGS)
+
+
+def _observe_chain(fd: int, record: CurrentGeneration, paths: HostPaths) -> tuple[ChainObservation, int]:
+    info = _descriptor_stat(fd)
+    _require(stat.S_ISDIR(info.st_mode) and info.st_nlink > 0 and info.st_ino > 0,
+             "allocation descriptor is not a linked directory")
+    device = os.major(info.st_dev), os.minor(info.st_dev)
+    sys_block = paths.sys / "dev/block"
+    mapper = _below(sys_block / f"{device[0]}:{device[1]}", paths.sys)
+    _require(_device(_single_line(mapper / "dev")) == device, "sysfs: wrong mapper device number")
+    protection = record.protection
+    name = f"upms-{record.name}"
+    _require(_single_line(mapper / "dm/name") == name, "sysfs: wrong mapper name")
+    dm_uuid = (f"CRYPT-LUKS2-{protection.luks_uuid.replace('-', '')}-{name}"
+               if protection.luks_uuid is not None else f"CRYPT-PLAIN-{name}")
+    _require(_single_line(mapper / "dm/uuid") == dm_uuid, "sysfs: wrong mapper UUID")
+    slaves = list((mapper / "slaves").iterdir())
+    _require(len(slaves) == 1, "sysfs: expected exactly one slave")
+    loop = _below(slaves[0], paths.sys)
+    major, minor = _device(_single_line(loop / "dev"))
+    _require(_below(sys_block / f"{major}:{minor}", paths.sys) == loop, "sysfs: inconsistent slave")
+    _require(_single_line(loop / "loop/backing_file") == protection.backing_path, "sysfs: wrong loop backing file")
+
+    mount_id = _mount_id(fd, paths)
+    mounts = _mounts(paths.proc / "self/mountinfo")
+    row = mounts.get(mount_id)
+    target = paths.mounts / record.name
+    _require(row is not None, "mountinfo: descriptor mount missing")
+    _require(row.device == device and row.root == "/" and row.target == str(target)
+             and row.filesystem == "ext4", "mountinfo: wrong device, root, target or filesystem")
+    _require(not any(other.mount_id != mount_id and (
+        other.target == row.target or other.target.startswith(row.target + "/")
+    ) for other in mounts.values()), "mountinfo: stacked mount or submount")
+    _require(_absolute_path(row.source).startswith("/dev/"), "mountinfo: source is not a device path")
+    source = _below(paths.dev / row.source.removeprefix("/dev/"), paths.dev)
+    source_info = _source_stat(source)
+    _require(stat.S_ISBLK(source_info.st_mode) and
+             (os.major(source_info.st_rdev), os.minor(source_info.st_rdev)) == device,
+             "mountinfo: wrong source device")
+
+    visible = _open_directory(target)
+    try:
+        _require(_mount_id(visible, paths) == mount_id, "mountinfo: allocation mount is not visible")
+    finally:
+        os.close(visible)
+    fs = _ext4_uuid(fd)
+    _require(fs == record.filesystem_uuid, "filesystem UUID differs from manifest")
+    return ChainObservation(fs, protection, device, mount_id), info.st_ino
+
+
+def _nonce_digest(fd: int, name: str) -> str:
+    _require(name not in ("", ".", "..") and "/" not in name and "\0" not in name,
+             "invalid registration nonce filename")
+    with os.fdopen(os.open(name, _FILE_FLAGS, dir_fd=fd), "rb") as file:
+        _require(stat.S_ISREG(os.fstat(file.fileno()).st_mode), "nonce: expected a regular file")
+        nonce = file.read(33)
+    _require(len(nonce) == 32, "nonce: expected 32 bytes")
+    return hashlib.sha256(nonce).hexdigest()
+
+
+def allocation_identity(fd: int, record: CurrentGeneration, *, nonce_name: str,
+                        paths: HostPaths = HostPaths()) -> AllocationSample:
+    """Sample aid-1 on an open allocation directory, including its settled nonce."""
+    try:
+        observation, inode = _observe_chain(fd, record, paths)
+        durable = AllocationIdentity("aid-1", observation.filesystem_uuid, observation.protection,
+                                     inode, _nonce_digest(fd, nonce_name))
+        return AllocationSample(durable, observation)
+    except (OSError, RuntimeError) as error:
+        if isinstance(error, HostUnknown):
+            raise
+        raise HostUnknown("allocation chain or registration nonce is unreadable") from error
+
+
+def _marker(raw: bytes) -> tuple[str, dict[str, tuple[int, str]]]:
+    boot, *lines = _lines(raw, "ready")
+    generations = {}
+    for line in lines:
+        fields = line.split(" ")
+        _require(len(fields) == 3, "ready: wrong generation-row field count")
+        name, generation, fs = fields
+        _require(name in ALLOCATIONS and name not in generations, "ready: invalid or duplicate allocation")
+        generations[name] = _positive_number(generation), _uuid(fs)
+    return _uuid(boot), generations
+
+
+def check_readiness(paths: HostPaths = HostPaths()) -> tuple[ChainObservation, ...]:
+    """Check the current-boot marker against every current allocation and live mount."""
+    manifest_path = paths.etc / "upms-luks.d/manifest.tsv"
+    marker_path = paths.run / "upms-luks/ready"
+    boot_path = paths.proc / "sys/kernel/random/boot_id"
+    try:
+        current_boot = _uuid(_single_line(boot_path))
+        manifest_raw = _owner_file(manifest_path)
+        ready_raw = _owner_file(marker_path)
+        manifest = parse_manifest(manifest_raw)
+        marked_boot, marked = _marker(ready_raw)
+        _require(marked_boot == current_boot, "ready: boot ID mismatch")
+        expected = {entry.name: (entry.protection.generation, entry.filesystem_uuid)
+                    for entry in manifest.current}
+        _require(expected.keys() == set(ALLOCATIONS), "ready: incomplete manifest")
+        _require(marked == expected, "ready: generation set differs from manifest")
+        observed = []
+        with ExitStack() as descriptors:
+            for entry in manifest.current:
+                fd = _open_directory(paths.mounts / entry.name)
+                descriptors.callback(os.close, fd)
+                observation, _ = _observe_chain(fd, entry, paths)
+                observed.append(observation)
+            _require(_single_line(boot_path) == current_boot and _owner_file(manifest_path) == manifest_raw
+                     and _owner_file(marker_path) == ready_raw, "ready: publication changed during observation")
+        return tuple(observed)
+    except (OSError, RuntimeError) as error:
+        if isinstance(error, HostUnknown):
+            raise
+        raise HostUnknown("readiness chain is unreadable") from error
+
+
+def _swap_enabled(paths: HostPaths) -> bool:
+    header, *rows = _lines((paths.proc / "swaps").read_bytes(), "swaps")
+    _require(header.split() == ["Filename", "Type", "Size", "Used", "Priority"], "swaps: malformed header")
+    for row in rows:
+        fields = row.split()
+        _require(len(fields) == 5, "swaps: wrong field count")
+        filename, kind, size, used, priority = fields
+        _absolute_path(_decode_mount_field(filename))
+        _require(kind in ("file", "partition") and _number(used) <= _positive_number(size)
+                 and re.fullmatch(r"-?[0-9]{1,20}", priority) is not None, "swaps: malformed row")
+    return bool(rows)
+
+
+def _hibernation_enabled(paths: HostPaths) -> bool:
+    states = _single_line(paths.sys / "power/state").split()
+    _require(bool(states) and len(states) == len(set(states)) and
+             set(states) <= {"freeze", "standby", "mem", "disk"}, "power/state: unexpected states")
+    if "disk" not in states:
+        return False
+    modes = _single_line(paths.sys / "power/disk").split()
+    if modes == ["[disabled]"]:
+        return False
+    plain = [mode.removeprefix("[").removesuffix("]") for mode in modes]
+    _require(len(plain) == len(set(plain)) and set(plain) <= {"platform", "shutdown", "reboot", "suspend", "test_resume"}
+             and sum(mode == f"[{value}]" for mode, value in zip(modes, plain)) == 1
+             and all(mode in (value, f"[{value}]") for mode, value in zip(modes, plain)),
+             "power/disk: unexpected modes")
+    return True
+
+
+def _crash_kernel_loaded(paths: HostPaths) -> bool:
+    loaded = _single_line(paths.sys / "kernel/kexec_crash_loaded")
+    _require(loaded in ("0", "1"), "kexec_crash_loaded: expected 0 or 1")
+    return loaded == "1"
+
+
+def _dumpable() -> bool:
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = (ctypes.c_int,) + (ctypes.c_ulong,) * 4
+    prctl.restype = ctypes.c_int
+    flag = prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE
+    _require(flag in (0, 1, 2), "prctl: unknown dumpable state")
+    return flag != 0
+
+
+def _core_pattern_is_pipe(paths: HostPaths) -> bool:
+    pattern = _single_line(paths.proc / "sys/kernel/core_pattern")
+    return pattern.startswith("|")
+
+
+def _core_limit_is_nonzero() -> bool:
+    return resource.getrlimit(resource.RLIMIT_CORE) != (0, 0)
+
+
+def sample_memory_policy(paths: HostPaths = HostPaths()) -> dict[str, Status]:
+    """Check effective settings without modifying them or accepting secrets."""
+    checks = {
+        "swap": lambda: _swap_enabled(paths),
+        "resume": lambda: _device(_single_line(paths.sys / "power/resume")) != (0, 0),
+        "hibernation": lambda: _hibernation_enabled(paths),
+        "crash_kernel": lambda: _crash_kernel_loaded(paths),
+        "core_pattern": lambda: _core_pattern_is_pipe(paths),
+        "dumpable": _dumpable,
+        "core_limit": _core_limit_is_nonzero,
+    }
+    result = {}
+    for name, check in checks.items():
+        try:
+            result[name] = Status.VIOLATION if check() else Status.OK
+        except (OSError, HostUnknown, AttributeError, ValueError):
+            result[name] = Status.UNKNOWN
+    return result
+
+
+def require_capacity(fd: int, demand: CapacityDemand) -> Availability:
+    """Refuse before a writer if its stated bound does not fit this allocation.
+
+    A writer's OSError (including an injected ENOSPC) belongs to that writer.
+    """
+    _require(type(demand.blocks) is int and type(demand.inodes) is int and type(demand.block_size) is int
+             and demand.blocks >= 0 and demand.inodes >= 0 and demand.block_size > 0,
+             "capacity: invalid remaining demand")
+    try:
+        fs = os.fstatvfs(fd)
+    except OSError as error:
+        raise HostUnknown("capacity: statvfs unavailable") from error
+    _require(fs.f_frsize > 0 and 0 <= fs.f_bavail <= fs.f_bfree <= fs.f_blocks
+             and 0 <= fs.f_favail <= fs.f_ffree <= fs.f_files,
+             "capacity: invalid statvfs counters")
+    _require(demand.block_size == fs.f_frsize, "capacity: demand uses the wrong allocation unit")
+    available = Availability(fs.f_bavail, fs.f_favail, fs.f_frsize)
+    if demand.blocks > available.blocks or demand.inodes > available.inodes:
+        raise CapacityBoundExceeded(available, demand)
+    return available
