@@ -1,19 +1,26 @@
 """Credential-free PostgreSQL 16 observations for the staged capture profile."""
 from hashlib import sha256
 
-from . import canonical
+from . import canonical, upgrade
 
 
 def role_database_digest(conn) -> str:
     """Observe global role and database fields omitted by the native database dump.
 
-    The trusted reference supplies the allowed state. These observations never
-    install roles, settings, passwords or memberships on a destination.
+    The caller supplies the reference state. Observe password presence only.
+    These observations never install roles, settings or memberships.
     """
     roles = conn.execute(
         "SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin,"
-        " rolreplication, rolconnlimit, rolbypassrls, rolvaliduntil::text"
-        ' FROM pg_catalog.pg_roles ORDER BY rolname COLLATE "C"'
+        " rolreplication, rolconnlimit, rolbypassrls, rolvaliduntil::text, rolpassword IS NOT NULL"
+        ' FROM pg_catalog.pg_authid ORDER BY rolname COLLATE "C"'
+    ).fetchall()
+    # Read file assignments independently of the session's formatting and
+    # the private postmaster's command-line overrides.
+    file_settings = conn.execute(
+        "SELECT name, setting FROM pg_catalog.pg_file_settings"
+        " WHERE applied AND name <> ALL(%s)"
+        ' ORDER BY name COLLATE "C"', (list(upgrade._MAINTENANCE_SETTINGS),),
     ).fetchall()
     grants = conn.execute(
         "SELECT parent.rolname, member.rolname, grantor.rolname,"
@@ -43,6 +50,7 @@ def role_database_digest(conn) -> str:
     ).fetchone()
     if database is None:
         raise ValueError("database identity unavailable")
-    encoded = canonical.dumps({"rules": "postgresql-16-role-and-database/v1", "roles": roles,
-                               "grants": grants, "settings": settings, "database": database})
+    encoded = canonical.dumps({"rules": "postgresql-16-role-and-database/v2", "roles": roles,
+                               "grants": grants, "settings": settings, "file_settings": file_settings,
+                               "database": database})
     return sha256(encoded).hexdigest()

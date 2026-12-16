@@ -169,7 +169,7 @@ def _publication_result(source, reader, tenant, result_id, position, committed_a
         raise _refuse("archive_result")
 
 
-def _suffix(source, selected, entries, rows, result_reader, *, tenant, name, position, committed_at):
+def _suffix(source, selected, entries, rows, result_reader, *, tenant, name, position, committed_at, archive_target):
     manifest = selected.manifest
     suffix = entries[manifest["log"]["last"]:]
     if position != manifest["cut"] + 3 or len(suffix) != 6:
@@ -183,7 +183,8 @@ def _suffix(source, selected, entries, rows, result_reader, *, tenant, name, pos
     copy_fields = ("backup_id", "target_id")
     copy_identity = tuple(suffix[0].body["replayable_state"].get(k) for k in copy_fields)
     copy_id, target_id = copy_identity
-    if not all(is_id(v) for v in copy_identity) or target_id not in manifest["targets"]:
+    if (not all(is_id(v) for v in copy_identity) or target_id not in manifest["targets"]
+            or (archive_target is not None and target_id != archive_target)):
         raise _refuse("archive_copy")
     result_ids = []
     targets = source.execute(
@@ -331,12 +332,14 @@ def _payloads(source, selected, result_reader, store, tenant):
 
 def verify_starting_cut(source: psycopg.Connection, anchor: psycopg.Connection, *,
                         selected: archive.Validated, archive_name: str, original_log: bytes,
-                        log_key: bytes, instance: str, result_reader: Committer, store: ObjectStore) -> StartingCut:
+                        log_key: bytes, instance: str, result_reader: Committer, store: ObjectStore,
+                        archive_target: str | None = None) -> StartingCut:
     """Compare the source with a private, verified archive load before any replay.
 
     Both connections already hold UTC read-only repeatable-read snapshots.
     The caller binds the anchor to an isolated load of this exact verified
-    archive before replay, and verifies archive name and target custody.
+    archive before replay and verifies target custody. With archive_target,
+    the authenticated publication must name that configured target.
     The suffix proves record consistency. The pinned original writer and
     latest-position proof remain caller obligations.
     """
@@ -364,7 +367,8 @@ def verify_starting_cut(source: psycopg.Connection, anchor: psycopg.Connection, 
     rows = _log_rows(source, tenant, entries, position)
     _log_rows(anchor, tenant, archived, manifest["cut"])
     copy_id, result_ids = _suffix(source, selected, entries, rows, result_reader, tenant=tenant,
-                                  name=archive_name, position=position, committed_at=committed_at)
+                                  name=archive_name, position=position, committed_at=committed_at,
+                                  archive_target=archive_target)
     _projection(source, anchor, selected, copy_id, result_ids)
     payloads = _payloads(source, selected, result_reader, store, tenant)
     return StartingCut(position, committed_at, len(entries), entries[-1].digest, sha256(original_log).hexdigest(),

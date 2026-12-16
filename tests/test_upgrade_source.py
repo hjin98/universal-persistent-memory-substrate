@@ -48,7 +48,7 @@ class _StartingCutFixture(RestoreCase):
     def before_archive(cls):
         pass
 
-    def read(self, raw=None, *, archive_name=None, source_dsn=None):
+    def read(self, raw=None, *, archive_name=None, source_dsn=None, archive_target=None):
         with ExitStack() as stack:
             source, anchor = (stack.enter_context(psycopg.connect(dsn))
                               for dsn in (source_dsn or self.super_dsn, self.anchor_dsn))
@@ -58,7 +58,7 @@ class _StartingCutFixture(RestoreCase):
             return upgrade_source.verify_starting_cut(
                 source, anchor, selected=self.selected, archive_name=archive_name or Path(self.archive_path).name,
                 original_log=self.local_log.raw() if raw is None else raw, log_key=LOG_KEY,
-                instance=self.kit.instance, result_reader=self.committer, store=self.store)
+                instance=self.kit.instance, result_reader=self.committer, store=self.store, archive_target=archive_target)
 
     def refused(self, check, *args, **kwargs):
         with self.assertRaises(UpmsError) as caught:
@@ -78,6 +78,10 @@ class StartingCutCase(_StartingCutFixture):
         prefix = Path(self.selected.part("log/log.bin")).read_bytes()
         self.refused("log_rows", prefix)
         self.refused("archive_suffix", archive_name="other.upmsarc")
+
+    def test_configured_target_must_match_authenticated_publication(self):
+        self.read(archive_target=self.target["target_id"])
+        self.refused("archive_copy", archive_target=new_id())
 
     def test_matching_head_and_row_count_do_not_hide_changed_old_value(self):
         old = self.sql("SELECT result_id, sealed FROM canonical.result_record WHERE operation <> 'archive_copy'"

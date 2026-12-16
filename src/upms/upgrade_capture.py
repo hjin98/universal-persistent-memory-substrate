@@ -25,7 +25,7 @@ from .upgrade_roles import role_database_digest
 from .upgrade_source import verify_starting_cut
 
 
-ORACLE = "schema-44-logical-cut/v2"
+ORACLE = "schema-44-logical-cut/v3"
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,20 @@ def _refuse(check: str) -> UpmsError:
 def _cut_binding(cut) -> dict:
     return {**asdict(cut), "committed_at": cut.committed_at.isoformat(),
             "payloads": [asdict(item) for item in cut.payloads]}
+
+
+def _selected_archive_target(anchor, tenant: str, selected: archive.FileBinding, name: str) -> str:
+    # The ordinary writer uses the locator in canonical backup configuration.
+    # The source-cut proof must independently match this target to the inventory.
+    config = backup.current_config(anchor, tenant)
+    configured = config["targets"] if config is not None and archive.NAME.fullmatch(name) else ()
+    targets = [
+        target["target_id"] for target in configured
+        if target["class"] == "local" and selected.path == os.path.join(target["locator"]["path"], name)
+    ]
+    if len(targets) != 1:
+        raise UpmsError("archive_failed", reason="verification_failed", part="selection")
+    return targets[0]
 
 
 def logical_digest(conn) -> str:
@@ -208,6 +222,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
     server.require_clean_image_source()
     kms = reader.kms
     try:
+        archive_target = _selected_archive_target(anchor, cfg.tenant, selected_file, archive_name)
         selected_file.require_current(archive_name)
         original_log, log_identity = _log(cfg.local_log, maximum_bytes)
         log_key = kms.get_secret(restore.LOG_KEY_SECRET)
@@ -216,6 +231,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
             raise _refuse("image_keys")
         server.launch()
         server.await_ready()
+        hit("image.after_source_launch")
         with ExitStack() as snapshot:
             source = snapshot.enter_context(server.connect(read_only=True))
             source.autocommit = False
@@ -235,7 +251,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                 raise _refuse("image_recipient")
             cut = verify_starting_cut(source, anchor, selected=selected, archive_name=archive_name,
                                       original_log=original_log, log_key=log_key, instance=kit.instance,
-                                      result_reader=reader, store=store)
+                                      result_reader=reader, store=store, archive_target=archive_target)
             upgrade_log.verify_contents(source, cfg.tenant, log_key, original_log)
             refs, destroyed = _key_refs(source, cfg.tenant)
             if any(kms.has_scope_key(ref) for ref in destroyed):
@@ -259,6 +275,7 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
                        "plan": [[m.version, m.digest()] for m in migrate.MIGRATIONS[len(source_registry):]],
                        "ordinary_archive_digest": selected_file.digest,
                        "ordinary_archive_name": archive_name,
+                       "ordinary_archive_target": archive_target,
                        "original_log_identity": log_identity,
                        "cut": _cut_binding(cut),
                        "logical_digest": logical_digest(source)}
@@ -361,6 +378,9 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
             or not stage.autocommit):
         raise _refuse("image_verification_binding")
     try:
+        archive_target = _selected_archive_target(anchor, cfg.tenant, selected_file, archive_name)
+        if archive_target != binding["ordinary_archive_target"]:
+            raise _refuse("image_verification_binding")
         selected_file.require_current(archive_name)
         if stage_store.recovery_inventory():
             raise _refuse("image_verification_binding")
@@ -415,7 +435,7 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
             with closing(Committer(stage.info.dsn, cfg.tenant, kms, derive_request_key(log_key))) as reader:
                 observed = verify_starting_cut(stage, anchor, selected=selected, archive_name=archive_name,
                                                original_log=original_log, log_key=log_key, instance=kit.instance,
-                                               result_reader=reader, store=stage_store)
+                                               result_reader=reader, store=stage_store, archive_target=archive_target)
             upgrade_log.verify_contents(stage, cfg.tenant, log_key, original_log)
             if (_cut_binding(observed) != binding["cut"] or logical_digest(stage) != binding["logical_digest"]
                     or _catalog_digest(stage, cfg.pg_bin, stage_snapshot) != binding["catalog_digest"]
