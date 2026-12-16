@@ -99,6 +99,7 @@ class CurrentGeneration:
     opened_utc: str
     preallocated: bool = False
     tainted: bool = False
+    metadata_csum: bool = False
 
     @property
     def name(self) -> str:
@@ -165,11 +166,10 @@ class AllocationIdentity:
         return hashlib.sha256(self.nonce).hexdigest()
 
     def matches(self, other: AllocationIdentity) -> bool:
-        """Compare aid-1, corroborated by the inode generation when qualified at both reads."""
-        return ((self.schema, self.filesystem_uuid, self.protection, self.inode, self.nonce) ==
-                (other.schema, other.filesystem_uuid, other.protection, other.inode, other.nonce)
-                and (self.object_witness is None or other.object_witness is None
-                     or self.object_witness == other.object_witness))
+        """Compare a registered aid-1 with an owner-qualified inode generation."""
+        return (self.schema == "aid-1" and self.object_witness is not None
+                and self.object_witness.provider == "ext4-inode-generation"
+                and 0 <= self.object_witness.value < 2**32 and self == other)
 
 
 @dataclass(frozen=True)
@@ -303,9 +303,9 @@ def parse_retirement_request(raw: bytes, boot_id: str) -> RetirementCompletion:
 
 
 def parse_manifest(raw: bytes) -> Manifest:
-    """Read whole manifest revisions 3–6 without skipping malformed rows."""
+    """Read whole manifest revisions 3–7 without skipping malformed rows."""
     lines = _lines(raw, "manifest")
-    revision = {"format\t4": 4, "format\t5": 5, "format\t6": 6}.get(lines[0], 3)
+    revision = {"format\t4": 4, "format\t5": 5, "format\t6": 6, "format\t7": 7}.get(lines[0], 3)
     current = {}
     retired = {}
     completions = {}
@@ -318,10 +318,12 @@ def parse_manifest(raw: bytes) -> Manifest:
     for line in lines[1:] if revision >= 4 else lines:
         tag, *fields = line.split("\t")
         if tag == "cur":
-            _require(len(fields) == (10 if revision >= 4 else 8), "manifest: wrong current-row field count")
+            expected = 11 if revision == 7 else 10 if revision >= 4 else 8
+            _require(len(fields) == expected, "manifest: wrong current-row field count")
             name, gen, kind, luks, fs, backing, size, opened = fields[:8]
             preallocated = revision >= 4 and _manifest_flag(fields[8], "preallocation")
             tainted = revision >= 4 and _manifest_flag(fields[9], "taint")
+            metadata_csum = revision == 7 and _manifest_flag(fields[10], "metadata_csum")
             _require(name in ALLOCATIONS and name not in current, "manifest: invalid or duplicate allocation")
             if name == "instance":
                 _require(kind == "luks2", "manifest: instance must be LUKS2")
@@ -335,7 +337,7 @@ def parse_manifest(raw: bytes) -> Manifest:
             _timestamp(opened)
             protection = ProtectionIdentity(name, _positive_number(gen), kind, luks_uuid, backing)
             current[name] = CurrentGeneration(protection, _uuid(fs), _positive_number(size[:-1]),
-                                              opened, preallocated, tainted)
+                                              opened, preallocated, tainted, metadata_csum)
             backing_paths.add(backing)
         elif tag == "ret":
             _require(len(fields) == (7 if revision >= 4 else 5), "manifest: wrong retired-row field count")
@@ -526,21 +528,6 @@ def _ext4_uuid(fd: int) -> str:
     return str(uuid.UUID(bytes=bytes(buffer[8:])))
 
 
-def _metadata_csum(source: Path, device: tuple[int, int], filesystem_uuid: str) -> bool:
-    fd = os.open(source, _FILE_FLAGS)
-    try:
-        info = os.fstat(fd)
-        _require(stat.S_ISBLK(info.st_mode) and (os.major(info.st_rdev), os.minor(info.st_rdev)) == device,
-                 "ext4: superblock descriptor is on the wrong device")
-        data = os.pread(fd, 1024, 1024)
-        _require(len(data) == 1024 and data[56:58] == b"\x53\xef"
-                 and str(uuid.UUID(bytes=data[104:120])) == filesystem_uuid,
-                 "ext4: superblock UUID or magic differs")
-        return bool(struct.unpack_from("<I", data, 100)[0] & 0x400)
-    finally:
-        os.close(fd)
-
-
 def directory_object_witness(fd: int) -> DirectoryObjectWitness:
     """Read an ext4 directory's inode generation from the already open descriptor.
 
@@ -618,18 +605,13 @@ def _registered_nonce(fd: int, name: str) -> bytes:
 
 
 def allocation_identity(fd: int, record: CurrentGeneration, *, nonce_name: str,
-                        paths: HostPaths = HostPaths(),
-                        corroborate_inode_generation: bool = False) -> AllocationSample:
+                        paths: HostPaths = HostPaths()) -> AllocationSample:
     """Sample aid-1 on an open allocation directory, including its settled nonce."""
     try:
         observation, inode = _observe_chain(fd, record, paths)
         nonce = _registered_nonce(fd, nonce_name)
-        witness = None
-        if corroborate_inode_generation:
-            mapper = _below(paths.dev / "mapper" / ("upms-" + record.name), paths.dev)
-            _require(_metadata_csum(mapper, observation.device, observation.filesystem_uuid),
-                     "ext4: metadata_csum required for inode generation corroboration")
-            witness = directory_object_witness(fd)
+        _require(record.metadata_csum, "ext4: owner-measured metadata_csum required for inode generation")
+        witness = directory_object_witness(fd)
         durable = AllocationIdentity("aid-1", observation.filesystem_uuid, observation.protection,
                                      inode, nonce, witness)
         return AllocationSample(durable, observation)
@@ -695,7 +677,7 @@ def _check_readiness(paths: HostPaths) -> tuple[ChainObservation, ...]:
         manifest_raw = _owner_file(manifest_path)
         ready_raw = _owner_file(marker_path)
         manifest = parse_manifest(manifest_raw)
-        _require(manifest.revision == 6, "ready: owner manifest revision 6 required")
+        _require(manifest.revision == 7, "ready: owner manifest revision 7 required")
         _require(not manifest.restores, "ready: restore hold")
         _require(manifest.incident is None and not manifest.openings
                  and all(item.boot_id != current_boot for item in manifest.intents),
@@ -706,6 +688,7 @@ def _check_readiness(paths: HostPaths) -> tuple[ChainObservation, ...]:
                     for entry in manifest.current}
         _require(expected.keys() == set(ALLOCATIONS), "ready: incomplete manifest")
         _require(all(entry.preallocated for entry in manifest.current), "ready: unverified preallocation")
+        _require(all(entry.metadata_csum for entry in manifest.current), "ready: unverified metadata_csum")
         _require(not any(entry.tainted for entry in manifest.current), "ready: tainted current generation")
         _require(digest == hashlib.sha256(manifest_raw).hexdigest(), "ready: manifest digest differs")
         _require(marked == expected, "ready: generation set differs from manifest")

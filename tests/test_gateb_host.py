@@ -4,6 +4,7 @@ import errno
 import fcntl
 import hashlib
 import os
+from dataclasses import replace
 from pathlib import Path
 import json
 import pwd
@@ -59,7 +60,7 @@ class HostTree(unittest.TestCase):
         self.mappers = {}
         self.loops = {}
         self.uuids = {}
-        rows = ["format\t6\n"]
+        rows = ["format\t7\n"]
         ready = []
         for index, name in enumerate(gate.ALLOCATIONS):
             dm = self.paths.sys / f"devices/virtual/block/dm-{index}"
@@ -93,7 +94,7 @@ class HostTree(unittest.TestCase):
                 kind, luks, generation = "luks2", LUKS, 1
             else:
                 kind, luks, generation = "plain-ephemeral", "-", 2 if name == "verify" else 1
-            rows.append(f"cur\t{name}\t{generation}\t{kind}\t{luks}\t{fs_uuid(index)}\t{backing}\t8G\t{AT}\tyes\tno\n")
+            rows.append(f"cur\t{name}\t{generation}\t{kind}\t{luks}\t{fs_uuid(index)}\t{backing}\t8G\t{AT}\tyes\tno\tyes\n")
             ready.append(f"{name} {generation} {fs_uuid(index)}\n")
         rows.append(f"ret\tverify\t1\t{fs_uuid(80)}\t{AT}\trestart\t-\tno\n")
         self.manifest_text = "".join(rows)
@@ -109,8 +110,6 @@ class HostTree(unittest.TestCase):
         self.extra_links = {}
         self.ext4_reply = (16, 0)
         self.inode_generation = 123
-        self.metadata_csum = True
-        self.enterContext(patch.object(gate, "_metadata_csum", side_effect=lambda *_: self.metadata_csum))
         self.enterContext(patch.object(gate, "_open_directory", side_effect=self.open_directory))
         self.enterContext(patch.object(gate, "_descriptor_stat", side_effect=self.directory_stat))
         self.enterContext(patch.object(gate, "_source_stat", side_effect=self.devices.__getitem__))
@@ -175,9 +174,8 @@ class HostTree(unittest.TestCase):
         buffer[:] = struct.pack("=II", *self.ext4_reply) + uuid.UUID(self.uuids[self.opened[fd]]).bytes
         return 0
 
-    def sample(self, *, corroborate=True):
-        return gate.allocation_identity(self.fd, self.entry, nonce_name="nonce", paths=self.paths,
-                                        corroborate_inode_generation=corroborate)
+    def sample(self, *, record=None):
+        return gate.allocation_identity(self.fd, record or self.entry, nonce_name="nonce", paths=self.paths)
 
     def test_identity_survives_rename_and_session_number_change(self):
         first = self.sample()
@@ -218,22 +216,24 @@ class HostTree(unittest.TestCase):
         self.assertEqual(first.identity.inode, second.identity.inode)
         self.assertEqual(first.identity.nonce_digest, second.identity.nonce_digest)
         self.assertFalse(first.identity.matches(second.identity))
-        without_witness = self.sample(corroborate=False)
-        self.assertIsNone(without_witness.identity.object_witness)
-        self.assertEqual(without_witness.identity.nonce, NONCE)
-        self.assertTrue(first.identity.matches(without_witness.identity))
+        absent = replace(first.identity, object_witness=None)
+        self.assertFalse(first.identity.matches(absent))
+        self.assertFalse(absent.matches(absent))
+        self.inode_generation = 123
+        self.assertTrue(first.identity.matches(self.sample().identity))
+        self.inode_generation = 0
+        zero = self.sample().identity
+        self.assertTrue(zero.matches(zero))
 
     def test_metadata_csum_and_mount_elsewhere_required(self):
-        self.metadata_csum = False
         with self.assertRaisesRegex(gate.HostUnknown, "metadata_csum"):
-            self.sample()
-        self.metadata_csum = True
+            self.sample(record=replace(self.entry, metadata_csum=False))
         put(self.mountinfo, "".join(self.mount_rows) + self.mount_row(
             "instance", 0, id_offset=200, target=self.paths.mounts.parent / "elsewhere"))
         with self.assertRaisesRegex(gate.HostUnknown, "second mount"):
             self.sample()
 
-    def test_missing_directory_witness_refuses_when_qualified(self):
+    def test_missing_directory_witness_refuses(self):
         def ioctl(fd, request, buffer):
             if request == 0x80087601:
                 raise OSError(errno.ENOTTY, "missing provider")
@@ -241,7 +241,6 @@ class HostTree(unittest.TestCase):
         self.ioctl.side_effect = ioctl
         with self.assertRaisesRegex(gate.HostUnknown, "inode generation unavailable"):
             self.sample()
-        self.assertEqual(self.sample(corroborate=False).identity.nonce, NONCE)
 
     def test_unlinked_descriptor(self):
         self.extra_links[self.fd] = 0
@@ -395,7 +394,7 @@ class HostTree(unittest.TestCase):
         with self.assertRaisesRegex(gate.HostUnknown, "unreadable"):
             self.sample()
 
-    def test_revision6_manifest(self):
+    def test_revision7_manifest(self):
         manifest = gate.read_manifest(self.paths)
         self.assertEqual([entry.name for entry in manifest.current], list(gate.ALLOCATIONS))
         self.assertEqual(manifest.current[0].size_gib, 8)
@@ -403,22 +402,23 @@ class HostTree(unittest.TestCase):
         self.assertEqual(manifest.retired, (gate.RetiredGeneration(
             "verify", 1, fs_uuid(80), AT, "restart",
         ),))
-        self.assertEqual(manifest.revision, 6)
+        self.assertEqual(manifest.revision, 7)
         self.assertTrue(all(entry.preallocated for entry in manifest.current))
 
     def test_revision3_manifest_readable_but_cannot_authorize_readiness(self):
-        legacy = self.manifest_text.removeprefix("format\t6\n").replace("\tyes\tno\n", "\n")
+        legacy = self.manifest_text.removeprefix("format\t7\n").replace("\tyes\tno\tyes\n", "\n")
         put(self.manifest_path, legacy.replace("\trestart\t-\tno", "\tmapping-absent-key-never-persisted"))
         self.assertEqual(gate.read_manifest(self.paths).revision, 3)
-        with self.assertRaisesRegex(gate.HostUnknown, "revision 6 required"):
+        with self.assertRaisesRegex(gate.HostUnknown, "revision 7 required"):
             gate.check_readiness(self.paths)
 
-    def test_revisions4_and5_diagnostic_only(self):
-        for revision in (4, 5):
+    def test_revisions4_through6_diagnostic_only(self):
+        for revision in (4, 5, 6):
             with self.subTest(revision=revision):
-                put(self.manifest_path, self.manifest_text.replace("format\t6", f"format\t{revision}", 1))
+                legacy = self.manifest_text.replace("format\t7", f"format\t{revision}", 1)
+                put(self.manifest_path, legacy.replace("\tyes\tno\tyes\n", "\tyes\tno\n"))
                 self.assertEqual(gate.read_manifest(self.paths).revision, revision)
-                with self.assertRaisesRegex(gate.HostUnknown, "revision 6 required"):
+                with self.assertRaisesRegex(gate.HostUnknown, "revision 7 required"):
                     gate.check_readiness(self.paths)
 
     def test_malformed_manifest_table(self):
@@ -435,7 +435,8 @@ class HostTree(unittest.TestCase):
             "duplicate UUID": valid.replace(fs_uuid(0), fs_uuid(1), 1),
             "no successor": valid.replace("cur\tverify\t2", "cur\tverify\t1", 1),
             "unknown retirement reason": valid.replace("restart", "unknown"),
-            "unknown preallocation": valid.replace("\tyes\tno\n", "\tmaybe\tno\n", 1),
+            "unknown preallocation": valid.replace("\tyes\tno\tyes\n", "\tmaybe\tno\tyes\n", 1),
+            "unknown metadata_csum": valid.replace("\tyes\tno\tyes\n", "\tyes\tno\tmaybe\n", 1),
             "bad restore sequence": valid + f"restore\t2\tinstance\t{BOOT}\n",
             "rekey without completion": valid.replace("restart\t-", "rekey\trequest"),
             "orphan completion": valid + f"done\trequest\tenrollment\tattempt\tverify\t1\t{fs_uuid(80)}"
@@ -490,8 +491,9 @@ class HostTree(unittest.TestCase):
     def test_restore_and_preallocation_hold_even_with_matching_marker(self):
         for changed, reason in (
             (self.manifest_text + f"restore\t1\tinstance\t{BOOT}\n", "restore hold"),
-            (self.manifest_text.replace("\tyes\tno\n", "\tno\tno\n", 1), "unverified preallocation"),
-            (self.manifest_text.replace("\tyes\tno\n", "\tyes\tyes\n", 1), "tainted current generation"),
+            (self.manifest_text.replace("\tyes\tno\tyes\n", "\tno\tno\tyes\n", 1), "unverified preallocation"),
+            (self.manifest_text.replace("\tyes\tno\tyes\n", "\tyes\tyes\tyes\n", 1), "tainted current generation"),
+            (self.manifest_text.replace("\tyes\tno\tyes\n", "\tyes\tno\tno\n", 1), "unverified metadata_csum"),
         ):
             with self.subTest(reason=reason):
                 put(self.manifest_path, changed)
@@ -548,27 +550,6 @@ class HostTree(unittest.TestCase):
         self.ioctl.side_effect = ioctl
         with self.assertRaisesRegex(gate.HostUnknown, "publication changed"):
             gate.check_readiness(self.paths)
-
-
-class Ext4Features(unittest.TestCase):
-    def test_exact_device_uuid_and_metadata_csum_bit(self):
-        superblock = bytearray(1024)
-        superblock[56:58] = b"\x53\xef"
-        superblock[104:120] = uuid.UUID(fs_uuid(0)).bytes
-        device = (253, 7)
-        info = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(*device))
-        with (patch.object(gate.os, "open", return_value=42),
-              patch.object(gate.os, "fstat", return_value=info),
-              patch.object(gate.os, "pread", side_effect=lambda *_: bytes(superblock)) as pread,
-              patch.object(gate.os, "close")):
-            self.assertFalse(gate._metadata_csum(Path("/dev/example"), device, fs_uuid(0)))
-            struct.pack_into("<I", superblock, 100, 0x400)
-            self.assertTrue(gate._metadata_csum(Path("/dev/example"), device, fs_uuid(0)))
-            pread.assert_called_with(42, 1024, 1024)
-            with self.assertRaisesRegex(gate.HostUnknown, "UUID"):
-                gate._metadata_csum(Path("/dev/example"), device, fs_uuid(1))
-            with self.assertRaisesRegex(gate.HostUnknown, "wrong device"):
-                gate._metadata_csum(Path("/dev/example"), (253, 8), fs_uuid(0))
 
 
 class MemoryPolicy(unittest.TestCase):
@@ -805,17 +786,23 @@ elif program in {"blkid", "mkfs.ext4", "e2fsck", "dumpe2fs"}:
     else:
         assert fs.exists()
         if program == "dumpe2fs":
-            print("Filesystem features: extents metadata_csum")
+            measured_uuid = "wrong" if (root / "wrong-feature-uuid").exists() else fs.read_text()
+            features = "extents" if (root / "no-metadata-csum").exists() else "extents metadata_csum"
+            print("Filesystem UUID: " + measured_uuid + "\nFilesystem features: " + features)
 elif program == "mount":
     source, target = args[-2:]
     assert not any(row["target"] == target for row in rows)
     rows.append({"target": target, "source": source, "fsroot": "/", "fstype": "ext4",
                  "maj:min": Path(source).read_text()})
     mounts.write_text(json.dumps(rows))
+    (Path(target) / "lost+found").mkdir(mode=0o700)
 elif program == "umount":
     assert any(row["target"] == args[0] for row in rows)
     mounts.write_text(json.dumps([row for row in rows if row["target"] != args[0]]))
     Path(args[0]).chmod(0o755)
+    lost = Path(args[0]) / "lost+found"
+    if lost.is_dir() and not any(lost.iterdir()):
+        lost.rmdir()
 elif program == "systemctl":
     assert args[0] in {"daemon-reload", "enable", "stop", "disable"}
     if args[0] != "daemon-reload":
@@ -853,7 +840,7 @@ class OwnerTool(unittest.TestCase):
         put(self.root / "sys/kernel/kexec_crash_loaded", "0\n")
         self.ready = self.root / "run/upms-luks/ready"
         self.manifest = self.root / "etc/upms-luks.d/manifest.tsv"
-        self.state = self.root / "etc/upms-luks/owner-v6.json"
+        self.state = self.root / "etc/upms-luks/owner-v7.json"
         self.trace = self.root / "trace"
         self.owner_name = pwd.getpwuid(os.getuid()).pw_name
 
@@ -899,6 +886,7 @@ class OwnerTool(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(self.manifest.read_bytes()).hexdigest())
         self.assertEqual({entry.name for entry in manifest.current}, set(gate.ALLOCATIONS))
         self.assertTrue(all(entry.preallocated for entry in manifest.current))
+        self.assertTrue(all(entry.metadata_csum for entry in manifest.current))
         self.assertEqual(marked, {entry.name: (entry.protection.generation, entry.filesystem_uuid)
                                   for entry in manifest.current})
         self.assertTrue((self.root / "unit-enabled").exists())
@@ -921,6 +909,9 @@ class OwnerTool(unittest.TestCase):
             (self.root / "mounts.json").unlink(missing_ok=True)
             for target in (self.root / "mnt/upms").iterdir():
                 target.chmod(0o755)
+                lost = target / "lost+found"
+                if lost.is_dir() and not any(lost.iterdir()):
+                    lost.rmdir()
         self.ready.unlink(missing_ok=True)
 
     def points(self):
@@ -1226,8 +1217,8 @@ class OwnerTool(unittest.TestCase):
 
     def test_never_enrolled_teardown_refuses_bound_or_nonmatching_evidence(self):
         self.invoke("setup")
-        self.assertEqual(self.settled().revision, 6)
-        self.assertEqual(json.loads(self.state.read_text())["version"], 6)
+        self.assertEqual(self.settled().revision, 7)
+        self.assertEqual(json.loads(self.state.read_text())["version"], 7)
         clean = self.manifest.read_text()
         saved = self.snapshot()
         for extra, reason in (
@@ -1249,6 +1240,37 @@ class OwnerTool(unittest.TestCase):
         self.assertFalse(self.manifest.exists())
         self.assertFalse(self.state.exists())
 
+    def test_owner_measures_ext4_feature_on_exact_generation(self):
+        for marker, reason in (("no-metadata-csum", "metadata_csum is absent"),
+                               ("wrong-feature-uuid", "measurement UUID differs")):
+            with self.subTest(marker=marker):
+                path = put(self.root / marker, "fault")
+                self.assertIn(reason, self.invoke("setup", status=1).stderr)
+                self.assertFalse(self.ready.exists())
+                path.unlink()
+        self.invoke("setup")
+        self.settled()
+
+    def test_never_enrolled_teardown_checks_contents_even_with_clean_manifest(self):
+        self.invoke("setup")
+        saved = self.snapshot()
+        for relative in ("instance/.registration-nonce", "verify/payload", "diag/lost+found/recovered"):
+            with self.subTest(relative=relative):
+                put(self.root / "mnt/upms" / relative, "unaccounted content")
+                self.assertIn("waiting for supervisor", self.invoke("teardown", status=1).stderr)
+                self.assertTrue((self.root / "var/lib/upms-luks/instance.img").exists())
+                self.assertTrue((self.root / "mnt/upms" / relative).exists())
+                self.reset(saved)
+
+    def test_teardown_republishes_lagging_projection_from_locked_state(self):
+        self.invoke("setup", kill="current-diag", status=-signal.SIGKILL)
+        self.assertTrue(gate.parse_manifest(self.manifest.read_bytes()).openings)
+        self.invoke("teardown", kill="manifest", status=-signal.SIGKILL)
+        self.assertFalse(gate.parse_manifest(self.manifest.read_bytes()).openings)
+        self.assertNotIn("teardown_pending", json.loads(self.state.read_text()))
+        self.invoke("teardown")
+        self.assertFalse(self.state.exists())
+
     def test_teardown_reports_absent_manifest_without_deletion(self):
         self.assertIn("no owner manifest", self.invoke("teardown", status=1).stderr)
         self.invoke("setup", kill="setup-state", status=-signal.SIGKILL)
@@ -1264,6 +1286,13 @@ class OwnerTool(unittest.TestCase):
         self.assertFalse((self.manifest.parent / "teardown.tsv").exists())
         self.assertFalse(self.state.exists())
         self.assertNotIn("systemctl ", (self.root / "commands").read_text())
+
+    def test_teardown_holds_after_unverifiable_mount_intent(self):
+        self.invoke("setup", kill="mount-intent-verify", status=-signal.SIGKILL)
+        self.assertTrue(json.loads(self.state.read_text())["volumes"]["verify"][-1]["mount_intent"])
+        result = self.invoke("teardown", status=1)
+        self.assertIn("waiting for supervisor", result.stderr)
+        self.assertTrue((self.root / "var/lib/upms-luks/verify.img").exists())
 
     def test_teardown_removes_unit_published_before_installed_flag(self):
         self.invoke("setup", kill="install-unit", status=-signal.SIGKILL)
@@ -1299,8 +1328,6 @@ class OwnerTool(unittest.TestCase):
         self.assertEqual(path.read_text(), "unadmitted")
 
     def test_stub_records_replay_through_strict_reader_and_model(self):
-        from dataclasses import replace
-
         from tests import test_gateb_protocol as fixture
         from upms import gateb_protocol as p
 

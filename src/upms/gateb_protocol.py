@@ -116,7 +116,7 @@ _RECONCILIATION_OPERATIONS = (
     "project_released_authority", "settle_released", "clear_released_journal",
     "clear_released_stage_marker", "clear_rescinded_journal", "finish_rescission",
     "project_retained_original_intent", "settle_retained_original_intent",
-    "write_nonce_temporary", "sync_nonce_temporary", "remove_partial_nonce_temporary",
+    "begin_nonce_registration", "write_nonce_temporary", "sync_nonce_temporary", "remove_partial_nonce_temporary",
     "rename_nonce", "sync_visible_nonce", "sync_nonce_directory", "mark_registered",
     "record_restart_retirement", "retire_interrupted_open", "reserve_generation", "record_open_intent",
     "open_mapping", "publish_generation", "publish_readiness",
@@ -372,6 +372,7 @@ class Attestation:
     role: str | None = None
     generation: int | None = None
     incident: str = ""
+    allocation: tuple | None = None
 
 
 _OWNER_CHECKS = frozenset((Check.FIRST, Check.OWNER_CLOSE, Check.CLOSE_RESULT,
@@ -560,18 +561,21 @@ def _continue(state: State, operation: str, after: State | None,
 
 
 def _has(state: State, evidence: Evidence | None, check: Check,
-         role: str | None = None, generation: int | None = None, incident: str = "") -> bool:
-    return bool(_proof(state, evidence, check, role, generation, incident))
+         role: str | None = None, generation: int | None = None, incident: str = "",
+         *, allocation: tuple | None = None) -> bool:
+    return bool(_proof(state, evidence, check, role, generation, incident, allocation=allocation))
 
 
 def _proof(state: State, evidence: Evidence | None, check: Check,
-           role: str | None = None, generation: int | None = None, incident: str = "") -> str:
+           role: str | None = None, generation: int | None = None, incident: str = "",
+           *, allocation: tuple | None = None) -> str:
     if evidence is None or evidence.state != state:
         return ""
     origin = Actor.OWNER_TOOL if check in _OWNER_CHECKS else Actor.SUPERVISOR
     return next((item.digest for item in evidence.attestations
                  if isinstance(item, Attestation) and item.check is check and item.origin is origin
                  and type(item.generation) is type(generation)
+                 and item.allocation == allocation
                  and (item.role, item.generation, item.incident) == (role, generation, incident)), "")
 
 
@@ -618,27 +622,35 @@ def _aid_location(directory: Directory | None, binding: Binding) -> bool:
             and directory.protection == binding.protection
             and directory.protection_identity == binding.protection_identity
             and directory.system_identifier == binding.system_identifier
-            and (binding.inode_generation < 0
-                 or directory.inode_generation < 0
-                 or directory.inode_generation == binding.inode_generation))
+            and directory.inode_generation == binding.inode_generation
+            and 0 <= binding.inode_generation < 2**32)
 
 
-def _same_object(state: State, directory: Directory | None, binding: Binding) -> bool:
+def _aid(binding: Binding) -> tuple:
+    return (AID_SCHEMA, binding.filesystem, binding.protection, binding.protection_identity,
+            binding.inode, binding.inode_generation, binding.nonce, binding.system_identifier)
+
+
+def _same_object(state: State, directory: Directory, object_id: str, session: int) -> bool:
     # A held descriptor authorizes registration only in its own session.
-    return (_aid_location(directory, binding) and bool(directory.object_id)
-            and directory.object_id == binding.object_id
-            and state.descriptor_session == binding.descriptor_session)
+    return (bool(directory.object_id) and directory.object_id == object_id
+            and state.descriptor_session == session)
 
 
 def _binding_problem(state: State, directory: Directory | None, binding: Binding,
-                     registered: bool) -> str | None:
+                     history: History) -> str | None:
     if not _aid_location(directory, binding):
         return "directory_continuity_unproved"
-    if registered:
+    if binding in history.registrations:
         if not _registered(directory, binding):
             return "registered_nonce_missing_or_unverified"
-    elif not _same_object(state, directory, binding):
-        return "interrupted_registration_descriptor_lost"
+    else:
+        intent = _registration_intent(history, binding)
+        if intent is not None:
+            if not _same_object(state, directory, *intent.data[2:]):
+                return "interrupted_registration_descriptor_lost"
+        elif directory.final or directory.temporary:
+            return "nonce_present_without_registration_intent"
     return None
 
 
@@ -647,7 +659,8 @@ def _bindings(state: State, evidence: Evidence, history: History,
     result = []
     for role in roles:
         directory = _directory(state, role)
-        _require(_usable(directory), "directory_continuity_unproved")
+        _require(_usable(directory) and 0 <= directory.inode_generation < 2**32,
+                 "directory_continuity_unproved")
         previous = next((b for b in reversed(history.registrations)
                          if b.role == role and _aid_location(directory, b)), None)
         if reuse and previous is not None:
@@ -672,10 +685,24 @@ def _registered(directory: Directory, binding: Binding) -> bool:
     return directory.final == binding.nonce and not directory.temporary
 
 
-def _nonce_step(state: State, attempt: int, binding: Binding) -> Decision:
+def _registration_intent(history: History, binding: Binding) -> Record | None:
+    intent = history.scratch_fact("nonce_registration_intent", binding.role)
+    return intent if intent is not None and intent.data[1] == binding.nonce else None
+
+
+def _nonce_step(state: State, evidence: Evidence | None, history: History,
+                attempt: int, binding: Binding) -> Decision:
     directory = _directory(state, binding.role)
-    if not _same_object(state, directory, binding):
-        return _hold("interrupted_registration_descriptor_lost")
+    if _registration_intent(history, binding) is None:
+        if not directory.object_id or (state.descriptor_session == binding.descriptor_session
+                                       and directory.object_id != binding.object_id):
+            return _hold("registration_descriptor_required")
+        if (state.descriptor_session != binding.descriptor_session
+                and history.head.kind == Phase.PREPARED and not _has(state, evidence, Check.PREPARE)):
+            return _hold("registration_preflight_revalidation_required")
+        return _continue(state, "begin_nonce_registration", _append(
+            state, "nonce_registration_intent", attempt, binding.role, binding.nonce,
+            directory.object_id, state.descriptor_session), binding.role)
     local = state.nonce_sync
     if local is None or local.binding != binding:
         local = NonceSync(binding)
@@ -991,13 +1018,16 @@ def _projection(state: State, history: History, head: Record,
             state, enrollment=replace(state.enrollment, status="terminal")))
 
     release = head.kind == Phase.RELEASED
+    release_aid = _aid(_selected_binding(history)) if release else None
+    if release and head.data[-1] != release_aid:
+        return _hold("release_revalidation_required")
     settled = history.fact(head.kind + "_settled")
     if settled and (settled.data != (head.digest,) or container.authority != head.digest):
         return _hold("settled_phase_authority_missing_or_stale")
     if container.authority == previous_digest:
         if container.journal != previous_digest or container.stage_marker != head.attempt:
             return _hold("phase_fence_missing_or_stale")
-        if release and not _has(state, evidence, Check.RELEASE):
+        if release and not _has(state, evidence, Check.RELEASE, allocation=release_aid):
             return _hold("release_revalidation_required")
         if head.kind == Phase.SELECTED and not _has(state, evidence, Check(head.data[0])):
             return _hold("selection_revalidation_required")
@@ -1011,7 +1041,7 @@ def _projection(state: State, history: History, head: Record,
         if (container.journal not in (None, previous_digest)
                 or container.stage_marker not in (None, head.attempt)):
             return _hold("release_fence_mismatch")
-        if not _has(state, evidence, Check.RELEASE):
+        if not _has(state, evidence, Check.RELEASE, allocation=release_aid):
             return _hold("release_revalidation_required")
         if not settled:
             if container.journal != previous_digest or container.stage_marker != head.attempt:
@@ -1045,6 +1075,13 @@ def _prepared(history: History, attempt: int) -> Record:
                 and row.kind == Phase.PREPARED)
 
 
+def _selected_binding(history: History) -> Binding:
+    selection = history.fact(Phase.SELECTED)
+    assert selection is not None
+    return next(binding for binding in _prepared(history, selection.attempt).data[1]
+                if binding.role == selection.data[1])
+
+
 def _bound(history: History) -> tuple[tuple[str, int], ...]:
     return _prepared(history, history.head.attempt).data[0] if history.head else ()
 
@@ -1075,6 +1112,11 @@ def _allocation_check(state: State, history: History, *, moved: bool = False,
         return "unexpected_retained_original_intent"
     registration = history.fact("re_registration")
     replacements = {b.role: b for b in registration.data[1]} if registration else {}
+    if head.kind == Phase.RELEASED:
+        selected = _selected_binding(history)
+        if (selected.role in replacements
+                or not _aid_location(_directory(state, "live"), selected)):
+            return "selected_live_allocation_unproved"
     exchanged = moved or history.fact("exchange") is not None
     for binding in bindings:
         role = binding.role
@@ -1092,7 +1134,7 @@ def _allocation_check(state: State, history: History, *, moved: bool = False,
         if exchanged and role in ("live", "stage"):
             role = "stage" if role == "live" else "live"
         directory = _directory(state, role)
-        problem = _binding_problem(state, directory, binding, binding in history.registrations)
+        problem = _binding_problem(state, directory, binding, history)
         if problem:
             return problem
     return None
@@ -1325,11 +1367,8 @@ def _reconcile(state: State, evidence: Evidence | None) -> Decision:
         return _hold("host_generation_not_ready")
     if history.canceled is not None:
         canceled = history.canceled
-        problems = {_binding_problem(state, _directory(state, binding.role), binding,
-                                     binding in history.registrations)
+        problems = {_binding_problem(state, _directory(state, binding.role), binding, history)
                     for binding in canceled.data[1] if binding.role in PERSISTENT_ROLES} - {None}
-        if problems == {"interrupted_registration_descriptor_lost"}:
-            return _hold("interrupted_rescission_descriptor_lost")
         if problems:
             return _hold("rescinded_preparation_continuity_unproved")
         if (container.authority != (head.digest if head else None)
@@ -1356,17 +1395,23 @@ def _reconcile(state: State, evidence: Evidence | None) -> Decision:
         if head is not None and head.kind in (Phase.PREPARED, Phase.STARTED):
             for role, number in bound:
                 if not _finished(history, role):
-                    retirement = _retirement(state, history, _slot(state, role), number, evidence)
+                    slot = _slot(state, role)
+                    retirement = _retirement(state, history, slot, number, evidence)
                     if retirement is not None:
-                        return _hold("bound_scratch_requires_explicit_disposition"
-                                     if retirement.outcome == Outcome.HOLD else "unexpected_retirement_prefix")
+                        if retirement.outcome != Outcome.HOLD:
+                            return _hold("unexpected_retirement_prefix")
+                        generation = _generation(slot, number)
+                        if (head.kind == Phase.STARTED and not history.fact("migration_write")
+                                and generation is not None and generation.retired_by == "restart"):
+                            return _hold("started_before_first_write_restart_requires_disposition")
+                        return _hold("bound_scratch_requires_explicit_disposition")
 
         registration = history.fact("re_registration")
         if head.kind == Phase.PREPARED or registration:
             bindings = registration.data[1] if registration else head.data[1]
             for binding in bindings:
                 if binding not in history.registrations and not _finished(history, binding.role):
-                    return _nonce_step(state, head.attempt, binding)
+                    return _nonce_step(state, evidence, history, head.attempt, binding)
 
         if history.fact("retain_original") and not history.fact("original_retention_settled"):
             if not _has(state, evidence, Check.RETAIN):
@@ -1449,7 +1494,10 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
     bound = dict(_bound(history))
     number = generation if action == Action.RESOLVE_UNBOUND else bound.get(role)
     incident = _taint_incident(state, role, number) if check == Check.DISPOSE else ""
-    _require(check is None or _has(state, evidence, check, role, number, incident), "current_proof_required")
+    release_aid = (_aid(_selected_binding(history))
+                   if action == Action.RELEASE and history.fact(Phase.SELECTED) else None)
+    _require(check is None or _has(state, evidence, check, role, number, incident, allocation=release_aid),
+             "current_proof_required")
     if action == Action.AUTHORIZE:
         _require(state.enrollment is None and not state.ledger.records and _host_ready(state)
                  and _persistent_ready(state)
@@ -1536,6 +1584,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
             _proof(state, evidence, Check.DISPOSE, role, number, incident))))
 
     if action in (Action.AUTHORIZE_REREGISTER, Action.REREGISTER):
+        _require(decision.reason != "selected_live_allocation_unproved", "selected_live_allocation_unproved")
         _require(_released(state, history) and _closed_all(state, history) and not state.container.retained_intent
                  and _host_ready(state) and decision.reason == "directory_continuity_unproved"
                  and not any(g.tainted and g.number not in _resolved(state, slot.role)
@@ -1550,7 +1599,8 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         replacements = {b.role: b for b in previous.data[1]} if previous else {}
         changed = tuple(role for role in PERSISTENT_ROLES if not _aid_location(
             _directory(state, role), replacements.get(role, original[role])))
-        _require(bool(changed) and _allocation_check(state, history, replacing=changed) is None,
+        _require(bool(changed) and _selected_binding(history).role not in changed
+                 and _allocation_check(state, history, replacing=changed) is None,
                  "replacement_scope_unproved")
         scope = (head.digest, tuple(_directory(state, role) for role in changed))
         authorization = state.replacement_authorization
@@ -1669,7 +1719,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                  and _has_active_fences(state, head) and _closed_all(state, history),
                  "release_preconditions_missing")
         return _append(state, Phase.RELEASED, attempt, head.digest, accounting.digest,
-                       _proof(state, evidence, Check.RELEASE))
+                       _proof(state, evidence, Check.RELEASE, allocation=release_aid), release_aid)
     if action == Action.DEENROLL:
         _require(_released(state, history) and state.container.retained_intent is None,
                  "terminal_disposition_unproved")

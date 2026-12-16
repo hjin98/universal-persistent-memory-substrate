@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate B owner tool, revision 6. Disposable allocations only.
+# Gate B owner tool, revision 7. Disposable allocations only.
 # Owner setup procedure for a systemd Linux host:
 #   Allow about 24 GiB free on / (or on the filesystem for /var/lib/upms-luks).
 #   Required commands come from bash, Python 3.10+, libc-bin (getent),
@@ -20,11 +20,14 @@
 # NAME is a non-root account resolved through getent. Its request directory is
 # ~/.local/state/upms/retire-requests, under that account's recorded home.
 # A recorded restore requires independent owner provenance.
+# A supervisor-first incident needs the supervisor's incident projection.
 #
 # For a never-enrolled disposable setup, teardown checks the owner manifest
-# and request history under lifecycle exclusion and withdraws readiness.
+# and request history and verifies the roots contain only setup's empty
+# lost+found, with no registration nonce, under lifecycle exclusion.
 # Otherwise teardown requires the existing supervisor permit. The supervisor
-# must measure that no generation is bound under lifecycle exclusion and
+# must measure the disposable scope, retained copies and binding history
+# under lifecycle exclusion and
 # provide a mode-0600 request file teardown.tsv, owned by NAME.
 # Its single tab-separated row is unbound-disposable, challenge ID and manifest
 # SHA-256 from that exact challenge. The tool checks file ownership, challenge,
@@ -257,7 +260,7 @@ class Tool:
         self.dev = root / "dev/mapper"
         self.sys = root / "sys"
         self.manifest = self.pub / "manifest.tsv"
-        self.state_file = self.keys / "owner-v6.json"
+        self.state_file = self.keys / "owner-v7.json"
         self.ready = self.run / "ready"
         self.key = self.keys / "instance.key"
         self.installed = root / "usr/local/sbin/upms-luks"
@@ -325,8 +328,8 @@ class Tool:
                 else:
                     require(path.is_dir(), "setup has not initialized the owner directories")
                     directory(path, mode)
-            require(all(path.name in ("instance.key", "owner-v6.json")
-                        or path.name.startswith(".owner-v6.json.") for path in self.keys.iterdir()),
+            require(all(path.name in ("instance.key", self.state_file.name)
+                        or path.name.startswith("." + self.state_file.name + ".") for path in self.keys.iterdir()),
                     "held: earlier key custody needs explicit owner disposition")
             self.load(action)
             if self.account is not None:
@@ -371,13 +374,13 @@ class Tool:
     def load(self, action):
         if self.state_file.exists():
             self.state = json.loads(read_regular(self.state_file, os.geteuid(), 0o600))
-            require(self.state["version"] == 6 and self.state["restore_serial"] == len(self.state["restores"]),
+            require(self.state["version"] == 7 and self.state["restore_serial"] == len(self.state["restores"]),
                     "owner state or restore history is incomplete")
             self.check_store()
             return
         require(action == "setup", "owner state absent; run setup first")
         require(not self.ready.exists(), "held: withdraw earlier-version readiness with the owner")
-        self.state = {"version": 6, "boot": None, "phase": "setup", "installed": False,
+        self.state = {"version": 7, "boot": None, "phase": "setup", "installed": False,
                       "disposable": not self.manifest.exists(),
                       "store_identity": identity(os.fstat(self.store_fd)), "backings": {},
                       "preallocated": [], "volumes": {name: [] for name in NAMES},
@@ -711,13 +714,16 @@ class Tool:
             self.sync_file(path)
             self.point("formatted-" + name)
         require(self.probe_fs(name) == generation["fs"], f"wrong filesystem UUID: {name}")
-        self.qualify_fs(name)
+        self.qualify_fs(name, generation)
         if not mounted:
             if not current:
                 self.cmd("e2fsck", "-fn", path)
             target = self.mounts / name
             directory(target, 0o755)
             require(not any(target.iterdir()), f"nonempty mount slot: {name}")
+            if not current and not generation.get("mount_intent"):
+                generation["mount_intent"] = True
+                self.save("mount-intent-" + name)
             self.cmd("mount", "-o", "nodev,nosuid", path, target)
             self.point("mounted-" + name)
         require(self.mount_state(name, device), f"mount did not appear: {name}")
@@ -727,13 +733,19 @@ class Tool:
             target.chmod(0o700)
             self.sync_file(target)
             self.point("mount-root-" + name)
-            generation.update(step="current", at=utc())
+            generation.update(step="current", at=utc(), metadata_csum=True)
             self.save("current-" + name)
+        elif not generation.get("metadata_csum"):
+            generation["metadata_csum"] = True
+            self.save("metadata-csum-" + name)
 
-    def qualify_fs(self, name):
+    def qualify_fs(self, name, generation):
         _, features = self.cmd("dumpe2fs", "-h", self.mapper(name))
-        require(any(line.startswith("Filesystem features:") and "metadata_csum" in line.split()
-                    for line in features.splitlines()), f"ext4 metadata_csum is absent: {name}")
+        headers = [line.partition(":") for line in features.splitlines()]
+        require([value.strip() for key, _, value in headers if key == "Filesystem UUID"] == [generation["fs"]],
+                f"ext4 feature measurement UUID differs: {name}")
+        measured = [value.split() for key, _, value in headers if key == "Filesystem features"]
+        require(len(measured) == 1 and "metadata_csum" in measured[0], f"ext4 metadata_csum is absent: {name}")
 
     def close_generation(self, name, generation, label):
         device = self.mapped(name, generation)
@@ -880,7 +892,7 @@ class Tool:
         print(json.dumps(saved, sort_keys=True))
 
     def manifest_bytes(self):
-        rows = [("format", "6")]
+        rows = [("format", "7")]
         for name in NAMES:
             for gen in self.state["volumes"][name]:
                 number = gen["number"]
@@ -888,7 +900,8 @@ class Tool:
                     rows.append(("cur", name, number, "luks2" if name == "instance" else "plain-ephemeral",
                                  gen["luks"], gen["fs"], self.backing(name), str(SIZES[name]) + "G", gen["at"],
                                  "yes" if name in self.state["preallocated"] else "no",
-                                 "yes" if gen["tainted"] else "no"))
+                                 "yes" if gen["tainted"] else "no",
+                                 "yes" if gen.get("metadata_csum") else "no"))
                 elif gen["step"] in ("reserved", "opening") and name in SCRATCH:
                     rows.append(("opening", name, number, gen["fs"],
                                  gen.get("opening_boot", self.state["boot"]),
@@ -936,7 +949,8 @@ class Tool:
             device = self.mapped(name, generation)
             require(device is not None and self.mount_state(name, device) and self.probe_fs(name) == generation["fs"],
                     f"held: current mapper, mount or UUID differs: {name}")
-            self.qualify_fs(name)
+            self.qualify_fs(name, generation)
+            require(generation.get("metadata_csum"), f"held: missing owner feature measurement: {name}")
             rows.append(f"{name} {generation['number']} {generation['fs']}")
         data = self.publish_manifest()
         rows.insert(1, "manifest-sha256 " + hashlib.sha256(data).hexdigest())
@@ -952,6 +966,44 @@ class Tool:
             self.save("restore-event")
         self.publish_manifest()
         print("held: restore event recorded; positive independent owner provenance required")
+
+    def setup_roots_only(self):
+        for name, records in self.state["volumes"].items():
+            # A prior generation may have held registrations we can no longer inspect.
+            if len(records) > 1 or records and records[0]["step"] == "retired":
+                return False
+            generation = self.active(name)
+            if name not in self.state["backings"]:
+                require(not self.mapper(name).exists() and not self.mount_state(name),
+                        f"held: unanchored mapper or mount: {name}")
+                continue
+            device = self.mapped(name, generation)
+            mounted = device is not None and self.mount_state(name, device)
+            if not mounted:
+                if generation and (generation["step"] == "current" or generation.get("mount_intent")):
+                    return False
+                continue
+            if self.probe_fs(name) != generation["fs"]:
+                return False
+            root = os.open(self.mounts / name, DIR_FLAGS)
+            try:
+                info = os.fstat(root)
+                if not STUB and f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}" != device:
+                    return False
+                if os.listdir(root) != ["lost+found"]:
+                    return False
+                entry = os.stat("lost+found", dir_fd=root, follow_symlinks=False)
+                if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid() or entry.st_mode & 0o077:
+                    return False
+                lost = os.open("lost+found", DIR_FLAGS, dir_fd=root)
+                try:
+                    if identity(os.fstat(lost)) != identity(entry) or os.listdir(lost):
+                        return False
+                finally:
+                    os.close(lost)
+            finally:
+                os.close(root)
+        return True
 
     def teardown(self):
         require(self.state["disposable"] and not self.state.get("policy_sample"),
@@ -971,7 +1023,7 @@ class Tool:
                 raise ValueError("no owner manifest; resume setup before disposable teardown") from None
             lines = manifest.splitlines()
             tags = {line.partition(b"\t")[0] for line in lines}
-            require(lines and lines[0] == b"format\t6"
+            require(lines and lines[0] == b"format\t7"
                     and tags <= {b"format", b"cur", b"opening", b"ret", b"done", b"intent",
                                  b"restore", b"incident", b"enrollment", b"bound"},
                     "held: unrecognized owner manifest")
@@ -979,11 +1031,16 @@ class Tool:
                     "held: manifest has bound generation, restore, policy, or close intent")
             requests = set(self.requests.glob("*.tsv"))
             pending = self.state.get("teardown_pending")
+            if not tags.intersection({b"enrollment", b"done", b"ret"}) and pending is None:
+                # A kill after the state sync may leave only the preceding projection.
+                manifest = self.publish_manifest()
             never_enrolled = (manifest == self.manifest_bytes()
                               and b"enrollment" not in tags and b"done" not in tags
                               and not self.state["requests"] and not requests and pending is None
+                              and not any(self.requests.glob("policy-*.json"))
                               and not any(gen["tainted"] for volume in self.state["volumes"].values()
-                                          for gen in volume))
+                                          for gen in volume)
+                              and self.setup_roots_only())
             if never_enrolled:
                 self.withdraw("teardown-withdraw")
             else:
