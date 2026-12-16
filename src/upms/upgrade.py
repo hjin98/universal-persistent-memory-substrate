@@ -435,9 +435,10 @@ def _prepare_image_attempt(cfg: config.Config, server: Server, *, profile_digest
     parent = upgrade_custody.parent_identity(cfg)
     if parent["device"] != cluster["device"]:
         raise _refuse("maintenance_profile")
-    record = {"version": 2, "tenant": cfg.tenant, "enrollment": new_id(), "attempt": new_id(), "cluster": cluster,
+    attempt = new_id()
+    record = {"version": 2, "tenant": cfg.tenant, "enrollment": new_id(), "attempt": attempt, "cluster": cluster,
               "custody_parent": parent, "directory": os.path.basename(server.directory),
-              "phase": "prepared", "profile": profile_digest}
+              "phase": "prepared", "profile": profile_digest, "image": f"upgrade-{attempt}.upmsimg"}
     if re.fullmatch(r"[0-9a-f]{64}", profile_digest) is None:
         raise _refuse("maintenance_profile")
     # Older daemon/upgrade binaries can fence on the local projection alone.
@@ -445,12 +446,16 @@ def _prepare_image_attempt(cfg: config.Config, server: Server, *, profile_digest
     hit("image.after_prepared_projection")
     upgrade_custody.write_prepared(cfg, record)
     hit("image.after_prepared_authority")
+    _require_image_prepared(cfg, record)
+    return record
+
+
+def _require_image_prepared(cfg: config.Config, record: dict) -> None:
     upgrade_custody.require_prepared(cfg, record)
     if daemon.read_launch_record(cfg) != record or os.path.lexists(
             os.path.join(cfg.data_dir, daemon.LAUNCH_RECORD + ".tmp")):
         raise _refuse("maintenance_journal_unverified")
     daemon._sync_directory(cfg.data_dir)
-    return record
 
 
 def abandon_prepared(cfg: config.Config) -> None:

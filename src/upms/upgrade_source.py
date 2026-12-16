@@ -19,6 +19,7 @@ import re
 
 import psycopg
 from psycopg import sql
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.range import Range
 from cryptography.exceptions import InvalidTag
@@ -59,7 +60,8 @@ def _refuse(reason: str) -> UpmsError:
 
 
 def _snapshot(conn: psycopg.Connection) -> None:
-    if (conn.autocommit or conn.execute("SHOW transaction_read_only").fetchone() != ("on",)
+    if (conn.info.transaction_status != TransactionStatus.INTRANS
+            or conn.execute("SHOW transaction_read_only").fetchone() != ("on",)
             or conn.execute("SHOW transaction_isolation").fetchone() != ("repeatable read",)
             or conn.execute("SHOW TimeZone").fetchone() != ("UTC",)):
         raise _refuse("snapshot")
