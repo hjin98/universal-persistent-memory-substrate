@@ -564,6 +564,9 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Increment_16c_Capture_Review_Repairs_Evidence_2026-12-16.md` | D4 staged implementation and evidence | Codex's repairs of C2 to C5 and C7 at `bb6c9f9`: archive bound to the configured target, wider role drift checks, negatives and counterfactuals. |
 | `UPMS_Increment_16c_Capture_Review_Repairs_Claude_Opus_5_5_Review_2026-12-16.md` | Cross-family delta review | **PASS for a narrowed staged claim**; NO-PASS for the C5 file-settings wording (S1). No High. |
 | `UPMS_Increment_16c_Capture_Review_Repairs_Disposition_2026-12-16.md` | Review disposition | S1, S3, S4 repaired and S2, S5 narrowed or tested in a further Codex round. |
+| `UPMS_Increment_16c_Capture_Second_Repairs_Evidence_2026-12-16.md` | D4 staged implementation and evidence | Codex's second repairs at `b5406ea`: last file assignment per setting, required archive target, stage refused in the anchor's cluster, catalog negatives. |
+| `UPMS_Increment_16c_Capture_Second_Repairs_Claude_Opus_5_5_Review_2026-12-16.md` | Cross-family delta review | **PASS for the narrowed staged claim**, C5 included. No High; Lows N1 to N5. |
+| `UPMS_Increment_16c_Capture_Second_Repairs_Disposition_2026-12-16.md` | Review disposition | Review loop closed; N1 to N5 carried into the next round with the first Gate B step. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
