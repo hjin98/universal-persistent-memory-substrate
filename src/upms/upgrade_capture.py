@@ -203,11 +203,14 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
 
     The supervisor holds both leases, excludes external writers, and supplies
     the exact verified ordinary archive before replay. The anchor is an
-    empty isolated database built by the known migrations, then loaded
-    through archive.test_restore's data-only path. The caller supplies its DDL,
-    global roles, server configuration files and pre-launch archive locator,
-    and qualifies the source build, persistent allocation and byte budget. The LocalKeyStore
-    exporter is for this staged implementation, outside production qualification.
+    empty isolated database built by the known migrations in an independent
+    cluster, then loaded through archive.test_restore's data-only path. The
+    caller supplies its DDL, global roles, server configuration files and
+    pre-launch archive locator, and qualifies the source build, persistent
+    allocation and byte budget. The anchor uses its own command-line network,
+    authentication and path settings. With a restart-pending assignment its
+    data directory and configuration files must be local and readable by the
+    supervisor. The LocalKeyStore exporter is for staged implementation.
     The prepared pair remains installed on success or failure.
     """
     cfg = server.cfg
@@ -224,6 +227,10 @@ def capture_prepared(server: upgrade.Server, record: dict, *, anchor, selected: 
     server.require_clean_image_source()
     kms = reader.kms
     try:
+        anchor_system_id, = anchor.execute(
+            "SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
+        if str(anchor_system_id % (1 << 64)) == record["cluster"]["system_identifier"]:
+            raise _refuse("image_anchor_cluster")
         archive_target = _selected_archive_target(anchor, cfg.tenant, selected_file, archive_name)
         selected_file.require_current(archive_name)
         original_log, log_identity = _log(cfg.local_log, maximum_bytes)
@@ -365,7 +372,10 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
     """Reload the authenticated image into a fresh, protected verification allocation.
 
     The caller pins and owns the isolated destination, its encryption, and
-    each registered scratch allocation. The prepared fence stays installed.
+    each registered scratch allocation. The stage uses its own command-line
+    network, authentication and path settings, with TCP disabled. With a
+    restart-pending assignment its data directory and configuration files must
+    be local and readable by the supervisor. The prepared fence stays installed.
     """
     upgrade._require_image_prepared(cfg, record)
     binding = captured.binding
@@ -380,6 +390,9 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
             or not stage.autocommit):
         raise _refuse("image_verification_binding")
     try:
+        anchor_id, = anchor.execute("SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
+        if str(anchor_id % (1 << 64)) == record["cluster"]["system_identifier"]:
+            raise _refuse("image_anchor_cluster")
         archive_target = _selected_archive_target(anchor, cfg.tenant, selected_file, archive_name)
         if archive_target != binding["ordinary_archive_target"]:
             raise _refuse("image_verification_binding")
@@ -390,9 +403,11 @@ def verify_prepared(cfg, record: dict, captured: Captured, *, kit: archive.Kit, 
             "SELECT system_identifier, EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname IN"
             " ('canonical','upms_meta','upms_migration','serving')), pg_catalog.pg_is_in_recovery(),"
             " current_setting('server_version_num') FROM pg_catalog.pg_control_system()").fetchone()
-        anchor_id, = anchor.execute("SELECT system_identifier FROM pg_catalog.pg_control_system()").fetchone()
         if (populated or recovery or version != binding["pg_version"] or system_id == anchor_id
                 or str(system_id % (1 << 64)) == record["cluster"]["system_identifier"]):
+            raise _refuse("image_verification_target")
+        listen_addresses, = stage.execute("SHOW listen_addresses").fetchone()
+        if listen_addresses != "":
             raise _refuse("image_verification_target")
         with stage.transaction():
             stage.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

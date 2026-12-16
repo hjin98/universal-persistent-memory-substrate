@@ -15,7 +15,7 @@ from unittest import mock
 import psycopg
 from psycopg.types.json import Jsonb
 
-from upms import archive, canonical, credentials, crypto, daemon, recovery_log, restore, upgrade, upgrade_capture
+from upms import archive, backup, canonical, credentials, crypto, daemon, recovery_log, restore, upgrade, upgrade_capture
 from upms import upgrade_image, upgrade_log, upgrade_roles
 from upms.committer import Committer, derive_request_key
 from upms.db import migrate
@@ -224,9 +224,29 @@ class _ImageCaptureFixture(_StartingCutFixture):
         selected.file_binding.require_current(copy.name)
         return copy, selected
 
-    def _change_anchor_target(self, anchor_dsn, target):
-        self.sql("UPDATE canonical.backup_config SET targets = %s WHERE tenant_id = %s",
-                 (Jsonb([target]), self.tenant), dsn=anchor_dsn)
+    def _change_anchor_target(self, anchor_dsn, *, locator_path=None, target_id=None):
+        with psycopg.connect(anchor_dsn) as anchor:
+            config = backup.current_config(anchor, self.tenant)
+            target, = config["targets"]
+            if locator_path is not None:
+                target["locator"]["path"] = locator_path
+            if target_id is not None:
+                target["target_id"] = target_id
+            anchor.execute("UPDATE canonical.backup_config SET targets = %s"
+                           " WHERE tenant_id = %s AND revision_no = %s",
+                           (Jsonb([target]), self.tenant, config["revision_no"]))
+
+    def _cloned_source_anchor(self, cfg, record):
+        clone = Cluster()
+        self.addCleanup(clone.stop)
+        shutil.copytree(cfg.pg_data, clone.data)
+        clone.resume()
+        clone.create_database("cloned_anchor")
+        dsn = clone.conninfo("cloned_anchor")
+        self.assertTrue(archive.test_restore(self.selected, scratch_conninfo=dsn, pg_bin=PG_BIN)["ok"])
+        [(system_id,)] = self.sql("SELECT system_identifier FROM pg_catalog.pg_control_system()", dsn=dsn)
+        self.assertEqual(str(system_id % (1 << 64)), record["cluster"]["system_identifier"])
+        return dsn
 
     def _assert_no_import(self, target):
         self.assertEqual(len(target["scratch"].getvalue()), 0)
@@ -393,7 +413,7 @@ class ImageCaptureCase(_ImageCaptureFixture):
     def test_foreign_archive_with_forged_anchor_locator_refuses_at_projection(self):
         copy, selected = self._foreign_archive()
         with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
-            self._change_anchor_target(anchor_dsn, {**self.target, "locator": {"path": str(copy.parent)}})
+            self._change_anchor_target(anchor_dsn, locator_path=str(copy.parent))
             with self.assertRaises(UpmsError) as error:
                 self._capture(server, record, reader, anchor_dsn, hit, selected=selected)
             self.assertEqual(error.exception.fields["check"], "archive_projection")
@@ -443,12 +463,54 @@ class ImageCaptureCase(_ImageCaptureFixture):
     def test_changed_anchor_target_refuses_before_import(self):
         with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
             captured = self._capture(server, record, reader, anchor_dsn, hit)
-            self._change_anchor_target(anchor_dsn, {**self.target, "target_id": new_id()})
+            self._change_anchor_target(anchor_dsn, target_id=new_id())
             with self._verification_stage(anchor_dsn) as target:
                 with self.assertRaises(UpmsError) as error:
                     upgrade_capture.verify_prepared(cfg, record, captured, **target)
                 self._assert_no_import(target)
                 self.assertEqual(error.exception.fields["check"], "image_verification_binding")
+            self.assertEqual(daemon.read_launch_record(cfg), record)
+
+    def test_source_cluster_anchor_refuses_before_launch(self):
+        with self._prepared_source() as (cfg, server, record, reader, _, _, hit):
+            anchor_dsn = self._cloned_source_anchor(cfg, record)
+            with self.assertRaises(UpmsError) as error:
+                self._capture(server, record, reader, anchor_dsn, hit)
+            self.assertEqual(error.exception.fields["check"], "image_anchor_cluster")
+            self.assertFalse(server._launch_attempted)
+            self._assert_no_image(cfg, record)
+            self.assertEqual(daemon.read_launch_record(cfg), record)
+
+    def test_source_cluster_anchor_refuses_before_import(self):
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            captured = self._capture(server, record, reader, anchor_dsn, hit)
+            cloned_dsn = self._cloned_source_anchor(cfg, record)
+            with self._verification_stage(cloned_dsn) as target:
+                with self.assertRaises(UpmsError) as error:
+                    upgrade_capture.verify_prepared(cfg, record, captured, **target)
+                self._assert_no_import(target)
+                self.assertEqual(error.exception.fields["check"], "image_anchor_cluster")
+            self.assertEqual(daemon.read_launch_record(cfg), record)
+
+    def test_tcp_listener_refuses_before_import(self):
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            captured = self._capture(server, record, reader, anchor_dsn, hit)
+            with self._verification_stage(anchor_dsn) as target:
+                stage = target["stage"]
+                self.assertEqual(stage.execute("SHOW listen_addresses").fetchone(), ("",))
+                execute = stage.execute
+
+                def report_tcp_listener(query, *args, **kwargs):
+                    if query == "SHOW listen_addresses":
+                        return mock.Mock(fetchone=mock.Mock(return_value=("*",)))
+                    return execute(query, *args, **kwargs)
+
+                # Inject only the effective setting to keep this run socket-only.
+                with mock.patch.object(stage, "execute", side_effect=report_tcp_listener), \
+                        self.assertRaises(UpmsError) as error:
+                    upgrade_capture.verify_prepared(cfg, record, captured, **target)
+                self._assert_no_import(target)
+                self.assertEqual(error.exception.fields["check"], "image_verification_target")
             self.assertEqual(daemon.read_launch_record(cfg), record)
 
     def test_stage_in_anchor_cluster_refuses_before_import(self):
@@ -559,6 +621,15 @@ class ImagePreArchiveEventTriggerCase(ImagePreArchiveCatalogCase):
     ddl = ("CREATE EVENT TRIGGER fixture_event_trigger ON ddl_command_end WHEN TAG IN ('CREATE VIEW')"
            " EXECUTE FUNCTION canonical.fixture_event_trigger()")
 
+    def test_shared_trigger_function_without_event_trigger_allows_capture(self):
+        self.sql("DROP EVENT TRIGGER fixture_event_trigger")
+        self.addCleanup(self.sql, self.ddl)
+        with self._prepared_source() as (cfg, server, record, reader, _, anchor_dsn, hit):
+            self.sql(self.shared_ddl, dsn=anchor_dsn)
+            self._capture(server, record, reader, anchor_dsn, hit)
+            self.assertTrue((Path(cfg.data_dir).parent / record["image"]).is_file())
+            server.require_clean_image_source()
+
 
 class ImageDestroyedKeyCase(_ImageCaptureFixture):
     @classmethod
@@ -654,9 +725,52 @@ class ImageFileSettingsCase(unittest.TestCase):
             self.assertNotEqual(assigned, baseline)
             path.write_text(original + "\nLOCK_TIMEOUT = '100ms'\nlock_timeout = '500ms'\n")
             self.assertEqual(upgrade_roles.role_database_digest(conn, cfg), assigned)
+            path.write_text(original + "\nmax_connections = 101\n")
+            self.assertNotEqual(conn.execute("SHOW max_connections").fetchone(), ("101",))
+            self.assertNotEqual(upgrade_roles.role_database_digest(conn, cfg), baseline)
             for invalid in ("lock_timeout = 'invalid'", "max_connections = 'invalid'",
                             "upms_unknown_setting = on", "broken syntax starts here"):
                 with self.subTest(invalid=invalid):
                     path.write_text(original + "\n" + invalid + "\n")
                     with self.assertRaisesRegex(ValueError, "invalid server configuration"):
                         upgrade_roles.role_database_digest(conn, cfg)
+
+    def test_non_postmaster_error_refuses_even_if_startup_parser_accepts(self):
+        cluster = Cluster().start()
+        self.addCleanup(cluster.stop)
+        cfg = SimpleNamespace(pg_bin=PG_BIN)
+        path = Path(cluster.data) / "postgresql.auto.conf"
+        path.write_text(path.read_text() + "\ndefault_text_search_config = 'pg_catalog.upms_fixture_missing'\n")
+        with psycopg.connect(cluster.conninfo()) as conn:
+            conn.execute("SET TRANSACTION READ ONLY")
+            self.assertEqual(conn.execute(
+                "SELECT f.error, s.context FROM pg_catalog.pg_file_settings f"
+                " JOIN pg_catalog.pg_settings s USING (name) WHERE f.name = 'default_text_search_config'"
+                " ORDER BY f.seqno DESC LIMIT 1").fetchone(), ("setting could not be applied", "user"))
+            with self.assertRaisesRegex(ValueError, "invalid server configuration"):
+                upgrade_roles.role_database_digest(conn, cfg)
+
+    def test_specific_postmaster_error_refuses_even_if_startup_parser_accepts(self):
+        cluster = Cluster().start()
+        self.addCleanup(cluster.stop)
+        cfg = SimpleNamespace(pg_bin=PG_BIN)
+        path = Path(cluster.data) / "postgresql.auto.conf"
+        path.write_text(path.read_text() + "\nmax_connections = 101\n")
+        with psycopg.connect(cluster.conninfo()) as conn:
+            conn.execute("SET TRANSACTION READ ONLY")
+            execute = conn.execute
+
+            def report_specific_error(query, *args, **kwargs):
+                result = execute(query, *args, **kwargs)
+                if "pg_catalog.pg_file_settings f" in query:
+                    rows = result.fetchall()
+                    row = ("max_connections", "101", "setting could not be applied", "postmaster")
+                    self.assertIn(row, rows)
+                    # Supply a specific view error while leaving the parser's file input valid.
+                    rows[rows.index(row)] = (row[0], row[1], "synthetic specific error", row[3])
+                    return mock.Mock(fetchall=mock.Mock(return_value=rows))
+                return result
+
+            with mock.patch.object(conn, "execute", side_effect=report_specific_error), \
+                    self.assertRaisesRegex(ValueError, "invalid server configuration"):
+                upgrade_roles.role_database_digest(conn, cfg)
