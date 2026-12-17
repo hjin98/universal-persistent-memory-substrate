@@ -110,6 +110,10 @@ def evidence(state, omit=None, *, lock=None):
     scopes = tuple((slot.role, gen.number, incidents.get((slot.role, gen.number), ""))
                    for slot in state.scratches for gen in slot.generations)
     attestations, nonces, request_ids = evidence_values(p, serial, omit, scopes, state.policy_incident)
+    head = phase(state)
+    if head is not None:
+        attestations = tuple(replace(item, attempt=head.attempt) if item.check == p.Check.ABANDON else item
+                             for item in attestations)
     selection = fact(state, "selected")
     write = fact(state, "migration_write")
     preparation = fact(state, "prepared") if write is not None or selection is not None else None
@@ -586,6 +590,173 @@ def command_intents(state):
                 yield action, role, None
 
 
+# Independent of the model's lookup. These are the rows actually emitted by
+# the transitions, including a pending selection and the two armed owner lines.
+RECORDED_CHECKS_BY_ROW = {
+    "enrolled": "FIRST",
+    "reader_authorized": "READER",
+    "image": "IMAGE",
+    "migration_write": "WRITE",
+    "retain_original": "RETAIN",
+    "exchange": "EXCHANGE",
+    "rescission": "ABANDON",
+    "scratch_paths_removed": "REMOVE",
+    "owner_disposition": "DISPOSE",
+    "image_retired": "IMAGE_GONE",
+    "accounted": "ACCOUNT",
+    "released": "RELEASE",
+    "de_enrolled": "TERMINAL",
+    "policy_taint_observed": "POLICY",
+    "re_registration": "REREGISTER",
+}
+UNRECORDED_CHECKS = {
+    "PREPARE": "a fresh stopped-source, locks and capacity preflight; the row stores allocation bindings",
+    "OWNER_CLOSE": "a current owner lock and mapping recheck; the manifest stores request identity",
+    "CLOSE_RESULT": "a current close attribution; the completion stores the exact request and boot",
+    "FORENSIC_GUARD": "a current guard check; the plan pins it through apply, and no row stores it",
+}
+
+
+def recorded_check_types(state, role, generation, incident):
+    current = phase(state)
+    local = [row for row in rows(state) if row.attempt == 0 or current and row.attempt == current.attempt]
+    if state.container.phase_intent is not None:
+        local.append(state.container.phase_intent)
+    if state.policy_log is not None:
+        local.extend(state.policy_log.records)
+    names = {RECORDED_CHECKS_BY_ROW[row.kind] for row in local
+             if row.kind in RECORDED_CHECKS_BY_ROW
+             and (row.kind not in ("scratch_paths_removed", "owner_disposition")
+                  or row.data[:2] == (role, generation))
+             and (row.kind != "policy_taint_observed" or row.data[0] == incident)}
+    names.update(p.Check(row.data[0]).name for row in local if row.kind == "selected")
+    if state.enrollment is not None:
+        names.add("FIRST")
+    if any(entry[1:3] == (role, generation) and entry[-2] == incident
+           for entry in state.owner_dispositions):
+        names.add("DISPOSE")
+    if state.replacement_authorization is not None:
+        names.add("REREGISTER")
+    return names
+
+
+def sweep_proof_substitutions(state, counts):
+    consulted = set()
+    recorded_by_scope = {}
+    raw_proof = p._proof
+
+    def trace(observed, item, check, role=None, generation=None, incident="", **kwargs):
+        consulted.add((check.name, role, generation, incident))
+        return raw_proof(observed, item, check, role, generation, incident, **kwargs)
+
+    def compare(call, item, label):
+        consulted.clear()
+        p._proof = trace
+        try:
+            matching = call(item)
+        except p.Refused:
+            matching = None
+        finally:
+            p._proof = raw_proof
+        for name in sorted({entry[0] for entry in consulted}):
+            check_type = p.Check[name]
+            counts["consulted", name] += 1
+            other = replace(item, attestations=tuple(
+                replace(proof, digest="different:" + proof.digest) if proof.check == check_type else proof
+                for proof in item.attestations))
+            changed = admitted(call, other)
+            scopes = [entry[1:] for entry in consulted if entry[0] == name]
+            for scope in scopes:
+                if scope not in recorded_by_scope:
+                    recorded_by_scope[scope] = recorded_check_types(state, *scope)
+            if not any(name in recorded_by_scope[scope] for scope in scopes):
+                continue
+            without = replace(item, attestations=tuple(
+                proof for proof in item.attestations if proof.check != check_type))
+            omitted = admitted(call, without)
+            case = f"{item.lifecycle_lock.value}/{label}/{name}"
+            check(not advances(changed) or advances(matching),
+                  "recorded digest substitute opened a held decision", state, case)
+            if signature(matching) == signature(omitted):
+                continue  # The effect does not depend on this consultation.
+            check(signature(changed) != signature(matching), "recorded digest substitute admitted", state, case)
+            step = matching.step if isinstance(matching, p.Decision) else matching
+            counts["blocked", name, step.operation.value if isinstance(step, p.Step) else label] += 1
+            if isinstance(step, p.Step) and step.actor == actor:
+                opened = (directory(step.role, p._slot(state, step.role).opening[0])
+                          if step.operation == p.Operation.OPEN_MAPPING else None)
+                accepted = admitted(lambda observation: p.apply(
+                    state, step, actor=actor, opened=opened, evidence=observation), other)
+                check(accepted is None, "recorded digest substitute applied", state, case)
+                counts["apply blocked", name, step.operation.value] += 1
+
+    def admitted(call, observation):
+        try:
+            return call(observation)
+        except p.Refused:
+            return None
+
+    def advances(result):
+        return result.outcome != p.Outcome.HOLD if isinstance(result, p.Decision) else bool(result)
+
+    def signature(result):
+        if isinstance(result, p.Decision):
+            return result.outcome, result.reason, result.step.operation if result.step else None
+        if isinstance(result, p.Step):
+            return result.operation
+        return result
+
+    for lock, actor in ((p.LockMode.SHARED, p.Actor.SUPERVISOR),
+                        (p.LockMode.EXCLUSIVE, p.Actor.OWNER_TOOL)):
+        item = evidence(state, lock=lock)
+        compare(lambda observation: p.reconcile(state, observation), item, "reconcile")
+        compare(lambda observation: p.may_serve(state, observation), item, "may_serve")
+        for action, role, generation in command_intents(state):
+            if (action.value in OWNER_ACTIONS) != (actor == p.Actor.OWNER_TOOL):
+                continue
+            compare(lambda observation: p.begin(state, action, observation, actor=actor,
+                                                role=role, generation=generation), item, action.name)
+    counts["states"] += 1
+
+
+def proof_sweep_paths():
+    """Replay each principal selection route with one permitted scratch ordering."""
+    for choice in (p.Action.ABANDON, p.Action.FORWARD, p.Action.CORRECTED):
+        state = owner_selected()
+
+        def advance(action, role=None, *, reconcile=True):
+            nonlocal state
+            yield state
+            state = act(state, action, role)
+            while reconcile and (decision := classify(state)).step is not None:
+                yield state
+                state = assert_edge(state, decision.step)
+
+        for action in (p.Action.AUTHORIZE, p.Action.ENROLL, p.Action.PREPARE,
+                       p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE):
+            yield from advance(action)
+        if choice != p.Action.ABANDON:
+            for action in (p.Action.START, p.Action.WRITE):
+                yield from advance(action)
+        if choice == p.Action.CORRECTED:
+            yield from advance(p.Action.RETAIN_ORIGINAL)
+            yield state  # Retention settled and the external move has not occurred.
+            state = swap(state)
+            yield from advance(p.Action.EXCHANGE)
+        yield from advance(choice)
+        for role in p.PROFILE_SCRATCH:
+            for action in (p.Action.REMOVE_PATHS, p.Action.REQUEST):
+                yield from advance(action, role)
+            yield from advance(p.Action.CLOSE, role, reconcile=False)
+            yield from advance(p.Action.CLOSE, role)
+            yield from advance(p.Action.ADOPT, role)
+        for action in (p.Action.RETIRE_IMAGE, p.Action.SEAL, p.Action.ACCOUNT, p.Action.RELEASE):
+            yield from advance(action)
+        if choice != p.Action.CORRECTED:  # Retained custody prevents de-enrollment.
+            yield from advance(p.Action.DEENROLL)
+        yield state
+
+
 def planned_commands(state):
     for action, role, generation in command_intents(state):
         try:
@@ -995,6 +1166,7 @@ class Exploration:
         self.incident_cut_states = set()
         self.unknown_decision_changes = defaultdict(list)
         self.round_11d_decision_changes = defaultdict(list)
+        self.proof_sweep = Counter()
         self.absence_admissions = defaultdict(list)
         self.owner_admitted = Counter()
         self.policy_eligible = 0
@@ -1319,6 +1491,8 @@ class Exploration:
         for state, parent, via in nodes:
             here = index[state]
             decision = classify(state)
+            if start.resume_interrupted_nonce_registration:
+                sweep_proof_substitutions(state, self.proof_sweep)
             self.probe(state, decision, depth=1, origin="principal")
             if phase(state) and phase(state).kind == "selected" and closed_roles(state) == set(p.PROFILE_SCRATCH):
                 order = tuple(row.data[0] if row.kind == "scratch_paths_removed" else "image"
@@ -1389,6 +1563,10 @@ class Exploration:
                                + ", ".join(f"{kind} {count}" for kind, count in sorted(rollback_results.items()))
                                + " |\n")
         self.counts["principal states"] = len(nodes)
+        if start.resume_interrupted_nonce_registration:
+            check(self.proof_sweep["states"] == len(nodes), "proof sweep visits every principal state", start)
+            print(f"round 11g full principal proof sweep {dict(self.proof_sweep)}", flush=True)
+            self.counts["proof sweep principal states"] = self.proof_sweep["states"]
         # Round 11b principal parents, including both rescindable prefixes of
         # the second preparation, whose RESCIND edges the schedule omits.
         check(self.absence_admissions == {
@@ -1500,6 +1678,12 @@ class Exploration:
             for (old, new), ordinals in sorted(self.round_11d_decision_changes.items()):
                 self.out.write(f"| {' / '.join(map(str, old))} | {' / '.join(map(str, new))} | "
                                f"{len(ordinals)} | {', '.join(ordinal_ranges(ordinals))} |\n")
+            self.out.write("\n## Round 11g repairs\n\n"
+                           f"The recorded proof substitution sweep visits all {self.proof_sweep['states']:,} "
+                           "numbered states under shared and exclusive lifecycle acquisition. "
+                           "The sweep tests reconcile, serving and explicit commands and retries "
+                           "matching planned effects with the substituted proof at apply. "
+                           "The round 11 evidence lists the unrecorded checks and recovery cuts.\n")
             self.out.write("\n| Executable | SHA-256 |\n|---|---|\n")
             for path in (Path(p.__file__), Path(__file__), Path(__file__).with_name("test_gateb_host.py")):
                 self.out.write(f"| `{path.name}` | `{sha256(path.read_bytes()).hexdigest()}` |\n")
@@ -1546,6 +1730,67 @@ class TestGateBProtocol(unittest.TestCase):
         rolled = p.rollback_ledger_document(written, ledger=started.ledger, policy_log=started.policy_log)
         self.assert_refused(rolled, p.Action.WRITE, p.Action.FORWARD)
 
+    def test_recorded_proof_substitution_sweep(self):
+        self.assertEqual(set(p.Check.__members__), set(UNRECORDED_CHECKS)
+                         | set(RECORDED_CHECKS_BY_ROW.values()) | {"FORWARD", "CORRECTED"})
+        counts = Counter()
+        for state in dict.fromkeys(proof_sweep_paths()):
+            sweep_proof_substitutions(state, counts)
+        for check, operation in (
+            ("IMAGE", "publish_phase_intent"), ("IMAGE", "append_phase_intent"),
+            ("IMAGE", "project_migration_started_authority"), ("IMAGE", "first_migration_write"),
+            ("RETAIN", "project_retained_original_intent"), ("RETAIN", "settle_retained_original_intent"),
+            ("RETAIN", "attest_slot_exchange"), ("RELEASE", "project_released_authority"),
+            ("RELEASE", "settle_released"), ("RELEASE", "clear_released_journal"),
+            ("RELEASE", "clear_released_stage_marker"), ("RELEASE", "admit_ordinary_entry"),
+            ("RELEASE", "prepared"), ("RELEASE", "de_enrollment"), ("FIRST", "activate_enrollment"),
+        ):
+            self.assertGreater(counts["apply blocked", check, operation], 0, (check, operation))
+        self.assertGreater(counts["blocked", "RELEASE", "may_serve"], 0)
+        print(f"round 11g representative proof sweep {dict(counts)}", flush=True)
+
+    def test_recorded_proofs_recover_after_crash_and_restart(self):
+        required = {
+            "activate_enrollment", "project_migration_started_authority",
+            "project_retained_original_intent", "settle_retained_original_intent",
+            "settle_released", "clear_released_journal", "clear_released_stage_marker",
+        }
+        witnessed = Counter()
+        for state in dict.fromkeys(proof_sweep_paths()):
+            step = classify(state).step
+            if step is None:
+                continue
+            operation = step.operation.value
+            if operation not in required and not (
+                operation == "append_phase_intent" and state.container.phase_intent.kind == p.Phase.STARTED
+            ):
+                continue
+            for event, replay in (("crash", p.process_crash(state)), ("restart", p.host_restart(state, 1))):
+                for _ in range(EXIT_RECONCILIATION):
+                    current = classify(replay).step
+                    if current is not None:
+                        replay = assert_edge(replay, current)
+                        if current.operation == step.operation:
+                            witnessed[event, operation] += 1
+                            break
+                    else:
+                        # Restart closes the old scratch mappings. Retention
+                        # still needs the separately authorized dispositions.
+                        disposition = next((command for command in planned_commands(replay)
+                                            if command.operation == p.Operation.OWNER_DISPOSES_UNAVAILABLE_SCRATCH),
+                                           None)
+                        if disposition is None:
+                            break
+                        replay = assert_edge(replay, disposition)
+                else:
+                    self.fail(f"replay exceeded the reconciliation bound at {event}/{operation}")
+                self.assertIsNotNone(current, f"{event}/{operation} ended at {classify(replay).reason}")
+                self.assertEqual(current.operation, step.operation, event)
+        for event in ("crash", "restart"):
+            self.assertEqual({operation for found, operation in witnessed if found == event},
+                             required | {"append_phase_intent"})
+        print(f"round 11g matching-proof recovery {dict(witnessed)}", flush=True)
+
     def test_phase_intent_exact_tail_and_current_proof(self):
         prepared = prepare(enroll(owner_selected()))
         for action in (p.Action.INVENTORY, p.Action.READER):
@@ -1581,7 +1826,7 @@ class TestGateBProtocol(unittest.TestCase):
         changed = replace(current, attestations=tuple(
             replace(item, digest=different) if item.check == p.Check.ABANDON else item
             for item in current.attestations))
-        self.assertEqual(p._proof(pending, changed, p.Check.ABANDON), different)
+        self.assertEqual(p._proof(pending, changed, p.Check.ABANDON, attempt=phase(pending).attempt), different)
         step = p.reconcile(pending, current).step
         self.assertEqual(step.operation, p.Operation.APPEND_PHASE_INTENT)
         decision = p.reconcile(pending, changed)
@@ -1600,6 +1845,12 @@ class TestGateBProtocol(unittest.TestCase):
         check = p.Check.ABANDON
         digest = "c" * 64
         current = with_proof_digest(evidence(prepared), check, digest)
+        for wrong_attempt in (None, earlier.attempt):
+            replay = replace(current, attestations=tuple(
+                replace(item, attempt=wrong_attempt) if item.check == check else item
+                for item in current.attestations))
+            with self.assertRaisesRegex(p.Refused, "current_proof_required"):
+                p.begin(prepared, p.Action.ABANDON, replay, actor=actor)
         publish = p.begin(prepared, p.Action.ABANDON, current, actor=actor)
         observed = p.apply(prepared, publish, actor=actor, evidence=current)
         intent = observed.container.phase_intent
@@ -1619,6 +1870,12 @@ class TestGateBProtocol(unittest.TestCase):
                 ("matching", current),
                 ("different", with_proof_digest(current, check, "f" * 64)),
                 ("earlier attempt digest", with_proof_digest(current, check, earlier.data[-1])),
+                ("same digest, earlier attempt", replace(current, attestations=tuple(
+                    replace(item, attempt=earlier.attempt) if item.check == check else item
+                    for item in current.attestations))),
+                ("same digest, no attempt", replace(current, attestations=tuple(
+                    replace(item, attempt=None) if item.check == check else item
+                    for item in current.attestations))),
                 ("omitted", evidence(observed, omit=check)),
             ):
                 case = f"{operation.value}/{variant}"
@@ -3100,9 +3357,9 @@ class TestGateBProtocol(unittest.TestCase):
                 self.assertIn(old, source)
                 changed = source.replace(old, new, 1)
                 if name == "release_accepts_image_recheck":
-                    raw = "_release_projection_proved(state, evidence, head)"
+                    raw = "release and not _release_projection_proved(state, evidence, head)"
                     self.assertIn(raw, changed)
-                    changed = changed.replace(raw, new, 1)
+                    changed = changed.replace(raw, "release and not _has(state, evidence, Check.IMAGE)", 1)
                 module = types.ModuleType("_gateb_counterfactual")
                 sys.modules[module.__name__] = module
                 try:
@@ -3113,6 +3370,8 @@ class TestGateBProtocol(unittest.TestCase):
                         continue
                     with self.assertRaises((Counterexample, AssertionError)) as caught:
                         mutation_probe(self, scenario)
+                    if scenario == "recorded_proof_sweep":
+                        self.assertIn("recorded digest substitute", str(caught.exception))
                     print(f"mutation {name} {sha256(changed.encode()).hexdigest()} caught "
                           f"{str(caught.exception).splitlines()[0]}", flush=True)
                 finally:
@@ -3264,6 +3523,7 @@ ROUND_11_PROBES = {
     "selection_proof_identity": "test_phase_intent_selection_proof_identity",
     "abandon_projection_proof": "test_abandon_proof_at_append_and_projection",
     "begin_scoped_selection": "test_begin_records_scoped_selection_proof",
+    "recorded_proof_sweep": "test_recorded_proof_substitution_sweep",
     "release_projection_proofs": "test_release_and_terminal_projection_proof_identity",
     "intent_command_refusal": "test_phase_intent_refuses_bound_owner_disposition",
     "intent_prefix": "test_phase_intent_older_ledger_prefix_holds",
@@ -3278,15 +3538,29 @@ ROUND_11_PROBES = {
 }
 
 MUTATIONS = (
+    ("image_ignores_recorded_digest", "recorded_proof_sweep",
+     '    Check.IMAGE: ("image", -1),\n', ''),
+    ("retain_ignores_recorded_digest", "recorded_proof_sweep",
+     '    Check.RETAIN: ("retain_original", -1),\n', ''),
+    ("projected_release_ignores_recorded_digest", "recorded_proof_sweep",
+     "        if not _has(state, evidence, Check.RELEASE, allocation=release_aid):",
+     "        if not _proof(state, evidence, Check.RELEASE, allocation=release_aid):"),
+    ("first_ignores_recorded_digest", "recorded_proof_sweep",
+     '        if rows and rows[0].kind == "enrolled":\n            return rows[0].data[-1]',
+     '        if rows and rows[0].kind == "enrolled":\n            return None'),
+    ("apply_ignores_recorded_digest", "recorded_proof_sweep",
+     "        for proof in step.recorded_proofs:", "        for proof in ():"),
+    ("abandon_ignores_attempt", "abandon_projection_proof",
+     "                 and item.attempt == attempt\n", ""),
     ("begin_records_unscoped_selection_proof", "begin_scoped_selection",
-     "        proof = _proof(state, evidence, check, selection=scope)",
-     "        proof = _proof(state, evidence, check)"),
+     "        proof = _checked_proof(state, evidence, check, selection=scope)",
+     "        proof = _checked_proof(state, evidence, check)"),
     ("raw_abandon_accepts_different_digest", "abandon_projection_proof",
      "        elif head.kind == Phase.SELECTED and not _phase_intent_proved(state, evidence):",
-     "        elif head.kind == Phase.SELECTED and not _has(state, evidence, Check.ABANDON):"),
+     "        elif head.kind == Phase.SELECTED and not _proof(state, evidence, Check.ABANDON, attempt=head.attempt):"),
     ("raw_abandon_accepts_omitted_digest", "abandon_projection_proof",
      "        elif head.kind == Phase.SELECTED and not _phase_intent_proved(state, evidence):",
-     "        elif head.kind == Phase.SELECTED and _has(state, evidence, Check.ABANDON)"
+     "        elif head.kind == Phase.SELECTED and _proof(state, evidence, Check.ABANDON, attempt=head.attempt)"
      " and not _phase_intent_proved(state, evidence):"),
     ("pending_abandon_accepts_omitted_digest", "abandon_projection_proof",
      "        proved = _phase_intent_proved(state, evidence)",
@@ -3299,23 +3573,23 @@ MUTATIONS = (
     ("raw_abandon_ignores_withdrawal_at_apply", "abandon_projection_proof",
      '        _require(_phase_intent_proved(state, evidence), "selection_revalidation_required")', "        pass"),
     ("raw_release_accepts_different_proof", "release_projection_proofs",
-     "    return _proof_matches(state, evidence, Check.RELEASE, digest, allocation=allocation)",
-     "    return _has(state, evidence, Check.RELEASE, allocation=allocation)"),
+     "    return _has(state, evidence, Check.RELEASE, allocation=row.data[-1])",
+     "    return bool(_proof(state, evidence, Check.RELEASE, allocation=row.data[-1]))"),
     ("raw_terminal_accepts_different_proof", "release_projection_proofs",
-     "        if not _proof_matches(state, evidence, Check.TERMINAL, head.data[-1]):",
-     "        if not _has(state, evidence, Check.TERMINAL):"),
+     "        if not _has(state, evidence, Check.TERMINAL):",
+     "        if not _proof(state, evidence, Check.TERMINAL):"),
     ("raw_release_ignores_withdrawal_at_apply", "release_projection_proofs",
      '        _require(_release_projection_proved(state, evidence, effective_phase(state)),\n'
      '                 "release_revalidation_required")', "        pass"),
     ("raw_terminal_ignores_withdrawal_at_apply", "release_projection_proofs",
-     '        _require(head is not None and _proof_matches(state, evidence, Check.TERMINAL, head.data[-1]),\n'
+     '        _require(head is not None and _has(state, evidence, Check.TERMINAL),\n'
      '                 "de_enrollment_proof_required")', "        pass"),
     ("written_selection_accepts_different_digest", "written_selection_proofs",
-     "    if not current or current != result:",
-     "    if not current:"),
+     "    current = _checked_proof(state, evidence, check, selection=scope)",
+     "    current = _proof(state, evidence, check, selection=scope)"),
     ("written_selection_accepts_omitted_digest", "written_selection_proofs",
-     "    current = _proof(state, evidence, check, selection=scope)",
-     "    current = _proof(state, evidence, check, selection=scope) or result"),
+     "    current = _checked_proof(state, evidence, check, selection=scope)",
+     "    current = _checked_proof(state, evidence, check, selection=scope) or row.data[-1]"),
     ("raw_written_projection_accepts_different_digest", "written_selection_proofs",
      "            if not proofs:\n                return _hold(\"selection_revalidation_required\")",
      "            scope = _selection_scope(history, Check(head.data[0]), head.data[1], head.attempt, head.data[2])\n"
@@ -3342,20 +3616,20 @@ MUTATIONS = (
      '        _require(step.operation == Operation.PROJECT_SELECTED_AUTHORITY\n'
      '                 or (bool(proofs) and proofs == step.selection_proofs), reason)'),
     ("corrected_ignores_exchange_proof", "written_selection_proofs",
-     "    move = _proof(state, evidence, Check.EXCHANGE, selection=scope)",
+     "    move = _checked_proof(state, evidence, Check.EXCHANGE, selection=scope)",
      "    move = exchange.data[-1]"),
     ("corrected_ignores_retained_original_proof", "written_selection_proofs",
-     "    original = _proof(state, evidence, Check.RETAIN, selection=scope)",
+     "    original = _checked_proof(state, evidence, Check.RETAIN, selection=scope)",
      "    original = retained.data[-1]"),
     ("corrected_ignores_forensic_guard_proof", "written_selection_proofs",
-     "    guard = _proof(state, evidence, Check.FORENSIC_GUARD, selection=scope)",
-     '    guard = _proof(state, evidence, Check.FORENSIC_GUARD, selection=scope) or "unchecked"'),
+     "    guard = _checked_proof(state, evidence, Check.FORENSIC_GUARD, selection=scope)",
+     '    guard = _checked_proof(state, evidence, Check.FORENSIC_GUARD, selection=scope) or "unchecked"'),
     ("corrected_allows_changed_guard_at_apply", "written_selection_proofs",
      '        _require(bool(proofs) and proofs == step.selection_proofs, reason)',
      '        _require(bool(proofs) and proofs[:3] == step.selection_proofs[:3], reason)'),
     ("accept_different_selection_proof", "selection_proof_identity",
-     "return _proof_matches(state, evidence, Check(intent.data[0]), intent.data[-1])",
-     "return _has(state, evidence, Check(intent.data[0]))"),
+     "return _has(state, evidence, Check(intent.data[0]))",
+     "return bool(_proof(state, evidence, Check(intent.data[0]), attempt=intent.attempt))"),
     ("allow_commands_during_intent", "intent_command_refusal",
      '    _require(state.container.phase_intent is None or action == Action.RESOLVE_UNBOUND,\n'
      '             "protocol_not_settled")\n', ""),

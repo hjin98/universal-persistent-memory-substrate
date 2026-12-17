@@ -12266,7 +12266,7 @@ Three scratch roles under SSDP 7.2.1. Numbered rows form the principal schedule.
 | I450 | owner_tool/publish_readiness → proceed/settled_protocol_state | admit_ordinary_entry |
 | I451 | owner_tool/record_restart_retirement/scratch:verify → owner_tool/record_restart_retirement/scratch:decompress → owner_tool/record_restart_retirement/scratch:diag → owner_tool/reserve_generation/scratch:verify → owner_tool/record_open_intent/scratch:verify → owner_tool/open_mapping/scratch:verify → owner_tool/publish_generation/scratch:verify → owner_tool/reserve_generation/scratch:decompress → owner_tool/record_open_intent/scratch:decompress → owner_tool/open_mapping/scratch:decompress → owner_tool/publish_generation/scratch:decompress → owner_tool/reserve_generation/scratch:diag → owner_tool/record_open_intent/scratch:diag → owner_tool/open_mapping/scratch:diag → owner_tool/publish_generation/scratch:diag → owner_tool/publish_readiness → proceed/settled_protocol_state | admit_ordinary_entry |
 
-command probes 2,781,067, command attestation omissions 25,408, endpoints with bounded exit 34,456, longest exit in explicit/environment edges 6, depth-1 endpoints 21,372, incident commands admitted 30,413, first-write admission pairs 47,220, principal owner admission comparisons 11,805, incident traces 154,326, depth-2 endpoints 131,435, incident recovery visits 405,472, first-command suffix traces 10,219, continuation attestation omissions 5,376, principal restart placements 11,805, lone ledger rollback placements 360,131, other process crash placements 58, process crashes losing sync knowledge 36, principal states 11,805, role orders with image placement 24, endpoint/depth/cause tuples including principal 152,807, distinct endpoint/cause pairs including principal 150,506.
+command probes 2,781,067, command attestation omissions 25,408, endpoints with bounded exit 34,456, longest exit in explicit/environment edges 6, depth-1 endpoints 21,372, incident commands admitted 30,413, first-write admission pairs 47,220, principal owner admission comparisons 11,805, incident traces 154,326, depth-2 endpoints 131,435, incident recovery visits 405,472, first-command suffix traces 10,219, continuation attestation omissions 5,376, principal restart placements 11,805, lone ledger rollback placements 360,131, other process crash placements 58, process crashes losing sync knowledge 36, principal states 11,805, proof sweep principal states 11,805, role orders with image placement 24, endpoint/depth/cause tuples including principal 152,807, distinct endpoint/cause pairs including principal 150,506.
 
 | Hold exception | Kind | Endpoint visits | Rationale |
 |---|---|---:|---|
@@ -12573,8 +12573,12 @@ Forward and corrected intents already carry WRITE authorization. Their exact app
 | hold / migration_write_observation_unknown / False | continue / append_phase_intent / False | 4 | 216, 374, 451, 651 |
 | hold / migration_write_observation_unknown / False | continue / project_selected_authority / False | 4 | 255, 426, 506, 711 |
 
+## Round 11g repairs
+
+The recorded proof substitution sweep visits all 11,805 numbered states under shared and exclusive lifecycle acquisition. The sweep tests reconcile, serving and explicit commands and retries matching planned effects with the substituted proof at apply. The round 11 evidence lists the unrecorded checks and recovery cuts.
+
 | Executable | SHA-256 |
 |---|---|
-| `gateb_protocol.py` | `cf730b32ee7cea48b48c0e2c186e8908cb61b54561c27047fe621ecd569037d1` |
-| `test_gateb_protocol.py` | `94f134d81f755297307de6cffb10ffb5d549fe20364aed1742482770f3c37243` |
-| `test_gateb_host.py` | `227050ea98e847c6ca136d05983425dca4df0356691d5050606a579a52f5eb72` |
+| `gateb_protocol.py` | `e98793bed41b06fd72a05b7e9d0f72f0a7a07b5608a11d2f7f0f622150c6be18` |
+| `test_gateb_protocol.py` | `0f3c31b7805336aa1c247e5bf064f69c3db7ff15f89da386ae3b2f9968361e6e` |
+| `test_gateb_host.py` | `3193369256898a0506b3bfb7671577cc2bcd00753af7427ee3597e898ddcbad8` |

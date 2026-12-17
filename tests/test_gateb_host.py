@@ -1386,8 +1386,19 @@ class OwnerTool(unittest.TestCase):
         state = fixture.settle(state)
         # Use the same fixture pins for a separate, model-only written selection.
         written = state
-        for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE, p.Action.START, p.Action.WRITE):
+        for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE):
             written = fixture.settle(fixture.act(written, action))
+        started = fixture.append_decision(written, p.Action.START)
+        projection = fixture.classify(started).step
+        substitute = fixture.with_proof_digest(fixture.evidence(started), p.Check.IMAGE, "f" * 64)
+        self.assertEqual(p.reconcile(started, substitute).reason, "image_revalidation_required")
+        with self.assertRaisesRegex(p.Refused, "recorded_proof_revalidation_required"):
+            p.apply(started, projection, actor=p.Actor.SUPERVISOR, evidence=substitute)
+        started = fixture.settle(started)
+        substitute = fixture.with_proof_digest(fixture.evidence(started), p.Check.IMAGE, "f" * 64)
+        with self.assertRaisesRegex(p.Refused, "image_revalidation_required"):
+            p.begin(started, p.Action.WRITE, substitute, actor=p.Actor.SUPERVISOR)
+        written = fixture.settle(fixture.act(started, p.Action.WRITE))
         raw = fixture.append_decision(written, p.Action.FORWARD)
         projection = fixture.classify(raw).step
         self.assertEqual(projection.operation, p.Operation.PROJECT_SELECTED_AUTHORITY)

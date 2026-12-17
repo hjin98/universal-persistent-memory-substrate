@@ -8,6 +8,7 @@ the projections stand for the complete, exactly matching records.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from enum import Enum
 from functools import cached_property, lru_cache
@@ -394,6 +395,7 @@ class Attestation:
     incident: str = ""
     allocation: tuple | None = None
     selection: SelectionScope | None = None
+    attempt: int | None = None
 
 
 _OWNER_CHECKS = frozenset((Check.FIRST, Check.OWNER_CLOSE, Check.CLOSE_RESULT,
@@ -427,6 +429,7 @@ class Step:
     role: str | None = None
     lifecycle_session: str = ""
     selection_proofs: tuple[str, ...] = ()
+    recorded_proofs: tuple[Attestation, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -513,8 +516,14 @@ def apply(state: State, step: Step, *, actor: Actor,
                  "release_revalidation_required")
     elif step.operation == Operation.MARK_ENROLLMENT_TERMINAL:
         head = effective_phase(state)
-        _require(head is not None and _proof_matches(state, evidence, Check.TERMINAL, head.data[-1]),
+        _require(head is not None and _has(state, evidence, Check.TERMINAL),
                  "de_enrollment_proof_required")
+    else:
+        for proof in step.recorded_proofs:
+            _require(_checked_proof(state, evidence, proof.check, proof.role, proof.generation,
+                                    proof.incident, allocation=proof.allocation,
+                                    selection=proof.selection) == proof.digest,
+                     "recorded_proof_revalidation_required")
     if step.operation == Operation.OPEN_MAPPING:
         slot = _slot(state, step.role)
         _require(slot.opening is not None and opened is not None
@@ -620,12 +629,13 @@ def _continue(state: State, operation: str, after: State | None,
 def _has(state: State, evidence: Evidence | None, check: Check,
          role: str | None = None, generation: int | None = None, incident: str = "",
          *, allocation: tuple | None = None) -> bool:
-    return bool(_proof(state, evidence, check, role, generation, incident, allocation=allocation))
+    return bool(_checked_proof(state, evidence, check, role, generation, incident, allocation=allocation))
 
 
 def _proof(state: State, evidence: Evidence | None, check: Check,
            role: str | None = None, generation: int | None = None, incident: str = "",
-           *, allocation: tuple | None = None, selection: SelectionScope | None = None) -> str:
+           *, allocation: tuple | None = None, selection: SelectionScope | None = None,
+           attempt: int | None = None) -> str:
     if evidence is None or evidence.state != state:
         return ""
     origin = Actor.OWNER_TOOL if check in _OWNER_CHECKS else Actor.SUPERVISOR
@@ -634,12 +644,108 @@ def _proof(state: State, evidence: Evidence | None, check: Check,
                  and type(item.generation) is type(generation)
                  and item.allocation == allocation
                  and item.selection == selection
+                 and item.attempt == attempt
                  and (item.role, item.generation, item.incident) == (role, generation, incident)), "")
 
 
-def _proof_matches(state: State, evidence: Evidence | None, check: Check, digest: str,
-                   *, allocation: tuple | None = None) -> bool:
-    return bool(digest) and _proof(state, evidence, check, allocation=allocation) == digest
+# Fields holding proof identities (as opposed to predecessor/record hashes).
+# Attempt-local rows are looked up in the effective attempt. Pending selections
+# already fix a proof before their ledger append.
+_RECORDED_PROOF_FIELDS = {
+    Check.IMAGE: ("image", -1),
+    Check.WRITE: ("migration_write", -1),
+    Check.ABANDON: (Phase.SELECTED, -1),
+    Check.FORWARD: (Phase.SELECTED, -1),
+    Check.CORRECTED: (Phase.SELECTED, -1),
+    Check.REMOVE: ("scratch_paths_removed", 3),
+    Check.DISPOSE: ("owner_disposition", -1),
+    Check.IMAGE_GONE: ("image_retired", -1),
+    Check.ACCOUNT: ("accounted", -1),
+    Check.RELEASE: (Phase.RELEASED, -2),
+    Check.TERMINAL: (Phase.DEENROLLED, -1),
+    Check.READER: ("reader_authorized", -1),
+    Check.EXCHANGE: ("exchange", -1),
+    Check.RETAIN: ("retain_original", -1),
+    Check.REREGISTER: ("re_registration", -1),
+}
+
+# Each planner collects its exact recorded-proof inputs for saved-step apply.
+_proof_use: ContextVar[list[Attestation] | None] = ContextVar("recorded_proof_use", default=None)
+
+
+def _recorded_proof(state: State, check: Check, role: str | None,
+                    generation: int | None, incident: str, allocation: tuple | None) -> str | None:
+    if check == Check.POLICY:
+        if state.policy_log is not None:
+            return next((row.data[2] for row in reversed(state.policy_log.records)
+                         if row.kind == "policy_taint_observed" and row.data[0] == incident), None)
+        return None
+    if state.ledger is None:
+        return None
+    rows = state.ledger.records
+    if check == Check.FIRST:
+        if rows and rows[0].kind == "enrolled":
+            return rows[0].data[-1]
+        return state.enrollment.authorization if state.enrollment is not None else None
+    if check not in _RECORDED_PROOF_FIELDS:
+        return None
+    history = _history(state.ledger)
+    kind, index = _RECORDED_PROOF_FIELDS[check]
+    row = history.scratch_fact(kind, role) if role is not None else history.fact(kind)
+    if kind == Phase.SELECTED:
+        intent = state.container.phase_intent
+        if intent is not None and intent.kind == kind:
+            row = intent
+        if row is not None and row.data[0] != check:
+            return None
+        if row is None and check == Check.ABANDON and history.canceled is not None:
+            return next(item.data[-1] for item in reversed(rows)
+                        if item.kind == "rescission" and item.data[0] == history.canceled.digest)
+    if check == Check.RELEASE and row is not None and row.data[-1] != allocation:
+        return None
+    if check == Check.REMOVE and row is not None and row.data[1] != generation:
+        return None
+    if check == Check.DISPOSE:
+        if row is not None and row.data[1] == generation and row.data[-2] == incident:
+            return row.data[index]
+        attempt = history.head.attempt if history.head else 0
+        return next((entry[-1] for entry in reversed(state.owner_dispositions)
+                     if entry[0] in (0, attempt) and entry[1:3] == (role, generation)
+                     and entry[-2] == incident), None)
+    if check == Check.REREGISTER and row is not None:
+        # A replacement at a new location needs a new authorization, even
+        # when the release and its attempt are the same.
+        bindings = {binding.role: binding for binding in _prepared(history, row.attempt).data[1]}
+        bindings.update((binding.role, binding) for binding in row.data[1])
+        if any(not _aid_location(_directory(state, role), bindings[role]) for role in PERSISTENT_ROLES):
+            return None
+    return row.data[index] if row is not None else None
+
+
+def _checked_proof(state: State, evidence: Evidence | None, check: Check,
+                   role: str | None = None, generation: int | None = None, incident: str = "",
+                   *, allocation: tuple | None = None, selection: SelectionScope | None = None) -> str:
+    attempt = None
+    if check == Check.ABANDON:
+        history = _history(state.ledger)
+        action_scope = history.canceled or history.head
+        if action_scope is None:
+            return ""
+        attempt = action_scope.attempt
+    digest = _proof(state, evidence, check, role, generation, incident, allocation=allocation,
+                    selection=selection, attempt=attempt)
+    if not digest:
+        return ""
+    recorded = _recorded_proof(state, check, role, generation, incident, allocation)
+    if recorded is not None:
+        if digest != recorded:
+            return ""
+        used = _proof_use.get()
+        if used is not None:
+            origin = Actor.OWNER_TOOL if check in _OWNER_CHECKS else Actor.SUPERVISOR
+            used.append(Attestation(check, origin, digest, role, generation, incident, allocation,
+                                    selection, attempt))
+    return digest
 
 
 def _slot(state: State, role: str | None) -> Scratch:
@@ -944,7 +1050,7 @@ def _policy_step(state: State, evidence: Evidence | None) -> Decision | None:
             return _hold("host_policy_continuity_unknown")
         return _continue(state, "record_policy_witness", _append(
             state, "policy_taint_observed", 0, state.policy_incident, state.policy_uncertain,
-            _proof(state, evidence, Check.POLICY, incident=state.policy_incident), policy=True))
+            _checked_proof(state, evidence, Check.POLICY, incident=state.policy_incident), policy=True))
     for role, number in state.policy_uncertain:
         slot = _slot(state, role)
         generation = _generation(slot, number)
@@ -1126,13 +1232,13 @@ def _selection_scope(history: History, check: Check, role: str, attempt: int,
 
 def _written_selection_proofs(state: State, evidence: Evidence | None, history: History,
                               row: Record) -> tuple[str, ...]:
-    kind, role, started_digest, result = row.data
+    kind, role, started_digest, _ = row.data
     check = Check(kind)
     scope = _selection_scope(history, check, role, row.attempt, started_digest)
     if scope is None:
         return ()
-    current = _proof(state, evidence, check, selection=scope)
-    if not current or current != result:
+    current = _checked_proof(state, evidence, check, selection=scope)
+    if not current:
         return ()
     if check == Check.FORWARD:
         return (current,)
@@ -1143,10 +1249,10 @@ def _written_selection_proofs(state: State, evidence: Evidence | None, history: 
             or exchange.data[0] != started_digest or retained.data[0] != started_digest
             or settled.data != (started_digest,) or state.container.retained_intent != row.attempt):
         return ()
-    move = _proof(state, evidence, Check.EXCHANGE, selection=scope)
-    original = _proof(state, evidence, Check.RETAIN, selection=scope)
-    guard = _proof(state, evidence, Check.FORENSIC_GUARD, selection=scope)
-    if not (move and move == exchange.data[-1] and original and original == retained.data[-1] and guard):
+    move = _checked_proof(state, evidence, Check.EXCHANGE, selection=scope)
+    original = _checked_proof(state, evidence, Check.RETAIN, selection=scope)
+    guard = _checked_proof(state, evidence, Check.FORENSIC_GUARD, selection=scope)
+    if not (move and original and guard):
         return ()
     return (current, move, original, guard)
 
@@ -1157,14 +1263,13 @@ def _phase_intent_proved(state: State, evidence: Evidence | None) -> bool:
         return False
     if intent.kind == Phase.STARTED:
         return _has(state, evidence, Check.IMAGE)
-    return _proof_matches(state, evidence, Check(intent.data[0]), intent.data[-1])
+    return _has(state, evidence, Check(intent.data[0]))
 
 
 def _release_projection_proved(state: State, evidence: Evidence | None, row: Record | None) -> bool:
     if row is None or row.kind != Phase.RELEASED:
         return False
-    _, _, digest, allocation = row.data
-    return _proof_matches(state, evidence, Check.RELEASE, digest, allocation=allocation)
+    return _has(state, evidence, Check.RELEASE, allocation=row.data[-1])
 
 
 def _complete_phase_intent(state: State, head: Record, evidence: Evidence) -> Decision:
@@ -1258,7 +1363,7 @@ def _projection(state: State, history: History, head: Record,
                 or container.authority != previous_digest or container.journal is not None
                 or container.stage_marker is not None):
             return _hold("de_enrollment_release_unverified")
-        if not _proof_matches(state, evidence, Check.TERMINAL, head.data[-1]):
+        if not _has(state, evidence, Check.TERMINAL):
             return _hold("de_enrollment_proof_required")
         assert state.enrollment is not None
         return _continue(state, "mark_enrollment_terminal", replace(
@@ -1516,7 +1621,18 @@ def _retirement(state: State, history: History, slot: Scratch, number: int,
 
 def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
     """Classify one locked observation and bind a supervisor effect to that acquisition."""
-    decision = _reconcile(state, evidence)
+    active = _proof_use.get()
+    if active is None:
+        used: list[Attestation] = []
+        token = _proof_use.set(used)
+        try:
+            decision = _reconcile(state, evidence)
+        finally:
+            _proof_use.reset(token)
+        if decision.step is not None and used:
+            decision = replace(decision, step=replace(decision.step, recorded_proofs=tuple(dict.fromkeys(used))))
+    else:
+        decision = _reconcile(state, evidence)
     if (decision.step is not None and decision.step.actor == Actor.SUPERVISOR
             and _lifecycle_held(state, evidence, Actor.SUPERVISOR)):
         return replace(decision, step=replace(decision.step, lifecycle_session=evidence.lifecycle_session))
@@ -1633,7 +1749,11 @@ def _reconcile(state: State, evidence: Evidence | None, *, rescinding: bool = Fa
         if waiting:
             return next((item for item in waiting if item.outcome == Outcome.HOLD), waiting[0])
     if not host_ready:
-        projection = _projection(state, history, head, evidence) if head is not None else None
+        token = _proof_use.set(None)
+        try:
+            projection = _projection(state, history, head, evidence) if head is not None else None
+        finally:
+            _proof_use.reset(token)
         if ((projection is None or projection.outcome == Outcome.CONTINUE
              or projection.reason.endswith(("_revalidation_required", "_proof_required")))
                 and all(_role_ready(slot) for slot in state.scratches)
@@ -1813,7 +1933,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         line = evidence.owner_line
         _require(line is not None and line.status == "pending" and bool(line.identity)
                  and line.instance == state.instance and line.ledger_path == state.ledger_path
-                 and line.authorization == _proof(state, evidence, Check.FIRST),
+                 and line.authorization == _checked_proof(state, evidence, Check.FIRST),
                  "positive_owner_authorization_required")
         return replace(state, enrollment=line)
 
@@ -1842,7 +1962,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                  "retired_unbound_taint_required")
         return replace(state, owner_dispositions=(*state.owner_dispositions,
                        (0, role, generation, True, "", "mapping-unavailable", incident,
-                        _proof(state, evidence, Check.DISPOSE, role, generation, incident))))
+                        _checked_proof(state, evidence, Check.DISPOSE, role, generation, incident))))
 
     _require(state.enrollment is not None and state.enrollment.status == "active",
              "active_enrollment_required")
@@ -1854,7 +1974,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                      Operation.PROJECT_PREPARED_AUTHORITY, Operation.PROJECT_PREPARED_JOURNAL),
                  "irreversible_or_unproved_preparation")
         return _append(state, "rescission", head.attempt, head.digest,
-                       _proof(state, evidence, Check.ABANDON))
+                       _checked_proof(state, evidence, Check.ABANDON))
 
     if action == Action.DISPOSE:
         slot = _slot(state, role)
@@ -1879,7 +1999,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         return replace(state, owner_dispositions=(*state.owner_dispositions, (
             head.attempt, role, number, item.tainted, request.digest if request else "",
             removal.digest if removal else "mapping-unavailable", incident,
-            _proof(state, evidence, Check.DISPOSE, role, number, incident))))
+            _checked_proof(state, evidence, Check.DISPOSE, role, number, incident))))
 
     if action in (Action.AUTHORIZE_REREGISTER, Action.REREGISTER):
         _require(decision.reason != "selected_live_allocation_unproved", "selected_live_allocation_unproved")
@@ -1907,7 +2027,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         if action == Action.AUTHORIZE_REREGISTER:
             _require(authorization is None or authorization[0] != scope,
                      "replacement_already_authorized")
-            return replace(state, replacement_authorization=(scope, _proof(state, evidence, Check.REREGISTER)))
+            return replace(state, replacement_authorization=(scope, _checked_proof(state, evidence, Check.REREGISTER)))
         _require(authorization is not None and authorization[0] == scope,
                  "owner_replacement_authorization_missing")
         for binding in _bindings(state, evidence, history, changed, reuse=False):
@@ -1923,8 +2043,9 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                      g.tainted and g.number not in _resolved(state, slot.role)
                      for slot in state.scratches for g in slot.generations),
                  "exact_synced_slot_move_required")
+        _require(_has(state, evidence, Check.RETAIN), "retained_original_revalidation_required")
         return _append(state, "exchange", head.attempt, head.digest,
-                       (("live", "stage"), ("stage", "live")), _proof(state, evidence, Check.EXCHANGE))
+                       (("live", "stage"), ("stage", "live")), _checked_proof(state, evidence, Check.EXCHANGE))
 
     if action == Action.CLOSE:
         settled = history.fact("selected_settled")
@@ -1964,23 +2085,24 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         reader = history.fact("reader_authorized")
         if action == Action.READER:
             _require(reader is None, "reader_already_authorized")
-            return _append(state, "reader_authorized", attempt, head.digest, _proof(state, evidence, Check.READER))
+            return _append(state, "reader_authorized", attempt, head.digest, _checked_proof(state, evidence, Check.READER))
         _require(reader is not None, "capture_reader_authorization_required")
         image = history.fact("image")
         if action == Action.IMAGE:
             _require(image is None, "image_already_bound")
-            return _append(state, "image", attempt, _proof(state, evidence, Check.IMAGE))
+            return _append(state, "image", attempt, _checked_proof(state, evidence, Check.IMAGE))
         _require(image is not None, "verified_image_required")
         return _publish_phase_intent(state, Phase.STARTED, attempt, image.digest)
     if action == Action.WRITE:
         _require(head.kind == Phase.STARTED and history.fact("migration_write") is None
                  and available, "first_write_preconditions_missing")
-        return _append(state, "migration_write", attempt, head.digest, _proof(state, evidence, Check.WRITE))
+        _require(_has(state, evidence, Check.IMAGE), "image_revalidation_required")
+        return _append(state, "migration_write", attempt, head.digest, _checked_proof(state, evidence, Check.WRITE))
     if action == Action.RETAIN_ORIGINAL:
         _require(head.kind == Phase.STARTED and history.fact("migration_write") is not None
                  and state.container.retained_intent is None and history.fact("retain_original") is None,
                  "failed_original_not_established")
-        return _append(state, "retain_original", attempt, head.digest, _proof(state, evidence, Check.RETAIN))
+        return _append(state, "retain_original", attempt, head.digest, _checked_proof(state, evidence, Check.RETAIN))
     if action in (Action.ABANDON, Action.FORWARD, Action.CORRECTED):
         if action == Action.ABANDON:
             _require(head.kind == Phase.PREPARED and not history.fact(Phase.STARTED),
@@ -1999,7 +2121,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         scope = (_selection_scope(history, check, selected_role, attempt, head.digest)
                  if action != Action.ABANDON else None)
         _require(action == Action.ABANDON or scope is not None, "migration_result_unproved")
-        proof = _proof(state, evidence, check, selection=scope)
+        proof = _checked_proof(state, evidence, check, selection=scope)
         _require(action == Action.ABANDON or bool(proof), "current_proof_required")
         return _publish_phase_intent(state, Phase.SELECTED, attempt, check.value,
                                      selected_role, head.digest, proof)
@@ -2008,7 +2130,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
     if action == Action.RETIRE_IMAGE:
         _require(head.kind == Phase.SELECTED and history.fact("image_retired") is None,
                  "selected_image_disposition_required")
-        return _append(state, "image_retired", attempt, head.digest, _proof(state, evidence, Check.IMAGE_GONE))
+        return _append(state, "image_retired", attempt, head.digest, _checked_proof(state, evidence, Check.IMAGE_GONE))
     if action == Action.SEAL:
         _require(head.kind == Phase.SELECTED and history.fact("image_retired") is not None
                  and _closed_all(state, history), "terminal_copy_or_key_disposition_unproved")
@@ -2018,18 +2140,18 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         selection = history.fact(Phase.SELECTED)
         assert selection is not None
         mode = "read_only_projection" if selection.data[0] == Check.ABANDON else "terminal_mirror"
-        return _append(state, "accounted", attempt, mode, head.digest, _proof(state, evidence, Check.ACCOUNT))
+        return _append(state, "accounted", attempt, mode, head.digest, _checked_proof(state, evidence, Check.ACCOUNT))
     if action == Action.RELEASE:
         accounting = history.fact("accounted")
         _require(head.kind == Phase.SEALED and accounting is not None
                  and _has_active_fences(state, head) and _closed_all(state, history),
                  "release_preconditions_missing")
         return _append(state, Phase.RELEASED, attempt, head.digest, accounting.digest,
-                       _proof(state, evidence, Check.RELEASE, allocation=release_aid), release_aid)
+                       _checked_proof(state, evidence, Check.RELEASE, allocation=release_aid), release_aid)
     if action == Action.DEENROLL:
         _require(_released(state, history) and state.container.retained_intent is None,
                  "terminal_disposition_unproved")
-        return _append(state, Phase.DEENROLLED, attempt, head.digest, _proof(state, evidence, Check.TERMINAL))
+        return _append(state, Phase.DEENROLLED, attempt, head.digest, _checked_proof(state, evidence, Check.TERMINAL))
     raise Refused("unknown_action")
 
 
@@ -2044,7 +2166,7 @@ def _begin_retirement(state: State, history: History, slot: Scratch, number: int
     if action == Action.REMOVE_PATHS:
         _require(removal is None and slot.current == number, "selected_bound_scratch_required")
         return _append(state, "scratch_paths_removed", attempt, role, number, head.digest,
-                       _proof(state, evidence, Check.REMOVE, role, number), slot.directory.filesystem)
+                       _checked_proof(state, evidence, Check.REMOVE, role, number), slot.directory.filesystem)
     if action == Action.REQUEST:
         authorization = history.scratch_fact("retirement_request", role)
         _require(removal is not None and authorization is None and slot.current == number,
@@ -2088,13 +2210,20 @@ def begin(state: State, action: Action, evidence: Evidence | None = None, *, act
     _require(_lifecycle_held(state, evidence, actor), "lifecycle_lock_required")
     if actor == Actor.SUPERVISOR:
         _require(evidence.policy_sample_clean, "current_clean_policy_sample_required")
-    after = _begin(state, action, evidence, role, generation)
+    used: list[Attestation] = []
+    token = _proof_use.set(used)
+    try:
+        after = _begin(state, action, evidence, role, generation)
+    finally:
+        _proof_use.reset(token)
     operation = action.value
     if action in _INTENT_ACTIONS:
         operation = "publish_phase_intent"
     elif action == Action.CLOSE and state.readiness is not None:
         operation = "withdraw_retirement_readiness"
     step = _step(state, operation, after, role)
+    if used:
+        step = replace(step, recorded_proofs=tuple(dict.fromkeys(used)))
     if actor == Actor.SUPERVISOR:
         return replace(step, lifecycle_session=evidence.lifecycle_session)
     return step
@@ -2184,7 +2313,7 @@ def sample_supervisor_policy_violation(state: State, incident: str, evidence: Ev
              and _valid_chain(state.policy_log) and _pending_supervisor_incident(state) is None
              and all(row.data[0] != incident for row in state.policy_log.records),
              "supervisor_policy_sample_unverified")
-    proof = _proof(state, evidence, Check.POLICY, incident=incident)
+    proof = _checked_proof(state, evidence, Check.POLICY, incident=incident)
     _require(len(proof) == 64 and all(char in "0123456789abcdef" for char in proof),
              "supervisor_policy_sample_unverified")
     return replace(state, policy_sample=(incident, affected, proof))

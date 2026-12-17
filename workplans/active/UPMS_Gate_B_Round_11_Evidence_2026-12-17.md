@@ -518,19 +518,9 @@ GPT-6.2 Sol (OpenAI family) implemented the product owner's round 11f model brie
 | The raw RELEASED authority projection and the DEENROLLED owner-line projection also accepted replacement digests. Their appends record a release or terminal proof digest. | Each projection now requires that recorded digest and rechecks it in `apply`. RELEASE keeps its selected allocation's `aid-1` scope. TERMINAL keeps owner origin and exclusive lifecycle acquisition for apply. Both advance with matching proof, and both reject different and omitted proof at reconcile and apply. |
 | The host fixture supplies a second path to the no-write prefix. | The model-only replay block reaches raw ABANDON from the existing disposable host fixture pins and checks both substituted and withdrawn proofs at reconcile and apply. The existing host replay and written-selection assertions are retained. |
 
-### Phase projection audit and proposed readings
+### Proof review
 
-| Row or effect | Proof binding |
-|---|---|
-| PREPARED | The raw authority projection uses the exact prepared row, its prior authority, projected journal and stage-marker state. PREPARE is a stopped-source, lock and capacity preflight at admission and nonce-intent use. PREPARED stores the pinned bindings and scratch generations. It carries no PREPARE attestation digest. |
-| STARTED | STARTED names the durable `image` record by its ledger digest. The current IMAGE proof is the re-verification of the one admitted image and cut at this exact observed prefix. The STARTED row carries the record reference. The separate `image` row carries the earlier attestation digest. B-0's IMAGE re-verification must inspect that exact image and cut. A live producer must establish this relationship. |
-| WRITE | `migration_write` records the STARTED row digest and the WRITE attestation at the explicit action. There is no subsequent WRITE authority projection or `_has`-only continuation that projects its proof. The measured-write trace check ties WRITE to the exact settled STARTED record. |
-| RESCIND | Rescission records the canceled PREPARED row digest and the ABANDON attestation at the explicit action. The cleanup uses the durable rescission, the exact old authority, pins and matching residue. It has no later proof-based authority projection. |
-| SELECTED | ABANDON now requires the exact current proof digest at both cuts, on the attempt fixed by the matching intent and row. FORWARD and CORRECTED retain 11e's WRITE, allocation and supporting proof bindings. The exact state and lock acquisition are checked again before the saved step can apply. |
-| SEALED | The projection uses the exact sealed row and the already recorded image and scratch disposition lineage. SEALED itself contains its SELECTED row reference and carries no additional attestation digest. OD-5 still governs when the live effect can occur. |
-| RELEASED and DEENROLLED | Both authority-changing projections now bind the attestation digest recorded by the row. RELEASED settlement and subsequent journal and marker cleanup revalidate the selected allocation, applicable fences and current release prerequisites. These effects follow an already projected release and do not choose or project a replacement release proof. |
-
-**Proposed readings.** The ABANDON digest identifies the no-write and original-admissibility proof for the attempt in the exact current evidence. The RELEASE and TERMINAL digests identify the recorded release and terminal-disposition decisions. The model uses the existing state, phase-intent, row and attestation representations. Evidence for a different state or acquisition cannot authorize reuse of a saved supervisor step. The proof producer remains responsible for current measurement in that state. Operation and producer readings follow 0.28 §§B6.3(3–6) and B-0's attestation and reconciliation tables. [Gate B basis 0.28](UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md#b6-enrollment-ledger-prefixes-and-rollback) · [B-0 operation contracts](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md) · [Model](../../src/upms/gateb_protocol.py)
+Round 11g supersedes the round 11f projection audit with the [shared proof rule and exemption list](#proposed-proof-rule). Claude's substitution sweep exposed four additional digest bindings and an attempt-scope gap. [Round 11f Claude check](UPMS_Gate_B_Round_11f_Claude_Check_2026-12-17.md)
 
 ### Comparison with round 11e
 
@@ -551,7 +541,7 @@ I treated a change to effect admission, custody or serving, step attribution, or
 
 **Possible SERIOUS CHALLENGE for 0.33 §B6.3 and B-0c.** The live ABANDON producer still owes positive first-write absence and original admissibility at the exact attempt, target and observation lifetime. R2 and R3 remain with the 0.33 text and B-0c producers. The canonical-content obligation extends to the ABANDON, RELEASE and TERMINAL digests at the raw authority cuts. A producer that changes the digest merely because of restart, reacquisition or transient measurement metadata can strand an otherwise admissible durable prefix. The model will hold when it cannot match the recorded identity. The inherited WRITE, result, exchange and retained-original producer gaps at 0.32 §§B6.2–B6.3 remain open. [Round 11e Claude check](UPMS_Gate_B_Round_11e_Claude_Check_2026-12-17.md#findings-and-repairs) · [0.32 disposition](UPMS_Migration_Contract_0_32_Gate_B_Disposition_2026-12-17.md#sc-3-proof-binding-at-the-authority-projection-of-a-written-selection-accepted-model-round-11e)
 
-**Additional producer reading to settle at B-0c.** The non-phase `project_retained_original_intent` and `settle_retained_original_intent` effects in the bound model still check current RETAIN presence. The later CORRECTED append and projection require the recorded retained-original proof digest. B-0c owes evidence that the earlier recheck from the observed prefix verifies the exact recorded original and guard or plan before the retained-intent effect. If that row is meant to fix a digest-bearing custody decision at that earlier projection, its current type-only effect check is a possible SERIOUS CHALLENGE at the retained-original reconciliation rows in B-0 and the model bound by 0.28 §B6.3. This round did not adjudicate that contract. [B-0 reconciliation](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md#automatic-reconciliation) · [Model](../../src/upms/gateb_protocol.py#L1703)
+**Retained-original follow-up.** Round 11g closes the retained-intent projection and settlement gap in the model. B-0c still owes the live producer evidence described in the [Round 11g repairs](#round-11g-repairs).
 
 Claude owns proposal 0.33, integration, the commit and arranging cross-family review. The product owner owns ratification and later qualification decisions. OD-2, OD-5, SC-2's last-use and first-access witnesses, live custody and Gate C remain open.
 
@@ -594,3 +584,100 @@ The protocol and host modules ran serially, in that order, through `PYTHONPATH=s
 |---|---|---|
 | [`tests.test_gateb_protocol`](../../../../.dev/wip/i16c/r39/round11f-protocol.log) | `Ran 51 tests in 1803.656s` · `OK` | `5c0d9727dae9b5f395aa4be038781b5fe9f228aa29547f1124c1c0778a790e7e` |
 | [`tests.test_gateb_host`](../../../../.dev/wip/i16c/r39/round11f-host.log) | `Ran 69 tests in 552.290s` · `OK` | `8cc468a2a88279f4bc00b94666d102c2ac54dd469c86a89393859d27649c2876` |
+
+## Round 11g repairs
+
+GPT-6.2 Sol implemented the product owner's model brief under SSDP 7.2.1. The checkout started clean at `04c3af7a4ceb629b1d931a624f0cca1900da6181`, which already contained round 11f. OD-3 binds 0.28 and its round 9 model. The changes here are proposed for the next model rebind. [Round 11f Claude check](UPMS_Gate_B_Round_11f_Claude_Check_2026-12-17.md) · [OD-3](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md)
+
+### Proposed proof rule
+
+When a durable row or pending selection intent fixes a proof digest for a scope, every subsequent consultation of that check in the same scope must match the recorded digest. The shared lookup resolves the effective attempt and, where applicable, the role and generation, policy incident, selected release allocation or owner authorization. Existing origin, current-observation, actor and lock checks apply. A plan that uses a recorded proof carries the inputs to revalidate at apply. The phase-intent and written-selection paths use the same digest lookup in their existing apply checks. An effect that consumes a previously recorded receipt follows the receipt's existing identity and scope checks. An independent boot or readiness effect can still proceed when a later projection owes a proof. [Model](../../src/upms/gateb_protocol.py)
+
+The recorded identities include the enrollment authorization, reader, image, write, selection or rescission, scratch removal or disposition, image disposition, accounting, release, terminal disposition, policy witness, exchange, replacement authorization and retained original. The producer must revalidate the underlying fact in the current observation while producing the same identity for the fact already fixed in the row. ABANDON additionally carries the attempt number on the attestation. The SELECTED and rescission row formats remain the same.
+
+| Check exempt from durable digest equality | Reason |
+|---|---|
+| `PREPARE` | A fresh stopped-source, locks and capacity preflight. The preparation row stores the allocation bindings. |
+| `OWNER_CLOSE` | A current owner-lock and mapping recheck. The manifest records the request identity. |
+| `CLOSE_RESULT` | A current closure-attribution check. The completion stores the exact request and boot. |
+| `FORENSIC_GUARD` | A current guard check. The corrected-selection plan pins it through apply, and no durable row stores its digest. |
+
+| Finding | Repair and discriminator |
+|---|---|
+| F1 · IMAGE | The recorded `image` proof gates START admission, the pending intent append, raw STARTED authority projection and WRITE admission. Saved effects refuse substitution at apply. The model-only host replay also challenges raw projection and WRITE. |
+| F2 · RETAIN | The recorded `retain_original` proof gates retained-intent projection and settlement, EXCHANGE admission and the existing CORRECTED recheck. Substitution also refuses the corresponding saved effects. |
+| F3 · RELEASE | The recorded release digest and selected `aid-1` gate raw projection, settlement, both cleanup steps, ordinary serving and ADMIT, PREPARE and DEENROLL. Saved effects revalidate the recorded proof. |
+| F4 · FIRST | Owner activation requires the digest in the enrolled row. First enrollment also matches the prior durable owner authorization. Owner apply refuses a replacement. |
+| F5 · ABANDON | The no-write attestation must name the attempt. The second-attempt witness reuses the exact digest with an earlier or missing attempt at begin, append and raw projection. Both variants refuse. Existing origin, unknown-write and exact-digest checks remain in the path. |
+
+### Sweeps and replay
+
+The independent sweep identifies candidate proof checks from emitted row kinds and scoped durable facts. It substitutes a new digest for each consulted check through reconcile, serving and every applicable explicit command under shared and exclusive locks. At a dependent effect it also presents the substitute to apply under the actor’s required lock on the plan made with matching evidence. The owner-selected exploration runs the sweep at every numbered state. The focused version traverses ABANDON, FORWARD and CORRECTED through release and continues to de-enrollment where the custody rule permits it. Retained-original custody blocks CORRECTED de-enrollment.
+
+| Sweep | States | Substitutions tested | Dependent decisions blocked | Saved applies refused |
+|---|---:|---:|---:|---:|
+| Focused paths | 243 | 10,157 | 78 | 40 |
+| All owner-selected principal rows | 11,805 | 568,106 | 4,505 | 2,208 |
+
+The focused sweep kills the four digest-binding mutants for IMAGE, RETAIN, projected RELEASE and FIRST. It also kills the generic apply bypass. The second-attempt witness kills the attempt-scope bypass. The final protocol run catches 107 mutant names over 105 distinct changed-source digests.
+
+With matching proofs, each of the eight distinct newly bound automatic operations advances after process crash and separately after host restart. The focused replay reaches 14 placements per event across the three routes, with explicit owner disposition of old scratch generations where the existing restart path requires it. The inherited exploration also injects a host restart at every principal row and checks the existing bounded exits. The pre-WRITE restart fence remains in force for an unavailable bound scratch generation.
+
+### Comparison with 11f
+
+| Surface | Observed comparison and reason |
+|---|---|
+| Principal rows | All 11,805 numbered rows match byte for byte, including parents, decisions, serving, incident references and row-level rollback outcomes. The numbered rows have SHA-256 `173b493ac7bdb23012ca996572387c35341cffc8c8689917e2cc8f0b0b92c6d4`. The matching fixtures satisfy the same legal transitions. |
+| Unknown-write, present-write, capture and policy overlays | The reconcile, serving, explicit admission and classification outputs agree in the three settings. Matching proof identities preserve the existing fence order, the eight written-selection continuations and the earlier independent recovery exits. |
+| Lone principal rollbacks | The 360,131 placements per setting agree reason by reason. Each has 351,403 peer-detected, 2,990 trace-detected and 5,738 crash-equivalent placements. The repair uses the existing row facts and rollback order. |
+| Unknown-write rollbacks | The 132,728 placements per setting agree reason by reason. Each has 130,346 peer-detected, 524 trace-detected and 1,858 crash-equivalent placements. The proof binding consumes the same positive or unknown write observation after the existing guards. |
+| Other evidence counts | Inherited continuation omissions, terminal and evidence-loss exceptions, exit targets, injected rollback reasons and phase-intent decision-cut counts agree in all three settings. The additional substitutions run on the numbered owner-selected schedule. |
+
+The regenerated table adds the sweep count and description and updates the executable hashes. [Round 11 table](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md#round-11g-repairs)
+
+### Boundaries and open work
+
+This gate evidence examines decision admission, attribution, custody, serving, recorded proof identity and bounded recovery in the model, plus the disposable host replay and command shims. It excludes live proof producers and target writes, deployed owner operations, real encryption or filesystem durability, live first-access and last-use witnesses, arbitrary combined rollback or unbounded schedules, production custody and Gate C. I inspected the public upgrade's read-only `require_current_source` guard. A pending migration still refuses as `recovery_profile_unavailable` before the migration write. No subagents ran. The judgment relies on Gate B operation and recovery authority, with no consequential interpretation of accepted D1 theory–evidence formulation 1.22 or D2 retrieval method 1.11. A D1/D2 recorded-tension search was therefore inapplicable. [Public upgrade guard](../../src/upms/upgrade.py#L410)
+
+**Possible SERIOUS CHALLENGE for 0.33 §B6.3 and B-0c.** The model proves refusal of a substitute and replay with supplied matching proofs. The live producers still owe an identity stable through legitimate restart and reacquisition, together with fresh attestation of the actual image and cut, original guard and custody plan, selected release allocation, and owner authorization or terminal disposition. The ABANDON producer owes positive first-write absence and original admissibility scoped to the exact attempt, target and observation lifetime. Transient boot, descriptor and acquisition details must not replace the canonical recorded identity. A producer that cannot re-establish that identity can strand an otherwise valid durable prefix. B-0c and dependent live coding stay held. OD-2, OD-5, SC-2's last-use/first-access witnesses and containment, real storage/custody qualification and Gate C are open. Claude owns proposal 0.33, integration and arranging cross-family review. The product owner owns the model rebind and ratification. [B-0 operation contracts](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md#automatic-reconciliation) · [0.32 disposition](UPMS_Migration_Contract_0_32_Gate_B_Disposition_2026-12-17.md)
+
+**Variants and lineage.** Two round 11g model source revisions were executed after the inherited 11f baseline. The first added the shared lookup and was used in three focused invocations. Two exposed harness defects: the representative walk settled a deliberately open owner-close cut too early, and the oracle confused a different role's already recorded REMOVE digest with a first removal. The corrected focused sweep ran on that same model. The final model preserves fresh authorization for a new replacement scope within the same released attempt and prefers the projected disposition row when it exists. It ran the focused restart check and both full modules, with five executed protocol harness revisions across the focused and full invocations. The final host fixture revision ran in the host module. The final candidate was selected by dependent-effect refusal, the existing command and recovery assertions, matching-proof progress and schedule parity. The same 107 named counterfactuals ran on each of the two source revisions, with 105 distinct hashes on each base and 210 across the two bases. The physical settings and observations are inherited and all inputs are deterministic. There was no preprocessing, parameter fit or held-out selection. Earlier rounds' reported history remains in the preceding sections.
+
+### Bindings and runs
+
+| Artifact | SHA-256 |
+|---|---|
+| `src/upms/gateb_protocol.py` | `e98793bed41b06fd72a05b7e9d0f72f0a7a07b5608a11d2f7f0f622150c6be18` |
+| `tests/test_gateb_protocol.py` | `0f3c31b7805336aa1c247e5bf064f69c3db7ff15f89da386ae3b2f9968361e6e` |
+| `tests/test_gateb_host.py` | `3193369256898a0506b3bfb7671577cc2bcd00753af7427ee3597e898ddcbad8` |
+| `src/upms/gateb_host.py` | `7af3b3fa1d48143311598364de6371b0bfece8f7025dc42497b6489a102c7e92` |
+| `ops-draft/upms-luks.sh` | `0626b3b0dbe726fedeeb2580f828502adede0de09daa92f043622aa28eb4d43d` |
+| `src/upms/upgrade.py` | `5013d1e5da333d5b278cd53bb40a816e65e292ad1eb2b12b88a60fa8eac58250` |
+| `UPMS_Gate_B_Round_11f_Claude_Check_2026-12-17.md` | `6e9f161a9f1937f098da97bb9426d1bfe255c2f0727d359fba3132e2b32baf05` |
+| `UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md` | `c16eb4dcb3068302ddf0d37e93b38f7758ab67dc157dc316da60cd7af7a24dfd` |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md` | `25520f52d27ec4102cc6c38f3824d9b08982664c974f8b523248c6da8a7573f8` |
+| `UPMS_Owner_Ratification_Increment_16c_Recovery_Image_D3_0_3_2026-12-15.md` | `474e869aa5eb8b6a03a7eb52fd651d3ee458462bf4e07a2f0514322af0f96209` |
+| `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | `77eff691391507b2bd5209ce9127b8832cd7f0c29d2b5d890c7ce35b6f0e0119` |
+| `UPMS_Migration_Contract_0_32_Gate_B_Disposition_2026-12-17.md` | `fd53a8026952d9e67141cbcb0394fa7eecf79d3fb1fc454fd5c21c6c816a4ffb` |
+| Round 11f table at `04c3af7` | `2e257e55e19c14ca05a9b3ec92771e73f9893ebef5ccf33664039706e83c9f92` |
+| Regenerated round 11g table | `88976a2348e7272a3846d28aa1db581d596321f6299c32d9e409a080b455e8e5` |
+
+| Added counterfactual | Changed-source SHA-256 |
+|---|---|
+| `image_ignores_recorded_digest` | `e90d885b39b070fa296e6f01e5b12dc06a7c13f45c5a9cd04d20147a86168e9a` |
+| `retain_ignores_recorded_digest` | `24de96f55f59dae78ecdc32132ca45f8de442712b8589d3a95e0177c456cdd74` |
+| `projected_release_ignores_recorded_digest` | `3e5b863d653d8566afa3254a3ddb48cd17ceb5844cd63bd3cbcc1aeffb946a9e` |
+| `first_ignores_recorded_digest` | `6bb106e76811bea4e887c16b8163e6a08d8fe391c5a61485d81f30b06ca83c17` |
+| `apply_ignores_recorded_digest` | `8f0cdd80ec693aad9a54114cb58da0c4986e6dcbed412c991cfae850a6bd9019` |
+| `abandon_ignores_attempt` | `a8b02159400635b51af4eb1e6abf442472d29d5b395616f87f731f6bb3713ede` |
+
+All invocations ran serially under `nice -n 19` with `PYTHONPATH=src:.` using `$R/.dev/env/bin/python -m tests`. The four focused invocations came first. The final protocol run generated the table at a disposable destination before the in-place replacement. Each log starts with HEAD, the dirty-path count and the executable file digests.
+
+| Invocation | Exact result | Log SHA-256 |
+|---|---|---|
+| [Initial focused sweep and counterfactuals](../../../../.dev/wip/i16c/r40/round11g-focused-initial.log) | `Ran 2 tests in 0.028s` · `FAILED (errors=2)` | `1cb3c4500df23ff48b8bc069d89571602b8d1de2f953bbee58564233efc73603` |
+| [Focused sweep and counterfactuals before role-scoping the oracle](../../../../.dev/wip/i16c/r40/round11g-focused.log) | `Ran 2 tests in 0.584s` · `FAILED (failures=2)` | `959dbd52e556b97f6f011beb2aee08d261e5639370a04e6a7b7865bf3014eee1` |
+| [Corrected focused sweep and counterfactuals](../../../../.dev/wip/i16c/r40/round11g-focused-scoped.log) | `Ran 2 tests in 10.503s` · `OK` | `143fd76c58b6475d85286af80919732078b028224a60412313aa0c2d5606ae39` |
+| [Focused matching-proof crash and restart](../../../../.dev/wip/i16c/r40/round11g-focused-recovery.log) | `Ran 1 test in 0.141s` · `OK` | `7e16de442dfca4d2ea4c2fda9855608dded29b8e8b72f5f8852248f73d1d7d21` |
+| [`tests.test_gateb_protocol`](../../../../.dev/wip/i16c/r40/round11g-protocol.log) | `Ran 53 tests in 2048.978s` · `OK` | `f7a09a51a38d8209e52ecdee16417941688e1efc7891709f00339554836d9df3` |
+| [`tests.test_gateb_host`](../../../../.dev/wip/i16c/r40/round11g-host.log) | `Ran 69 tests in 538.593s` · `OK` | `6a40a5e53266e947828a8e7253927881f0f57e7066def66243be473190e3a566` |
