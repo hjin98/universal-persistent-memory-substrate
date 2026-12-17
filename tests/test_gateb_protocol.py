@@ -60,11 +60,13 @@ def initial_observation():
 
 
 def initial(rule=p.RestoreRule.VIA_TOOL):
-    return p.initial_state(rule, **initial_observation())
+    state = p.initial_state(rule, **initial_observation())
+    return observe_trace(state, None, "no target write")
 
 
 def owner_selected():
     state = p.initial_owner_selected_state(**initial_observation())
+    state = observe_trace(state, None, "no target write")
     check(state.restore_rule == p.RestoreRule.VIA_TOOL and state.resume_interrupted_nonce_registration,
           "owner-selected OD-4 and OD-7 settings", state)
     return state
@@ -131,6 +133,7 @@ OWNER_STEPS = OWNER_ACTIONS | {
     "record_owner_restore", "persist_generation_taint", "clear_policy_guard", "finish_policy_invalidation",
     "record_open_intent", "record_policy_incident", "withdraw_retirement_readiness", "withdraw_policy_readiness",
 }
+PHASE_COMMANDS = (p.Action.START, p.Action.ABANDON, p.Action.FORWARD, p.Action.CORRECTED)
 
 
 class Counterexample(AssertionError):
@@ -195,8 +198,22 @@ def assert_edge(state, step):
               "supervisor does not write owner stores", state, operation)
     current = phase(state)
     container = state.container
+    intent = after.container.phase_intent
+    if operation == "publish_phase_intent":
+        check(container.phase_intent is None and after.ledger == state.ledger and
+              replace(after.container, phase_intent=None) == container and intent is not None
+              and intent.previous == state.ledger.tail and intent.attempt == current.attempt,
+              "exact intent synced outside the ledger before the append", state, operation)
+    if operation == "append_phase_intent":
+        check(intent is not None and intent == container.phase_intent == rows(after)[-1]
+              and rows(after)[:-1] == rows(state) and after.container == container,
+              "only the exact pending record can be appended", state, operation)
+    if operation in ("project_migration_started_authority", "project_selected_authority"):
+        check(container.phase_intent == current and intent is None and after.container.authority == current.digest,
+              "authority projection supersedes the exact intent", state, operation)
     if operation in ("register_copy_obligation", "authorize_capture_reader", "verify_image",
-                     "migration_started", "first_migration_write"):
+                     "first_migration_write") or (operation in ("publish_phase_intent", "append_phase_intent")
+                                                  and intent.kind == p.Phase.STARTED):
         needed = "migration_started" if operation == "first_migration_write" else "prepared"
         check(current and current.kind == needed and fact(state, needed + "_settled")
               and container.authority == container.journal == current.digest
@@ -283,7 +300,7 @@ def assert_edge(state, step):
     if operation not in ("publish_readiness", "withdraw_retirement_readiness", "withdraw_policy_readiness",
                          "project_supervisor_policy_incident"):
         check(after.readiness == state.readiness, "only owner publishes readiness", state, operation)
-    if operation == p.Action.ABANDON.value:
+    if intent is not None and intent.kind == p.Phase.SELECTED and intent.data[0] == p.Check.ABANDON:
         check(not any(row.kind == "migration_started" and row.attempt == current.attempt
                       for row in rows(state)), "no abandonment after durable start", state, operation)
     selections = [row.attempt for row in rows(after) if row.kind == "selected"]
@@ -293,9 +310,13 @@ def assert_edge(state, step):
 
 def continuation_checks(state, decision):
     operation = decision.step.operation.value
+    intent = state.container.phase_intent
     names = {
         "activate_enrollment": ("FIRST",), "mark_enrollment_terminal": ("TERMINAL",),
         "project_migration_started_authority": ("IMAGE",),
+        "append_phase_intent": ("IMAGE" if intent.kind == p.Phase.STARTED
+                                else p.Check(intent.data[0]).name,)
+        if operation == "append_phase_intent" else (),
         "project_selected_authority": (p.Check(fact(state, "selected").data[0]).name,)
         if operation == "project_selected_authority" else (),
         "project_released_authority": ("RELEASE",), "settle_released": ("RELEASE",),
@@ -326,6 +347,14 @@ def act(state, action, role=None, *, generation=None):
     return assert_edge(state, step)
 
 
+def append_decision(state, action):
+    pending = act(state, action)
+    step = classify(pending).step
+    check(step is not None and step.operation == p.Operation.APPEND_PHASE_INTENT,
+          "decision has one exact append before projection", pending)
+    return assert_edge(pending, step)
+
+
 def settle(state):
     seen = set()
     while True:
@@ -347,13 +376,11 @@ def assert_rollback_refuses(state):
     current = evidence(state)
     check(not p.may_serve(state, current), "rollback hold fences ordinary serving", state)
     for action, role, generation in command_intents(state):
-        if action.value in OWNER_ACTIONS:
-            continue
         try:
-            p.begin(state, action, current, actor=p.Actor.SUPERVISOR, role=role, generation=generation)
+            plan(state, action, role, generation=generation)
         except p.Refused:
             continue
-        check(False, "rollback hold refuses supervisor commands", state, action.value)
+        check(False, "rollback hold refuses owner and supervisor commands", state, action.value)
 
 
 def check_rollback(state, before):
@@ -420,6 +447,10 @@ POLICY_SAMPLE_STRIDE = 200
 def observe_trace(state, attempt, site):
     if site == "target write":
         return replace(state, container=replace(state.container, migration_writes=(attempt,)))
+    if site == "no target write":
+        return replace(state, container=replace(state.container, migration_writes=()))
+    if site == "unknown target write":
+        return replace(state, container=replace(state.container, migration_writes=None))
     if site == "scratch:decompress":
         return p._put_slot(state, replace(p._slot(state, site), capture_staging=(attempt,)))
     return replace(state, container=replace(state.container, capture_residue=((attempt, site),)))
@@ -466,6 +497,8 @@ def loss_cases(state):
     for name in ("authority", "journal", "stage_marker", "retained_intent"):
         if getattr(state.container, name) is not None:
             yield name, replace(state, container=replace(state.container, **{name: None}))
+    if state.container.phase_intent is not None:
+        yield "phase_intent", replace(state, container=replace(state.container, phase_intent=None))
     if state.readiness:
         yield "readiness", replace(state, readiness=None)
     if state.restore_events:
@@ -566,7 +599,16 @@ def command_edges(state, counts, *, principal):
             else:
                 check(False, "missing command attestation", state, action.value)
             counts["command attestation omissions"] += 1
-        yield step.operation.value + (f"/{role}" if role else ""), after
+        operation = step.operation.value
+        if action in PHASE_COMMANDS:
+            intent = after.container.phase_intent
+            expected = (p.Phase.STARTED, None) if action == p.Action.START else (
+                p.Phase.SELECTED, p.CHECKS[action])
+            check(intent is not None and (intent.kind, intent.data[0] if intent.kind == p.Phase.SELECTED
+                                          else None) == expected,
+                  "published intent fixes the requested decision", state, action.value)
+            operation += f"/{action.value}"
+        yield operation + (f"/{role}" if role else ""), after
 
 
 def serves(state):
@@ -585,6 +627,8 @@ def loss_must_hold(state, label):
     if label == "journal":
         current = phase(state)
         return current is not None and current.kind != "released" and state.container.authority == current.digest
+    if label == "phase_intent":
+        return rows(state)[-1] == state.container.phase_intent
     return False
 
 
@@ -696,6 +740,10 @@ EVIDENCE_LOSS_HOLDS.update({
     "unexpected_nonce_temporary": "Registration has a temporary with unexplained bytes.",
     "capture_residue_without_authorization": "An attempt-derived capture path survives without its prepared, inventory and reader records.",
     "migration_write_without_authorization": "A surviving target write has lost its authorizing write prefix.",
+    "migration_write_observation_unknown": "A decision may require absence, but the target observation is unavailable.",
+    "phase_intent_prefix_unproved": "The pending decision cannot be completed against the surviving ledger prefix and fences.",
+    "phase_intent_missing_after_append": "The raw start or selection has neither its pending intent nor its authority projection.",
+    "phase_intent_revalidation_required": "The pending record lacks the current proof needed for its exact append.",
     "projected_policy_witness_missing": "The owner retained a projection receipt without its exact supervisor witness.",
     "owner_disposition_authorization_missing": "The owner retained a disposition without its exact ledger scope or request/removal record.",
     "owner_disposition_fence_missing_or_stale": "A pending owner disposition has ledger scope but its active fences disagree.",
@@ -724,10 +772,18 @@ _ROLLBACK_PEERS = {
     "settled_phase_projection_missing_or_stale", "phase_authority_missing_or_stale",
     "phase_fence_missing_or_stale", "phase_journal_missing_or_stale", "release_fence_lost_before_settlement",
     "unacknowledged_request_missing", "retirement_request_binding_mismatch", "rescission_cleanup_unverified",
+    "phase_intent_prefix_unproved",
 }
 for _reason in _ROLLBACK_TRACES | _ROLLBACK_PEERS:
     _HOLD_CAUSES.setdefault(_reason, set()).add("ledger_rollback")
 _HOLD_CAUSES["owner_disposition_fence_missing_or_stale"].update({"authority", "journal", "fence", "restore"})
+_HOLD_CAUSES.update({
+    "phase_intent_missing_after_append": {"phase_intent", "restore"},
+    "phase_intent_revalidation_required": {"phase_intent_proof"},
+    "migration_write_observation_unknown": {"write_observation", "ledger_rollback"},
+})
+_HOLD_CAUSES["phase_intent_prefix_unproved"].add("restore")
+_FIELD_CAUSES["phase_intent"] = "phase_intent"
 
 
 def incident_cause(label):
@@ -883,10 +939,15 @@ class Exploration:
         self.rollbacks = Counter()
         self.injected_states = Counter()
         self.injected_rollbacks = Counter()
+        self.decision_cuts = Counter()
         self.policy_eligible = 0
 
     def continuation(self, state, decision):
-        signature = (decision.step.operation, decision.step.role, phase(state).kind if phase(state) else None)
+        operation = decision.step.operation
+        intent = state.container.phase_intent
+        selection = (intent.data[0] if operation == p.Operation.APPEND_PHASE_INTENT
+                     and intent.kind == p.Phase.SELECTED else None)
+        signature = (operation, decision.step.role, phase(state).kind if phase(state) else None, selection)
         if signature not in self.omission_states:
             self.omission_states.add(signature)
             self.counts["continuation attestation omissions"] += continuation_checks(state, decision)
@@ -1072,6 +1133,45 @@ class Exploration:
                   "trace holds exactly on loss of its authorizer", observed, f"{site}/{found}")
             self.injected_rollbacks[site, outcome, found] += 1
 
+    def unknown_write_rollbacks(self, state, decision, earlier, write):
+        site = "unknown target write"
+        reason = "migration_write_observation_unknown"
+        unknown = observe_trace(state, None, site)
+        found = classify(unknown)
+        expected = (decision.outcome, decision.reason) if write else (p.Outcome.HOLD, reason)
+        check((found.outcome, found.reason) == expected,
+              "unknown only preserves classification with surviving write authorization", unknown)
+        self.injected_states[site] += 1
+        if not write:
+            return
+        index = rows(state).index(write)
+        for before in earlier:
+            baseline = observe_trace(before, None, site)
+            kind, found = check_rollback(unknown, baseline)
+            check((kind, found) == ("peer-detected", reason) if len(rows(before)) <= index
+                  else found != reason, "unknown fences loss of write authorization", unknown, found)
+            self.injected_rollbacks[site, kind, found] += 1
+
+    def phase_decision_cuts(self, before, pending, appended):
+        intent = pending.container.phase_intent
+        label = intent.kind if intent.kind == p.Phase.STARTED else intent.data[0]
+        rolled = p.rollback_ledger_document(appended, ledger=pending.ledger, policy_log=pending.policy_log)
+        check(rolled == pending, "append rollback and pre-append crash have the same durable state", rolled)
+        for cut, observed in (("crash after intent", pending), ("ledger rollback after append", rolled)):
+            crashed = p.process_crash(observed)
+            assert_rollback_refuses(crashed)
+            decision = classify(crashed)
+            check(decision.step is not None and decision.step.operation == p.Operation.APPEND_PHASE_INTENT
+                  and assert_edge(crashed, decision.step) == p.process_crash(appended),
+                  "cut completes only the exact pending record", crashed, cut)
+            self.decision_cuts[label, cut, "same record"] += 1
+        authority_rolled = replace(appended, container=before.container)
+        decision = classify(authority_rolled)
+        check((decision.outcome, decision.reason) == (p.Outcome.HOLD, "phase_intent_missing_after_append"),
+              "a raw decision survives rollback of the authority document", authority_rolled)
+        assert_rollback_refuses(authority_rolled)
+        self.decision_cuts[label, "authority rollback after append", decision.reason] += 1
+
     def policy_rollbacks(self, state, earlier):
         for order, sources in POLICY_ORDERS.items():
             observed = state
@@ -1140,6 +1240,9 @@ class Exploration:
                 check(decision.step is not None and decision.step.operation == p.Operation.BEGIN_NONCE_REGISTRATION
                       and decision.step.role == "live", "round 7 state 12 / I60 prefix", state)
             earlier = tuple(nodes[cut][0] for cut in earlier_documents[here])
+            if via == "supervisor/append_phase_intent":
+                pending, intent_parent, _ = nodes[parent]
+                self.phase_decision_cuts(nodes[intent_parent][0], pending, state)
             reader = fact(state, "reader_authorized")
             if reader and not fact(state, "image_retired"):
                 for site in CAPTURE_SITES:
@@ -1149,6 +1252,7 @@ class Exploration:
             if write:
                 self.trace_rollbacks(state, decision, earlier, write, "target write",
                                      "migration_write_without_authorization")
+            self.unknown_write_rollbacks(state, decision, earlier, write)
             if (state.enrollment is not None and state.enrollment.status == "active"
                     and any(slot.mapping is not None for slot in state.scratches)):
                 if self.policy_eligible % POLICY_SAMPLE_STRIDE == 0:
@@ -1179,6 +1283,11 @@ class Exploration:
                       > 0 for order in POLICY_ORDERS),
               "each trace site and policy order exercised", start)
         check(self.counts["principal restart placements"] == len(nodes), "restart at every principal state", start)
+        expected_decisions = {p.Phase.STARTED: 2, p.Check.ABANDON: 8, p.Check.FORWARD: 2, p.Check.CORRECTED: 2}
+        check(Counter({(label, cut): count for (label, cut, _), count in self.decision_cuts.items()}) ==
+              Counter({(label, cut): count for label, count in expected_decisions.items() for cut in (
+                  "crash after intent", "ledger rollback after append", "authority rollback after append")}),
+              "each intent decision and cut exercised after each preparation lineage", start)
         check(len(self.schedules) == 24, "every role order and image slot", start)
         self.counts["role orders with image placement"] = len(self.schedules)
         self.counts["endpoint/depth/cause tuples including principal"] = len(self.incident_commands)
@@ -1209,12 +1318,13 @@ class Exploration:
             for (kind, reason), count in sorted(self.rollbacks.items()):
                 self.out.write(f"| {kind} | {reason} | {count} |\n")
             self.out.write("\n")
-            self.out.write("## Round 10b repairs\n\n"
+            self.out.write("## Injected observations and decision cuts\n\n"
                            "The supervisor replaces one document containing both chains and their tails. "
                            "The added sweeps overlay a capture observation through the pre-retirement "
-                           "prefix, an observed target write at each state carrying WRITE, and four policy "
+                           "prefix, present and unknown target observations at states carrying WRITE, and four policy "
                            f"orders at every {POLICY_SAMPLE_STRIDE}th eligible state, starting at the first. "
-                           "Each rollback hold refuses all supervisor commands and ordinary serving. "
+                           "Unknown is also checked at each principal state without WRITE. "
+                           "Each rollback hold refuses owner and supervisor commands and ordinary serving. "
                            "The following counts cover the owner-selected profile.\n\n")
             self.out.write("| Observation or order | Injected states |\n|---|---:|\n")
             for setting, count in sorted(self.injected_states.items()):
@@ -1222,6 +1332,9 @@ class Exploration:
             self.out.write("\n| Observation or order | Result | Reason | Placements |\n|---|---|---|---:|\n")
             for (setting, kind, reason), count in sorted(self.injected_rollbacks.items()):
                 self.out.write(f"| {setting} | {kind} | {reason} | {count} |\n")
+            self.out.write("\n| Decision | Cut | Result | Placements |\n|---|---|---|---:|\n")
+            for (decision, cut, result), count in sorted(self.decision_cuts.items()):
+                self.out.write(f"| {decision} | {cut} | {result} | {count} |\n")
             self.out.write("\n| Executable | SHA-256 |\n|---|---|\n")
             for path in (Path(p.__file__), Path(__file__)):
                 self.out.write(f"| `{path.name}` | `{sha256(path.read_bytes()).hexdigest()}` |\n")
@@ -1268,6 +1381,54 @@ class TestGateBProtocol(unittest.TestCase):
         rolled = p.rollback_ledger_document(written, ledger=started.ledger, policy_log=started.policy_log)
         self.assert_refused(rolled, p.Action.WRITE, p.Action.FORWARD)
 
+    def test_phase_intent_exact_tail_and_current_proof(self):
+        prepared = prepare(enroll(owner_selected()))
+        for action in (p.Action.INVENTORY, p.Action.READER):
+            prepared = act(prepared, action)
+        imaged = act(prepared, p.Action.IMAGE)
+        for action, before in ((p.Action.START, imaged), (p.Action.ABANDON, imaged)):
+            with self.subTest(action=action):
+                pending = act(before, action)
+                intent = pending.container.phase_intent
+                self.assertEqual(intent.previous, before.ledger.tail)
+                self.assertEqual(phase(pending), phase(before))
+                crashed = p.process_crash(pending)
+                needed = p.CHECKS[action]
+                incomplete = evidence(crashed, omit=needed)
+                decision = p.reconcile(crashed, incomplete)
+                self.assertEqual((decision.outcome, decision.reason),
+                                 (p.Outcome.HOLD, "phase_intent_revalidation_required"))
+                self.assert_refused(crashed, *PHASE_COMMANDS)
+                append = classify(crashed).step
+                with self.assertRaisesRegex(p.Refused, "phase_intent_revalidation_required"):
+                    p.apply(crashed, append, actor=p.Actor.SUPERVISOR, evidence=incomplete)
+                self.assertEqual(rows(assert_edge(crashed, append))[-1], intent)
+                old = p.rollback_ledger_document(pending, ledger=prepared.ledger, policy_log=prepared.policy_log)
+                self.assertEqual(classify(old).reason, "phase_intent_prefix_unproved")
+                assert_rollback_refuses(old)
+        self.assertEqual(phase(append_decision(imaged, p.Action.ABANDON)).data[0], p.Check.ABANDON)
+
+    def test_first_write_unknown_and_positive_absence(self):
+        prepared = prepare(enroll(owner_selected()))
+        unknown = observe_trace(prepared, None, "unknown target write")
+        self.assertEqual(classify(unknown).reason, "migration_write_observation_unknown")
+        assert_rollback_refuses(unknown)
+        self.assertEqual(phase(append_decision(prepared, p.Action.ABANDON)).data[0], p.Check.ABANDON)
+        started = prepared
+        for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE, p.Action.START):
+            started = settle(act(started, action))
+        unknown = observe_trace(started, None, "unknown target write")
+        self.assertEqual(classify(unknown).reason, "migration_write_observation_unknown")
+        assert_rollback_refuses(unknown)
+        authorized = act(started, p.Action.WRITE)
+        observed = observe_trace(authorized, None, "unknown target write")
+        self.assertEqual(classify(observed), classify(authorized))
+        self.assertEqual(check_rollback(observed, started),
+                         ("peer-detected", "migration_write_observation_unknown"))
+        present = observe_trace(authorized, phase(authorized).attempt, "target write")
+        self.assertEqual(check_rollback(present, started),
+                         ("trace-detected", "migration_write_without_authorization"))
+
     def test_lone_rollback_requires_an_earlier_valid_document(self):
         before = owner_selected()
         after = enroll(before)
@@ -1280,7 +1441,9 @@ class TestGateBProtocol(unittest.TestCase):
             with self.assertRaisesRegex(p.Refused, "earlier_valid_ledger_document_required"):
                 p.rollback_ledger_document(after, ledger=snapshot, policy_log=before.policy_log)
 
-    def test_lone_rollback_restores_both_chains_and_tails_from_one_document(self):
+    def test_lone_rollback_joint_snapshot_preserves_both_chain_tail_pairs(self):
+        # A single atomically replaced document is a storage assumption.
+        # The injector validates each prefix, not the co-observation of the pair.
         before = prepare(enroll(owner_selected()))
         after = settle(p.sampled_policy_violation(act(before, p.Action.INVENTORY)))
         chains = ("ledger", "policy_log")
@@ -1305,11 +1468,22 @@ class TestGateBProtocol(unittest.TestCase):
         before = act(prepare(enroll(owner_selected())), p.Action.INVENTORY)
         reader = act(before, p.Action.READER)
         attempt = phase(reader).attempt
+        for site in ("sealed", ".partial", "working"):
+            with self.subTest(site=site):
+                observed = observe_trace(reader, attempt, site)
+                self.assertEqual(check_rollback(observed, before),
+                                 ("trace-detected", "capture_residue_without_authorization"))
+                held = p.rollback_ledger_document(observed, ledger=before.ledger, policy_log=before.policy_log)
+                rebooted = p.host_restart(held, 1)
+                self.assertEqual(settle(rebooted), rebooted)
+                self.assertEqual(classify(rebooted).reason, "capture_residue_without_authorization")
+                assert_rollback_refuses(rebooted)
         observed = observe_trace(reader, attempt, "scratch:decompress")
         self.assertEqual(check_rollback(observed, before),
                          ("trace-detected", "capture_residue_without_authorization"))
         held = p.rollback_ledger_document(observed, ledger=before.ledger, policy_log=before.policy_log)
         restarted = settle(p.host_restart(held, 1))
+        self.assertEqual(restarted, settle(p.host_restart(before, 1)))
         self.assertEqual(restarted.ledger, before.ledger)
         self.assertEqual(restarted.container, held.container)
         self.assertFalse(serves(restarted))
@@ -1392,12 +1566,12 @@ class TestGateBProtocol(unittest.TestCase):
 
     def explore(self, out):
         if out:
-            out.write("# Gate B protocol model reachable states, round 10\n\n"
+            out.write("# Gate B protocol model reachable states, round 11\n\n"
                       "Three scratch roles under SSDP 7.2.1. Numbered rows form the principal "
                       "schedule. Each state derives from its predecessor and edge. Incident groups "
                       "list independent perturbations of the numbered observation. Group identifiers "
                       "are local to the owner-selected profile. The full default-hold comparators "
-                      "run separately and are summarized in the round 10 evidence. "
+                      "run separately and are summarized in the round 11 evidence. "
                       "The rollback column counts each earlier document along the state path. "
                       "State 12 / `inode_reuse:live` preserves the round 7 I60 discriminator. "
                       "See the evidence for exact bounds and additional executable schedules.\n\n")
@@ -1420,7 +1594,7 @@ class TestGateBProtocol(unittest.TestCase):
                 enrollment_end = ("host_restart_every_principal_state", "enrollment_terminal")
                 direct = Counter({enrollment_end: 480})
                 targets = Counter({enrollment_end: 720,
-                                   ("host_restart_every_principal_state", "started_recovery_path_unproved"): 14})
+                                   ("host_restart_every_principal_state", "started_recovery_path_unproved"): 16})
                 if not state.resume_interrupted_nonce_registration:
                     persistent_loss = Counter({
                         ("host_restart_every_principal_state", "interrupted_registration_descriptor_lost"): 46,
@@ -1442,6 +1616,7 @@ class TestGateBProtocol(unittest.TestCase):
         print(f"{label} injected states {dict(exploration.injected_states)} "
               f"policy eligible {exploration.policy_eligible}", flush=True)
         print(f"{label} injected rollbacks {dict(exploration.injected_rollbacks)}", flush=True)
+        print(f"{label} decision cuts {dict(exploration.decision_cuts)}", flush=True)
         print(f"{label} {dict(exploration.counts)} elapsed={perf_counter() - start:.3f}s", flush=True)
         if exploration.failures:
             print(f"{label} unexplained exit failures: {list(exploration.failures)}", flush=True)
@@ -1453,7 +1628,7 @@ class TestGateBProtocol(unittest.TestCase):
         state = prepare(rescinded)
         for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE):
             state = settle(act(state, action))
-        self.assertEqual(phase(act(state, p.Action.ABANDON)).kind, p.Phase.SELECTED)
+        self.assertEqual(phase(append_decision(state, p.Action.ABANDON)).kind, p.Phase.SELECTED)
         started = act(state, p.Action.START)
         while True:
             self.assert_refused(started, p.Action.ABANDON)
@@ -1464,7 +1639,7 @@ class TestGateBProtocol(unittest.TestCase):
         self.assertIsNone(fact(started, "migration_write"))
         self.assertFalse(serves(started))
         written = act(started, p.Action.WRITE)
-        self.assertEqual(phase(act(written, p.Action.FORWARD)).kind, p.Phase.SELECTED)
+        self.assertEqual(phase(append_decision(written, p.Action.FORWARD)).kind, p.Phase.SELECTED)
         restarted = settle(p.host_restart(started, 1))
         self.assertEqual(classify(restarted).reason, "started_before_first_write_restart_requires_disposition")
         self.assertFalse(serves(restarted))
@@ -1738,7 +1913,7 @@ class TestGateBProtocol(unittest.TestCase):
                     registered = assert_edge(registered, step)
                 self.assertEqual(fact(registered, "registered").data[0], binding)
                 self.assertEqual(p._directory(registered, "live").final, binding.nonce)
-                self.assertEqual(phase(act(settle(registered), p.Action.ABANDON)).kind, p.Phase.SELECTED)
+                self.assertEqual(phase(append_decision(settle(registered), p.Action.ABANDON)).kind, p.Phase.SELECTED)
 
     def test_post_intent_continuation(self):
         counts = Counter()
@@ -1946,7 +2121,7 @@ class TestGateBProtocol(unittest.TestCase):
                 self.assertTrue(fact(rebooted, "owner_disposition", role))
             moved = settle(act(rebooted, p.Action.EXCHANGE))
             self.assertEqual(classify(moved).outcome, p.Outcome.PROCEED)
-            self.assertEqual(phase(act(moved, p.Action.CORRECTED)).kind, p.Phase.SELECTED)
+            self.assertEqual(phase(append_decision(moved, p.Action.CORRECTED)).kind, p.Phase.SELECTED)
 
     def test_exit_requires_outcome_beyond_admitted_command(self):
         retained = settle(act(forward_ready(enroll(initial())), p.Action.RETAIN_ORIGINAL))

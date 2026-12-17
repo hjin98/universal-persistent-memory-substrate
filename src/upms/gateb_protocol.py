@@ -126,7 +126,7 @@ _RECONCILIATION_OPERATIONS = (
     "remove_acknowledged_request", "record_owner_restore",
     "record_policy_witness", "persist_generation_taint", "clear_policy_guard",
     "finish_policy_invalidation", "project_owner_disposition", "record_policy_incident",
-    "withdraw_policy_readiness",
+    "withdraw_policy_readiness", "publish_phase_intent", "append_phase_intent",
 )
 Operation = Enum("Operation", {value.upper(): value for value in
                               (*(action.value for action in Action),
@@ -185,8 +185,11 @@ class Container:
     directories: tuple[Directory, ...] = ()
     # Attempt-derived names observed in custody, including incomplete publication.
     capture_residue: tuple[tuple[int, str], ...] = ()
-    # Positive observations at the target of the first migration write.
-    migration_writes: tuple[int, ...] = ()
+    # A complete target observation enumerates attempts with a write. An
+    # empty tuple proves absence; None means the observation is unavailable.
+    migration_writes: tuple[int, ...] | None = None
+    # Synced as part of the authority projection, outside the ledger document.
+    phase_intent: Record | None = None
 
 
 @dataclass(frozen=True)
@@ -484,6 +487,8 @@ def apply(state: State, step: Step, *, actor: Actor,
             _require(evidence.policy_sample_clean, "current_clean_policy_sample_required")
     if step.operation in (Operation.BEGIN_NONCE_REGISTRATION, Operation.RESUME_NONCE_REGISTRATION):
         _require(_has(state, evidence, Check.PREPARE), "registration_preflight_revalidation_required")
+    if step.operation == Operation.APPEND_PHASE_INTENT:
+        _require(_phase_intent_proved(state, evidence), "phase_intent_revalidation_required")
     if step.operation == Operation.OPEN_MAPPING:
         slot = _slot(state, step.role)
         _require(slot.opening is not None and opened is not None
@@ -943,6 +948,15 @@ def _loss_or_restore(state: State) -> str | None:
     residue.update(attempt for slot in state.scratches for attempt in slot.capture_staging)
     if (residue or state.container.migration_writes) and (reason := _attempt_trace_loss(state, residue)):
         return reason
+    if state.container.migration_writes is None:
+        try:
+            history = _history(state.ledger)
+        except Refused as error:
+            return str(error)
+        if history.fact("migration_write") is None:
+            return "migration_write_observation_unknown"
+    if reason := _phase_intent_loss(state):
+        return reason
     observed = _observed_taints(state)
     pending = _pending_supervisor_incident(state)
     unprojected = pending.data[1] if pending is not None else ()
@@ -1024,7 +1038,7 @@ def _attempt_trace_loss(state: State, capture_attempts: set[int]) -> str | None:
                 or settled.data != (prepared.digest,) or inventory.data != (prepared.digest, prepared.data[0])
                 or reader.data[0] != prepared.digest):
             return "capture_residue_without_authorization"
-    for attempt in state.container.migration_writes:
+    for attempt in state.container.migration_writes or ():
         started = by_attempt.get((attempt, Phase.STARTED))
         settled = by_attempt.get((attempt, "migration_started_settled"))
         write = by_attempt.get((attempt, "migration_write"))
@@ -1032,6 +1046,55 @@ def _attempt_trace_loss(state: State, capture_attempts: set[int]) -> str | None:
                 or settled.data != (started.digest,) or write.data[0] != started.digest):
             return "migration_write_without_authorization"
     return None
+
+
+_INTENT_PHASES = (Phase.STARTED, Phase.SELECTED)
+_INTENT_ACTIONS = (Action.START, Action.ABANDON, Action.FORWARD, Action.CORRECTED)
+
+
+def _phase_intent_loss(state: State) -> str | None:
+    ledger = state.ledger
+    assert ledger is not None
+    container = state.container
+    intent = container.phase_intent
+    tip = ledger.records[-1] if ledger.records else None
+    if intent is not None:
+        if ledger.tail != intent.previous and tip != intent:
+            return "phase_intent_prefix_unproved"
+    elif tip is not None and tip.kind in _INTENT_PHASES and container.authority not in (None, tip.digest):
+        # A raw append needs the pending authority intent. Once authority
+        # projects, its ordinary digest is the witness instead.
+        previous = next((row for row in reversed(ledger.records[:-1])
+                         if row.attempt == tip.attempt and row.kind in (Phase.PREPARED, Phase.STARTED)), None)
+        if previous is not None and container.authority == previous.digest:
+            return "phase_intent_missing_after_append"
+    return None
+
+
+def _publish_phase_intent(state: State, kind: Phase, attempt: int, *data) -> State:
+    assert state.ledger is not None and state.container.phase_intent is None
+    intent = _record(kind, attempt, data, state.ledger.tail)
+    return replace(state, container=replace(state.container, phase_intent=intent))
+
+
+def _phase_intent_proved(state: State, evidence: Evidence | None) -> bool:
+    intent = state.container.phase_intent
+    if intent is None:
+        return False
+    if intent.kind == Phase.STARTED:
+        return _has(state, evidence, Check.IMAGE)
+    return _proof(state, evidence, Check(intent.data[0])) == intent.data[-1]
+
+
+def _complete_phase_intent(state: State, head: Record, evidence: Evidence) -> Decision:
+    intent = state.container.phase_intent
+    assert intent is not None and state.ledger is not None
+    if intent.attempt != head.attempt or not _has_active_fences(state, head):
+        return _hold("phase_intent_prefix_unproved")
+    if not _phase_intent_proved(state, evidence):
+        return _hold("phase_intent_revalidation_required")
+    return _continue(state, "append_phase_intent", replace(
+        state, ledger=Ledger((*state.ledger.records, intent), intent.digest)))
 
 
 def _enrollment(state: State, evidence: Evidence | None) -> Decision | None:
@@ -1130,8 +1193,9 @@ def _projection(state: State, history: History, head: Record,
             return _hold("selection_revalidation_required")
         if head.kind == Phase.STARTED and not _has(state, evidence, Check.IMAGE):
             return _hold("image_revalidation_required")
+        remaining_intent = None if container.phase_intent == head else container.phase_intent
         return _continue(state, "project_" + head.kind + "_authority", replace(
-            state, container=replace(container, authority=head.digest)))
+            state, container=replace(container, authority=head.digest, phase_intent=remaining_intent)))
     if container.authority != head.digest:
         return _hold("phase_authority_missing_or_stale")
     if release:
@@ -1508,6 +1572,8 @@ def _reconcile(state: State, evidence: Evidence | None, *, rescinding: bool = Fa
         projection = _projection(state, history, head, evidence)
         if projection is not None:
             return projection
+        if container.phase_intent is not None:
+            return _complete_phase_intent(state, head, evidence)
         if head is not None and head.kind in (Phase.PREPARED, Phase.STARTED):
             for role, number in bound:
                 if not _finished(history, role):
@@ -1614,6 +1680,8 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                      for role, number in affected), "taint_generation_unverified")
         return replace(state, readiness=None, policy_uncertain=affected, policy_guard=True,
                        policy_incident=incident, policy_projected=(*state.policy_projected, pending.digest))
+    _require(state.container.phase_intent is None or action == Action.RESOLVE_UNBOUND,
+             "protocol_not_settled")
     _require(pending is None and not state.booting, "durable_state_unverified")
     assert state.ledger is not None
     history = _history(state.ledger)
@@ -1726,6 +1794,8 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                  and _allocation_check(state, history, replacing=changed) is None,
                  "replacement_scope_unproved")
         scope = (head.digest, tuple(_directory(state, role) for role in changed))
+        _require(all(not item.final and not item.temporary for item in scope[1]),
+                 "nonce_present_without_registration_intent")
         authorization = state.replacement_authorization
         if action == Action.AUTHORIZE_REREGISTER:
             _require(authorization is None or authorization[0] != scope,
@@ -1794,7 +1864,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
             _require(image is None, "image_already_bound")
             return _append(state, "image", attempt, _proof(state, evidence, Check.IMAGE))
         _require(image is not None, "verified_image_required")
-        return _append(state, Phase.STARTED, attempt, image.digest)
+        return _publish_phase_intent(state, Phase.STARTED, attempt, image.digest)
     if action == Action.WRITE:
         _require(head.kind == Phase.STARTED and history.fact("migration_write") is None
                  and available, "first_write_preconditions_missing")
@@ -1818,8 +1888,9 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                  and state.container.retained_intent == (attempt if corrected else None),
                  "selection_or_retained_intent_conflict")
         assert check is not None
-        return _append(state, Phase.SELECTED, attempt, check.value,
-                       "stage" if corrected else "live", head.digest, _proof(state, evidence, check))
+        return _publish_phase_intent(state, Phase.SELECTED, attempt, check.value,
+                                     "stage" if corrected else "live", head.digest,
+                                     _proof(state, evidence, check))
     if action in _ROLE_ACTIONS:
         return _begin_retirement(state, history, _slot(state, role), bound.get(role), action, evidence)
     if action == Action.RETIRE_IMAGE:
@@ -1906,8 +1977,11 @@ def begin(state: State, action: Action, evidence: Evidence | None = None, *, act
     if actor == Actor.SUPERVISOR:
         _require(evidence.policy_sample_clean, "current_clean_policy_sample_required")
     after = _begin(state, action, evidence, role, generation)
-    operation = ("withdraw_retirement_readiness"
-                 if action == Action.CLOSE and state.readiness is not None else action.value)
+    operation = action.value
+    if action in _INTENT_ACTIONS:
+        operation = "publish_phase_intent"
+    elif action == Action.CLOSE and state.readiness is not None:
+        operation = "withdraw_retirement_readiness"
     step = _step(state, operation, after, role)
     if actor == Actor.SUPERVISOR:
         return replace(step, lifecycle_session=evidence.lifecycle_session)

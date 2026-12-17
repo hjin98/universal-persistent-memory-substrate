@@ -664,6 +664,9 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_30_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Ratified 0.28 plus changes marked (0.30): round 10b model binding; one-document ledger and lone rollback; owner tool uses the model; children, pinning and last use; recovery-copy inventory; interrupted open; device-number witness. Superseded by 0.31 (in preparation). |
 | `UPMS_Migration_Contract_0_30_Gate_B_Sol_Review_2026-12-17.md` | Review record (GPT-6.2 Sol, cross-family) | NO-PASS: OD-9 moves a D3 boundary; last use unproved after wrapper death; first-write producer owed. |
 | `UPMS_Migration_Contract_0_30_Gate_B_Disposition_2026-12-17.md` | Disposition (Claude) | OD-9 withdrawn: write-ahead intent keeps the ratified boundary (model round 11); containment by a delegated cgroup; positive absence for the first write. |
+| `UPMS_Gate_B_Round_11_Evidence_2026-12-17.md` | Evidence (GPT-6.2 Sol) | Model round 11: write-ahead intent for START and selection; tri-state first-write observation; re-registration refusal over surviving nonce bytes. Round 11b repairs in progress. |
+| `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md` | Generated table (GPT-6.2 Sol) | Owner-selected profile, round 11. |
+| `UPMS_Gate_B_Round_11_Claude_Review_2026-12-17.md` | Review record (Claude agent, cross-family) | PASS with repairs: unknown first-write hold too broad (Medium-1); guard tests and mutants; wider decision cuts. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.

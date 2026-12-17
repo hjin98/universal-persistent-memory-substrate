@@ -1,0 +1,203 @@
+# UPMS Gate B round 11 model evidence
+
+17 December 2026 · Codex, OpenAI family, GPT-6.2 Sol assignment · SSDP 7.2.1 · D4 model candidate for independent review. Base `c104baa20bb57f649759a4e5699e45cba3a02850`. The baseline model and harness are the reviewed Round 10b pair at `5cf9575`. OD-3 binds Gate B 0.28 under ratified D3 0.3 and D4 0.77. The round 11 brief authorizes a model repair and evidence. Binding this revision still requires cross-family review and owner ratification. [OD-3](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md) · [D3 ratification](UPMS_Owner_Ratification_Increment_16c_Recovery_Image_D3_0_3_2026-12-15.md) · [Round 10b baseline](UPMS_Gate_B_Round_10_Evidence_2026-12-17.md#round-10b-repairs)
+
+## Findings, repairs and proposed 0.31 readings
+
+| Finding | Executable change and disposition | Proposed 0.31 reading |
+|---|---|---|
+| A synced START or selection could be lost before the first peer projection | The supervisor first publishes the canonical prospective record in the authority document. Its kind, attempt, data and previous ledger digest fix the record. START data bind the verified image. Selection data bind the decision value, selected role, predecessor phase and proof. The following append copies that exact record. A matching authority projection atomically supersedes the intent with the phase digest. | In §B6.2–B6.3, make the intent and authority projection fields of the same atomically replaced authority document. The authority is already a supervisor-written phase witness independent of the supervisor ledger document. This adds no store, leaves the journal order intact and avoids a separate clearing window. Sync intent before starting the ledger effect. Keep the synced START and selection boundaries in M4/M7 and ratified §B6.3. Treat the earlier durable intent as fixing the same decision conservatively. |
+| A missing append is ambiguous when its intent survives | An exact prefix with current fences, readiness, allocation and matching proof permits only the intended append. A policy witness can proceed through its independent chain and guard. A changed prefix holds with `phase_intent_prefix_unproved`. Missing current proof holds with `phase_intent_revalidation_required`. The model checks the proof again at append use. The target observation can add its own hold. | Do not discard, replace or rescind a surviving decision intent on the strength of the pre-append view. Reacquire exclusion and current evidence. The selection proof digest must still identify the exact proof bound by the intent. A producer unable to establish that identity holds. The START proof revalidates the image already bound by the intent and ledger prefix. |
+| An authority rollback can lose the intent while the raw append survives | A raw START or selection with predecessor authority and no intent holds with `phase_intent_missing_after_append`. After authority projects, the existing authority digest witnesses the phase and the journal and settlement complete in their existing order. A genuine pre-intent crash with positive no-write evidence still admits the independent no-write selection path. | Distinguish intent loss from normal projection by reading the complete authority record. The raw ledger row fixes the outcome even if the authority restore leaves the predecessor projection. |
+| An empty result could stand for an unobserved first write | An available `migration_writes` enumerates observed attempts with a write. An explicit empty tuple means positively verified absence in the observed scope. An unavailable observation is `None`, including the initial default. It holds with `migration_write_observation_unknown` when current write authorization is absent. A present effect with lost authorization still holds with `migration_write_without_authorization`. With the write row surviving, progress relies on that row and the existing independent result checks. The pure model has no target-write effect. | B-0c must bind exact attempt, pinned target, first-write boundary and lifetime under exclusion. Supply a complete observation only with positive evidence of absence for relevant targets outside the reported present set. Treat ambiguous write or read outcomes as unknown, and preserve Gate A's separate no-write and original-admissibility proofs. This model supplies no permission to issue or repeat SQL. |
+| Round 10b restart check covered only the disappearing scratch observation | Sealed, `.partial` and working sites remain observable across restart and hold with `capture_residue_without_authorization`, with all commands refused. At the scratch site the entire restarted endpoint equals the restarted pre-reader baseline. The inherited disposition assertions confirm that each of the three owner commands binds its own retired generation, leaves the successor intact and keeps serving fenced. | An old ephemeral mapping becoming unavailable supplies a disposition route under the existing owner rules. Persistent residue survives the modeled restart and keeps the hold. No erasure implication follows. |
+| The joint test name implied that the injector proves co-observation | Renamed and commented the test. It changes both chains and checks both tails and the effect of supplying a single snapshot pair. A valid pair's co-observation is supplied by the environment. | Require one atomic document for both chains and tails in §B6.2. A pair of independently valid prefixes alone does not prove a shared document version. |
+| Owner admission was outside the Round 10b refusal assertion | Every classified rollback hold now probes all scoped supervisor and owner commands through `begin` with their respective locks. The focused rollback after re-registration exposed a real admission gap in the model. A surviving nonce on a changed role could let `AUTHORIZE_REREGISTER` reauthorize that role after its exact registration row disappeared. Both owner authorization and the supervisor plan now require empty nonce paths on changed roles without a surviving capture covering that replacement. The existing rollback diagnosis stays `directory_continuity_unproved`. | Read 0.28 §B1.4's empty paths at first intent together with its orphan-residue rule. Fresh authorization cannot absorb nonce bytes for a changed role whose exact capture was lost. Same-object OD-7 continuation with a surviving capture and exact later intent still follows its own rule. |
+
+The authority choice, exact selected-proof identity check, tri-state representation and re-registration refusal are D4 model concretizations proposed here. The harness catalogs 55 evidence-loss reasons and five terminal reasons, up from 51 and five in Round 10b. It binds compatible causes for all four new evidence-loss reasons. The record encoding is unchanged. The public upgrade uses a read-only source connection and rejects a pending migration with `recovery_profile_unavailable` in its existing check. That entry point, host checks, owner tool revision 7 and all bound documents are outside this candidate diff. [Model](../../src/upms/gateb_protocol.py) · [Harness](../../tests/test_gateb_protocol.py) · [Public upgrade source check](../../src/upms/upgrade.py) · [0.30 review](UPMS_Migration_Contract_0_30_Gate_B_Sol_Review_2026-12-17.md) · [Disposition](UPMS_Migration_Contract_0_30_Gate_B_Disposition_2026-12-17.md)
+
+## Sweep design
+
+The generated table records the owner-selected `restore_via_tool` profile with OD-7. The two comparators hold on interrupted persistent registration, using `restore_via_tool` and `untracked` respectively. The principal matrix restores every earlier document on the retained predecessor path, holding other stores fixed. It checks each compatible peer/trace hold and ordinary, supervisor and owner refusal there. Every other cut must converge to the entire actual crash-before state after acyclic reconciliation. The existing endpoint sweep keeps ten explicit/environment edges and 64 automatic effects as bounds, and the principal still checks all 24 scratch-role and image-disposition orders.
+
+For each of the four decision kinds the harness pairs the pre-append intent state with the raw append state. Immediate ledger rollback at the raw append returns the exact pending state. Both the direct process crash after intent and the crash after restoring that ledger prefix must resume with exactly the fixed record. The refusal probe exercises all explicit commands, including START and the three selections. Rewinding the authority immediately after the raw append holds. Older ledger cuts with the intent still present also run through the principal matrix. The focused test separately withdraws the append proof and changes the ledger tail, checking both holds and append-use refusal. The capture and positive-write sweeps retain the Round 10b two-sided authorizer oracle. The unknown observation additionally checks every uncut principal state and pairs each state carrying WRITE with every earlier ledger document. Four policy orders remain at eligible ordinals 0, 200, 400 and so on, where an active enrollment and at least one mapped scratch define eligibility. These overlays are independent runs on the respective observations.
+
+## Counts and comparison with Round 10b
+
+Each cell in the first table is the Round 11 count followed by its signed difference from Round 10b. The exit counts are visits or keys as indicated. Elapsed values are seconds for the Round 11 profile sweep.
+
+| Measure | Tool · OD-7 | Tool · hold | Untracked · hold |
+|---|---:|---:|---:|
+| command probes | 2,781,067 (+16,561) | 2,777,723 (+16,561) | 2,865,351 (+17,321) |
+| command attestation omissions | 25,408 (-78) | 24,694 (-78) | 25,196 (+4) |
+| endpoints with bounded exit | 34,456 (+266) | 34,088 (+266) | 34,354 (+276) |
+| longest exit in explicit/environment edges | 6 (+0) | 6 (+0) | 6 (+0) |
+| depth-1 endpoints | 21,372 (-124) | 21,160 (-124) | 21,362 (-102) |
+| incident commands admitted | 30,413 (-76) | 29,637 (-76) | 30,267 (+8) |
+| incident traces | 154,326 (+1,053) | 154,130 (+1,053) | 148,926 (+1,019) |
+| depth-2 endpoints | 131,435 (+1,145) | 131,559 (+1,145) | 127,317 (+1,103) |
+| incident recovery visits | 405,472 (+1,667) | 392,482 (+1,589) | 389,034 (+1,615) |
+| first-command suffix traces | 10,219 (-138) | 10,023 (-138) | 10,227 (-116) |
+| continuation attestation omissions | 5,120 (+80) | 5,060 (+80) | 5,060 (+80) |
+| principal restart placements | 11,805 (+14) | 11,805 (+14) | 11,805 (+14) |
+| lone ledger rollback placements | 360,131 (+279) | 360,131 (+279) | 360,131 (+279) |
+| other process crash placements | 58 (+0) | 58 (+0) | 58 (+0) |
+| process crashes losing sync knowledge | 36 (+0) | 36 (+0) | 36 (+0) |
+| principal states | 11,805 (+14) | 11,805 (+14) | 11,805 (+14) |
+| role orders with image placement | 24 (+0) | 24 (+0) | 24 (+0) |
+| endpoint/depth/cause tuples including principal | 152,807 (+1,021) | 152,719 (+1,021) | 148,679 (+1,001) |
+| distinct endpoint/cause pairs including principal | 150,506 (+1,015) | 150,410 (+1,015) | 146,346 (+971) |
+| Profile elapsed, s | 552.433 (+107.122) | 578.473 (+115.701) | 591.846 (+109.550) |
+| Direct restart or interruption terminal outcomes | 480 (+0) | 572 (+0) | 572 (+0) |
+| Restart or interruption terminal exit targets | 736 (+2) | 828 (+2) | 828 (+2) |
+| Evidence-loss exemption visits | 109,523 (+681) | 109,517 (+681) | 111,747 (+695) |
+| Terminal exemption visits | 10,312 (+84) | 10,812 (+84) | 2,870 (+0) |
+
+### Rollback outcomes
+
+| Population | Cuts | Δ vs 10b | Peer-detected | Trace-detected | Crash-equivalent | Unclassified |
+|---|---:|---:|---:|---:|---:|---:|
+| Principal rollback · Tool · OD-7 | 360,131 | +279 | 351,403 (+472) | 2,990 (-159) | 5,738 (-34) | 0 |
+| Principal rollback · Tool · hold | 360,131 | +279 | 351,403 (+472) | 2,990 (-159) | 5,738 (-34) | 0 |
+| Principal rollback · Untracked · hold | 360,131 | +279 | 351,403 (+472) | 2,990 (-159) | 5,738 (-34) | 0 |
+| Injected observation and policy rollback · Tool · OD-7 | 474,676 | +133,656 | 252,940 (+130,984) | 215,764 (+856) | 5,972 (+1,816) | 0 |
+| Injected observation and policy rollback · Tool · hold | 474,676 | +133,656 | 252,940 (+130,984) | 215,764 (+856) | 5,972 (+1,816) | 0 |
+| Injected observation and policy rollback · Untracked · hold | 474,676 | +133,656 | 252,940 (+130,984) | 215,764 (+856) | 5,972 (+1,816) | 0 |
+
+The following injected-sweep breakdown applies independently to each setting. Each policy order sampled 58 of 11,562 eligible states.
+
+| Observation or order | Uncut observations | Cuts | Peer-detected | Trace-detected | Crash-equivalent |
+|---|---:|---:|---:|---:|---:|
+| .partial | 1,746 (+10) | 50,477 (+211) | 17,590 | 32,323 | 564 |
+| sealed | 1,746 (+10) | 50,477 (+211) | 17,590 | 32,323 | 564 |
+| working | 1,746 (+10) | 50,477 (+211) | 17,590 | 32,323 | 564 |
+| scratch:decompress | 1,746 (+10) | 50,477 (+211) | 17,590 | 32,323 | 564 |
+| target write | 3,840 (+4) | 132,728 (+96) | 44,434 | 86,436 | 1,858 |
+| unknown target write | 11,805 (+11,805) | 132,728 (+132,728) | 130,834 | 36 | 1,858 |
+| supervisor-first | 58 (+0) | 1,799 (-3) | 1,799 | 0 | 0 |
+| owner-first | 58 (+0) | 1,799 (-3) | 1,799 | 0 | 0 |
+| mixed | 58 (+0) | 1,857 (-3) | 1,857 | 0 | 0 |
+| repeated | 58 (+0) | 1,857 (-3) | 1,857 | 0 | 0 |
+
+- sealed produced 32,301 exact `capture_residue_without_authorization` holds per setting.
+- target write produced 86,400 exact `migration_write_without_authorization` holds per setting.
+- unknown target write produced 86,400 exact `migration_write_observation_unknown` holds per setting.
+
+### Immediate intent and raw-append cuts
+
+The ledger cut is already included in the principal rollback matrix. The explicit crash and authority cuts are supplemental. Each row applies independently to all three settings.
+
+| Fixed decision | Crash after intent, same append | Ledger cut, same append | Authority cut, held | Contrary decision admissions |
+|---|---:|---:|---:|---:|
+| migration_started | 2 | 2 | 2 | 0 |
+| proved_no_write_and_original_admissible | 8 | 8 | 8 | 0 |
+| proved_forward_success | 2 | 2 | 2 | 0 |
+| proved_synced_exchange_guard_and_credentials | 2 | 2 | 2 | 0 |
+
+### Why the counts moved
+
+- The principal has 14 additional states per setting, one for each intent. The eight no-write selections, two STARTs, two forward selections and two corrected selections give the row crosswalk below. Collapsing the intent edge in the owner-selected graph maps the other 11,791 states one-to-one to Round 10b, with matching decision, reason and serving fields. The 14 raw-append rows have changed rollback summaries. The 24 role and image-position schedules and the longest observed exit of six explicit/environment edges are preserved.
+- The new intent rows carry 279 earlier-document pairs. A rollback of an older document with the latest intent still present now holds on the exact prior-ledger-tail mismatch. The matrix recorded 558 such holds per setting across both the intent rows and raw append rows. At the raw rows that moves 193 cuts from the former trace or crash-equivalent classifications to peer-detected holds. The remaining older cuts in those rows were already peer-detected. Each immediate raw-append cut continues to have full crash-before equality, with both executions now fixed to the same pending record.
+- Each capture overlay has ten additional eligible states and 211 additional cuts owing to intents during the capture authorization lifetime. The positive-write overlay has four additional eligible states and 96 additional cuts from the forward and corrected selection intents. The new unknown overlay adds 11,805 uncut observations and 132,728 rollback cuts. Cuts holding on unknown are counted in the matrix's non-trace hold bucket, called peer-detected in the table. They report unavailable absence evidence.
+- The policy sampler still chooses 58 states per setting at the same eligible ordinals. All 14 intent states are eligible. The inserted states change which ledger prefixes those ordinals sample, giving three fewer cuts per order and 7,312 exact receipt-loss holds overall, down from 7,324.
+- The new nodes are included in the inherited field-loss, restore, incident, command-suffix and restart schedules. An admitted decision at a settled prefix now creates a pending node whose subsequent append and projection are automatic. This changes the deduplicated recovery endpoints and their command sets even when the resumed decision reaches the same prior endpoint. Those two effects account for the changes to incident traces, recovery visits, depth-1 and depth-2 endpoints, endpoint/cause totals, admitted commands, command probes, missing-command-proof probes and hold/exit visits. The owner-selected incident groups increased from 446 to 451. Continuation omissions increased by 80 per setting because the four distinct append contexts each exercise all 20 check omissions.
+- In each tracked-restore setting, the added restore placements account for 56 further `owner_restore_pending_provenance` visits and 28 further `restore_history_missing` visits, the full increase in terminal exemptions. The untracked setting takes its existing modeled restore branches, which accounts for its different incident and command-count changes.
+- Restarts are placed at all 14 additional principal observations. At the two pending START observations they reach the same `started_recovery_path_unproved` targets as restarts at the raw START rows after exact scratch disposition. This adds two visits to that terminal exit target per setting, from 14 to 16. Direct clean terminal outcomes, other clean terminal targets, registration-prefix and descriptor-sync crash placements are preserved.
+- Runtime covers the additional unknown rollback product and owner-command checks on held cuts, alongside the new incident states and proof omissions. The profile elapsed values are measurements of these runs under `nice -n 19` and include scheduler variation.
+
+### Owner-selected intent rows
+
+The generated table labels each intent edge with the requested action. This crosswalk pairs each intent and its raw append.
+
+| Fixed decision | Intent row → raw append row |
+|---|---|
+| START | 111 → 118, 151 → 174 |
+| No-write original | 99 → 103, 101 → 105, 107 → 113, 112 → 119, 116 → 124, 122 → 133, 135 → 153, 152 → 175 |
+| Forward original | 216 → 255, 374 → 426 |
+| Corrected stage | 451 → 506, 651 → 711 |
+
+## Per-operation lone-rollback table
+
+The matrix rows concern the model and the supplied observations. Physical operations name the producer boundary. `Crash-equivalent` denotes whole-state equality after acyclic reconciliation with a crash before the actual lost append.
+
+| Effect outside the supervisor document | Authorizing record and rollback classification | Executable evidence and boundary |
+|---|---|---|
+| `activate_enrollment` | `enrolled`. Peer-detected after activation by the active owner line. Crash-equivalent before activation. | Matrix at `activate_enrollment`. `test_lone_rollback_requires_an_earlier_valid_document` verifies a self-consistent empty head. |
+| `project_prepared_journal` | `prepared`. Peer-detected by the surviving journal, with custody residue or preparation mismatch. | Matrix at `project_prepared_journal`. |
+| `project_prepared_authority` | `prepared` and matching journal. Peer-detected by surviving authority and journal. | Matrix at `project_prepared_authority`. |
+| `install_stage_fence` | `prepared` and matching authority and journal. Peer-detected across lost preparation. Crash-equivalent on loss confined to an append after all three projections and before a dependent effect. | Matrix at `install_stage_fence` and `settle_prepared`. |
+| `clear_rescinded_journal` | `rescission`. Crash-equivalent for an otherwise intact prefix where reconciliation recovers the same projections. Later changes to captured directories or divergent projections hold by trace or peer. | Matrix at both rescission prefixes and at `finish_rescission` and second preparation. The cleared-journal successor from state 8 deduplicates to state 6. `test_prebarrier_crash_and_restart_allow_projection_or_exact_rescission` checks both cleanup paths. |
+| `write_nonce_temporary`, `rename_nonce` | Binding and exact registration intent. Trace-detected from an orphan temporary or final nonce if the intent is lost, or peer-detected for an older phase cut. | Matrix at each nonce write and rename. `test_post_release_nonce_continuation` covers the re-registration producer and descriptor checks. |
+| `remove_partial_nonce_temporary` | Exact held intent. A surviving partial with no intent is trace-detected. If the path is empty again and there is no other surviving effect, it is the empty pre-write prefix. | Matrix tests empty and visible paths. `test_post_intent_continuation` exercises replacement and partial-prefix continuation. The principal path does not itself inject the partial then a rollback. |
+| `sync_nonce_temporary`, `sync_visible_nonce`, `sync_nonce_directory` | Same exact intent. Sync receipts are local. Crash-equivalent when the only difference is local receipt state. Bytes without intent remain trace-detected. | Matrix after each sync. `test_resumed_nonce_preflight_and_syncs` shows fresh receipts required after OD-7 renewal. |
+| Capture launch, sealed publication, partial publication, working copy and decompression staging | `prepared_settled`, `inventory`, `reader_authorized`. Trace-detected whenever one of these is lost and a bound capture path survives. Losing the image attestation alone permits crash-equivalence while the reader and copy authority survives. | Capture trace sweep and `test_lone_rollback_external_traces`. Fixtures supply presence, including an incomplete partial. Real path discovery, qualified reader lifetime, pressure and storage faults remain owed. A scratch root becomes unobservable on restart and still requires the existing owner disposition. |
+| `publish_phase_intent` and raw START append | Synced authority intent binds exact `migration_started`, prior ledger tail and verified image. An immediate loss of only the ledger append or a crash after intent permits the same append with current proof. Older lost prefixes hold on the intent. With a raw append and lost authority intent, the surviving row fences. | All settings, START crash and paired ledger and authority cuts. The exact-tail and missing-proof probes exercise the new reasons. |
+| `project_migration_started_authority`, `project_migration_started_journal` | Authority replaces the matching intent with the START digest. A surviving projection detects ledger rollback after this replacement. Reconciliation proceeds to the matching journal and settlement while proof and fencing hold. | Matrix at both started projections. |
+| First migration write at the target | `migration_write` plus settled start. An effect surviving loss of authorization is trace-detected. A valid earlier document admits the usual crash-before continuation only with positive absence and otherwise adequate proof. An unknown observation with the write authorization missing holds. | Independent positive and unknown observation sweeps and focused checks. B-0c supplies the real boundary and proof. |
+| `project_retained_original_intent` | `retain_original`. Peer-detected by surviving retained intent. Crash-equivalent for reconstructible settlement with exact intent, before any physical move. | Matrix at `project_retained_original_intent` and `settle_retained_original_intent`. |
+| Corrected slot move `environment/observed_slot_move` | Settled retention and Gate C's independent exact prebinding. Trace-detected by swapped observed locations if the compatible window disappears. Loss of only the later `exchange` attestation is crash-equivalent to the fenced moved window. | Matrix before and after move and attestation. See also `test_reregistration_exchange_and_restore`. Gate C performs and verifies the real move. |
+| `publish_phase_intent` and raw selection append | Synced authority intent binds exact selection value, selected role, predecessor phase, proof and ledger tail. With the immediately preceding ledger, the decision persists and only the same record can be appended. A lost intent with its raw record surviving holds. | All three selection kinds across all settings, paired crash, ledger rollback and authority rollback. |
+| `project_selected_authority`, `project_selected_journal` | Authority replaces its matching intent with the selection digest. The authority or journal that survives a rollback fences the selection. | Matrix at both selection projections on all three selection paths. |
+| Physical scratch paths removed and parents synced | Settled selection plus actual children/path exclusion. The model records an observed removal. A cut losing selection after projections is peer-detected. A cut losing only the removal fact, before request effects, has the same measured-absence/resync path if the producer can prove it. | Matrix at `verify_scratch_path_removal` and `publish_retirement_request`. Physical checked absence and parent sync require W30. |
+| `publish_retirement_request` | `retirement_request` and exact removal. Peer-detected by the surviving request binding. | Matrix at `publish_retirement_request`. |
+| `withdraw_retirement_readiness`, `begin_owner_close`, `close_requested_mapping`, `record_request_completion` | Exact request, then owner intent and attribution. Peer-detected by the independently retained request or completion. | Matrix at all four edges. `test_lone_rollback_owner_scratch_records` cuts back after request unlink too. |
+| `reserve_generation`, `record_open_intent`, `open_mapping`, `publish_generation`, `publish_readiness` | In the retirement branch these depend on the request and exact completion. Peer-detected even after acknowledgement/unlink via the completion. In the boot branch generation and intent stores are independently authoritative. | Matrix at all five successor edges. Existing host-restart placements exercise the separately authorized boot branch. Real open/readiness needs owner qualification. |
+| `remove_acknowledged_request` | `retirement_ack` or exact projected owner disposition. Peer-detected when a completion survives absence of the still-required request. Disposition-row loss alone can replay the exact owner tuple before recognizing request removal. | Matrix at `remove_acknowledged_request`. `test_lone_rollback_owner_scratch_records` exercises retained owner disposition and row replay. |
+| `owner_disposes_unavailable_scratch` | Exact prepared scope, active settled barrier and any named request/removal. Peer-detected by surviving owner disposition missing a required scope record. | `test_lone_rollback_owner_scratch_records`, both request-backed and missing-settlement cuts. |
+| `project_supervisor_policy_incident`, `persist_generation_taint`, `clear_policy_guard`, `finish_policy_invalidation` | Exact `policy_taint_observed`. Peer-detected by owner projection or guard-clear receipt, or a newly tainted generation without any surviving witness. Before the owner effect, loss of the witness alone is crash-equivalent, with owner-first samples still available for replay. | Policy sweep crosses completed projection receipts with earlier documents. `test_lone_rollback_policy_receipts` covers both incident orders and repeated same-scope incidents. `test_supervisor_records_before_owner_projection` and `test_taint_suffix_commands_and_two_restarts` cover intermediate prefixes. |
+| Physical image disposition and terminal accounting | Settled selection for disposition, settled seal for accounting. Peer-detected if the phase is lost after its projection. Loss of a later fact alone is crash-equivalent in the model. Physical idempotent evidence requires the exact authorized removal or an authenticated same-attempt mirror/readonly projection and remains conditional. | Matrix at `verify_image_disposition`, `seal` and `verify_terminal_accounting`. No physical unlink, mirror or credential effect was exercised. OD-5 and Gate C control the real operations. |
+| `project_sealed_authority`, `project_sealed_journal` | `sealed`. Peer-detected from surviving seal authority and journal. | Matrix at both seal projections. |
+| `project_released_authority` | `released`. Peer-detected by the surviving release authority. | Matrix at `project_released_authority`. |
+| `clear_released_journal`, `clear_released_stage_marker` | `released_settled`. Peer-detected by the exact release projection or missing pre-settlement fence. | Matrix at both cleanup operations, with explicit admission comparison. |
+| `authorize_re_registration` and subsequent nonce effects | Require exact release, selected allocation and empty nonce paths on changed roles for a fresh plan. A lost re-registration binding holds on the changed allocation or lost nonce intent. Owner authorization and supervisor planning refuse a changed role with surviving nonce residue and no matching capture. | Matrix covers the earlier release barrier. `test_post_release_nonce_continuation` covers fresh approval, valid continuation and the focused rollback at visible nonce publication. |
+| `mark_enrollment_terminal` | `de_enrolled`. Peer-detected by the terminal owner line. Before the owner effect, the loss is crash-equivalent. | Matrix at `de_enrollment` and `mark_enrollment_terminal`. |
+
+
+The authorization-only appends affect the chains. The pending first owner line and restore event precede their dependent effects, as do owner-first policy guard changes. Unbound taint disposition uses the retired generation, witnessed taint and its independent attempt-zero tuple. A surviving taint or policy receipt reveals loss of its witness. Ordinary admission and completion re-report are reads.
+
+## Remaining authority and qualification
+
+The model closes the 0.30 OD-9 counterexample under the single-document fault assumption. No replacement durability boundary at the peer projection is needed. **Possible SERIOUS CHALLENGE carried forward, real first-write producer at §§B6.2–B6.3 and the B-0 WRITE row.** The producer and its review must establish positive absence at the pinned target across interrupted writes or supply a separately authorized durable observation. A registry read alone does not establish it. Round 11 exercises the model hold and grants no producer qualification. The real capture probes, delegated cgroup containment and last-use proof from the 0.30 disposition, storage and sync qualification, OD-2, OD-5, the open §B9 items and Gate C remain separately owned. [0.30 review](UPMS_Migration_Contract_0_30_Gate_B_Sol_Review_2026-12-17.md) · [B-0 WRITE](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md#explicit-supervisor-actions) · [OD-3 limits](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md#what-is-not-ratified-or-settled)
+
+**Realized evidence envelope.** This is finite executable Gate B evidence. Material findings cover loss of irrevocable-decision evidence, unavailable first-write observation, restart and copy-disposition scope, and owner re-registration admission. The sweeps use synthetic readouts and typed model effects with the co-observed one-document rollback assumption. The tested set includes the principal one-attempt paths, the focused re-registration and second-preparation paths, and the inherited bounded incidents. The full cross-product of incidents and follow-on histories, repeated or simultaneous rollback, real adapter observations, atomicity and fsync behavior, actual media or SQL writes, host/owner tool operation, credentials, capacity, performance qualification and Gate C execution were outside these runs. No agent was delegated. The evidence relies on migration lifecycle and D4 model authority. No consequential judgment uses accepted D1 theory–evidence or D2 retrieval authority, so a recorded-tension search against those definitions was outside scope.
+
+## Executions and bindings
+
+The four invocations ran serially using `PYTHONPATH=src:.`, `nice -n 19`, and `$R/.dev/env/bin/python -m tests`. The full invocations named `tests.test_gateb_protocol` and set `UPMS_GATEB_PROTOCOL_TABLE` to separate disposable files.
+The two focused invocations named `test_phase_intent_exact_tail_and_current_proof`, `test_first_write_unknown_and_positive_absence`, `test_lone_rollback_hold_owner_admission_after_restart`, `test_no_write_boundary_round4_state_307` and `test_counterfactuals` within `tests.test_gateb_protocol.TestGateBProtocol`. Each log header records `c104baa`, two dirty paths and the executable digests at entry. The generated table is from the final run.
+
+| Run | Exact result | Log |
+|---|---|---|
+| Focused first | `Ran 5 tests in 0.229s` · `FAILED (failures=1)` | [round11-focused-first.log](../../../../.dev/wip/i16c/r34/round11-focused-first.log) |
+| Focused after owner refusal repair | `Ran 5 tests in 3.478s` · `OK` | [round11-focused-second.log](../../../../.dev/wip/i16c/r34/round11-focused-second.log) |
+| Full module, preliminary digests | Interrupted at owner-selected row 10,191 with exit 130. No final test result. | [round11-full-1.log](../../../../.dev/wip/i16c/r34/round11-full-1.log) |
+| Full module, final digests and table | `Ran 36 tests in 1728.308s` · `OK` | [round11-full-2.log](../../../../.dev/wip/i16c/r34/round11-full-2.log) |
+
+| Artifact | SHA-256 |
+|---|---|
+| [gateb_protocol.py](../../src/upms/gateb_protocol.py) | `a48da25a1d3f27f340ddb9d4c0c7532afb6ff45e154b9434fb5899d515bdbfe8` |
+| [test_gateb_protocol.py](../../tests/test_gateb_protocol.py) | `02c1a8a5a732e0706b0174b327378a035b3b7755872220456cc90214ff3eb81a` |
+| [UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md) | `e370fcd960f3683dd9d1891af3e07b0c16b0b460333945ac3e4f60f96b11cea5` |
+| [UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md) | `c16eb4dcb3068302ddf0d37e93b38f7758ab67dc157dc316da60cd7af7a24dfd` |
+| [UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_3.md](UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_3.md) | `024e4a2b61ed78417b328e4717194066a146f2a30b7110ac7e30bd5abf20a661` |
+| [UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_15.md](UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_15.md) | `e73755e849c827b628f19f00ba6fed65e803897701620d0c2078d33c2560f417` |
+| [UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md](UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md) | `25520f52d27ec4102cc6c38f3824d9b08982664c974f8b523248c6da8a7573f8` |
+| [UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_30_Gate_B_Allocations.md](UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_30_Gate_B_Allocations.md) | `13f966994800a1591c12311f67159312d3958bc22c1386f459da2b2403579f09` |
+| [UPMS_Migration_Contract_0_30_Gate_B_Sol_Review_2026-12-17.md](UPMS_Migration_Contract_0_30_Gate_B_Sol_Review_2026-12-17.md) | `606e07517d37a0dc3f5f8ca37ffa1c98259a7bc37a9901c79d98300eca590280` |
+| [UPMS_Migration_Contract_0_30_Gate_B_Disposition_2026-12-17.md](UPMS_Migration_Contract_0_30_Gate_B_Disposition_2026-12-17.md) | `9b2b90f6abc33548ab1d47043a7bc044c370cabac2efda4b84cce3ee8d7bfa4c` |
+| [UPMS_Gate_B_Round_10b_Claude_Repair_Check_2026-12-17.md](UPMS_Gate_B_Round_10b_Claude_Repair_Check_2026-12-17.md) | `42eeb900fd1c1179ae0844368612f2233292c7c4cc667333f7c5b7e95331b97d` |
+| [UPMS_Gate_B_Round_10_Evidence_2026-12-17.md](UPMS_Gate_B_Round_10_Evidence_2026-12-17.md) | `e291898c132d3e7d216009a2fac2794433c730e81e9512b144dc0061fd51b72f` |
+| [UPMS_Gate_B_Protocol_Model_Reachable_States_Round_10_2026-12-17.md](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_10_2026-12-17.md) | `83e6f26dd45449ef65e0f25e13ebd93fc96f4805ee4d203d34b5b323e37154df` |
+| [UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md) | `77eff691391507b2bd5209ce9127b8832cd7f0c29d2b5d890c7ce35b6f0e0119` |
+| [upms-luks.sh](../../ops-draft/upms-luks.sh) | `0626b3b0dbe726fedeeb2580f828502adede0de09daa92f043622aa28eb4d43d` |
+| [gateb_host.py](../../src/upms/gateb_host.py) | `7af3b3fa1d48143311598364de6371b0bfece8f7025dc42497b6489a102c7e92` |
+| [test_gateb_host.py](../../tests/test_gateb_host.py) | `a536a93d7bca33d2edcf2310ad29164312b1bba817a26784052feac71d796151` |
+| [upgrade.py](../../src/upms/upgrade.py) | `5013d1e5da333d5b278cd53bb40a816e65e292ad1eb2b12b88a60fa8eac58250` |
+| [round11-focused-first.log](../../../../.dev/wip/i16c/r34/round11-focused-first.log) | `c5c6c0b5efa865a228bb117d776d0531cbf51bb7d35f07090e2acdc343130232` |
+| [round11-focused-second.log](../../../../.dev/wip/i16c/r34/round11-focused-second.log) | `6e18f9d11ce69dc3f630bc20a2b06decb8c4fc7d8cacfd732e457cb7835e2730` |
+| [round11-full-1.log](../../../../.dev/wip/i16c/r34/round11-full-1.log) | `0bea12ce65da25557892498ed25dbfec1ca65a4934177e121e5d896df0181f9d` |
+| [round11-full-2.log](../../../../.dev/wip/i16c/r34/round11-full-2.log) | `361560b73ceed1aa886248e1168bd08ae3fe83a5279f73ee99526f6ad583f5e7` |
+
+The Round 10b code/test baseline digests were `0110fce9ed6bb181cc567f6754c5e8cf2679c09e487d18ec2c564f745b936423` and `e69cae1ac1a51571ed7f67a7ea5962e08f02018b7b8a2fc3fff696b7a40d1701`.
+
+**Variant disclosure.** Three executed round 11 model digests and three harness digests form one lineage from Round 10b. The first focused run exposed owner re-authorization over nonce residue. The repaired digest passed the repeated focused run and began the first full sweep. The final digest removed a duplicate cache wrapper, restricted intent clearing to its matching projected record and reused the existing explicit-command refusal reason. The final harness labeled the published option and checked each pending option's missing proofs separately. The interrupted sweep is not part of the final counts. Selection used the same fail-closed, exact-record, trace, equality and bounded exit oracles on reused deterministic fixtures. Each completed mutation pass exercised the same 64 inherited source perturbations (62 distinct changed-source digests per source base, 124 across the two bases). The repeated focused and preliminary full mutation runs use the same first mutation base. The three profile settings and the policy sampling rule were fixed before execution. No learned model, parameter search, preprocessing variant, dataset or held-out split was involved. Earlier development history is outside this execution count.
