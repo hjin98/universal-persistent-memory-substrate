@@ -12326,3 +12326,96 @@ command probes 2,764,506, command attestation omissions 25,486, endpoints with b
 | trace-detected | nonce_present_without_registration_intent | 2955 |
 | trace-detected | rescinded_preparation_continuity_unproved | 156 |
 
+## Round 10b repairs
+
+The supervisor replaces one document containing both chains and their tails. The added sweeps overlay a capture observation through the pre-retirement prefix, an observed target write at each state carrying WRITE, and four policy orders at every 200th eligible state, starting at the first. Each rollback hold refuses all supervisor commands and ordinary serving. The following counts cover the owner-selected profile.
+
+| Observation or order | Injected states |
+|---|---:|
+| .partial | 1736 |
+| mixed | 58 |
+| owner-first | 58 |
+| repeated | 58 |
+| scratch:decompress | 1736 |
+| sealed | 1736 |
+| supervisor-first | 58 |
+| target write | 3836 |
+| working | 1736 |
+
+| Observation or order | Result | Reason | Placements |
+|---|---|---|---:|
+| .partial | crash-equivalent | awaiting_exact_gate_c_slot_move | 2 |
+| .partial | crash-equivalent | awaiting_exchange_attestation | 4 |
+| .partial | crash-equivalent | awaiting_explicit_successor_adoption | 120 |
+| .partial | crash-equivalent | settled_protocol_state | 448 |
+| .partial | peer-detected | completed_request_authorization_missing | 8008 |
+| .partial | peer-detected | phase_authority_missing_or_stale | 18 |
+| .partial | peer-detected | retirement_request_binding_mismatch | 8888 |
+| .partial | peer-detected | settled_phase_authority_missing_or_stale | 72 |
+| .partial | peer-detected | settled_prepared_projection_missing_or_stale | 114 |
+| .partial | peer-detected | unacknowledged_request_missing | 312 |
+| .partial | peer-detected | unexpected_retained_original_intent | 140 |
+| .partial | trace-detected | capture_residue_without_authorization | 32116 |
+| .partial | trace-detected | directory_continuity_unproved | 24 |
+| mixed | peer-detected | projected_policy_witness_missing | 1860 |
+| owner-first | peer-detected | projected_policy_witness_missing | 1802 |
+| repeated | peer-detected | projected_policy_witness_missing | 1860 |
+| scratch:decompress | crash-equivalent | awaiting_exact_gate_c_slot_move | 2 |
+| scratch:decompress | crash-equivalent | awaiting_exchange_attestation | 4 |
+| scratch:decompress | crash-equivalent | awaiting_explicit_successor_adoption | 120 |
+| scratch:decompress | crash-equivalent | settled_protocol_state | 448 |
+| scratch:decompress | peer-detected | completed_request_authorization_missing | 8008 |
+| scratch:decompress | peer-detected | phase_authority_missing_or_stale | 18 |
+| scratch:decompress | peer-detected | retirement_request_binding_mismatch | 8888 |
+| scratch:decompress | peer-detected | settled_phase_authority_missing_or_stale | 72 |
+| scratch:decompress | peer-detected | settled_prepared_projection_missing_or_stale | 114 |
+| scratch:decompress | peer-detected | unacknowledged_request_missing | 312 |
+| scratch:decompress | peer-detected | unexpected_retained_original_intent | 140 |
+| scratch:decompress | trace-detected | capture_residue_without_authorization | 32116 |
+| scratch:decompress | trace-detected | directory_continuity_unproved | 24 |
+| sealed | crash-equivalent | awaiting_exact_gate_c_slot_move | 2 |
+| sealed | crash-equivalent | awaiting_exchange_attestation | 4 |
+| sealed | crash-equivalent | awaiting_explicit_successor_adoption | 120 |
+| sealed | crash-equivalent | settled_protocol_state | 448 |
+| sealed | peer-detected | completed_request_authorization_missing | 8008 |
+| sealed | peer-detected | phase_authority_missing_or_stale | 18 |
+| sealed | peer-detected | retirement_request_binding_mismatch | 8888 |
+| sealed | peer-detected | settled_phase_authority_missing_or_stale | 72 |
+| sealed | peer-detected | settled_prepared_projection_missing_or_stale | 114 |
+| sealed | peer-detected | unacknowledged_request_missing | 312 |
+| sealed | peer-detected | unexpected_retained_original_intent | 140 |
+| sealed | trace-detected | capture_residue_without_authorization | 32116 |
+| sealed | trace-detected | directory_continuity_unproved | 24 |
+| supervisor-first | peer-detected | projected_policy_witness_missing | 1802 |
+| target write | crash-equivalent | awaiting_exact_gate_c_slot_move | 2 |
+| target write | crash-equivalent | awaiting_exchange_attestation | 4 |
+| target write | crash-equivalent | awaiting_explicit_successor_adoption | 192 |
+| target write | crash-equivalent | settled_protocol_state | 1662 |
+| target write | peer-detected | completed_request_authorization_missing | 25960 |
+| target write | peer-detected | phase_authority_missing_or_stale | 432 |
+| target write | peer-detected | release_fence_lost_before_settlement | 240 |
+| target write | peer-detected | retirement_request_binding_mismatch | 13706 |
+| target write | peer-detected | settled_phase_authority_missing_or_stale | 3012 |
+| target write | peer-detected | terminal_enrollment_mismatch | 348 |
+| target write | peer-detected | unacknowledged_request_missing | 684 |
+| target write | peer-detected | unexpected_retained_original_intent | 42 |
+| target write | trace-detected | directory_continuity_unproved | 38 |
+| target write | trace-detected | migration_write_without_authorization | 86310 |
+| working | crash-equivalent | awaiting_exact_gate_c_slot_move | 2 |
+| working | crash-equivalent | awaiting_exchange_attestation | 4 |
+| working | crash-equivalent | awaiting_explicit_successor_adoption | 120 |
+| working | crash-equivalent | settled_protocol_state | 448 |
+| working | peer-detected | completed_request_authorization_missing | 8008 |
+| working | peer-detected | phase_authority_missing_or_stale | 18 |
+| working | peer-detected | retirement_request_binding_mismatch | 8888 |
+| working | peer-detected | settled_phase_authority_missing_or_stale | 72 |
+| working | peer-detected | settled_prepared_projection_missing_or_stale | 114 |
+| working | peer-detected | unacknowledged_request_missing | 312 |
+| working | peer-detected | unexpected_retained_original_intent | 140 |
+| working | trace-detected | capture_residue_without_authorization | 32116 |
+| working | trace-detected | directory_continuity_unproved | 24 |
+
+| Executable | SHA-256 |
+|---|---|
+| `gateb_protocol.py` | `0110fce9ed6bb181cc567f6754c5e8cf2679c09e487d18ec2c564f745b936423` |
+| `test_gateb_protocol.py` | `e69cae1ac1a51571ed7f67a7ea5962e08f02018b7b8a2fc3fff696b7a40d1701` |

@@ -295,8 +295,8 @@ def decode_record(raw: bytes) -> Record:
 
 @dataclass(frozen=True)
 class Ledger:
-    # A single atomic document contains the chain and its expected tail.
-    # Keep the tail when modelling loss of an individual row.
+    # One logical chain and its expected tail in the shared supervisor
+    # document. Keep the tail when modelling loss of an individual row.
     records: tuple[Record, ...] = ()
     tail: str = ZERO
 
@@ -1397,12 +1397,13 @@ def _reconcile(state: State, evidence: Evidence | None, *, rescinding: bool = Fa
                 return _hold(str(error))
             head = history.head
             if (head is None or head.attempt != attempt
-                    or head.kind not in (Phase.PREPARED, Phase.STARTED, Phase.SELECTED)
-                    or not _has_active_fences(state, head)):
+                    or head.kind not in (Phase.PREPARED, Phase.STARTED, Phase.SELECTED)):
                 return _hold("owner_disposition_authorization_missing")
             settled = history.fact(head.kind + "_settled")
             if settled is None or settled.data != (head.digest,):
                 return _hold("owner_disposition_authorization_missing")
+            if not _has_active_fences(state, head):
+                return _hold("owner_disposition_fence_missing_or_stale")
             return _continue(state, "project_owner_disposition", _append(
                 state, "owner_disposition", attempt, role, number, tainted, request, removal, incident, proof), role)
     if state.booting:
@@ -1939,11 +1940,11 @@ def restore_container(state: State, snapshot: Container) -> State:
 
 
 def rollback_ledger_document(state: State, *, ledger: Ledger, policy_log: Ledger) -> State:
-    """Restore a prior snapshot of the supervisor document, including both heads.
+    """Restore a prior snapshot of the atomically replaced supervisor document.
 
-    The environment supplies a pair from one earlier observation. Prefix checks
-    exclude divergent chains; the adapter cannot infer snapshot chronology from
-    the restored document itself.
+    The environment supplies both chains and tails from one earlier observation.
+    Prefix checks exclude divergent chains; the adapter cannot infer snapshot
+    chronology from the restored document itself.
     """
     current = (state.ledger, state.policy_log)
     restored = (ledger, policy_log)
