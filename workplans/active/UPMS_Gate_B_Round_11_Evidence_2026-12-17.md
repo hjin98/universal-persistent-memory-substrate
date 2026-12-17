@@ -272,3 +272,38 @@ Invocations used `PYTHONPATH=src:.`, `nice -n 19` and `"$R/.dev/env/bin/python" 
 | [Full host module](../../../../.dev/wip/i16c/r35/round11b-host.log) | `Ran 69 tests in 641.903s` · `OK` | `53bfcf7cfb93f929338609de5f56f718641266c5ec01d8ebab21529ef57c577e` |
 
 The host log records successful stub/model replay through setup, close and open intent, successor, incident, taint and restore. The two full modules ran in sequence in 2,357.777 seconds combined. The host run exercised only disposable fixtures and shims. The owner-tool revision 7 digest remains `0626b3b0dbe726fedeeb2580f828502adede0de09daa92f043622aa28eb4d43d`. The host module's implementation digest remains `7af3b3fa1d48143311598364de6371b0bfece8f7025dc42497b6489a102c7e92`.
+
+## Round 11c repairs
+
+17 December 2026 · Codex, OpenAI family · SSDP 7.2.1 · D4 model candidate. The clean base was `55618c9`. Its model, protocol tests, host tests and table match the reviewed 11b digests above. OD-3 binds the 0.28 text and the Round 9 model. This candidate still needs a cross-family review and an owner rebind. [Round 11b check](UPMS_Gate_B_Round_11b_Claude_Repair_Check_2026-12-17.md) · [OD-3](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md)
+
+| Finding | Repair and evidence |
+|---|---|
+| Medium-1 · RESCIND admitted an unknown first-write observation | The explicit command now requires `()` in addition to the exact pre-barrier prefix and the existing ABANDON attestation. The raw PREPARED test checks continued journal projection under unknown, refused RESCIND under unknown, admitted RESCIND with `()`, and the prior hold and refusal for a present unauthorized write. The `rescind_accepts_unknown_write` mutant removes only the new guard. The focused test kills it with `Refused not raised`. |
+| Low-2 · The unknown overlay reused the reconcile/serving scope predicate for its oracle | The overlay now calls `begin` with both observations for ABANDON, START (IMAGE), WRITE and RESCIND at every principal state in all three profiles. It asserts refusal under unknown and compares positive-absence admission to the 11b rows. The command check has no dependency on the reconcile/serving scope predicate. |
+
+**Proposed 0.31 reading.** Apply 0.28 §§B1.4, B6.3 and B6.5 at both pre-barrier prefixes, `L` and `L+J` before authority projection. Require the independent ABANDON attestation and positive absence in the target-write observation to rescind. An unknown observation leaves exact PREPARED projections available through their existing checks. The command audit found ABANDON and START behind the settled PREPARED fence, and WRITE behind the STARTED-without-WRITE fence. IMAGE records the verified image. FORWARD and CORRECTED require a WRITE record. Disposition, accounting and release rely on the applicable durable decision and their own proofs. Preparation of another attempt follows enrollment or release. The audit found no further absence-dependent admission gap. [0.28 contract](UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md) · [0.30 disposition](UPMS_Migration_Contract_0_30_Gate_B_Disposition_2026-12-17.md) · [B-0 command contracts](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md#explicit-supervisor-actions)
+
+**Rows versus 11b.** Under unknown, RESCIND moves from admitted to refused at rows 4, 5, 11 and 13. Rows 4 and 11 are raw PREPARED. Rows 5 and 13 also have the journal projection. The second preparation's rows 11 and 13 are probed directly because the principal schedule stops after one rescission. Each profile checks 47,220 paired command probes, for 141,660 in total. The numbered principal rows, admissions under `()`, unknown-overlay reconcile and serving results, and rollback and decision-cut counts match 11b. [Regenerated table](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md#round-11c-repairs)
+
+**Evidence boundary and lineage.** Materiality means admitting a command without the required proof, changing a recovery or serving decision, or missing such a change in the test oracle. Examined the explicit command branches and the finite three-profile model sweeps, including existing intent cuts and rollback overlays, the raw PREPARED control and counterfactuals, and disposable host fixtures/shims. Outside coverage are live observation producers and SQL effects, physical storage and sync durability, arbitrary fault combinations or longer schedules, last-use containment, production qualification and Gate C. The public upgrade's read-only pre-write refusal was checked in source. The candidate is one model revision descended from 11b, evaluated on the inherited three profiles and explicit absence, unknown and present-write observations. The counterfactual suite has 72 named perturbations with 70 distinct executable digests. One perturbation was added in this round. The focused and full runs repeat the same counterfactuals. Selection used the stipulated command boundary and paired deterministic controls, with no held-out data or tuning. D1/D2 tension inquiry was inapplicable because the judgment used D3/D4 authority. [Public upgrade guard](../../src/upms/upgrade.py) · [Round 11b lineage](#round-11b-repairs)
+
+**Possible SERIOUS CHALLENGE carried forward.** B-0c and §§B6.2–B6.3 still owe a qualified first-write observation scoped to the exact attempt and pinned target under exclusion across interrupted or ambiguous writes. A registry-only read cannot prove positive absence. Claude owns proposal 0.31 and integration. Cross-family review and owner ratification of the new model, OD-2, OD-5, real custody, containment, storage qualification and Gate C remain open. [0.30 disposition](UPMS_Migration_Contract_0_30_Gate_B_Disposition_2026-12-17.md) · [B-0 WRITE](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md#explicit-supervisor-actions)
+
+### Bindings and runs
+
+| Artifact | SHA-256 |
+|---|---|
+| `src/upms/gateb_protocol.py` | `f918427712393e39cbd201f5efad4c2f1c4d2a16712a57c8684799abdeabab2e` |
+| `tests/test_gateb_protocol.py` | `9bd3b80b73ade39aba9b48c6083e89a7f5c37436229bc39a766825fbb88db060` |
+| `tests/test_gateb_host.py` | `7b6bcf14b74782fe052daf5ec66f02d610db1019bb85b0180aff411bc3b3287d` |
+| Regenerated table | `9d44785ecb8058bb615e8db3933c1ce0b10b04a74b96893475783d00b272eeb1` |
+| `rescind_accepts_unknown_write` in-memory mutant | `c37f18d8ad4576066b3b9e88d30e985cdfc2a2fd6cb5fcefcc3bcfd3fd6009e5` |
+
+The runs used `PYTHONPATH=src:.`, `nice -n 19` and `"$R/.dev/env/bin/python" -m tests`, in the order shown. The focused run selected `test_rescind_requires_positive_write_absence` and `test_counterfactuals` from `tests.test_gateb_protocol.TestGateBProtocol`. Each log starts with HEAD, the dirty-path count and the file digests.
+
+| Invocation | Exact result | Log SHA-256 |
+|---|---|---|
+| [Focused regression and counterfactuals](../../../../.dev/wip/i16c/r36/round11c-focused.log) | `Ran 2 tests in 3.707s` · `OK` | `7b68410e461f6951fe4fb2c5e8180c42e524672caf89fe9fef8a0d79b75649eb` |
+| [`tests.test_gateb_host`](../../../../.dev/wip/i16c/r36/round11c-host.log) | `Ran 69 tests in 560.741s` · `OK` | `777ea6c19c8ff080ad88ead38ef23545c99ee7e62492433a8cc1d60c4f3387f2` |
+| [`tests.test_gateb_protocol`](../../../../.dev/wip/i16c/r36/round11c-protocol.log) | `Ran 44 tests in 1682.098s` · `OK` | `3c7f63be30746d1e012dd64e71f10606d15ef63dba48fcf4b78d8fccb85d4249` |

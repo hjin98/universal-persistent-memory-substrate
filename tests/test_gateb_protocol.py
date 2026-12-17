@@ -962,6 +962,7 @@ class Exploration:
         self.decision_cuts = Counter()
         self.incident_cut_states = set()
         self.unknown_decision_changes = defaultdict(list)
+        self.absence_admissions = defaultdict(list)
         self.policy_eligible = 0
 
     def continuation(self, state, decision):
@@ -1163,10 +1164,28 @@ class Exploration:
                   "trace holds exactly on loss of its authorizer", observed, f"{site}/{found}")
             self.injected_rollbacks[site, outcome, found] += 1
 
+    def compare_first_write_admission(self, absent, unknown, ordinal):
+        # Probe begin independently of the reconcile and serving scope oracle.
+        for action in (p.Action.ABANDON, p.Action.START, p.Action.WRITE, p.Action.RESCIND):
+            try:
+                plan(absent, action)
+            except p.Refused:
+                pass
+            else:
+                self.absence_admissions[action].append(ordinal)
+            try:
+                plan(unknown, action)
+            except p.Refused:
+                pass
+            else:
+                check(False, "unknown first-write observation refuses command admission", unknown, action.value)
+            self.counts["first-write admission pairs"] += 1
+
     def unknown_write_rollbacks(self, state, decision, earlier, write, ordinal):
         site = "unknown target write"
         reason = "migration_write_observation_unknown"
         unknown = observe_trace(state, None, site)
+        self.compare_first_write_admission(state, unknown, ordinal)
         found = classify(unknown)
         dependent = first_write_observation_required(state)
         ordinary = serves(unknown)
@@ -1319,6 +1338,14 @@ class Exploration:
                                + ", ".join(f"{kind} {count}" for kind, count in sorted(rollback_results.items()))
                                + " |\n")
         self.counts["principal states"] = len(nodes)
+        # Round 11b principal parents, including both rescindable prefixes of
+        # the second preparation, whose RESCIND edges the schedule omits.
+        check(self.absence_admissions == {
+            p.Action.ABANDON: [96, 98, 102, 106, 109, 115, 123, 134],
+            p.Action.START: [106, 134],
+            p.Action.WRITE: [161, 280],
+            p.Action.RESCIND: [4, 5, 11, 13],
+        }, "positive absence preserves Round 11b command admissions", start, self.absence_admissions)
         check(sum(self.rollbacks.values()) == self.counts["lone ledger rollback placements"],
               "every rollback classified", start)
         check(all(self.injected_states[site] and any(
@@ -1392,6 +1419,17 @@ class Exploration:
             for (old, new), ordinals in sorted(self.unknown_decision_changes.items()):
                 self.out.write(f"| {' / '.join(map(str, old))} | {' / '.join(map(str, new))} | "
                                f"{len(ordinals)} | {', '.join(ordinal_ranges(ordinals))} |\n")
+            self.out.write("\n## Round 11c repairs\n\n"
+                           "The numbered rows and the unknown overlay's reconcile and serving results "
+                           "are unchanged from 11b. The admission sweep calls `begin` with each observation "
+                           "at every principal row, including the second preparation's pre-barrier prefixes "
+                           "where the schedule omits RESCIND edges. Only RESCIND changes under unknown.\n\n"
+                           "| Command | 11b and 11c admitted with `()` | 11b admitted with unknown | "
+                           "11c admitted with unknown |\n|---|---|---|---|\n")
+            for action, ordinals in self.absence_admissions.items():
+                admitted = ", ".join(ordinal_ranges(ordinals))
+                self.out.write(f"| `{action.name}` | {admitted} | "
+                               f"{admitted if action == p.Action.RESCIND else '—'} | — |\n")
             self.out.write("\n| Executable | SHA-256 |\n|---|---|\n")
             for path in (Path(p.__file__), Path(__file__), Path(__file__).with_name("test_gateb_host.py")):
                 self.out.write(f"| `{path.name}` | `{sha256(path.read_bytes()).hexdigest()}` |\n")
@@ -1562,6 +1600,18 @@ class TestGateBProtocol(unittest.TestCase):
         released = release(unknown)
         self.assertTrue(serves(released))
         self.assertEqual(phase(act(released, p.Action.PREPARE)).attempt, phase(released).attempt + 1)
+
+    def test_rescind_requires_positive_write_absence(self):
+        raw = act(enroll(owner_selected()), p.Action.PREPARE)
+        unknown = observe_trace(raw, None, "unknown target write")
+        self.assertEqual(classify(unknown).step.operation, p.Operation.PROJECT_PREPARED_JOURNAL)
+        with self.assertRaisesRegex(p.Refused, "irreversible_or_unproved_preparation"):
+            plan(unknown, p.Action.RESCIND)
+        absent = observe_trace(unknown, None, "no target write")
+        self.assertEqual(plan(absent, p.Action.RESCIND).operation, p.Operation.RESCIND_PREPARED)
+        present = observe_trace(raw, phase(raw).attempt, "target write")
+        self.assertEqual(classify(present).reason, "migration_write_without_authorization")
+        self.assert_refused(present, p.Action.RESCIND)
 
     def test_lone_rollback_requires_an_earlier_valid_document(self):
         before = owner_selected()
@@ -2850,6 +2900,7 @@ ROUND_11_PROBES = {
     "intent_missing": "test_phase_intent_missing_after_raw_append_holds",
     "unknown_scope": "test_first_write_unknown_outside_dependency",
     "unknown_required": "test_first_write_unknown_and_positive_absence",
+    "rescind_write_absence": "test_rescind_requires_positive_write_absence",
     "surviving_nonce": "test_reregistration_refuses_surviving_nonce_paths",
 }
 
@@ -2874,6 +2925,9 @@ MUTATIONS = (
      '        if history.fact("migration_write") is None:'),
     ("unknown_write_is_absence", "unknown_required",
      '            return "migration_write_observation_unknown"', "            return None"),
+    ("rescind_accepts_unknown_write", "rescind_write_absence",
+     'state.container.migration_writes == () and _rescission_prefix(state, history)',
+     '_rescission_prefix(state, history)'),
     ("reregister_with_surviving_nonce", "surviving_nonce",
      '        _require(all(not item.final and not item.temporary for item in scope[1]),\n'
      '                 "nonce_present_without_registration_intent")\n', ""),

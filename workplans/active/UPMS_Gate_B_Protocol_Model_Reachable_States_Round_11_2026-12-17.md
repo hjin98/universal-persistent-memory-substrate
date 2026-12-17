@@ -12266,7 +12266,7 @@ Three scratch roles under SSDP 7.2.1. Numbered rows form the principal schedule.
 | I450 | owner_tool/publish_readiness → proceed/settled_protocol_state | admit_ordinary_entry |
 | I451 | owner_tool/record_restart_retirement/scratch:verify → owner_tool/record_restart_retirement/scratch:decompress → owner_tool/record_restart_retirement/scratch:diag → owner_tool/reserve_generation/scratch:verify → owner_tool/record_open_intent/scratch:verify → owner_tool/open_mapping/scratch:verify → owner_tool/publish_generation/scratch:verify → owner_tool/reserve_generation/scratch:decompress → owner_tool/record_open_intent/scratch:decompress → owner_tool/open_mapping/scratch:decompress → owner_tool/publish_generation/scratch:decompress → owner_tool/reserve_generation/scratch:diag → owner_tool/record_open_intent/scratch:diag → owner_tool/open_mapping/scratch:diag → owner_tool/publish_generation/scratch:diag → owner_tool/publish_readiness → proceed/settled_protocol_state | admit_ordinary_entry |
 
-command probes 2,781,067, command attestation omissions 25,408, endpoints with bounded exit 34,456, longest exit in explicit/environment edges 6, depth-1 endpoints 21,372, incident commands admitted 30,413, incident traces 154,326, depth-2 endpoints 131,435, incident recovery visits 405,472, first-command suffix traces 10,219, continuation attestation omissions 5,120, principal restart placements 11,805, lone ledger rollback placements 360,131, other process crash placements 58, process crashes losing sync knowledge 36, principal states 11,805, role orders with image placement 24, endpoint/depth/cause tuples including principal 152,807, distinct endpoint/cause pairs including principal 150,506.
+command probes 2,781,067, command attestation omissions 25,408, endpoints with bounded exit 34,456, longest exit in explicit/environment edges 6, depth-1 endpoints 21,372, incident commands admitted 30,413, first-write admission pairs 47,220, incident traces 154,326, depth-2 endpoints 131,435, incident recovery visits 405,472, first-command suffix traces 10,219, continuation attestation omissions 5,120, principal restart placements 11,805, lone ledger rollback placements 360,131, other process crash placements 58, process crashes losing sync knowledge 36, principal states 11,805, role orders with image placement 24, endpoint/depth/cause tuples including principal 152,807, distinct endpoint/cause pairs including principal 150,506.
 
 | Hold exception | Kind | Endpoint visits | Rationale |
 |---|---|---:|---|
@@ -12541,8 +12541,19 @@ These are the changed principal rows under the **unknown target write** overlay.
 | hold / migration_write_observation_unknown / False | proceed / settled_protocol_state / False | 1288 | 121, 125, 129–132, 137–140, 143, 147–149, 158–160, 162–166, 177, 185–188, 192–194, 201, 205–208, 220–222, 235–238, 241, 245–247, 277–279, 281–285, 325–328, 332–334, 378–380, 699–701, 736–738, 764–775, 807–818, 837–839, 845–846, 849–850, 853–860, 894–895, 898–899, 902–909, 922–924, 928–939, 983–985, 1019–1030, 1033–1034, 1037–1038, 1041–1048, 1067–1069, 1095–1106, 1139–1140, 1143–1144, 1147–1154, 1191–1202, 1221–1223, 1229–1230, 1233–1234, 1237–1244, 1331–1332, 1335–1336, 1339–1346, 1359–1361, 1365–1376, 1509–1520, 1523–1524, 1527–1528, 1531–1538, 1673–1674, 1677–1678, 1681–1688, 2691–2692, 2695–2696, 2699–2700, 2805–2806, 2809–2810, 2813–2814, 2889–2912, 3009–3032, 3087–3088, 3091–3092, 3095–3096, 3106, 3108–3110, 3112, 3114–3116, 3118, 3120–3128, 3226, 3228–3230, 3232, 3234–3236, 3238, 3240–3248, 3285–3286, 3289–3290, 3293–3294, 3303–3326, 3429–3430, 3433–3434, 3437–3438, 3507–3530, 3532, 3534–3536, 3538, 3540–3542, 3544, 3546–3554, 3579–3580, 3583–3584, 3587–3588, 3663–3686, 3748, 3750–3752, 3754, 3756–3758, 3760, 3762–3770, 3819–3842, 3897–3898, 3901–3902, 3905–3906, 3916, 3918–3920, 3922, 3924–3926, 3928, 3930–3938, 4072, 4074–4076, 4078, 4080–4082, 4084, 4086–4094, 4131–4132, 4135–4136, 4139–4140, 4149–4172, 4389–4412, 4414, 4416–4418, 4420, 4422–4424, 4426, 4428–4436, 4654, 4656–4658, 4660, 4662–4664, 4666, 4668–4676, 6189, 6191, 6195, 6197, 6201, 6203, 6351, 6353, 6357, 6359, 6363, 6365, 6471–6494, 6633–6656, 6729, 6731, 6735, 6737, 6741, 6743, 6987, 6989, 6993, 6995, 6999, 7001, 7011–7034, 7173, 7175, 7179, 7181, 7185, 7187, 7269–7292, 7341, 7343, 7347, 7349, 7353, 7355, 7461–7484, 7605–7652, 7725, 7727, 7731, 7733, 7737, 7739, 7773–7796, 7893–7916, 7989, 7991, 7995, 7997, 8001, 8003, 8013–8036, 8061–8084, 8157–8180, 8277–8300, 8421–8468, 8613–8636, 8709–8732, 8781–8804, 8901–8924, 9069–9092, 9165–9188, 9429–9476, 9717–9740 |
 | hold / migration_write_observation_unknown / False | proceed / settled_protocol_state / True | 194 | 3, 9, 9333–9356, 9501–9524, 9885–9908, 10149–10172, 10317–10340, 10437–10460, 10749–10772, 10917–10940 |
 
+## Round 11c repairs
+
+The numbered rows and the unknown overlay's reconcile and serving results are unchanged from 11b. The admission sweep calls `begin` with each observation at every principal row, including the second preparation's pre-barrier prefixes where the schedule omits RESCIND edges. Only RESCIND changes under unknown.
+
+| Command | 11b and 11c admitted with `()` | 11b admitted with unknown | 11c admitted with unknown |
+|---|---|---|---|
+| `RESCIND` | 4–5, 11, 13 | 4–5, 11, 13 | — |
+| `ABANDON` | 96, 98, 102, 106, 109, 115, 123, 134 | — | — |
+| `START` | 106, 134 | — | — |
+| `WRITE` | 161, 280 | — | — |
+
 | Executable | SHA-256 |
 |---|---|
-| `gateb_protocol.py` | `cd84e7e8f0fa9f36db4a8419c3c70c661185ef2fd118a7f645f0dcd417b11a12` |
-| `test_gateb_protocol.py` | `fbd1582958211f239003f18ea6df1506e85f4f5fe53d4c6b58fef3a132406aae` |
+| `gateb_protocol.py` | `f918427712393e39cbd201f5efad4c2f1c4d2a16712a57c8684799abdeabab2e` |
+| `test_gateb_protocol.py` | `9bd3b80b73ade39aba9b48c6083e89a7f5c37436229bc39a766825fbb88db060` |
 | `test_gateb_host.py` | `7b6bcf14b74782fe052daf5ec66f02d610db1019bb85b0180aff411bc3b3287d` |

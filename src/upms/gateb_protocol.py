@@ -1745,7 +1745,8 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
     _require(state.enrollment is not None and state.enrollment.status == "active",
              "active_enrollment_required")
     if action == Action.RESCIND:
-        _require(_rescission_prefix(state, history), "irreversible_or_unproved_preparation")
+        _require(state.container.migration_writes == () and _rescission_prefix(state, history),
+                 "irreversible_or_unproved_preparation")
         projection = _reconcile(state, evidence, rescinding=True).step
         _require(projection is not None and projection.operation in (
                      Operation.PROJECT_PREPARED_AUTHORITY, Operation.PROJECT_PREPARED_JOURNAL),
