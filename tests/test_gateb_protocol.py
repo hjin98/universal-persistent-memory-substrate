@@ -133,6 +133,13 @@ def evidence(state, omit=None, *, lock=None):
         lifecycle_session="fixture-acquisition")
 
 
+def with_proof_digest(current, check, digest, *, selection=None):
+    proof, = (item for item in current.attestations if item.check is check and item.selection == selection)
+    attestations = tuple(replace(item, digest=digest) if item is proof else item
+                         for item in current.attestations)
+    return replace(current, attestations=attestations)
+
+
 def aid(binding):
     return ("aid-1", binding.filesystem, binding.protection, binding.protection_identity,
             binding.inode, binding.inode_generation, binding.nonce, binding.system_identifier)
@@ -1583,6 +1590,107 @@ class TestGateBProtocol(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, "phase_intent_revalidation_required"):
             p.apply(pending, step, actor=p.Actor.SUPERVISOR, evidence=changed)
 
+    def test_abandon_proof_at_append_and_projection(self):
+        selected = select(enroll(owner_selected()))
+        earlier = phase(selected)
+        for role in p.PROFILE_SCRATCH:
+            selected = complete_role(selected, role)
+        prepared = prepare(release(selected))
+        actor = p.Actor.SUPERVISOR
+        check = p.Check.ABANDON
+        digest = "c" * 64
+        current = with_proof_digest(evidence(prepared), check, digest)
+        publish = p.begin(prepared, p.Action.ABANDON, current, actor=actor)
+        observed = p.apply(prepared, publish, actor=actor, evidence=current)
+        intent = observed.container.phase_intent
+        self.assertEqual(intent.attempt, earlier.attempt + 1)
+        self.assertEqual(intent.data[-1], digest)
+        self.assertNotEqual(earlier.data[-1], digest)
+        for operation, reason in (
+            (p.Operation.APPEND_PHASE_INTENT, "phase_intent_revalidation_required"),
+            (p.Operation.PROJECT_SELECTED_AUTHORITY, "selection_revalidation_required"),
+        ):
+            current = with_proof_digest(evidence(observed), check, digest)
+            plan = p.reconcile(observed, current)
+            self.assertEqual((plan.outcome, plan.reason), (p.Outcome.CONTINUE, operation.value))
+            self.assertEqual(plan.step.operation, operation)
+            unknown = observe_trace(observed, None, "unknown target write")
+            for variant, candidate in (
+                ("matching", current),
+                ("different", with_proof_digest(current, check, "f" * 64)),
+                ("earlier attempt digest", with_proof_digest(current, check, earlier.data[-1])),
+                ("omitted", evidence(observed, omit=check)),
+            ):
+                case = f"{operation.value}/{variant}"
+                if variant != "matching":
+                    decision = p.reconcile(observed, candidate)
+                    self.assertEqual((decision.outcome, decision.reason, decision.step),
+                                     (p.Outcome.HOLD, reason, None), case)
+                    with self.assertRaisesRegex(p.Refused, reason, msg=case):
+                        p.apply(observed, plan.step, actor=actor, evidence=candidate)
+                decision = p.reconcile(unknown, replace(candidate, state=unknown))
+                self.assertEqual((decision.outcome, decision.reason, decision.step),
+                                 (p.Outcome.HOLD, "migration_write_observation_unknown", None), case)
+                with self.assertRaisesRegex(p.Refused, "stale_step", msg=case):
+                    p.apply(unknown, plan.step, actor=actor, evidence=replace(candidate, state=unknown))
+            self.assertFalse(p.may_serve(observed, current))
+            self.assertFalse(p.may_serve(unknown, replace(current, state=unknown)))
+            observed = p.apply(observed, plan.step, actor=actor, evidence=current)
+            self.assertEqual(rows(observed)[-1], intent)
+        self.assertIsNone(observed.container.phase_intent)
+        self.assertEqual(observed.container.authority, intent.digest)
+        self.assertFalse(serves(settle(observed)))
+
+    def test_begin_records_scoped_selection_proof(self):
+        forward = forward_ready(enroll(owner_selected()))
+        retained = settle(act(forward, p.Action.RETAIN_ORIGINAL))
+        corrected = settle(act(swap(retained), p.Action.EXCHANGE))
+        recorded = {}
+        expected = {}
+        for state, action, check in ((forward, p.Action.FORWARD, p.Check.FORWARD),
+                                     (corrected, p.Action.CORRECTED, p.Check.CORRECTED)):
+            current = with_proof_digest(evidence(state), check, "unscoped-" + check.value)
+            scoped, = (item for item in current.attestations if item.check is check and item.selection is not None)
+            unscoped = p._proof(state, current, check)
+            self.assertNotEqual(scoped.digest, unscoped)
+            intent = p.begin(state, action, current, actor=p.Actor.SUPERVISOR).after.container.phase_intent
+            recorded[action.name] = intent.data[-1]
+            expected[action.name] = scoped.digest
+        self.assertEqual(recorded, expected)
+
+    def test_release_and_terminal_projection_proof_identity(self):
+        state = select(enroll(owner_selected()))
+        for role in p.PROFILE_SCRATCH:
+            state = complete_role(state, role)
+        for action in (p.Action.RETIRE_IMAGE, p.Action.SEAL, p.Action.ACCOUNT):
+            state = settle(act(state, action))
+        for action, operation, actor, lock, reason, digest_index in (
+            (p.Action.RELEASE, p.Operation.PROJECT_RELEASED_AUTHORITY, p.Actor.SUPERVISOR,
+             p.LockMode.SHARED, "release_revalidation_required", -2),
+            (p.Action.DEENROLL, p.Operation.MARK_ENROLLMENT_TERMINAL, p.Actor.OWNER_TOOL,
+             p.LockMode.EXCLUSIVE, "de_enrollment_proof_required", -1),
+        ):
+            state = act(state, action)
+            row = phase(state)
+            check = p.CHECKS[action]
+            current = evidence(state, lock=lock)
+            proof, = (item for item in current.attestations if item.check is check)
+            self.assertEqual(proof.digest, row.data[digest_index])
+            plan = p.reconcile(state, current)
+            self.assertEqual(plan.step.operation, operation)
+            for candidate in (with_proof_digest(current, check, "f" * 64), evidence(state, omit=check, lock=lock)):
+                decision = p.reconcile(state, candidate)
+                self.assertEqual((decision.outcome, decision.reason, decision.step),
+                                 (p.Outcome.HOLD, reason, None), operation.value)
+                with self.assertRaisesRegex(p.Refused, reason, msg=operation.value):
+                    p.apply(state, plan.step, actor=actor, evidence=candidate)
+            projected = p.apply(state, plan.step, actor=actor, evidence=current)
+            if action == p.Action.RELEASE:
+                self.assertEqual(projected.container.authority, row.digest)
+                state = settle(projected)
+            else:
+                self.assertEqual(projected.enrollment.status, "terminal")
+
     def test_written_selection_proofs_at_append_and_projection(self, *, probe=None):
         written = forward_ready(enroll(owner_selected()))
         retained = settle(act(written, p.Action.RETAIN_ORIGINAL))
@@ -2989,9 +3097,12 @@ class TestGateBProtocol(unittest.TestCase):
             mutation_probe(self, scenario)
         for name, scenario, old, new in MUTATIONS:
             with self.subTest(mutation=name):
-                occurrences = 2 if name == "release_accepts_image_recheck" else 1
-                self.assertGreaterEqual(source.count(old), occurrences)
-                changed = source.replace(old, new, occurrences)
+                self.assertIn(old, source)
+                changed = source.replace(old, new, 1)
+                if name == "release_accepts_image_recheck":
+                    raw = "_release_projection_proved(state, evidence, head)"
+                    self.assertIn(raw, changed)
+                    changed = changed.replace(raw, new, 1)
                 module = types.ModuleType("_gateb_counterfactual")
                 sys.modules[module.__name__] = module
                 try:
@@ -3151,6 +3262,9 @@ _SKIP_PROOF = '    _require(check in (None, Check.FORWARD, Check.CORRECTED)'
 ROUND_11_PROBES = {
     "written_selection_proofs": "test_written_selection_proofs_at_append_and_projection",
     "selection_proof_identity": "test_phase_intent_selection_proof_identity",
+    "abandon_projection_proof": "test_abandon_proof_at_append_and_projection",
+    "begin_scoped_selection": "test_begin_records_scoped_selection_proof",
+    "release_projection_proofs": "test_release_and_terminal_projection_proof_identity",
     "intent_command_refusal": "test_phase_intent_refuses_bound_owner_disposition",
     "intent_prefix": "test_phase_intent_older_ledger_prefix_holds",
     "intent_missing": "test_phase_intent_missing_after_raw_append_holds",
@@ -3164,6 +3278,38 @@ ROUND_11_PROBES = {
 }
 
 MUTATIONS = (
+    ("begin_records_unscoped_selection_proof", "begin_scoped_selection",
+     "        proof = _proof(state, evidence, check, selection=scope)",
+     "        proof = _proof(state, evidence, check)"),
+    ("raw_abandon_accepts_different_digest", "abandon_projection_proof",
+     "        elif head.kind == Phase.SELECTED and not _phase_intent_proved(state, evidence):",
+     "        elif head.kind == Phase.SELECTED and not _has(state, evidence, Check.ABANDON):"),
+    ("raw_abandon_accepts_omitted_digest", "abandon_projection_proof",
+     "        elif head.kind == Phase.SELECTED and not _phase_intent_proved(state, evidence):",
+     "        elif head.kind == Phase.SELECTED and _has(state, evidence, Check.ABANDON)"
+     " and not _phase_intent_proved(state, evidence):"),
+    ("pending_abandon_accepts_omitted_digest", "abandon_projection_proof",
+     "        proved = _phase_intent_proved(state, evidence)",
+     "        proved = (_phase_intent_proved(state, evidence)"
+     " or intent.kind == Phase.SELECTED and not _has(state, evidence, Check.ABANDON))"),
+    ("pending_abandon_ignores_withdrawal_at_apply", "abandon_projection_proof",
+     '        _require(_phase_intent_proved(state, evidence), "phase_intent_revalidation_required")',
+     '        _require(intent.kind == Phase.SELECTED or _phase_intent_proved(state, evidence),'
+     ' "phase_intent_revalidation_required")'),
+    ("raw_abandon_ignores_withdrawal_at_apply", "abandon_projection_proof",
+     '        _require(_phase_intent_proved(state, evidence), "selection_revalidation_required")', "        pass"),
+    ("raw_release_accepts_different_proof", "release_projection_proofs",
+     "    return _proof_matches(state, evidence, Check.RELEASE, digest, allocation=allocation)",
+     "    return _has(state, evidence, Check.RELEASE, allocation=allocation)"),
+    ("raw_terminal_accepts_different_proof", "release_projection_proofs",
+     "        if not _proof_matches(state, evidence, Check.TERMINAL, head.data[-1]):",
+     "        if not _has(state, evidence, Check.TERMINAL):"),
+    ("raw_release_ignores_withdrawal_at_apply", "release_projection_proofs",
+     '        _require(_release_projection_proved(state, evidence, effective_phase(state)),\n'
+     '                 "release_revalidation_required")', "        pass"),
+    ("raw_terminal_ignores_withdrawal_at_apply", "release_projection_proofs",
+     '        _require(head is not None and _proof_matches(state, evidence, Check.TERMINAL, head.data[-1]),\n'
+     '                 "de_enrollment_proof_required")', "        pass"),
     ("written_selection_accepts_different_digest", "written_selection_proofs",
      "    if not current or current != result:",
      "    if not current:"),
@@ -3208,7 +3354,7 @@ MUTATIONS = (
      '        _require(bool(proofs) and proofs == step.selection_proofs, reason)',
      '        _require(bool(proofs) and proofs[:3] == step.selection_proofs[:3], reason)'),
     ("accept_different_selection_proof", "selection_proof_identity",
-     "return _proof(state, evidence, Check(intent.data[0])) == intent.data[-1]",
+     "return _proof_matches(state, evidence, Check(intent.data[0]), intent.data[-1])",
      "return _has(state, evidence, Check(intent.data[0]))"),
     ("allow_commands_during_intent", "intent_command_refusal",
      '    _require(state.container.phase_intent is None or action == Action.RESOLVE_UNBOUND,\n'

@@ -1394,6 +1394,15 @@ class OwnerTool(unittest.TestCase):
         with self.assertRaisesRegex(p.Refused, "selection_revalidation_required"):
             p.apply(raw, projection, actor=p.Actor.SUPERVISOR, evidence=fixture.evidence(raw, omit=p.Check.FORWARD))
         self.assertFalse(fixture.serves(fixture.settle(raw)))
+        # The same fixture's no-write route also requires its recorded proof at projection.
+        abandoned = fixture.append_decision(state, p.Action.ABANDON)
+        projection = fixture.classify(abandoned).step
+        self.assertEqual(projection.operation, p.Operation.PROJECT_SELECTED_AUTHORITY)
+        for candidate in (fixture.evidence(abandoned, omit=p.Check.ABANDON),
+                          fixture.with_proof_digest(fixture.evidence(abandoned), p.Check.ABANDON, "f" * 64)):
+            self.assertEqual(p.reconcile(abandoned, candidate).reason, "selection_revalidation_required")
+            with self.assertRaisesRegex(p.Refused, "selection_revalidation_required"):
+                p.apply(abandoned, projection, actor=p.Actor.SUPERVISOR, evidence=candidate)
         state = fixture.settle(fixture.act(state, p.Action.ABANDON))
         verify = role("verify")
         state = fixture.settle(fixture.act(state, p.Action.REMOVE_PATHS, verify))

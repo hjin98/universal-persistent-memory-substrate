@@ -506,6 +506,15 @@ def apply(state: State, step: Step, *, actor: Actor,
         _require(bool(proofs) and proofs == step.selection_proofs, reason)
     elif step.operation == Operation.APPEND_PHASE_INTENT:
         _require(_phase_intent_proved(state, evidence), "phase_intent_revalidation_required")
+    elif step.operation == Operation.PROJECT_SELECTED_AUTHORITY:
+        _require(_phase_intent_proved(state, evidence), "selection_revalidation_required")
+    elif step.operation == Operation.PROJECT_RELEASED_AUTHORITY:
+        _require(_release_projection_proved(state, evidence, effective_phase(state)),
+                 "release_revalidation_required")
+    elif step.operation == Operation.MARK_ENROLLMENT_TERMINAL:
+        head = effective_phase(state)
+        _require(head is not None and _proof_matches(state, evidence, Check.TERMINAL, head.data[-1]),
+                 "de_enrollment_proof_required")
     if step.operation == Operation.OPEN_MAPPING:
         slot = _slot(state, step.role)
         _require(slot.opening is not None and opened is not None
@@ -626,6 +635,11 @@ def _proof(state: State, evidence: Evidence | None, check: Check,
                  and item.allocation == allocation
                  and item.selection == selection
                  and (item.role, item.generation, item.incident) == (role, generation, incident)), "")
+
+
+def _proof_matches(state: State, evidence: Evidence | None, check: Check, digest: str,
+                   *, allocation: tuple | None = None) -> bool:
+    return bool(digest) and _proof(state, evidence, check, allocation=allocation) == digest
 
 
 def _slot(state: State, role: str | None) -> Scratch:
@@ -1143,7 +1157,14 @@ def _phase_intent_proved(state: State, evidence: Evidence | None) -> bool:
         return False
     if intent.kind == Phase.STARTED:
         return _has(state, evidence, Check.IMAGE)
-    return _proof(state, evidence, Check(intent.data[0])) == intent.data[-1]
+    return _proof_matches(state, evidence, Check(intent.data[0]), intent.data[-1])
+
+
+def _release_projection_proved(state: State, evidence: Evidence | None, row: Record | None) -> bool:
+    if row is None or row.kind != Phase.RELEASED:
+        return False
+    _, _, digest, allocation = row.data
+    return _proof_matches(state, evidence, Check.RELEASE, digest, allocation=allocation)
 
 
 def _complete_phase_intent(state: State, head: Record, evidence: Evidence) -> Decision:
@@ -1237,7 +1258,7 @@ def _projection(state: State, history: History, head: Record,
                 or container.authority != previous_digest or container.journal is not None
                 or container.stage_marker is not None):
             return _hold("de_enrollment_release_unverified")
-        if not _has(state, evidence, Check.TERMINAL):
+        if not _proof_matches(state, evidence, Check.TERMINAL, head.data[-1]):
             return _hold("de_enrollment_proof_required")
         assert state.enrollment is not None
         return _continue(state, "mark_enrollment_terminal", replace(
@@ -1253,16 +1274,16 @@ def _projection(state: State, history: History, head: Record,
     if container.authority == previous_digest:
         if container.journal != previous_digest or container.stage_marker != head.attempt:
             return _hold("phase_fence_missing_or_stale")
-        if release and not _has(state, evidence, Check.RELEASE, allocation=release_aid):
+        if release and not _release_projection_proved(state, evidence, head):
             return _hold("release_revalidation_required")
         proofs = ()
+        if head.kind == Phase.SELECTED and container.phase_intent != head:
+            return _hold("phase_intent_prefix_unproved")
         if _written_selection(head):
-            if container.phase_intent != head:
-                return _hold("phase_intent_prefix_unproved")
             proofs = _written_selection_proofs(state, evidence, history, head)
             if not proofs:
                 return _hold("selection_revalidation_required")
-        elif head.kind == Phase.SELECTED and not _has(state, evidence, Check(head.data[0])):
+        elif head.kind == Phase.SELECTED and not _phase_intent_proved(state, evidence):
             return _hold("selection_revalidation_required")
         if head.kind == Phase.STARTED and not _has(state, evidence, Check.IMAGE):
             return _hold("image_revalidation_required")
