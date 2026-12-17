@@ -307,3 +307,122 @@ The runs used `PYTHONPATH=src:.`, `nice -n 19` and `"$R/.dev/env/bin/python" -m 
 | [Focused regression and counterfactuals](../../../../.dev/wip/i16c/r36/round11c-focused.log) | `Ran 2 tests in 3.707s` · `OK` | `7b68410e461f6951fe4fb2c5e8180c42e524672caf89fe9fef8a0d79b75649eb` |
 | [`tests.test_gateb_host`](../../../../.dev/wip/i16c/r36/round11c-host.log) | `Ran 69 tests in 560.741s` · `OK` | `777ea6c19c8ff080ad88ead38ef23545c99ee7e62492433a8cc1d60c4f3387f2` |
 | [`tests.test_gateb_protocol`](../../../../.dev/wip/i16c/r36/round11c-protocol.log) | `Ran 44 tests in 1682.098s` · `OK` | `3c7f63be30746d1e012dd64e71f10606d15ef63dba48fcf4b78d8fccb85d4249` |
+
+## Round 11d repairs
+
+17 December 2026 · Codex, OpenAI family · SSDP 7.2.1 · D4 model candidate. Clean starting checkout `bba5e67685d52be5a7a59af725956435dc399945` carries the 11c executable, test and table digests above. OD-3 binds 0.28 and Round 9. SC-3 in the 0.31 review and its disposition identify the owner-recovery scope defect. This evidence supports the proposed model rebind. [OD-3](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md) · [0.31 review](UPMS_Migration_Contract_0_31_Gate_B_Sol_Review_2026-12-17.md) · [0.31 disposition](UPMS_Migration_Contract_0_31_Gate_B_Disposition_2026-12-17.md)
+
+| Finding | Repair and discriminator |
+|---|---|
+| SC-3 · durable supervisor-first policy incident blocked owner projection at settled PREPARED | `_loss_or_restore` keeps the surviving-store checks. `begin(PROJECT_POLICY)` can consume the exact pending witness under unknown and withdraw readiness. The test compares the owner admission with `()`, requires zero supervisor command admissions, and follows each owner taint, guard-clear and incident-finish effect. A second path uses the owner-first incident and requires its POLICY attestation. The policy branches preserve the stage marker, custody projections and attempt ledger. |
+| SC-3 · an enrolled boot could not make progress at the same prefix | `reconcile` admits the exact three restart retirements, each successor's reservation, open intent, observed open and publication, then publishes readiness under the existing owner proof. The non-boot readiness repair likewise runs with intact generations and its own proof. Both leave ordinary entry and absence-dependent commands fenced. |
+| SC-3 · an unavailable, retired bound scratch generation could not be disposed of by the owner | DISPOSE uses exact generation, fence, scope and independent copy/key disposition proof. The subsequent supervisor projection uses only the bound owner tuple and active enrollment and fences, even with readiness withdrawn on a second boot. Missing DISPOSE evidence still refuses. |
+| Conservative intent scope in 11c · written selection used the same hold as START and no-write selection | An exact FORWARD or CORRECTED continuation with its current result proof and surviving WRITE authorization can append or project its fixed record. It retains the stage fence. The tests distinguish missing FORWARD proof, an unknown observation at both no-write selection cuts, and exact completion after WRITE. |
+
+**Proposed 0.32 reading.** Under 0.28 §§B3.3, B4, B6.2–B6.5 and B7 and 0.15 M4/M7, target-write observation is a separate input to the migration gate. At a settled PREPARED head, at STARTED before the first WRITE authorization and through authority projection of a pending START or no-write selection, the supervisor needs positive absence to continue the corresponding migration prefix. RESCIND needs `()` and independent ABANDON proof at either pre-barrier prefix. Already-authorized forward and corrected selection depend on their exact result proofs, with the current WRITE row and fixed surviving intent. An independent safety or owner recovery effect leaves that migration decision to the ordinary fence checks on the next observation. [0.28 §§B3–B7](UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md) · [0.15 M4/M7](UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_15.md#m4-and-m7-publication-state-interruption-and-recovery) · [B-0 operation contracts](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md)
+
+### Owner operations under unknown
+
+Each row covers the named member or members of `_OWNER_OPERATIONS`. Existing actor, lock, history, scope and proof checks still govern the listed effect.
+
+| Owner operation | Admission under unknown and reason |
+|---|---|
+| `AUTHORIZE` | Yes at first enrollment. FIRST proves known empty enrollment and custody stores before any target is bound. |
+| `PROJECT_POLICY` | Yes for a durable unprojected supervisor witness and verified affected generations. Projection withdraws readiness and binds the policy guard, incident and receipt. |
+| `DISPOSE` | Yes for the exact settled, fenced attempt and unavailable retired generation with a scoped disposition proof. This records copy/key disposition in the owner store. |
+| `RESOLVE_UNBOUND` | Yes for an undisposed retired tainted generation outside the current binding. Its owner record has attempt zero and can coexist with a pending phase intent. |
+| `CLOSE`, `withdraw_retirement_readiness` | Yes in settled SELECTED on the exact current retirement request and owner close proof. The marker is withdrawn before the close intent. |
+| `AUTHORIZE_REREGISTER` | Yes after full release, with closed scratch, eligible changed identity and released-custody proof. |
+| `activate_enrollment`, `mark_enrollment_terminal` | Yes on their exact ledger prefixes with FIRST or TERMINAL. Each projects the corresponding owner line. |
+| `record_restart_retirement`, `retire_interrupted_open` | Yes in boot or the applicable successor path. Exact boot, mapping and open-intent observations bind the retired generation. |
+| `reserve_generation`, `record_open_intent`, `open_mapping`, `publish_generation` | Yes in authorized boot or successor recovery. A fresh filesystem reservation, same-boot intent and observed matching mapping establish the new generation. |
+| `publish_readiness` | Yes when the owned generation set, persistent allocations and existing proof suffice for boot, successor or ordinary readiness recovery. Readiness identifies the boot and generations. |
+| `close_requested_mapping`, `record_request_completion` | Yes in the exact selected retirement sequence. The close requires request/intent, owner proof and matching mapping. Completion requires independent same-boot closure attribution. |
+| `record_owner_restore` | Yes through the dedicated OD-4 interface on its own event preconditions. The event fences recovery pending provenance. |
+| `withdraw_policy_readiness`, `record_policy_incident` | Yes through the dedicated owner-first incident interfaces. They use marker, exact policy history and affected generations. |
+| `persist_generation_taint`, `clear_policy_guard`, `finish_policy_invalidation` | Yes for an exact durable policy witness and the applicable guard/taint state. Each persists or completes the policy incident. |
+
+The read-only `retirement_completion` interface uses the surviving verified owner request, enrollment and completion. Its structural loss checks are shared with `begin`, and the exact close proof remains required. The six explicit commands above do not share an absence requirement. Attempt-intent, policy, enrollment, boot and retirement preconditions can still refuse individual commands.
+
+### Reconciliation under unknown
+
+| Branch in execution order | Admission under unknown and reason |
+|---|---|
+| Staged supervisor sample | `record_policy_witness` can append the exact safety record under the supervisor acquisition, with a valid policy chain. |
+| Durable loss, restore and lock checks | Missing or contradictory peers, broken histories, restore provenance and absent applicable acquisition still hold. A write measured present still requires the surviving qualifying trace. |
+| `_policy_step` | An unprojected supervisor witness waits for `PROJECT_POLICY`. The owner-first witness append and owner taint, clear and finish steps can run on their own evidence. Missing policy proof, incident scope or taint history still holds. |
+| Shared clean sample | Still required for the ordinary supervisor branches that follow. |
+| Pending exact owner disposition | `project_owner_disposition` can append once with active matching enrollment, exact settled scope and intact fences. The projection changes neither readiness nor the migration gate. |
+| `_boot` and `_open_generation` | Can retire old and interrupted generations, reserve and open successors, publish generations and publish readiness with current owner proof and verified observations. Boot proof failure and ambiguous mapping still hold. |
+| Persistent allocation and `_enrollment` | The persistent readiness check still holds on a mismatch. First-enrollment invitation/activation can proceed on a clean, matching prefix. Missing, mismatched and terminal lines retain their own refusals. |
+| History, allocation, exchange and taint checks | Invalid history, unverifiable allocation or retained intent, unresolved taint and the restart requirement on a moved allocation still hold. Observing a move grants no effect. |
+| Settled SELECTED `_retirement` | Owner and supervisor steps can complete exact retirement: publish the request, close and attribute completion, make a verified successor ready, or remove an acknowledged request. The wait for explicit close/adoption and proof or scope holds remain. These rely on the settled selection and request lineage. |
+| Readiness repair without boot | Can publish readiness for an exact healthy generation set on the current owner proof and the existing admissible projection check. Real readiness failures still hold. |
+| First-write migration fence | Holds settled PREPARED and STARTED without WRITE, including pending/raw START and pending/raw no-write selection. These prefixes depend on absence, so neither an exact incomplete intent nor a nonce or capture step may advance them under unknown. |
+| Rescission cleanup | `clear_rescinded_journal` and `finish_rescission` can run on the durable rescission and matching old authority, pins and residue checks. The separate RESCIND command first needed `()`. |
+| No effective head | Unexplained custody residue holds. A clean matching enrollment may proceed under its own checks. |
+| PREPARED projection | Journal, authority, stage fence and settlement can advance at the exact unsettled prefix. These establish custody. The first-write hold applies after settlement. |
+| STARTED projection and intent completion | START authority, journal and settlement stay held until absence is known where WRITE is absent. A pending START append also needs positive absence and current IMAGE proof. |
+| SELECTED projection and intent completion | No-write append and its raw authority projection require absence until the authority projection takes over. FORWARD/CORRECTED can complete the same intent or project its record with surviving WRITE and the applicable result proof. Once authority supersedes an intent, journal and settlement use the durable selection and its own fences. |
+| SEALED, RELEASED and DEENROLLED projection | Can project and settle the exact durable phase, clear release journal and marker, or mark terminal on the relevant current proof and completed disposition checks. |
+| PREPARED or STARTED bound scratch checks | Still hold for unproved bound scratch disposition or an unexpected retirement prefix. The separately agreed owner disposition path above can run. |
+| Nonce registration | Settled PREPARED registration remains part of the held migration prefix. After release, the independent replacement authorization and exact captured binding, descriptor/OD-7 and sync checks support registration even under unknown. |
+| Retained-original continuation and exchange waits | The retained intent can be projected and settled with current RETAIN proof after WRITE. Slot-move and exchange-attestation waits remain holds. |
+| STARTED restart recovery and final settled classification | An unproved STARTED recovery path still holds. Outside the first-write hold, settled classification remains available on the same verified state. Ordinary serving still requires a clean supervisor acquisition and active, empty or fully released custody. |
+
+`publish_phase_intent` belongs to explicit `begin` for START, ABANDON, FORWARD or CORRECTED. The first two refuse under unknown. The last two use their own proof and WRITE authorization. `reconcile` completes a previously fixed intent through `append_phase_intent`; none of its branches chooses a new intent.
+
+### Principal and overlay comparison
+
+The 11,805 owner-selected numbered rows match 11c byte for byte, including parents, edges, decisions, ordinary serving, incident references and lone-rollbacks. The 11c direct command sweep retains the same admitted row sets under `()`, including both rescindable prefixes of the second preparation. It refuses START, ABANDON, WRITE and RESCIND under unknown at every principal row. The owner comparison calls `begin` on each explicit owner action in each applicable scope with both observations. The owner-selected profile admits one AUTHORIZE and 1,152 role-scoped CLOSE commands under each observation. DISPOSE, RESOLVE_UNBOUND, AUTHORIZE_REREGISTER and PROJECT_POLICY have no admitted scope in that principal schedule. The focused incident controls exercise PROJECT_POLICY and all three bound DISPOSE scopes under both observations, including the cases that 11c refused under unknown. [Generated table](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md#round-11d-repairs)
+
+| Unknown overlay in the owner-selected profile | Change from 11c and reason |
+|---|---|
+| 216, 374, 451, 651 | `hold` becomes `append_phase_intent` for the already-bound forward/corrected selection with WRITE and exact current proof. |
+| 255, 426, 506, 711 | `hold` becomes `project_selected_authority` on the matching raw selection and current proof. |
+| Ordinary serving | No changes. All eight continuations retain the migration fence. |
+| 132,728 unknown-write rollback placements | Peer-detected 130,746 → 130,346, trace-detected 128 → 524, crash-equivalent 1,854 → 1,858. Intent-prefix loss and existing request, completion, retained-original and nonce checks now identify their own holds before the migration gate. The paired absent observation confirms earlier independent holds at the remaining first-write-sensitive cuts. The earlier blanket unknown result falls from 69,172 to 252. The four additional crash-equivalent results reach the same settled endpoint as the actual pre-append crash control. |
+
+All three settings reproduce the eight reconcile differences, identical serving results, 132,728 unknown-write rollback placements with the distribution above, and identical explicit owner admission counts. The direct absence-dependent sweep ran 47,220 paired command probes per setting (141,660 total). The owner admission comparison ran at 11,805 principal states per setting (35,415 total). The 360,131 lone principal rollback placements per setting and their classifications match 11c. The standalone positive-write and capture overlays, policy overlays, exit checks and phase-intent cuts also match. [Protocol log](../../../../.dev/wip/i16c/r37/round11d-protocol.log)
+
+**Evidence boundary.** Material findings are changes to admission, attribution, custody, ordinary serving or the ability to detect a wrong effect. This round examines the model operation branches, scoped command and reconcile controls, numbered replay and incident schedules, single-document cuts, exact counterfactuals, and disposable host fixtures and command shims. Coverage excludes live first-write and last-use producers, real encrypted mappings, physical filesystem or sync durability, arbitrary combined or repeated rollbacks, operational credentials, production custody and Gate C. The public upgrade pre-write refusal is verified in the read-only `require_current_source` guard in source. This judgment uses the D3 recovery-image fence and D4 operation authority. It makes no judgment against accepted D1 formulation or D2 retrieval authority and requires no recorded-tension search there. [Public upgrade guard](../../src/upms/upgrade.py#L410) · [D3 recovery-image authority](UPMS_Increment_16c_Recovery_Image_D3_Proposal_0_3.md)
+
+**Open authority and qualification.** Possible SERIOUS CHALLENGE from SC-3 remains at B-0c and §§B6.2–B6.3. The producer still owes a positive absence or present observation bound to the exact attempt, pinned target, write boundary and observation lifetime under exclusion across interrupted writes. A registry read alone supplies no positive absence. B-0c and dependent coding stay held. SC-2's attempt-wide containment and live last-use witness, OD-2 and OD-5, real storage and custody qualification, and Gate C remain open. Claude owns 0.32, integration and arranging independent review. The product owner owns any model rebind and ratification. [0.31 disposition](UPMS_Migration_Contract_0_31_Gate_B_Disposition_2026-12-17.md)
+
+**Variant disclosure.** Two executed source revisions in this round descend from 11c. The initial relocation took the hold out of `_loss_or_restore` and placed it after policy, disposition and boot processing. Its host run started while the branch audit continued. The final relocation also permits verified readiness repair, exposes earlier independent loss holds, and distinguishes written selection from START and no-write selection intents. The final model runs on the inherited owner-selected profile and the two default-hold restore comparators, with explicit absence, unknown and observed-write fixtures. The selection criterion was the requested separation of proof obligations, the paired admission controls and preservation of the established principal schedule. No held-out data, parameters or preprocessing were chosen. Both mutation invocations exercised the same 79 names and 77 distinct changed-source digests on the final base, including seven added discriminators. Earlier rounds' executed variants remain in their own evidence sections.
+
+### Bindings and runs
+
+| Artifact | SHA-256 |
+|---|---|
+| `src/upms/gateb_protocol.py`, final | `206321518db2c1890d2c006a5badbc981b69a587a06e1e4d933678f54dded3cb` |
+| `src/upms/gateb_protocol.py`, initial host run | `860c7e26ffa88e6bc32df1442af3873a70f6573fc7c38c3e71dac4eecfa8ae05` |
+| `tests/test_gateb_protocol.py` | `563d70b73bc8ab346f5c10ef953ab05cbf56a1195088d644aae6323b8cbe6d77` |
+| `tests/test_gateb_host.py`, current | `7b6bcf14b74782fe052daf5ec66f02d610db1019bb85b0180aff411bc3b3287d` |
+| `src/upms/gateb_host.py` | `7af3b3fa1d48143311598364de6371b0bfece8f7025dc42497b6489a102c7e92` |
+| `ops-draft/upms-luks.sh` | `0626b3b0dbe726fedeeb2580f828502adede0de09daa92f043622aa28eb4d43d` |
+| `src/upms/upgrade.py` | `5013d1e5da333d5b278cd53bb40a816e65e292ad1eb2b12b88a60fa8eac58250` |
+| Regenerated table | `3e2ffd974801c297c1126ab03774e9f244721bd664ce8852ae562552c8031a8d` |
+| 0.31 Sol review | `c00607d7601a1cd8ffde60cdb086b7e16efb3a7ec0cb70c894ed0defac9542c4` |
+| 0.31 disposition | `8ebdb27d652f30bd342388113158e46157007f904b32a371d22aa419454a71df` |
+
+| Added in-memory counterfactual | SHA-256 |
+|---|---|
+| `unknown_blocks_written_selection` | `99330ee718c070c7a9d5fc0e82a0fd9d24a428a809c91bce3061e4189c023ce4` |
+| `unknown_allows_raw_no_write_selection` | `22524e7ec460728285d612596c5325905942ba373c052a03c99028ba49acd88d` |
+| `unknown_blocks_owner_policy_projection` | `5d08efa4923687cf7ddd5fef98bae3ee67afeb67ebff8db2cfdeedda67341f58` |
+| `unknown_blocks_policy_invalidation` | `d6cbce6551070b5737e9068334bd914dd55ff4c4bead9a59884e4dd035b9c38d` |
+| `unknown_blocks_owner_boot` | `305a5152ac0159e3b5c73c9cf0403b6f03dddac9197046f7e0e577e57ad0ec7d` |
+| `unknown_blocks_owner_disposition` | `279578c7194a6a61ebb0a6101523ce59184a7fa2a28c2d3285b8739902fa15d6` |
+| `unknown_blocks_exact_disposition_projection` | `8fca51475408dd859231dcb8a9cb45853fdd0ad6732aebdfb05d3a27ba5ce53c` |
+
+Invocations ran serially in the order below with `PYTHONPATH=src:.`, `nice -n 19` and `"$R/.dev/env/bin/python" -m tests`. The focused invocation selected the five first-write, owner recovery and rescission methods plus `test_counterfactuals` from `tests.test_gateb_protocol.TestGateBProtocol`. The full protocol invocation wrote to a disposable `UPMS_GATEB_PROTOCOL_TABLE` destination. The table was copied in place after protocol success and a byte-for-byte comparison of the numbered rows with 11c. The logs begin with HEAD, the dirty-path count and file digests.
+
+| Invocation | Exact result | Log SHA-256 |
+|---|---|---|
+| [Initial host module](../../../../.dev/wip/i16c/r37/round11d-host-initial.log) | `Ran 69 tests in 739.290s` · `OK` | `cf7fcc76bdb45b5720eabe2c6edd2f4c2fb1344ba88d94552470c1f8a8cfffb7` |
+| [Focused protocol and counterfactuals](../../../../.dev/wip/i16c/r37/round11d-focused.log) | `Ran 6 tests in 4.001s` · `OK` | `0d02c372aead16ac11ee9e0a3acedebd69ef2dbb041799cdf4676c8466f0e9ff` |
+| [`tests.test_gateb_protocol`](../../../../.dev/wip/i16c/r37/round11d-protocol.log) | `Ran 47 tests in 1766.286s` · `OK` | `f5003d3fb9240df369cb7ceebdc07b1a364a49ceb179439e5d26bde9c577bdbe` |
+| [`tests.test_gateb_host`, final candidate](../../../../.dev/wip/i16c/r37/round11d-host.log) | `Ran 69 tests in 540.674s` · `OK` | `88ddda7336da7fa5c924e8807e5023699ad3608122cc00babd96460ce7ea38c2` |
+
+The final host run binds the same model and protocol fixture digests as the full protocol run. It exercised 70 boot, 32 retirement and 98 setup kill placements in the stubs, plus stub-to-model replay of setup, retirement, successor, policy incident, taint and restore records. [Final host log](../../../../.dev/wip/i16c/r37/round11d-host.log)

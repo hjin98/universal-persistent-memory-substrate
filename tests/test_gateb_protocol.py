@@ -39,9 +39,10 @@ def fact(state, kind, role=None):
                  and (role is None or row.data[0] == role)), None)
 
 
-def first_write_observation_required(state):
+def first_write_observation_required(state, *, round_11c=False):
     current = phase(state)
-    return (state.container.phase_intent is not None
+    intent = state.container.phase_intent
+    return (intent is not None and (round_11c or intent.kind == "migration_started" or intent.data[0] == p.Check.ABANDON)
             or current is not None and (
                 (current.kind == "prepared" and fact(state, "prepared_settled") is not None)
                 or (current.kind == "migration_started" and fact(state, "migration_write") is None)))
@@ -575,6 +576,19 @@ def planned_commands(state):
             continue
 
 
+def owner_admissions(state):
+    admitted = set()
+    for action, role, generation in command_intents(state):
+        if action.value not in OWNER_ACTIONS:
+            continue
+        try:
+            plan(state, action, role, generation=generation)
+        except p.Refused:
+            continue
+        admitted.add((action, role, generation))
+    return admitted
+
+
 def command_edges(state, counts, *, principal):
     for action, role, generation in command_intents(state):
         if principal and (action in (p.Action.ADMIT, p.Action.AUTHORIZE_REREGISTER,
@@ -962,7 +976,9 @@ class Exploration:
         self.decision_cuts = Counter()
         self.incident_cut_states = set()
         self.unknown_decision_changes = defaultdict(list)
+        self.round_11d_decision_changes = defaultdict(list)
         self.absence_admissions = defaultdict(list)
+        self.owner_admitted = Counter()
         self.policy_eligible = 0
 
     def continuation(self, state, decision):
@@ -1186,6 +1202,12 @@ class Exploration:
         reason = "migration_write_observation_unknown"
         unknown = observe_trace(state, None, site)
         self.compare_first_write_admission(state, unknown, ordinal)
+        absent_owner = owner_admissions(state)
+        unknown_owner = owner_admissions(unknown)
+        check(unknown_owner == absent_owner, "principal owner admissions match with unknown and absence",
+              unknown, str(unknown_owner ^ absent_owner))
+        self.owner_admitted.update(action for action, _, _ in unknown_owner)
+        self.counts["principal owner admission comparisons"] += 1
         found = classify(unknown)
         dependent = first_write_observation_required(state)
         ordinary = serves(unknown)
@@ -1196,12 +1218,15 @@ class Exploration:
             check((found.outcome, found.reason, ordinary) ==
                   (decision.outcome, decision.reason, serves(state)),
                   "unknown preserves decisions outside the first-write boundary", unknown)
-        # Round 11 held precisely when the current attempt had no WRITE row.
-        if dependent != (write is None):
-            old = (p.Outcome.HOLD.value, reason, False) if write is None else (
-                decision.outcome.value, decision.reason, serves(state))
-            change = old, (found.outcome.value, found.reason, ordinary)
-            self.unknown_decision_changes[change].append(ordinal)
+        absent_result = decision.outcome.value, decision.reason, serves(state)
+        held = p.Outcome.HOLD.value, reason, False
+        round_11 = held if write is None else absent_result
+        round_11c = held if first_write_observation_required(state, round_11c=True) else absent_result
+        current = found.outcome.value, found.reason, ordinary
+        if round_11 != round_11c:
+            self.unknown_decision_changes[round_11, round_11c].append(ordinal)
+        if round_11c != current:
+            self.round_11d_decision_changes[round_11c, current].append(ordinal)
         self.injected_states[site] += 1
         if not write:
             return
@@ -1209,9 +1234,17 @@ class Exploration:
             baseline = observe_trace(before, None, site)
             rolled = replace(unknown, ledger=before.ledger, policy_log=before.policy_log)
             kind, found = check_rollback(unknown, baseline)
-            check((kind, found) == ("peer-detected", reason) if first_write_observation_required(rolled)
-                  else kind == "crash-equivalent" or found != reason,
-                  "unknown rollback respects the first-write boundary", unknown, found)
+            if first_write_observation_required(rolled):
+                if found != reason:
+                    absent_cut = observe_trace(rolled, None, "no target write")
+                    check(classify(absent_cut).reason == found and kind in ("peer-detected", "trace-detected"),
+                          "earlier rollback hold persists with either write observation", rolled, found)
+                else:
+                    check((kind, found) == ("peer-detected", reason),
+                          "unknown rollback fences the first-write boundary", rolled, found)
+            else:
+                check(kind == "crash-equivalent" or found != reason,
+                      "unknown rollback respects the first-write boundary", rolled, found)
             self.injected_rollbacks[site, kind, found] += 1
 
     def phase_decision_cuts(self, pending, appended, *, population):
@@ -1400,7 +1433,7 @@ class Exploration:
                            "prefix, present and unknown target observations at states carrying WRITE, and four policy "
                            f"orders at every {POLICY_SAMPLE_STRIDE}th eligible state, starting at the first. "
                            "Unknown is also checked at each principal state without WRITE. "
-                           "Each rollback hold refuses owner and supervisor commands and ordinary serving. "
+                           "Each rollback hold in these sweeps refuses owner and supervisor commands and ordinary serving. "
                            "The following counts cover the owner-selected profile.\n\n")
             self.out.write("| Observation or order | Injected states |\n|---|---:|\n")
             for setting, count in sorted(self.injected_states.items()):
@@ -1430,6 +1463,25 @@ class Exploration:
                 admitted = ", ".join(ordinal_ranges(ordinals))
                 self.out.write(f"| `{action.name}` | {admitted} | "
                                f"{admitted if action == p.Action.RESCIND else '—'} | — |\n")
+            self.out.write("\n## Round 11d repairs\n\n"
+                           "The numbered principal schedule and its ordinary-serving results use `()`. "
+                           "All four absence-dependent command sweeps retain their 11c results. "
+                           "Each principal row also compares the admitted owner command scopes under `()` and unknown. "
+                           "No owner command changes admission between the two observations. The counts below "
+                           "include each admitted role or generation scope separately. Separate focused incident "
+                           "trajectories cover policy projection, enrolled boot and unavailable-scratch disposition.\n\n"
+                           "| Explicit owner command | Admitted scopes with either observation |\n|---|---:|\n")
+            for action in p.Action:
+                if action.value in OWNER_ACTIONS:
+                    self.out.write(f"| `{action.name}` | {self.owner_admitted[action]} |\n")
+            self.out.write("\nForward and corrected intents already carry WRITE authorization. Their exact "
+                           "append and authority projection can resume with their existing proofs. "
+                           "They grant no ordinary serving.\n\n"
+                           "| Unknown overlay in 11c | Unknown overlay in 11d | Count | State numbers |\n"
+                           "|---|---|---:|---|\n")
+            for (old, new), ordinals in sorted(self.round_11d_decision_changes.items()):
+                self.out.write(f"| {' / '.join(map(str, old))} | {' / '.join(map(str, new))} | "
+                               f"{len(ordinals)} | {', '.join(ordinal_ranges(ordinals))} |\n")
             self.out.write("\n| Executable | SHA-256 |\n|---|---|\n")
             for path in (Path(p.__file__), Path(__file__), Path(__file__).with_name("test_gateb_host.py")):
                 self.out.write(f"| `{path.name}` | `{sha256(path.read_bytes()).hexdigest()}` |\n")
@@ -1562,6 +1614,11 @@ class TestGateBProtocol(unittest.TestCase):
         self.assertEqual(classify(unknown).reason, "migration_write_observation_unknown")
         assert_rollback_refuses(unknown)
         self.assertEqual(phase(append_decision(prepared, p.Action.ABANDON)).data[0], p.Check.ABANDON)
+        abandon = act(prepared, p.Action.ABANDON)
+        for prefix in (abandon, assert_edge(abandon, classify(abandon).step)):
+            unknown = observe_trace(prefix, None, "unknown target write")
+            self.assertEqual(classify(unknown).reason, "migration_write_observation_unknown")
+            assert_rollback_refuses(unknown)
         started = prepared
         for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE, p.Action.START):
             started = settle(act(started, action))
@@ -1578,8 +1635,109 @@ class TestGateBProtocol(unittest.TestCase):
                          ("trace-detected", "migration_write_without_authorization"))
         pending = act(authorized, p.Action.FORWARD)
         unknown = observe_trace(pending, None, "unknown target write")
-        self.assertEqual(classify(unknown).reason, "migration_write_observation_unknown")
+        self.assertEqual(p.reconcile(unknown, evidence(unknown, omit=p.Check.FORWARD)).reason,
+                         "phase_intent_revalidation_required")
         assert_rollback_refuses(unknown)
+        decision = classify(unknown)
+        self.assertIsNotNone(decision.step)
+        self.assertEqual(decision.step.operation, p.Operation.APPEND_PHASE_INTENT)
+        appended = assert_edge(unknown, decision.step)
+        self.assertEqual(rows(appended)[-1], pending.container.phase_intent)
+        self.assertEqual(classify(appended).step.operation, p.Operation.PROJECT_SELECTED_AUTHORITY)
+        self.assertFalse(serves(settle(appended)))
+
+    def test_unknown_allows_policy_incident_recovery(self):
+        prepared = prepare(enroll(owner_selected()))
+        unknown = observe_trace(prepared, None, "unknown target write")
+        sampled = supervisor_sample(unknown, "supervisor-first")
+        witnessed = assert_edge(sampled, classify(sampled).step)
+        self.assertEqual(classify(witnessed).reason, "supervisor_policy_incident_awaiting_owner_projection")
+        absent = observe_trace(witnessed, None, "no target write")
+        expected = {(p.Action.PROJECT_POLICY, None, None)}
+        self.assertEqual(owner_admissions(absent), expected)
+        self.assertEqual(owner_admissions(witnessed), expected)
+        self.assertTrue(all(step.actor == p.Actor.OWNER_TOOL for step in planned_commands(witnessed)))
+        self.assertFalse(serves(witnessed))
+        self.assert_refused(replace(witnessed, ledger=None), p.Action.PROJECT_POLICY)
+        present = observe_trace(witnessed, phase(prepared).attempt, "target write")
+        self.assertEqual(classify(present).reason, "migration_write_without_authorization")
+        self.assert_refused(present, p.Action.PROJECT_POLICY)
+        projected = act(witnessed, p.Action.PROJECT_POLICY)
+        self.assertIsNone(projected.readiness)
+        self.assertEqual(projected.policy_projected, (witnessed.policy_log.tail,))
+
+        owner_first = p.sampled_policy_violation(unknown)
+        self.assertEqual(p.reconcile(owner_first, evidence(owner_first, omit=p.Check.POLICY)).reason,
+                         "host_policy_continuity_unknown")
+        decision = classify(owner_first)
+        self.assertIsNotNone(decision.step)
+        self.assertEqual(decision.step.operation, p.Operation.RECORD_POLICY_WITNESS)
+        owner_witness = assert_edge(owner_first, decision.step)
+        effects = ((p.Operation.PERSIST_GENERATION_TAINT,) * len(p.PROFILE_SCRATCH)
+                   + (p.Operation.CLEAR_POLICY_GUARD, p.Operation.FINISH_POLICY_INVALIDATION))
+        for incident in (projected, owner_witness):
+            for operation in effects:
+                decision = classify(incident)
+                self.assertIsNotNone(decision.step)
+                self.assertEqual((decision.step.actor, decision.step.operation), (p.Actor.OWNER_TOOL, operation))
+                self.assertFalse(serves(incident))
+                self.assertTrue(incident.policy_guard or incident.policy_uncertain)
+                incident = assert_edge(incident, decision.step)
+            self.assertFalse(incident.policy_guard or incident.policy_uncertain)
+            self.assertTrue(all(slot.generations[0].tainted for slot in incident.scratches))
+            self.assertEqual((incident.container, incident.ledger), (unknown.container, unknown.ledger))
+            self.assertFalse(serves(incident))
+            self.assertEqual(tuple(planned_commands(incident)), ())
+
+    def test_unknown_allows_enrolled_boot_recovery(self):
+        prepared = prepare(enroll(owner_selected()))
+        unknown = observe_trace(prepared, None, "unknown target write")
+        boot = p.host_restart(unknown, 1)
+        self.assertEqual(p.reconcile(boot, evidence(boot, omit=p.Check.OWNER_CLOSE)).reason,
+                         "boot_owner_proof_required")
+        operations = [p.Operation.RECORD_RESTART_RETIREMENT] * len(p.PROFILE_SCRATCH)
+        operations += [p.Operation.RESERVE_GENERATION, p.Operation.RECORD_OPEN_INTENT,
+                       p.Operation.OPEN_MAPPING, p.Operation.PUBLISH_GENERATION] * len(p.PROFILE_SCRATCH)
+        for operation in (*operations, p.Operation.PUBLISH_READINESS):
+            decision = classify(boot)
+            self.assertIsNotNone(decision.step)
+            self.assertEqual((decision.step.actor, decision.step.operation), (p.Actor.OWNER_TOOL, operation))
+            self.assertFalse(serves(boot))
+            boot = assert_edge(boot, decision.step)
+        self.assertFalse(boot.booting)
+        self.assertEqual(boot.readiness, (1, tuple((role, 2) for role in p.PROFILE_SCRATCH)))
+        self.assertEqual((boot.container, boot.ledger), (unknown.container, unknown.ledger))
+        self.assertEqual(classify(boot).reason, "migration_write_observation_unknown")
+        self.assertFalse(serves(boot))
+        self.assert_refused(boot, p.Action.START, p.Action.ABANDON, p.Action.WRITE, p.Action.RESCIND)
+        withdrawn = replace(unknown, readiness=None)
+        decision = classify(withdrawn)
+        self.assertIsNotNone(decision.step)
+        self.assertEqual((decision.step.actor, decision.step.operation),
+                         (p.Actor.OWNER_TOOL, p.Operation.PUBLISH_READINESS))
+        self.assertEqual(assert_edge(withdrawn, decision.step), unknown)
+        self.assertFalse(serves(unknown))
+
+    def test_unknown_allows_unavailable_scratch_disposition(self):
+        prepared = prepare(enroll(owner_selected()))
+        boot = settle(p.host_restart(prepared, 1))
+        unknown = observe_trace(boot, None, "unknown target write")
+        expected = {(p.Action.DISPOSE, role, None) for role in p.PROFILE_SCRATCH}
+        self.assertEqual(owner_admissions(boot), expected)
+        self.assertEqual(owner_admissions(unknown), expected)
+        role = p.PROFILE_SCRATCH[0]
+        self.assert_refused(unknown, p.Action.DISPOSE, role=role, omit=p.Check.DISPOSE)
+        disposed = act(unknown, p.Action.DISPOSE, role)
+        observed = p.host_restart(disposed, 2)
+        decision = classify(observed)
+        self.assertIsNotNone(decision.step)
+        self.assertEqual((decision.step.actor, decision.step.operation),
+                         (p.Actor.SUPERVISOR, p.Operation.PROJECT_OWNER_DISPOSITION))
+        projected = assert_edge(observed, decision.step)
+        row = fact(projected, "owner_disposition", role)
+        self.assertEqual((row.attempt, *row.data), disposed.owner_dispositions[0])
+        self.assertEqual(replace(projected, ledger=observed.ledger), observed)
+        self.assertFalse(serves(projected))
 
     def test_first_write_unknown_outside_dependency(self):
         fresh = p.initial_owner_selected_state(**initial_observation())
@@ -1759,6 +1917,7 @@ class TestGateBProtocol(unittest.TestCase):
                       "The rollback column counts each earlier document along the state path. "
                       "State 12 / `inode_reuse:live` preserves the round 7 I60 discriminator. "
                       "See the evidence for exact bounds and additional executable schedules.\n\n")
+        self.assertEqual({action.value for action in p.Action if action in p._OWNER_OPERATIONS}, OWNER_ACTIONS)
         settings = (("owner_selected", owner_selected()),
                     *((f"{rule.value}/hold", initial(rule)) for rule in p.RestoreRule))
         for label, state in settings:
@@ -1792,6 +1951,10 @@ class TestGateBProtocol(unittest.TestCase):
 
     def report_exploration(self, exploration, label, start):
         exploration.summarize()
+        owner_counts = {action.name: exploration.owner_admitted[action]
+                        for action in p.Action if action.value in OWNER_ACTIONS}
+        print(f"{label} owner admissions with either observation {owner_counts}", flush=True)
+        print(f"{label} 11d unknown decision changes {dict(exploration.round_11d_decision_changes)}", flush=True)
         print(f"{label} exit targets {dict(exploration.exit_targets)}", flush=True)
         print(f"{label} clean terminal direct {dict(exploration.clean_terminal_endpoints)} "
               f"targets {dict(exploration.clean_terminal_targets)}", flush=True)
@@ -2900,6 +3063,9 @@ ROUND_11_PROBES = {
     "intent_missing": "test_phase_intent_missing_after_raw_append_holds",
     "unknown_scope": "test_first_write_unknown_outside_dependency",
     "unknown_required": "test_first_write_unknown_and_positive_absence",
+    "unknown_policy_recovery": "test_unknown_allows_policy_incident_recovery",
+    "unknown_boot_recovery": "test_unknown_allows_enrolled_boot_recovery",
+    "unknown_disposition": "test_unknown_allows_unavailable_scratch_disposition",
     "rescind_write_absence": "test_rescind_requires_positive_write_absence",
     "surviving_nonce": "test_reregistration_refuses_surviving_nonce_paths",
 }
@@ -2917,14 +3083,44 @@ MUTATIONS = (
     ("ignore_missing_phase_intent", "intent_missing",
      '            return "phase_intent_missing_after_append"', "            return None"),
     ("global_unknown_write_hold", "unknown_scope",
-     """        head = history.head
-        if (state.container.phase_intent is not None
-                or head is not None and (
-                    (head.kind == Phase.PREPARED and history.fact("prepared_settled") is not None)
-                    or (head.kind == Phase.STARTED and history.fact("migration_write") is None))):""",
-     '        if history.fact("migration_write") is None:'),
+     """    if container.migration_writes is None and (
+        (intent is not None and (intent.kind == Phase.STARTED or intent.data[0] == Check.ABANDON))
+        or head is not None and (
+            (head.kind == Phase.PREPARED and history.fact("prepared_settled") is not None)
+            or (head.kind == Phase.STARTED and history.fact("migration_write") is None))
+    ):""",
+     '    if container.migration_writes is None and history.fact("migration_write") is None:'),
     ("unknown_write_is_absence", "unknown_required",
-     '            return "migration_write_observation_unknown"', "            return None"),
+     '        return _hold("migration_write_observation_unknown")', "        pass"),
+    ("unknown_blocks_written_selection", "unknown_required",
+     '(intent is not None and (intent.kind == Phase.STARTED or intent.data[0] == Check.ABANDON))',
+     'intent is not None'),
+    ("unknown_allows_raw_no_write_selection", "unknown_required",
+     '(intent is not None and (intent.kind == Phase.STARTED or intent.data[0] == Check.ABANDON))',
+     '(intent is not None and intent.kind == Phase.STARTED)'),
+    ("unknown_blocks_owner_policy_projection", "unknown_policy_recovery",
+     '    if action == Action.PROJECT_POLICY:\n',
+     '    if action == Action.PROJECT_POLICY:\n'
+     '        _require(state.container.migration_writes is not None, "durable_state_unverified")\n'),
+    ("unknown_blocks_policy_invalidation", "unknown_policy_recovery",
+     '    policy = _policy_step(state, evidence)',
+     '    if state.policy_guard and state.container.migration_writes is None:\n'
+     '        return _hold("migration_write_observation_unknown")\n'
+     '    policy = _policy_step(state, evidence)'),
+    ("unknown_blocks_owner_boot", "unknown_boot_recovery",
+     '        return _boot(state, evidence)',
+     '        if state.container.migration_writes is None:\n'
+     '            return _hold("migration_write_observation_unknown")\n'
+     '        return _boot(state, evidence)'),
+    ("unknown_blocks_owner_disposition", "unknown_disposition",
+     '    if action == Action.DISPOSE:\n',
+     '    if action == Action.DISPOSE:\n'
+     '        _require(state.container.migration_writes is not None, "durable_state_unverified")\n'),
+    ("unknown_blocks_exact_disposition_projection", "unknown_disposition",
+     '            return _continue(state, "project_owner_disposition", _append(',
+     '            if state.container.migration_writes is None:\n'
+     '                return _hold("migration_write_observation_unknown")\n'
+     '            return _continue(state, "project_owner_disposition", _append('),
     ("rescind_accepts_unknown_write", "rescind_write_absence",
      'state.container.migration_writes == () and _rescission_prefix(state, history)',
      '_rescission_prefix(state, history)'),

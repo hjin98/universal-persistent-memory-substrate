@@ -12266,7 +12266,7 @@ Three scratch roles under SSDP 7.2.1. Numbered rows form the principal schedule.
 | I450 | owner_tool/publish_readiness → proceed/settled_protocol_state | admit_ordinary_entry |
 | I451 | owner_tool/record_restart_retirement/scratch:verify → owner_tool/record_restart_retirement/scratch:decompress → owner_tool/record_restart_retirement/scratch:diag → owner_tool/reserve_generation/scratch:verify → owner_tool/record_open_intent/scratch:verify → owner_tool/open_mapping/scratch:verify → owner_tool/publish_generation/scratch:verify → owner_tool/reserve_generation/scratch:decompress → owner_tool/record_open_intent/scratch:decompress → owner_tool/open_mapping/scratch:decompress → owner_tool/publish_generation/scratch:decompress → owner_tool/reserve_generation/scratch:diag → owner_tool/record_open_intent/scratch:diag → owner_tool/open_mapping/scratch:diag → owner_tool/publish_generation/scratch:diag → owner_tool/publish_readiness → proceed/settled_protocol_state | admit_ordinary_entry |
 
-command probes 2,781,067, command attestation omissions 25,408, endpoints with bounded exit 34,456, longest exit in explicit/environment edges 6, depth-1 endpoints 21,372, incident commands admitted 30,413, first-write admission pairs 47,220, incident traces 154,326, depth-2 endpoints 131,435, incident recovery visits 405,472, first-command suffix traces 10,219, continuation attestation omissions 5,120, principal restart placements 11,805, lone ledger rollback placements 360,131, other process crash placements 58, process crashes losing sync knowledge 36, principal states 11,805, role orders with image placement 24, endpoint/depth/cause tuples including principal 152,807, distinct endpoint/cause pairs including principal 150,506.
+command probes 2,781,067, command attestation omissions 25,408, endpoints with bounded exit 34,456, longest exit in explicit/environment edges 6, depth-1 endpoints 21,372, incident commands admitted 30,413, first-write admission pairs 47,220, principal owner admission comparisons 11,805, incident traces 154,326, depth-2 endpoints 131,435, incident recovery visits 405,472, first-command suffix traces 10,219, continuation attestation omissions 5,120, principal restart placements 11,805, lone ledger rollback placements 360,131, other process crash placements 58, process crashes losing sync knowledge 36, principal states 11,805, role orders with image placement 24, endpoint/depth/cause tuples including principal 152,807, distinct endpoint/cause pairs including principal 150,506.
 
 | Hold exception | Kind | Endpoint visits | Rationale |
 |---|---|---:|---|
@@ -12349,7 +12349,7 @@ command probes 2,781,067, command attestation omissions 25,408, endpoints with b
 
 ## Injected observations and decision cuts
 
-The supervisor replaces one document containing both chains and their tails. The added sweeps overlay a capture observation through the pre-retirement prefix, present and unknown target observations at states carrying WRITE, and four policy orders at every 200th eligible state, starting at the first. Unknown is also checked at each principal state without WRITE. Each rollback hold refuses owner and supervisor commands and ordinary serving. The following counts cover the owner-selected profile.
+The supervisor replaces one document containing both chains and their tails. The added sweeps overlay a capture observation through the pre-retirement prefix, present and unknown target observations at states carrying WRITE, and four policy orders at every 200th eligible state, starting at the first. Unknown is also checked at each principal state without WRITE. Each rollback hold in these sweeps refuses owner and supervisor commands and ordinary serving. The following counts cover the owner-selected profile.
 
 | Observation or order | Injected states |
 |---|---:|
@@ -12430,20 +12430,21 @@ The supervisor replaces one document containing both chains and their tails. The
 | unknown target write | crash-equivalent | awaiting_exact_gate_c_slot_move | 2 |
 | unknown target write | crash-equivalent | awaiting_exchange_attestation | 2 |
 | unknown target write | crash-equivalent | awaiting_explicit_successor_adoption | 192 |
-| unknown target write | crash-equivalent | settled_protocol_state | 1658 |
-| unknown target write | peer-detected | completed_request_authorization_missing | 38308 |
+| unknown target write | crash-equivalent | settled_protocol_state | 1662 |
+| unknown target write | peer-detected | completed_request_authorization_missing | 87700 |
 | unknown target write | peer-detected | custody_residue_without_attempt | 114 |
 | unknown target write | peer-detected | expected_enrollment_missing | 76 |
-| unknown target write | peer-detected | migration_write_observation_unknown | 69172 |
+| unknown target write | peer-detected | migration_write_observation_unknown | 252 |
 | unknown target write | peer-detected | phase_authority_missing_or_stale | 432 |
+| unknown target write | peer-detected | phase_intent_prefix_unproved | 192 |
 | unknown target write | peer-detected | release_fence_lost_before_settlement | 240 |
-| unknown target write | peer-detected | retirement_request_binding_mismatch | 18260 |
+| unknown target write | peer-detected | retirement_request_binding_mismatch | 36476 |
 | unknown target write | peer-detected | settled_phase_authority_missing_or_stale | 3012 |
 | unknown target write | peer-detected | terminal_enrollment_mismatch | 348 |
 | unknown target write | peer-detected | unacknowledged_request_missing | 684 |
-| unknown target write | peer-detected | unexpected_retained_original_intent | 100 |
+| unknown target write | peer-detected | unexpected_retained_original_intent | 820 |
 | unknown target write | trace-detected | directory_continuity_unproved | 36 |
-| unknown target write | trace-detected | nonce_present_without_registration_intent | 54 |
+| unknown target write | trace-detected | nonce_present_without_registration_intent | 450 |
 | unknown target write | trace-detected | rescinded_preparation_continuity_unproved | 38 |
 | working | crash-equivalent | awaiting_exact_gate_c_slot_move | 2 |
 | working | crash-equivalent | awaiting_exchange_attestation | 2 |
@@ -12552,8 +12553,28 @@ The numbered rows and the unknown overlay's reconcile and serving results are un
 | `START` | 106, 134 | — | — |
 | `WRITE` | 161, 280 | — | — |
 
+## Round 11d repairs
+
+The numbered principal schedule and its ordinary-serving results use `()`. All four absence-dependent command sweeps retain their 11c results. Each principal row also compares the admitted owner command scopes under `()` and unknown. No owner command changes admission between the two observations. The counts below include each admitted role or generation scope separately. Separate focused incident trajectories cover policy projection, enrolled boot and unavailable-scratch disposition.
+
+| Explicit owner command | Admitted scopes with either observation |
+|---|---:|
+| `AUTHORIZE` | 1 |
+| `CLOSE` | 1152 |
+| `DISPOSE` | 0 |
+| `PROJECT_POLICY` | 0 |
+| `RESOLVE_UNBOUND` | 0 |
+| `AUTHORIZE_REREGISTER` | 0 |
+
+Forward and corrected intents already carry WRITE authorization. Their exact append and authority projection can resume with their existing proofs. They grant no ordinary serving.
+
+| Unknown overlay in 11c | Unknown overlay in 11d | Count | State numbers |
+|---|---|---:|---|
+| hold / migration_write_observation_unknown / False | continue / append_phase_intent / False | 4 | 216, 374, 451, 651 |
+| hold / migration_write_observation_unknown / False | continue / project_selected_authority / False | 4 | 255, 426, 506, 711 |
+
 | Executable | SHA-256 |
 |---|---|
-| `gateb_protocol.py` | `f918427712393e39cbd201f5efad4c2f1c4d2a16712a57c8684799abdeabab2e` |
-| `test_gateb_protocol.py` | `9bd3b80b73ade39aba9b48c6083e89a7f5c37436229bc39a766825fbb88db060` |
+| `gateb_protocol.py` | `206321518db2c1890d2c006a5badbc981b69a587a06e1e4d933678f54dded3cb` |
+| `test_gateb_protocol.py` | `563d70b73bc8ab346f5c10ef953ab05cbf56a1195088d644aae6323b8cbe6d77` |
 | `test_gateb_host.py` | `7b6bcf14b74782fe052daf5ec66f02d610db1019bb85b0180aff411bc3b3287d` |

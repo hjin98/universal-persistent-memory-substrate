@@ -948,17 +948,6 @@ def _loss_or_restore(state: State) -> str | None:
     residue.update(attempt for slot in state.scratches for attempt in slot.capture_staging)
     if (residue or state.container.migration_writes) and (reason := _attempt_trace_loss(state, residue)):
         return reason
-    if state.container.migration_writes is None:
-        try:
-            history = _history(state.ledger)
-        except Refused as error:
-            return str(error)
-        head = history.head
-        if (state.container.phase_intent is not None
-                or head is not None and (
-                    (head.kind == Phase.PREPARED and history.fact("prepared_settled") is not None)
-                    or (head.kind == Phase.STARTED and history.fact("migration_write") is None))):
-            return "migration_write_observation_unknown"
     if reason := _phase_intent_loss(state):
         return reason
     observed = _observed_taints(state)
@@ -1549,6 +1538,16 @@ def _reconcile(state: State, evidence: Evidence | None, *, rescinding: bool = Fa
                 and _has(state, evidence, Check.OWNER_CLOSE)):
             return _continue(state, "publish_readiness", replace(state, readiness=_readiness(state)))
         return _hold("host_generation_not_ready")
+    # Host and policy recovery carry their own proofs. The remaining fence
+    # guards the pre-write prefix and unfinished no-write decisions.
+    intent = container.phase_intent
+    if container.migration_writes is None and (
+        (intent is not None and (intent.kind == Phase.STARTED or intent.data[0] == Check.ABANDON))
+        or head is not None and (
+            (head.kind == Phase.PREPARED and history.fact("prepared_settled") is not None)
+            or (head.kind == Phase.STARTED and history.fact("migration_write") is None))
+    ):
+        return _hold("migration_write_observation_unknown")
     if history.canceled is not None:
         canceled = history.canceled
         problems = {_binding_problem(state, _directory(state, binding.role), binding, history, rescinding=True)
