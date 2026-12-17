@@ -440,6 +440,15 @@ def initial_state(restore_rule: RestoreRule = RestoreRule.VIA_TOOL, *,
                  resume_interrupted_nonce_registration=resume_interrupted_nonce_registration)
 
 
+def initial_owner_selected_state(*, instance: str, ledger_path: str,
+                                 directories: tuple[Directory, ...], scratches: tuple[Scratch, ...],
+                                 boot: BootId) -> State:
+    """Initial observation for the first Gate B profile selected in OD-4 and OD-7."""
+    return initial_state(RestoreRule.VIA_TOOL, instance=instance, ledger_path=ledger_path,
+                         directories=directories, scratches=scratches, boot=boot,
+                         resume_interrupted_nonce_registration=True)
+
+
 def _lifecycle_held(state: State, evidence: Evidence | None, actor: Actor) -> bool:
     mode = LockMode.SHARED if actor == Actor.SUPERVISOR else LockMode.EXCLUSIVE
     return (evidence is not None and evidence.state == state and evidence.lifecycle_lock is mode
