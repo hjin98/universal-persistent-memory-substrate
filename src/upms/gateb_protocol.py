@@ -466,7 +466,7 @@ def apply(state: State, step: Step, *, actor: Actor,
         _require(step.lifecycle_session == evidence.lifecycle_session, "supervisor_lifecycle_session_changed")
         if step.operation != Operation.RECORD_POLICY_WITNESS:
             _require(evidence.policy_sample_clean, "current_clean_policy_sample_required")
-    if step.operation == Operation.RESUME_NONCE_REGISTRATION:
+    if step.operation in (Operation.BEGIN_NONCE_REGISTRATION, Operation.RESUME_NONCE_REGISTRATION):
         _require(_has(state, evidence, Check.PREPARE), "registration_preflight_revalidation_required")
     if step.operation == Operation.OPEN_MAPPING:
         slot = _slot(state, step.role)
@@ -644,22 +644,32 @@ def _same_object(state: State, directory: Directory, object_id: str, session: in
 
 
 def _binding_problem(state: State, directory: Directory | None, binding: Binding,
-                     history: History) -> str | None:
+                     history: History, *, rescinding: bool = False) -> str | None:
     if not _aid_location(directory, binding):
         return "directory_continuity_unproved"
     if binding in history.registrations:
         if not _registered(directory, binding):
             return "registered_nonce_missing_or_unverified"
-    else:
-        intent = _registration_intent(history, binding)
-        if intent is not None:
-            if (not state.resume_interrupted_nonce_registration
-                    and not _same_object(state, directory, *intent.data[2:])):
-                if binding.role not in PERSISTENT_ROLES:
-                    return "interrupted_scratch_registration_descriptor_lost"
+        return None
+
+    intent = _registration_intent(history, binding)
+    if intent is None and (directory.final or directory.temporary):
+        return "nonce_present_without_registration_intent"
+    object_id, session = intent.data[2:] if intent else (binding.object_id, binding.descriptor_session)
+    if state.descriptor_session == session and (not directory.object_id or directory.object_id != object_id):
+        return "registration_descriptor_required"
+    # An exact rescission checks the bound location and nonce state without
+    # using the descriptor to authorize registration.
+    if rescinding and intent is None:
+        return None
+    if not directory.object_id:
+        return "registration_descriptor_required"
+    if state.descriptor_session != session:
+        if binding.role in PERSISTENT_ROLES:
+            if not state.resume_interrupted_nonce_registration:
                 return "interrupted_registration_descriptor_lost"
-        elif directory.final or directory.temporary:
-            return "nonce_present_without_registration_intent"
+        elif intent is not None:
+            return "interrupted_scratch_registration_descriptor_lost"
     return None
 
 
@@ -704,11 +714,7 @@ def _nonce_step(state: State, evidence: Evidence | None, history: History,
     directory = _directory(state, binding.role)
     intent = _registration_intent(history, binding)
     if intent is None:
-        if not directory.object_id or (state.descriptor_session == binding.descriptor_session
-                                       and directory.object_id != binding.object_id):
-            return _hold("registration_descriptor_required")
-        if (state.descriptor_session != binding.descriptor_session
-                and history.head.kind == Phase.PREPARED and not _has(state, evidence, Check.PREPARE)):
+        if not _has(state, evidence, Check.PREPARE):
             return _hold("registration_preflight_revalidation_required")
         return _continue(state, "begin_nonce_registration", _append(
             state, "nonce_registration_intent", attempt, binding.role, binding.nonce,
@@ -718,10 +724,8 @@ def _nonce_step(state: State, evidence: Evidence | None, history: History,
     if directory.temporary not in ("", "partial", binding.nonce):
         return _hold("unexpected_nonce_temporary")
     if not _same_object(state, directory, *intent.data[2:]):
-        # The allocation check already required the full bound location and
-        # generation. OD-7 may allow a fresh descriptor on that observation.
-        if not directory.object_id:
-            return _hold("registration_descriptor_required")
+        # The allocation check already fenced same-session changes and required
+        # OD-7 plus the full captured location for a new persistent descriptor.
         if not _has(state, evidence, Check.PREPARE):
             return _hold("registration_preflight_revalidation_required")
         return _continue(state, "resume_nonce_registration", replace(_append(
@@ -1120,7 +1124,7 @@ def _released(state: State, history: History) -> bool:
 
 
 def _allocation_check(state: State, history: History, *, moved: bool = False,
-                      replacing: tuple[str, ...] = ()) -> str | None:
+                      replacing: tuple[str, ...] = (), rescinding: bool = False) -> str | None:
     head = history.head
     if head is None:
         return None
@@ -1154,7 +1158,7 @@ def _allocation_check(state: State, history: History, *, moved: bool = False,
         if exchanged and role in ("live", "stage"):
             role = "stage" if role == "live" else "live"
         directory = _directory(state, role)
-        problem = _binding_problem(state, directory, binding, history)
+        problem = _binding_problem(state, directory, binding, history, rescinding=rescinding)
         if problem:
             return problem
     return None
@@ -1287,7 +1291,7 @@ def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
     return decision
 
 
-def _reconcile(state: State, evidence: Evidence | None) -> Decision:
+def _reconcile(state: State, evidence: Evidence | None, *, rescinding: bool = False) -> Decision:
     """Plan at most one attributed recovery effect before the caller re-reads."""
     if state.policy_sample is not None:
         if not _valid_chain(state.policy_log):
@@ -1311,6 +1315,9 @@ def _reconcile(state: State, evidence: Evidence | None) -> Decision:
     for attempt, role, number, tainted, request, removal, incident, proof in state.owner_dispositions:
         if attempt and not any(row.kind == "owner_disposition" and row.attempt == attempt
                                and row.data[:2] == (role, number) for row in state.ledger.records):
+            enrollment = _enrollment(state, evidence)
+            if enrollment is not None:
+                return enrollment
             return _continue(state, "project_owner_disposition", _append(
                 state, "owner_disposition", attempt, role, number, tainted, request, removal, incident, proof), role)
     if state.booting:
@@ -1332,7 +1339,10 @@ def _reconcile(state: State, evidence: Evidence | None) -> Decision:
     container = state.container
     exchange_window = _exchange_window(history)
     moved = exchange_window and _observed_move(state, history)
-    reason = _allocation_check(state, history, moved=moved)
+    reason = _allocation_check(state, history, moved=moved, rescinding=rescinding)
+    if reason == "interrupted_registration_descriptor_lost" and _rescission_prefix(state, history):
+        reason = (_allocation_check(state, history, rescinding=True)
+                  or "interrupted_registration_requires_rescission")
     if reason:
         return _hold(reason)
 
@@ -1387,7 +1397,7 @@ def _reconcile(state: State, evidence: Evidence | None) -> Decision:
         return _hold("host_generation_not_ready")
     if history.canceled is not None:
         canceled = history.canceled
-        problems = {_binding_problem(state, _directory(state, binding.role), binding, history)
+        problems = {_binding_problem(state, _directory(state, binding.role), binding, history, rescinding=True)
                     for binding in canceled.data[1] if binding.role in PERSISTENT_ROLES} - {None}
         if problems:
             return _hold("rescinded_preparation_continuity_unproved")
@@ -1494,6 +1504,17 @@ def _require(condition: bool, reason: str) -> None:
         raise Refused(reason)
 
 
+def _rescission_prefix(state: State, history: History) -> bool:
+    head = history.head
+    if (head is None or head.kind != Phase.PREPARED
+            or history.fact("prepared_settled") is not None or history.canceled is not None):
+        return False
+    previous = history.phases[-2].digest if len(history.phases) > 1 else None
+    return (state.container.authority == previous and state.container.stage_marker is None
+            and state.container.journal in (None, head.digest)
+            and not any(_registration_intent(history, binding) for binding in head.data[1]))
+
+
 def _begin(state: State, action: Action, evidence: Evidence | None,
            role: str | None, generation: int | None) -> State:
     check = CHECKS.get(action)
@@ -1566,13 +1587,9 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
     _require(state.enrollment is not None and state.enrollment.status == "active",
              "active_enrollment_required")
     if action == Action.RESCIND:
-        _require(head is not None and head.kind == Phase.PREPARED
-                 and history.fact("prepared_settled") is None and history.canceled is None,
-                 "unsettled_prepared_required")
-        previous = history.phases[-2].digest if len(history.phases) > 1 else None
-        _require(state.container.authority == previous and state.container.stage_marker is None
-                 and state.container.journal in (None, head.digest)
-                 and decision.step is not None and decision.step.operation in (
+        _require(_rescission_prefix(state, history), "irreversible_or_unproved_preparation")
+        projection = _reconcile(state, evidence, rescinding=True).step
+        _require(projection is not None and projection.operation in (
                      Operation.PROJECT_PREPARED_AUTHORITY, Operation.PROJECT_PREPARED_JOURNAL),
                  "irreversible_or_unproved_preparation")
         return _append(state, "rescission", head.attempt, head.digest,

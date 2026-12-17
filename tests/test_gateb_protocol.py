@@ -222,18 +222,30 @@ def assert_edge(state, step):
     if operation in ("begin_nonce_registration", "resume_nonce_registration"):
         observed = p._directory(state, step.role)
         intent = rows(after)[-1]
+        capture = fact(state, "re_registration") or fact(state, "prepared")
+        binding = next(b for b in capture.data[1] if b.role == step.role)
         check((current.kind == "prepared" and fact(state, "prepared_settled")
                or current.kind == "released" and fact(state, "released_settled"))
               and intent.kind == "nonce_registration_intent"
+              and intent.data[:2] == (binding.role, binding.nonce)
+              and aid(binding)[1:6] == (observed.filesystem, observed.protection,
+                                         observed.protection_identity, observed.inode, observed.inode_generation)
+              and observed.system_identifier == binding.system_identifier
               and intent.data[2:] == (observed.object_id, state.descriptor_session),
               "nonce effects need a settled barrier and an exact intent", state, operation)
         if operation == "begin_nonce_registration":
             check(not observed.temporary and not observed.final,
                   "initial intent requires empty nonce paths", state, operation)
+            if binding.role in p.PERSISTENT_ROLES:
+                check((observed.object_id, state.descriptor_session) == (binding.object_id, binding.descriptor_session)
+                      or state.resume_interrupted_nonce_registration
+                      and state.descriptor_session != binding.descriptor_session,
+                      "persistent registration needs capture continuity or OD-7", state, operation)
         else:
             prior = fact(state, "nonce_registration_intent", step.role)
-            check(state.resume_interrupted_nonce_registration and prior is not None
-                  and prior.data[:2] == intent.data[:2] and prior.data[2:] != intent.data[2:]
+            check(state.resume_interrupted_nonce_registration and binding.role in p.PERSISTENT_ROLES
+                  and prior is not None and prior.data[:2] == intent.data[:2]
+                  and prior.data[3] != intent.data[3]
                   and after.nonce_sync is None and after.container == state.container
                   and after.scratches == state.scratches,
                   "resume preserves the binding and discards earlier sync results", state, operation)
@@ -286,7 +298,7 @@ def continuation_checks(state, decision):
         "close_requested_mapping": ("OWNER_CLOSE",),
         "record_request_completion": ("OWNER_CLOSE", "CLOSE_RESULT"),
         "record_policy_witness": () if state.policy_sample else ("POLICY",),
-        "resume_nonce_registration": ("PREPARE",),
+        "begin_nonce_registration": ("PREPARE",), "resume_nonce_registration": ("PREPARE",),
     }.get(operation, ())
     for missing in p.Check:
         without = p.reconcile(state, evidence(state, omit=missing))
@@ -507,7 +519,7 @@ TERMINAL_HOLDS = {
     "enrollment_terminal": "Completed de-enrollment ends this enrollment.",
     "owner_restore_pending_provenance": "The recorded restore requires independent owner provenance.",
     "restore_history_missing": "A surviving restore serial cannot authenticate the missing history.",
-    "interrupted_registration_descriptor_lost": "A registering persistent directory lost its descriptor under the default hold setting.",
+    "interrupted_registration_descriptor_lost": "An unregistered persistent binding lost its descriptor and has no exact pre-barrier rescission route under the default hold setting.",
     "started_recovery_path_unproved": "Durable start precludes abandonment. Unavailable original scratch has been accounted for and this model has neither a current first-write path nor a proven migration result.",
 }
 
@@ -655,15 +667,21 @@ def terminal_cause(state, reason, cause, restarted):
             cause == "policy" and restarted
         ):
             return False
-        registered = {row.data[0].nonce for row in facts(state) if row.kind == "registered"}
-        for role in p.PERSISTENT_ROLES:
-            row = fact(state, "nonce_registration_intent", role)
-            if row is not None:
-                _, nonce, object_id, session = row.data
-                item = p._directory(state, role)
-                if (nonce not in registered and item is not None
-                        and (item.object_id != object_id or state.descriptor_session != session)):
-                    return True
+        capture = fact(state, "re_registration") or fact(state, "prepared")
+        if capture is None:
+            return False
+        registered = {row.data[0].nonce for row in rows(state) if row.kind == "registered"}
+        for binding in capture.data[1]:
+            if binding.role not in p.PERSISTENT_ROLES or binding.nonce in registered:
+                continue
+            intent = fact(state, "nonce_registration_intent", binding.role)
+            session = intent.data[3] if intent and intent.data[1] == binding.nonce else binding.descriptor_session
+            item = p._directory(state, binding.role)
+            if (item is not None and item.object_id and session != state.descriptor_session
+                    and aid(binding)[1:6] == (item.filesystem, item.protection, item.protection_identity,
+                                             item.inode, item.inode_generation)
+                    and binding.system_identifier == item.system_identifier):
+                return True
         return False
     if reason == "started_recovery_path_unproved":
         return (phase(state) is not None and phase(state).kind == "migration_started"
@@ -730,6 +748,10 @@ CLEAN_INTERRUPTS = {"host_restart_every_principal_state", "process_crash_registr
 POST_INTENT_OPERATIONS = {
     "write_nonce_temporary", "sync_nonce_temporary", "remove_partial_nonce_temporary",
     "rename_nonce", "sync_visible_nonce", "sync_nonce_directory", "mark_registered",
+}
+REGISTRATION_WINDOW_OPERATIONS = POST_INTENT_OPERATIONS | {
+    "project_prepared_journal", "project_prepared_authority", "install_stage_fence",
+    "settle_prepared", "begin_nonce_registration",
 }
 
 
@@ -875,7 +897,7 @@ class Exploration:
                     run(f"partial_temporary:{role}", changed_directory(state, role, temporary="partial"))
                     run(f"malformed_final:{role}", changed_directory(state, role, final="malformed"), hold=True)
                     run(f"registration_descriptor_lost:{role}", p.process_crash(state),
-                        hold=not state.resume_interrupted_nonce_registration)
+                        hold=role not in p.PERSISTENT_ROLES or not state.resume_interrupted_nonce_registration)
                 if op == p.Operation.SYNC_VISIBLE_NONCE:
                     run(f"rename_did_not_persist:{role}", changed_directory(
                         state, role, final="", temporary=item.final))
@@ -960,7 +982,10 @@ class Exploration:
                 if older.container not in (start.container, state.container):
                     previous = older.container
                     break
-            if decision.step is not None and decision.step.operation.value in POST_INTENT_OPERATIONS:
+            if here == 12:
+                check(decision.step is not None and decision.step.operation == p.Operation.BEGIN_NONCE_REGISTRATION
+                      and decision.step.role == "live", "round 7 state 12 / I60 prefix", state)
+            if decision.step is not None and decision.step.operation.value in REGISTRATION_WINDOW_OPERATIONS:
                 self.registration_windows.append((here, state, start.container, previous))
             incidents = self.incidents(state, decision, start.container, previous)
             if self.out:
@@ -983,8 +1008,8 @@ class Exploration:
             decision = classify(state)
             incidents = self.incidents(state, decision, snapshot, previous)
             if self.out:
-                self.out.write(f"| {here} | {decision.step.role} | {decision.step.operation.value} | {incidents} |\n")
-        self.counts["post-intent principal windows"] = len(windows)
+                self.out.write(f"| {here} | {decision.step.role or '—'} | {decision.step.operation.value} | {incidents} |\n")
+        self.counts["principal registration windows"] = len(windows)
         return self
 
     def summarize(self):
@@ -1031,12 +1056,13 @@ class TestGateBProtocol(unittest.TestCase):
 
     def explore(self, out):
         if out:
-            out.write("# Gate B protocol model reachable states, round 7\n\n"
+            out.write("# Gate B protocol model reachable states, round 8\n\n"
                       "Three scratch roles under SSDP 7.2.1. Numbered rows form the principal "
                       "schedule. Each state derives from its predecessor and edge. Incident groups "
                       "list independent perturbations of the numbered observation. Group identifiers "
                       "are local to each section. Both restore rules have a full default-hold sweep "
-                      "and matched post-intent window sweeps under both flag settings. See the "
+                      "and matched preparation and registration window sweeps under both flag settings. "
+                      "State 12 / `inode_reuse:live` preserves the round 7 I60 discriminator. See the "
                       "evidence for exact bounds and additional executable schedules.\n\n")
         for rule in p.RestoreRule:
             with self.subTest(rule=rule.value):
@@ -1051,7 +1077,7 @@ class TestGateBProtocol(unittest.TestCase):
                                   "record_request_completion", "publish_readiness", "finish_rescission"):
                     self.assertGreater(exploration.ops[operation], 0, operation)
                 self.report_exploration(exploration, f"{rule.value}/hold/full", start)
-                self.assertEqual(len(exploration.registration_windows), 72)
+                self.assertEqual(len(exploration.registration_windows), 92)
                 self.compare_registration_windows(exploration.registration_windows, rule, out)
 
     def compare_registration_windows(self, windows, rule, out):
@@ -1059,15 +1085,15 @@ class TestGateBProtocol(unittest.TestCase):
             setting = "resume" if resume else "hold"
             start = perf_counter()
             if out:
-                out.write(f"### {rule.value}, {setting}, post-intent windows\n\n"
-                          "| Principal state | Role | Next nonce effect | Incidents |\n"
+                out.write(f"### {rule.value}, {setting}, preparation and registration windows\n\n"
+                          "| Principal state | Role | Next effect | Incidents |\n"
                           "|---:|---|---|---|\n")
             exploration = Exploration(rule, out).run_registration_windows(windows, resume=resume)
             self.report_exploration(exploration, f"{rule.value}/{setting}/windows", start)
             persistent_loss = "interrupted_registration_descriptor_lost"
             self.assertEqual(exploration.clean_terminal_endpoints, Counter({
-                ("host_restart_every_principal_state", persistent_loss): 36,
-                ("process_crash_registration_prefix", persistent_loss): 18,
+                ("host_restart_every_principal_state", persistent_loss): 46,
+                ("process_crash_registration_prefix", persistent_loss): 28,
                 ("process_crash_local_sync_lost", persistent_loss): 18,
             }) if not resume else Counter())
             self.assertEqual(exploration.clean_terminal_targets, exploration.clean_terminal_endpoints)
@@ -1267,11 +1293,15 @@ class TestGateBProtocol(unittest.TestCase):
                 while state.booting:
                     state = assert_edge(state, classify(state).step)
                 decision = classify(state)
-                self.assertIsNotNone(decision.step, decision.reason)
-                self.assertEqual(decision.step.operation, classify(prepared).step.operation)
+                self.assertIsNone(decision.step)
+                self.assertEqual(decision.reason, "interrupted_registration_requires_rescission"
+                                 if prefix < 2 else "interrupted_registration_descriptor_lost")
                 self.assert_refused(state, p.Action.INVENTORY, p.Action.READER, p.Action.START, p.Action.ABANDON)
                 self.assertFalse(serves(state))
                 if prefix < 2:
+                    self.assert_refused(state, p.Action.RESCIND, omit=p.Check.ABANDON)
+                    self.assert_refused(changed_directory(state, "custody", inode_generation=-1), p.Action.RESCIND)
+                    self.assert_refused(changed_directory(state, "stage", temporary="extra"), p.Action.RESCIND)
                     rescinded = act(state, p.Action.RESCIND)
                     for again in (p.process_crash(rescinded), p.host_restart(rescinded, 2)):
                         cleaned = settle(again)
@@ -1279,7 +1309,9 @@ class TestGateBProtocol(unittest.TestCase):
                         self.assertTrue(serves(cleaned))
                 else:
                     self.assert_refused(state, p.Action.RESCIND)
-                projected = settle(state)
+                opted_in = replace(state, resume_interrupted_nonce_registration=True)
+                self.assertEqual(classify(opted_in).step.operation, classify(prepared).step.operation)
+                projected = settle(opted_in)
                 if state.boot:
                     for role in p.PROFILE_SCRATCH:
                         projected = settle(act(projected, p.Action.DISPOSE, role))
@@ -1290,21 +1322,78 @@ class TestGateBProtocol(unittest.TestCase):
 
     def test_registration_intent_separates_untouched_and_exposed_roles(self):
         state = act(enroll(initial()), p.Action.PREPARE)
+        self.assertFalse(state.resume_interrupted_nonce_registration)
         while classify(state).step:
             step = classify(state).step
             if step.operation == p.Operation.BEGIN_NONCE_REGISTRATION:
                 role = step.role
-                untouched = changed_directory(p.process_crash(state), role, object_id="new held descriptor")
-                self.assertEqual(classify(untouched).step.operation, step.operation)
-                self.assertEqual(p.reconcile(untouched, evidence(untouched, omit=p.Check.PREPARE)).reason,
-                                 "registration_preflight_revalidation_required")
-                unexpected = changed_directory(untouched, role, temporary="unexpected")
-                self.assertEqual(classify(unexpected).reason, "nonce_present_without_registration_intent")
-                exposed = assert_edge(state, step)
-                decision = classify(p.process_crash(exposed))
-                self.assertEqual(decision.reason, descriptor_loss_reason(role))
-                self.assert_refused(p.process_crash(exposed), p.Action.RESCIND, p.Action.ABANDON)
+                for resume in (False, True):
+                    prefix = replace(state, resume_interrupted_nonce_registration=resume)
+                    untouched = changed_directory(p.process_crash(prefix), role, object_id="new held descriptor")
+                    if role in p.PERSISTENT_ROLES and not resume:
+                        self.assertEqual(classify(untouched).reason, descriptor_loss_reason(role))
+                    else:
+                        self.assertEqual(classify(untouched).step.operation, step.operation)
+                        self.assertEqual(p.reconcile(untouched, evidence(untouched, omit=p.Check.PREPARE)).reason,
+                                         "registration_preflight_revalidation_required")
+                    unexpected = changed_directory(untouched, role, temporary="unexpected")
+                    self.assertEqual(classify(unexpected).reason, "nonce_present_without_registration_intent")
+                    exposed = assert_edge(prefix, classify(prefix).step)
+                    for current in (prefix, exposed):
+                        changed = changed_directory(current, role, object_id="changed in held session")
+                        self.assertEqual(classify(changed).reason, "registration_descriptor_required")
+                    crashed = p.process_crash(exposed)
+                    if resume and role in p.PERSISTENT_ROLES:
+                        self.assertEqual(classify(crashed).step.operation, p.Operation.RESUME_NONCE_REGISTRATION)
+                    else:
+                        self.assertEqual(classify(crashed).reason, descriptor_loss_reason(role))
+                    self.assert_refused(crashed, p.Action.RESCIND, p.Action.ABANDON)
             state = assert_edge(state, step)
+
+    def test_round7_state_12_i60_persistent_registration(self):
+        for rule in p.RestoreRule:
+            prefix = act(enroll(initial(rule)), p.Action.PREPARE)
+            while not fact(prefix, "prepared_settled"):
+                prefix = assert_edge(prefix, classify(prefix).step)
+            step = classify(prefix).step
+            self.assertEqual((step.operation, step.role), (p.Operation.BEGIN_NONCE_REGISTRATION, "live"))
+            binding = fact(prefix, "prepared").data[1][0]
+            self.assertEqual(binding.role, "live")
+            self.assertIsNone(fact(prefix, "nonce_registration_intent", "live"))
+            for resume in (False, True):
+                with self.subTest(restore=rule, resume=resume):
+                    current = replace(prefix, resume_interrupted_nonce_registration=resume)
+                    alias = p.process_crash(changed_directory(
+                        current, "live", object_id=binding.object_id + "/replacement", temporary="", final=""))
+                    self.assertEqual(replace(p._directory(alias, "live"), object_id=binding.object_id),
+                                     p._directory(prefix, "live"))
+                    self.assertFalse(serves(alias))
+                    self.assert_refused(alias, p.Action.RESCIND, p.Action.ABANDON, p.Action.START, p.Action.WRITE)
+                    if not resume:
+                        held = classify(alias)
+                        self.assertEqual(held.reason, "interrupted_registration_descriptor_lost")
+                        self.assertIsNone(held.step)
+                        self.assertEqual(exit_witness(alias, held, cause="nonce"), (0, held.reason))
+                        continue
+                    intent = classify(alias).step
+                    self.assertEqual(intent.operation, p.Operation.BEGIN_NONCE_REGISTRATION)
+                    self.assertEqual(p.reconcile(alias, evidence(alias, omit=p.Check.PREPARE)).reason,
+                                     "registration_preflight_revalidation_required")
+                    with self.assertRaisesRegex(p.Refused, "registration_preflight_revalidation_required"):
+                        p.apply(alias, intent, actor=p.Actor.SUPERVISOR, evidence=evidence(alias, omit=p.Check.PREPARE))
+                    for generation in (-1, binding.inode_generation + 1):
+                        self.assertEqual(classify(changed_directory(alias, "live", inode_generation=generation)).reason,
+                                         "directory_continuity_unproved")
+                    registered = assert_edge(alias, intent)
+                    for effect in (p.Operation.WRITE_NONCE_TEMPORARY, p.Operation.SYNC_NONCE_TEMPORARY,
+                                   p.Operation.RENAME_NONCE, p.Operation.SYNC_VISIBLE_NONCE,
+                                   p.Operation.SYNC_NONCE_DIRECTORY, p.Operation.MARK_REGISTERED):
+                        step = classify(registered).step
+                        self.assertEqual((step.operation, step.role), (effect, "live"))
+                        registered = assert_edge(registered, step)
+                    self.assertEqual(fact(registered, "registered").data[0], binding)
+                    self.assertEqual(p._directory(registered, "live").final, binding.nonce)
+                    self.assertEqual(phase(act(settle(registered), p.Action.ABANDON)).kind, p.Phase.SELECTED)
 
     def test_post_intent_continuation(self):
         prefix = act(enroll(initial()), p.Action.PREPARE)
@@ -1333,7 +1422,8 @@ class TestGateBProtocol(unittest.TestCase):
                                              "bound_scratch_requires_explicit_disposition")
                             for scratch in p.PROFILE_SCRATCH:
                                 recovered = settle(act(recovered, p.Action.DISPOSE, scratch))
-                        if resume or (recovered.boot and role not in p.PERSISTENT_ROLES):
+                        if (resume and role in p.PERSISTENT_ROLES
+                                or recovered.boot and role not in p.PERSISTENT_ROLES):
                             self.assertEqual(classify(recovered).outcome, p.Outcome.PROCEED)
                         else:
                             self.assertEqual(classify(recovered).reason, descriptor_loss_reason(role))
@@ -1349,8 +1439,8 @@ class TestGateBProtocol(unittest.TestCase):
             prefix = assert_edge(prefix, classify(prefix).step)
         role = "live"
         observed = p._directory(prefix, role)
-        # Change the descriptor with the old sync receipts still present.
-        reacquired = changed_directory(prefix, role, object_id="reacquired")
+        # Inject surviving receipts from the lost session to exercise the reset.
+        reacquired = replace(p.process_crash(prefix), nonce_sync=prefix.nonce_sync)
         continuation = classify(reacquired).step
         self.assertIsNotNone(continuation)
         self.assertEqual(continuation.operation, p.Operation.RESUME_NONCE_REGISTRATION)
@@ -1414,6 +1504,11 @@ class TestGateBProtocol(unittest.TestCase):
         self.assertEqual(p.reconcile(observed, unclean).reason, "current_clean_policy_sample_required")
         no_ledger = replace(observed, ledger=None)
         self.assertEqual(classify(no_ledger).reason, "ledger_missing_or_chain_broken")
+        for line, reason in ((None, "owner_enrollment_line_missing"),
+                             (replace(observed.enrollment, identity="other line"), "enrollment_binding_mismatch")):
+            held = classify(replace(observed, enrollment=line))
+            self.assertEqual(held.reason, reason)
+            self.assertIsNone(held.step)
         sampled = supervisor_sample(observed, "pending")
         witnessed = assert_edge(sampled, classify(sampled).step)
         self.assertEqual(classify(witnessed).reason, "supervisor_policy_incident_awaiting_owner_projection")
@@ -1439,6 +1534,8 @@ class TestGateBProtocol(unittest.TestCase):
         settled = settle(projected)
         self.assertEqual(sum(row.kind == "owner_disposition" for row in facts(settled)), 1)
         self.assertIsNotNone(settled.readiness)
+        same_boot = replace(disposed, readiness=None)
+        self.assertEqual(classify(same_boot).step.operation, p.Operation.PROJECT_OWNER_DISPOSITION)
 
     def test_rescission_with_taint_and_lost_descriptor(self):
         planned = act(enroll(initial()), p.Action.PREPARE)
@@ -1789,6 +1886,17 @@ class TestGateBProtocol(unittest.TestCase):
         for role in ("custody", "stage"):
             replaced = changed_directory(released, role, object_id="new " + role, inode=999, final="")
             planned = act(act(replaced, p.Action.AUTHORIZE_REREGISTER), p.Action.REREGISTER)
+            self.assertEqual(classify(planned).step.operation, p.Operation.BEGIN_NONCE_REGISTRATION)
+            reacquired = p.process_crash(planned)
+            self.assertEqual(classify(reacquired).reason, descriptor_loss_reason(role))
+            for state in (planned, replace(reacquired, resume_interrupted_nonce_registration=True)):
+                step = classify(state).step
+                self.assertEqual(step.operation, p.Operation.BEGIN_NONCE_REGISTRATION)
+                missing = evidence(state, omit=p.Check.PREPARE)
+                self.assertEqual(p.reconcile(state, missing).reason, "registration_preflight_revalidation_required")
+                with self.assertRaisesRegex(p.Refused, "registration_preflight_revalidation_required"):
+                    p.apply(state, step, actor=p.Actor.SUPERVISOR, evidence=missing)
+                self.assertTrue(serves(settle(state)))
             while classify(planned).step.operation != p.Operation.MARK_REGISTERED:
                 planned = assert_edge(planned, classify(planned).step)
             for interrupt in (p.process_crash, lambda state: p.host_restart(state, 1)):
@@ -1912,6 +2020,8 @@ def mutation_probe(test, scenario):
         test.test_registration_intent_separates_untouched_and_exposed_roles()
     elif scenario == "resumed_nonce":
         test.test_resumed_nonce_preflight_and_syncs()
+    elif scenario == "released_nonce":
+        test.test_post_release_nonce_continuation()
     elif scenario == "disposition_projection":
         test.test_project_owner_disposition_before_readiness()
     elif scenario == "release_scope":
@@ -2034,18 +2144,27 @@ MUTATIONS = (
      "            and (directory.inode_generation == -1 or directory.inode_generation == binding.inode_generation)"),
     ("ignore_unequal_inode_generation", "registered_restart",
      "            and directory.inode_generation == binding.inode_generation", ""),
-    ("require_old_descriptor_before_nonce_intent", "prebarrier_restart",
-     "        elif directory.final or directory.temporary:",
-     """        elif state.descriptor_session != binding.descriptor_session:
-            return "interrupted_registration_descriptor_lost"
-        elif directory.final or directory.temporary:"""),
+    ("require_old_descriptor_for_rescission", "prebarrier_restart",
+     "    if rescinding and intent is None:\n        return None\n", ""),
+    ("allow_preintent_persistent_reacquisition_by_default", "pre_nonce_intent",
+     "            if not state.resume_interrupted_nonce_registration:",
+     "            if intent is not None and not state.resume_interrupted_nonce_registration:"),
     ("allow_unexplained_nonce_before_intent", "pre_nonce_intent",
-     """        elif directory.final or directory.temporary:
-            return "nonce_present_without_registration_intent"
+     """    if intent is None and (directory.final or directory.temporary):
+        return "nonce_present_without_registration_intent"
 """, ""),
-    ("fresh_registration_skips_preflight", "pre_nonce_intent",
-     "and history.head.kind == Phase.PREPARED and not _has(state, evidence, Check.PREPARE)",
-     "and False"),
+    ("fresh_registration_skips_preflight", "released_nonce",
+     "    if intent is None:\n        if not _has(state, evidence, Check.PREPARE):",
+     "    if intent is None:\n        if False:"),
+    ("begin_at_use_skips_preflight", "released_nonce",
+     "    if step.operation in (Operation.BEGIN_NONCE_REGISTRATION, Operation.RESUME_NONCE_REGISTRATION):",
+     "    if step.operation == Operation.RESUME_NONCE_REGISTRATION:"),
+    ("od7_admits_exposed_scratch", "pre_nonce_intent",
+     "        elif intent is not None:\n            return \"interrupted_scratch_registration_descriptor_lost\"",
+     "        elif intent is not None and not state.resume_interrupted_nonce_registration:\n"
+     "            return \"interrupted_scratch_registration_descriptor_lost\""),
+    ("od7_accepts_same_session_object_change", "pre_nonce_intent",
+     " or directory.object_id != object_id", ""),
     ("scratch_loss_mislabeled_terminal", "pre_nonce_intent",
      'return "interrupted_scratch_registration_descriptor_lost"',
      'return "interrupted_registration_descriptor_lost"'),
@@ -2053,11 +2172,13 @@ MUTATIONS = (
      "scratch_roles: tuple[str, ...] = PROFILE_SCRATCH,\n                  resume_interrupted_nonce_registration: bool = False",
      "scratch_roles: tuple[str, ...] = PROFILE_SCRATCH,\n                  resume_interrupted_nonce_registration: bool = True"),
     ("resume_skips_preflight", "resumed_nonce",
-     'if not _has(state, evidence, Check.PREPARE):\n            return _hold("registration_preflight_revalidation_required")',
-     "if False:\n            return _hold(\"registration_preflight_revalidation_required\")"),
+     '        if not _has(state, evidence, Check.PREPARE):\n'
+     '            return _hold("registration_preflight_revalidation_required")\n'
+     '        return _continue(state, "resume_nonce_registration",',
+     '        return _continue(state, "resume_nonce_registration",'),
     ("resume_at_use_skips_preflight", "resumed_nonce",
-     "if step.operation == Operation.RESUME_NONCE_REGISTRATION:",
-     "if False:"),
+     "    if step.operation in (Operation.BEGIN_NONCE_REGISTRATION, Operation.RESUME_NONCE_REGISTRATION):",
+     "    if step.operation == Operation.BEGIN_NONCE_REGISTRATION:"),
     ("resume_keeps_old_syncs", "resumed_nonce",
      "directory.object_id, state.descriptor_session), nonce_sync=None), binding.role)",
      "directory.object_id, state.descriptor_session), nonce_sync=state.nonce_sync), binding.role)"),
@@ -2069,6 +2190,9 @@ MUTATIONS = (
     ("disposition_projection_skips_clean_sample", "disposition_projection",
      "if evidence.lifecycle_lock is LockMode.SHARED and not evidence.policy_sample_clean:",
      "if False:"),
+    ("disposition_projection_skips_enrollment", "disposition_projection",
+     "            enrollment = _enrollment(state, evidence)\n            if enrollment is not None:\n"
+     "                return enrollment\n", ""),
     ("replacement_ignores_retained_original", "release_scope",
      "and _closed_all(state, history) and not state.container.retained_intent",
      "and _closed_all(state, history)"),
@@ -2132,7 +2256,7 @@ MUTATIONS = (
             state, container=replace(container, journal=None)))
     if container.authority == previous_digest:
         if container.journal"""),
-    ("inode_alone", "nonce", " and directory.object_id == object_id", ""),
+    ("inode_alone", "nonce", " and (not directory.object_id or directory.object_id != object_id)", " and False"),
     ("replay_registered_nonce", "nonce",
      '        if not _registered(directory, binding):\n            return "registered_nonce_missing_or_unverified"',
      '        pass'),
@@ -2166,7 +2290,7 @@ MUTATIONS = (
      "return state"),
     ("ignore_taint_field_loss", "taint",
      '            if ref in observed and not generation.tainted and not incomplete:\n                return "taint_manifest_field_missing"\n', ""),
-    ("lost_registration_session", "sync",
+    ("lost_registration_session", "resumed_nonce",
      "            and state.descriptor_session == session", ""),
     ("retire_with_missing_selected_journal", "selected_journal",
      "and settled.data == (head.digest,) and _has_active_fences(state, head))",
