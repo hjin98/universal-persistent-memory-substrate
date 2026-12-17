@@ -1380,7 +1380,11 @@ class OwnerTool(unittest.TestCase):
                                 scratches=scratch, boot=BOOT)
         compare(setup, state)
         fixture.plan(state, p.Action.AUTHORIZE)
-        state = fixture.select(fixture.enroll(state))
+        state = fixture.act(fixture.enroll(state), p.Action.PREPARE)
+        # The model-only attempt now has a pinned target with no write.
+        state = fixture.observe_trace(state, None, "no target write")
+        state = fixture.settle(state)
+        state = fixture.settle(fixture.act(state, p.Action.ABANDON))
         verify = role("verify")
         state = fixture.settle(fixture.act(state, p.Action.REMOVE_PATHS, verify))
         state = fixture.settle(fixture.act(state, p.Action.REQUEST, verify))

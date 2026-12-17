@@ -201,3 +201,74 @@ The two focused invocations named `test_phase_intent_exact_tail_and_current_proo
 The Round 10b code/test baseline digests were `0110fce9ed6bb181cc567f6754c5e8cf2679c09e487d18ec2c564f745b936423` and `e69cae1ac1a51571ed7f67a7ea5962e08f02018b7b8a2fc3fff696b7a40d1701`.
 
 **Variant disclosure.** Three executed round 11 model digests and three harness digests form one lineage from Round 10b. The first focused run exposed owner re-authorization over nonce residue. The repaired digest passed the repeated focused run and began the first full sweep. The final digest removed a duplicate cache wrapper, restricted intent clearing to its matching projected record and reused the existing explicit-command refusal reason. The final harness labeled the published option and checked each pending option's missing proofs separately. The interrupted sweep is not part of the final counts. Selection used the same fail-closed, exact-record, trace, equality and bounded exit oracles on reused deterministic fixtures. Each completed mutation pass exercised the same 64 inherited source perturbations (62 distinct changed-source digests per source base, 124 across the two bases). The repeated focused and preliminary full mutation runs use the same first mutation base. The three profile settings and the policy sampling rule were fixed before execution. No learned model, parameter search, preprocessing variant, dataset or held-out split was involved. Earlier development history is outside this execution count.
+
+## Round 11b repairs
+
+17 December 2026 · Codex, OpenAI family · SSDP 7.2.1 · D4 candidate. The starting checkout was clean at `748f3c6` with the same model, tests and table digests Claude reviewed on `c104baa`. Round 11b is an uncommitted delta on that reviewed checkout. OD-3 binds 0.28 (SHA-256 `25520f52d27ec4102cc6c38f3824d9b08982664c974f8b523248c6da8a7573f8`) and the Round 9 model. These repairs still require a model rebind. [Round 11 review](UPMS_Gate_B_Round_11_Claude_Review_2026-12-17.md) · [OD-3](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md)
+
+| Finding | Repair and executable discriminator |
+|---|---|
+| Medium-1 · first-write observation scope | Unknown holds at settled PREPARED, at STARTED without a WRITE row and while the authority carries a pending START or selection intent. A raw START is in scope. A raw selection remains in scope until its authority projection atomically supersedes the intent. In the absence of a pending intent, WRITE takes STARTED out of this hold's scope. A positive write observation still needs trace authorization. The empty observation is the explicit proof of absence in the tested target scope. |
+| Host replay · `durable_state_unverified` at `AUTHORIZE` | The real initializer defaults to `None`. At owner authorization there is no attempt or pinned target, which explains the round 11 failure. The test still uses that default at `AUTHORIZE`, `ENROLL` and the initial `PREPARE` command. Its synthetic model observation supplies `()` after PREPARE captures the target and before ABANDON tests its absence. Existing assertions and stub operations are preserved. |
+| Low-2 · guard discrimination | A well-scoped selection attestation with a different digest holds at reconciliation and at use of a plan made with the matching digest. After a host restart a bound owner disposition is admissible in the control observation before intent, and is refused when intent survives. An older non-immediate ledger prefix and a raw selection with the authority rolled back discriminate the two intent holds. Both temporary and final surviving nonce bytes prevent fresh re-registration after the exact replacement binding rolls back, at both owner and supervisor admission. |
+| Low-4 · cuts beyond the principal schedule | Cut every distinct pending observation reaching append in each of the existing incident and first-command suffix sweeps. Classify the immediate ledger rollback and process crash against the exact fixed record. Classify authority rollback against the dedicated hold. The pending-window refusal probe allows the preexisting attempt-0 `RESOLVE_UNBOUND` exception in the additional sweeps. A focused second-attempt path following a no-write release covers all four decisions, for 12 additional cuts. |
+
+**Proposed readings for 0.31.** At §§B6.2–B6.3, apply the unknown-observation fence where absence must be established and through the pending intent window. Before PREPARE pins the target and while PREPARED projections settle, use their own admission and reconciliation checks. After the intent is superseded, use the durable phase and its ordinary proofs. Preserve Gate A's independent no-write and original-admissibility attestations and the positive trace authorization check. Treat the synthetic host observation as a fixture input supplied at target capture. The B-0c producer still needs to show exact observation scope and lifetime under exclusion. Low-3's restart window at intent publication remains a proposed specification reading. [0.28 §§B1.4 and B6](UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md) · [B-0 WRITE](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md#explicit-supervisor-actions) · [0.30 disposition](UPMS_Migration_Contract_0_30_Gate_B_Disposition_2026-12-17.md)
+
+### Principal comparison and supplemental cuts
+
+The owner-selected principal table matches Round 11 in all 11,805 state IDs, parents, edges, decisions, reasons, serving results, incident group references and rollback summaries under the explicit-absence fixture. Under the unknown overlay, 7,855 rows change reason, 7,662 change outcome, and 194 change serving from false to true. Serving resumes in the two enrolled/no-current-attempt rows 3 and 9 and in 192 fully released no-write rows. In 7,847 rows the old global hold gives way to the phase's own decision. Those include pre-attempt authorization and preparation, and post-selection scratch, seal, release and terminal work. Row 0 and 192 terminal rows still hold for their own reasons. The eight new holds are the pending forward and corrected intent rows 216, 374, 451 and 651 and their raw appends 255, 426, 506 and 711. Their WRITE rows survive, and the authority still carries the decision intent. The table records exact row ranges for each before/after triple. [Reachable-state comparison](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md#round-11b-repairs)
+
+Each profile retained all 132,728 unknown-observation rollback placements. Round 11 recorded 130,834 peer-detected, 36 trace-detected and 1,858 crash-equivalent. Round 11b recorded 130,746 peer-detected, 128 trace-detected and 1,854 crash-equivalent. The exact unknown hold occurred 69,172 times per profile, down from 86,400. The standalone positive-write and capture overlay counts, inherited incident and exit counts and clean restart terminal counts match Round 11. [Protocol log](../../../../.dev/wip/i16c/r35/round11b-protocol-1.log)
+
+| Population | Principal cuts | Incident cuts | First-command suffix cuts | Sweep seconds |
+|---|---:|---:|---:|---:|
+| Tool · OD-7 | 42 | 84 | 312 | 552.025 |
+| Tool · hold | 42 | 84 | 96 | 570.558 |
+| Untracked · hold | 42 | 84 | 138 | 587.236 |
+
+All three cuts ran for each distinct append-ready state within each population. The three profiles add 798 incident and suffix cuts to the 126 principal checks. The focused post-release attempt adds 12 cuts, bringing the supplemental total to 810. Both process-crash and immediate ledger cuts completed the identical record. Authority cuts held with `phase_intent_missing_after_append`. [Protocol log](../../../../.dev/wip/i16c/r35/round11b-protocol-1.log)
+
+### Guard counterfactuals
+
+| Fault injected into the model | Intended focused test | Discriminator |
+|---|---|---|
+| Accept any present selection proof | `test_phase_intent_selection_proof_identity` | A different digest would let the append continue. |
+| Remove the pending-intent command refusal | `test_phase_intent_refuses_bound_owner_disposition` | The bound owner disposition would be admitted with the intent present. |
+| Ignore the older ledger prefix with intent present | `test_phase_intent_older_ledger_prefix_holds` | Reconciliation would try to append against the wrong prefix. |
+| Ignore loss of intent after a raw append | `test_phase_intent_missing_after_raw_append_holds` | Reconciliation would project authority for the raw selection. |
+| Restore the global Round 11 unknown-write hold | `test_first_write_unknown_outside_dependency` | The initial observation would give the wrong hold and block enrollment. |
+| Treat unknown as absence | `test_first_write_unknown_and_positive_absence` | The settled PREPARED observation would proceed. |
+| Remove the empty-path check for re-registration | `test_reregistration_refuses_surviving_nonce_paths` | Fresh owner re-registration would accept a replacement with orphan nonce bytes. |
+
+Each mutant ran in an isolated, in-memory module after its intended test passed against the real model. The first focused run exposed two probe methods whose `subTest` contexts captured mutant failures before the outer kill check could observe them. The second focused run used a dedicated prefix probe and assertions without nested subtests for the nonce probe. Both observed faults then propagated to the intended kill check. [First focused log](../../../../.dev/wip/i16c/r35/round11b-focused-1.log) · [Second focused log](../../../../.dev/wip/i16c/r35/round11b-focused-2.log)
+
+**Variant lineage.** One candidate model revision from the reviewed Round 11 model, with the former global hold also executed as a byte-identical mutant. The final counterfactual matrix executed 71 named perturbations with 69 distinct executable digests. Seven perturbations were new, including both widening and removing the unknown hold. Both focused harness revisions used the same repaired model. The second corrected how two focused assertions propagated into the kill check. The three inherited profiles and the existing explicit-absence, present-write and unknown observations remained in the suite. Selection followed the stipulated decision boundary, exact digest and prefix guards, and paired fault outcomes on deterministic fixtures. There was no held-out population or tuning.
+
+### Evidence boundary
+
+Materiality here means a changed command admission, serving or recovery decision, or a test that could miss a lost decision or unauthorized effect. The realized evidence covers finite model states under the three inherited profiles, a focused second attempt, single-document rollback with its co-observation assumption, all the listed counterfactuals and the host test's disposable stub replay. The sweeps retain the inherited depth, exit and policy sampling bounds and count cuts at append-ready intents. Intents that hold before append are outside that cut population. Other limits are arbitrary repeated or combined faults, the full cross-product of schedules, physical device or fsync behavior, real proof producers, SQL or media effects, real cgroup containment, production qualification and Gate C. No agent was delegated. The judgments use D3/D4 migration and lifecycle authority, so the D1 theory–evidence and D2 retrieval tension inquiry was inapplicable.
+
+**Possible SERIOUS CHALLENGE carried forward.** B-0c and §§B6.2–B6.3 still owe a qualified first-write producer at the pinned target across interrupted or ambiguous writes. A registry-only read cannot establish positive absence. The model holds when its required observation is unknown. This repair adds no producer or write effect. Proposal 0.31, cross-family review, owner ratification, OD-2, OD-5, custody, last-use containment, production storage qualification and Gate C remain with their existing owners. The public upgrade's read-only pre-write refusal was checked in source. [Public upgrade guard](../../src/upms/upgrade.py) · [B-0 WRITE](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md#explicit-supervisor-actions)
+
+### Executable and table bindings
+
+| Artifact | SHA-256 |
+|---|---|
+| `src/upms/gateb_protocol.py` | `cd84e7e8f0fa9f36db4a8419c3c70c661185ef2fd118a7f645f0dcd417b11a12` |
+| `tests/test_gateb_protocol.py` | `fbd1582958211f239003f18ea6df1506e85f4f5fe53d4c6b58fef3a132406aae` |
+| `tests/test_gateb_host.py` | `7b6bcf14b74782fe052daf5ec66f02d610db1019bb85b0180aff411bc3b3287d` |
+| [Regenerated table](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md) | `5718a4ff683739dacab4b408ded54bfd73ef1e302e66a91dae6d1501f0f5806a` |
+
+### Round 11b runs
+
+Invocations used `PYTHONPATH=src:.`, `nice -n 19` and `"$R/.dev/env/bin/python" -m tests`, serially. The two focused invocations named `test_counterfactuals` and `test_phase_decision_cuts_after_released_attempt` in `tests.test_gateb_protocol.TestGateBProtocol`. The full protocol module used a disposable `UPMS_GATEB_PROTOCOL_TABLE` destination. The published table comes from that successful run. The log headers record HEAD, dirty-path count and executable digests.
+
+| Invocation | Exact result | Log SHA-256 |
+|---|---|---|
+| [Focused first harness](../../../../.dev/wip/i16c/r35/round11b-focused-1.log) | `Ran 2 tests in 3.757s` · `FAILED (failures=6)` | `e86fbc6ce43607e2d6114bc676c2350bb91ef0e3ec86ad314ebb5e76aa46a5ba` |
+| [Focused repaired harness](../../../../.dev/wip/i16c/r35/round11b-focused-2.log) | `Ran 2 tests in 3.777s` · `OK` | `f4cd70677b145b931320b34aec2ed496e1814c182216cd423f6497fefbd011fc` |
+| [Full protocol module](../../../../.dev/wip/i16c/r35/round11b-protocol-1.log) | `Ran 43 tests in 1715.874s` · `OK` | `d20e79d5678d5e45e9f9b7af864f212b04ebc151552b22c51f46047750059720` |
+| [Full host module](../../../../.dev/wip/i16c/r35/round11b-host.log) | `Ran 69 tests in 641.903s` · `OK` | `53bfcf7cfb93f929338609de5f56f718641266c5ec01d8ebab21529ef57c577e` |
+
+The host log records successful stub/model replay through setup, close and open intent, successor, incident, taint and restore. The two full modules ran in sequence in 2,357.777 seconds combined. The host run exercised only disposable fixtures and shims. The owner-tool revision 7 digest remains `0626b3b0dbe726fedeeb2580f828502adede0de09daa92f043622aa28eb4d43d`. The host module's implementation digest remains `7af3b3fa1d48143311598364de6371b0bfece8f7025dc42497b6489a102c7e92`.

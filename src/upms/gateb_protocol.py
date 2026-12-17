@@ -953,7 +953,11 @@ def _loss_or_restore(state: State) -> str | None:
             history = _history(state.ledger)
         except Refused as error:
             return str(error)
-        if history.fact("migration_write") is None:
+        head = history.head
+        if (state.container.phase_intent is not None
+                or head is not None and (
+                    (head.kind == Phase.PREPARED and history.fact("prepared_settled") is not None)
+                    or (head.kind == Phase.STARTED and history.fact("migration_write") is None))):
             return "migration_write_observation_unknown"
     if reason := _phase_intent_loss(state):
         return reason
