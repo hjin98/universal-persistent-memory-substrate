@@ -116,7 +116,8 @@ _RECONCILIATION_OPERATIONS = (
     "project_released_authority", "settle_released", "clear_released_journal",
     "clear_released_stage_marker", "clear_rescinded_journal", "finish_rescission",
     "project_retained_original_intent", "settle_retained_original_intent",
-    "begin_nonce_registration", "write_nonce_temporary", "sync_nonce_temporary", "remove_partial_nonce_temporary",
+    "begin_nonce_registration", "resume_nonce_registration",
+    "write_nonce_temporary", "sync_nonce_temporary", "remove_partial_nonce_temporary",
     "rename_nonce", "sync_visible_nonce", "sync_nonce_directory", "mark_registered",
     "record_restart_retirement", "retire_interrupted_open", "reserve_generation", "record_open_intent",
     "open_mapping", "publish_generation", "publish_readiness",
@@ -355,6 +356,7 @@ class State:
     descriptor_session: int = 0
     policy_sample: tuple[str, tuple[tuple[str, int], ...], str] | None = None
     policy_projected: tuple[str, ...] = ()
+    resume_interrupted_nonce_registration: bool = False
 
     @cached_property
     def _hash(self) -> int:
@@ -423,7 +425,8 @@ class Refused(ValueError):
 def initial_state(restore_rule: RestoreRule = RestoreRule.VIA_TOOL, *,
                   instance: str, ledger_path: str, directories: tuple[Directory, ...],
                   scratches: tuple[Scratch, ...], boot: BootId,
-                  scratch_roles: tuple[str, ...] = PROFILE_SCRATCH) -> State:
+                  scratch_roles: tuple[str, ...] = PROFILE_SCRATCH,
+                  resume_interrupted_nonce_registration: bool = False) -> State:
     """Observation of an independently provisioned empty ledger slot."""
     roles = tuple(slot.role for slot in scratches)
     _require(roles == scratch_roles and bool(roles) and len(set(roles)) == len(roles)
@@ -433,7 +436,8 @@ def initial_state(restore_rule: RestoreRule = RestoreRule.VIA_TOOL, *,
              "invalid_persistent_roles")
     return State(instance, ledger_path, restore_rule, None, Ledger(),
                  Container(directories=directories), scratches, scratch_roles, boot,
-                 (boot, _current_set(scratches)), False)
+                 (boot, _current_set(scratches)), False,
+                 resume_interrupted_nonce_registration=resume_interrupted_nonce_registration)
 
 
 def _lifecycle_held(state: State, evidence: Evidence | None, actor: Actor) -> bool:
@@ -462,6 +466,8 @@ def apply(state: State, step: Step, *, actor: Actor,
         _require(step.lifecycle_session == evidence.lifecycle_session, "supervisor_lifecycle_session_changed")
         if step.operation != Operation.RECORD_POLICY_WITNESS:
             _require(evidence.policy_sample_clean, "current_clean_policy_sample_required")
+    if step.operation == Operation.RESUME_NONCE_REGISTRATION:
+        _require(_has(state, evidence, Check.PREPARE), "registration_preflight_revalidation_required")
     if step.operation == Operation.OPEN_MAPPING:
         slot = _slot(state, step.role)
         _require(slot.opening is not None and opened is not None
@@ -647,7 +653,10 @@ def _binding_problem(state: State, directory: Directory | None, binding: Binding
     else:
         intent = _registration_intent(history, binding)
         if intent is not None:
-            if not _same_object(state, directory, *intent.data[2:]):
+            if (not state.resume_interrupted_nonce_registration
+                    and not _same_object(state, directory, *intent.data[2:])):
+                if binding.role not in PERSISTENT_ROLES:
+                    return "interrupted_scratch_registration_descriptor_lost"
                 return "interrupted_registration_descriptor_lost"
         elif directory.final or directory.temporary:
             return "nonce_present_without_registration_intent"
@@ -693,7 +702,8 @@ def _registration_intent(history: History, binding: Binding) -> Record | None:
 def _nonce_step(state: State, evidence: Evidence | None, history: History,
                 attempt: int, binding: Binding) -> Decision:
     directory = _directory(state, binding.role)
-    if _registration_intent(history, binding) is None:
+    intent = _registration_intent(history, binding)
+    if intent is None:
         if not directory.object_id or (state.descriptor_session == binding.descriptor_session
                                        and directory.object_id != binding.object_id):
             return _hold("registration_descriptor_required")
@@ -703,12 +713,24 @@ def _nonce_step(state: State, evidence: Evidence | None, history: History,
         return _continue(state, "begin_nonce_registration", _append(
             state, "nonce_registration_intent", attempt, binding.role, binding.nonce,
             directory.object_id, state.descriptor_session), binding.role)
+    if directory.final and not _registered(directory, binding):
+        return _hold("unexpected_nonce_file")
+    if directory.temporary not in ("", "partial", binding.nonce):
+        return _hold("unexpected_nonce_temporary")
+    if not _same_object(state, directory, *intent.data[2:]):
+        # The allocation check already required the full bound location and
+        # generation. OD-7 may allow a fresh descriptor on that observation.
+        if not directory.object_id:
+            return _hold("registration_descriptor_required")
+        if not _has(state, evidence, Check.PREPARE):
+            return _hold("registration_preflight_revalidation_required")
+        return _continue(state, "resume_nonce_registration", replace(_append(
+            state, "nonce_registration_intent", attempt, binding.role, binding.nonce,
+            directory.object_id, state.descriptor_session), nonce_sync=None), binding.role)
     local = state.nonce_sync
     if local is None or local.binding != binding:
         local = NonceSync(binding)
     if directory.final:
-        if not _registered(directory, binding):
-            return _hold("unexpected_nonce_file")
         if not local.file:
             return _continue(state, "sync_visible_nonce", replace(
                 state, nonce_sync=replace(local, file=True)), binding.role)
@@ -723,8 +745,6 @@ def _nonce_step(state: State, evidence: Evidence | None, history: History,
     if not directory.temporary:
         return _continue(state, "write_nonce_temporary", replace(_put_directory(
             state, replace(directory, temporary=binding.nonce)), nonce_sync=None), binding.role)
-    if directory.temporary != binding.nonce:
-        return _hold("unexpected_nonce_temporary")
     if not local.temporary:
         return _continue(state, "sync_nonce_temporary", replace(
             state, nonce_sync=replace(local, temporary=True)), binding.role)
