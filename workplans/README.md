@@ -638,6 +638,7 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 9 unchanged; applies Sol's two 0.27 repairs. Sol repair check PASS; ratified by the owner 17 Dec 2026 (OD-3) as the Gate B implementation basis; §B9, OD-2 and OD-5 open. |
 | `UPMS_Migration_Contract_0_28_Gate_B_Sol_Repair_Check_2026-12-17.md` | Review record (GPT-6.2 Sol, cross-family) | PASS as the Gate B implementation basis, pending OD-3; OD-5 stays open. |
 | `UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md` | Owner ratification (recorded by Claude) | OD-3: "Ratify 0.28"; binds 0.28, its reviews and the round 9 model by hash. No implementation accepted; §B9, OD-2 and OD-5 open. |
+| `UPMS_Increment_16c_Gate_B_Implementation_Workplan_Candidate_1.md` | Implementation workplan (Claude) | Gate B stages B-1 to B-5 (no privilege) and L (live, owner operations) under ratified 0.28. Under cross-family review. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
