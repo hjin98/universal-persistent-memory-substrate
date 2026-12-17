@@ -617,13 +617,16 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_0_23_and_Round_6_Disposition_2026-12-16.md` | Disposition (Claude) | Proposed OD-7; small Codex round 7; 0.24 text repairs. |
 | `UPMS_Gate_B_Round_7_Evidence_2026-12-16.md` | D4 Gate B implementation evidence (Codex) | Round 7: recoverable scratch-role descriptor loss; OD-7 continuation flag (default hold); empty re-registration set after release; owner-disposition projection before readiness. |
 | `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_7_2026-12-16.md` | Generated table | Round 7 reachable states with classification and continuation. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_24_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 7; repairs the 0.23 text findings; OD-6 and OD-7 to the owner. Under review. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_24_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 7; repairs the 0.23 text findings; OD-6 and OD-7 to the owner. Superseded by 0.25. |
 | `UPMS_Migration_Contract_0_24_Gate_B_Sol_Review_2026-12-16.md` | Cross-family review (GPT-6.2 Sol) | 0.24: NO-PASS; default re-registration of an equal-tuple replacement before the intent; readiness wording. |
 | `UPMS_Gate_B_Round_7_Claude_Review_2026-12-17.md` | Cross-family review (Claude) | Round 7: safety PASS; same alias class before the intent; fresh preflight on re-registration. |
 | `UPMS_Gate_B_0_24_and_Round_7_Disposition_2026-12-17.md` | Disposition (Claude) | Default hold after any persistent-role descriptor loss; OD-7 restated; Codex round 8; 0.25 text. |
 | `UPMS_Gate_B_Round_8_Evidence_2026-12-17.md` | D4 Gate B implementation evidence (Codex) | Round 8: default hold after any persistent-role descriptor loss; OD-7 flag over the prepared capture; preflight on every intent; enrollment-gated projection. |
 | `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_8_2026-12-17.md` | Generated table | Round 8 reachable states with classification and continuation. |
 | `UPMS_Owner_Decisions_Gate_B_OD6_OD7_2026-12-17.md` | Owner decision record | OD-6 and OD-7 accepted ("Yes, accept both"). |
+| `UPMS_Gate_B_Round_9_Evidence_2026-12-17.md` | D4 Gate B implementation evidence (Codex) | Round 9: named owner-selected profile (`restore_via_tool` with OD-7); full sweep and exit property under it. |
+| `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_9_2026-12-17.md` | Generated table | Round 9 reachable states for the owner-selected profile. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_25_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 9; applies the owner's OD-6 and OD-7; persistent-role continuity from the prepared capture. Under review. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
