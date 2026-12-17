@@ -12579,10 +12579,14 @@ The recorded proof substitution sweep visits all 11,805 numbered states under sh
 
 ## Round 11h repairs
 
-The conflict pass refuses 1,207,502 decision and 4,448 saved-effect cases on the same principal schedule. Each case keeps the matching attestation and adds a distinct digest for its scope. Both input orders are tested. RELEASE and REMOVE also refuse when the requested scope disagrees with the recorded allocation or generation. The round 11 evidence records the focused cuts and mutant results.
+The conflict pass refuses 1,207,510 decision and 4,448 saved-effect cases on the same principal schedule. Each case keeps the matching attestation and adds a distinct digest for its scope. Both input orders are tested. RELEASE and REMOVE also refuse when the requested scope disagrees with the recorded allocation or generation. The round 11 evidence records the focused cuts and mutant results.
+
+## Round 11i repairs
+
+Recorded identities are selected within the proof's attempt. Pending rescission uses its own attempt even when the effective phase is the preceding release. On second-attempt routes the substitution sweep uses the first-attempt fixture digest.
 
 | Executable | SHA-256 |
 |---|---|
-| `gateb_protocol.py` | `d295a5ac73fbf96cb7562d0dddc0398b6f6c47359b0ca072a30f4934730696b4` |
-| `test_gateb_protocol.py` | `27a4814a7b017e98099f97fcb54dd06ab558e2e3cf96dea5537043c0471c8c6d` |
-| `test_gateb_host.py` | `1f8a3db5edb677afb63f626cf6709fa1429ebbe50ab88a7153ffe9051ef30e9b` |
+| `gateb_protocol.py` | `7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2` |
+| `test_gateb_protocol.py` | `5f05ed5ec3f377badbbb59bf8d7e15aae21b2abf2452ef13e876b5eeaa2ac42d` |
+| `test_gateb_host.py` | `db7d9db1b3981a66199bd590827a2453d40bf8354ea63eaaa78c2393b062181d` |

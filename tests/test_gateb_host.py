@@ -1380,10 +1380,16 @@ class OwnerTool(unittest.TestCase):
                                 scratches=scratch, boot=BOOT)
         compare(setup, state)
         fixture.plan(state, p.Action.AUTHORIZE)
-        state = fixture.act(fixture.enroll(state), p.Action.PREPARE)
-        # The model-only attempt now has a pinned target with no write.
+        state = fixture.enroll(state)
         state = fixture.observe_trace(state, None, "no target write")
+        first = fixture.act(fixture.act(state, p.Action.PREPARE), p.Action.RESCIND)
+        state = fixture.act(fixture.settle(first), p.Action.PREPARE)
+        # Exercise second-attempt proof identities with the same disposable
+        # host fixture. The model has a pinned target with no write.
         state = fixture.settle(state)
+        self.assertEqual(fixture.phase(state).attempt, 2)
+        self.assertNotEqual(p._checked_proof(state, fixture.evidence(state), p.Check.ABANDON),
+                            fixture.rows(first)[-1].data[-1])
         # Use the same fixture pins for a separate, model-only written selection.
         written = state
         for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE):

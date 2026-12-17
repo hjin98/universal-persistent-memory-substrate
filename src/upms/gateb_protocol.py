@@ -657,8 +657,8 @@ def _proof(state: State, evidence: Evidence | None, check: Check,
 
 
 # Fields holding proof identities (as opposed to predecessor/record hashes).
-# Attempt-local rows are looked up in the effective attempt. Pending selections
-# already fix a proof before their ledger append.
+# Attempt-local rows are looked up in the proof's attempt, which normally is
+# the effective attempt. Pending selections already fix a proof before append.
 _RECORDED_PROOF_FIELDS = {
     Check.IMAGE: ("image", -1),
     Check.WRITE: ("migration_write", -1),
@@ -682,7 +682,8 @@ _proof_use: ContextVar[list[Attestation] | None] = ContextVar("recorded_proof_us
 
 
 def _recorded_proof(state: State, check: Check, role: str | None,
-                    generation: int | None, incident: str, allocation: tuple | None) -> str | None:
+                    generation: int | None, incident: str, allocation: tuple | None,
+                    *, attempt: int | None = None) -> str | None:
     if check == Check.POLICY:
         if state.policy_log is not None:
             return next((row.data[2] for row in reversed(state.policy_log.records)
@@ -698,27 +699,38 @@ def _recorded_proof(state: State, check: Check, role: str | None,
     if check not in _RECORDED_PROOF_FIELDS:
         return None
     history = _history(state.ledger)
+    head_attempt = history.head.attempt if history.head else 0
+    if attempt is None:
+        attempt = head_attempt
+    local = (history.attempt if attempt == head_attempt and history.head else
+             tuple(item for item in rows if item.attempt == attempt))
     kind, index = _RECORDED_PROOF_FIELDS[check]
-    row = history.scratch_fact(kind, role) if role is not None else history.fact(kind)
+    canceled = history.canceled
+    if check == Check.ABANDON and canceled is not None and canceled.attempt == attempt:
+        return next((item.data[-1] for item in reversed(local)
+                     if item.kind == "rescission" and item.data[0] == canceled.digest), None)
+    row = next((item for item in reversed(local) if item.kind == kind
+                and (role is None or item.data[0] == role)), None)
     if kind == Phase.SELECTED:
         intent = state.container.phase_intent
-        if intent is not None and intent.kind == kind:
+        if intent is not None and intent.kind == kind and intent.attempt == attempt:
             row = intent
         if row is not None and row.data[0] != check:
             return None
-        if row is None and check == Check.ABANDON and history.canceled is not None:
-            return next(item.data[-1] for item in reversed(rows)
-                        if item.kind == "rescission" and item.data[0] == history.canceled.digest)
     if check == Check.RELEASE and row is not None and row.data[-1] != allocation:
         raise _ProofRefused("recorded_proof_scope_mismatch")
     if check == Check.REMOVE and row is not None and row.data[1] != generation:
         raise _ProofRefused("recorded_proof_scope_mismatch")
     if check == Check.DISPOSE:
+        # An unbound disposition concerns the retired generation and is
+        # recorded under attempt zero, even during an active attempt.
+        if attempt == head_attempt and dict(_bound(history)).get(role) != generation:
+            attempt = 0
+            row = None
         if row is not None and row.data[1] == generation and row.data[-2] == incident:
             return row.data[index]
-        attempt = history.head.attempt if history.head else 0
         return next((entry[-1] for entry in reversed(state.owner_dispositions)
-                     if entry[0] in (0, attempt) and entry[1:3] == (role, generation)
+                     if entry[0] == attempt and entry[1:3] == (role, generation)
                      and entry[-2] == incident), None)
     if check == Check.REREGISTER and row is not None:
         # A replacement at a new location needs a new authorization, even
@@ -744,7 +756,9 @@ def _checked_proof(state: State, evidence: Evidence | None, check: Check,
                     selection=selection, attempt=attempt)
     if not digest:
         return ""
-    recorded = _recorded_proof(state, check, role, generation, incident, allocation)
+    recorded_attempt = selection.attempt if selection is not None else attempt
+    recorded = _recorded_proof(state, check, role, generation, incident, allocation,
+                               attempt=recorded_attempt)
     if recorded is not None:
         if digest != recorded:
             return ""

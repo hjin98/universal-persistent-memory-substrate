@@ -748,3 +748,71 @@ The two focused invocations and then both full modules ran serially with `PYTHON
 | [Final focused sweep, POLICY and counterfactuals](../../../../.dev/wip/i16c/r41/round11h-focused-final.log) | `Ran 3 tests in 17.879s` · `OK` | `328f3506cbac81f2e46bb7238308e7bd694d372ab466571a560f21914e7647de` |
 | [`tests.test_gateb_protocol`](../../../../.dev/wip/i16c/r41/round11h-protocol.log) | `Ran 54 tests in 2166.819s` · `OK` | `1fab29c65cdfdd4100eb0729e3f401284067e7c2bd12dfb80122ac782c578af8` |
 | [`tests.test_gateb_host`](../../../../.dev/wip/i16c/r41/round11h-host.log) | `Ran 69 tests in 544.216s` · `OK` | `8f5292903b09902a64383ec17d221b111ea067f8c4ba645091723294f1e799a8` |
+
+## Round 11i repairs
+
+The implementing OpenAI agent records this D4 candidate under SSDP 7.2.1. The owner’s round 11i brief authorizes the model and evidence work on clean round 11h HEAD `d8d68b20525cd019a7825c52b3171a310714267f`. Ratified 0.28 and its round 9 executable remain the OD-3 binding. The proposed 0.34 §B6.3 reading and Claude’s disposition identify the attempt-scope defect carried into round 11h. [OD-3](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md) · [0.34 review](UPMS_Migration_Contract_0_34_Gate_B_Sol_Review_2026-12-17.md#other-findings) · [Disposition](UPMS_Migration_Contract_0_34_Gate_B_Disposition_2026-12-17.md#latent-abandon-scope-accepted-model-round-11i) · [Round 11h check](UPMS_Gate_B_Round_11h_Claude_Check_2026-12-17.md)
+
+### Proposed readings and finding closure
+
+| Finding | Repair and discriminator |
+|---|---|
+| ABANDON borrowed the previous attempt’s selection | The caller’s ABANDON scope follows the canceled attempt during rescission cleanup. The recorded lookup selects that attempt’s rescission by its preparation digest. The regression releases attempt 1 after no-write selection, prepares attempt 2 to L+J, and rescinds with a distinct digest. The attempt 1 digest is refused even when relabeled with attempt 2’s scope, and the attempt 2 digest matches. Both observations still plan the same cleanup and refuse ordinary serving. The effective-phase mutant reproduces the stale identity after rescission. |
+| Other recorded identities need the same isolation | The shared lookup filters durable rows by the proof’s attempt before comparing their digests. Written selection supplies the attempt from its scope. Other attempt-local checks use the effective attempt unless a scope specifies another. A pending selection intent can supply only its own attempt’s identity. Owner disposition also distinguishes the bound attempt from unbound generation accounting under attempt zero. The regression exercises distinct digests and missing current rows for all 15 recorded attempt-scoped checks, plus a foreign pending intent and owner-manifest dispositions. The unfiltered-row mutant also fails the prospective rescission check before attempt 2 records its first ABANDON digest. |
+| Equal fixture digests masked cross-attempt substitutions | The principal exploration and the disposable host model replay exercise attempt 2 with distinct digests. For later-attempt fixture identities the substitution sweep supplies the first-attempt digest in the current scope. The separate conflict sweep retains the matching proof and supplies a contradictory digest in both orders. |
+
+### Comparison with 11h
+
+The matching single-proof schedule retains all 11,805 numbered rows byte for byte. Their SHA-256 is `173b493ac7bdb23012ca996572387c35341cffc8c8689917e2cc8f0b0b92c6d4`. All ten exploration reports in each of the three settings match after removing elapsed time. The compared reports cover injected write, capture and policy observations, restart and decision cuts, ordinary and owner admission, hold reasons, exit targets and rollback classifications. The lone ledger rollback classifications agree by reason for 360,131 placements per setting (351,403 peer-detected, 2,990 trace-detected and 5,738 crash-equivalent). The unknown-write overlay agrees for 132,728 placements per setting (130,346 peer-detected, 524 trace-detected and 1,858 crash-equivalent). The matching-proof crash and restart witness also agrees. The second-attempt fixture digests change the proof fields and derived record hashes on those synthetic paths.
+
+| Sweep | States | Substitution consultations | Substitution-dependent decisions blocked | Saved substitute applies refused | Conflict decisions refused | Saved conflict applies refused |
+|---|---:|---:|---:|---:|---:|---:|
+| Focused paths | 243 | 10,157 | 78 | 40 | 21,358 | 96 |
+| Owner-selected principal rows | 11,805 | 568,106 | 4,505 | 2,208 | 1,207,510 | 4,448 |
+
+The principal conflict count increases by eight, all for ABANDON. At rows 6 and 8 the fixture now supplies a matching proof for the canceled attempt. The sweep can therefore challenge the ABANDON and RESCIND command checks at each cut in both orders. Cleanup still takes its original step with a single matching proof, and its serving decision is still false. The regenerated table reports the current conflict count in its conflict-sweep section. [Round 11i table](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md#round-11i-repairs)
+
+### Scope and open work
+
+The materiality criterion was whether the wrong identity could be consulted for a recorded proof, whether the correct identity remained usable, and whether single-proof authority, cleanup, admission or rollback behavior changed. These results cover the bounded finite schedules, scoped substitutions and conflicts, two new mutants, and the disposable host reader and command-shim replay. Live proof producers, kernel placement and last-use enforcement, physical first writes, encrypted allocation and key custody, actual sync and restart durability, arbitrary combined rollback, unbounded schedules and Gate C were outside the examined envelope. The public upgrade refusal before migration write was checked by reading the read-only validation path in `upgrade.py`. The test modules use disposable state. No subagents ran. The judgments use D4 lifecycle and D3 custody authority. There was no consequential reliance on accepted D1 formulation or D2 retrieval, so their recorded-tension search did not apply. [Public upgrade guard](../../src/upms/upgrade.py#L410)
+
+**Possible SERIOUS CHALLENGE · D4, ratified 0.28 §B6.3 and OD-3.** The exact round 9 executable bound by OD-3 still has first-match proof selection. Its source at `d2c95c2` matched the ratified SHA-256 `73ba11a525b5b5f98de386652bbc63cfea3222017ef2ab594670812baf52af22`. The candidate repair awaits explicit owner rebind through OD-8 after cross-family review. **Existing 0.34 §B3.2 challenge.** The late placed launcher may strand owner close. Claude’s disposition routes the bounded close, nonblocking launcher and witnesses to 0.35. Live producer canonical identity, effect-boundary invalidation, positive first-write observation, the Stage L placements and close witnesses, and OD-2 and OD-5 remain open. Claude owns proposal 0.35, integration, commit and arranging cross-family review. The owner holds ratification. [0.34 review](UPMS_Migration_Contract_0_34_Gate_B_Sol_Review_2026-12-17.md#possible-serious-challenges) · [0.34 disposition](UPMS_Migration_Contract_0_34_Gate_B_Disposition_2026-12-17.md)
+
+**Variants and lineage.** The 11h baseline is the saved executable evidence and table at the starting HEAD. One 11i executable model and one host fixture revision ran. Three protocol harness revisions ran. The first used nonserializable enum values in synthetic row bodies. The second encoded the string values and exposed an early refusal from the unfiltered mutant. The final revision asserted the positive first-record lookup before planning and added an owner-manifest discrimination. In the final suite 112 named mutants were exercised over 110 distinct changed-source digests, including both new mutants. Diagnostic repetitions of the same source digests do not add distinct mutants. The three profiles and overlay inputs are inherited. The selection criterion was successful matching proof resolution, refusal of cross-attempt identities, mutation discrimination and matching-proof compatibility with 11h. No fitting, preprocessing, parameter selection or held-out reuse was involved.
+
+### Bindings and runs
+
+| Artifact | SHA-256 |
+|---|---|
+| `src/upms/gateb_protocol.py` | `7b1cad4112846cdb1ab9a2c8835dec96245d00318e35df383efb344f1f2ef2f2` |
+| `tests/test_gateb_protocol.py` | `5f05ed5ec3f377badbbb59bf8d7e15aae21b2abf2452ef13e876b5eeaa2ac42d` |
+| `tests/test_gateb_host.py` | `db7d9db1b3981a66199bd590827a2453d40bf8354ea63eaaa78c2393b062181d` |
+| `src/upms/gateb_host.py` | `7af3b3fa1d48143311598364de6371b0bfece8f7025dc42497b6489a102c7e92` |
+| `ops-draft/upms-luks.sh` | `0626b3b0dbe726fedeeb2580f828502adede0de09daa92f043622aa28eb4d43d` |
+| `src/upms/upgrade.py` | `5013d1e5da333d5b278cd53bb40a816e65e292ad1eb2b12b88a60fa8eac58250` |
+| `UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md` | `c16eb4dcb3068302ddf0d37e93b38f7758ab67dc157dc316da60cd7af7a24dfd` |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md` | `25520f52d27ec4102cc6c38f3824d9b08982664c974f8b523248c6da8a7573f8` |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_34_Gate_B_Allocations.md` | `79e436fd904e0fc903204e28603be308a762f9c1b3ad63441048210979a3492a` |
+| `UPMS_Migration_Contract_0_34_Gate_B_Sol_Review_2026-12-17.md` | `b91dda510bcae15fc10826aff92452b3de0af3ce9e5b22142ad35356c9ab5a97` |
+| `UPMS_Migration_Contract_0_34_Gate_B_Disposition_2026-12-17.md` | `7c34946c6b99c97b99b0ba4a9fb6a6f1bfdcbec874f2283ebdc387da8ccb35e2` |
+| `UPMS_Gate_B_Round_11h_Claude_Check_2026-12-17.md` | `3db98f4699d7afcf1fc830d59886b2adccacc8168325df345bad21d4c2e9c010` |
+| Round 11h table at HEAD | `ade187fd105fe60cef6ea8c8effa9e7e660d243bd9e80ffabd16a1cdad3e0964` |
+| Round 11h protocol comparison log | `1fab29c65cdfdd4100eb0729e3f401284067e7c2bd12dfb80122ac782c578af8` |
+| Regenerated round 11i table | `6ce9cb7766b42aad93cc274974d24f08e7666341633511e20df89b8ac7b0b428` |
+
+| Added counterfactual | Changed-source SHA-256 |
+|---|---|
+| `recorded_rows_ignore_attempt` | `3313208756bb36efb2b7b329d69e9ac1cc922d8ab4260ffb93d74884b3cc5196` |
+| `recorded_rows_follow_effective_phase` | `59a974eca79944f3de47472ffcc20b845e6f349e3f65c1b9c94239730abfd9c8` |
+
+Both final modules ran one at a time with `PYTHONPATH=src:.` and the repository's `.dev/env/bin/python -m tests` under `nice -n 19`. The protocol run wrote the table to a disposable path before publication. Each log begins with the short HEAD, dirty-path count and tested file digests. The diagnostic runs used the same protocol module with `-f -v`. The two interrupted runs were stopped after an early error report and produced no completed suite verdict.
+
+| Invocation | Exact result | Log SHA-256 |
+|---|---|---|
+| [`tests.test_gateb_host` (initial fixture binding)](../../../../.dev/wip/i16c/r42/round11i-host-initial.log) | `Ran 69 tests in 543.328s` · `OK` | `1d4365613b656cf45a9935b323fb27761b4443c0fc30bc97d5935fbf97d2ba7b` |
+| [`tests.test_gateb_protocol` (first interrupted run)](../../../../.dev/wip/i16c/r42/round11i-protocol-interrupted.log) | Interrupted after fixture errors, exit `130` | `a0a7414fded071d6fd9ecf2e6ab7b7ebf8b332b0715d4468ba121002815371ca` |
+| [`tests.test_gateb_protocol -f -v` (record-codec diagnostic)](../../../../.dev/wip/i16c/r42/round11i-protocol-diagnostic.log) | `Ran 5 tests in 0.122s` · `FAILED (errors=1)` | `3895f7257cbba67bb0cb65d3043d12230d891174d551c09ea497310dacb34a5e` |
+| [`tests.test_gateb_protocol` (second interrupted run)](../../../../.dev/wip/i16c/r42/round11i-protocol-mutant-interrupted.log) | Interrupted after mutant-oracle error, exit `130` | `27631231b667698035d3edb58cff9573d67415db6605c870c368fc50f548ba79` |
+| [`tests.test_gateb_protocol -f -v` (mutant-oracle diagnostic)](../../../../.dev/wip/i16c/r42/round11i-protocol-mutant-diagnostic.log) | `Ran 5 tests in 3.966s` · `FAILED (errors=1)` | `98bf7a0e8e78be2b402a6af8faebf3e7fd3cef6246810b4f36f5dc79bb5a17ee` |
+| [`tests.test_gateb_protocol` (final)](../../../../.dev/wip/i16c/r42/round11i-protocol.log) | `Ran 55 tests in 2056.213s` · `OK` | `f8741b73b6fc209e6794f7cd75ee19a5310d99830d28acfdff73aea57616a087` |
+| [`tests.test_gateb_host` (final)](../../../../.dev/wip/i16c/r42/round11i-host.log) | `Ran 69 tests in 541.107s` · `OK` | `c3bec773ab15a307715ee7269026f81ff75d1bf2a2d1af7d9f226cb846b6edce` |
