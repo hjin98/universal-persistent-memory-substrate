@@ -646,6 +646,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Increment_16c_Gate_B_Implementation_Workplan_Candidate_3_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | NO-PASS: narrowing sound; R2 order impossible for owner and physical-first effects; D6 against §B3.2; exit accepted routed gaps. |
 | `UPMS_Increment_16c_Gate_B_Implementation_Workplan_Candidate_4.md` | Workplan (Claude), B-0 only | R2 ordering classes; R3 model orders; D6 §B3.2-compatible mechanism or routed exception; exit separates completion from clearance of implementation scope. Sol closure check: PASS with repairs (folded into the B-0 assignment). In progress (B-0). |
 | `UPMS_Increment_16c_Gate_B_Implementation_Workplan_Candidate_4_Sol_Review.md` | Review record (GPT-6.2 Sol, cross-family) | PASS with repairs: ordering classes per effect; R3 crash oracles; R6 precondition; D3 actor per branch. |
+| `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Per-operation contracts: ordering class, authority, producers, refusals, observations. Pending cross-family review. |
+| `UPMS_Gate_B_B0_D2_Owner_Producers_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Owner tool chain and owner-record producers; gaps J1–J4. Pending cross-family review. |
+| `UPMS_Gate_B_B0_D3_Entry_Matrix_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 35 entries and branches: class, first refusal, actors. Pending cross-family review. |
+| `UPMS_Gate_B_B0_D4_Witness_Table_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | 0.28, 0.15 Gate B row and O0–O11 to oracles, producers and blockers. Pending cross-family review. |
+| `UPMS_Gate_B_B0_D5_Reachability_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Live trajectories and §B9 item-by-item disposition. Pending cross-family review. |
+| `UPMS_Gate_B_B0_D6_Lock_Descriptor_Lifetimes_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Lock and descriptor lifetimes; §B3.2 launch conflict (J6). Pending cross-family review. |
+| `UPMS_Gate_B_B0_Exit_Trace_2026-12-17.md` | B-0 deliverable (GPT-6.2 Sol) | Four reviews traced; ten possible SERIOUS CHALLENGES J1–J10; clearance: most mutating scope blocked. Pending cross-family review. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
