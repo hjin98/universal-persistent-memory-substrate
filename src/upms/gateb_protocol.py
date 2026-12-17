@@ -183,6 +183,10 @@ class Container:
     stage_marker: int | None = None
     retained_intent: int | None = None
     directories: tuple[Directory, ...] = ()
+    # Attempt-derived names observed in custody, including incomplete publication.
+    capture_residue: tuple[tuple[int, str], ...] = ()
+    # Positive observations at the target of the first migration write.
+    migration_writes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -318,6 +322,8 @@ class Scratch:
     request: Request | None = None
     completions: tuple[Completion, ...] = ()
     close_intents: tuple[tuple[int, str], ...] = ()
+    # Attempt-derived capture staging roots on the observed generation.
+    capture_staging: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -355,6 +361,7 @@ class State:
     nonce_sync: NonceSync | None = None
     descriptor_session: int = 0
     policy_sample: tuple[str, tuple[tuple[str, int], ...], str] | None = None
+    # Owner-side receipts for the exact witnesses projected or cleared.
     policy_projected: tuple[str, ...] = ()
     resume_interrupted_nonce_registration: bool = False
 
@@ -493,7 +500,7 @@ def apply(state: State, step: Step, *, actor: Actor,
         _require(not generation.filesystem or generation.filesystem == opened.filesystem,
                  "opened_filesystem_differs_from_reservation")
         slot = _set_generation(slot, replace(generation, filesystem=opened.filesystem))
-        return _put_slot(state, replace(slot, mapping=slot.opening[0], directory=opened))
+        return _put_slot(state, replace(slot, mapping=slot.opening[0], directory=opened, capture_staging=()))
     _require(opened is None and step.after is not None, "unexpected_observation")
     return step.after
 
@@ -875,7 +882,7 @@ def _pending_supervisor_incident(state: State) -> Record | None:
     return next((row for row in state.policy_log.records
                  if row.kind == "policy_taint_observed" and len(row.data) == 4
                  and row.data[3] == Actor.SUPERVISOR.value
-                 and row.data[0] not in state.policy_projected), None)
+                 and row.digest not in state.policy_projected), None)
 
 
 def _policy_step(state: State, evidence: Evidence | None) -> Decision | None:
@@ -908,7 +915,11 @@ def _policy_step(state: State, evidence: Evidence | None) -> Decision | None:
             after = _set_generation(slot, replace(generation, tainted=True))
             return _continue(state, "persist_generation_taint", _put_slot(state, after), role)
     if state.policy_guard:
-        return _continue(state, "clear_policy_guard", replace(state, policy_guard=False))
+        projected = state.policy_projected
+        if witness.digest not in projected:
+            projected = (*projected, witness.digest)
+        return _continue(state, "clear_policy_guard", replace(
+            state, policy_guard=False, policy_projected=projected))
     return _continue(state, "finish_policy_invalidation", replace(state, policy_uncertain=(), policy_incident=""))
 
 
@@ -922,8 +933,16 @@ def _loss_or_restore(state: State) -> str | None:
         return "ledger_missing_or_chain_broken"
     if not _valid_chain(state.policy_log):
         return "policy_history_missing"
+    if state.policy_projected and not set(state.policy_projected).issubset(
+        row.digest for row in state.policy_log.records if row.kind == "policy_taint_observed"
+    ):
+        return "projected_policy_witness_missing"
     if tuple(slot.role for slot in state.scratches) != state.scratch_roles:
         return "scratch_role_set_missing_or_mismatched"
+    residue = {attempt for attempt, _ in state.container.capture_residue}
+    residue.update(attempt for slot in state.scratches for attempt in slot.capture_staging)
+    if (residue or state.container.migration_writes) and (reason := _attempt_trace_loss(state, residue)):
+        return reason
     observed = _observed_taints(state)
     pending = _pending_supervisor_incident(state)
     unprojected = pending.data[1] if pending is not None else ()
@@ -931,9 +950,27 @@ def _loss_or_restore(state: State) -> str | None:
     if any((row.attempt, *row.data) not in state.owner_dispositions
            for row in state.ledger.records if row.kind == "owner_disposition"):
         return "owner_disposition_record_missing"
+    if state.owner_dispositions:
+        prepared = {row.attempt: row for row in state.ledger.records if row.kind == Phase.PREPARED}
+        digests = {row.digest: row for row in state.ledger.records}
+        for attempt, role, number, _, request, removal, _, _ in state.owner_dispositions:
+            if not attempt:
+                continue
+            request_row = digests.get(request)
+            removal_row = digests.get(removal)
+            if (attempt not in prepared or (role, number) not in prepared[attempt].data[0]
+                    or request and (request_row is None or request_row.kind != "retirement_request"
+                                    or request_row.attempt != attempt or request_row.data[:1] != (role,)
+                                    or _request(request_row).generation != number)
+                    or removal != "mapping-unavailable" and (
+                        removal_row is None or removal_row.kind != "scratch_paths_removed"
+                        or removal_row.attempt != attempt or removal_row.data[:2] != (role, number))):
+                return "owner_disposition_authorization_missing"
     for slot in state.scratches:
         if slot.request is not None and (slot.request.role != slot.role or slot.request not in expected_requests):
             return "retirement_request_binding_mismatch"
+        if any(completion.request not in expected_requests for completion in slot.completions):
+            return "completed_request_authorization_missing"
         if tuple(g.number for g in slot.generations) != tuple(range(1, slot.generation_serial)):
             return "generation_history_missing"
         if slot.current is not None:
@@ -967,6 +1004,33 @@ def _loss_or_restore(state: State) -> str | None:
                 for c in slot.completions
             ):
                 return "retirement_completion_missing"
+    return None
+
+
+def _attempt_trace_loss(state: State, capture_attempts: set[int]) -> str | None:
+    assert state.ledger is not None
+    try:
+        history = _history(state.ledger)
+    except Refused as error:
+        return str(error)
+    effective = {row.attempt for row in history.phases if row.kind == Phase.PREPARED}
+    by_attempt = {(row.attempt, row.kind): row for row in state.ledger.records if row.attempt in effective}
+    for attempt in capture_attempts:
+        prepared = by_attempt.get((attempt, Phase.PREPARED))
+        settled = by_attempt.get((attempt, "prepared_settled"))
+        inventory = by_attempt.get((attempt, "inventory"))
+        reader = by_attempt.get((attempt, "reader_authorized"))
+        if (prepared is None or settled is None or inventory is None or reader is None
+                or settled.data != (prepared.digest,) or inventory.data != (prepared.digest, prepared.data[0])
+                or reader.data[0] != prepared.digest):
+            return "capture_residue_without_authorization"
+    for attempt in state.container.migration_writes:
+        started = by_attempt.get((attempt, Phase.STARTED))
+        settled = by_attempt.get((attempt, "migration_started_settled"))
+        write = by_attempt.get((attempt, "migration_write"))
+        if (started is None or settled is None or write is None
+                or settled.data != (started.digest,) or write.data[0] != started.digest):
+            return "migration_write_without_authorization"
     return None
 
 
@@ -1327,6 +1391,18 @@ def _reconcile(state: State, evidence: Evidence | None, *, rescinding: bool = Fa
             enrollment = _enrollment(state, evidence)
             if enrollment is not None:
                 return enrollment
+            try:
+                history = _history(state.ledger)
+            except Refused as error:
+                return _hold(str(error))
+            head = history.head
+            if (head is None or head.attempt != attempt
+                    or head.kind not in (Phase.PREPARED, Phase.STARTED, Phase.SELECTED)
+                    or not _has_active_fences(state, head)):
+                return _hold("owner_disposition_authorization_missing")
+            settled = history.fact(head.kind + "_settled")
+            if settled is None or settled.data != (head.digest,):
+                return _hold("owner_disposition_authorization_missing")
             return _continue(state, "project_owner_disposition", _append(
                 state, "owner_disposition", attempt, role, number, tainted, request, removal, incident, proof), role)
     if state.booting:
@@ -1536,7 +1612,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
         _require(all(_generation(_slot(state, role), number) is not None
                      for role, number in affected), "taint_generation_unverified")
         return replace(state, readiness=None, policy_uncertain=affected, policy_guard=True,
-                       policy_incident=incident, policy_projected=(*state.policy_projected, incident))
+                       policy_incident=incident, policy_projected=(*state.policy_projected, pending.digest))
     _require(pending is None and not state.booting, "durable_state_unverified")
     assert state.ledger is not None
     history = _history(state.ledger)
@@ -1850,7 +1926,7 @@ def host_restart(state: State, boot: BootId) -> State:
     """Observe a new boot and all mappings absent; never reopen an old key."""
     _require(boot != state.boot, "fresh_boot_identity_required")
     return replace(process_crash(state), scratches=tuple(
-        replace(slot, mapping=None, directory=None) for slot in state.scratches),
+        replace(slot, mapping=None, directory=None, capture_staging=()) for slot in state.scratches),
         boot=boot, readiness=None, booting=True)
 
 
@@ -1860,6 +1936,22 @@ def restore_container(state: State, snapshot: Container) -> State:
         _require(bool(state.restore_events) and state.restore_serial == len(state.restore_events),
                  "restore_event_must_precede_backing_change")
     return replace(process_crash(state), container=snapshot)
+
+
+def rollback_ledger_document(state: State, *, ledger: Ledger, policy_log: Ledger) -> State:
+    """Restore a prior snapshot of the supervisor document, including both heads.
+
+    The environment supplies a pair from one earlier observation. Prefix checks
+    exclude divergent chains; the adapter cannot infer snapshot chronology from
+    the restored document itself.
+    """
+    current = (state.ledger, state.policy_log)
+    restored = (ledger, policy_log)
+    _require(restored != current and all(
+        _valid_chain(old) and _valid_chain(new) and old.records == new.records[:len(old.records)]
+        for old, new in zip(restored, current)
+    ), "earlier_valid_ledger_document_required")
+    return replace(state, ledger=ledger, policy_log=policy_log)
 
 
 def record_restore(state: State, event: str, *, actor: Actor) -> Step:
