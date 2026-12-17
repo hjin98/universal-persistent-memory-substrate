@@ -144,6 +144,12 @@ def with_proof_digest(current, check, digest, *, selection=None):
     return replace(current, attestations=attestations)
 
 
+def with_conflicting_proof(current, proof):
+    contradictory = replace(proof, digest=sha256(("conflict:" + proof.digest).encode()).hexdigest())
+    yield replace(current, attestations=(*current.attestations, contradictory))
+    yield replace(current, attestations=(contradictory, *current.attestations))
+
+
 def aid(binding):
     return ("aid-1", binding.filesystem, binding.protection, binding.protection_identity,
             binding.inode, binding.inode_generation, binding.nonce, binding.system_identifier)
@@ -641,31 +647,60 @@ def recorded_check_types(state, role, generation, incident):
 
 
 def sweep_proof_substitutions(state, counts):
-    consulted = set()
     recorded_by_scope = {}
     raw_proof = p._proof
 
-    def trace(observed, item, check, role=None, generation=None, incident="", **kwargs):
-        consulted.add((check.name, role, generation, incident))
-        return raw_proof(observed, item, check, role, generation, incident, **kwargs)
+    def observe(call, item):
+        consulted = {}
 
-    def compare(call, item, label):
-        consulted.clear()
+        def trace(observed, current, check, role=None, generation=None, incident="",
+                  *, allocation=None, selection=None, attempt=None):
+            consulted[check, role, generation, incident, allocation, selection, attempt] = None
+            return raw_proof(observed, current, check, role, generation, incident,
+                             allocation=allocation, selection=selection, attempt=attempt)
+
         p._proof = trace
         try:
-            matching = call(item)
+            return call(item), consulted
         except p.Refused:
-            matching = None
+            return None, consulted
         finally:
             p._proof = raw_proof
-        for name in sorted({entry[0] for entry in consulted}):
+
+    def compare_conflicts(call, item, consulted, label, *, saved=False):
+        for scope in consulted:
+            proof = proofs_by_scope.get(scope)
+            if proof is None:
+                continue
+            for order, candidate in enumerate(with_conflicting_proof(item, proof)):
+                case = f"{item.lifecycle_lock.value}/{label}/{proof.check.name}/order {order + 1}"
+                try:
+                    result = call(candidate)
+                except p.Refused as error:
+                    reason = str(error)
+                else:
+                    # Ordinary admission exposes a boolean. Its corresponding
+                    # reconcile call must also report the named hold.
+                    if label == "may_serve" and result is False:
+                        reason = "conflicting_attestations"
+                    elif isinstance(result, p.Decision) and result.outcome == p.Outcome.HOLD:
+                        reason = result.reason
+                    else:
+                        reason = ""
+                check(reason == "conflicting_attestations", "conflicting attestations admitted", state, case)
+                counts["conflict apply" if saved else "conflict decision", proof.check.name] += 1
+
+    def compare(call, item, label):
+        matching, consulted = observe(call, item)
+        legacy_scopes = {(scope[0].name, *scope[1:4]) for scope in consulted}
+        for name in sorted({entry[0] for entry in legacy_scopes}):
             check_type = p.Check[name]
             counts["consulted", name] += 1
             other = replace(item, attestations=tuple(
                 replace(proof, digest="different:" + proof.digest) if proof.check == check_type else proof
                 for proof in item.attestations))
             changed = admitted(call, other)
-            scopes = [entry[1:] for entry in consulted if entry[0] == name]
+            scopes = [entry[1:] for entry in legacy_scopes if entry[0] == name]
             for scope in scopes:
                 if scope not in recorded_by_scope:
                     recorded_by_scope[scope] = recorded_check_types(state, *scope)
@@ -689,6 +724,17 @@ def sweep_proof_substitutions(state, counts):
                     state, step, actor=actor, opened=opened, evidence=observation), other)
                 check(accepted is None, "recorded digest substitute applied", state, case)
                 counts["apply blocked", name, step.operation.value] += 1
+        compare_conflicts(call, item, consulted, label)
+        step = matching.step if isinstance(matching, p.Decision) else matching
+        if isinstance(step, p.Step) and step.actor == actor:
+            opened = (directory(step.role, p._slot(state, step.role).opening[0])
+                      if step.operation == p.Operation.OPEN_MAPPING else None)
+
+            def apply_saved(observation):
+                return p.apply(state, step, actor=actor, opened=opened, evidence=observation)
+
+            _, consulted_at_apply = observe(apply_saved, item)
+            compare_conflicts(apply_saved, item, consulted_at_apply, step.operation.value, saved=True)
 
     def admitted(call, observation):
         try:
@@ -709,6 +755,9 @@ def sweep_proof_substitutions(state, counts):
     for lock, actor in ((p.LockMode.SHARED, p.Actor.SUPERVISOR),
                         (p.LockMode.EXCLUSIVE, p.Actor.OWNER_TOOL)):
         item = evidence(state, lock=lock)
+        proofs_by_scope = {(proof.check, proof.role, proof.generation, proof.incident,
+                            proof.allocation, proof.selection, proof.attempt): proof
+                           for proof in item.attestations}
         compare(lambda observation: p.reconcile(state, observation), item, "reconcile")
         compare(lambda observation: p.may_serve(state, observation), item, "may_serve")
         for action, role, generation in command_intents(state):
@@ -1565,7 +1614,7 @@ class Exploration:
         self.counts["principal states"] = len(nodes)
         if start.resume_interrupted_nonce_registration:
             check(self.proof_sweep["states"] == len(nodes), "proof sweep visits every principal state", start)
-            print(f"round 11g full principal proof sweep {dict(self.proof_sweep)}", flush=True)
+            print(f"round 11h full principal proof sweep {dict(self.proof_sweep)}", flush=True)
             self.counts["proof sweep principal states"] = self.proof_sweep["states"]
         # Round 11b principal parents, including both rescindable prefixes of
         # the second preparation, whose RESCIND edges the schedule omits.
@@ -1684,6 +1733,16 @@ class Exploration:
                            "The sweep tests reconcile, serving and explicit commands and retries "
                            "matching planned effects with the substituted proof at apply. "
                            "The round 11 evidence lists the unrecorded checks and recovery cuts.\n")
+            decision_cases = sum(count for key, count in self.proof_sweep.items()
+                                 if isinstance(key, tuple) and key[0] == "conflict decision")
+            apply_cases = sum(count for key, count in self.proof_sweep.items()
+                              if isinstance(key, tuple) and key[0] == "conflict apply")
+            self.out.write("\n## Round 11h repairs\n\n"
+                           f"The conflict pass refuses {decision_cases:,} decision and {apply_cases:,} saved-effect "
+                           "cases on the same principal schedule. Each case keeps the matching attestation and "
+                           "adds a distinct digest for its scope. Both input orders are tested. RELEASE and REMOVE "
+                           "also refuse when the requested scope disagrees with the recorded allocation or "
+                           "generation. The round 11 evidence records the focused cuts and mutant results.\n")
             self.out.write("\n| Executable | SHA-256 |\n|---|---|\n")
             for path in (Path(p.__file__), Path(__file__), Path(__file__).with_name("test_gateb_host.py")):
                 self.out.write(f"| `{path.name}` | `{sha256(path.read_bytes()).hexdigest()}` |\n")
@@ -1747,7 +1806,9 @@ class TestGateBProtocol(unittest.TestCase):
         ):
             self.assertGreater(counts["apply blocked", check, operation], 0, (check, operation))
         self.assertGreater(counts["blocked", "RELEASE", "may_serve"], 0)
-        print(f"round 11g representative proof sweep {dict(counts)}", flush=True)
+        self.assertEqual({key[1] for key in counts if isinstance(key, tuple) and key[0] == "conflict decision"},
+                         set(p.Check.__members__) - {"POLICY"})
+        print(f"round 11h representative proof sweep {dict(counts)}", flush=True)
 
     def test_recorded_proofs_recover_after_crash_and_restart(self):
         required = {
@@ -1945,8 +2006,46 @@ class TestGateBProtocol(unittest.TestCase):
             if action == p.Action.RELEASE:
                 self.assertEqual(projected.container.authority, row.digest)
                 state = settle(projected)
+                settled = evidence(state)
+                self.assertTrue(p.may_serve(state, settled))
+                duplicate = replace(settled, attestations=(*settled.attestations, proof))
+                self.assertTrue(p.may_serve(state, duplicate))
+                for candidate in with_conflicting_proof(settled, proof):
+                    decision = p.reconcile(state, candidate)
+                    self.assertEqual((decision.outcome, decision.reason, decision.step),
+                                     (p.Outcome.HOLD, "conflicting_attestations", None))
+                    self.assertFalse(p.may_serve(state, candidate))
+                    with self.assertRaisesRegex(p.Refused, "^conflicting_attestations$"):
+                        p.begin(state, p.Action.ADMIT, candidate, actor=p.Actor.SUPERVISOR)
             else:
                 self.assertEqual(projected.enrollment.status, "terminal")
+
+    def test_recorded_proof_scope_mismatch(self):
+        selected = select(enroll(owner_selected()))
+        role = p.PROFILE_SCRATCH[0]
+        removed = act(selected, p.Action.REMOVE_PATHS, role)
+        number = fact(removed, "scratch_paths_removed", role).data[1]
+
+        for role_to_close in p.PROFILE_SCRATCH:
+            selected = complete_role(selected, role_to_close)
+        released = release(selected)
+        allocation = phase(released).data[-1]
+        for state, kind, scope, mismatch in (
+            (removed, p.Check.REMOVE, dict(role=role, generation=number),
+             dict(role=role, generation=number + 1)),
+            (released, p.Check.RELEASE, dict(allocation=allocation), dict(allocation=("other",))),
+        ):
+            current = evidence(state)
+            proof, = (item for item in current.attestations if item.check is kind
+                      and all(getattr(item, field) == value for field, value in scope.items()))
+            self.assertEqual(p._checked_proof(state, current, kind, **scope), proof.digest)
+            wrong = replace(proof, **mismatch)
+            candidate = replace(current, attestations=(*current.attestations, wrong))
+            # The PREPARED binding rules prevent this scope at the public
+            # callers. Exercise the guard with current evidence for it anyway.
+            self.assertEqual(p._proof(state, candidate, kind, **mismatch), proof.digest)
+            with self.assertRaisesRegex(p.Refused, "^recorded_proof_scope_mismatch$", msg=kind.name):
+                p._checked_proof(state, candidate, kind, **mismatch)
 
     def test_written_selection_proofs_at_append_and_projection(self, *, probe=None):
         written = forward_ready(enroll(owner_selected()))
@@ -1954,6 +2053,13 @@ class TestGateBProtocol(unittest.TestCase):
         corrected = settle(act(swap(retained), p.Action.EXCHANGE))
         for before, action in ((written, p.Action.FORWARD), (corrected, p.Action.CORRECTED)):
             result_check = p.CHECKS[action]
+            if probe is None:
+                current = evidence(before)
+                scoped, = (item for item in current.attestations
+                           if item.check is result_check and item.selection is not None)
+                for candidate in with_conflicting_proof(current, scoped):
+                    with self.assertRaisesRegex(p.Refused, "^conflicting_attestations$"):
+                        p.begin(before, action, candidate, actor=p.Actor.SUPERVISOR)
             for observation in ("no target write", "unknown target write"):
                 if probe and (action, observation) != probe[:2]:
                     continue
@@ -2007,6 +2113,18 @@ class TestGateBProtocol(unittest.TestCase):
                     self.assertEqual((decision.outcome, decision.reason, decision.step),
                                      (p.Outcome.HOLD, reason, None), case)
                 with self.assertRaisesRegex(p.Refused, reason, msg=case):
+                    p.apply(state, plan.step, actor=p.Actor.SUPERVISOR, evidence=candidate)
+                self.assertFalse(p.may_serve(state, candidate), case)
+            duplicate = replace(current, attestations=(*current.attestations, attestation))
+            self.assertEqual(p.reconcile(state, duplicate), plan)
+            self.assertEqual(p.apply(state, plan.step, actor=p.Actor.SUPERVISOR, evidence=duplicate),
+                             plan.step.after)
+            for order, candidate in enumerate(with_conflicting_proof(current, attestation)):
+                case = f"{action.name}/{observation}/{operation.value}/{required.name}/conflict order {order + 1}"
+                decision = p.reconcile(state, candidate)
+                self.assertEqual((decision.outcome, decision.reason, decision.step),
+                                 (p.Outcome.HOLD, "conflicting_attestations", None), case)
+                with self.assertRaisesRegex(p.Refused, "^conflicting_attestations$", msg=case):
                     p.apply(state, plan.step, actor=p.Actor.SUPERVISOR, evidence=candidate)
                 self.assertFalse(p.may_serve(state, candidate), case)
         return assert_edge(state, plan.step)
@@ -2088,6 +2206,12 @@ class TestGateBProtocol(unittest.TestCase):
     def test_unknown_allows_policy_incident_recovery(self):
         prepared = prepare(enroll(owner_selected()))
         unknown = observe_trace(prepared, None, "unknown target write")
+        incident = "supervisor-first"
+        proof = p.Attestation(p.Check.POLICY, p.Actor.SUPERVISOR, "b" * 64, incident=incident)
+        current = replace(evidence(unknown), attestations=(proof,), policy_sample_clean=False)
+        for candidate in with_conflicting_proof(current, proof):
+            with self.assertRaisesRegex(p.Refused, "^conflicting_attestations$"):
+                p.sample_supervisor_policy_violation(unknown, incident, candidate)
         sampled = supervisor_sample(unknown, "supervisor-first")
         witnessed = assert_edge(sampled, classify(sampled).step)
         self.assertEqual(classify(witnessed).reason, "supervisor_policy_incident_awaiting_owner_projection")
@@ -2108,6 +2232,12 @@ class TestGateBProtocol(unittest.TestCase):
         owner_first = p.sampled_policy_violation(unknown)
         self.assertEqual(p.reconcile(owner_first, evidence(owner_first, omit=p.Check.POLICY)).reason,
                          "host_policy_continuity_unknown")
+        current = evidence(owner_first)
+        proof, = (item for item in current.attestations if item.check is p.Check.POLICY)
+        for candidate in with_conflicting_proof(current, proof):
+            conflict = p.reconcile(owner_first, candidate)
+            self.assertEqual((conflict.outcome, conflict.reason, conflict.step),
+                             (p.Outcome.HOLD, "conflicting_attestations", None))
         decision = classify(owner_first)
         self.assertIsNotNone(decision.step)
         self.assertEqual(decision.step.operation, p.Operation.RECORD_POLICY_WITNESS)
@@ -3524,6 +3654,7 @@ ROUND_11_PROBES = {
     "abandon_projection_proof": "test_abandon_proof_at_append_and_projection",
     "begin_scoped_selection": "test_begin_records_scoped_selection_proof",
     "recorded_proof_sweep": "test_recorded_proof_substitution_sweep",
+    "recorded_proof_scope": "test_recorded_proof_scope_mismatch",
     "release_projection_proofs": "test_release_and_terminal_projection_proof_identity",
     "intent_command_refusal": "test_phase_intent_refuses_bound_owner_disposition",
     "intent_prefix": "test_phase_intent_older_ledger_prefix_holds",
@@ -3538,6 +3669,18 @@ ROUND_11_PROBES = {
 }
 
 MUTATIONS = (
+    ("first_matching_attestation", "written_selection_proofs",
+     '    digests = set(matching)\n    if len(digests) > 1:\n'
+     '        raise _ProofRefused("conflicting_attestations")\n    return digests.pop() if digests else ""',
+     '    return next(matching, "")'),
+    ("release_scope_fails_open", "recorded_proof_scope",
+     '    if check == Check.RELEASE and row is not None and row.data[-1] != allocation:\n'
+     '        raise _ProofRefused("recorded_proof_scope_mismatch")',
+     '    if check == Check.RELEASE and row is not None and row.data[-1] != allocation:\n        return None'),
+    ("remove_scope_fails_open", "recorded_proof_scope",
+     '    if check == Check.REMOVE and row is not None and row.data[1] != generation:\n'
+     '        raise _ProofRefused("recorded_proof_scope_mismatch")',
+     '    if check == Check.REMOVE and row is not None and row.data[1] != generation:\n        return None'),
     ("image_ignores_recorded_digest", "recorded_proof_sweep",
      '    Check.IMAGE: ("image", -1),\n', ''),
     ("retain_ignores_recorded_digest", "recorded_proof_sweep",

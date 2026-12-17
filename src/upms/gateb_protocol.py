@@ -445,6 +445,10 @@ class Refused(ValueError):
     """The requested action or a saved step lacks its current preconditions."""
 
 
+class _ProofRefused(Refused):
+    """A proof is ambiguous or disagrees with its recorded scope."""
+
+
 def initial_state(restore_rule: RestoreRule = RestoreRule.VIA_TOOL, *,
                   instance: str, ledger_path: str, directories: tuple[Directory, ...],
                   scratches: tuple[Scratch, ...], boot: BootId,
@@ -639,13 +643,17 @@ def _proof(state: State, evidence: Evidence | None, check: Check,
     if evidence is None or evidence.state != state:
         return ""
     origin = Actor.OWNER_TOOL if check in _OWNER_CHECKS else Actor.SUPERVISOR
-    return next((item.digest for item in evidence.attestations
+    matching = (item.digest for item in evidence.attestations
                  if isinstance(item, Attestation) and item.check is check and item.origin is origin
                  and type(item.generation) is type(generation)
                  and item.allocation == allocation
                  and item.selection == selection
                  and item.attempt == attempt
-                 and (item.role, item.generation, item.incident) == (role, generation, incident)), "")
+                 and (item.role, item.generation, item.incident) == (role, generation, incident))
+    digests = set(matching)
+    if len(digests) > 1:
+        raise _ProofRefused("conflicting_attestations")
+    return digests.pop() if digests else ""
 
 
 # Fields holding proof identities (as opposed to predecessor/record hashes).
@@ -702,9 +710,9 @@ def _recorded_proof(state: State, check: Check, role: str | None,
             return next(item.data[-1] for item in reversed(rows)
                         if item.kind == "rescission" and item.data[0] == history.canceled.digest)
     if check == Check.RELEASE and row is not None and row.data[-1] != allocation:
-        return None
+        raise _ProofRefused("recorded_proof_scope_mismatch")
     if check == Check.REMOVE and row is not None and row.data[1] != generation:
-        return None
+        raise _ProofRefused("recorded_proof_scope_mismatch")
     if check == Check.DISPOSE:
         if row is not None and row.data[1] == generation and row.data[-2] == incident:
             return row.data[index]
@@ -1621,18 +1629,16 @@ def _retirement(state: State, history: History, slot: Scratch, number: int,
 
 def reconcile(state: State, evidence: Evidence | None = None) -> Decision:
     """Classify one locked observation and bind a supervisor effect to that acquisition."""
-    active = _proof_use.get()
-    if active is None:
-        used: list[Attestation] = []
-        token = _proof_use.set(used)
-        try:
-            decision = _reconcile(state, evidence)
-        finally:
-            _proof_use.reset(token)
-        if decision.step is not None and used:
-            decision = replace(decision, step=replace(decision.step, recorded_proofs=tuple(dict.fromkeys(used))))
-    else:
+    used: list[Attestation] = []
+    token = _proof_use.set(used)
+    try:
         decision = _reconcile(state, evidence)
+    except _ProofRefused as error:
+        return _hold(str(error))
+    finally:
+        _proof_use.reset(token)
+    if decision.step is not None and used:
+        decision = replace(decision, step=replace(decision.step, recorded_proofs=tuple(dict.fromkeys(used))))
     if (decision.step is not None and decision.step.actor == Actor.SUPERVISOR
             and _lifecycle_held(state, evidence, Actor.SUPERVISOR)):
         return replace(decision, step=replace(decision.step, lifecycle_session=evidence.lifecycle_session))
@@ -1937,7 +1943,7 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                  "positive_owner_authorization_required")
         return replace(state, enrollment=line)
 
-    decision = reconcile(state, evidence)
+    decision = _reconcile(state, evidence)
     if action == Action.ADMIT:
         _require(may_serve(state, evidence), "ordinary_entry_held")
         return state

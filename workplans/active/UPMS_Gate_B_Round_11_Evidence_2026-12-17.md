@@ -681,3 +681,70 @@ All invocations ran serially under `nice -n 19` with `PYTHONPATH=src:.` using `$
 | [Focused matching-proof crash and restart](../../../../.dev/wip/i16c/r40/round11g-focused-recovery.log) | `Ran 1 test in 0.141s` · `OK` | `7e16de442dfca4d2ea4c2fda9855608dded29b8e8b72f5f8852248f73d1d7d21` |
 | [`tests.test_gateb_protocol`](../../../../.dev/wip/i16c/r40/round11g-protocol.log) | `Ran 53 tests in 2048.978s` · `OK` | `f7a09a51a38d8209e52ecdee16417941688e1efc7891709f00339554836d9df3` |
 | [`tests.test_gateb_host`](../../../../.dev/wip/i16c/r40/round11g-host.log) | `Ran 69 tests in 538.593s` · `OK` | `6a40a5e53266e947828a8e7253927881f0f57e7066def66243be473190e3a566` |
+
+## Round 11h repairs
+
+The implementing OpenAI agent records this candidate under SSDP 7.2.1 on clean round 11g HEAD `31fbf4076fd2c25f59811a325882ebc913f3b1c8`. The owner's brief authorizes this D4 model candidate. OD-3 binds proposal 0.28 and the round 9 executable. The 0.33 disposition proposes the rule for 0.34 §B6.3. [OD-3](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md) · [0.33 review](UPMS_Migration_Contract_0_33_Gate_B_Sol_Review_2026-12-17.md#possible-serious-challenges) · [0.33 disposition](UPMS_Migration_Contract_0_33_Gate_B_Disposition_2026-12-17.md#sc-2-conflicting-current-attestations-accepted-model-round-11h) · [11g O2](UPMS_Gate_B_Round_11g_Claude_Check_2026-12-17.md#observations)
+
+### Proposed readings and finding closure
+
+| Finding | Repair and discriminator |
+|---|---|
+| SC-2 · First matching attestation won | The lookup collects distinct digests across every attestation with the expected origin and exact check and scope. More than one digest yields `conflicting_attestations`. Reconcile holds, ordinary admission returns false, and begin and saved effects that consult the lookup refuse. Equal-digest duplicates work at written selection and settled release. Both conflict orders hold at pending append, raw FORWARD and CORRECTED authority projection and their saved applies, with positively absent and unknown target-write observations. CORRECTED also tests each exchange, retained-original and forensic-guard proof independently. The disposable host replay tests raw FORWARD under both orders. The first-match mutant fails at all eight selection cuts. |
+| O2 · Recorded scope could be treated as absent | The current attempt's RELEASE allocation and same-role REMOVE generation raise `recorded_proof_scope_mismatch` when the request differs from the recorded scope. The PREPARED binding fixes the scopes in lawful public trajectories. The direct guard regressions supply a matching-digest attestation for each wrong scope and independently kill each scope fail-open mutant. Distinct DISPOSE generations and POLICY incidents keep their existing scope rules. |
+| Saved first-record plans | The uniqueness rule applies at every existing lookup, including unrecorded predicates and proof consultations at apply. The 11g distinction between first-record pinning and proofs rechecked at apply remains the proposed reading. The adapter still owes invalidation when evidence becomes stale or is withdrawn before an effect. |
+
+### Conflict sweep and comparison with 11g
+
+The substitution pass remains in place. The conflict pass traces the lookup scopes through reconcile, serving and explicit begins under shared and exclusive lifecycle acquisition. At each scope with a matching fixture proof it adds one contradictory digest, testing it before and after the original evidence bundle. Each saved effect is also traced during apply and challenged at its own consulted scopes. Ordinary serving has a boolean result and the matching reconcile call checks the named reason. Both sweeps exercise the 20 checks that the 11g sweeps consulted. Decision totals include lookups reached before later admission guards. Saved-effect cases cover 11 checks that the tested effects reconsult. The separate policy incident case checks both orders at supervisor sampling and owner-first witness planning. [Protocol tests](../../tests/test_gateb_protocol.py) · [Host replay](../../tests/test_gateb_host.py)
+
+| Sweep | States | Substitution consultations | Substitution-dependent decisions blocked | Saved substitute applies refused | Conflict decisions refused | Saved conflict applies refused |
+|---|---:|---:|---:|---:|---:|---:|
+| Focused paths | 243 | 10,157 | 78 | 40 | 21,358 | 96 |
+| Owner-selected principal rows | 11,805 | 568,106 | 4,505 | 2,208 | 1,207,502 | 4,448 |
+
+All 11,805 numbered rows match 11g byte for byte, with SHA-256 `173b493ac7bdb23012ca996572387c35341cffc8c8689917e2cc8f0b0b92c6d4`. The regenerated table's content through the 11g section also matches byte for byte. All ten exploration reports match in each of the three settings after removing elapsed time. These include unknown-write admission and decision changes, present-write, capture and incident counts, phase-intent cuts, recovery targets and hold reasons. The lone ledger rollback classifications agree by reason at 360,131 placements per setting, with 351,403 peer-detected, 2,990 trace-detected and 5,738 crash-equivalent. The unknown-write overlay agrees at 132,728 placements per setting, with 130,346 peer-detected, 524 trace-detected and 1,858 crash-equivalent. The matching-proof crash/restart witness also agrees. No matching-proof differences were observed on these surfaces. A single current digest continues to take the same path through the recorded identity check. The changed table tail describes the new conflict pass and binds the updated executable files. [Regenerated table](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md#round-11h-repairs)
+
+### Scope and open work
+
+The materiality criterion was whether evidence can authorize an effect, project authority, or admit serving, or whether single-proof recovery and rollback classification regress. This evidence covers the bounded finite model, both existing write observations at written selection, the inherited three-setting overlays and rollback schedules, and disposable host readers and command shims. It excludes live producers, physical first writes, kernel placement and last-use enforcement, live encrypted storage and custody, real sync and restart durability, arbitrary combined rollback or unbounded schedules, and Gate C. No subagents ran. I inspected the read-only public upgrade guard that maps a pending migration to `recovery_profile_unavailable` before a migration write. The judgment uses D3 custody and D4 Gate B lifecycle authority. It makes no consequential use of accepted D1 formulation or D2 retrieval, so the recorded-tension search for those authorities did not apply. [Public upgrade guard](../../src/upms/upgrade.py#L410)
+
+**Possible SERIOUS CHALLENGE · D4, ratified 0.28 §B6.3.** The exact ratified round 9 model also selects the first matching attestation. The text specifies origin and scope and leaves conflicting same-scope digests to that executable. The owner's brief and 0.33 disposition support this candidate repair. The accepted binding still needs an explicit owner rebind after cross-family review. **Open producer challenge · 0.33 §B6.3 and B-0c.** Live producers still owe stable recorded identities after restart and reacquisition, current facts for those identities, positive attempt-scoped first-write observation, and plan invalidation before effect. A lawful settled release can hold when its identity cannot be reproduced. The model does not qualify those producers or resolve OD-2, OD-5, OD-8 or the §B3.2 placement/last-use witnesses. Claude owns proposal 0.34, integration and arranging cross-family review. The product owner owns ratification and rebind. [B-0 producer contracts](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md#attestation-producers) · [0.33 disposition](UPMS_Migration_Contract_0_33_Gate_B_Disposition_2026-12-17.md)
+
+**Variants and lineage.** Round 11g is the baseline via its saved runs and table. One round 11h model revision ran in both focused invocations and both full modules. Two protocol harness revisions ran. The second added the POLICY conflict witness, a check-coverage assertion and table reporting. One host fixture revision ran. Each counterfactual run recompiled the same 110 named mutants over 108 distinct changed-source digests, including three new mutants. The decision criterion was refusal at the bound scope in both orders, positive same-digest controls, mutant discrimination and matching-proof compatibility with 11g. The probes are deterministic. The three profile settings and overlay inputs are inherited. No fitting, preprocessing or held-out selection occurred. Earlier searches and variants are recorded in the preceding evidence sections.
+
+### Bindings and runs
+
+| Artifact | SHA-256 |
+|---|---|
+| `src/upms/gateb_protocol.py` | `d295a5ac73fbf96cb7562d0dddc0398b6f6c47359b0ca072a30f4934730696b4` |
+| `tests/test_gateb_protocol.py` | `27a4814a7b017e98099f97fcb54dd06ab558e2e3cf96dea5537043c0471c8c6d` |
+| `tests/test_gateb_host.py` | `1f8a3db5edb677afb63f626cf6709fa1429ebbe50ab88a7153ffe9051ef30e9b` |
+| `src/upms/gateb_host.py` | `7af3b3fa1d48143311598364de6371b0bfece8f7025dc42497b6489a102c7e92` |
+| `ops-draft/upms-luks.sh` | `0626b3b0dbe726fedeeb2580f828502adede0de09daa92f043622aa28eb4d43d` |
+| `src/upms/upgrade.py` | `5013d1e5da333d5b278cd53bb40a816e65e292ad1eb2b12b88a60fa8eac58250` |
+| `UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md` | `c16eb4dcb3068302ddf0d37e93b38f7758ab67dc157dc316da60cd7af7a24dfd` |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md` | `25520f52d27ec4102cc6c38f3824d9b08982664c974f8b523248c6da8a7573f8` |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_33_Gate_B_Allocations.md` | `a0e334d652aca128344836fc1cbd8ec8a5b17328609c79d6c6f4b807877ea783` |
+| `UPMS_Migration_Contract_0_33_Gate_B_Sol_Review_2026-12-17.md` | `1e5e9f810c3fd02d4b73af631397273e5602d85f3acf9cd1798331ee35acd37b` |
+| `UPMS_Migration_Contract_0_33_Gate_B_Disposition_2026-12-17.md` | `4d9e03d93d1d39ad520739d52c78a6b2b3808bec9fd4d3c1a3f5e9dd89185a87` |
+| `UPMS_Gate_B_Round_11g_Claude_Check_2026-12-17.md` | `49d05c06d33cbe149269a2e3dacb617922f5949da83c477958dbb273b5a74756` |
+| `UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md` | `77eff691391507b2bd5209ce9127b8832cd7f0c29d2b5d890c7ce35b6f0e0119` |
+| `Round 11g table at HEAD` | `88976a2348e7272a3846d28aa1db581d596321f6299c32d9e409a080b455e8e5` |
+| `Round 11g protocol comparison log` | `f7a09a51a38d8209e52ecdee16417941688e1efc7891709f00339554836d9df3` |
+| `Regenerated round 11h table` | `ade187fd105fe60cef6ea8c8effa9e7e660d243bd9e80ffabd16a1cdad3e0964` |
+
+| Added counterfactual | Changed-source SHA-256 |
+|---|---|
+| `first_matching_attestation` | `2c78c05ca4abb887b25bf75e784c259daab18da0e88e4a843009d14e4a0a0ef7` |
+| `release_scope_fails_open` | `b73827c88ebecde33c325e00a1f4fc123d4ba65c94ac44ed91359b7d33495087` |
+| `remove_scope_fails_open` | `223cce79178ef129b41c9c5939943ec2a502ac81cd6055f75b03925ba9ea814f` |
+
+The two focused invocations and then both full modules ran serially with `PYTHONPATH=src:. nice -n 19 "$R/.dev/env/bin/python" -m tests`. The protocol run generated the table at a disposable destination. Each log starts with HEAD, the dirty-path count and the executable file digests.
+
+| Invocation | Exact result | Log SHA-256 |
+|---|---|---|
+| [Focused selection, settled serving, scope, sweep and counterfactuals](../../../../.dev/wip/i16c/r41/round11h-focused.log) | `Ran 5 tests in 17.990s` · `OK` | `520741e2e32cbfe31e9f66e201965be727c6ac6d8e92ce9916e2ef004823a310` |
+| [Final focused sweep, POLICY and counterfactuals](../../../../.dev/wip/i16c/r41/round11h-focused-final.log) | `Ran 3 tests in 17.879s` · `OK` | `328f3506cbac81f2e46bb7238308e7bd694d372ab466571a560f21914e7647de` |
+| [`tests.test_gateb_protocol`](../../../../.dev/wip/i16c/r41/round11h-protocol.log) | `Ran 54 tests in 2166.819s` · `OK` | `1fab29c65cdfdd4100eb0729e3f401284067e7c2bd12dfb80122ac782c578af8` |
+| [`tests.test_gateb_host`](../../../../.dev/wip/i16c/r41/round11h-host.log) | `Ran 69 tests in 544.216s` · `OK` | `8f5292903b09902a64383ec17d221b111ea067f8c4ba645091723294f1e799a8` |

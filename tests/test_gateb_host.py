@@ -1404,6 +1404,15 @@ class OwnerTool(unittest.TestCase):
         self.assertEqual(projection.operation, p.Operation.PROJECT_SELECTED_AUTHORITY)
         with self.assertRaisesRegex(p.Refused, "selection_revalidation_required"):
             p.apply(raw, projection, actor=p.Actor.SUPERVISOR, evidence=fixture.evidence(raw, omit=p.Check.FORWARD))
+        current = fixture.evidence(raw)
+        proof, = (item for item in current.attestations if item.check is p.Check.FORWARD
+                  and item.selection is not None)
+        for conflicting in fixture.with_conflicting_proof(current, proof):
+            decision = p.reconcile(raw, conflicting)
+            self.assertEqual((decision.outcome, decision.reason, decision.step),
+                             (p.Outcome.HOLD, "conflicting_attestations", None))
+            with self.assertRaisesRegex(p.Refused, "^conflicting_attestations$"):
+                p.apply(raw, projection, actor=p.Actor.SUPERVISOR, evidence=conflicting)
         self.assertFalse(fixture.serves(fixture.settle(raw)))
         # The same fixture's no-write route also requires its recorded proof at projection.
         abandoned = fixture.append_decision(state, p.Action.ABANDON)

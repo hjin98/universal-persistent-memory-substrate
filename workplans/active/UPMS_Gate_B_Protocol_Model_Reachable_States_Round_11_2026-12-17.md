@@ -12577,8 +12577,12 @@ Forward and corrected intents already carry WRITE authorization. Their exact app
 
 The recorded proof substitution sweep visits all 11,805 numbered states under shared and exclusive lifecycle acquisition. The sweep tests reconcile, serving and explicit commands and retries matching planned effects with the substituted proof at apply. The round 11 evidence lists the unrecorded checks and recovery cuts.
 
+## Round 11h repairs
+
+The conflict pass refuses 1,207,502 decision and 4,448 saved-effect cases on the same principal schedule. Each case keeps the matching attestation and adds a distinct digest for its scope. Both input orders are tested. RELEASE and REMOVE also refuse when the requested scope disagrees with the recorded allocation or generation. The round 11 evidence records the focused cuts and mutant results.
+
 | Executable | SHA-256 |
 |---|---|
-| `gateb_protocol.py` | `e98793bed41b06fd72a05b7e9d0f72f0a7a07b5608a11d2f7f0f622150c6be18` |
-| `test_gateb_protocol.py` | `0f3c31b7805336aa1c247e5bf064f69c3db7ff15f89da386ae3b2f9968361e6e` |
-| `test_gateb_host.py` | `3193369256898a0506b3bfb7671577cc2bcd00753af7427ee3597e898ddcbad8` |
+| `gateb_protocol.py` | `d295a5ac73fbf96cb7562d0dddc0398b6f6c47359b0ca072a30f4934730696b4` |
+| `test_gateb_protocol.py` | `27a4814a7b017e98099f97fcb54dd06ab558e2e3cf96dea5537043c0471c8c6d` |
+| `test_gateb_host.py` | `1f8a3db5edb677afb63f626cf6709fa1429ebbe50ab88a7153ffe9051ef30e9b` |
