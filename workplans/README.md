@@ -630,7 +630,10 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Migration_Contract_0_25_Gate_B_Sol_Review_2026-12-17.md` | Cross-family review (GPT-6.2 Sol) | 0.25: NO-PASS on text; conflicting first-intent and renewal rules in §B1.4; model closes the 0.24 challenge. |
 | `UPMS_Gate_B_Rounds_8_9_Claude_Review_2026-12-17.md` | Cross-family review (Claude) | Rounds 8–9: safe for the owner-selected profile; OD-7 route also covers re-registration. |
 | `UPMS_Gate_B_0_25_and_Rounds_8_9_Disposition_2026-12-17.md` | Disposition (Claude) | Text-only 0.26; owner confirmation on the re-registration route. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_26_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 9 unchanged; distinct first and renewed nonce intent; OD-7 capture includes the re-registration binding (owner confirmation asked). Under review. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_26_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 9 unchanged; distinct first and renewed nonce intent; OD-7 capture includes the re-registration binding (owner confirmation asked). Superseded by 0.27. |
+| `UPMS_Migration_Contract_0_26_Gate_B_Sol_Review_2026-12-17.md` | Review record (GPT-6.2 Sol, cross-family) | NO-PASS on text: no first-intent rule after an OD-7 loss before any intent; re-registration route operative before the owner's confirmation. |
+| `UPMS_Owner_Decision_Gate_B_OD7_Reregistration_2026-12-17.md` | Owner decision (recorded by Claude) | OD-7 also covers the authorized re-registration route ("Yes, include it"), with D3 assent. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_27_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 9 unchanged; OD-7 first-intent rule; records the owner's re-registration confirmation. Under review. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
