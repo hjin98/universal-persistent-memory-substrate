@@ -635,7 +635,8 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Owner_Decision_Gate_B_OD7_Reregistration_2026-12-17.md` | Owner decision (recorded by Claude) | OD-7 also covers the authorized re-registration route ("Yes, include it"), with D3 assent. |
 | `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_27_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 9 unchanged; OD-7 first-intent rule; records the owner's re-registration confirmation. Superseded by 0.28. |
 | `UPMS_Migration_Contract_0_27_Gate_B_Sol_Review_2026-12-17.md` | Review record (GPT-6.2 Sol, cross-family) | PASS with repairs: seal sequence conditional on OD-5 (including Gate C credentials); no-write proof condition in OD-7. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 9 unchanged; applies Sol's two 0.27 repairs. Under repair check. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_28_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 9 unchanged; applies Sol's two 0.27 repairs. Sol repair check PASS; awaiting the owner's OD-3 ratification. |
+| `UPMS_Migration_Contract_0_28_Gate_B_Sol_Repair_Check_2026-12-17.md` | Review record (GPT-6.2 Sol, cross-family) | PASS as the Gate B implementation basis, pending OD-3; OD-5 stays open. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
