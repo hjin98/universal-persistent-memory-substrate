@@ -426,3 +426,83 @@ Invocations ran serially in the order below with `PYTHONPATH=src:.`, `nice -n 19
 | [`tests.test_gateb_host`, final candidate](../../../../.dev/wip/i16c/r37/round11d-host.log) | `Ran 69 tests in 540.674s` · `OK` | `88ddda7336da7fa5c924e8807e5023699ad3608122cc00babd96460ce7ea38c2` |
 
 The final host run binds the same model and protocol fixture digests as the full protocol run. It exercised 70 boot, 32 retirement and 98 setup kill placements in the stubs, plus stub-to-model replay of setup, retirement, successor, policy incident, taint and restore records. [Final host log](../../../../.dev/wip/i16c/r37/round11d-host.log)
+
+## Round 11e repairs
+
+GPT-6.2 Sol (OpenAI family), implementing the product owner's round 11e brief under SSDP 7.2.1. The clean base is `be8878833236fe3aab6b2f076b3ba70c00864675`, with the round 11d executable from `8a01b70`. OD-3 binds 0.28 as the Gate B implementation basis, and D-208 and D3 supplement 0.3 govern the recovery fence and forensic custody. This model repair implements the brief and the 0.32 SC-3 disposition for the proposed 0.33 rebind. [OD-3](UPMS_Owner_Ratification_Gate_B_Allocations_0_28_2026-12-17.md) · [D3 0.3 ratification](UPMS_Owner_Ratification_Increment_16c_Recovery_Image_D3_0_3_2026-12-15.md) · [0.32 Sol review](UPMS_Migration_Contract_0_32_Gate_B_Sol_Review_2026-12-17.md#possible-serious-challenges) · [0.32 disposition](UPMS_Migration_Contract_0_32_Gate_B_Disposition_2026-12-17.md#sc-3-proof-binding-at-the-authority-projection-of-a-written-selection-accepted-model-round-11e)
+
+| Finding | Repair and discriminator |
+|---|---|
+| The raw FORWARD and CORRECTED authority projection accepted a fresh digest for a different result. | Both append and authority projection require the digest fixed in the intent and row, from current supervisor evidence scoped to the same attempt, WRITE digest and selected allocation's `aid-1`. The raw projection also requires the exact intent. Scoped CORRECTED evidence must reverify the exchange, the settled retained original and the forensic guard. |
+| A planned raw projection could execute after the result proof was withdrawn. | A written-selection step carries the proof digests on which it was planned. `apply` reruns the same proof check at either cut under the existing lifecycle and clean-policy checks, and compares the current digests to the plan. Tests withdraw or substitute evidence while retaining the same state and lifecycle acquisition. |
+| The previous evidence could confirm the happy path while missing either defect. | The eight controls cross FORWARD and CORRECTED, positive absence `()` and unknown, and pending intent and raw row. For the result proof, each cell tests matching, different and omitted digests plus wrong attempt, WRITE and pin. In CORRECTED the same substitutions exercise each supporting proof. Of 100 changed-evidence probes, 96 hold at reconciliation and all 100 refuse the saved step. Four CORRECTED cells can plan anew with a freshly checked guard in the same scope and still refuse the saved step that relied on the old guard. The matching controls append or project the exact selection with ordinary serving fenced. |
+
+**Proposed readings.** The selected allocation is the captured live binding for FORWARD and the captured stage binding now in the live slot for CORRECTED. The model derives the scope from the surviving authorization and historical pin. The result digest is the model's stable identifier for that authorized result. The model has no equivalence witness for a replacement result digest, so a different digest holds even when its type and scope match. The exchange and retained-original digests must match their durable records. The forensic-guard attestation has the same selection scope and its digest is fixed for the effect by the plan. The change uses the existing intent and row format. No production attestation format is qualified here. [B-0 operation contracts](UPMS_Gate_B_B0_D1_Operation_Contracts_2026-12-17.md) · [Model](../../src/upms/gateb_protocol.py)
+
+The `intent.kind == Phase.STARTED` clause in the new unknown-write hold from round 11d is defence in depth. Round 11d's check found removal to be an equivalent mutant because the applicable head clauses cover those START cuts outside earlier loss holds. [Round 11d Claude check](UPMS_Gate_B_Round_11d_Claude_Check_2026-12-17.md)
+
+### Comparison with round 11d
+
+| Surface | Change and reason |
+|---|---|
+| Principal schedule | All 11,805 owner-selected rows match byte for byte, including parents, edges, decisions, serving, incident references and row-level rollback totals. Matching fixtures supply the exact new scopes while preserving the durable objects and phases. The SHA-256 of the numbered rows is `173b493ac7bdb23012ca996572387c35341cffc8c8689917e2cc8f0b0b92c6d4`. |
+| Unknown-write overlay | Zero changes from 11d under matching evidence in all three settings. The same eight continuations compared with 11c survive. Rows 216, 374, 451 and 651 append the exact intent. Rows 255, 426, 506 and 711 project its exact row. Serving remains fenced at all eight. The missing and mismatched proofs exercise separate controls. The first-write and owner command admission comparisons match 11d. |
+| Lone principal rollback classifications | All 360,131 placements per setting retain the 11d reason counts. Each setting counts 351,403 peer-detected, 2,990 trace-detected and 5,738 crash-equivalent placements. |
+| Unknown-write rollback classifications | All 132,728 placements per setting retain the 11d reason counts. Each setting counts 130,346 peer-detected, 524 trace-detected and 1,858 crash-equivalent placements. Existing loss checks and the exact-intent recovery ordering see the same durable states. |
+| Other observations | Present-write, capture and policy overlays, exit checks, terminal and evidence-loss exceptions, and phase-intent cuts match the recorded 11d results. |
+| Continuation attestation omissions | `owner_selected` 5,120 → 5,376, `restore_via_tool/hold` 5,060 → 5,313, `untracked/hold` 5,060 → 5,313. Every sampled continuation now exercises the additional forensic-guard omission, and CORRECTED append and projection require it. |
+
+[Regenerated table](UPMS_Gate_B_Protocol_Model_Reachable_States_Round_11_2026-12-17.md) · [Protocol log](../../../../.dev/wip/i16c/r38/round11e-protocol.log)
+
+### Evidence boundary and open work
+
+This round produced bounded model and disposable host-fixture evidence. A material finding changes admission, attribution, custody, serving or detection of a wrong effect. I examined the written-selection proof lookup, intent and authority transition, effect revalidation, selected identities, scope and digest substitutions, the three inherited schedules and their exercised faults, and host fixture replay with command shims. The envelope excludes real target writes and result attestations, live last-use and first-access witnesses, real encrypted mappings, installation, physical sync and power-loss durability, unrestricted combined or repeated faults, production credential and custody qualification, and Gate C. The public upgrade check was source inspection of the read-only `require_current_source` path, which refuses pending migrations. There was no accepted D1 formulation or D2 retrieval judgment, so no D1/D2 tension search was needed. No agents were launched. [Public upgrade guard](../../src/upms/upgrade.py#L410)
+
+**Possible SERIOUS CHALLENGE carried forward at 0.32 §§B6.2–B6.3 and B-0c.** The live producer still owes positive first-write absence or presence at the exact attempt, target, write boundary and observation lifetime. After WRITE, an unknown observation can hide an unauthorized write, and a registry read cannot establish positive absence. The FORWARD and CORRECTED result producers must substantiate the exact authorized contents under exclusion, including CORRECTED's exchange, retained original and forensic guard. B-0c and its dependent coding remain held. SC-2's placement, last-use, first-access and close witnesses, OD-2, OD-5, live custody and Gate C are outside this round. Claude owns proposal 0.33, integration, commit and arranging cross-family review. The product owner owns the model rebind and ratification. [0.32 Sol review](UPMS_Migration_Contract_0_32_Gate_B_Sol_Review_2026-12-17.md) · [0.32 disposition](UPMS_Migration_Contract_0_32_Gate_B_Disposition_2026-12-17.md)
+
+**Variants and lineage.** Two executable revisions were run on the 11d lineage. The initial protocol run reached all twelve new counterfactuals, but failed seven inherited mutation-hook checks after the proof gate moved and hit the fixture's missing-preparation assumption in each of the three exploration settings. The final revision repairs the fixture and retargets those hooks, while keeping ABANDON's existing command proof check as its sole admission check for that attestation. The initial run caught 84 mutant names across 82 distinct changed-source digests. The final run caught 91 names across 89 distinct changed-source digests. Twelve are new and were caught at all 68 applicable route, observation and cut placements. Host and protocol ran against the same final source. The selection criterion was exact proof binding and revalidation while preserving the existing schedule when all required evidence is present. The three profile settings and the write observations were inherited, and the digest and scope substitutions were prescribed or chosen as deterministic discriminators. There was no data, preprocessing or parameter selection and no held-out data. Prior rounds' variant histories are recorded in their own sections.
+
+### Bindings and runs
+
+| Artifact | SHA-256 |
+|---|---|
+| `src/upms/gateb_protocol.py` | `60370467cfc6bd8ee8c35529cd9abf8179a261d406708423aa93056aa8f0a350` |
+| `tests/test_gateb_protocol.py` | `6ad77cbc71c3f97d062b95b522feea68020055aef97386d1ee8aacf6b4791439` |
+| `tests/test_gateb_host.py` | `a9e4075f2eec5b6b8bf79b2efdd9f7b79f681f6e4c637796f3d6ba0e79b8b4fd` |
+| `src/upms/gateb_host.py` | `7af3b3fa1d48143311598364de6371b0bfece8f7025dc42497b6489a102c7e92` |
+| `ops-draft/upms-luks.sh` | `0626b3b0dbe726fedeeb2580f828502adede0de09daa92f043622aa28eb4d43d` |
+| `src/upms/upgrade.py` | `5013d1e5da333d5b278cd53bb40a816e65e292ad1eb2b12b88a60fa8eac58250` |
+| Round 11d table at the base | `3e2ffd974801c297c1126ab03774e9f244721bd664ce8852ae562552c8031a8d` |
+| Regenerated round 11 table | `66fe020a9fcd3d4894d39a85b01eb963296025aa05757d0f80825d82a3f76ec4` |
+| OD-3 ratification | `c16eb4dcb3068302ddf0d37e93b38f7758ab67dc157dc316da60cd7af7a24dfd` |
+| Ratified Gate B basis 0.28 | `25520f52d27ec4102cc6c38f3824d9b08982664c974f8b523248c6da8a7573f8` |
+| Ratified D3 supplement 0.3 | `024e4a2b61ed78417b328e4717194066a146f2a30b7110ac7e30bd5abf20a661` |
+| 0.32 amendment | `6a0363afbac11fcdf2653fea837685de31b8258dc106f39a47db3585ac24b551` |
+| 0.32 Sol review | `52ccbc2ef16cca04ef06e0b5999e55fd7af6291606599d1c419bd05034f2010e` |
+| 0.32 disposition | `fd53a8026952d9e67141cbcb0394fa7eecf79d3fb1fc454fd5c21c6c816a4ffb` |
+| Round 11d Claude check | `140e175ab83d6d343e8a9cc8c4f04edc7de08162ffd59501d06d5b5045bb9b71` |
+
+| Added counterfactual | Changed-source SHA-256 |
+|---|---|
+| `written_selection_accepts_different_digest` | `72098cdff83ab5a737d0f30399468476c590734ffc431b6fb652d5d7f1ed2455` |
+| `written_selection_accepts_omitted_digest` | `d3fa11706a011db7f313bf74510fa688e5409d838095caf74b7777bb94ec9761` |
+| `raw_written_projection_accepts_different_digest` | `5f6ba9cef70811bd278d06e0ee301163a27458d6ade435801d33d13b02c23435` |
+| `written_selection_ignores_attempt` | `a856a353154c57795a037ce394a106a60448d6b39cbc7196c2de01aed9a45a9e` |
+| `written_selection_ignores_write` | `afc578b062d31c3f0c543d17025a5baa729fb6185bf3d8c14594400dcf4841ee` |
+| `written_selection_ignores_allocation` | `b73cd248d5b0ad3f11e0f2951dc8ced2ff61c6531935b60f42b83cb4f5c79e7c` |
+| `written_append_ignores_withdrawal_at_apply` | `0ba2e3193f99232885a5cfee8743ab471078fbe2e909bc2148e9150735304f2e` |
+| `raw_written_projection_ignores_withdrawal_at_apply` | `f6948d80f830955c0dff5873c79c93520648c5cc757ae7395371ec7a6cc6c702` |
+| `corrected_ignores_exchange_proof` | `7076e5a948fbeb5f65a522736c266ebd4950ac9c7f3351ec7249ff8f49f58b64` |
+| `corrected_ignores_retained_original_proof` | `9c91d9f9f6b9f09a92285876bee45416f7a9c2f9668daa76650260f5b8c860b9` |
+| `corrected_ignores_forensic_guard_proof` | `42f5fcb54e214fde7a3d27abf3562920a701ee73479611c4ea49c8ebd22d8a20` |
+| `corrected_allows_changed_guard_at_apply` | `a757ce6de2fca7caceb98ed1467be2ac9504569c8265e9863f138b50a84d80df` |
+
+Each module was invoked serially through `PYTHONPATH=src:. nice -n 19 "$R/.dev/env/bin/python" -m tests <module>`. Every log begins with the short HEAD, dirty-path count and digests of the files under test. The protocol module generated the table at a disposable path before comparison and replacement in the worktree.
+
+| Invocation | Exact result | Log SHA-256 |
+|---|---|---|
+| [Initial protocol module](../../../../.dev/wip/i16c/r38/round11e-protocol-initial.log) | `Ran 48 tests in 66.613s` · `FAILED (failures=7, errors=3)` | `e21b43fdb6b1b32b1f40b84b719962953fd7e53d7ddac7846a5ce7ec4e152a00` |
+| [Protocol module](../../../../.dev/wip/i16c/r38/round11e-protocol.log) | `Ran 48 tests in 1780.426s` · `OK` | `bfa1f6bc4019b0daa04c8fbedbc92fdaa97518fdf6682e1b247278b2c2936487` |
+| [Host module](../../../../.dev/wip/i16c/r38/round11e-host.log) | `Ran 69 tests in 539.981s` · `OK` | `a580f22a23ea2842a073f61047b0df58011be87ecc8ec66fea377894815a6532` |
+
+The host module exercised 70 boot, 32 retirement and 98 setup kill placements in shims, and replayed setup, retirement, successor, policy incident, taint and restore records alongside the added model-only written-selection fixture.

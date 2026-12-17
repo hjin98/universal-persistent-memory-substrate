@@ -111,8 +111,17 @@ def evidence(state, omit=None, *, lock=None):
                    for slot in state.scratches for gen in slot.generations)
     attestations, nonces, request_ids = evidence_values(p, serial, omit, scopes, state.policy_incident)
     selection = fact(state, "selected")
-    preparation = fact(state, "prepared") if selection is not None else None
-    if preparation is not None:
+    write = fact(state, "migration_write")
+    preparation = fact(state, "prepared") if write is not None or selection is not None else None
+    if write is not None and preparation is not None and (selection is None or state.container.phase_intent):
+        corrected = fact(state, "exchange") is not None
+        target = "stage" if corrected else "live"
+        binding = next(item for item in preparation.data[1] if item.role == target)
+        scope = p.SelectionScope(write.attempt, write.digest, aid(binding))
+        checks = ((p.Check.CORRECTED, p.Check.EXCHANGE, p.Check.RETAIN, p.Check.FORENSIC_GUARD)
+                  if corrected else (p.Check.FORWARD,))
+        attestations += tuple(replace(item, selection=scope) for item in attestations if item.check in checks)
+    if selection is not None and preparation is not None:
         binding = next(item for item in preparation.data[1] if item.role == selection.data[1])
         attestations = tuple(replace(item, allocation=aid(binding)) if item.check == p.Check.RELEASE else item
                              for item in attestations)
@@ -340,6 +349,8 @@ def continuation_checks(state, decision):
         "record_policy_witness": () if state.policy_sample else ("POLICY",),
         "begin_nonce_registration": ("PREPARE",), "resume_nonce_registration": ("PREPARE",),
     }.get(operation, ())
+    if operation in ("append_phase_intent", "project_selected_authority") and "CORRECTED" in names:
+        names += ("EXCHANGE", "RETAIN", "FORENSIC_GUARD")
     for missing in p.Check:
         without = p.reconcile(state, evidence(state, omit=missing))
         if missing.name in names:
@@ -1571,6 +1582,69 @@ class TestGateBProtocol(unittest.TestCase):
                          (p.Outcome.HOLD, "phase_intent_revalidation_required"))
         with self.assertRaisesRegex(p.Refused, "phase_intent_revalidation_required"):
             p.apply(pending, step, actor=p.Actor.SUPERVISOR, evidence=changed)
+
+    def test_written_selection_proofs_at_append_and_projection(self, *, probe=None):
+        written = forward_ready(enroll(owner_selected()))
+        retained = settle(act(written, p.Action.RETAIN_ORIGINAL))
+        corrected = settle(act(swap(retained), p.Action.EXCHANGE))
+        for before, action in ((written, p.Action.FORWARD), (corrected, p.Action.CORRECTED)):
+            result_check = p.CHECKS[action]
+            for observation in ("no target write", "unknown target write"):
+                if probe and (action, observation) != probe[:2]:
+                    continue
+                pending = observe_trace(act(before, action), None, observation)
+                append = p.Operation.APPEND_PHASE_INTENT
+                projection = p.Operation.PROJECT_SELECTED_AUTHORITY
+                if probe is None or probe[2] == append:
+                    appended = self.check_written_selection_cut(
+                        pending, action, observation, append, "phase_intent_revalidation_required")
+                else:
+                    appended = assert_edge(pending, classify(pending).step)
+                self.assertEqual(rows(appended)[-1], pending.container.phase_intent)
+                if probe and probe[2] == append:
+                    continue
+                projected = self.check_written_selection_cut(
+                    appended, action, observation, projection, "selection_revalidation_required")
+                self.assertIsNone(projected.container.phase_intent)
+                self.assertEqual(projected.container.authority, phase(appended).digest)
+                self.assertFalse(serves(settle(projected)))
+                self.assertEqual(phase(projected).data[0], result_check)
+
+    def check_written_selection_cut(self, state, action, observation, operation, reason):
+        current = evidence(state)
+        result_check = p.CHECKS[action]
+        intent = state.container.phase_intent
+        binding = next(item for item in fact(state, "prepared").data[1] if item.role == intent.data[1])
+        scope = p.SelectionScope(intent.attempt, fact(state, "migration_write").digest, aid(binding))
+        checks = ((result_check, p.Check.EXCHANGE, p.Check.RETAIN, p.Check.FORENSIC_GUARD)
+                  if action == p.Action.CORRECTED else (result_check,))
+        plan = p.reconcile(state, current)
+        self.assertEqual((plan.outcome, plan.reason), (p.Outcome.CONTINUE, operation.value))
+        self.assertEqual(plan.step.operation, operation)
+        self.assertEqual(p._proof(state, current, result_check, selection=scope), intent.data[-1])
+        self.assertFalse(p.may_serve(state, current))
+        for required in checks:
+            attestation, = (item for item in current.attestations
+                            if item.check is required and item.selection == scope)
+            alternatives = (("omitted", None),
+                            ("different digest", replace(attestation, digest="f" * 64)),
+                            ("wrong attempt", replace(attestation, selection=replace(scope, attempt=scope.attempt + 1))),
+                            ("wrong WRITE", replace(attestation, selection=replace(scope, write_digest="e" * 64))),
+                            ("wrong allocation", replace(attestation, selection=replace(scope, allocation=("other",)))))
+            for variant, changed in alternatives:
+                case = f"{action.name}/{observation}/{operation.value}/{required.name}/{variant}"
+                attestations = tuple(item for item in current.attestations if item is not attestation)
+                candidate = replace(current, attestations=attestations + ((changed,) if changed else ()))
+                decision = p.reconcile(state, candidate)
+                if required is p.Check.FORENSIC_GUARD and variant == "different digest":
+                    self.assertEqual(decision.outcome, p.Outcome.CONTINUE, case)
+                else:
+                    self.assertEqual((decision.outcome, decision.reason, decision.step),
+                                     (p.Outcome.HOLD, reason, None), case)
+                with self.assertRaisesRegex(p.Refused, reason, msg=case):
+                    p.apply(state, plan.step, actor=p.Actor.SUPERVISOR, evidence=candidate)
+                self.assertFalse(p.may_serve(state, candidate), case)
+        return assert_edge(state, plan.step)
 
     def test_phase_intent_refuses_bound_owner_disposition(self):
         prepared = prepare(enroll(owner_selected()))
@@ -2923,6 +2997,9 @@ class TestGateBProtocol(unittest.TestCase):
                 try:
                     exec(compile(changed, name, "exec"), module.__dict__)
                     p = module
+                    if scenario == "written_selection_proofs":
+                        self.check_written_selection_mutation(name, sha256(changed.encode()).hexdigest())
+                        continue
                     with self.assertRaises((Counterexample, AssertionError)) as caught:
                         mutation_probe(self, scenario)
                     print(f"mutation {name} {sha256(changed.encode()).hexdigest()} caught "
@@ -2930,6 +3007,21 @@ class TestGateBProtocol(unittest.TestCase):
                 finally:
                     p = original
                     del sys.modules[module.__name__]
+
+    def check_written_selection_mutation(self, name, digest):
+        actions = ((p.Action.CORRECTED,) if name.startswith("corrected_")
+                   else (p.Action.FORWARD, p.Action.CORRECTED))
+        for action in actions:
+            for observation in ("no target write", "unknown target write"):
+                for cut in (p.Operation.APPEND_PHASE_INTENT, p.Operation.PROJECT_SELECTED_AUTHORITY):
+                    if ("append" in name and cut != p.Operation.APPEND_PHASE_INTENT
+                            or name.startswith("raw_") and cut != p.Operation.PROJECT_SELECTED_AUTHORITY):
+                        continue
+                    with self.assertRaises(AssertionError) as caught:
+                        self.test_written_selection_proofs_at_append_and_projection(
+                            probe=(action, observation, cut))
+                    self.assertIn(f"{action.name}/{observation}/{cut.value}/", str(caught.exception))
+        print(f"mutation {name} {digest} caught at all applicable written-selection cuts", flush=True)
 
 
 def mutation_probe(test, scenario):
@@ -3054,9 +3146,10 @@ def mutation_probe(test, scenario):
             test.assertEqual(decision.reason, "bound_scratch_requires_explicit_disposition")
 
 
-_SKIP_PROOF = '    _require(check is None or _has(state, evidence, check, role, number, incident, allocation=release_aid),'
+_SKIP_PROOF = '    _require(check in (None, Check.FORWARD, Check.CORRECTED)'
 
 ROUND_11_PROBES = {
+    "written_selection_proofs": "test_written_selection_proofs_at_append_and_projection",
     "selection_proof_identity": "test_phase_intent_selection_proof_identity",
     "intent_command_refusal": "test_phase_intent_refuses_bound_owner_disposition",
     "intent_prefix": "test_phase_intent_older_ledger_prefix_holds",
@@ -3071,6 +3164,49 @@ ROUND_11_PROBES = {
 }
 
 MUTATIONS = (
+    ("written_selection_accepts_different_digest", "written_selection_proofs",
+     "    if not current or current != result:",
+     "    if not current:"),
+    ("written_selection_accepts_omitted_digest", "written_selection_proofs",
+     "    current = _proof(state, evidence, check, selection=scope)",
+     "    current = _proof(state, evidence, check, selection=scope) or result"),
+    ("raw_written_projection_accepts_different_digest", "written_selection_proofs",
+     "            if not proofs:\n                return _hold(\"selection_revalidation_required\")",
+     "            scope = _selection_scope(history, Check(head.data[0]), head.data[1], head.attempt, head.data[2])\n"
+     "            if not proofs and not _proof(state, evidence, Check(head.data[0]), selection=scope):\n"
+     "                return _hold(\"selection_revalidation_required\")"),
+    ("written_selection_ignores_attempt", "written_selection_proofs",
+     "                 and item.selection == selection",
+     "                 and (item.selection == selection or (item.selection is not None and selection is not None\n"
+     "                      and replace(item.selection, attempt=selection.attempt) == selection))"),
+    ("written_selection_ignores_write", "written_selection_proofs",
+     "                 and item.selection == selection",
+     "                 and (item.selection == selection or (item.selection is not None and selection is not None\n"
+     "                      and replace(item.selection, write_digest=selection.write_digest) == selection))"),
+    ("written_selection_ignores_allocation", "written_selection_proofs",
+     "                 and item.selection == selection",
+     "                 and (item.selection == selection or (item.selection is not None and selection is not None\n"
+     "                      and replace(item.selection, allocation=selection.allocation) == selection))"),
+    ("written_append_ignores_withdrawal_at_apply", "written_selection_proofs",
+     '        _require(bool(proofs) and proofs == step.selection_proofs, reason)',
+     '        _require(step.operation == Operation.APPEND_PHASE_INTENT\n'
+     '                 or (bool(proofs) and proofs == step.selection_proofs), reason)'),
+    ("raw_written_projection_ignores_withdrawal_at_apply", "written_selection_proofs",
+     '        _require(bool(proofs) and proofs == step.selection_proofs, reason)',
+     '        _require(step.operation == Operation.PROJECT_SELECTED_AUTHORITY\n'
+     '                 or (bool(proofs) and proofs == step.selection_proofs), reason)'),
+    ("corrected_ignores_exchange_proof", "written_selection_proofs",
+     "    move = _proof(state, evidence, Check.EXCHANGE, selection=scope)",
+     "    move = exchange.data[-1]"),
+    ("corrected_ignores_retained_original_proof", "written_selection_proofs",
+     "    original = _proof(state, evidence, Check.RETAIN, selection=scope)",
+     "    original = retained.data[-1]"),
+    ("corrected_ignores_forensic_guard_proof", "written_selection_proofs",
+     "    guard = _proof(state, evidence, Check.FORENSIC_GUARD, selection=scope)",
+     '    guard = _proof(state, evidence, Check.FORENSIC_GUARD, selection=scope) or "unchecked"'),
+    ("corrected_allows_changed_guard_at_apply", "written_selection_proofs",
+     '        _require(bool(proofs) and proofs == step.selection_proofs, reason)',
+     '        _require(bool(proofs) and proofs[:3] == step.selection_proofs[:3], reason)'),
     ("accept_different_selection_proof", "selection_proof_identity",
      "return _proof(state, evidence, Check(intent.data[0])) == intent.data[-1]",
      "return _has(state, evidence, Check(intent.data[0]))"),
@@ -3230,7 +3366,7 @@ MUTATIONS = (
      "and _allocation_check(state, history, moved=True) is None"),
     ("unclassified_hold", "classification", "return Decision(Outcome.HOLD, reason)",
      'return Decision("unclassified", reason)'),
-    *((name, probe, _SKIP_PROOF, _SKIP_PROOF.replace("check is None", f"action == Action.{action} or check is None"))
+    *((name, probe, _SKIP_PROOF, _SKIP_PROOF.replace("check in", f"action == Action.{action} or check in"))
       for name, probe, action in (
           ("no_first_enrollment_proof", "enroll", "ENROLL"), ("no_new_attempt_proof", "prepare", "PREPARE"),
           ("no_selection_proof", "select", "ABANDON"), ("no_release_proof", "release", "RELEASE"),

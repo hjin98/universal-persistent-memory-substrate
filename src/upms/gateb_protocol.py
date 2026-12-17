@@ -89,6 +89,7 @@ class Check(str, Enum):
     EXCHANGE = "exact_prebound_exchange_and_parent_sync"
     REREGISTER = "owner_authorized_replacement_and_released_custody"
     RETAIN = "qualified_original_guard_and_exchange_plan"
+    FORENSIC_GUARD = "proved_corrected_selection_forensic_guard"
 
 
 class Phase(str, Enum):
@@ -377,6 +378,13 @@ class State:
 
 
 @dataclass(frozen=True)
+class SelectionScope:
+    attempt: int
+    write_digest: str
+    allocation: tuple
+
+
+@dataclass(frozen=True)
 class Attestation:
     check: Check
     origin: Actor
@@ -385,6 +393,7 @@ class Attestation:
     generation: int | None = None
     incident: str = ""
     allocation: tuple | None = None
+    selection: SelectionScope | None = None
 
 
 _OWNER_CHECKS = frozenset((Check.FIRST, Check.OWNER_CLOSE, Check.CLOSE_RESULT,
@@ -417,6 +426,7 @@ class Step:
     after: State | None
     role: str | None = None
     lifecycle_session: str = ""
+    selection_proofs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -487,7 +497,14 @@ def apply(state: State, step: Step, *, actor: Actor,
             _require(evidence.policy_sample_clean, "current_clean_policy_sample_required")
     if step.operation in (Operation.BEGIN_NONCE_REGISTRATION, Operation.RESUME_NONCE_REGISTRATION):
         _require(_has(state, evidence, Check.PREPARE), "registration_preflight_revalidation_required")
-    if step.operation == Operation.APPEND_PHASE_INTENT:
+    intent = state.container.phase_intent
+    if (step.operation in (Operation.APPEND_PHASE_INTENT, Operation.PROJECT_SELECTED_AUTHORITY)
+            and _written_selection(intent)):
+        proofs = _written_selection_proofs(state, evidence, _history(state.ledger), intent)
+        reason = ("phase_intent_revalidation_required" if step.operation == Operation.APPEND_PHASE_INTENT
+                  else "selection_revalidation_required")
+        _require(bool(proofs) and proofs == step.selection_proofs, reason)
+    elif step.operation == Operation.APPEND_PHASE_INTENT:
         _require(_phase_intent_proved(state, evidence), "phase_intent_revalidation_required")
     if step.operation == Operation.OPEN_MAPPING:
         slot = _slot(state, step.role)
@@ -583,8 +600,12 @@ def _hold(reason: str) -> Decision:
 
 
 def _continue(state: State, operation: str, after: State | None,
-              role: str | None = None, *, reason: str | None = None) -> Decision:
-    return Decision(Outcome.CONTINUE, reason or operation, _step(state, operation, after, role))
+              role: str | None = None, *, reason: str | None = None,
+              selection_proofs: tuple[str, ...] = ()) -> Decision:
+    step = _step(state, operation, after, role)
+    if selection_proofs:
+        step = replace(step, selection_proofs=selection_proofs)
+    return Decision(Outcome.CONTINUE, reason or operation, step)
 
 
 def _has(state: State, evidence: Evidence | None, check: Check,
@@ -595,7 +616,7 @@ def _has(state: State, evidence: Evidence | None, check: Check,
 
 def _proof(state: State, evidence: Evidence | None, check: Check,
            role: str | None = None, generation: int | None = None, incident: str = "",
-           *, allocation: tuple | None = None) -> str:
+           *, allocation: tuple | None = None, selection: SelectionScope | None = None) -> str:
     if evidence is None or evidence.state != state:
         return ""
     origin = Actor.OWNER_TOOL if check in _OWNER_CHECKS else Actor.SUPERVISOR
@@ -603,6 +624,7 @@ def _proof(state: State, evidence: Evidence | None, check: Check,
                  if isinstance(item, Attestation) and item.check is check and item.origin is origin
                  and type(item.generation) is type(generation)
                  and item.allocation == allocation
+                 and item.selection == selection
                  and (item.role, item.generation, item.incident) == (role, generation, incident)), "")
 
 
@@ -1070,6 +1092,51 @@ def _publish_phase_intent(state: State, kind: Phase, attempt: int, *data) -> Sta
     return replace(state, container=replace(state.container, phase_intent=intent))
 
 
+def _written_selection(row: Record | None) -> bool:
+    return (row is not None and row.kind == Phase.SELECTED
+            and row.data[0] in (Check.FORWARD, Check.CORRECTED))
+
+
+def _selection_scope(history: History, check: Check, role: str, attempt: int,
+                     started_digest: str) -> SelectionScope | None:
+    started = history.fact(Phase.STARTED)
+    write = history.fact("migration_write")
+    expected_role = "stage" if check == Check.CORRECTED else "live"
+    if (started is None or write is None or started.attempt != attempt or write.attempt != attempt
+            or started.digest != started_digest or write.data[0] != started_digest
+            or role != expected_role):
+        return None
+    binding = next(binding for binding in _prepared(history, attempt).data[1] if binding.role == role)
+    return SelectionScope(attempt, write.digest, _aid(binding))
+
+
+def _written_selection_proofs(state: State, evidence: Evidence | None, history: History,
+                              row: Record) -> tuple[str, ...]:
+    kind, role, started_digest, result = row.data
+    check = Check(kind)
+    scope = _selection_scope(history, check, role, row.attempt, started_digest)
+    if scope is None:
+        return ()
+    current = _proof(state, evidence, check, selection=scope)
+    if not current or current != result:
+        return ()
+    if check == Check.FORWARD:
+        return (current,)
+    exchange = history.fact("exchange")
+    retained = history.fact("retain_original")
+    settled = history.fact("original_retention_settled")
+    if (exchange is None or retained is None or settled is None
+            or exchange.data[0] != started_digest or retained.data[0] != started_digest
+            or settled.data != (started_digest,) or state.container.retained_intent != row.attempt):
+        return ()
+    move = _proof(state, evidence, Check.EXCHANGE, selection=scope)
+    original = _proof(state, evidence, Check.RETAIN, selection=scope)
+    guard = _proof(state, evidence, Check.FORENSIC_GUARD, selection=scope)
+    if not (move and move == exchange.data[-1] and original and original == retained.data[-1] and guard):
+        return ()
+    return (current, move, original, guard)
+
+
 def _phase_intent_proved(state: State, evidence: Evidence | None) -> bool:
     intent = state.container.phase_intent
     if intent is None:
@@ -1084,10 +1151,16 @@ def _complete_phase_intent(state: State, head: Record, evidence: Evidence) -> De
     assert intent is not None and state.ledger is not None
     if intent.attempt != head.attempt or not _has_active_fences(state, head):
         return _hold("phase_intent_prefix_unproved")
-    if not _phase_intent_proved(state, evidence):
+    proofs = ()
+    if _written_selection(intent):
+        proofs = _written_selection_proofs(state, evidence, _history(state.ledger), intent)
+        proved = bool(proofs)
+    else:
+        proved = _phase_intent_proved(state, evidence)
+    if not proved:
         return _hold("phase_intent_revalidation_required")
     return _continue(state, "append_phase_intent", replace(
-        state, ledger=Ledger((*state.ledger.records, intent), intent.digest)))
+        state, ledger=Ledger((*state.ledger.records, intent), intent.digest)), selection_proofs=proofs)
 
 
 def _enrollment(state: State, evidence: Evidence | None) -> Decision | None:
@@ -1182,13 +1255,21 @@ def _projection(state: State, history: History, head: Record,
             return _hold("phase_fence_missing_or_stale")
         if release and not _has(state, evidence, Check.RELEASE, allocation=release_aid):
             return _hold("release_revalidation_required")
-        if head.kind == Phase.SELECTED and not _has(state, evidence, Check(head.data[0])):
+        proofs = ()
+        if _written_selection(head):
+            if container.phase_intent != head:
+                return _hold("phase_intent_prefix_unproved")
+            proofs = _written_selection_proofs(state, evidence, history, head)
+            if not proofs:
+                return _hold("selection_revalidation_required")
+        elif head.kind == Phase.SELECTED and not _has(state, evidence, Check(head.data[0])):
             return _hold("selection_revalidation_required")
         if head.kind == Phase.STARTED and not _has(state, evidence, Check.IMAGE):
             return _hold("image_revalidation_required")
         remaining_intent = None if container.phase_intent == head else container.phase_intent
         return _continue(state, "project_" + head.kind + "_authority", replace(
-            state, container=replace(container, authority=head.digest, phase_intent=remaining_intent)))
+            state, container=replace(container, authority=head.digest, phase_intent=remaining_intent)),
+            selection_proofs=proofs)
     if container.authority != head.digest:
         return _hold("phase_authority_missing_or_stale")
     if release:
@@ -1694,7 +1775,8 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
     incident = _taint_incident(state, role, number) if check == Check.DISPOSE else ""
     release_aid = (_aid(_selected_binding(history))
                    if action == Action.RELEASE and history.fact(Phase.SELECTED) else None)
-    _require(check is None or _has(state, evidence, check, role, number, incident, allocation=release_aid),
+    _require(check in (None, Check.FORWARD, Check.CORRECTED)
+             or _has(state, evidence, check, role, number, incident, allocation=release_aid),
              "current_proof_required")
     if action == Action.AUTHORIZE:
         _require(state.enrollment is None and not state.ledger.records and _host_ready(state)
@@ -1892,9 +1974,14 @@ def _begin(state: State, action: Action, evidence: Evidence | None,
                  and state.container.retained_intent == (attempt if corrected else None),
                  "selection_or_retained_intent_conflict")
         assert check is not None
+        selected_role = "stage" if corrected else "live"
+        scope = (_selection_scope(history, check, selected_role, attempt, head.digest)
+                 if action != Action.ABANDON else None)
+        _require(action == Action.ABANDON or scope is not None, "migration_result_unproved")
+        proof = _proof(state, evidence, check, selection=scope)
+        _require(action == Action.ABANDON or bool(proof), "current_proof_required")
         return _publish_phase_intent(state, Phase.SELECTED, attempt, check.value,
-                                     "stage" if corrected else "live", head.digest,
-                                     _proof(state, evidence, check))
+                                     selected_role, head.digest, proof)
     if action in _ROLE_ACTIONS:
         return _begin_retirement(state, history, _slot(state, role), bound.get(role), action, evidence)
     if action == Action.RETIRE_IMAGE:

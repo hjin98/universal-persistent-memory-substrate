@@ -1384,6 +1384,16 @@ class OwnerTool(unittest.TestCase):
         # The model-only attempt now has a pinned target with no write.
         state = fixture.observe_trace(state, None, "no target write")
         state = fixture.settle(state)
+        # Use the same fixture pins for a separate, model-only written selection.
+        written = state
+        for action in (p.Action.INVENTORY, p.Action.READER, p.Action.IMAGE, p.Action.START, p.Action.WRITE):
+            written = fixture.settle(fixture.act(written, action))
+        raw = fixture.append_decision(written, p.Action.FORWARD)
+        projection = fixture.classify(raw).step
+        self.assertEqual(projection.operation, p.Operation.PROJECT_SELECTED_AUTHORITY)
+        with self.assertRaisesRegex(p.Refused, "selection_revalidation_required"):
+            p.apply(raw, projection, actor=p.Actor.SUPERVISOR, evidence=fixture.evidence(raw, omit=p.Check.FORWARD))
+        self.assertFalse(fixture.serves(fixture.settle(raw)))
         state = fixture.settle(fixture.act(state, p.Action.ABANDON))
         verify = role("verify")
         state = fixture.settle(fixture.act(state, p.Action.REMOVE_PATHS, verify))
