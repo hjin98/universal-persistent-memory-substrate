@@ -611,10 +611,13 @@ This index lists the coordination records in `workplans/`. It routes to the docu
 | `UPMS_Gate_B_0_22_and_Round_5_Disposition_2026-12-16.md` | Disposition (Claude) | Proposed OD-6 (inode generation required; residual alias accepted); Codex round 6. |
 | `UPMS_Gate_B_Round_6_Evidence_2026-12-16.md` | D4 Gate B implementation evidence (Codex) | Round 6: required inode generation (OD-6 proposal); selected-allocation release binding; crash recovery before nonce intent; owner tool revision 7. |
 | `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_6_2026-12-16.md` | Generated table | Round 6 reachable states with classification and continuation. |
-| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_23_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 6; required inode generation with OD-6 to the owner; selected-allocation release binding; seven bounded items in §B9. Under review. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_23_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 6; required inode generation with OD-6 to the owner; selected-allocation release binding; seven bounded items in §B9. Superseded by 0.24. |
 | `UPMS_Migration_Contract_0_23_Gate_B_Sol_Review_2026-12-16.md` | Cross-family review (GPT-6.2 Sol) | 0.23: NO-PASS on text only (OD-6 dependence, registration boundaries, readiness for projection, retirement vocabulary). |
 | `UPMS_Gate_B_Round_6_Claude_Review_2026-12-16.md` | Cross-family review (Claude) | Round 6: model PASS on safety (scratch-role terminal escapable; post-intent hold); owner tool revision 7 PASS. |
 | `UPMS_Gate_B_0_23_and_Round_6_Disposition_2026-12-16.md` | Disposition (Claude) | Proposed OD-7; small Codex round 7; 0.24 text repairs. |
+| `UPMS_Gate_B_Round_7_Evidence_2026-12-16.md` | D4 Gate B implementation evidence (Codex) | Round 7: recoverable scratch-role descriptor loss; OD-7 continuation flag (default hold); empty re-registration set after release; owner-disposition projection before readiness. |
+| `UPMS_Gate_B_Protocol_Model_Reachable_States_Round_7_2026-12-16.md` | Generated table | Round 7 reachable states with classification and continuation. |
+| `UPMS_Slice_1a_Core_Migration_Serving_Contract_Proposal_0_24_Gate_B_Allocations.md` | D4 amendment proposal (Claude) | Binds round 7; repairs the 0.23 text findings; OD-6 and OD-7 to the owner. Under review. |
 | `UPMS_Increment_16c_Peer_And_Private_Migration_Evidence_2026-12-16.md` | Bounded qualification evidence | Actual peer reads across the exact predecessor and image load, followed by isolated migration 45, backend interruption, rollback and retry. |
 
 Not in this repository, although the review packages cite them: candidate 3, the candidate 2 cross-review, the candidate 3 interim review and its sub-reports A, B and C.
