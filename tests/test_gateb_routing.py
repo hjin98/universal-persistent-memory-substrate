@@ -321,8 +321,8 @@ class ProductionRouting(unittest.TestCase):
         self.assertEqual(observed, tuple(path.read_bytes() if path.exists() else None for path in
                                          (self.tree.marker_path, self.tree.manifest_path, self.ledger)))
 
-    def _ordinary(self):
-        with self.entry.admit(self.cfg):
+    def _ordinary(self, cfg=None, **scope):
+        with self.entry.admit(cfg if cfg is not None else self.cfg, **scope):
             self.fail("ordinary entry crossed the first effect")
 
     def _ready_held(self, reason):
@@ -478,6 +478,17 @@ class ProductionRouting(unittest.TestCase):
         host_fixture.Path(cfg.socket).unlink()
         with restore_command._restore_work(cfg, False, distinct=True) as work:
             self.assertEqual(host_fixture.Path(work).parent, disjoint)
+            self._hold("instance_running", lambda: daemon.runtime_acquisition(cfg).__enter__())
+            with restore_command.restore_lease(cfg):
+                pass
+            for suffix in (".cutover", ".lease"):
+                lock = host_fixture.Path(cfg.socket + suffix)
+                previous = lock.with_suffix(".previous")
+                lock.rename(previous)
+                try:
+                    self._hold("runtime_directory", lambda: restore_command.restore_lease(cfg).__enter__())
+                finally:
+                    previous.rename(lock)
         self.assertFalse(host_fixture.Path(work).exists())
 
     def test_W12_restore_gate_precedes_sweeps_and_work_roots(self):
@@ -524,6 +535,364 @@ class ProductionRouting(unittest.TestCase):
               patch.object(restore_command, "sweep_test_jobs", side_effect=AssertionError("swept jobs"))):
             self.assertEqual(daemon.main(["--config", "fixture"]), 0)
         self.assertTrue(attached.call_args.kwargs["postgres_running"])
+
+    def _owner_exclusion(self):
+        return locks.acquire(self.root, actor="O", mode="exclusive", blocking=False, fixture=True)
+
+    def test_W12_E05_E07_E20_enrolled_serving_reuses_startup_acquisitions(self):
+        from concurrent.futures import Future
+        from contextlib import nullcontext, redirect_stderr
+        from io import BytesIO, StringIO
+        from unittest.mock import Mock
+        from upms import cli, daemon, restore_command, upgrade, worker
+
+        self._enrolled_ledger()
+        cfg = self.cfg
+        cfg.socket = str(host_fixture.Path(cfg.socket).with_name("upmsd.sock"))
+        cfg.objects = str(self.root / "objects")
+        cfg.worker_conninfo = lambda: "fixture"
+        disk = Mock()
+        inst = SimpleNamespace(cfg=cfg, fenced=daemon.threading.Event(), committer=SimpleNamespace(disk=disk),
+                               replica=None, purge=None, archives=None, restore_pending=None,
+                               configuration_applied=Mock(return_value=True), require_serving=Mock(),
+                               core_conninfo="fixture", start=Mock(), close=Mock())
+        lane_worker = Mock()
+        restore_args = restore_command.argparse.Namespace(
+            kit=None, replica_log=None, source=None, kms=None, mirror=None, credentials_from=None)
+
+        def attach():
+            with self.assertRaises(BlockingIOError), self._owner_exclusion():
+                self.fail("owner entered during attach")
+            # Instance.start has path-only admissions on its committer.
+            with self.entry.admit(extra=(host_fixture.Path(cfg.data_dir) / "archive-staging",)):
+                pass
+
+        inst.start.side_effect = attach
+
+        def serve(server):
+            with self._owner_exclusion():
+                pass
+            for suffix in (".cutover", ".lease"):
+                self._hold("instance_running", lambda: daemon.runtime_acquisition(cfg, suffix=suffix).__enter__())
+            self._hold("instance_running", lambda: upgrade.upgrade(cfg))
+            self._hold("instance_running", lambda: cli._restore_job("fixture", restore_args))
+            with redirect_stderr(StringIO()) as diagnostics:
+                self.assertEqual(restore_command.main(cfg, ["--test"]), 1)
+            self.assertIn("instance_running", diagnostics.getvalue())
+            self._hold("instance_running", lambda: cli.init(
+                data_dir=cfg.data_dir, config_dir=cfg.owner_dir, runtime_dir=str(host_fixture.Path(cfg.socket).parent),
+                pg_bin="fixture"))
+
+            def handle(frame):
+                with self.assertRaises(BlockingIOError), self._owner_exclusion():
+                    self.fail("owner entered during dispatch")
+                return {"result": frame["op"]}
+
+            def call_rpc():
+                return server.dispatch(SimpleNamespace(handle=handle), {"id": 1, "op": "status"})
+
+            def in_thread(operation):
+                result = Future()
+
+                def run():
+                    try:
+                        result.set_result(operation())
+                    except BaseException as error:
+                        result.set_exception(error)
+
+                thread = start_thread(run)
+                try:
+                    return result.result(timeout=5)
+                finally:
+                    thread.join(5)
+
+            self.assertEqual(in_thread(call_rpc), {"result": "status"})
+            with patch.object(daemon.Connection, "_admitted_hello", return_value={"transmitter": "cli"}):
+                self.assertEqual(in_thread(lambda: daemon.Connection(server, None).hello({})),
+                                 {"transmitter": "cli"})
+
+            def hello_with_owner_change(_):
+                put(self.switch, "disabled\n")
+                return {"transmitter": "cli"}
+
+            conn = SimpleNamespace(hello=hello_with_owner_change, transmitter_name="cli", owner=None, process=None)
+            server.host_checks.has_notices.return_value = True
+            stream = BytesIO()
+            with patch.object(daemon.reads, "read_snapshot") as snapshot:
+                in_thread(lambda: server.serve(conn, BytesIO(b'{"op":"hello"}\n'), stream))
+                snapshot.assert_not_called()
+            self.assertEqual(stream.getvalue().strip(), b'{"error":"unauthenticated"}')
+            put(self.switch, "enabled\n")
+            client = Mock()
+            client.call.return_value = {"work": [{"scope": "fixture", "mode": "append"}]}
+            with (patch.object(worker, "IndexClient", return_value=nullcontext(client)),
+                  patch.object(worker, "Worker", return_value=lane_worker)):
+                self.assertTrue(in_thread(lambda: worker._serve_lane(cfg, "ordinary")))
+            lane_worker.run_scheduled.assert_called_once_with(scope="fixture", mode="append", lane="ordinary")
+            with patch.object(daemon, "_start_thread") as threads:
+                server.start_workers()
+                threads.assert_any_call(server._expire_staging)
+                server.restore_opened({"state": "open"})
+            inst.configuration_applied.assert_called()
+            with patch.object(server, "_stop", Mock(wait=Mock(side_effect=(False, True)))):
+                self.assertIsNone(in_thread(server._watch_serving))
+            inst.require_serving.assert_called_once_with(registry=False)
+
+        start_thread = daemon._start_thread
+        with (patch.object(daemon.config, "load", return_value=cfg),
+              patch.object(daemon, "disable_dumps"),
+              patch.object(daemon, "_enrolled_postmaster", return_value=True),
+              patch.object(daemon, "Instance", return_value=inst),
+              patch.object(daemon.Daemon, "bind", autospec=True),
+              patch.object(daemon.Daemon, "serve_forever", autospec=True, side_effect=serve),
+              patch.object(daemon.hostcheck, "HostChecks"), patch("signal.signal"),
+              patch.object(restore_command, "sweep_staging", side_effect=AssertionError("legacy sweep")),
+              patch.object(self.entry, "observe_inventory", wraps=self.entry.observe_inventory) as inventory):
+            self.assertEqual(daemon.main(["--config", "fixture"]), 0)
+        self.assertGreaterEqual(inventory.call_count, 16)
+        cutover, lease = inventory.call_args_list[0].args[3:5]
+        for call in inventory.call_args_list:
+            self.assertIs(call.args[3], cutover)
+            self.assertIs(call.args[4], lease)
+        with (self._owner_exclusion(), daemon.runtime_acquisition(cfg, suffix=".cutover"),
+              daemon.runtime_acquisition(cfg)):
+            pass
+
+    def test_W12_legacy_daemon_lifecycle_is_held_only_during_use(self):
+        from unittest.mock import Mock
+        from upms import daemon
+
+        self._line(None)
+        cfg = self.cfg
+        inst = Mock(cfg=cfg, fenced=daemon.threading.Event())
+
+        acquire = daemon.runtime_acquisition
+
+        def acquire_after_route(cfg, **kwargs):
+            with self._owner_exclusion():
+                return acquire(cfg, **kwargs)
+
+        def serve(server):
+            with self._owner_exclusion(), acquire(cfg, suffix=".cutover"):
+                pass
+            self._hold("instance_running", lambda: acquire(cfg).__enter__())
+
+            def handle(_):
+                with self.assertRaises(BlockingIOError), self._owner_exclusion():
+                    self.fail("owner entered during dispatch")
+                return {"result": "admitted"}
+
+            result = server.dispatch(SimpleNamespace(handle=handle), {"id": 1, "op": "status"})
+            self.assertEqual(result, {"result": "admitted"})
+            with self._owner_exclusion():
+                pass
+
+        with (patch.object(daemon.config, "load", return_value=cfg), patch.object(daemon, "disable_dumps"),
+              patch.object(daemon, "runtime_acquisition", side_effect=acquire_after_route),
+              patch.object(daemon, "_service_cluster_running", return_value=True),
+              patch.object(daemon, "Instance", return_value=inst), patch.object(daemon.hostcheck, "HostChecks"),
+              patch.object(daemon.Daemon, "bind", autospec=True), patch("signal.signal"),
+              patch.object(daemon.Daemon, "serve_forever", autospec=True, side_effect=serve)):
+            self.assertEqual(daemon.main(["--config", "fixture"]), 0)
+
+    def test_W12_direct_enrolled_processes_take_both_endpoint_locks(self):
+        from upms import cli, daemon, restore_command, upgrade
+
+        self._enrolled_ledger()
+        cfg = self.cfg
+        cfg.socket = str(host_fixture.Path(cfg.socket).with_name("upmsd.sock"))
+        args = SimpleNamespace(kit=None, replica_log=None, source=None, kms=None, mirror=None, credentials_from=None)
+
+        def init(runtime):
+            return cli.init(data_dir=cfg.data_dir, config_dir=cfg.owner_dir, runtime_dir=str(runtime),
+                            pg_bin="fixture")
+
+        def child_restore():
+            with restore_command._restore_work(cfg, True):
+                self.fail("restore reached its work directory")
+
+        with (patch.object(cli.config, "load", return_value=cfg),
+              patch.object(cli, "_spawn_restore_job", side_effect=AssertionError("spawned restore")),
+              patch.object(cli, "_initialize", side_effect=AssertionError("initialized instance")),
+              daemon.runtime_acquisition(cfg)):
+            for direct in (lambda: upgrade.upgrade(cfg), lambda: cli._restore_job("fixture", args),
+                           child_restore, lambda: init(host_fixture.Path(cfg.socket).parent)):
+                with patch.object(daemon, "runtime_acquisition", wraps=daemon.runtime_acquisition) as acquire:
+                    self._hold("instance_running", direct)
+                self.assertEqual([call.kwargs.get("suffix", ".lease") for call in acquire.call_args_list],
+                                 [".cutover", ".lease"])
+                # Acquiring cutover succeeded and was unwound when the lease refused.
+                with daemon.runtime_acquisition(cfg, suffix=".cutover"):
+                    pass
+        missing = self.root / "fresh-runtime"
+        self._hold("protected_transaction_held_by_b0d", lambda: init(missing))
+        self.assertFalse(missing.exists())
+
+    def test_RPC_only_cli_uses_daemon_admission(self):
+        from contextlib import nullcontext, redirect_stdout
+        from io import StringIO
+        from unittest.mock import Mock
+        from upms import cli
+
+        client = Mock(hello={})
+        client.call.return_value = {"state": "serving"}
+        with (patch.object(cli.config, "load", return_value=self.cfg), patch.object(cli, "disable_dumps"),
+              patch.object(cli, "_client", return_value=nullcontext(client)), redirect_stdout(StringIO()) as out,
+              patch.object(self.entry, "admit", side_effect=AssertionError("CLI attempted local admission"))):
+            self.assertEqual(cli.main(["--config", str(self.root / "fixture.toml"), "status"]), 0)
+        self.assertIn('"state": "serving"', out.getvalue())
+        client.call.assert_called_once_with("status")
+
+    def test_W12_enrolled_ordinary_requires_held_tokens_and_exact_live_directory(self):
+        from upms import daemon
+
+        self._enrolled_ledger()
+        with (daemon.runtime_acquisition(self.cfg, suffix=".cutover") as cutover,
+              daemon.runtime_acquisition(self.cfg) as lease):
+            tokens = cutover, lease
+            with self.entry.admit(self.cfg, endpoint_locks=tokens):
+                pass
+            different = self.live.with_name("stage")
+            self.assertEqual(different.stat().st_dev, self.live.stat().st_dev)
+            cfg = SimpleNamespace(**(vars(self.cfg) | {"pg_data": str(different)}))
+
+            def ordinary():
+                with self.entry.admit(cfg, endpoint_locks=tokens):
+                    self.fail("ordinary use reached a different directory on the instance filesystem")
+
+            self._hold("target_allocation_unproved", ordinary)
+        self._hold("target_allocation_unproved", lambda: self._ordinary(endpoint_locks=tokens))
+
+    def test_W12_retirement_request_holds_before_ordinary_effect(self):
+        from upms import daemon
+
+        self._enrolled_ledger()
+        requests = self.root / ".local/state/upms/retire-requests"
+        requests.mkdir(parents=True, mode=0o700)
+        request = put(requests / "candidate.tsv", "fixture\n")
+        with (daemon.runtime_acquisition(self.cfg, suffix=".cutover") as cutover,
+              daemon.runtime_acquisition(self.cfg) as lease):
+            self._hold("protected_transaction_held_by_b0d", lambda: self._ordinary(endpoint_locks=(cutover, lease)))
+        self.assertEqual(request.read_text(), "fixture\n")
+
+    def test_W12_E10_archive_busy_fresh_target_holds_before_stop_live(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from upms import daemon, restore_command
+
+        data = self.root / "fresh"
+        cfg = SimpleNamespace(**(vars(self.cfg) | {"data_dir": str(data), "pg_data": str(data / "pg")}))
+        args = SimpleNamespace(test=False, archive="fixture")
+        source = SimpleNamespace(manifest={"tenant_id": cfg.tenant, "archive_id": "fixture", "cut": 0,
+                                          "cut_at": "2026-12-18T00:00:00+00:00",
+                                          "created_at": "2026-12-18T00:00:00+00:00"})
+        self.assertFalse(data.exists())
+        with (daemon.runtime_acquisition(cfg),
+              patch.object(restore_command, "_read_kit", return_value=object()),
+              patch.object(restore_command, "_archive_source", return_value=source),
+              patch.object(restore_command, "_approved", return_value=True),
+              patch.object(restore_command, "_stop_live", side_effect=AssertionError("stopped live")),
+              redirect_stdout(StringIO())):
+            self._hold("distinct_target_unproved", lambda: restore_command._run_archive(
+                cfg, args, self.root, lambda _: None))
+        self.assertFalse(data.exists())
+
+    def test_enrolled_postmaster_requires_pidfile_socket_and_cwd(self):
+        import subprocess
+        import sys
+        from upms import daemon
+
+        path = self.live / "postmaster.pid"
+        self.assertFalse(daemon._enrolled_postmaster(self.cfg))
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                 cwd=self.live, stdin=subprocess.PIPE)
+        try:
+            socket_dir = self.cfg.pg_socket_dir
+
+            def contents(pid, socket=socket_dir):
+                return f"{pid}\n{self.live}\n0\n5432\n{socket}\n"
+
+            for reason, pid, socket in (("stale PID", 2**31 - 1, socket_dir),
+                                        ("wrong socket", child.pid, socket_dir + "-other"),
+                                        ("wrong cwd", os.getpid(), socket_dir)):
+                with self.subTest(reason=reason):
+                    put(path, contents(pid, socket))
+                    self._hold("target_allocation_unproved", lambda: daemon._enrolled_postmaster(self.cfg))
+            put(path, contents(child.pid))
+            self.assertTrue(daemon._enrolled_postmaster(self.cfg))
+            path.rename(path.with_name("pid-target"))
+            path.symlink_to("pid-target")
+            self._hold("target_allocation_unproved", lambda: daemon._enrolled_postmaster(self.cfg))
+        finally:
+            child.communicate(timeout=5)
+
+    def test_W12_refused_final_archive_still_closes_and_aborts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Lock
+        from unittest.mock import Mock
+        from upms import archive_ops, daemon
+
+        self._enrolled_ledger()
+        archives = archive_ops.ArchiveOperations.__new__(archive_ops.ArchiveOperations)
+        archives.instance = SimpleNamespace(cfg=self.cfg)
+        archives.closing = Event()
+        archives.cancelled = Event()
+        archives.transfer = Mock()
+        archives.busy = Lock()
+        archives.writer = Mock()
+        archives.log = Mock()
+        archives._record_timeout = Mock(side_effect=AssertionError("recorded timeout without admission"))
+        seen = []
+        admit = self.entry.admit
+
+        def observe(cfg, transaction, **scope):
+            seen.append(self.entry.endpoint_locks_for(cfg))
+            return admit(cfg, transaction, **scope)
+
+        with (daemon.runtime_acquisition(self.cfg, suffix=".cutover") as cutover,
+              daemon.runtime_acquisition(self.cfg) as lease,
+              self.entry.endpoint_scope(self.cfg, (cutover, lease))):
+            with patch.object(self.entry, "admit", side_effect=observe):
+                archives.orderly_shutdown(timeout=3)
+            self.assertEqual(seen, [(cutover, lease)])
+            self._hold("protected_transaction_held_by_b0d", lambda: archives.orderly_shutdown(timeout=0))
+        with ThreadPoolExecutor(max_workers=1) as worker, self._owner_exclusion():
+            worker.submit(archives.orderly_shutdown, timeout=1).result(timeout=3)
+            self._hold("target_allocation_unproved",
+                       lambda: worker.submit(archives.orderly_shutdown, timeout=0).result(timeout=3))
+        self.assertTrue(archives.closing.is_set())
+        self.assertTrue(archives.cancelled.is_set())
+        self.assertGreaterEqual(archives.transfer.abort.call_count, 4)
+        archives.writer.assert_not_called()
+        archives._record_timeout.assert_not_called()
+        self.assertEqual(archives.log.call_count, 2)
+        archives.log.assert_called_with("shutdown_archive", kind="UpmsError")
+
+    def test_W12_disk_monitor_retries_until_admitted(self):
+        from unittest.mock import Mock
+        from upms import daemon
+
+        self._enrolled_ledger()
+        put(self.switch, "disabled\n")
+        disk = Mock()
+        disk.status.return_value = {"state": "available"}
+        stop = Mock()
+        stop.is_set.side_effect = (False, False, True)
+
+        def wait(_):
+            if stop.wait.call_count == 1:
+                disk.refresh.assert_not_called()
+                put(self.switch, "enabled\n")
+
+        stop.wait.side_effect = wait
+        inst = SimpleNamespace(cfg=self.cfg, committer=SimpleNamespace(disk=disk))
+        with (daemon.runtime_acquisition(self.cfg, suffix=".cutover") as cutover,
+              daemon.runtime_acquisition(self.cfg) as lease,
+              self.entry.endpoint_scope(self.cfg, (cutover, lease)), patch.object(daemon, "_log") as log):
+            daemon.Daemon._monitor_disk(SimpleNamespace(instance=inst, _stop=stop))
+        disk.refresh.assert_called_once_with()
+        log.assert_any_call("disk_refresh_retry", kind="UpmsError")
+        self.assertEqual(stop.wait.call_count, 2)
 
     def test_W12_early_admission_keeps_effects_out_of_real_entries(self):
         from upms import archive_ops, backup, backup_worker, cli, daemon, deletion, keys, physical_restore

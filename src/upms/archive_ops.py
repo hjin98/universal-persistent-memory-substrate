@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 from datetime import timedelta
 from time import monotonic
 
@@ -388,7 +389,6 @@ class ArchiveOperations:
             self.rotate(scope, due_only=True)
         keys.reclaim_scope_wrappers(inst.committer)
 
-    @gateb_entry.guarded(lambda self, *args, **kwargs: self.instance.cfg, gateb_entry.Transaction.LAUNCH)
     def orderly_shutdown(self, timeout=None):
         """Keep the listener live during the final archive, and bound the wait."""
         self.closing.set()
@@ -410,14 +410,15 @@ class ArchiveOperations:
                     missed.set()
                     return
                 try:
-                    self.deadline = deadline
-                    self.cancelled.clear()
-                    active_writer = self.writer()
-                    with active_writer._conn() as conn:
-                        cfg = backup.current_config(conn, active_writer.tenant_id)
-                    if cfg and cfg["targets"]:
-                        self.hook("shutdown.before_archive")
-                        active_writer.run()
+                    with gateb_entry.admit(self.instance.cfg, gateb_entry.Transaction.LAUNCH, blocking=False):
+                        self.deadline = deadline
+                        self.cancelled.clear()
+                        active_writer = self.writer()
+                        with active_writer._conn() as conn:
+                            cfg = backup.current_config(conn, active_writer.tenant_id)
+                        if cfg and cfg["targets"]:
+                            self.hook("shutdown.before_archive")
+                            active_writer.run()
                 finally:
                     self.busy.release()
             except Cancelled:
@@ -427,14 +428,15 @@ class ArchiveOperations:
             finally:
                 finished.set()
 
-        threading.Thread(target=final_archive, daemon=True).start()
+        threading.Thread(target=copy_context().run, args=(final_archive,), daemon=True).start()
         finished.wait(max(0, deadline - monotonic()))
         if not finished.is_set() or missed.is_set():
             self.cancelled.set()
             transfer = self.transfer
             if transfer is not None:
                 transfer.abort()
-            self._record_timeout(active_writer)
+            with gateb_entry.admit(self.instance.cfg, gateb_entry.Transaction.LAUNCH, blocking=False):
+                self._record_timeout(active_writer)
 
     def _record_timeout(self, active_writer):
         writer = self.writer(controlled=False)

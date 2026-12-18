@@ -21,7 +21,7 @@ import time
 
 import psycopg
 
-from . import archive, backup, backup_worker, credentials, crypto, delivery, gateb_entry, recovery_log, restore
+from . import archive, backup, backup_worker, credentials, crypto, delivery, gateb_entry, gateb_lock, recovery_log, restore
 from .client import Client
 from .errors import UpmsError, restore_diagnostic
 from .ids import is_id, new_id
@@ -743,7 +743,7 @@ def _run_archive(cfg, args, work, hook):
             if Path(cfg.data_dir).is_symlink() or _retired(Path(cfg.data_dir)) is not None:
                 raise UpmsError("restore_incomplete", reason="retained_replacement")
             try:
-                stack.enter_context(runtime_lock(cfg))
+                stack.enter_context(restore_lease(cfg))
                 guard = None
             except UpmsError as error:
                 if error.fields.get("reason") != "instance_running":
@@ -846,12 +846,30 @@ def _test_work(cfg):
 
 
 @contextlib.contextmanager
+def restore_lease(cfg):
+    from .daemon import runtime_lock
+
+    acquisitions = gateb_entry.endpoint_locks_for(cfg)
+    if acquisitions is None:
+        with runtime_lock(cfg):
+            yield
+    else:
+        try:
+            for acquisition in acquisitions:
+                acquisition.check()
+        except (OSError, gateb_lock.LockUnavailable):
+            raise UpmsError("forbidden", reason="runtime_directory") from None
+        yield
+
+
+@contextlib.contextmanager
 def _restore_work(cfg, scratch, *, distinct=False, transaction=gateb_entry.Transaction.LAUNCH, extra=()):
     from .daemon import require_no_launch_record, runtime_lock
 
     if scratch:
         with contextlib.ExitStack() as job:
-            job.enter_context(gateb_entry.admit(cfg, transaction, extra=(_test_root(Path(cfg.data_dir)), *extra)))
+            job.enter_context(gateb_entry.admit_direct(cfg, transaction,
+                                                       extra=(_test_root(Path(cfg.data_dir)), *extra)))
             with runtime_lock(cfg, suffix=".cutover"):
                 require_no_launch_record(cfg, allow_missing_directory=True)
                 work = job.enter_context(_test_work(cfg))
@@ -862,13 +880,10 @@ def _restore_work(cfg, scratch, *, distinct=False, transaction=gateb_entry.Trans
     # A journal cannot appear between ordinary admission and replacement.
     data = Path(cfg.data_dir)
     distinct = distinct and not os.path.lexists(data)
-    with (gateb_entry.admit(cfg, transaction, distinct=distinct, extra=(data.parent, *extra)) as enrolled_host,
-          runtime_lock(cfg, suffix=".cutover")):
-        if distinct and enrolled_host:
-            # Verify an idle endpoint before housekeeping. The cutover
-            # remains held through the restore's actual lease acquisition.
-            with runtime_lock(cfg):
-                pass
+    with contextlib.ExitStack() as held:
+        held.enter_context(gateb_entry.admit_direct(cfg, transaction, distinct=distinct, extra=(data.parent, *extra)))
+        if gateb_entry.endpoint_locks_for(cfg) is None:
+            held.enter_context(runtime_lock(cfg, suffix=".cutover"))
         require_no_launch_record(cfg, allow_missing_directory=True)
         sweep_staging(cfg)
         with tempfile.TemporaryDirectory(prefix=f".{data.name}.restore-work-", dir=data.parent) as work:

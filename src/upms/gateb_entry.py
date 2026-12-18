@@ -1,6 +1,7 @@
 """Shared Gate B routing for supervisor entry points."""
 
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
@@ -22,6 +23,29 @@ _PROJECTIONS = frozenset({
     model.Operation.PROJECT_PREPARED_JOURNAL, model.Operation.PROJECT_PREPARED_AUTHORITY,
     model.Operation.INSTALL_STAGE_FENCE, model.Operation.SETTLE_PREPARED,
 })
+
+_endpoint_scope = ContextVar("gate_b_endpoint_scope", default=None)
+
+
+@contextmanager
+def endpoint_scope(cfg, acquisitions):
+    """Pass the serving endpoint's acquisitions to nested admissions."""
+    token = _endpoint_scope.set((cfg, acquisitions))
+    try:
+        yield
+    finally:
+        _endpoint_scope.reset(token)
+
+
+def endpoint_locks_for(cfg, extra=()):
+    scope = _endpoint_scope.get()
+    if scope is not None:
+        serving, acquisitions = scope
+        if (cfg is not None and cfg.socket == serving.socket
+                or cfg is None and any(Path(path).resolve().is_relative_to(Path(serving.data_dir).resolve())
+                                       for path in extra)):
+            return acquisitions
+    return None
 
 
 def refusal(reason):
@@ -92,6 +116,14 @@ def _idle_paths(cfg):
         return not any(name.startswith(".s.PGSQL.") for name in os.listdir(endpoint))
     finally:
         os.close(endpoint)
+
+
+def _require_distinct(cfg, entry):
+    try:
+        if entry is not None or not _idle_paths(cfg):
+            raise refusal("distinct_target_unproved")
+    except OSError:
+        raise refusal("target_allocation_unproved") from None
 
 
 def _classify(paths, targets, lock, stack):
@@ -265,7 +297,7 @@ class _Entry:
 
 
 @contextmanager
-def route(cfg=None, *, extra=(), endpoint_locks=None, distinct=False, require_existing=False):
+def route(cfg=None, *, extra=(), endpoint_locks=None, distinct=False, require_existing=False, blocking=True):
     """Keep the installed lifecycle acquisition through the caller's effect."""
     paths = _paths()
     root = paths.run.parent
@@ -277,7 +309,8 @@ def route(cfg=None, *, extra=(), endpoint_locks=None, distinct=False, require_ex
                 entry, enrolled_host = None, False
             else:
                 lock = stack.enter_context(locks.acquire(
-                    root, actor="S", verifier=lambda actor, marker: host._verify_readiness(paths, actor, marker)))
+                    root, actor="S", blocking=blocking,
+                    verifier=lambda actor, marker: host._verify_readiness(paths, actor, marker)))
                 owner = _read_owner(lock, paths)
                 enrolled_host = owner is not None and owner.manifest.enrollment is not None
                 if owner is not None and not enrolled_host:
@@ -292,9 +325,13 @@ def route(cfg=None, *, extra=(), endpoint_locks=None, distinct=False, require_ex
                     if _classify(paths, _targets(cfg, extra), lock, stack):
                         if not locks.read_gate_b_switch(lock):
                             raise refusal("gate_b_enablement_closed")
+                        if endpoint_locks is None:
+                            endpoint_locks = endpoint_locks_for(cfg, extra)
+                            if cfg is None and endpoint_locks is not None:
+                                cfg = _endpoint_scope.get()[0]
                         entry = _Entry(cfg, paths, lock, owner, stack, endpoint_locks)
-                    if distinct and (entry is not None or not _idle_paths(cfg)):
-                        raise refusal("distinct_target_unproved")
+                    if distinct:
+                        _require_distinct(cfg, entry)
         except model.Refused as error:
             raise refusal(str(error)) from None
         except (OSError, host.HostUnknown, locks.LockUnavailable, RuntimeError, ValueError):
@@ -305,6 +342,28 @@ def route(cfg=None, *, extra=(), endpoint_locks=None, distinct=False, require_ex
 @contextmanager
 def admit(cfg=None, transaction=Transaction.IN_PROCESS, **scope):
     with route(cfg, **scope) as (entry, enrolled_host):
+        if entry is not None:
+            entry.ordinary(transaction)
+        yield enrolled_host
+
+
+@contextmanager
+def admit_direct(cfg, transaction, *, extra=(), distinct=False, new_runtime=False):
+    """Admit direct work under endpoint exclusion on an enrolled target."""
+    from .daemon import endpoint_acquisitions
+
+    with ExitStack() as held:
+        entry, enrolled_host = held.enter_context(route(cfg, extra=extra))
+        if entry is not None or distinct and enrolled_host:
+            # Init's fresh runtime directory cannot have a serving endpoint.
+            # Leave its creation to the admitted init path.
+            if not new_runtime or Path(cfg.socket).parent.exists():
+                acquisitions = endpoint_acquisitions(cfg, held)
+                held.enter_context(endpoint_scope(cfg, acquisitions))
+                if entry is not None:
+                    entry.endpoint_locks = acquisitions
+        if distinct and enrolled_host:
+            _require_distinct(cfg, entry)
         if entry is not None:
             entry.ordinary(transaction)
         yield enrolled_host

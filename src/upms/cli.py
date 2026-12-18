@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import psycopg
 
@@ -65,7 +66,9 @@ def init(*, data_dir: str, config_dir: str, runtime_dir: str, pg_bin: str, datab
          allocation_bytes: int = config.DEFAULT_ALLOCATION, embedding_model_dir: str | None = None) -> str:
     """Provision a new instance; returns the configuration file's path."""
     data_dir, config_dir, runtime_dir = (os.path.abspath(p) for p in (data_dir, config_dir, runtime_dir))
-    with gateb_entry.admit(transaction=gateb_entry.Transaction.LAUNCH, extra=(data_dir, config_dir, runtime_dir)):
+    endpoint = SimpleNamespace(data_dir=data_dir, socket=os.path.join(runtime_dir, "upmsd.sock"))
+    with gateb_entry.admit_direct(endpoint, gateb_entry.Transaction.LAUNCH,
+                                 extra=(config_dir, runtime_dir), new_runtime=True):
         return _initialize(data_dir=data_dir, config_dir=config_dir, runtime_dir=runtime_dir, pg_bin=pg_bin,
                            database=database, quota_bytes=quota_bytes, binding=binding,
                            allocation_bytes=allocation_bytes, embedding_model_dir=embedding_model_dir)
@@ -388,7 +391,8 @@ def _restore_job(config_path, args):
 
     cfg = config.load(config_path)
     extra = configured_inputs(args)
-    with gateb_entry.admit(cfg, gateb_entry.Transaction.LAUNCH, extra=extra):
+    with gateb_entry.admit_direct(cfg, gateb_entry.Transaction.LAUNCH, extra=extra):
+        # The child re-admits before its first restore effect, using its own locks.
         return _spawn_restore_job(config_path, args)
 
 
@@ -664,7 +668,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "restore" and a.action in (None, "test"):
             return _restore_job(config_path, a)
-        with gateb_entry.admit(cfg), _client(cfg) as cl:
+        with _client(cfg) as cl:
             greeting = getattr(cl, "hello", None)
             if isinstance(greeting, dict):
                 for finding in greeting.get("hostcheck_notices", []):

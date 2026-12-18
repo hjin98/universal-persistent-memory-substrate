@@ -460,14 +460,7 @@ def take_upgrade_lease(cfg: config.Config, stack: ExitStack) -> int:
 def _gate_b_upgrade(cfg, stack):
     entry, _ = stack.enter_context(gateb_entry.route(cfg))
     if entry is not None:
-        try:
-            cutover = stack.enter_context(daemon.runtime_acquisition(cfg, suffix=".cutover"))
-            lease = stack.enter_context(daemon.runtime_acquisition(cfg))
-        except UpmsError as error:
-            if error.fields.get("reason") != "instance_running":
-                raise
-            raise _refuse("instance_busy") from None
-        entry.endpoint_locks = cutover, lease
+        entry.endpoint_locks = daemon.endpoint_acquisitions(cfg, stack)
     return entry
 
 

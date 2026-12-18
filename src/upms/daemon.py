@@ -67,6 +67,7 @@ import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from dataclasses import dataclass, field
 
@@ -1948,6 +1949,13 @@ OPERATIONS = {
 
 # ------------------------------------------------------------------ the server
 
+def _start_thread(target, *args):
+    # Pass the endpoint acquisitions, never the startup lifecycle route.
+    thread = threading.Thread(target=copy_context().run, args=(target, *args), daemon=True)
+    thread.start()
+    return thread
+
+
 class Daemon:
     def __init__(self, instance: Instance, *, owner_uid: int | None = None) -> None:
         self.instance = instance
@@ -2038,9 +2046,9 @@ class Daemon:
     def serve_forever(self) -> None:
         assert self._listener is not None
         self.host_checks.start()
-        threading.Thread(target=self._watch_serving, daemon=True).start()
-        threading.Thread(target=self._monitor_disk, daemon=True).start()
-        threading.Thread(target=self._monitor_processing, daemon=True).start()
+        _start_thread(self._watch_serving)
+        _start_thread(self._monitor_disk)
+        _start_thread(self._monitor_processing)
         if self.instance.restore_pending is None:
             self.start_workers()
         else:
@@ -2052,7 +2060,7 @@ class Daemon:
                 if self._stop.is_set():
                     break
                 raise
-            threading.Thread(target=self._serve_socket, args=(sock,), daemon=True).start()
+            _start_thread(self._serve_socket, sock)
 
     WATCH_SECONDS = 1.0
 
@@ -2090,21 +2098,21 @@ class Daemon:
     def start_workers(self):
         self.recheck_configuration()
         _log("serving", configured=self._configured)
-        threading.Thread(target=self._expire_staging, daemon=True).start()
-        threading.Thread(target=self._project_hubs, daemon=True).start()
-        threading.Thread(target=self._refresh_segments, daemon=True).start()
-        threading.Thread(target=self._detect_deferred_languages, daemon=True).start()
+        _start_thread(self._expire_staging)
+        _start_thread(self._project_hubs)
+        _start_thread(self._refresh_segments)
+        _start_thread(self._detect_deferred_languages)
         if hasattr(self.instance.committer, "label_model"):
-            threading.Thread(target=self._embed_labels, daemon=True).start()
+            _start_thread(self._embed_labels)
         if self.instance.purge is not None:
-            threading.Thread(target=self._purge_deletions, daemon=True).start()
+            _start_thread(self._purge_deletions)
         if self.instance.archives is not None:
-            threading.Thread(target=self._maintenance, daemon=True).start()
-            threading.Thread(target=self._rotate_keys, daemon=True).start()
+            _start_thread(self._maintenance)
+            _start_thread(self._rotate_keys)
         if self.instance.replica is not None:
-            threading.Thread(target=self._retry_replica, daemon=True).start()
+            _start_thread(self._retry_replica)
             if self.instance.replica.backups is not None:
-                threading.Thread(target=self._replica_backups, daemon=True).start()
+                _start_thread(self._replica_backups)
 
     def _detect_deferred_languages(self):
         from . import deferred_language
@@ -2136,12 +2144,12 @@ class Daemon:
             try:
                 with gateb_entry.admit(self.instance.cfg):
                     self.instance.committer.disk.refresh()
-            except UpmsError:
-                return
-            state = self.instance.committer.disk.status()["state"]
-            if state != prior:
-                _log("disk_admission", state=state)
-                prior = state
+                    state = self.instance.committer.disk.status()["state"]
+                    if state != prior:
+                        _log("disk_admission", state=state)
+                        prior = state
+            except UpmsError as error:
+                _log("disk_refresh_retry", kind=type(error).__name__)
             self._stop.wait(resources.DISK_INTERVAL)
 
     def _monitor_processing(self):
@@ -2255,7 +2263,7 @@ class Daemon:
             finally:
                 self.shutdown()
 
-        threading.Thread(target=finish, daemon=True).start()
+        _start_thread(finish)
 
     def _processing_windows(self, *, partial=False):
         processing = self.processing
@@ -2313,7 +2321,8 @@ class Daemon:
             try:
                 greeting = conn.hello(first)
                 if conn.transmitter_name == "cli" and self.host_checks.has_notices():
-                    with reads.read_snapshot(self.instance.core_conninfo) as snapshot:
+                    with (gateb_entry.admit(self.instance.cfg),
+                          reads.read_snapshot(self.instance.core_conninfo) as snapshot):
                         is_owner = conn.owner == backup._owner(snapshot, self.instance.cfg.tenant)
                     if is_owner and (notices := self.host_checks.take_notices()):
                         greeting["hostcheck_notices"] = notices
@@ -2504,6 +2513,12 @@ def runtime_lock(cfg, *, blocking=False, suffix=".lease"):
         yield fd
 
 
+def endpoint_acquisitions(cfg, stack):
+    cutover = stack.enter_context(runtime_acquisition(cfg, suffix=".cutover"))
+    lease = stack.enter_context(runtime_acquisition(cfg))
+    return cutover, lease
+
+
 def _bootstrap_lock_key(tenant_id: str) -> int:
     # A bootstrap's own advisory lock (class 0x5549 = "UI"), apart from the committer's (0x5550).
     import zlib
@@ -2599,20 +2614,28 @@ def main(argv: list[str] | None = None) -> int:
     from .restore_command import sweep_staging, sweep_test_jobs
 
     try:
-        with ExitStack() as running:
-            with runtime_acquisition(cfg, suffix=".cutover") as cutover:
-                lease = running.enter_context(runtime_acquisition(cfg))
-                entry, _ = running.enter_context(gateb_entry.route(cfg, endpoint_locks=(cutover, lease)))
-                if entry is None:
+        with ExitStack() as cutover_scope, ExitStack() as running, ExitStack() as startup:
+            entry, _ = startup.enter_context(gateb_entry.route(cfg))
+            if entry is None:
+                startup.close()
+            cutover = cutover_scope.enter_context(runtime_acquisition(cfg, suffix=".cutover"))
+            lease = running.enter_context(runtime_acquisition(cfg))
+            if entry is None:
+                with gateb_entry.admit(cfg, gateb_entry.Transaction.LAUNCH):
                     postgres_running = _service_cluster_running(cfg)
-                    sweep_staging(cfg)
-                    sweep_test_jobs(cfg)
-                else:
-                    postgres_running = _enrolled_postmaster(cfg)
-                    entry.ordinary(gateb_entry.Transaction.IN_PROCESS if postgres_running
-                                   else gateb_entry.Transaction.LAUNCH)
-                    require_no_launch_record(cfg)
-            return _run_instance(cfg, args, postgres_running=postgres_running)
+                sweep_staging(cfg)
+                sweep_test_jobs(cfg)
+                cutover_scope.close()
+                startup.enter_context(gateb_entry.admit(
+                    cfg, gateb_entry.Transaction.IN_PROCESS if postgres_running else gateb_entry.Transaction.LAUNCH))
+            else:
+                entry.endpoint_locks = cutover, lease
+                postgres_running = _enrolled_postmaster(cfg)
+                entry.ordinary(gateb_entry.Transaction.IN_PROCESS if postgres_running
+                               else gateb_entry.Transaction.LAUNCH)
+                require_no_launch_record(cfg)
+                running.enter_context(gateb_entry.endpoint_scope(cfg, (cutover, lease)))
+            return _run_instance(cfg, args, postgres_running=postgres_running, startup=startup)
     except (LogError, CopyUnavailable) as error:
         print(f"upmsd: startup_refused code={restore_diagnostic(log_refusal(error))}", file=sys.stderr, flush=True)
         return 3
@@ -2645,7 +2668,7 @@ def _enrolled_postmaster(cfg):
     raise gateb_entry.refusal("target_allocation_unproved")
 
 
-def _run_instance(cfg, args, *, postgres_running):
+def _run_instance(cfg, args, *, postgres_running, startup=None):
     started_pg = False
     try:
         # A cluster this run starts, or tried to start, is asked to stop on every exit: a start
@@ -2698,6 +2721,8 @@ def _run_instance(cfg, args, *, postgres_running):
             inst.committer.disk.require_startup()
             d = Daemon(inst)
             d.bind()
+            if startup is not None:
+                startup.close()
             import signal
 
             def stop(signum, frame):

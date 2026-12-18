@@ -273,7 +273,7 @@ def _inventory(cfg, cut):
 @gateb_entry.guarded(lambda cfg, *args, **kwargs: cfg, gateb_entry.Transaction.LAUNCH,
                     paths=lambda cfg, args, *rest, **kwargs: command.configured_inputs(args) if args is not None else ())
 def run(cfg, args, work, hook):
-    from .daemon import pg_running, runtime_lock
+    from .daemon import pg_running
 
     fault = args.fault_class
     cut_source = args.physical_id is not None
@@ -283,7 +283,7 @@ def run(cfg, args, work, hook):
         raise UpmsError("plan_invalid", reason="replica_recovery_inputs")
     identity = new_id()
     staging = command._published_name(cfg, identity)
-    with runtime_lock(cfg), tempfile.TemporaryDirectory(prefix="ur-") as socket:
+    with command.restore_lease(cfg), tempfile.TemporaryDirectory(prefix="ur-") as socket:
         if command._retired(Path(cfg.data_dir)) is not None:
             raise UpmsError("restore_incomplete", reason="retained_replacement")
         replacing = Path(cfg.data_dir).exists()
