@@ -871,6 +871,12 @@ binding = "conservative"
             self.fail("ordinary admission unexpectedly proceeded")
 
     def test_W12_enrolled_entry_refusals_precede_effects(self):
+        self.check_enrolled_entry_refusals()
+
+    def test_G01_closed_switch_refuses_enrolled_entry_matrix(self):
+        self.check_enrolled_entry_refusals(closed=True)
+
+    def check_enrolled_entry_refusals(self, *, closed=False):
         from upms import archive_ops, backup, backup_worker, deletion, keys, physical_restore
         from upms import purge, replica_backup, restore_command, worker
 
@@ -880,6 +886,20 @@ binding = "conservative"
         for _ in range(4):
             self.command("--reconcile-gate-b")
         self.command("--abandon-prepared", status=3, reason="current_proof_required")
+        if closed:
+            switch = self.owner.public / "gate-b-enable"
+
+            def set_switch(raw):
+                with locks.acquire(self.root, actor="O", mode="exclusive", fixture=True):
+                    switch.write_bytes(raw)
+
+            self.addCleanup(set_switch, switch.read_bytes())
+            set_switch(b"disabled\n")
+        outer = "gate_b_enablement_closed"
+
+        def expected(reason):
+            return outer if closed else reason
+
         before = self.read(), self.owner.manifest.read_bytes()
         calls = set()
 
@@ -925,7 +945,7 @@ binding = "conservative"
                       redirect_stderr(StringIO()) as stderr):
                     self.assertEqual(daemon.main(["--config", str(self.config_file)]), 3)
                     self.assertIn("startup_refused", stderr.getvalue())
-                    self.assertIn((reason,), [call.args for call in refuse.call_args_list])
+                    self.assertIn((expected(reason),), [call.args for call in refuse.call_args_list])
             for flags in ([], ["--once"]):
                 self.assertEqual(worker.main(["--config", str(self.config_file), *flags]), 3)
             with ExitStack() as held:
@@ -954,7 +974,8 @@ binding = "conservative"
                 ):
                     with self.subTest(entry=id_):
                         refusal = refused(run)
-                        self.assertIn(refusal, ("directory_continuity_unproved", "protected_transaction_held_by_b0d"))
+                        self.assertIn(refusal, tuple(map(expected, (
+                            "directory_continuity_unproved", "protected_transaction_held_by_b0d"))))
                 for op in ("restore_acknowledge", "restore_attest_continuity", "restore_resolve", "restore_review",
                            "restore_repair_payloads", "restore_prepare_live", "backup_status", "backup_inventory",
                            "backup_kit", "backup_config_set", "backup_run", "backup_reconcile", "cancel_deletion",
@@ -963,15 +984,15 @@ binding = "conservative"
                         result = daemon.Daemon.dispatch(service, SimpleNamespace(handle=first_effect),
                                                         {"id": 1, "op": op, "args": {}})
                         launch = ("restore_repair_payloads", "restore_prepare_live", "backup_run", "backup_reconcile")
-                        expected = ("protected_transaction_held_by_b0d" if op in launch else
-                                    "directory_continuity_unproved")
-                        self.assertEqual(result.get("reason"), expected)
+                        reason = ("protected_transaction_held_by_b0d" if op in launch else
+                                  "directory_continuity_unproved")
+                        self.assertEqual(result.get("reason"), expected(reason))
                         self.assertEqual(service._active_requests, 0)
             for test in (False, True):
                 def restore():
                     with restore_command._restore_work(cfg, test):
                         first_effect()
-                self.assertEqual(refused(restore), "protected_transaction_held_by_b0d")
+                self.assertEqual(refused(restore), expected("protected_transaction_held_by_b0d"))
 
             # E15 enters under the ordinary transaction before intake
             # dispatch. Exercise this separately from the launch refusals.
@@ -979,14 +1000,14 @@ binding = "conservative"
                 with restore_command._restore_work(cfg, False, transaction=adapter.Transaction.IN_PROCESS):
                     first_effect()
 
-            self.assertEqual(refused(ordinary_restore), "directory_continuity_unproved")
+            self.assertEqual(refused(ordinary_restore), expected("directory_continuity_unproved"))
 
             def overlapping_distinct():
                 alternate = replace(cfg, data_dir=str(self.root / "alternate"))
                 with restore_command._restore_work(alternate, False, distinct=True, extra=(self.live,)):
                     first_effect()
 
-            self.assertEqual(refused(overlapping_distinct), "distinct_target_unproved")
+            self.assertEqual(refused(overlapping_distinct), expected("distinct_target_unproved"))
             calls_with_protected_launch = (
                 ("E19", lambda: replica_backup.Repository.tick(SimpleNamespace(_tick=first_effect), instance)),
                 ("E19 transfer", lambda: backup_worker.start(str(self.live / "rclone.conf"), "fixture", -1).__enter__()),
@@ -998,12 +1019,15 @@ binding = "conservative"
             )
             for id_, run in calls_with_protected_launch:
                 with self.subTest(entry=id_):
-                    self.assertEqual(refused(run), "protected_transaction_held_by_b0d")
+                    self.assertEqual(refused(run), expected("protected_transaction_held_by_b0d"))
             self.assertEqual(refused(lambda: physical_restore.run(cfg, None, None, None)),
-                             "protected_transaction_held_by_b0d")
+                             expected("protected_transaction_held_by_b0d"))
             with patch.object(backup_worker, "_run", side_effect=first_effect):
                 self.assertEqual(backup_worker.main(["--socket-fd", "9", "--lock-fd", "10", "--tenant", "fixture",
                     "--config", str(self.live / "bridge-fixture.conf"), "--rclone", "fixture"]), 3)
+            if closed:
+                for options in ((), ("--enroll",), ("--reconcile-gate-b",), ("--abandon-prepared",)):
+                    self.command(*options, status=3, reason=outer)
         self.assertFalse(calls)
         self.assertEqual((self.read(), self.owner.manifest.read_bytes()), before)
 

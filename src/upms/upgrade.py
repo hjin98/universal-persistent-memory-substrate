@@ -498,24 +498,17 @@ def reconcile_gate_b(cfg, *, hook=None):
         if entry is None:
             raise gateb_entry.refusal("no_owner_authorization")
         try:
-            incident = entry.owner.manifest.incident
-            policy = gateb_entry.host.sample_memory_policy(entry.paths)
-            if incident is not None or gateb_entry.host.Status.VIOLATION in policy.values():
-                target, observe = (entry._owner_policy_observer() if incident is not None
-                                   else entry._supervisor_policy_observer())
-                result = entry.adapter.reconcile_one(target, entry.lock, observe)
-                if (result.plan is not None
-                        and result.plan.step.operation is gateb_protocol.Operation.RECORD_POLICY_WITNESS):
-                    result = entry.adapter.execute(result.plan, observe, entry.lock, point=hit)
-            elif gateb_lock.observe_readiness(entry.lock).status == "absent":
-                result = entry.reconcile(project=True, point=hit)
-            else:
-                target, observe = _upgrade_observer(entry)
-                result = entry.adapter.reconcile_one(target, entry.lock, observe)
-                if result.plan is not None and result.plan.step.operation in (
-                    *gateb_entry._PROJECTIONS, gateb_protocol.Operation.PROJECT_OWNER_DISPOSITION,
-                ):
-                    result = entry.adapter.execute(result.plan, observe, entry.lock, point=hit)
+            result = entry.reconcile_policy(point=hit)
+            if result is None:
+                if gateb_lock.observe_readiness(entry.lock).status == "absent":
+                    result = entry.reconcile(project=True, point=hit)
+                else:
+                    target, observe = _upgrade_observer(entry)
+                    result = entry.adapter.reconcile_one(target, entry.lock, observe)
+                    if result.plan is not None and result.plan.step.operation in (
+                        *gateb_entry._PROJECTIONS, gateb_protocol.Operation.PROJECT_OWNER_DISPOSITION,
+                    ):
+                        result = entry.adapter.execute(result.plan, observe, entry.lock, point=hit)
         except gateb_protocol.Refused as error:
             raise gateb_entry.refusal(str(error)) from None
         except (OSError, gateb_entry.host.HostUnknown, gateb_lock.LockUnavailable):

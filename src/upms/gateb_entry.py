@@ -559,6 +559,43 @@ class _Entry:
         except (OSError, host.HostUnknown, locks.LockUnavailable):
             raise refusal("target_allocation_unproved") from None
 
+    def reconcile_policy(self, *, point=lambda _: None):
+        """Use the same policy producer for explicit and automatic reconciliation."""
+        incident = self.owner.manifest.incident
+        sample = host.sample_memory_policy(self.paths)
+        if incident is None and host.Status.VIOLATION not in sample.values():
+            return None
+        target, observe = (self._supervisor_policy_observer() if incident is None
+                           else self._owner_policy_observer())
+        result = self.adapter.reconcile_one(target, self.lock, observe)
+        if result.plan is not None and result.plan.step.operation is model.Operation.RECORD_POLICY_WITNESS:
+            return self.adapter.execute(result.plan, observe, self.lock, point=point)
+        return result
+
+    def reconcile_automatic(self):
+        """Reconcile one installed startup effect before classifying the postmaster."""
+        try:
+            policy = self.reconcile_policy()
+            if policy is not None:
+                reason = ("host_memory_policy_violated" if isinstance(policy, model.State)
+                          else policy.reason)
+                raise refusal(reason)
+            if _present(self.paths.etc / "upms-luks.d/teardown.tsv"):
+                raise model.Refused("protected_transaction_held_by_b0d")
+            self._require_no_retirement_requests()
+            ledger = LedgerStore(self.lock.root / self.owner.ledger_path.lstrip("/"), self.lock).read().ledger
+            if any(row.kind == "retirement_request" for row in ledger.records):
+                raise model.Refused("protected_transaction_held_by_b0d")
+            if self.owner.manifest.dispositions and locks.observe_readiness(self.lock).status == "absent":
+                result = self.reconcile(project=True)
+                # A local post-append state grants no serving authority.
+                reason = "gate_b_reconciliation_advanced" if isinstance(result, model.State) else result.reason
+                raise refusal(reason)
+        except model.Refused as error:
+            raise refusal(str(error)) from None
+        except (OSError, host.HostUnknown, locks.LockUnavailable):
+            raise refusal("target_allocation_unproved") from None
+
     def reconcile(self, *, project=False, point=lambda _: None):
         try:
             if project and locks.observe_readiness(self.lock).status == "absent":

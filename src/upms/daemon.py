@@ -2630,6 +2630,7 @@ def main(argv: list[str] | None = None) -> int:
                     cfg, gateb_entry.Transaction.IN_PROCESS if postgres_running else gateb_entry.Transaction.LAUNCH))
             else:
                 entry.endpoint_locks = cutover, lease
+                entry.reconcile_automatic()
                 postgres_running = _enrolled_postmaster(cfg)
                 entry.ordinary(gateb_entry.Transaction.IN_PROCESS if postgres_running
                                else gateb_entry.Transaction.LAUNCH)

@@ -1131,6 +1131,7 @@ class PrepareCapacity(unittest.TestCase):
         sizes, predecessor = self.sizes(state)
         self.assertEqual(sizes["external_ledger"], (lengths[-1],))
         self.assertEqual(predecessor, (lengths[0], lengths[-2]))
+
         projection = adapter._projection(complete.container)
         expected_files = {
             "instance": (32, 32, 32, len(_authority(projection)), len(model._record_bytes(projection.journal)),
@@ -1219,6 +1220,16 @@ class PrepareCapacity(unittest.TestCase):
         self.assertEqual(sizes["external_ledger"], (lengths[-1],))
         self.assertEqual(predecessor, (lengths[0], lengths[-2]))
 
+        for unit in (512, 4096):
+            with patch.object(os, "fstatvfs", return_value=self.counters(unit)):
+                demand = gateb_entry._require_prepare_capacity(
+                    self.fd, sizes["external_ledger"], growing_predecessor=predecessor)
+            peaks = [ceil(before / unit) + ceil(after / unit) - ceil(lengths[0] / unit)
+                     for before, after in zip(lengths, lengths[1:])]
+            for offset, peak in enumerate(peaks):
+                with self.subTest(unit=unit, append=offset):
+                    self.assertGreaterEqual(demand[0], peak + 1)
+            self.assertEqual(demand, (max(peaks) + 1, 1, unit))
 
 class ImageRefusals(unittest.TestCase):
     def setUp(self):
